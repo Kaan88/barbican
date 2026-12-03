@@ -394,9 +394,12 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
                 code.push(dedent(&lines[i], ind));
                 i += 1;
             }
+            let closed = i < lines.len();
             i += 1;
             let text = code.join("\n");
-            dom.leaf(container, if lang == "email" { Block::Email(text) } else { Block::Code { lang, text } });
+            // Keep an unfinished email as a preview, with no composer actions.
+            let email = lang == "email" && closed;
+            dom.leaf(container, if email { Block::Email(text) } else { Block::Code { lang, text } });
             continue;
         }
 
@@ -1072,8 +1075,8 @@ mod tests {
         // an indented fence takes its indent off the code
         assert_eq!(parse("  ```\n    x\n  ```"), [Block::Code { lang: "".into(), text: "  x".into() }]);
         // unfinished: the code runs to the end, while it streams
-        assert_eq!(parse("```email\nHi Bob,\nI can"), [Block::Email("Hi Bob,\nI can".into())]);
-        assert_eq!(parse("```email"), [Block::Email("".into())]);
+        assert_eq!(parse("```email\nHi Bob,\nI can"), [Block::Code { lang: "email".into(), text: "Hi Bob,\nI can".into() }]);
+        assert_eq!(parse("```email"), [Block::Code { lang: "email".into(), text: String::new() }]);
         // markup inside code stays text
         assert_eq!(parse("```\n**not bold**\n```"), [Block::Code { lang: "".into(), text: "**not bold**".into() }]);
         // backticks after the language: not a fence

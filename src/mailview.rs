@@ -30,7 +30,7 @@ function kd(e){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=
 if(t&&(t.isContentEditable||n==='INPUT'||n==='TEXTAREA'||n==='SELECT'))return;
 var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,fw=false;
 if(e.repeat&&(k==='Delete'||k==='Enter'||k===' ')){e.preventDefault();return}
-if(c&&!a){fw=['k','e','f','m'].indexOf(k.toLowerCase())>=0}
+if(c&&!a){fw=['k','e','f','m'].indexOf(k.toLowerCase())>=0||e.shiftKey&&k.toLowerCase()==='y'}
 else if(!a){fw=k.length===1&&k!==' '||k==='Escape'||k==='Delete'||k==='F5'||k==='F9'||arrows&&(k==='ArrowLeft'||k==='ArrowRight')}
 // in a conversation the page does not scroll itself: its scroll keys go to the reader, unless a
 // scrolling area inside the message can still move that way

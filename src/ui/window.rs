@@ -533,12 +533,25 @@ impl Shell {
             f.reader = f.content;
             f.list_grip = Rect::default();
         }
+        if self.ai_visible() {
+            let width = self.saved.assistant_width.unwrap_or(layout::ASSISTANT_DEFAULT);
+            let other = if self.pane_off { self.m.reader_min } else { self.m.list_min + self.m.reader_min };
+            let (mail, grip, panel) = layout::assistant_frame(f.content, width, other);
+            f.assistant = panel;
+            f.assistant_grip = grip;
+            if self.pane_off {
+                f.list = mail;
+                f.reader = mail;
+            } else {
+                (f.list, f.list_grip, f.reader) = self.list.rects(mail, Axis::Horizontal);
+            }
+        }
         // Contacts and Settings have a search field beside their own lists.
         if self.signed_out() || matches!(self.view, RailItem::Contacts | RailItem::Settings) { f.search = None; }
         // parked drafts: their dock takes its height off the bottom of the mail view's panes
         if self.dock_shown() {
             let d = dock::DOCK_H.min(f.content.h);
-            for r in [&mut f.content, &mut f.list, &mut f.reader, &mut f.list_grip] { r.h = (r.h - d).max(0.0); }
+            for r in [&mut f.content, &mut f.list, &mut f.reader, &mut f.list_grip, &mut f.assistant, &mut f.assistant_grip] { r.h = (r.h - d).max(0.0); }
         }
         f
     }
@@ -1788,7 +1801,7 @@ impl Shell {
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
-        if !self.pane_off && self.list.hit(f.content, Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
+        if !self.pane_off && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
         if self.reader_shown() && f.reader.contains(x, y) {
             if self.reader.on_reply_menu(x, y) { return Some(Target::Part(rp::Part::ReplyMenu)); }
             if let Some(t) = self.reader.tool_at(x, y) { return Some(Target::Tool(t)); }
@@ -1897,7 +1910,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
-            modal: self.ai.open || self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
+            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -2595,9 +2608,9 @@ impl Shell {
     /// field has a rect (a form that was not drawn yet has none): until then it stays unsent and
     /// the next event or frame sends it.
     fn sync_ime(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.ai.open {
+        if self.ai_has_keyboard() {
             self.ime = None;
-            cx.set_ime_focus(if cx.focused() { self.ai.caret() } else { None });
+            cx.set_ime_focus(if cx.focused() { self.ai_caret() } else { None });
             return;
         }
         let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
@@ -3466,7 +3479,7 @@ impl Shell {
         }
         if !self.pane_off && !self.comp_full() {
             let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
-            splitter::draw(p, &pal, self.list.rects(f.content, Axis::Horizontal), Axis::Horizontal, hot);
+            splitter::draw(p, &pal, self.list.rects(f.mail_area(), Axis::Horizontal), Axis::Horizontal, hot);
         }
     }
 
@@ -3783,7 +3796,7 @@ impl App for Shell {
                 if self.side.dragging() {
                     if self.side.drag(body, Axis::Horizontal, x, y) { cx.request_redraw_all(); }
                 } else if self.list.dragging() {
-                    if self.list.drag(f.content, Axis::Horizontal, x, y) { cx.request_redraw_all(); }
+                    if self.list.drag(f.mail_area(), Axis::Horizontal, x, y) { cx.request_redraw_all(); }
                 }
                 // a selection being dragged out in the reader's body
                 if self.reader.selecting && self.reader.drag(x, y) { cx.request_redraw(f.reader); }
@@ -3850,7 +3863,7 @@ impl App for Shell {
                     Some(Target::SideGrip) if clicks == 2 => { self.side.reset(); self.timers.arm(Timer::SaveLayout, cx.now()); }
                     Some(Target::SideGrip) => { self.side.press(body, Axis::Horizontal, x, y); }
                     Some(Target::ListGrip) if clicks == 2 => { self.list.reset(); self.timers.arm(Timer::SaveLayout, cx.now()); }
-                    Some(Target::ListGrip) => { self.list.press(f.content, Axis::Horizontal, x, y); }
+                    Some(Target::ListGrip) => { self.list.press(f.mail_area(), Axis::Horizontal, x, y); }
                     Some(Target::TreeRow(i)) => self.press_row(cx, i, x, y, clicks),
                     Some(Target::Strip(_)) => { self.focus.focus(Fid::Tree); self.pressed = t; }
                     Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete))
@@ -4135,12 +4148,16 @@ impl App for Shell {
                 let hot = matches!(self.hover, Some(Target::SideGrip)) || self.side.dragging();
                 splitter::draw(p, &pal, self.side.rects(layout::body(w, h, &self.m), Axis::Horizontal), Axis::Horizontal, hot);
             }
-            if meets(damage, f.content) {
+            if meets(damage, f.mail_area()) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
                 self.draw_content(p, &f, damage, focused, hc, cx.anim());
                 self.motion_content(cx, p);
                 self.settings_motion_content(cx, p);
                 if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
+            }
+            if meets(damage, f.assistant) && f.assistant.w > 0.0 {
+                self.draw_ai(cx, p, &f);
+                self.sync_ime(cx);
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
             if self.dock_shown() {
@@ -4189,7 +4206,6 @@ impl App for Shell {
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_text_menus(p, w, h);
-        self.draw_ai(cx, p);
         self.settings_motion_end(cx, p);
         self.motion_end(cx, p, &f);
         if self.signed_out() {

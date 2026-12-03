@@ -260,6 +260,14 @@ impl Shell {
             if e.sep { it = it.sep(); }
             MarkedNode::new(it)
         }).collect();
+        if !hit.selection.trim().is_empty() && self.ai_enabled() {
+            use crate::assistant::prompts::PassageAsk;
+            let root = Item::new(Pick::Body(BodyCmd::Assistant(PassageAsk::Ask)), "AI assistant").sep();
+            let children = [(PassageAsk::Ask, "Ask about this…"), (PassageAsk::Explain, "Explain this"), (PassageAsk::Translate, "Translate this")]
+                .into_iter().map(|(action, label)| MarkedNode::new(Item::new(Pick::Body(BodyCmd::Assistant(action)), label)))
+                .collect();
+            items.push(MarkedNode::submenu(root, children));
+        }
         // nothing special under the pointer: the message's own actions under Select all
         let id = self.body_page_msg_id(&page);
         let ids: Vec<String> = if id.is_empty() { Vec::new() } else { vec![id.clone()] };
@@ -375,6 +383,11 @@ impl Shell {
                 // a reply that could not start (a draft is saving) does not keep the quote for the next
                 crate::compose::quote_only_next(None);
                 self.body.last = "Reply quoting the selection".into();
+            }
+            BodyCmd::Assistant(action) => {
+                let row = self.body_page_msg_id(&page);
+                let message = self.body_page_msg(&page);
+                self.ai_passage(cx, row, message, &hit.selection, *action);
             }
             BodyCmd::Search => {
                 if let Some(q) = bm::search_query(&hit.selection) {

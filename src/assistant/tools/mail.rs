@@ -803,7 +803,7 @@ fn limit_arg(a: &Value, default: i64) -> i64 {
 }
 
 /// One message from a single id argument.
-pub(super) fn one_message(a: &Value, k: &str) -> Result<MessageId, String> {
+pub(crate) fn one_message(a: &Value, k: &str) -> Result<MessageId, String> {
     ref_from(&a[k]).ok_or_else(|| "No message id given.".to_string())
 }
 

@@ -198,6 +198,29 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   menu and Ctrl+Shift+Y now open a small chat dialog using the existing controls. It streams
   answers, uses the shared approval gate with Stop and Skip, and opens email drafts for review.
   The full docked panel, writing help and provider setup screens are M13–M15.
+
+## v32-aipanel — M13 assistant panel
+
+- The panel docks beside the reader. Ctrl+Shift+Y and the message’s More menu toggle it. The
+  splitter saves a preferred 280–900 px width in local shell settings, starts at 380 px, and
+  allows 260 px when space is tight. Closing the panel keeps the transcript for reopening.
+- The transcript renders the core’s Markdown tree with native styled text, scrollable code and
+  tables, per-turn segments, collapsed tool steps, draft cards and errors. It caches completed
+  layouts and follows the bottom only when the previous scroll position was within 120 px.
+  It restores context and attachment tags for display and paints model text as literal glyphs.
+- The panel offers model and effort menus, quick actions, saved prompts and highlighted passages
+  from the reader’s selection menu. The toolkit’s editor handles composition and multiline input.
+  The core still decides every approval. The inline card shows the original description, details
+  and button label, and Stop answers any pending card with Skip.
+- Toolkit requests: a mixed-height scroll list with an end anchor and incremental row invalidation,
+  a selectable rich-flow widget with inline controls and nested horizontal viewports, and a
+  host API to queue polite screen-reader announcements. The pinned toolkit has the editor, menu,
+  scrollbars and drawing primitives. Screen-reader announcements remain open. The Thunderbird
+  host-permission UI has no desktop counterpart.
+- Verification covers preferred-width persistence, keyboard and IME routing, sticky scrolling,
+  streamed segments, step disclosure and approval payloads. The loopback fake-provider test
+  confirms that a real tool approval pauses the next turn and the write until the panel replies.
+  Mockshot compares chat and approval in both themes on a background demo profile.
 - The core owns conversation history, the frozen system prompt and the once-per-message context.
   Account changes and Stop cancel pending approvals. The window uses only connected sessions,
   and the open-message tool does not automatically mark the message as read. Showing folders

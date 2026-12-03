@@ -1,0 +1,1019 @@
+//! Dock chrome, native input and hit geometry. Transcript layouts are cached per row.
+use super::*;
+use mdshared_ui::{cursor::Cursor, menu, scroll, textarea::AreaColors, tooltip::Over};
+use parley_panel::{Affinity, Cursor as TextCursor, Selection};
+use std::time::Instant;
+
+const SPARKLE: &str = "M8 2l1.2 3.1 3.1 1.2-3.1 1.2L8 10.7 6.8 7.5 3.7 6.3l3.1-1.2z M12.7 10l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z";
+const RESET: &str = "M2.5 6a5.8 5.8 0 1 1 0 4M2.5 2.5V6H6";
+const SETTINGS: &str = "M6.8 2h2.4l.4 1.7 1.2.7 1.7-.5 1.2 2.1-1.2 1.2v1.5l1.2 1.2-1.2 2.1-1.7-.5-1.2.7-.4 1.8H6.8l-.4-1.8-1.2-.7-1.7.5-1.2-2.1 1.2-1.2V7.2L2.3 6l1.2-2.1 1.7.5 1.2-.7z M10 8a2 2 0 1 1-4 0 2 2 0 0 1 4 0z";
+const CHEVRON: &str = "M4 6l4 4 4-4";
+const SEND: &str = "M8 13V3M3.5 7.5L8 3l4.5 4.5";
+const STOP: &str = "M4 4h8v8H4z";
+const TICK: &str = "mdmail.assistant.tick";
+const EFFORT: [(&str, &str); 5] = [("", "Auto"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("max", "Max")];
+
+#[derive(Clone)]
+pub(super) enum Choice { Prompt(MenuItem), Provider(String), Effort(&'static str), Heading }
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Piece(usize, usize, usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ScrollId { Log, Item(usize, usize) }
+
+#[derive(Clone, Copy)]
+struct Scrollbar {
+    id: ScrollId,
+    area: Rect,
+    track: Rect,
+    thumb: Rect,
+    extent: f32,
+    max: f32,
+    horizontal: bool,
+}
+
+#[derive(Default)]
+pub(super) struct View {
+    pub focus: Option<Hit>,
+    pub pressed: Option<Hit>,
+    pub approval_focus: Option<usize>,
+    pub menu: Option<menu::Menu<Choice>>,
+    menu_press: bool,
+    hit_rects: Vec<(Hit, Rect)>,
+    context: Option<(String, Rect)>,
+    selection_tip: Option<(String, Rect)>,
+    links: Vec<(String, Rect)>,
+    text: Vec<(Piece, Rect, Rect)>,
+    selected: Option<(Piece, usize, usize)>,
+    selecting: bool,
+    bars: Vec<Scrollbar>,
+    offsets: HashMap<ScrollId, f32>,
+    bar_drag: Option<(ScrollId, f32)>,
+    input: Option<Area>,
+    pub caret: Option<Rect>,
+    body: Rect,
+    grip: Option<f32>,
+    ime: bool,
+    style: Option<(f32, f32, f32, Palette, bool)>,
+    copied: Option<(Hit, Instant)>,
+    draft_failure: Option<(usize, usize, DraftAction, String)>,
+    draft_load: Option<Arc<()>>,
+    typing_visible: bool,
+}
+
+impl View {
+    pub fn blur(&mut self) {
+        self.focus = None;
+        self.pressed = None;
+        self.menu = None;
+        self.selecting = false;
+        self.bar_drag = None;
+        self.ime = false;
+        self.caret = None;
+        self.approval_focus = None;
+    }
+
+    pub fn cancel_draft_load(&mut self) { self.draft_load = None; }
+
+    pub fn clear_log(&mut self) {
+        self.blur();
+        self.selected = None;
+        self.offsets.clear();
+        self.copied = None;
+        self.draft_failure = None;
+        self.draft_load = None;
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hit_rects.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
+    }
+
+    fn rect(&self, hit: Hit) -> Option<Rect> {
+        self.hit_rects.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r)
+    }
+
+    fn add(&mut self, hit: Hit, r: Rect, enabled: bool) {
+        if enabled && r.w > 0.0 && r.h > 0.0 { self.hit_rects.push((hit, r)); }
+    }
+
+    fn ring(&self, p: &mut Painter, pal: &Palette, hit: Hit, r: Rect) {
+        if self.focus == Some(hit) { focus::draw_ring(p, pal, r, 6.0); }
+    }
+}
+
+fn intersection(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    Rect::new(x, y, (a.right().min(b.right()) - x).max(0.0), (a.bottom().min(b.bottom()) - y).max(0.0))
+}
+
+fn translated(r: Rect, x: f32, y: f32) -> Rect { Rect::new(x + r.x, y + r.y, r.w, r.h) }
+
+fn provider_label(provider: &config::Provider) -> &str {
+    provider.title.as_deref().unwrap_or(provider.label)
+}
+
+fn effort_applies(provider: &config::Provider) -> bool {
+    provider.kind != config::Kind::OpenAi && ai::anthropic::supports_effort(&provider.model)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Enter { Send, Newline, Composing, Ignore }
+
+fn input_enter(mods: Mods, ime: bool, repeat: bool) -> Enter {
+    if ime { Enter::Composing }
+    else if mods.ctrl || mods.control || mods.alt { Enter::Ignore }
+    else if mods.shift { Enter::Newline }
+    else if repeat { Enter::Ignore }
+    else { Enter::Send }
+}
+
+struct Paint<'a, 'p> {
+    p: &'a mut Painter<'p>,
+    pal: Palette,
+    view: &'a mut View,
+    pointer: (f32, f32),
+    size: f32,
+    busy: bool,
+    high_contrast: bool,
+    now: Instant,
+}
+
+impl Paint<'_, '_> {
+    fn label(&mut self, r: Rect, s: &str, face: Face, size: f32, ink: Rgb) {
+        self.p.text(face, size, r.x, r.cy(), s, ink, r.w);
+    }
+
+    fn frame_button(&mut self, hit: Hit, r: Rect, label: &str, kind: button::Kind, enabled: bool) {
+        self.view.add(hit, r, enabled);
+        button::draw(self.p, &self.pal, r, label, kind, button::Look {
+            hovered: enabled && r.contains(self.pointer.0, self.pointer.1),
+            pressed: enabled && self.view.pressed == Some(hit),
+            disabled: !enabled, high_contrast: self.high_contrast, ..Default::default()
+        });
+        self.view.ring(self.p, &self.pal, hit, r);
+    }
+
+    fn icon(&mut self, hit: Hit, r: Rect, icon: &str, enabled: bool, primary: bool) {
+        self.view.add(hit, r, enabled);
+        let over = enabled && r.contains(self.pointer.0, self.pointer.1);
+        let pal = self.pal;
+        if primary {
+            let color = if enabled { pal.accent } else { pal.on };
+            self.p.frame(r, r.h * 0.5, color, color);
+        } else if over {
+            let color = if self.view.pressed == Some(hit) { pal.press } else { pal.hover };
+            self.p.frame(r, 6.0, color, color);
+        }
+        let ink = if primary && enabled { pal.on_accent } else if enabled { pal.text } else { pal.muted };
+        self.p.icon(icon, 15.0, r.cx(), r.cy(), ink);
+        self.view.ring(self.p, &pal, hit, r);
+    }
+
+    fn combo(&mut self, hit: Hit, r: Rect, label: &str) {
+        self.view.add(hit, r, true);
+        let pal = self.pal;
+        let fill = if r.contains(self.pointer.0, self.pointer.1) { pal.hover } else { pal.field };
+        self.p.frame(r, 6.0, fill, pal.line);
+        self.label(Rect::new(r.x + 7.0, r.y + 3.0, r.w - 22.0, r.h), label, Face::Ui, self.size - 1.0, pal.text);
+        self.p.icon(CHEVRON, 11.0, r.right() - 9.0, r.cy(), pal.muted);
+        self.view.ring(self.p, &pal, hit, r);
+    }
+
+    fn header(&mut self, panel: Rect, provider: Option<&config::Provider>, multiple: bool, effort: &str, subject: Option<&str>) -> f32 {
+        let pal = self.pal;
+        let head = Rect::new(panel.x, panel.y, panel.w, 42.0);
+        self.p.fill(head, pal.bar);
+        self.p.fill(Rect::new(head.x, head.bottom() - 1.0, head.w, 1.0), pal.line);
+        self.p.icon(SPARKLE, 18.0, head.x + 20.0, head.cy(), pal.accent);
+        if panel.w >= 400.0 {
+            self.label(Rect::new(head.x + 34.0, head.y + 11.0, 92.0, 20.0), "AI assistant", Face::Semibold, self.size, pal.text);
+        }
+        let mut right = head.right() - 8.0;
+        for (hit, glyph) in [(Hit::Close, mdshared_ui::glyph::CLOSE), (Hit::Settings, SETTINGS), (Hit::Reset, RESET)] {
+            right -= 26.0;
+            self.icon(hit, Rect::new(right, head.y + 7.0, 26.0, 28.0), glyph, true, false);
+        }
+        if let Some(provider) = provider {
+            let show_effort = effort_applies(provider);
+            if show_effort {
+                right -= 69.0;
+                let label = EFFORT.iter().find(|(id, _)| *id == effort).map_or("Auto", |(_, label)| *label);
+                self.combo(Hit::Effort, Rect::new(right, head.y + 8.0, 65.0, 26.0), label);
+            }
+            if multiple {
+                let left = head.x + if panel.w >= 400.0 { 123.0 } else { 34.0 };
+                let w = 130.0_f32.min(right - left - 4.0);
+                self.combo(Hit::Provider, Rect::new(right - 4.0 - w, head.y + 8.0, w, 26.0), provider_label(provider));
+            }
+        }
+        self.view.context = subject.map(|subject| {
+            let subject = if subject.trim().is_empty() { "(no subject)" } else { subject };
+            let full = format!("Now about: {}", context::one_line(subject));
+            let r = Rect::new(panel.x + 12.0, head.bottom() + 5.0, panel.w - 24.0, 18.0);
+            self.label(r, &full, Face::Ui, self.size - 1.0, pal.muted);
+            (full, r)
+        });
+        head.bottom() + if subject.is_some() { 24.0 } else { 0.0 }
+    }
+
+    fn composer(&mut self, panel: Rect, prompt: &mut TextArea, passage: Option<&str>, about: bool, usable: bool, hc: bool, active: bool) -> f32 {
+        let pal = self.pal;
+        let width = panel.w - 16.0;
+        let text_width = width - 18.0;
+        let height = self.p.paragraph_height(Face::Ui, self.size, text_width, prompt.text())
+            .clamp((self.size * 2.8).ceil(), (panel.h - 186.0).clamp(38.0, 160.0));
+        let top = panel.bottom() - height - 52.0 - if passage.is_some() { 24.0 } else { 0.0 };
+        self.p.fill(Rect::new(panel.x, top, panel.w, panel.bottom() - top), pal.bar);
+        self.p.fill(Rect::new(panel.x, top, panel.w, 1.0), pal.line);
+        self.view.selection_tip = passage.map(|text| {
+            let row = Rect::new(panel.x + 9.0, top + 3.0, width, 23.0);
+            let preview = format!("“{}”", context::one_line(text));
+            self.label(row, "Highlighted:", Face::Semibold, self.size - 1.0, pal.accent);
+            let start = self.p.measure(Face::Semibold, self.size - 1.0, "Highlighted:") + 5.0;
+            self.label(Rect::new(row.x + start, row.y, row.w - start - 25.0, row.h), &preview, Face::Ui, self.size - 1.0, pal.muted);
+            self.icon(Hit::ClearSelection, Rect::new(row.right() - 22.0, row.y, 22.0, 22.0), mdshared_ui::glyph::CLOSE, true, false);
+            (text.to_owned(), row)
+        });
+        let box_y = top + if passage.is_some() { 32.0 } else { 8.0 };
+        let frame = Rect::new(panel.x + 8.0, box_y, width, height + 36.0);
+        let edit_focus = active && self.view.focus == Some(Hit::Prompt);
+        self.p.frame(frame, 12.0, pal.field, if edit_focus { pal.accent } else if hc { pal.text } else { pal.line });
+        let area = Area::new(Rect::new(frame.x + 9.0, frame.y + 4.0, text_width, height), Face::Ui, self.size, self.p.scale);
+        self.view.add(Hit::Prompt, area.rect, true);
+        self.view.input = Some(area);
+        prompt.set_placeholder(if passage.is_some() { "Ask about the highlighted passage…" } else if about { "Ask about this message…" } else { "Ask anything or search your mail…" });
+        self.view.caret = prompt.draw(self.p, area, &AreaColors::from_palette(&pal), edit_focus,
+            edit_focus && crate::ui::caret::on(edit_focus, area.rect));
+        prompt.draw_bars(self.p, &pal, area, area.rect.contains(self.pointer.0, self.pointer.1));
+        let button_y = frame.bottom() - 32.0;
+        let actions = Rect::new(frame.x + 4.0, button_y, 93.0, 28.0);
+        self.view.add(Hit::Actions, actions, true);
+        if actions.contains(self.pointer.0, self.pointer.1) || self.view.menu.is_some() && self.view.focus == Some(Hit::Actions) {
+            self.p.frame(actions, 6.0, pal.hover, pal.hover);
+        }
+        self.p.icon(SPARKLE, 15.0, actions.x + 11.0, actions.cy(), pal.accent);
+        self.label(Rect::new(actions.x + 22.0, actions.y + 5.0, 54.0, 18.0), "Actions", Face::Ui, self.size - 1.0, pal.text);
+        self.p.icon(CHEVRON, 10.0, actions.right() - 10.0, actions.cy(), pal.muted);
+        self.view.ring(self.p, &pal, Hit::Actions, actions);
+        let action = if self.busy { (Hit::Stop, STOP) } else { (Hit::Send, SEND) };
+        self.icon(action.0, Rect::new(frame.right() - 34.0, button_y, 28.0, 28.0), action.1, self.busy || usable, true);
+        top
+    }
+
+    fn empty(&mut self, body: Rect, message: bool, usable: bool, lookups: bool) {
+        let pal = self.pal;
+        let x = body.x + 12.0;
+        let w = body.w - 24.0;
+        let mut y = body.y + 12.0;
+        let intro = if message {
+            "Pick an action from the Actions menu, or ask about this message. Highlight a passage to ask about that part."
+        } else {
+            "Open a message to work on it, or ask anything: the assistant can look in your mail, calendar and contacts."
+        };
+        y += self.p.paragraph(Face::Ui, self.size, x, y, w, intro, pal.muted) + 12.0;
+        if message || lookups {
+            let mut left = x;
+            for (i, item) in prompts::chips(message).iter().enumerate() {
+                let width = (self.p.measure(Face::Ui, self.size - 1.0, item.label) + 20.0).min(w);
+                if left + width > x + w { left = x; y += 32.0; }
+                let r = Rect::new(left, y, width, 26.0);
+                self.view.add(Hit::Chip(i), intersection(r, body), usable);
+                let fill = if usable && r.contains(self.pointer.0, self.pointer.1) { pal.hover } else { pal.field };
+                self.p.frame(r, 13.0, fill, pal.line);
+                self.p.text_center(Face::Ui, self.size - 1.0, r, item.label, if usable { pal.text } else { pal.muted });
+                self.view.ring(self.p, &pal, Hit::Chip(i), r);
+                left += width + 6.0;
+            }
+            y += 38.0;
+        }
+        if !usable {
+            let text = "Set up an AI service first: an OpenAI-compatible one (OpenAI, Ollama, …) or Anthropic.";
+            y += self.p.paragraph(Face::Ui, self.size, x, y, w, text, pal.muted) + 8.0;
+            self.frame_button(Hit::Settings, Rect::new(x, y, 124.0, 30.0), "Open settings", button::Kind::Primary, y + 30.0 <= body.bottom());
+        }
+    }
+
+    fn scrollbar(&mut self, area: Rect, extent: f32, offset: f32, axis_x: bool, id: ScrollId) {
+        let view = if axis_x { area.w } else { area.h };
+        let rects = if axis_x { scroll::hscrollbar(area, extent, view, offset) } else { scroll::scrollbar(area, extent, view, offset) };
+        if let Some((track, thumb)) = rects {
+            let active = area.contains(self.pointer.0, self.pointer.1) || self.view.bar_drag.is_some_and(|(which, _)| which == id);
+            if axis_x { scroll::draw_hscrollbar(self.p, &self.pal, track, thumb, active); }
+            else { scroll::draw_scrollbar(self.p, &self.pal, track, thumb, active); }
+            self.view.bars.push(Scrollbar { id, area, track, thumb, extent, max: (extent - view).max(0.0), horizontal: axis_x });
+        }
+    }
+
+    fn items(&mut self, items: &[render::Item], row: usize, region: usize, origin: (f32, f32), viewport: Rect, failed: bool) {
+        use render::Shape::*;
+        for (i, item) in items.iter().enumerate() {
+            let r = translated(item.rect, origin.0, origin.1);
+            let visible = intersection(r, viewport);
+            if visible.h <= 0.0 || visible.w <= 0.0 { continue; }
+            match &item.shape {
+                Fill(c) => self.p.fill(r, *c),
+                Bubble => {
+                    let (x, y, right, bottom) = (r.x, r.y, r.right(), r.bottom());
+                    let path = mdshared_ui::gfx::Path::new().move_to(x + 12.0, y)
+                        .line_to(right - 12.0, y).quad_to(right, y, right, y + 12.0)
+                        .line_to(right, bottom - 2.0).quad_to(right, bottom, right - 2.0, bottom)
+                        .line_to(x + 12.0, bottom).quad_to(x, bottom, x, bottom - 12.0)
+                        .line_to(x, y + 12.0).quad_to(x, y, x + 12.0, y).close();
+                    self.p.fill_path(&path, self.pal.on, 1.0);
+                    if self.high_contrast { self.p.stroke_path(&path, 1.0, self.pal.text, 1.0); }
+                }
+                Frame { radius, fill, line } => self.p.frame(r, *radius, *fill, *line),
+                Text(text) => {
+                    let piece = Piece(row, region, i);
+                    self.view.text.push((piece, r, visible));
+                    let selection = |a: usize, b: usize| Selection::from_byte_index(&text.layout, a, Affinity::Downstream)
+                        .extend(TextCursor::from_byte_index(&text.layout, b, Affinity::Upstream));
+                    let scale = self.p.scale;
+                    let rect = |b: parley_panel::BoundingBox| Rect::new(r.x + b.x0 as f32 / scale, r.y + b.y0 as f32 / scale,
+                        (b.x1 - b.x0) as f32 / scale, (b.y1 - b.y0) as f32 / scale);
+                    if let Some((_, a, b)) = self.view.selected.filter(|(key, _, _)| *key == piece) {
+                        for (box_, _) in selection(a.min(text.text.len()), b.min(text.text.len())).geometry(&text.layout) {
+                            self.p.fill(rect(box_), self.pal.selection);
+                        }
+                    }
+                    self.p.rich_text(&text.layout, r.x, r.y);
+                    for (range, href) in &text.links {
+                        if !safe_link(href) { continue; }
+                        for (box_, _) in selection(range.start, range.end).geometry(&text.layout) {
+                            let part = intersection(rect(box_), viewport);
+                            let hit = Hit::Link(self.view.links.len());
+                            self.view.links.push((href.clone(), part));
+                            self.view.add(hit, part, true);
+                            self.view.ring(self.p, &self.pal, hit, part);
+                        }
+                    }
+                }
+                Control { hit, label, kind, enabled } => {
+                    let enabled = *enabled;
+                    let label = if self.view.copied.is_some_and(|(id, until)| id == *hit && self.now < until) { "Copied" } else { label };
+                    if matches!(hit, Hit::Step(_) | Hit::Found(..) | Hit::Copy(_)) {
+                        self.view.add(*hit, visible, enabled);
+                        if visible.contains(self.pointer.0, self.pointer.1) {
+                            self.p.frame(r, 5.0, self.pal.hover, self.pal.hover);
+                        }
+                        let ink = if matches!(hit, Hit::Step(_)) && failed { self.pal.danger }
+                            else if matches!(hit, Hit::Found(..)) { self.pal.accent } else { self.pal.muted };
+                        let size = self.size - if matches!(hit, Hit::Copy(_)) { 2.0 } else { 1.0 };
+                        self.label(Rect::new(r.x + 4.0, r.y + 3.0, r.w - 8.0, r.h), label, Face::Ui, size, ink);
+                        self.view.ring(self.p, &self.pal, *hit, r);
+                    } else {
+                        // Keep focus and hit-testing on the visible part of a scrolled card.
+                        self.frame_button(*hit, r, label, *kind, enabled);
+                        if enabled { if let Some(last) = self.view.hit_rects.last_mut() { last.1 = visible; } }
+                    }
+                }
+                Scroll { children, extent, horizontal } => {
+                    let id = ScrollId::Item(row, i);
+                    let view = if *horizontal { r.w } else { r.h };
+                    let offset = self.view.offsets.get(&id).copied().unwrap_or(0.0).clamp(0.0, (*extent - view).max(0.0));
+                    let area = if *horizontal && *extent > r.w { Rect::new(r.x, r.y, r.w, r.h - 9.0) } else { r };
+                    let clip = intersection(area, viewport);
+                    let save = self.p.clip(clip);
+                    let origin = if *horizontal { (r.x - offset, r.y) } else { (r.x, r.y - offset) };
+                    self.items(children, row, i + 1, origin, clip, failed);
+                    self.p.restore(save);
+                    let save = self.p.clip(viewport);
+                    self.scrollbar(r, *extent, offset, *horizontal, id);
+                    self.p.restore(save);
+                }
+            }
+        }
+    }
+}
+
+fn safe_link(s: &str) -> bool {
+    reqwest::Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}
+
+
+
+impl Shell {
+    pub(in crate::ui::window) fn ai_redraw(&self, cx: &mut Cx<'_, Msg>) {
+        if self.ai_visible() { cx.request_redraw(self.frame(cx).assistant); }
+    }
+
+    pub(in crate::ui::window) fn ai_wake(&self, cx: &mut Cx<'_, Msg>) {
+        cx.timer_at(TICK, cx.now() + Duration::from_millis(100));
+    }
+
+    pub(in crate::ui::window) fn draw_ai(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
+        let panel = f.assistant;
+        if panel.w <= 0.0 { return; }
+        let row = self.reader.guard.current();
+        let subject = row.map(|_| self.reader.head.as_ref().map_or("", |h| h.subject.as_str()));
+        let pal = self.col.pal;
+        let hc = cx.high_contrast();
+        let pointer = self.content_pointer();
+        let busy = self.ai.run.is_some();
+        let size = self.m.text;
+        let provider = self.ai.provider();
+        let ai = &mut self.ai;
+        let passage = ai.selection.as_ref().filter(|p| Some(p.reader_row.as_str()) == row);
+        let selection = passage.map(|p| p.text.as_str());
+        let subject = passage.map(|p| p.subject.as_str()).or(subject);
+        let log = &mut ai.log;
+        let view = &mut ai.view;
+        view.hit_rects.clear();
+        view.text.clear();
+        view.links.clear();
+        view.bars.clear();
+
+        p.fill(panel, pal.page);
+        let cut = if view.grip.is_some() || f.assistant_grip.contains(pointer.0, pointer.1) { pal.accent } else { pal.line };
+        p.fill(Rect::new(panel.x, panel.y, 1.0, panel.h), cut);
+        let panel = Rect::new(panel.x + 1.0, panel.y, panel.w - 1.0, panel.h);
+        let clip = p.clip(panel);
+        let mut paint = Paint { p, pal, view, pointer, size, busy, high_contrast: hc, now: cx.now() };
+        let log_top = paint.header(panel, provider.as_ref(), ai.providers.len() > 1, &ai.settings.effort, subject);
+        let log_bottom = paint.composer(panel, &mut ai.prompt, selection, subject.is_some(), provider.is_some(), hc,
+            cx.focused() || self.background);
+        let body = Rect::new(panel.x, log_top, panel.w, (log_bottom - log_top).max(0.0));
+        paint.view.body = body;
+        let log_clip = paint.p.clip(body);
+        if log.rows.is_empty() {
+            paint.empty(body, subject.is_some(), provider.is_some(), ai.settings.lookups);
+        } else {
+            let width = body.w - 24.0;
+            let style = (width, size, paint.p.scale, pal, hc);
+            if paint.view.style != Some(style) {
+                paint.view.style = Some(style);
+                for entry in &mut log.rows { entry.page = None; }
+                log.dirty = Some(0);
+            }
+            if let Some(first) = log.dirty.take() {
+                let mut y = first.checked_sub(1).map_or(12.0, |i| {
+                    let previous = &log.rows[i];
+                    previous.top + previous.page.as_ref().map_or(0.0, |p| p.height) + log::GAP
+                });
+                for (i, entry) in log.rows.iter_mut().enumerate().skip(first) {
+                    let failure = paint.view.draft_failure.as_ref().filter(|(row, ..)| *row == i)
+                        .map(|(_, n, action, message)| (*n, *action, message.as_str()));
+                    let page = entry.page.get_or_insert_with(|| render::row(paint.p, pal, i, &entry.row, width, size, hc, failure));
+                    entry.top = y;
+                    y += page.height + log::GAP;
+                }
+                log.end = y;
+            }
+            let typing = busy && log.pending.is_none();
+            let extent = log.end + if typing { 20.0 } else { 0.0 };
+            log.resize_view(extent, body.h);
+            let first = log.rows.partition_point(|entry| entry.top + entry.page.as_ref().map_or(0.0, |p| p.height) < log.scroll);
+            for (i, entry) in log.rows.iter().enumerate().skip(first) {
+                let y = body.y + entry.top - log.scroll;
+                if y >= body.bottom() { break; }
+                let failed = matches!(&entry.row, Row::Step { result, .. } if result.is_error);
+                if let Some(page) = &entry.page {
+                    paint.items(&page.items, i, 0, (body.x + 12.0, y), body, failed);
+                }
+            }
+            if typing && (paint.view.typing_visible || self.background || !cx.anim().animates()) {
+                paint.p.text(Face::Semibold, size + 2.0, body.x + 12.0, body.y + log.end - log.scroll + 5.0, "…", pal.muted, 40.0);
+            }
+            paint.scrollbar(body, extent, log.scroll, false, ScrollId::Log);
+            if let Some(i) = paint.view.approval_focus.take() {
+                if let Some(r) = paint.view.rect(Hit::Approve(i)) {
+                    paint.view.focus = Some(Hit::Approve(i));
+                    paint.view.ring(paint.p, &pal, Hit::Approve(i), r);
+                }
+            }
+        }
+        paint.p.restore(log_clip);
+        paint.p.restore(clip);
+        if let Some(menu) = paint.view.menu.as_mut() {
+            let from_actions = paint.view.focus == Some(Hit::Actions);
+            let menu_area = if from_actions {
+                let bottom = paint.view.input.map_or(panel.bottom(), |input| input.rect.bottom() + 7.0);
+                let height = (panel.h * 0.6).min(bottom - panel.y);
+                Rect::new(panel.x, bottom - height, panel.w, height)
+            } else { panel };
+            menu.set_high_contrast(hc);
+            menu.draw_in(paint.p, &pal, menu_area);
+        }
+        let (w, h) = cx.size();
+        ai.prompt.draw_menu(paint.p, &pal, Rect::new(0.0, 0.0, w, h));
+    }
+
+    pub(in crate::ui::window) fn ai_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
+        if !self.ai_visible() { return None; }
+        let v = &self.ai.view;
+        if v.menu.is_some() || self.ai.prompt.menu_open() { return None; }
+        if let Some(hit) = v.hit(x, y) {
+            let text = match hit {
+                Hit::Close => "Close", Hit::Settings => "Settings", Hit::Reset => "New chat",
+                Hit::Provider => "AI service and model", Hit::Effort => "Effort: how long the model may think",
+                Hit::Stop => "Stop", Hit::Send => "Send (Enter)", Hit::ClearSelection => "Don't use the highlighted passage",
+                Hit::Link(i) => v.links.get(i)?.0.as_str(),
+                _ => "",
+            };
+            if !text.is_empty() { return Some(Over { key: format!("assistant:{hit:?}"), text: text.into(), anchor: v.rect(hit)? }); }
+            if let Hit::Found(row, index) = hit {
+                let Row::Step { result, .. } = &self.ai.log.rows.get(row)?.row else { return None; };
+                let header = &result.found.get(index)?.header;
+                let from = &header["from"][0];
+                let author = from["name"].as_str().filter(|s| !s.is_empty()).or_else(|| from["email"].as_str()).unwrap_or("");
+                let date = context::short_date(header["receivedAt"].as_str().unwrap_or(""));
+                let text = [author, &date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                if !text.is_empty() { return Some(Over { key: format!("assistant:{hit:?}"), text, anchor: v.rect(hit)? }); }
+            }
+        }
+        for (key, tip) in [("context", &v.context), ("selection", &v.selection_tip)] {
+            if let Some((text, rect)) = tip.as_ref().filter(|(_, r)| r.contains(x, y)) {
+                return Some(Over { key: format!("assistant:{key}"), text: text.clone(), anchor: *rect });
+            }
+        }
+        None
+    }
+
+    pub(in crate::ui::window) fn ai_has_keyboard(&self) -> bool { self.ai_visible() && self.ai.view.focus.is_some() }
+
+    pub(in crate::ui::window) fn ai_caret(&self) -> Option<Rect> {
+        if self.ai.view.focus == Some(Hit::Prompt) { self.ai.view.caret } else { None }
+    }
+
+    pub(in crate::ui::window) fn ai_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name == TICK {
+            let active = self.ai.run.is_some() && self.ai.log.pending.is_none();
+            let copied = self.ai.view.copied.is_some_and(|(_, until)| cx.now() < until);
+            if !copied { self.ai.view.copied = None; }
+            self.ai.view.typing_visible = !self.ai.view.typing_visible;
+            self.ai_redraw(cx);
+            if self.ai_visible() && (active || copied) {
+                cx.timer_at(TICK, cx.now() + Duration::from_millis(500));
+            }
+            return true;
+        }
+        self.ai_visible() && self.ai.view.input.is_some_and(|area| self.ai.prompt.on_timer(cx, area, name).taken())
+    }
+
+    fn ai_open_menu(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit) {
+        let Some(r) = self.ai.view.rect(hit) else { return; };
+        self.ai.prompt.close_menu();
+        let items = match hit {
+            Hit::Provider => {
+                let picked = self.ai.provider();
+                self.ai.providers.iter().map(|p| {
+                    menu::Item::new(Choice::Provider(p.id.clone()), menu::escape_access(provider_label(p)))
+                        .radio(picked.as_ref().is_some_and(|s| s.id == p.id))
+                }).collect()
+            }
+            Hit::Effort => EFFORT.iter().map(|(id, label)| {
+                menu::Item::new(Choice::Effort(id), *label).radio(self.ai.settings.effort == *id)
+            }).collect(),
+            Hit::Actions => {
+                let mut items = vec![];
+                let usable = self.ai.provider().is_some() && self.ai.run.is_none();
+                for (group, actions) in prompts::actions_menu(&self.ai.settings, self.reader.guard.current().is_some()) {
+                    items.push(menu::Item::new(Choice::Heading, group).heading());
+                    for action in actions {
+                        let label = menu::escape_access(&action.label);
+                        items.push(menu::Item::new(Choice::Prompt(action), label).enabled(usable).into());
+                    }
+                }
+                items
+            }
+            _ => return,
+        };
+        if items.is_empty() { return; }
+        let above = hit == Hit::Actions;
+        let mut look = crate::ui::elevation::menu_look();
+        look.row = 27.0;
+        look.text = 12.0;
+        look.pad = 4.0;
+        let mut menu = menu::Menu::new_marked(items, r.x, if above { r.y } else { r.bottom() }, false)
+            .min_width(if above { 230.0 } else { 172.0 }).with_look(look).access_keys(false);
+        if above { menu = menu.above(); }
+        menu.step(true);
+        self.ai.view.menu = Some(menu);
+        self.ai.view.menu_press = false;
+        self.ai.view.focus = Some(hit);
+        self.ai_redraw(cx);
+    }
+
+    fn ai_menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(menu) = self.ai.view.menu.as_mut() else { return false; };
+        let mut close = false;
+        let choice = match event {
+            Event::Key(k) if k.name == Some(KeyName::Escape) => { close = true; None }
+            Event::Key(k) if k.name == Some(KeyName::Up) => { menu.step(false); None }
+            Event::Key(k) if k.name == Some(KeyName::Down) => { menu.step(true); None }
+            Event::Key(k) if !k.repeat && k.name.as_ref().is_some_and(|n| button::key(n, k.mods)) => menu.chosen(),
+            Event::PointerMove { x, y } => { menu.pointer(*x, *y); None }
+            Event::Wheel { dy, .. } => { menu.scroll_by(-dy); None }
+            Event::Press { x, y, button: Button::Left, .. } => {
+                self.ai.view.menu_press = menu.contains(*x, *y);
+                close = !self.ai.view.menu_press;
+                menu.pointer(*x, *y);
+                None
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                let pressed = std::mem::take(&mut self.ai.view.menu_press);
+                menu.pointer(*x, *y);
+                if pressed && menu.contains(*x, *y) { menu.chosen() } else { None }
+            }
+            Event::Press { .. } | Event::Focus(false) | Event::PressLost { .. } => { close = true; None }
+            Event::Text(_) | Event::Preedit(_) | Event::Key(_) | Event::Release { .. } => None,
+            _ => return false,
+        };
+        if close || choice.is_some() { self.ai.view.menu = None; }
+        match choice {
+            Some(Choice::Prompt(item)) => self.ai_quick(cx, item),
+            Some(Choice::Provider(id)) => self.ai.preferred = Some(id),
+            Some(Choice::Effort(effort)) => {
+                if self.demo { self.ai.settings.effort = effort.into(); }
+                else if let Err(error) = self.ai.settings.save_effort(effort) { self.status = format!("Could not save effort: {error}"); }
+            }
+            Some(Choice::Heading) | None => {}
+        }
+        self.ai_redraw(cx);
+        true
+    }
+
+    fn ai_quick(&mut self, cx: &mut Cx<'_, Msg>, item: MenuItem) {
+        if let Some(fill) = item.fill {
+            self.ai.prompt.set_text("");
+            self.ai.prompt.insert(&fill);
+            self.ai.view.focus = Some(Hit::Prompt);
+        } else if let Some(prompt) = item.prompt { self.ai_send_text(cx, item.label, prompt); }
+    }
+
+    fn ai_click(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit) {
+        match hit {
+            Hit::Prompt => self.ai.view.focus = Some(Hit::Prompt),
+            Hit::Transcript => {}
+            Hit::Send => self.ai_send(cx),
+            Hit::Stop => {
+                self.ai.stop();
+                self.ai.view.focus = Some(Hit::Prompt);
+            }
+            Hit::Close => self.ai_toggle(cx),
+            Hit::Reset => self.ai.new_chat(),
+            Hit::Settings => {
+                self.ai_hide(cx);
+                self.go_view(cx, RailItem::Settings);
+                if let Some(page) = self.settings_page.as_mut() { page.open_id("ai"); }
+            }
+            Hit::ClearSelection => {
+                self.ai.selection = None;
+                self.ai.view.focus = Some(Hit::Prompt);
+            }
+            Hit::Actions | Hit::Provider | Hit::Effort => self.ai_open_menu(cx, hit),
+            Hit::Chip(i) => {
+                if let Some(item) = prompts::chips(self.reader.guard.current().is_some()).get(i) {
+                    self.ai_quick(cx, MenuItem::from(item));
+                }
+            }
+            Hit::Skip(i) | Hit::Approve(i) => {
+                self.ai.log.answer(i, matches!(hit, Hit::Approve(_)));
+                self.ai.view.focus = Some(Hit::Prompt);
+                self.ai.view.approval_focus = self.ai.log.pending;
+                self.ai_wake(cx);
+            }
+            Hit::Step(i) => self.ai.log.toggle(i),
+            Hit::Found(i, n) => self.ai_open_found(cx, i, n),
+            Hit::Copy(i) => {
+                if let Some(text) = self.ai.log.copy_answer(i) { self.ai_copy(cx, hit, text.trim()); }
+            }
+            Hit::Draft(row, n, action) => self.ai_draft(cx, row, n, action),
+            Hit::Link(i) => if let Some((href, _)) = self.ai.view.links.get(i).filter(|(s, _)| safe_link(s)) {
+                crate::platform::open_url(href);
+            },
+        }
+        self.ai_redraw(cx);
+    }
+
+    fn ai_copy(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit, text: &str) {
+        if mail::copy_to_clipboard(text) {
+            self.ai.view.copied = Some((hit, cx.now() + Duration::from_millis(1500)));
+            self.ai_wake(cx);
+        }
+    }
+
+    fn ai_draft(&mut self, cx: &mut Cx<'_, Msg>, row: usize, n: usize, action: DraftAction) {
+        let Some(log::Entry { row: Row::Answer { text, reply }, .. }) = self.ai.log.rows.get(row) else { return; };
+        let Some(text) = render::draft_text(text, n) else { return; };
+        let reply = reply.clone();
+        if action == DraftAction::Copy {
+            self.ai_copy(cx, Hit::Draft(row, n, action), &text);
+            return;
+        }
+        if self.ai.view.draft_load.is_some() { return; }
+        let all = action == DraftAction::ReplyAll;
+        let result = match (action, reply) {
+            (DraftAction::New, _) => self.assistant_draft_card(cx, &text, None, false),
+            (_, Some(ReplyTarget::Open(id, message))) => self.assistant_draft_card(cx, &text, Some((&id, &message)), all),
+            (_, Some(ReplyTarget::LookedUp(id))) => {
+                let Session::Live { client, .. } = &self.session else { return; };
+                if client.account != id.account || Login::id_for(client) != id.login {
+                    return self.ai_draft_error(row, n, action, "The reply target is in another account.".into());
+                }
+                let client = client.clone();
+                let token = Arc::new(());
+                self.ai.view.draft_load = Some(token.clone());
+                std::thread::spawn(move || {
+                    let message = client.email_body(&id.id);
+                    post::hop(move |sh, cx| {
+                        if !sh.ai.view.draft_load.as_ref().is_some_and(|current| Arc::ptr_eq(current, &token)) { return; }
+                        sh.ai.view.draft_load = None;
+                        if !sh.ai_visible() || !sh.is_live(&client) { return; }
+                        let result = message.and_then(|m| sh.assistant_draft_card(cx, &text, Some((&id.id, &m)), all));
+                        if let Err(error) = result { sh.ai_draft_error(row, n, action, error); }
+                        sh.ai_redraw(cx);
+                    });
+                });
+                return;
+            }
+            _ => Err("The original message is unavailable.".into()),
+        };
+        if let Err(error) = result { self.ai_draft_error(row, n, action, error); }
+    }
+
+    fn ai_draft_error(&mut self, row: usize, n: usize, action: DraftAction, error: String) {
+        self.ai.view.draft_failure = Some((row, n, action, error));
+        self.ai.log.rows[row].page = None;
+        self.ai.log.dirty = Some(self.ai.log.dirty.map_or(row, |old| old.min(row)));
+    }
+
+    fn ai_open_found(&mut self, cx: &mut Cx<'_, Msg>, i: usize, n: usize) {
+        let Some(log::Entry { row: Row::Step { result, .. }, .. }) = self.ai.log.rows.get(i) else { return; };
+        let Some(found) = result.found.get(n) else { return; };
+        let m = &found.message;
+        let sources = self.ai_sources();
+        if let Some((user, client)) = sources.iter().find(|(_, c)| Login::id_for(c) == m.login) {
+            let shared = (client.account != m.account).then_some(m.account.as_str());
+            let row = if sources.first().is_some_and(|(active, _)| active == user) && shared.is_none() { m.id.clone() }
+                else { crate::unified::row_id(user, shared, &m.id) };
+            self.open_message_with_policy(cx, &row, false, crate::reader::ASSISTANT_AUTO_RECEIPT);
+        }
+    }
+
+    fn ai_scroll_to(&mut self, id: ScrollId, offset: f32) {
+        if id == ScrollId::Log { self.ai.log.scroll = offset; }
+        else { self.ai.view.offsets.insert(id, offset); }
+    }
+
+    fn ai_drag_bar(&mut self, bar: Scrollbar, value: f32) {
+        let offset = if bar.horizontal {
+            scroll::offset_for_hthumb(bar.track, bar.thumb.w, value, bar.extent, bar.area.w)
+        } else {
+            scroll::offset_for_thumb(bar.track, bar.thumb.h, value, bar.extent, bar.area.h)
+        };
+        self.ai_scroll_to(bar.id, offset);
+    }
+
+    fn ai_text(&self, piece: Piece) -> Option<&render::Text> {
+        let items = &self.ai.log.rows.get(piece.0)?.page.as_ref()?.items;
+        let items = if piece.1 == 0 { items } else {
+            let render::Shape::Scroll { children, .. } = &items.get(piece.1 - 1)?.shape else { return None; };
+            children
+        };
+        if let render::Shape::Text(text) = &items.get(piece.2)?.shape { Some(text) } else { None }
+    }
+
+    fn ai_select(&mut self, x: f32, y: f32, clicks: u32) {
+        let old = self.ai.view.selected;
+        let existing = old.filter(|_| clicks == 0);
+        let view = &self.ai.view;
+        let Some((piece, rect, _)) = view.text.iter().rev().find(|(piece, _, visible)| {
+            existing.map_or_else(|| visible.contains(x, y), |(key, ..)| key == *piece)
+        }).copied() else { return; };
+        let Some(text) = self.ai_text(piece) else { return; };
+        let scale = view.style.map_or(1.0, |(_, _, scale, _, _)| scale);
+        let (x, y) = ((x - rect.x) * scale, (y - rect.y) * scale);
+        let cursor = TextCursor::from_point(&text.layout, x, y).index();
+        let (a, b) = match clicks {
+            0 => (existing.map_or(cursor, |(_, a, _)| a), cursor),
+            2 => {
+                let range = Selection::word_from_point(&text.layout, x, y).text_range();
+                (range.start, range.end)
+            }
+            3 => (0, text.text.len()),
+            _ => (cursor, cursor),
+        };
+        if clicks > 0 { self.ai.view.selecting = true; }
+        self.ai.view.selected = Some((piece, a, b));
+    }
+
+    fn ai_transcript_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
+        let Some(name) = k.name.as_ref() else { return false; };
+        if *name == KeyName::Tab && !k.mods.ctrl && !k.mods.alt {
+            let v = &mut self.ai.view;
+            let mut order = v.hit_rects.iter().map(|(h, _)| *h).collect::<Vec<_>>();
+            // Header and transcript are drawn around the composer; tab in reading order.
+            order.sort_by(|a, b| {
+                let ar = v.rect(*a).unwrap_or_default();
+                let br = v.rect(*b).unwrap_or_default();
+                ar.y.total_cmp(&br.y).then_with(|| ar.x.total_cmp(&br.x))
+            });
+            let next = v.focus.and_then(|hit| order.iter().position(|h| *h == hit))
+                .and_then(|i| if k.mods.shift { i.checked_sub(1) } else { Some(i + 1) });
+            v.focus = next.and_then(|i| order.get(i)).copied().or_else(|| {
+                (v.focus == Some(Hit::Transcript)).then(|| if k.mods.shift { Hit::Close } else { Hit::Prompt })
+            });
+            return v.focus.is_some();
+        }
+        if k.mods.ctrl && matches!(name, KeyName::Char('c' | 'C')) {
+            if let Some((piece, a, b)) = self.ai.view.selected {
+                if let Some(text) = self.ai_text(piece).and_then(|text| text.text.get(a.min(b)..a.max(b))) {
+                    let _ = mail::copy_to_clipboard(text);
+                }
+                return true;
+            }
+        }
+        if !k.repeat && button::key(name, k.mods) && self.ai.view.focus.is_some_and(|hit| hit != Hit::Prompt && self.ai.view.rect(hit).is_some()) {
+            self.ai_click(cx, self.ai.view.focus.unwrap());
+            return true;
+        }
+        if self.ai.view.focus == Some(Hit::Prompt) { return false; }
+        let delta = match name {
+            KeyName::PageDown => self.ai.view.body.h * 0.9, KeyName::PageUp => -self.ai.view.body.h * 0.9,
+            KeyName::Down => 32.0, KeyName::Up => -32.0,
+            KeyName::End => f32::INFINITY, KeyName::Home => f32::NEG_INFINITY,
+            _ => return false,
+        };
+        self.ai.log.scroll_by(delta);
+        true
+    }
+
+    pub(in crate::ui::window) fn ai_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if let Event::Key(k) = event {
+            if matches!(k.name, Some(KeyName::Char('y' | 'Y'))) && k.mods.ctrl && k.mods.shift && !k.mods.alt {
+                if !k.repeat { self.ai_toggle(cx); }
+                return true;
+            }
+        }
+        if !self.ai_visible() || self.modal_open() || self.menu.is_some() || self.cal_modal()
+            || self.side.dragging() || self.list.dragging() { return false; }
+        if self.ai_menu_event(cx, event) { return true; }
+        let f = self.frame(cx);
+        let pointer = self.pointer;
+        let has_keyboard = self.ai.view.focus.is_some();
+        let command_focus = self.ai.view.focus == Some(Hit::Prompt);
+        let resizing = self.ai.view.grip.is_some();
+        let area = self.ai.view.input;
+        let is_prompt_press = matches!(event, Event::Press { x, y, .. } if area.is_some_and(|a| a.rect.contains(*x, *y)));
+        if is_prompt_press { self.ai.view.focus = Some(Hit::Prompt); }
+        if matches!(event, Event::Key(k) if k.name == Some(KeyName::F(6))) && has_keyboard {
+            self.ai.view.blur();
+            cx.set_ime_focus(None);
+            self.ai_redraw(cx);
+            return false;
+        }
+        if command_focus && !self.ai.prompt.menu_open() {
+            if let Event::Key(k) = event {
+                if k.name == Some(KeyName::Enter) {
+                    match input_enter(k.mods, self.ai.view.ime || self.ai.prompt.preedit().is_some(), k.repeat) {
+                        Enter::Send => self.ai_send(cx),
+                        Enter::Newline => { self.ai.prompt.insert("\n"); }
+                        Enter::Composing | Enter::Ignore => {}
+                    }
+                    self.ai_redraw(cx);
+                    return true;
+                }
+            }
+        }
+        if let Some(area) = area {
+            if self.ai.view.focus == Some(Hit::Prompt) {
+                match event {
+                    Event::ImeEnabled => self.ai.view.ime = true,
+                    Event::ImeDisabled | Event::Focus(false) => self.ai.view.ime = false,
+                    _ => {}
+                }
+            }
+            let took = !resizing && self.ai.prompt.on_event(cx, area, self.ai.view.focus == Some(Hit::Prompt), event).taken();
+            if took {
+                if matches!(event, Event::PointerMove { .. }) && area.rect.contains(pointer.0, pointer.1) { cx.set_cursor(Cursor::Text); }
+                self.ai_redraw(cx);
+                return true;
+            }
+        }
+        match *event {
+            Event::Press { x, y, button: Button::Left, clicks, .. } if f.assistant_grip.contains(x, y) => {
+                if clicks == 2 {
+                    self.saved.assistant_width = Some(layout::ASSISTANT_DEFAULT);
+                    self.save_layout(cx);
+                } else { self.ai.view.grip = Some(x - f.assistant.x); }
+                cx.request_redraw_all();
+            }
+            Event::PointerMove { x, .. } if resizing => {
+                let wanted = layout::assistant_width(f.assistant.right() - x + self.ai.view.grip.unwrap_or_default());
+                if self.saved.assistant_width != Some(wanted) {
+                    self.saved.assistant_width = Some(wanted);
+                    cx.request_redraw_all();
+                }
+                cx.set_cursor(Cursor::ResizeEw);
+            }
+            Event::Release { button: Button::Left, .. } | Event::PressLost { button: Button::Left } if resizing => {
+                self.ai.view.grip = None;
+                self.save_layout(cx);
+                cx.request_redraw_all();
+            }
+            Event::PointerMove { x, y } if f.assistant_grip.contains(x, y) => cx.set_cursor(Cursor::ResizeEw),
+            Event::Key(ref k) if has_keyboard => {
+                if k.name == Some(KeyName::Escape) && !k.repeat {
+                    if self.ai.log.pending.is_some() { self.ai.view.focus = Some(Hit::Prompt); }
+                    else {
+                        self.ai.view.focus = None;
+                        cx.set_ime_focus(None);
+                    }
+                } else if !self.ai_transcript_key(cx, k) {
+                    if self.ai.view.focus.is_none() { cx.set_ime_focus(None); }
+                    self.ai_redraw(cx);
+                    return self.ai.view.focus.is_some();
+                }
+            }
+            Event::Press { x, y, button: Button::Left, clicks, .. } if f.assistant.contains(x, y) => {
+                if let Some(bar) = self.ai.view.bars.iter().rev()
+                    .find(|b| self.ai.view.body.contains(x, y) && b.track.contains(x, y)).copied() {
+                    let (pointer, start, half) = if bar.horizontal { (x, bar.thumb.x, bar.thumb.w / 2.0) } else { (y, bar.thumb.y, bar.thumb.h / 2.0) };
+                    let grab = if bar.thumb.contains(x, y) { pointer - start } else { half };
+                    self.ai.view.bar_drag = Some((bar.id, grab));
+                    self.ai_drag_bar(bar, pointer - grab);
+                } else {
+                    let hit = self.ai.view.hit(x, y);
+                    self.ai.view.pressed = hit.filter(|_| clicks == 1);
+                    self.ai.view.focus = hit.or(Some(Hit::Transcript));
+                    self.ai.view.selected = None;
+                    if hit.is_none() || matches!(hit, Some(Hit::Link(_))) { self.ai_select(x, y, clicks); }
+                }
+            }
+            Event::PointerMove { x, y } if self.ai.view.bar_drag.is_some() => {
+                let (id, grab) = self.ai.view.bar_drag.unwrap();
+                if let Some(bar) = self.ai.view.bars.iter().find(|b| b.id == id).copied() {
+                    self.ai_drag_bar(bar, (if bar.horizontal { x } else { y }) - grab);
+                }
+            }
+            Event::PointerMove { x, y } if self.ai.view.selecting => {
+                self.ai_select(x, y, 0);
+                cx.set_cursor(Cursor::Text);
+            }
+            Event::PointerMove { x, y } if f.assistant.contains(x, y) => {
+                if self.hover.is_some() { self.drop_hover(cx); }
+                let cursor = if self.ai.view.hit(x, y).is_some() { Cursor::Hand }
+                    else if self.ai.view.text.iter().any(|(_, _, r)| r.contains(x, y)) { Cursor::Text }
+                    else { Cursor::Default };
+                cx.set_cursor(cursor);
+            }
+            Event::Release { x, y, button: Button::Left } if f.assistant.contains(x, y) || self.ai.view.pressed.is_some()
+                || self.ai.view.selecting || self.ai.view.bar_drag.is_some() => {
+                let at = self.ai.view.hit(x, y);
+                let selected = self.ai.view.selected.is_some_and(|(_, a, b)| a != b);
+                if let Some(hit) = self.ai.view.pressed.take().filter(|hit| Some(*hit) == at && !selected) {
+                    self.ai_click(cx, hit);
+                }
+                self.ai.view.selecting = false;
+                self.ai.view.bar_drag = None;
+            }
+            Event::Wheel { dx, dy, .. } if f.assistant.contains(pointer.0, pointer.1) => {
+                let bar = self.ai.view.bars.iter().rev().find(|b| b.id != ScrollId::Log && b.area.contains(pointer.0, pointer.1)
+                    && if b.horizontal { dx != 0.0 } else { dy != 0.0 }).copied();
+                let mut used = false;
+                if let Some(bar) = bar {
+                    let before = self.ai.view.offsets.get(&bar.id).copied().unwrap_or(0.0);
+                    let offset = (before - if bar.horizontal { dx } else { dy }).clamp(0.0, bar.max);
+                    self.ai_scroll_to(bar.id, offset);
+                    used = offset != before || bar.horizontal;
+                }
+                if !used && self.ai.view.body.contains(pointer.0, pointer.1) { self.ai.log.scroll_by(-dy); }
+            }
+            Event::Text(_) | Event::Preedit(_) if has_keyboard => {}
+            Event::Press { .. } | Event::ChildFocus(Some(_)) => {
+                if has_keyboard {
+                    self.ai.view.blur();
+                    cx.set_ime_focus(None);
+                    self.ai_redraw(cx);
+                }
+                return false;
+            }
+            Event::Focus(false) | Event::PressLost { .. } => {
+                self.ai.view.pressed = None;
+                self.ai.view.selecting = false;
+                self.ai.view.bar_drag = None;
+                return false;
+            }
+            _ => return false,
+        }
+        self.ai_redraw(cx);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_routes_send_newline_repeat_and_ime() {
+        assert_eq!(input_enter(Mods::default(), false, false), Enter::Send);
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert_eq!(input_enter(shift, false, false), Enter::Newline);
+        assert_eq!(input_enter(shift, true, false), Enter::Composing);
+        assert_eq!(input_enter(Mods::default(), true, false), Enter::Composing);
+        assert_eq!(input_enter(Mods::default(), false, true), Enter::Ignore);
+    }
+}

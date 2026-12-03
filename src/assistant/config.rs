@@ -440,6 +440,17 @@ impl Settings {
         }
     }
 
+    /// Saves the panel's live effort choice without rewriting the provider keys.
+    pub(crate) fn save_effort(&mut self, effort: &str) -> Result<(), String> {
+        let mut file = read_file()?;
+        if !file.is_object() { file = json!({}); }
+        if !file["assistant"].is_object() { file["assistant"] = self.to_value(); }
+        file["assistant"]["effort"] = json!(effort);
+        write_file(&file)?;
+        self.effort = effort.into();
+        Ok(())
+    }
+
     /// Saves the object into `settings.json` (keeping the file's other entries) and the keys into
     /// the keystore (a blank key removes its entry). Refuses to write over a `settings.json` that
     /// does not parse, so a damaged file is never replaced by one holding only this object.

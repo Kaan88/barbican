@@ -1187,7 +1187,7 @@ impl Shell {
             items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
             items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
         }
-        if !self.demo && !crate::ai::Config::load_local().hidden {
+        if self.ai_enabled() {
             items.push(Item::new(d(Cmd::Assistant), "AI assistant").hint("Ctrl+Shift+Y").sep());
         }
         let copies = self.copy_rows(&ids);
