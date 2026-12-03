@@ -345,6 +345,7 @@ pub fn search_query(sel: &str) -> Option<String> {
 pub enum BodyCmd {
     Copy,
     ReplyQuote,
+    Assistant(crate::assistant::prompts::PassageAsk),
     Search,
     SelectAll,
     OpenLink,

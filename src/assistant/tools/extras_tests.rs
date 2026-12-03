@@ -1,6 +1,6 @@
 use super::*;
 use crate::assistant::{
-    config::{Actions, Settings}, context::MessageRef, memory, tools::{self, mail::{Login, Mail}, Approve, Host},
+    config::{Actions, Settings}, memory, tools::{self, mail::{Login, Mail}, Approve, Host, Navigation, NavigationTarget},
     Cancel, ToolCall,
 };
 use crate::jmap::Client;
@@ -169,7 +169,9 @@ impl Host for Review {
         yes
     }
 
-    fn open_message(&self, target: MessageRef<'_>) -> Result<(), String> {
+    fn navigate(&self, target: &NavigationTarget) -> Result<Navigation, String> {
+        let NavigationTarget::Message(target) = target else { panic!("expected a message"); };
+        let target = target.message();
         let c = self.reader.as_ref().unwrap();
         let (body, _) = crate::msgload::fetch_for_open(c, target.id, false)?;
         let prefs = Arc::new(serde_json::Map::from_iter([("readReceiptResponse".into(), json!("always"))]));
@@ -177,7 +179,7 @@ impl Host for Review {
         assert!(crate::reader::loaded(c.clone(), &body, target.id, &prefs, true).auto_receipt.is_some());
         assert!(crate::reader::loaded(c.clone(), &body, target.id, &prefs, crate::reader::ASSISTANT_AUTO_RECEIPT).auto_receipt.is_none());
         crate::reader::detach();
-        Ok(())
+        Ok(Navigation::Opened)
     }
 }
 

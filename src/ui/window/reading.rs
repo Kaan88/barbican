@@ -187,13 +187,13 @@ impl Shell {
                 }
             }
             WebEvent::Key { name: KeyName::F(6), mods, .. } => {
-                // F6 leaves the page for the next pane
-                self.focus.key_used();
-                self.focus.next_group(mods.shift);
+                self.focus.focus(Fid::Reader);
                 self.rx.web_focus = false;
-                // a background (automation) window never moves native focus (`ui::background`)
-                if !self.background { if let Some(w) = &self.web { w.focus(false); } }
-                cx.request_redraw_all();
+                if !self.background {
+                    let web = self.body.key_card.as_deref().and_then(|id| self.card_page_web(id)).or(self.web.as_ref());
+                    if let Some(w) = web { w.focus(false); }
+                }
+                self.focus_next_pane(cx, mods.shift);
             }
             WebEvent::Key { name, mods, repeat } => {
                 let text = match &name { KeyName::Char(c) if !mods.ctrl => Some(c.to_string()), _ => None };
@@ -1195,7 +1195,7 @@ impl Shell {
             items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
             items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
         }
-        if !self.demo && !crate::ai::Config::load_local().hidden {
+        if self.ai_enabled() {
             items.push(Item::new(d(Cmd::Assistant), "AI assistant").hint("Ctrl+Shift+Y").sep());
         }
         let copies = self.copy_rows(&ids);

@@ -1,0 +1,347 @@
+use super::*;
+use ai::fake::{FakeServer, Reply};
+
+#[test]
+fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
+    let payload = format!("To: review@example.test\n\n<strong>plain & exact</strong>\n{}\n  ending  ",
+        "line after line\n".repeat(44));
+    let (event, reply) = approval_event("Send the review update", tools::Approve {
+        name: "send_message", details: Some(payload.clone()), confirm_label: Some("Send email".into()),
+        always: true, danger: true,
+    });
+    let reply = reply.unwrap();
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.view.focus = Some(Hit::Prompt);
+    panel.event(event);
+    assert_eq!(panel.view.focus, Some(Hit::Prompt));
+    let index = panel.log.pending.unwrap();
+    let mut bitmap = mdshared_text::Bitmap::new(430, 430);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let pal = mdshared_ui::theme::LIGHT;
+    let card = render::row(&mut painter, pal, index, &panel.log.rows[index].row, 356.0, 13.0, false, None);
+    use render::Shape;
+    let (viewport, extent, payload_text) = card.items.iter().find_map(|item| {
+        if let Shape::Scroll { children, extent, horizontal: false, .. } = &item.shape {
+            return children.iter().find_map(|child| {
+                if let Shape::Text(text) = &child.shape { Some((item.rect.h, *extent, &text.text)) } else { None }
+            });
+        }
+        None
+    }).unwrap();
+    assert_eq!(payload_text, &payload);
+    assert_eq!(viewport, 240.0);
+    assert!(extent > viewport);
+    assert!(card.items.iter().any(|item| matches!(&item.shape,
+        Shape::Control { hit: Hit::Approve(i), label, kind: button::Kind::Destructive, .. } if *i == index && label == "Send email")));
+    assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    panel.log.answer(index, true);
+    assert_eq!(reply.try_recv(), Ok(true));
+    let clicked = render::row(&mut painter, pal, index, &panel.log.rows[index].row, 356.0, 13.0, false, None);
+    assert!(clicked.items.iter().any(|item| matches!(&item.shape, Shape::Text(text) if text.text == "Approved")));
+    assert!(!clicked.items.iter().any(|item| matches!(&item.shape, Shape::Control { .. })));
+}
+
+#[test]
+fn stopping_skips_pending_approval_without_rewriting_it() {
+    let (event, reply) = approval_event("Delete message", tools::Approve {
+        name: "delete_messages", details: Some("The exact message".into()), confirm_label: None,
+        always: true, danger: true,
+    });
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.event(event);
+    let (next, next_reply) = approval_event("Delete another message", tools::Approve {
+        name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
+    });
+    panel.event(next);
+    assert_eq!(panel.log.pending, Some(0));
+    assert!(matches!(next_reply.as_ref().unwrap().try_recv(), Err(mpsc::TryRecvError::Empty)));
+    panel.stop();
+    assert_eq!(reply.unwrap().try_recv(), Ok(false));
+    assert_eq!(next_reply.unwrap().try_recv(), Ok(false));
+    assert!(panel.log.pending.is_none());
+    assert!(matches!(&panel.log.rows[0].row, Row::Approval { approved: Some(false), card, .. }
+        if card.details.as_deref() == Some("The exact message")));
+
+    let (event, reply) = approval_event("Create tag", tools::Approve {
+        name: "create_tag", details: None, confirm_label: None, always: false, danger: false,
+    });
+    assert!(reply.is_none());
+    panel.event(event);
+    assert!(panel.log.pending.is_none());
+    assert!(matches!(panel.log.rows[2].row, Row::Approval { automatic: true, .. }));
+}
+
+#[test]
+fn fake_provider_streams_through_the_panel_and_waits_at_a_real_tool_gate() {
+    struct TestHost(mpsc::Sender<AnswerEvent>);
+    impl tools::Host for TestHost {
+        fn approve(&self, name: &str, opts: tools::Approve<'_>, _signal: &Cancel) -> bool {
+            let (event, reply) = approval_event(name, opts);
+            self.0.send(event).unwrap();
+            reply.is_none_or(|rx| rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false))
+        }
+    }
+
+    fn stream(deltas: &[Value], reason: &str) -> Reply {
+        let mut pieces = deltas.iter().map(|delta| format!("data: {}\r\n\r\n", json!({
+            "choices": [{"index": 0, "delta": delta}]
+        })).into_bytes()).collect::<Vec<_>>();
+        pieces.push(format!("data: {}\r\n\r\ndata: [DONE]\r\n\r\n", json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]
+        })).into_bytes());
+        Reply::stream(200, pieces)
+    }
+
+    let server = FakeServer::start(vec![
+        stream(&[
+            json!({"content": "I can "}), json!({"content": "**create** the review tag."}),
+            json!({"tool_calls": [{"index": 0, "id": "tag", "type": "function", "function": {
+                "name": "create_tag", "arguments": "{\"name\":\"Project review\"}"
+            }}]}),
+        ], "tool_calls"),
+        stream(&[json!({"content": "The tag is ready."})], "stop"),
+    ]);
+    let settings = config::Settings {
+        openai_base_url: format!("{}/v1", server.base), openai_model: "demo".into(),
+        actions: config::Actions::Ask, ..Default::default()
+    };
+    let provider = config::pick_provider(&settings, None).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let store = Arc::new(tools::mail::MailStore::new(vec![], vec![]));
+    let ctx = tools::Ctx::new(&settings, Arc::new(TestHost(tx.clone())), store.clone(), Cancel::new());
+    let worker = std::thread::spawn(move || {
+        Conversation::new(settings, "Demo").send(&provider, &ctx, "Add a tag", None, "", |event| tx.send(event).unwrap()).unwrap();
+    });
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.log.push(Row::User { text: "Add a tag".into(), passage: String::new() });
+    while panel.log.pending.is_none() {
+        panel.event(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    assert!(matches!(&panel.log.rows[1].row, Row::Answer { text, .. } if text == "I can **create** the review tag."));
+    let approval = panel.log.pending.unwrap();
+    assert!(matches!(&panel.log.rows[approval].row, Row::Approval { card, .. } if card.description == "Create tag “Project review”"));
+    assert!(matches!(rx.recv_timeout(Duration::from_millis(75)), Err(mpsc::RecvTimeoutError::Timeout)));
+    assert!(Mail::tags(store.as_ref()).is_empty());
+    assert_eq!(server.requests().len(), 1);
+    panel.log.answer(approval, true);
+    loop {
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let done = matches!(event, AnswerEvent::Done);
+        panel.event(event);
+        if done { break; }
+    }
+    worker.join().unwrap();
+    assert_eq!(Mail::tags(store.as_ref())[0].label, "Project review");
+    assert_eq!(server.requests().len(), 2);
+    assert!(matches!(&panel.log.rows[3].row, Row::Step { result, expanded: false, .. } if !result.is_error));
+    assert!(matches!(&panel.log.rows[4].row, Row::Answer { text, .. } if text == "The tag is ready."));
+}
+
+#[test]
+fn answer_tags_are_restored_as_literal_text() {
+    use ai::markdown::{Block, Inline};
+    let blocks = render::blocks(r"<\/text> <\/ATTACHMENT> < \/ all-headers> <b>hello</b>");
+    let [Block::Paragraph(inlines)] = blocks.as_slice() else { panic!("expected a paragraph"); };
+    assert!(matches!(inlines.as_slice(), [Inline::Text(s)] if s == "</text> </ATTACHMENT> < / all-headers> <b>hello</b>"));
+}
+
+
+#[test]
+fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_approvals() {
+    let card = || approval_event("Delete permanently", tools::Approve {
+        name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
+    });
+    let mut panel = Panel::default();
+    for (change, cancels) in [(Panel::hide as fn(&mut Panel), true), (Panel::context_changed, false), (Panel::reset, true)] {
+        panel.open = true;
+        let run = Run::new(None, None);
+        let (cancel, approval_scope) = (run.cancel.clone(), run.approval_scope.clone());
+        panel.run = Some(run);
+        let (pending, reply) = card();
+        panel.event(pending);
+        assert!(panel.log.pending.is_some());
+        let (late, late_reply) = card();
+        change(&mut panel);
+        assert_eq!(reply.unwrap().try_recv(), Ok(false));
+        assert_eq!(cancel.is_cancelled(), cancels);
+        assert!(approval_scope.is_cancelled());
+        assert!(panel.log.pending.is_none());
+        let open = panel.open;
+        panel.event(late);
+        assert_eq!(late_reply.unwrap().try_recv(), Ok(false));
+        assert_eq!(panel.open, open);
+        if !cancels {
+            panel.event(AnswerEvent::Text("Read-only output keeps streaming".into()));
+            assert!(matches!(&panel.log.rows.last().unwrap().row, Row::Answer { text, .. } if text.contains("keeps streaming")));
+        }
+        if !open && panel.run.is_some() {
+            panel.open = true;
+            let (queued, queued_reply) = card();
+            panel.event(queued);
+            assert_eq!(queued_reply.unwrap().try_recv(), Ok(false));
+            assert!(panel.log.pending.is_none());
+        }
+    }
+}
+
+#[test]
+fn passage_from_another_card_replaces_context_and_revokes_only_the_old_approval_scope() {
+    let card = || approval_event("Send update", tools::Approve {
+        name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+    });
+    let reader = MessageId { login: "login".into(), account: "a".into(), id: "same".into() };
+    let other = MessageId { account: "b".into(), ..reader.clone() };
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.run = Some(Run::new(Some(("row-a".into(), Some(reader.clone()))), None));
+    let (event, reply) = card();
+    panel.event(event);
+    let passage = |id, row: &str, subject: &str| Passage {
+        reader_row: "row-a".into(), source_row: row.into(), subject: subject.into(),
+        text: "Highlighted words".into(), message: None, identity: Some(id),
+    };
+    panel.set_passage(passage(reader, "alternate-row-a", "Subject A"));
+    assert!(panel.accepts_approval());
+    assert_eq!(reply.as_ref().unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    panel.set_passage(passage(other.clone(), "row-b", "Subject B"));
+    assert_eq!(reply.unwrap().try_recv(), Ok(false));
+    assert_eq!(Panel::context_subject(panel.passage(Some("row-a")), panel.run.as_ref(), Some("Subject A")), Some("Subject B"));
+    assert_eq!(panel.passage(Some("row-a")).unwrap().identity.as_ref(), Some(&other));
+    assert!(panel.log.pending.is_none());
+    assert!(!panel.run.as_ref().unwrap().cancel.is_cancelled());
+    let (late, late_reply) = card();
+    panel.event(late);
+    assert_eq!(late_reply.unwrap().try_recv(), Ok(false));
+    panel.event(AnswerEvent::Text("Read-only output from A".into()));
+    assert!(matches!(&panel.log.rows.last().unwrap().row, Row::Answer { text, .. } if text == "Read-only output from A"));
+}
+
+#[test]
+fn a_reader_switch_blocks_queued_navigation_but_an_assistant_move_does_not() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.run = Some(Run::new(None, None));
+    assert!(panel.run.as_mut().unwrap().begin_navigation());
+
+    panel.context_changed();
+    let run = panel.run.as_mut().unwrap();
+    assert!(run.approval_scope.is_cancelled());
+    run.end_navigation();
+    assert!(run.begin_navigation());
+    run.end_navigation();
+
+    panel.context_changed();
+    let run = panel.run.as_mut().unwrap();
+    assert!(!run.begin_navigation());
+    assert!(!run.cancel.is_cancelled());
+}
+
+#[test]
+fn changing_lists_supersedes_navigation_even_without_a_message_context() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.run = Some(Run::new(None, None));
+
+    panel.supersede_navigation();
+    assert!(!panel.run.as_mut().unwrap().begin_navigation());
+    assert!(panel.accepts_approval());
+}
+
+#[test]
+fn navigation_away_suspends_the_old_context_until_the_account_session_ends() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    let run = Run::new(None, None);
+    let cancel = run.cancel.clone();
+    panel.run = Some(run);
+    panel.suspend();
+    assert!(!panel.open);
+    assert!(!panel.accepts_approval());
+    assert!(!panel.run.as_mut().unwrap().begin_navigation());
+    assert!(!cancel.is_cancelled());
+
+    panel.reset();
+    assert!(cancel.is_cancelled());
+    assert!(panel.run.is_none());
+    assert!(panel.log.rows.is_empty());
+}
+
+#[test]
+fn deferred_navigation_is_a_visible_control_in_the_transcript() {
+    let target = NavigationTarget::Message(MessageId { login: "l1".into(), account: "a".into(), id: "m".into() });
+    let mut result = tools::Outcome::ok("Deferred");
+    result.navigation = Some((target.clone(), "Open The original subject".into()));
+    let call = ai::ToolCall { name: "open_message".into(), id: "tool".into(), args: json!({}), invalid: false };
+    let mut panel = Panel::default();
+    panel.event(AnswerEvent::Step { call, result });
+    let row = &panel.log.rows[0].row;
+    let mut bitmap = mdshared_text::Bitmap::new(430, 330);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let page = render::row(&mut p, mdshared_ui::theme::LIGHT, 0, row, 356.0, 13.0, false, None);
+    assert!(matches!(row, Row::Step { result, expanded: false, .. } if result.navigation.as_ref().unwrap().0 == target));
+    assert!(page.items.iter().any(|i| matches!(&i.shape, render::Shape::Control { hit: Hit::Navigate(0), label, .. }
+        if label == "Open The original subject")));
+}
+
+#[test]
+fn verified_tool_target_binds_the_draft_and_supplies_its_visible_metadata() {
+    let target = |name: &str, forward| ReplyTarget {
+        message: MessageId { login: "login".into(), account: "a".into(), id: name.into() },
+        subject: format!("Subject {name}"), sender: "Verified sender".into(), account_name: "Verified account".into(), forward,
+    };
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.reply = Some(target("reader", false));
+    let call = ai::ToolCall { name: "read_message".into(), id: "read".into(),
+        args: json!({"id": {"login":"login","account":"a","id":"model-argument"}}), invalid: false };
+    let verified = target("verified", true);
+    let mut result = tools::Outcome::ok("Verified original");
+    result.draft_target = Some(verified.clone());
+    panel.event(AnswerEvent::Step { call, result });
+    panel.event(AnswerEvent::Text("~~~email\nHere is the draft.\n~~~".into()));
+    panel.reply = Some(target("new-reader", false));
+    let row = &panel.log.rows[1].row;
+    assert!(matches!(row, Row::Answer { reply: Some(t), .. } if t == &verified));
+    let mut bitmap = mdshared_text::Bitmap::new(430, 330);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let page = render::row(&mut p, mdshared_ui::theme::LIGHT, 1, row, 356.0, 13.0, false, None);
+    use render::Shape;
+    assert!(page.items.iter().any(|i| matches!(&i.shape, Shape::Text(t)
+        if t.text == "Forward to: Subject verified\nFrom: Verified sender\nAccount: Verified account")));
+    assert!(page.items.iter().any(|i| matches!(i.shape, Shape::Control { hit: Hit::Draft(1, 0, DraftAction::Forward), .. })));
+}
+
+#[test]
+fn tool_tag_restoration_includes_prefixes_in_literal_code() {
+    let escaped = r"<\/attachment_backup>";
+    let fenced = format!("~~~text\n{escaped}\n~~~");
+    assert!(matches!(render::blocks(&fenced).as_slice(), [ai::markdown::Block::Code { text, .. }]
+        if text == "</attachment_backup>"));
+}
+
+
+#[test]
+fn same_raw_id_cannot_use_the_loaded_identity_of_another_login_or_account() {
+    let client = tools::fake::store().client("a");
+    let loaded = MessageId { login: "current-login".into(), account: "a".into(), id: "same-id".into() };
+    let original = json!({"id":"same-id", "subject":"Original A", "from":[{"email":"from-a@example.test"}]});
+    let another_login = MessageId { login: "other-login".into(), ..loaded.clone() };
+    let another_account = MessageId { account: "shared".into(), ..loaded.clone() };
+    assert!(reader_draft_target(&another_login, &loaded, &original, &client).is_none());
+    assert!(reader_draft_target(&another_account, &loaded, &original, &client).is_none());
+    assert_eq!(reader_draft_target(&loaded, &loaded, &original, &client).unwrap().subject, "Original A");
+}
+
+#[test]
+fn pane_shortcut_refocuses_before_it_closes() {
+    assert_eq!(panel_shortcut(false, false), Shortcut::Open);
+    assert_eq!(panel_shortcut(true, false), Shortcut::Focus);
+    assert_eq!(panel_shortcut(true, true), Shortcut::Close);
+}

@@ -10,27 +10,37 @@
 <body>
 <div class="stage"><div class="win">
   <iframe class="reference-mail" title="Mail reader"></iframe>
-  <div class="backdrop assistant-backdrop">
-    <div class="dialog assistant-dialog">
-      <header class="assistant-head">
-        <h1 class="dlg-title">AI assistant</h1>
-        <span class="btn std assistant-reset">New chat</span><span class="btn std assistant-close">Close</span>
-      </header>
-      <div class="assistant-log">
-        <div class="assistant-row assistant-user"><strong>You</strong><p>Summarize the project update.</p></div>
-        <div class="assistant-row"><strong>Assistant</strong><p>The project review is on Thursday. Please send any notes before the meeting.</p></div>
-      </div>
-      <footer class="dlg-foot">
-        <div class="field assistant-prompt"><span class="ph">Ask the assistant</span></div>
-        <span class="btn accent assistant-send">Send</span>
-      </footer>
+  <aside class="assistant-panel" aria-label="AI assistant">
+    <header class="assistant-head">
+      <span class="assistant-icon sparkle" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M8 2l1.2 3.1 3.1 1.2-3.1 1.2L8 10.7 6.8 7.5 3.7 6.3l3.1-1.2z M12.7 10l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z"/></svg></span>
+      <span class="spacer"></span>
+      <button class="assistant-service" title="AI service and model">OpenAI-compatible <span>⌄</span></button>
+      <button class="assistant-icon" title="New chat"><svg viewBox="0 0 16 16"><path d="M2.5 6a5.8 5.8 0 1 1 0 4M2.5 2.5V6H6"/></svg></button>
+      <button class="assistant-icon" title="Settings"><svg viewBox="0 0 16 16"><path d="M6.8 2h2.4l.4 1.7 1.2.7 1.7-.5 1.2 2.1-1.2 1.2v1.5l1.2 1.2-1.2 2.1-1.7-.5-1.2.7-.4 1.8H6.8l-.4-1.8-1.2-.7-1.7.5-1.2-2.1 1.2-1.2V7.2L2.3 6l1.2-2.1 1.7.5 1.2-.7z M10 8a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"/></svg></button>
+      <button class="assistant-icon" title="Close"><svg viewBox="0 0 16 16"><path d="M3.5 3.5l9 9m0-9-9 9"/></svg></button>
+    </header>
+    <div class="assistant-context">Now about: Q3 planning: draft agenda for Thursday</div>
+    <div class="assistant-log" role="log" aria-live="polite">
+      <div class="assistant-user">Summarize the project update.</div>
+      <p class="assistant-answer">The project review is on <strong>Thursday</strong>. Please send any notes before the meeting.</p>
+      <table class="assistant-table"><thead><tr><th>Next step</th><th>When</th></tr></thead><tbody><tr><td>Share notes</td><td>Before Thursday</td></tr></tbody></table>
+      <button class="assistant-quiet">Copy</button>
     </div>
-  </div>
+    <footer class="assistant-composer">
+      <div class="assistant-box active">
+        <div class="assistant-placeholder">Ask about this message…</div>
+        <div class="assistant-foot">
+          <button class="assistant-actions" aria-expanded="false"><svg class="sparkle" viewBox="0 0 16 16"><path d="M8 2l1.2 3.1 3.1 1.2-3.1 1.2L8 10.7 6.8 7.5 3.7 6.3l3.1-1.2z M12.7 10l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z"/></svg>Actions <span>⌄</span></button>
+          <button class="assistant-icon assistant-submit" title="Send (Enter)"><svg viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg></button>
+        </div>
+      </div>
+    </footer>
+  </aside>
 </div></div>
 <script>
 const theme = location.hash === "#dark" ? "dark" : "light";
 document.documentElement.dataset.theme = theme;
-document.querySelector("iframe").src = "mail-3pane.html#" + theme;
+document.querySelector("iframe").src = "mail-3pane.html?assistant#" + theme;
 </script>
 </body>
 </html>

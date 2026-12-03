@@ -1,36 +1,86 @@
-# The M12 interim chat and its approval use the standard mdmail dialog.
+# M13 docked transcript and inline approval, in the background demo.
 mock = "mail-assistant"
 theme = "dark"
 demo = "mockups"
 steps = [
-  "open 0", "sleep 0.5", "assistant open", "assistant state ?? \"open\":true",
-  "assistant send Summarize the project update.", "sleep 0.3", "assistant state ?? \"rows\":2",
-  "click 881 177", "assistant state ?? \"open\":false",
-  "assistant open", "assistant state ?? \"rows\":0",
-  "assistant send Summarize the project update.", "sleep 0.3", "assistant state ?? \"rows\":2"
+  "assistant open", "assistant send Open the address book.", "folder a0-sent",
+  "sleep 1.0", "assistant state ?? \"navigation_links\":1",
+  "assistant send Open the address book.", "key F6", "key Ctrl+2", "assistant state ?? \"open\":false",
+  "sleep 1.0", "key Ctrl+1",
+  "assistant open", "sleep 0.3", "assistant state ?? \"navigation_links\":2", "click 1207 63",
+  "assistant state ?? \"rows\":0", "key Ctrl+Shift+Y", "assistant state ?? \"open\":false", "folder a0-inbox",
+  "open 0", "sleep 0.5", "tool more", "menu-pick AI assistant", "sleep 0.2", "assistant state ?? \"width\":380.0",
+  "down 900 500", "hover 940 500", "up 940 500", "assistant state ?? \"width\":340.0",
+  "key Ctrl+Shift+Y", "assistant state ?? \"open\":false",
+  "key Ctrl+Shift+Y", "sleep 0.2", "assistant state ?? \"width\":340.0",
+  "down 940 500", "hover 900 500", "assistant state ?? \"width\":380.0",
+  "key Ctrl+Shift+Y", "up 900 500", "assistant state ?? \"open\":false",
+  "key Ctrl+Shift+Y", "sleep 0.2", "assistant state ?? \"width\":340.0",
+  "down 940 500", "hover 900 500", "up 900 500", "assistant state ?? \"width\":380.0",
+  "hover 1100 650", "click 953 774", "assistant state ?? \"menu\":true",
+  "key Escape", "assistant state ?? \"menu\":false",
+  "click 1100 734", "type Summarize the project update.", "key Shift+Enter",
+  "assistant state ?? \"input_lines\":2", "assistant state ?? \"rows\":0",
+  "key Enter", "sleep 0.3", "assistant state ?? \"rows\":3",
+  "key Ctrl+Shift+Y", "assistant state ?? \"open\":false",
+  "key Ctrl+Shift+Y", "assistant state ?? \"rows\":3"
 ]
 
 [[probe]]
-id = "assistant.card"
-pkg = "M12"
+id = "assistant.splitter"
+pkg = "M13"
 kind = "color"
-at = [650, 415]
-token = "--popup"
-tol = 4
+at = [900, 520]
+token = "--line"
+tol = 3
 
 [[probe]]
-id = "assistant.footer"
-pkg = "M12"
+id = "assistant.header"
+pkg = "M13"
 kind = "color"
-at = [653, 638]
-token = "--dialog-footer-fill"
-tol = 4
+at = [950, 60]
+token = "--bar"
+tol = 3
 
 [[probe]]
-id = "assistant.action"
-pkg = "M12"
+id = "assistant.transcript"
+pkg = "M13"
+kind = "color"
+at = [1130, 540]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "assistant.bubble"
+pkg = "M13"
 kind = "present"
-rect = [840, 585, 921, 639]
+rect = [1030, 122, 1267, 158]
+token = "--on"
+ctol = 3
+min = 1200
+
+[[probe]]
+id = "assistant.composer"
+pkg = "M13"
+kind = "color"
+at = [1130, 743]
+token = "--field"
+tol = 3
+
+[[probe]]
+id = "assistant.send"
+pkg = "M13"
+kind = "present"
+rect = [1234, 758, 1270, 792]
 token = "--accent"
 ctol = 4
-min = 1200
+min = 360
+
+[[probe]]
+id = "assistant.table"
+pkg = "M13"
+kind = "present"
+rect = [911, 184, 1160, 270]
+token = "--line"
+ctol = 3
+min = 250
