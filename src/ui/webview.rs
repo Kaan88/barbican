@@ -315,6 +315,9 @@ mod imp {
     impl FileContent {
         fn tag(&self) -> u32 { super::file_tag(self.generation) }
         fn document(&self) -> bool { matches!(self.surface, FileSurface::Document) }
+        fn allows_navigation(&self, url: &str) -> bool {
+            if matches!(self.surface, FileSurface::Empty) { url == "about:blank" } else { url == self.url }
+        }
     }
 
     fn content(file: &FileView) -> std::sync::MutexGuard<'_, FileContent> {
@@ -548,7 +551,7 @@ mod imp {
                 .with_navigation_handler(move |url| {
                     // a card's page has its own message's switch (reported as phishing), not the open one's
                     if let Some(file) = &nav_file {
-                        return url == "about:blank" || url == content(file).url;
+                        return content(file).allows_navigation(&url);
                     }
                     let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
                     let (allow, link) = super::navigation(&url, lock.get(), off);
