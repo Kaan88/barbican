@@ -654,7 +654,7 @@ impl Shell {
             Ask::ReplaceContact { name, address } => self.open_sender_contact(&name, &address),
             Ask::Mail { ids, action, generation, card, permanent, conversations } => {
                 let ids = (generation == mail::list_generation())
-                    .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::email(id).is_some() })).flatten();
+                    .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::has_email(id) })).flatten();
                 let folder = if card { mail::CONV } else { self.open.as_deref().unwrap_or_default() };
                 let ids = ids.filter(|ids| {
                     let now: HashSet<_> = mail::role_groups(folder, ids).into_iter()

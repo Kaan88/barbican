@@ -58,11 +58,12 @@ impl MailUndo {
     /// messages leave the undo, and its count changes are not undone a second time. True while
     /// messages remain.
     pub fn drop_group(&mut self, ids: &[String], deltas: &[(String, i64, i64)]) -> bool {
-        self.pending.retain(|id| !ids.contains(id));
-        self.rows.retain(|(_, m)| !m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i)));
+        let ids: std::collections::HashSet<_> = ids.iter().map(String::as_str).collect();
+        self.pending.retain(|id| !ids.contains(id.as_str()));
+        self.rows.retain(|(_, m)| !m["id"].as_str().is_some_and(|i| ids.contains(i)));
         for (_, m) in &mut self.rows {
             if let Some(members) = m.get_mut("__threadMembers").and_then(Value::as_array_mut) {
-                members.retain(|m| !m["id"].as_str().is_some_and(|id| ids.iter().any(|failed| failed == id)));
+                members.retain(|m| !m["id"].as_str().is_some_and(|id| ids.contains(id)));
             }
         }
         self.deltas.extend(deltas.iter().map(|(b, t, u)| (b.clone(), -t, -u)));
@@ -157,9 +158,10 @@ impl Stack {
 
     pub fn completed(&mut self, seq: u64, ids: &[String], receipts: &std::collections::HashMap<String, Value>) {
         if let Some((_, _, Entry::Mail(u))) = self.items.iter_mut().find(|(s, _, _)| *s == seq) {
-            u.pending.retain(|id| !ids.contains(id));
+            let ids: std::collections::HashSet<_> = ids.iter().map(String::as_str).collect();
+            u.pending.retain(|id| !ids.contains(id.as_str()));
             for (_, message) in &mut u.rows {
-                if let Some(row) = message["id"].as_str().filter(|row| ids.iter().any(|id| id == row)) {
+                if let Some(row) = message["id"].as_str().filter(|row| ids.contains(row)) {
                     if let Some(receipt) = receipts.get(crate::unified::real_id(row)) {
                         message["__scopedRestore"] = receipt.clone();
                     }

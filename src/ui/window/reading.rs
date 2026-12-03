@@ -335,12 +335,8 @@ impl Shell {
                 return cx.request_redraw_all();
             }
             Ok((m, thread, prepared)) => {
-                self.rx.open_auto_read = thread.iter().chain(std::iter::once(m.as_ref()))
-                    .filter(|m| m["keywords"]["$seen"] != true)
-                    .filter_map(|m| m["id"].as_str().map(|raw| crate::unified::same_source(id, crate::unified::real_id(raw))))
-                    .collect();
-                self.rx.open_auto_read.sort();
-                self.rx.open_auto_read.dedup();
+                let (shown, _) = self.conv_visible(id, &thread);
+                self.rx.open_auto_read = mail::unread_open_ids(id, shown.iter().chain(std::iter::once(m.as_ref())));
                 self.show_body(cx, id, m, thread, prepared, client);
             }
             Err(_) => self.reader_closed(),
@@ -795,7 +791,8 @@ impl Shell {
             }
             if let Some(u) = undo.as_mut() {
                 let keep = u.ids();
-                u.rows = before.into_iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| keep.iter().any(|k| k == i))).collect();
+                let selected: HashSet<_> = keep.iter().map(String::as_str).collect();
+                u.rows = before.into_iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| selected.contains(i))).collect();
                 u.generation = generation;
                 // the toast counts the whole selection, not the first group
                 u.text = actions::undo_text(&u.action, &keep, keep.len());
@@ -846,8 +843,9 @@ impl Shell {
                             sh.reload_folders();
                             sh.sync_list();
                         } else {
-                            let failed: Vec<_> = group.iter().filter(|id| plan.failures.iter().any(|(real, _)| real == crate::unified::real_id(id))).cloned().collect();
-                            let changes: Vec<_> = count_changes.iter().filter(|(id, _)| failed.contains(id)).flat_map(|(_, changes)| changes.iter().cloned()).collect();
+                            let failures: HashSet<_> = plan.failures.iter().map(|(id, _)| id.as_str()).collect();
+                            let failed: Vec<_> = group.iter().filter(|id| failures.contains(crate::unified::real_id(id))).cloned().collect();
+                            let changes: Vec<_> = count_changes.iter().filter(|(id, _)| failures.contains(crate::unified::real_id(id))).flat_map(|(_, changes)| changes.iter().cloned()).collect();
                             if let Some(seq) = seq { sh.undo_failed_group(seq, &failed, &changes); }
                             actions::undo_counts(&changes);
                             mail::settle_partial(&revert, &failed);
@@ -1238,7 +1236,7 @@ impl Shell {
         // the messages the menu was opened for, as far as they are still here (the open message
         // counts): a row that went while the menu was up is not replaced by the selection
         let open = self.rx.msg.as_ref().and_then(|m| m["id"].as_str().map(String::from));
-        let live = still_here(&ids, |i| mail::email(i).is_some() || open.as_deref() == Some(i));
+        let live = still_here(&ids, |i| mail::has_email(i) || open.as_deref() == Some(i));
         let reader_id = ids.first().map(String::as_str).unwrap_or_default();
         match c {
             Cmd::Compose(k) => match live {

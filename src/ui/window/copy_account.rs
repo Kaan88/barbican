@@ -136,7 +136,7 @@ impl Shell {
     }
 
     pub(super) fn copy_messages(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, dest: copymsg::Dest) {
-        let Some(ids) = super::reading::still_here(&ids, |id| mail::email(id).is_some() || self.card_is_here(id)
+        let Some(ids) = super::reading::still_here(&ids, |id| mail::has_email(id) || self.card_is_here(id)
             || self.rx.msg.as_ref().is_some_and(|m| m["id"] == id)) else { return };
         if self.demo {
             self.status = "Demo: the selected messages would be copied; the originals stay here.".into();

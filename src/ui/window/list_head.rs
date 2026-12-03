@@ -153,7 +153,7 @@ impl Shell {
             // the demo, and the virtual lists (no one query finds them): the loaded rows
             _ => {
                 let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone())
-                    .filter(|i| mail::email(i).is_some_and(|m| m["keywords"]["$seen"] != true)).collect();
+                    .filter(|i| mail::email(i).is_some_and(|m| crate::thread_rows::unread(&m))).collect();
                 let n = ids.len();
                 // refused (a login of those rows is not connected): the reason stays on screen
                 if n > 0 && !self.act(cx, ids, "read!", true) { return; }

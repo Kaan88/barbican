@@ -125,13 +125,15 @@ pub fn run_resolved_rows(ids: &[String], action: &str, folder: &str, open: &str,
         mail::conversation_move_scope(ids)
     } else { vec![] };
     let target = mail::action_target(&action);
+    let patch_style = !permanent && !mail::replaces_mailboxes(&action) && !move_scope.is_empty();
+    let sources: std::collections::HashMap<_, _> = move_scope.iter().map(|(id, source)| (id.as_str(), source)).collect();
     let count_changes: Vec<_> = if ids.iter().any(|i| mail::foreign(i)) { vec![] } else {
         msgs.iter().filter_map(|m| {
             let id = m["id"].as_str()?;
             let mut count = m.clone();
-            if let Some((_, source)) = move_scope.iter().find(|(raw, _)| !permanent && raw == crate::unified::real_id(id)) {
+            if let Some(source) = sources.get(crate::unified::real_id(id)).filter(|_| patch_style) {
                 if let Some(boxes) = count["mailboxIds"].as_object_mut() {
-                    boxes.retain(|folder, _| folder == source || target.as_ref() == Some(folder));
+                    boxes.retain(|folder, _| folder == *source || target.as_ref() == Some(folder));
                 }
             }
             Some((id.to_string(), mail::count_deltas(&[count], &action, target.as_deref(), permanent, read_after)))

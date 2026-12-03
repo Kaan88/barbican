@@ -3,6 +3,8 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+pub const HYDRATION_LIMIT: usize = 32;
+
 pub fn key(row: &Value) -> Option<&str> {
     row["__tkey"].as_str().or_else(|| row["threadId"].as_str()).filter(|s| !s.is_empty())
 }
@@ -24,6 +26,14 @@ pub fn is_conversation(row: &Value) -> bool {
     row.get("__threadMembers").is_some()
 }
 
+/// Carry the view and hydration state when a different message becomes the row.
+pub fn transfer_view(from: &mut Value, to: &mut Value) {
+    let Some(from) = from.as_object_mut() else { return; };
+    for key in ["__threadPartial", "__conversationFilter", "__viewMailbox", "__unreadSection", "__threadMe"] {
+        if let Some(value) = from.remove(key) { to[key] = value; }
+    }
+}
+
 pub fn put_newest_first(row: &mut Value) {
     let Some(others) = row.get_mut("__threadMembers").and_then(Value::as_array_mut) else { return; };
     let Some((i, at)) = others.iter().map(timestamp).enumerate().max_by_key(|(_, at)| *at) else { return; };
@@ -32,12 +42,12 @@ pub fn put_newest_first(row: &mut Value) {
         row["__threadMembers"].as_array_mut().unwrap().push(latest);
         return;
     }
-    let me = row["__threadMe"].as_str().unwrap_or("").to_string();
     let mut old = std::mem::replace(row, latest);
     let Value::Array(mut siblings) = old.as_object_mut().unwrap().remove("__threadMembers").unwrap() else { unreachable!() };
-    old.as_object_mut().unwrap().remove("__threadMe");
+    transfer_view(&mut old, row);
+    if let Some(mailbox) = row.get("__viewMailbox") { old["__viewMailbox"] = mailbox.clone(); }
     siblings.push(old);
-    attach(row, siblings, &me);
+    row["__threadMembers"] = Value::Array(siblings);
 }
 
 pub fn timestamp(m: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
@@ -99,6 +109,19 @@ pub fn filter_mailbox(filter: &Value) -> Option<&str> {
         let id = mailboxes.next()?;
         mailboxes.all(|other| other == id).then_some(id)
     })
+}
+
+/// Mailbox part of a view filter, for choosing a real source in a virtual list.
+pub fn allows_mailbox(filter: &Value, mailbox: &str) -> bool {
+    if let Some(parts) = filter["conditions"].as_array() {
+        return match filter["operator"].as_str() {
+            Some("AND") => parts.iter().all(|p| allows_mailbox(p, mailbox)),
+            Some("OR") => parts.iter().any(|p| allows_mailbox(p, mailbox)),
+            _ => true,
+        };
+    }
+    filter["inMailbox"].as_str().is_none_or(|id| id == mailbox)
+        && !filter["inMailboxOtherThan"].as_array().is_some_and(|ids| ids.iter().any(|id| id == mailbox))
 }
 
 /// Evaluate the structural filters used in mail views. Text matching belongs to the
@@ -166,6 +189,26 @@ mod tests {
         assert!(unread(&rows[0]));
         assert!(any_keyword(&rows[0], "$flagged"));
         assert_eq!(rows[0]["keywords"]["$flagged"], false);
+    }
+
+    #[test]
+    fn changing_to_the_newest_member_keeps_the_view_and_hydration_state() {
+        let mut old = msg("old", "01", "other@example.test", "Someone", false);
+        let latest = msg("new", "02", "mine@example.test", "", true);
+        attach(&mut old, vec![latest], "mine@example.test");
+        old["__threadPartial"] = json!(true);
+        old["__conversationFilter"] = json!({"inMailbox": "inbox"});
+        old["__viewMailbox"] = json!("inbox");
+        old["__unreadSection"] = json!(true);
+        put_newest_first(&mut old);
+        assert_eq!(old["id"], "new");
+        assert_eq!(old["__threadPartial"], true);
+        assert_eq!(old["__conversationFilter"], json!({"inMailbox": "inbox"}));
+        assert_eq!(old["__viewMailbox"], "inbox");
+        assert_eq!(old["__unreadSection"], true);
+        assert_eq!(old["__threadMe"], "mine@example.test");
+        assert!(unread(&old));
+        assert_eq!(siblings(&old)[0]["id"], "old");
     }
 
     #[test]

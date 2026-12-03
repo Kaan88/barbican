@@ -1006,7 +1006,7 @@ impl Client {
     /// Fetch a bounded set of recent members. Full membership is resolved on demand
     /// before a conversation-wide action. Thread/get still supplies the full count.
     pub fn fill_conversations(&self, account: &str, filter: &Value, rows: &mut [Value], threads: &[Value], state: Option<&str>) -> R<()> {
-        const RECENT: usize = 32;
+        const RECENT: usize = crate::thread_rows::HYDRATION_LIMIT;
         let leads: std::collections::HashSet<_> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
         let mut ids = std::collections::BTreeSet::new();
         let mut partial = std::collections::HashSet::new();
