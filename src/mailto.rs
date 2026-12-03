@@ -148,11 +148,24 @@ pub fn register_default() -> Result<String, String> {
 }
 
 #[cfg(not(windows))]
-fn desktop_dir() -> Result<std::path::PathBuf, String> {
+pub(crate) fn desktop_dir() -> Result<std::path::PathBuf, String> {
     let base = std::env::var("XDG_DATA_HOME").map(std::path::PathBuf::from)
         .or_else(|_| std::env::var("HOME").map(|h| std::path::Path::new(&h).join(".local/share")))
         .map_err(|_| "No home folder.".to_string())?;
     Ok(base.join("applications"))
+}
+
+#[cfg(windows)]
+pub(crate) fn write_windows_registration(values: Vec<(String, String, String)>) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    for (key, name, data) in values {
+        let mut c = std::process::Command::new("reg");
+        c.arg("add").arg(&key);
+        if name.is_empty() { c.arg("/ve"); } else { c.args(["/v", &name]); }
+        let out = c.args(["/t", "REG_SZ", "/d", &data, "/f"]).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?;
+        if !out.status.success() { return Err(format!("Could not write {key}: {}", String::from_utf8_lossy(&out.stderr).trim())); }
+    }
+    Ok(())
 }
 
 /// Write the registration for `exe`; `interactive` also opens Windows' Default apps page.
@@ -160,14 +173,7 @@ fn write_registration(exe: &str, interactive: bool) -> Result<String, String> {
     let exe = exe.to_string();
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        for (key, name, data) in windows_plan(&exe) {
-            let mut c = std::process::Command::new("reg");
-            c.arg("add").arg(&key);
-            if name.is_empty() { c.arg("/ve"); } else { c.args(["/v", &name]); }
-            let out = c.args(["/t", "REG_SZ", "/d", &data, "/f"]).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?;
-            if !out.status.success() { return Err(format!("Could not write {key}: {}", String::from_utf8_lossy(&out.stderr).trim())); }
-        }
+        write_windows_registration(windows_plan(&exe))?;
         // Windows asks the user to confirm the default themselves
         if interactive { crate::oauth::open_browser("ms-settings:defaultapps?registeredAppUser=mdmail"); }
         Ok("mdmail is registered for mailto: links. Choose it as the email app in the Windows settings that just opened.".into())

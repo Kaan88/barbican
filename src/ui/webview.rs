@@ -89,8 +89,9 @@ pub enum WebEvent {
     /// A right-click (or Shift+F10, the Menu key) in the message: what is under it, validated
     /// (`body_menu::parse`).
     Body(crate::ui::body_menu::Hit),
-    /// Text from the app-created Copy code button of show `n`.
-    CopyCode(u64, String),
+    /// Text from the app-created Copy code button of show `n`, how much of it was scrolled off
+    /// screen, and why the page refused it (empty: it did not).
+    CopyCode(u64, String, usize, String),
     /// A conversation card's page (`MailWeb::create_card`) measured show `n`: its height (CSS px)
     /// and whether it is wider than its view.
     Height(u64, f32, bool),
@@ -105,6 +106,7 @@ pub enum LinkAct {
     Browser(String),
     /// Opens the composer with this mailto: link.
     Compose(String),
+    Calendar(String),
     /// Nothing (the message's links are off, or the scheme is not one we follow).
     Refuse,
 }
@@ -118,6 +120,7 @@ pub fn link_action(url: &str, links_off: bool) -> LinkAct {
     let l = u.to_ascii_lowercase();
     if l.starts_with("http://") || l.starts_with("https://") { return LinkAct::Browser(u.to_string()); }
     if crate::mailto::parse(u).is_some() { return LinkAct::Compose(u.to_string()); }
+    if crate::protocol_links::feed(u).is_some() { return LinkAct::Calendar(u.into()); }
     LinkAct::Refuse
 }
 
@@ -158,8 +161,12 @@ pub fn page_key(spec: &str) -> Option<WebEvent> {
 
 fn page_code(json: &str) -> Option<WebEvent> {
     if json.len() > 1024 * 1024 { return None; }
-    let (seq, text): (u64, String) = serde_json::from_str(json).ok()?;
-    (seq > 0 && !text.is_empty() && text.len() <= 512 * 1024).then_some(WebEvent::CopyCode(seq, text))
+    let v: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    let seq = v.first()?.as_u64()?;
+    let text = v.get(1)?.as_str()?.to_string();
+    let off = v.get(2).and_then(|o| o.as_u64()).unwrap_or(0) as usize;
+    let why: String = v.get(3).and_then(|w| w.as_str()).unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
+    (seq > 0 && (!text.is_empty() || !why.is_empty()) && text.len() <= 512 * 1024).then_some(WebEvent::CopyCode(seq, text, off, why))
 }
 
 /// A key WebView2 raised as an accelerator (virtual key `vk`, the modifiers held): the window's
@@ -315,6 +322,9 @@ mod imp {
     impl FileContent {
         fn tag(&self) -> u32 { super::file_tag(self.generation) }
         fn document(&self) -> bool { matches!(self.surface, FileSurface::Document) }
+        fn allows_navigation(&self, url: &str) -> bool {
+            if matches!(self.surface, FileSurface::Empty) { url == "about:blank" } else { url == self.url }
+        }
     }
 
     fn content(file: &FileView) -> std::sync::MutexGuard<'_, FileContent> {
@@ -548,7 +558,7 @@ mod imp {
                 .with_navigation_handler(move |url| {
                     // a card's page has its own message's switch (reported as phishing), not the open one's
                     if let Some(file) = &nav_file {
-                        return url == "about:blank" || url == content(file).url;
+                        return content(file).allows_navigation(&url);
                     }
                     let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
                     let (allow, link) = super::navigation(&url, lock.get(), off);

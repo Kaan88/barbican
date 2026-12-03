@@ -38,7 +38,7 @@ pub enum Pick {
     /// An entry of the message body's menu (`window/body_ctx.rs`).
     Body(crate::ui::body_menu::BodyCmd),
     /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
-    Edit(mdshared_ui::textfield::ContextAction),
+    Edit(mdshared_ui::textarea::MenuAction),
     /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
     Admin(u8),
 }
@@ -51,7 +51,6 @@ pub enum Cmd {
     CopyAccount,
     CopyFolders(crate::copymsg::Place),
     CopyTo(crate::copymsg::Dest),
-    CopyLoading(u64),
     Tag,
     /// The tag flyout's "Create tag" and "Manage tags": the settings page that holds the tags.
     ManageTags,
@@ -90,6 +89,12 @@ pub enum Purpose { Cover, Shot }
 /// The reader's U5 state in the window.
 #[derive(Default)]
 pub struct Rx {
+    /// The list row the shown message (`msg`) was shown for: its page's reports and menus are of
+    /// that row only (`body_ctx::page_is_open`).
+    pub shown_row: Option<String>,
+    /// Undo entries the last Ctrl+Z refused (a login not connected) and when: a second Ctrl+Z
+    /// moments later skips them to the next one (`undoing::undo_pick`).
+    pub undo_skip: (Vec<u64>, Option<std::time::Instant>),
     /// The open message as fetched.
     pub msg: Option<Arc<Value>>,
     /// The page's show number, and the one on screen.
@@ -123,7 +128,6 @@ pub struct Rx {
     pub menu_for: Vec<String>,
     pub pressed_row: Option<String>,
     pub reader_fixture: bool,
-    pub copy_anchor: (f32, f32),
     pub place: Option<Place>,
     /// The picker's row under the pointer.
     pub hover_pick: Option<usize>,
@@ -173,7 +177,8 @@ impl Shell {
                 self.focus.key_used();
                 self.focus.next_group(mods.shift);
                 self.rx.web_focus = false;
-                if let Some(w) = &self.web { w.focus(false); }
+                // a background (automation) window never moves native focus (`ui::background`)
+                if !self.background { if let Some(w) = &self.web { w.focus(false); } }
                 cx.request_redraw_all();
             }
             WebEvent::Key { name, mods, repeat } => {
@@ -183,9 +188,9 @@ impl Shell {
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
             WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
-            WebEvent::CopyCode(n, text) => {
+            WebEvent::CopyCode(n, text, off, why) => {
                 if n == self.rx.seq && n == self.rx.revealed && self.reader.html && !self.rx.covered && self.reader.is_ready() {
-                    self.copy_code_block(cx, &text);
+                    self.copy_code_block(cx, &text, off, &why);
                 }
             }
             // a conversation's page passes the wheel on: the pane scrolls
@@ -228,9 +233,9 @@ impl Shell {
             LinkAct::Browser(u) => { self.rx.links.push(format!("browser {u}")); crate::oauth::open_browser(&u); }
             LinkAct::Compose(u) => {
                 self.rx.links.push(format!("compose {u}"));
-                let m = crate::mailto::parse(&u).unwrap_or_default();
-                self.compose_new(cx, &m.to.join(", "), &m.cc.join(", "), &m.bcc.join(", "), &m.subject, &m.body);
+                self.choose_protocol(cx, u);
             }
+            LinkAct::Calendar(u) => self.choose_protocol(cx, u),
             LinkAct::Refuse => {
                 self.rx.links.push(format!("refused {url}"));
                 if off { self.status = "The links of this message are turned off.".into(); }
@@ -255,6 +260,7 @@ impl Shell {
         crate::set_current(None, None);
         crate::reader::detach();
         self.rx.msg = None;
+        self.rx.shown_row = None;
         self.rx.closed.clear();
         self.risky_close();
         if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); }
@@ -345,6 +351,12 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// Whether a mark on list row `id` can be sent: the account on screen's own row, or another
+    /// account's whose login is connected here (the write goes through it, `write_client`).
+    pub(super) fn can_write_row(&self, id: &str) -> bool {
+        self.demo || !mail::foreign(id) || self.row_client(id).is_some()
+    }
+
     /// Whether list row `id` is a message of the active login's own account.
     pub(super) fn draft_is_ours(&self, id: &str) -> bool {
         match crate::unified::parse_row(id) {
@@ -367,6 +379,7 @@ impl Shell {
         let has_html = prepared.html.is_some();
         crate::set_current(Some(crate::current_for(prepared, allow, links_off)), Some((m.clone(), atts)));
         self.rx.msg = Some(m.clone());
+        self.rx.shown_row = Some(id.to_string());
         self.rx.closed.clear();
         self.risky_close();
         // a line about the message before (a refused link, an action) goes with it; the note that
@@ -400,7 +413,9 @@ impl Shell {
             let c = client.clone();
             let id = m["id"].as_str().unwrap_or("").to_string();
             crate::mdn::mark_sent(&id);
-            std::thread::spawn(move || { if crate::mdn::send(&c, &m, true).is_err() { crate::mdn::unmark_sent(&id); } });
+            // only the active login's own messages ("Always send" is its setting): its client is
+            // both the sender and the message's account
+            std::thread::spawn(move || { if crate::mdn::send(&c, &c, &m, true).is_err() { crate::mdn::unmark_sent(&id); } });
         }
     }
 
@@ -494,13 +509,13 @@ impl Shell {
             ("unsub", "cancel") => step(Banner::Unsubscribe, Step::Idle),
             ("unsub", "dismiss") => crate::reader::hide_unsubscribe(),
             ("unsub", "confirm") => self.unsubscribe(cx, &id),
-            ("mdn", "send") => self.on_server(&id, Banner::Receipt, "Read receipt sent.", |c, m| crate::mdn::send(c, m, false)),
+            ("mdn", "send") => self.on_server(&id, Banner::Receipt, "Read receipt sent.", |login, owner, m| crate::mdn::send(login, owner, m, false)),
             ("mdn", "ignore") => crate::reader::ignore_receipt(),
             ("invite", st @ ("accepted" | "tentative" | "declined")) => {
                 let st = st.to_string();
                 let input = crate::reader::invite_answer_input();
                 let said = format!("You answered: {label}.");
-                self.on_server(&id, Banner::Invite, &said, move |c, _| {
+                self.on_server(&id, Banner::Invite, &said, move |c, _, _| {
                     let (ev, mine) = input.ok_or("The invitation is not read yet.")?;
                     crate::invite::answer(c, &ev, &mine, &st).map(|_| ())
                 });
@@ -515,7 +530,7 @@ impl Shell {
             }
             ("invite", "confirm-remove") => {
                 let input = crate::reader::invite_change_input();
-                self.on_server(&id, Banner::Invite, "Removed from your calendar.", move |c, _| {
+                self.on_server(&id, Banner::Invite, "Removed from your calendar.", move |c, _, _| {
                     let (ev, sender, _) = input.ok_or("The cancellation is not read yet.")?;
                     crate::invite::remove_cancelled(c, &ev, sender.as_deref()).map(|_| ())
                 });
@@ -524,7 +539,7 @@ impl Shell {
             // the stored event read again, changed, and the attendees told by the server
             ("invite", "apply") => {
                 let input = crate::reader::invite_change_input();
-                self.on_server(&id, Banner::Invite, "Proposed changes applied.", move |c, _| {
+                self.on_server(&id, Banner::Invite, "Proposed changes applied.", move |c, _, _| {
                     let (ev, sender, mine) = input.ok_or("The proposal is not read yet.")?;
                     let zone = iana_time_zone::get_timezone().unwrap_or_default();
                     crate::invite::apply_proposal(c, &ev, sender.as_deref(), &mine, &zone).map(|_| ())
@@ -544,21 +559,31 @@ impl Shell {
 
     /// A banner action that writes to the server: busy, then done or failed (the demo says what
     /// it would have done and sends nothing).
-    fn on_server(&mut self, id: &str, b: Banner, done: &str, work: impl FnOnce(&jmap::Client, &Value) -> Result<(), String> + Send + 'static) {
-        let Session::Live { client, .. } = &self.session else {
+    /// `work` gets the open message's own login (what sends: a receipt, an unsubscribe mail, an
+    /// invitation's answer from that login's own calendar) and the client of the account the
+    /// message is in (that login scoped to a shared account; what a flag on the message goes
+    /// through). Never the account on screen for another login's message: a receipt for it would
+    /// go out from this login and flag the message here with the same id. When that login is not
+    /// connected, nothing is sent and the banner says why.
+    fn on_server(&mut self, id: &str, b: Banner, done: &str, work: impl FnOnce(&jmap::Client, &jmap::Client, &Value) -> Result<(), String> + Send + 'static) {
+        let Session::Live { .. } = &self.session else {
             crate::reader::set_banner_step(id, b, Step::Done(format!("{done} (Demo: nothing was sent.)")));
             // a finished unsubscribe is said as a toast: its banner is gone
             if matches!(b, Banner::Unsubscribe) { self.status = format!("{done} (Demo: nothing was sent.)"); }
             self.rx.last.push_str(" (demo)");
             return;
         };
-        // an invitation is answered, removed or applied as the login it came to (a unified row
-        // of another signed-in login is that login's), not the one on screen
-        let c = match b { Banner::Invite => crate::reader::open_client().1.unwrap_or_else(|| client.clone()), _ => client.clone() };
-        let (m, id, done) = (crate::reader::open_message(), id.to_string(), done.to_string());
+        let (Some(login), Some(owner)) = (self.reader_login_client(), self.reader_client()) else {
+            let who = mail::owner(id).unwrap_or_else(|| "That account".into());
+            crate::reader::set_banner_step(id, b, Step::Failed(format!("{who} is not connected right now, so nothing was sent.")));
+            return;
+        };
+        let (mut m, id, done) = (crate::reader::open_message(), id.to_string(), done.to_string());
+        // the message carries its list row's id: what a receipt is remembered by (its account)
+        m["id"] = json!(id);
         crate::reader::set_banner_step(&id, b, Step::Busy);
         std::thread::spawn(move || {
-            let res = work(&c, &m);
+            let res = work(&login, &owner, &m);
             post::hop(move |sh, cx| {
                 let ok = res.is_ok();
                 if ok && matches!(b, Banner::Unsubscribe) { sh.status = done.clone(); }
@@ -584,13 +609,13 @@ impl Shell {
         use crate::reader::UnsubHow;
         let done = format!("Unsubscribed from {}.", self.unsub_list());
         match crate::reader::unsub_how() {
-            Some(UnsubHow::Post(url)) => self.on_server(id, Banner::Unsubscribe, &done, move |_, _| crate::reader::one_click_post(&url)),
+            Some(UnsubHow::Post(url)) => self.on_server(id, Banner::Unsubscribe, &done, move |_, _, _| crate::reader::one_click_post(&url)),
             Some(UnsubHow::Browser(url)) => {
                 self.follow_link(cx, &url);
                 crate::reader::set_banner_step(id, Banner::Unsubscribe, Step::Done(done.clone()));
                 self.status = "The unsubscribe page was opened in the browser.".into();
             }
-            Some(UnsubHow::Mail { to, subject, body }) => self.on_server(id, Banner::Unsubscribe, &done, move |c, m| crate::reader::send_unsubscribe(c, m, to, subject, body)),
+            Some(UnsubHow::Mail { to, subject, body }) => self.on_server(id, Banner::Unsubscribe, &done, move |login, _, m| crate::reader::send_unsubscribe(login, m, to, subject, body)),
             Some(UnsubHow::Invalid(e)) => { crate::reader::set_banner_step(id, Banner::Unsubscribe, Step::Failed(e)); }
             None => {}
         }
@@ -641,13 +666,14 @@ impl Shell {
     }
 
     /// Runs a mail action on `ids`: locally at once (list, counts, reader), then on the server.
-    pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) {
-        self.act_with_confirm(cx, ids, action, false);
+    /// True once it was done locally (false: refused, the status says why, or asked first).
+    pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) -> bool {
+        self.act_with_confirm(cx, ids, action, false)
     }
 
-    pub(super) fn act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool) {
+    pub(super) fn act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool) -> bool {
         let folder = self.open.clone().unwrap_or_default();
-        self.act_in(cx, ids, action, &folder, confirmed);
+        self.act_in(cx, ids, action, &folder, confirmed)
     }
 
     /// [`Self::act`] from `folder`'s role: a conversation card's acts from `mail::CONV` (each
@@ -655,25 +681,33 @@ impl Shell {
     /// Returns true once the action was applied locally, rather than waiting for a confirmation.
     pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool) -> bool {
         if ids.is_empty() { return false; }
-        // a unified-inbox row of another signed-in login: the write goes through the active
-        // login, where its bare id is some other message of this account. Refused, never sent.
-        if let Session::Live { user, .. } = &self.session {
-            if super::reader_actions::other_login_rows(&ids, user) {
-                self.status = super::reader_actions::OTHER_LOGIN.into();
+        // every account's rows are written through their own login, to their own account, in that
+        // account's write lane (`write_client`; a unified row's bare id is some other message in
+        // any other account). A login that is not connected here, or a move to a folder of
+        // another account: refused before anything changes, never sent.
+        let asked = action.to_string();
+        let action = match self.write_plan(&ids, action) {
+            Ok(a) => a,
+            Err(why) => {
+                self.status = why;
                 cx.request_redraw_all();
                 return false;
             }
-        }
+        };
+        let action = action.as_str();
         let folder = folder.to_string();
         // a view over several mailboxes (Starred): each group of messages acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in
-        // Spam is Not spam)
+        // Spam is Not spam); each of those groups goes out account by account
         let open = self.reader.guard.current().unwrap_or("").to_string();
-        let groups = mail::role_groups(&folder, &ids);
+        let groups: Vec<(String, Vec<String>)> = mail::role_groups(&folder, &ids).into_iter()
+            .flat_map(|(role, g)| super::reader_actions::by_source(&g).into_iter().map(move |(_, g)| (role.clone(), g)))
+            .collect();
         let permanent: Vec<_> = groups.iter().filter(|(role, _)| action == "delete" && mail::delete_destroys(role))
             .flat_map(|(_, ids)| ids.iter().cloned()).collect();
         if !confirmed && (!permanent.is_empty() || mail::ordinary_action_asks(action, ids.len())) {
-            self.ask_open(super::folder_menu::Ask::Mail { ids, action: action.into(), generation: mail::list_generation(), card: folder == mail::CONV, permanent });
+            // the action as asked: the answer comes back through here and is checked again
+            self.ask_open(super::folder_menu::Ask::Mail { ids, action: asked, generation: mail::list_generation(), card: folder == mail::CONV, permanent });
             cx.request_redraw_all();
             return false;
         }
@@ -699,6 +733,8 @@ impl Shell {
                 let keep = u.ids();
                 u.rows = before.into_iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| keep.iter().any(|k| k == i))).collect();
                 u.generation = generation;
+                // the toast counts the whole selection, not the first group
+                u.text = actions::undo_text(&u.action, &keep, keep.len());
             }
             // one undo (and one toast) for the whole selection
             let seq = self.record_undo(undo);
@@ -716,33 +752,48 @@ impl Shell {
 
     /// An action done locally: the list and reader follow, then the server is told. `seq`: its
     /// entry on the undo stack, forgotten when the write fails (the rows are back already).
-    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str, seq: Option<u64>) {
+    /// True when the write was sent (queued); false: nothing went out, the rows are back and the
+    /// status says why.
+    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str, seq: Option<u64>) -> bool {
         self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
         self.after_local(cx, &p.plan, open);
-        if let Session::Live { client, .. } = &self.session {
-            // in order after the account's earlier writes (`writeq`): quick toggles reach the
-            // server as they were made
-            let (c, deltas, revert, group) = (client.clone(), p.deltas, p.revert, ids.to_vec());
-            crate::writeq::mail(crate::writeq::global(), client, p.plan, false, move |plan, res| {
-                post::hop(move |sh, cx| {
-                    if !sh.is_live(&c) { return; }
-                    match res {
-                        Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
-                        Err(e) => {
-                            if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
-                            sh.write_failed(cx, &deltas, &revert, &e);
-                            sh.status = format!("Could not {}: {e}", plan.action);
-                            sh.rx.last = format!("{} failed: {e}", plan.action);
-                        }
-                    }
-                    cx.request_redraw_all();
-                });
-            });
-        } else {
+        let Session::Live { client, user } = &self.session else {
             // nothing goes to a server: the change is final
             mail::settle(&p.revert, true);
+            cx.request_redraw_all();
+            return true;
+        };
+        let (session, user) = (client.clone(), user.clone());
+        // the rows' own login and account (`queue_mail` through `owner_of`, checked before the
+        // change was made), in that account's lane after its earlier writes: quick toggles reach
+        // the server as they were made, and a mark-read on opening goes first
+        let (c, deltas, revert, group) = (session.clone(), p.deltas.clone(), p.revert.clone(), ids.to_vec());
+        let queued = super::reader_actions::queue_mail(crate::writeq::global(), &session, &user, ids, p.plan, super::reader_actions::pool_login, move |plan, res| {
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                match res {
+                    Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
+                    Err(e) => {
+                        if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
+                        sh.write_failed(cx, &deltas, &revert, &e);
+                        // a selection split by account: which account's part failed
+                        sh.status = format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group));
+                        sh.rx.last = format!("{} failed: {e}", plan.action);
+                    }
+                }
+                cx.request_redraw_all();
+            });
+        });
+        if let Err(e) = queued {
+            // a login gone since the change was checked: the rows go back, nothing is sent
+            if let Some(seq) = seq { self.undo_failed_group(seq, ids, &p.deltas); }
+            self.write_failed(cx, &p.deltas, &p.revert, &e);
+            self.status = e;
+            cx.request_redraw_all();
+            return false;
         }
         cx.request_redraw_all();
+        true
     }
 
     pub(super) fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan, open: &str) {
@@ -780,13 +831,8 @@ impl Shell {
             (_, Some(i)) => mail::email(i),
             _ => None,
         };
-        let Some(m) = m else { self.status = "Open a message to answer it.".into(); return };
-        let login = match &self.session {
-            Session::Live { user, .. } => user.clone(),
-            _ => self.accounts.get(self.active).map(|a| a.email.clone()).unwrap_or_default(),
-        };
-        let _ = login;
-        self.compose_answer(cx, kind, &m);
+        let (Some(m), Some(id)) = (m, id) else { self.status = "Open a message to answer it.".into(); return };
+        self.compose_answer(cx, kind, &id, &m);
     }
 
     /// A toolbar button.
@@ -797,6 +843,8 @@ impl Shell {
         let cur: Vec<String> = self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default();
         let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
         match t {
+            Tool::Reply => self.compose(cx, Kind::primary_reply(), false),
+            Tool::ReplyAll => self.compose(cx, Kind::alternate_reply(), false),
             Tool::Move => self.open_picker(cx, false),
             Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.tag_menu(cx, false, (r.x, r.bottom())); }
             Tool::More => { let r = self.reader.tool_rect(Tool::More).unwrap_or_default(); self.more_menu(cx, (r.right(), r.bottom())); }
@@ -902,7 +950,8 @@ impl Shell {
         if mark_sep { mark = mark.sep(); }
         items.push(mark.into());
         items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S").into());
-        if one && self.draft_is_ours(&ids[0]) {
+        // Pin is a mark like the others: offered wherever the row's own account can be written
+        if one && self.can_write_row(&ids[0]) {
             let (key, label) = if first["keywords"]["$pinned"] == true { ("unpin", "Unpin") } else { ("pin", "Pin") };
             items.push(Item::new(d(Cmd::Mail(key.into())), label).icon(mdshared_ui::glyph::PIN).into());
         }
@@ -920,8 +969,7 @@ impl Shell {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
-        // Copy to account opens the accounts beside it (their folders load, and open as a menu of
-        // their own, once one is chosen)
+        // Each account opens a third level when its folders arrive.
         let copies = self.copy_rows(ids);
         let copy_row = items.len();
         if !copies.is_empty() {
@@ -930,8 +978,9 @@ impl Shell {
         let tags = self.tag_rows(ids);
         Some(items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == tag_row { tags.iter().cloned().map(MarkedNode::new).collect() }
-                else if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
-            MarkedNode::submenu(it, kids)
+                else if i == copy_row { copies.clone() } else { vec![] };
+            let node = MarkedNode::submenu(it, kids);
+            if i == tag_row { node.with_filter("Tag as…") } else { node }
         }).collect())
     }
 
@@ -943,7 +992,7 @@ impl Shell {
             Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG),
             Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep(),
         ];
-        if let Some(id) = ids.first().filter(|id| self.draft_is_ours(id)) {
+        if let Some(id) = ids.first().filter(|id| self.can_write_row(id)) {
             let pinned = mail::email(id).is_some_and(|m| m["keywords"]["$pinned"] == true);
             items.push(Item::new(d(Cmd::Mail(if pinned { "unpin" } else { "pin" }.into())),
                 if pinned { "Unpin" } else { "Pin" }).icon(mdshared_ui::glyph::PIN));
@@ -986,13 +1035,14 @@ impl Shell {
         let tags = self.tag_rows(&ids);
         let nodes: Vec<MarkedNode<Pick>> = items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == 1 { tags.iter().cloned().map(MarkedNode::new).collect() }
-                else if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
-            MarkedNode::submenu(it, kids)
+                else if i == copy_row { copies.clone() } else { vec![] };
+            let node = MarkedNode::submenu(it, kids);
+            if i == 1 { node.with_filter("Tag as…") } else { node }
         }).collect();
         // the menu hangs from the button, kept on screen (right-aligned at the window's edge)
         self.rx.menu_for = ids;
         let anchor = self.reader.tool_rect(Tool::More).unwrap_or(Rect::new(at.0 - 1.0, at.1 - 1.0, 1.0, 1.0));
-        self.menu = Some(WinMenu::tree_around(nodes, anchor, 220.0, cx.high_contrast()));
+        self.menu = Some(WinMenu::tree_right(nodes, anchor, 220.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
 
@@ -1009,10 +1059,8 @@ impl Shell {
         self.mail_menu(cx, (r.x, r.bottom()), ids, items);
     }
 
-    /// The tags as the mockup's flyout has them (kit mail-tag): a tick row per tag that keeps the
-    /// menu open (several tags in one visit), its colour dot (the toolkit's
-    /// `Lead::Dot` in the icon column, K-mail) and number key, then "Create tag" and "Manage tags". Checked where the
-    /// first message has the tag (Bulwark's "Tag as...", numbered).
+    /// The Tag flyout has a text filter, a tick and colour dot per tag, and Create and Manage
+    /// actions. A tick keeps the list open for the next tag.
     pub(super) fn tag_menu(&mut self, cx: &mut Cx<'_, Msg>, from_list: bool, at: (f32, f32)) {
         let ids = self.targets(from_list);
         self.tag_menu_ids(cx, ids, from_list, at);
@@ -1025,25 +1073,24 @@ impl Shell {
         if items.len() <= 2 { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
         // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
         let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0);
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0)
+            .with_filter("Tag as…").with_filter_undo();
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
         self.menu = Some(m.into());
         cx.request_redraw_all();
     }
 
-    /// The tag flyout's rows for `ids`: a tick row per tag that keeps the menu open, its colour dot
-    /// and number key, checked where the first message has the tag; then Create tag and Manage
+    /// The tag flyout's rows: a tick row and colour dot per tag, checked where the first
+    /// message has the tag. A tick keeps the menu open. Then Create tag and Manage
     /// tags. The tag button's menu and the message menu's Tag submenu alike.
     pub(super) fn tag_rows(&self, ids: &[String]) -> Vec<MarkedItem<Pick>> {
         // the list's copy, or the open message when it is that one (not in the list's copy)
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref());
-        let mut items: Vec<MarkedItem<Pick>> = crate::tags::defs().into_iter().enumerate().map(|(i, t)| {
+        let mut items: Vec<MarkedItem<Pick>> = crate::tags::defs().into_iter().map(|t| {
             let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
-            let mut it = Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label));
-            if i < 9 { it = it.hint((i + 1).to_string()); }
-            it.multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
+            Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
         }).collect();
         items.push(Item::new(Pick::Do(Cmd::ManageTags), "Create tag").icon(icons::PLUS).sep().into());
         items.push(Item::new(Pick::Do(Cmd::ManageTags), "Manage tags").icon(icons::EDIT).into());
@@ -1066,20 +1113,6 @@ impl Shell {
         self.rx.menu_for = ids;
         self.sync_tag_rows();
         cx.request_redraw_all();
-    }
-
-    /// The number key `n` (1 is the first tag) toggles that tag while the flyout is open (or the
-    /// Tag submenu, by the keys or the pointer resting on Tag): its tick says which way. False
-    /// when the open menu has no such tag row.
-    pub(super) fn tag_toggle_at(&mut self, cx: &mut Cx<'_, Msg>, n: usize) -> bool {
-        let ids = self.rx.menu_for.clone();
-        let Some(m) = self.menu.as_mut() else { return false };
-        let Some(act) = m.deepest_mut().items.get(n).and_then(tag_press) else { return false };
-        self.act(cx, ids.clone(), &act);
-        self.rx.menu_for = ids;
-        self.sync_tag_rows();
-        cx.request_redraw_all();
-        true
     }
 
     /// The tag rows of the open menu, at every level, as the messages it acts on have them now:
@@ -1108,12 +1141,10 @@ impl Shell {
                 self.search.field_mut().set_text(&format!("from:{}", &a["find-from:".len()..]));
                 self.run_search(cx, true);
             }
-            Cmd::Mail(a) => self.act(cx, ids, &a),
+            Cmd::Mail(a) => { self.act(cx, ids, &a); }
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
-            Cmd::CopyAccount => self.copy_account_menu(cx, ids),
-            Cmd::CopyFolders(place) => self.copy_folder_menu(cx, ids, place),
+            Cmd::CopyAccount | Cmd::CopyFolders(_) => {}
             Cmd::CopyTo(dest) => self.copy_messages(cx, ids, dest),
-            Cmd::CopyLoading(_) => {}
             Cmd::ManageTags => {
                 self.open_settings();
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
@@ -1155,12 +1186,46 @@ impl Shell {
 
     pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
         if ids.is_empty() { return; }
-        let rows: Vec<(String, String, i32, &'static str)> = mail::folder_rows().iter().map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect();
-        let current = self.open.clone().unwrap_or_default();
+        // the folders of the messages' own account: another account's rows (a unified row of
+        // another login or a shared account) move only among that account's folders
+        let groups = super::reader_actions::by_source(&ids);
+        if groups.len() > 1 {
+            self.status = "These messages are in different accounts. Move them one account at a time.".into();
+            return cx.request_redraw_all();
+        }
+        let source = groups.into_iter().next().map(|g| g.0).unwrap_or_default();
+        let (rows, current): (Vec<(String, String, i32, &'static str)>, String) = if source.is_empty() {
+            (mail::folder_rows().iter().map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect(), self.open.clone().unwrap_or_default())
+        } else {
+            if let Err(why) = self.write_client(&ids) { self.status = why; return cx.request_redraw_all(); }
+            let Some(list) = crate::unified::row_boxes(&ids[0]) else { return self.picker_after_folders(cx, ids) };
+            (mail::source_folder_rows(&list).into_iter().map(|(id, name, depth, icon)| (id, name, depth, folder_icon(icon))).collect(), String::new())
+        };
         self.rx.hover_pick = None;
         self.fm.moving_folder = None;
-        self.rx.picker = Some(Picker::new(&rows, &current, ids));
+        let mut p = Picker::new(&rows, &current, ids);
+        p.source = source;
+        self.rx.picker = Some(p);
         cx.request_redraw_all();
+    }
+
+    /// Another account's folders were not read in this run: they are read through the rows' own
+    /// client, then the picker opens with them.
+    fn picker_after_folders(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
+        let (Ok(c), Some(key), Session::Live { client, .. }) = (self.write_client(&ids), crate::unified::row_source_key(&ids[0]), &self.session) else { return };
+        let session = client.clone();
+        self.status = "Reading that account's folders\u{2026}".into();
+        cx.request_redraw_all();
+        std::thread::spawn(move || {
+            let res = crate::unified::mailboxes_of(&c, &c.account);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&session) { return; }
+                match res {
+                    Ok(list) => { crate::unified::remember_boxes(&key, list); sh.status.clear(); sh.open_picker_for(cx, ids); }
+                    Err(e) => { sh.status = format!("Could not read that account's folders: {e}"); cx.request_redraw_all(); }
+                }
+            });
+        });
     }
 
     /// The picker's choice: the messages move there.
@@ -1173,7 +1238,8 @@ impl Shell {
             if let Some(to) = p.chosen().cloned() { self.move_folder(cx, &id, &to); }
             return cx.request_redraw_all();
         }
-        if let Some(to) = p.chosen().cloned() { self.act(cx, p.ids, &format!("move:{to}")); }
+        // a folder of the account the picker was built for (`act_in` checks it is the rows')
+        if let Some(to) = p.chosen().cloned() { let a = super::reader_actions::move_in(&p.source, &to); self.act(cx, p.ids, &a); }
         cx.request_redraw_all();
     }
 
@@ -1199,13 +1265,26 @@ impl Shell {
         Some(PickerGeo { panel, list, rows, cancel, ok, field })
     }
 
+    fn picker_field(&self, g: &PickerGeo, scale: f32) -> mdshared_ui::textfield::FieldArea {
+        let text = Rect::new(g.field.x + 32.0, g.field.y, g.field.w - 44.0, g.field.h);
+        let hit = mdshared_ui::textfield::FieldHit { area: text, face: Face::Ui, size: self.m.text, scale };
+        mdshared_ui::textfield::FieldArea::new(g.field, hit)
+    }
+
+    pub(super) fn picker_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        let Some(g) = self.picker_geo(cx) else { return false };
+        let area = self.picker_field(&g, cx.scale());
+        let Some(p) = self.rx.picker.as_mut() else { return false };
+        p.filter_input.on_timer(cx, &mut p.filter, area, name).taken()
+    }
+
     fn draw_picker(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
         let Some(g) = self.picker_geo(cx) else { return };
-        let Some(pk) = self.rx.picker.as_ref() else { return };
+        let area = self.picker_field(&g, p.scale);
+        let Some(pk) = self.rx.picker.as_mut() else { return };
         let pal = self.col.pal;
         let m = self.m;
         let (w, h) = cx.size();
-        let _ = (w, h);
         crate::ui::elevation::mid(p, g.panel, 8.0, pal.dark);
         p.frame(g.panel, 8.0, pal.popup, pal.popup_line);
         let n = pk.ids.len();
@@ -1220,10 +1299,8 @@ impl Shell {
         p.frame(g.field, 6.0, pal.field, pal.accent);
         p.fill(Rect::new(g.field.x + 4.0, g.field.bottom() - 2.0, g.field.w - 8.0, 2.0), pal.accent);
         p.icon(icons::SEARCH, 14.0, g.field.x + 16.0, g.field.cy(), pal.muted);
-        let tx = g.field.x + 32.0;
-        if pk.filter.is_empty() { p.text(Face::Ui, m.text, tx, g.field.cy(), "Find a folder", pal.faint, g.field.w - 44.0); }
-        let fw = if pk.filter.is_empty() { 0.0 } else { p.text(Face::Ui, m.text, tx, g.field.cy(), &pk.filter, pal.text, g.field.w - 44.0) };
-        p.fill(Rect::new(tx + fw + 1.0, g.field.y + 7.0, 1.0, 14.0), pal.text);
+        let colors = mdshared_ui::textfield::FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text };
+        pk.filter.draw(p, area.text().area, Face::Ui, m.text, &colors, "Find a folder", true, crate::ui::caret::on(true, g.field));
         let clip = p.clip(g.list);
         let sel = pk.chosen().and(pk.outline.selected_index());
         for (i, r) in &g.rows {
@@ -1233,7 +1310,7 @@ impl Shell {
                 p.rbox(Rect::new(r.x + 1.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, pal.accent);
             } else if self.rx.hover_pick == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.hover); }
             let (name, icon) = pk.names.get(&row.id).cloned().unwrap_or_default();
-            let flat = !pk.filter.trim().is_empty();
+            let flat = !pk.filter.text().trim().is_empty();
             let x = r.x + 10.0 + if flat { 0.0 } else { row.depth as f32 * m.indent };
             // a folder with folders in it has its chevron (a click on it folds)
             if row.has_children && !flat { p.icon(if row.expanded { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, x + 6.0, r.cy(), pal.muted); }
@@ -1244,6 +1321,7 @@ impl Shell {
         for (r, label, kind) in [(g.cancel, "Cancel", button::Kind::Secondary), (g.ok, "Move", button::Kind::Primary)] {
             button::draw(p, &pal, r, label, kind, button::Look { hovered: r.contains(self.pointer.0, self.pointer.1), disabled: label == "Move" && sel.is_none(), ..Default::default() });
         }
+        pk.filter_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
     }
 
     // ---------------- the composer placeholder ----------------
@@ -1373,17 +1451,38 @@ impl Shell {
             cx.request_redraw_all();
             return true;
         }
-        if self.rx.picker.is_none() { return false; }
         let Some(g) = self.picker_geo(cx) else { return false };
+        let area = self.picker_field(&g, cx.scale());
+        if let Some(p) = self.rx.picker.as_mut() {
+            let field_event = match event {
+                Event::Key(k) => match k.name {
+                    Some(KeyName::Enter | KeyName::Escape | KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown) => false,
+                    Some(KeyName::Left | KeyName::Right | KeyName::Home | KeyName::End) => !p.filter.is_empty() || k.mods.shift,
+                    _ => true,
+                },
+                _ => true,
+            };
+            if p.filter_input.menu_open() || field_event {
+                let out = p.filter_input.on_event(cx, &mut p.filter, area, true, event);
+                if out == FieldOutcome::Edited { p.refilter(); }
+                if out.taken() { return true; }
+            }
+            if let Event::PointerMove { x, y } = *event {
+                cx.set_cursor(if g.field.contains(x, y) { Cursor::Text } else { Cursor::Default });
+            }
+        }
         match event {
             Event::PointerMove { x, y } => {
                 self.rx.hover_pick = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)).map(|(i, _)| *i);
             }
-            Event::Press { x, y, clicks, .. } => {
+            Event::Press { x, y, button: Button::Right, .. } if !g.panel.contains(*x, *y) => {
+                self.rx.picker = None;
+            }
+            Event::Press { x, y, clicks, button: Button::Left } => {
                 if !g.panel.contains(*x, *y) || g.cancel.contains(*x, *y) { self.rx.picker = None; }
                 else if g.ok.contains(*x, *y) { self.picker_move(cx); }
                 else if let Some((i, r)) = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)) {
-                    let id = self.rx.picker.as_ref().and_then(|p| p.outline.visible().get(*i).map(|r| (r.id.clone(), r.has_children, r.depth, p.filter.trim().is_empty())));
+                    let id = self.rx.picker.as_ref().and_then(|p| p.outline.visible().get(*i).map(|r| (r.id.clone(), r.has_children, r.depth, p.filter.text().trim().is_empty())));
                     if let (Some(p), Some((id, kids, depth, tree))) = (self.rx.picker.as_mut(), id) {
                         let chev = r.x + 10.0 + depth as f32 * self.m.indent;
                         if kids && tree && *x < chev + 14.0 { p.outline.toggle(&id); } else { p.outline.select(&id); }
@@ -1399,11 +1498,7 @@ impl Shell {
             }
             Event::Key(k) => match &k.name {
                 Some(KeyName::Escape) => self.rx.picker = None,
-                Some(KeyName::Enter) => self.picker_move(cx),
-                Some(KeyName::Backspace) => { if let Some(p) = self.rx.picker.as_mut() { p.filter.pop(); p.refilter(); } }
-                Some(KeyName::Char(_) | KeyName::Space) if !k.mods.ctrl && k.text.as_deref().is_some_and(|t| !t.chars().any(char::is_control)) => {
-                    if let (Some(p), Some(t)) = (self.rx.picker.as_mut(), k.text.as_deref()) { p.filter.push_str(t); p.refilter(); }
-                }
+                Some(KeyName::Enter) if !k.repeat => self.picker_move(cx),
                 Some(n) => {
                     let key = match n {
                         KeyName::Up => outline::Key::Up, KeyName::Down => outline::Key::Down, KeyName::Home => outline::Key::Home, KeyName::End => outline::Key::End,
@@ -1422,7 +1517,7 @@ impl Shell {
                 }
                 None => {}
             },
-            Event::Release { .. } | Event::Text(_) => {}
+            Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Preedit(_) => {}
             _ => return false,
         }
         cx.request_redraw_all();
@@ -1745,7 +1840,7 @@ impl Shell {
             "last": self.rx.last,
             "risky": self.rx.risky.as_ref().map(|q| json!({"name": q.name, "age_ms": cx.now().saturating_duration_since(q.at).as_millis() as u64})),
             "draft": self.rx.draft.as_ref().map(|d| json!({"kind": d.kind, "to": d.to, "cc": d.cc, "bcc": d.bcc, "subject": d.subject, "of": d.of})),
-            "picker": self.rx.picker.as_ref().map(|p| json!({"ids": p.ids, "chosen": p.chosen(), "rows": p.outline.visible().iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
+            "picker": self.rx.picker.as_ref().map(|p| json!({"ids": p.ids, "chosen": p.chosen(), "source": p.source, "names": p.outline.visible().iter().map(|r| p.names.get(&r.id).map(|n| n.0.clone()).unwrap_or_default()).collect::<Vec<_>>(), "rows": p.outline.visible().iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
             "menu": self.menu.as_ref().map(|m| m.root().items.iter().map(|i| i.label.replace('&', "")).collect::<Vec<_>>()),
             "links": self.rx.links,
             "folder_counts": counts,
@@ -1780,8 +1875,14 @@ impl Shell {
                 self.act(cx, ids, action);
                 format!("ok {}", self.rx.last)
             }
-            "tool" => {
-                let t = match rest { "reply" => Tool::Reply, "reply-all" => Tool::ReplyAll, "forward" => Tool::Forward, "archive" => Tool::Archive, "delete" => Tool::Delete,
+            "tool" | "reader-tool" if matches!(rest, "reply" | "reply-all") => {
+                let kind = if rest == "reply-all" { Kind::ReplyAll } else { Kind::Reply };
+                self.compose(cx, kind, false);
+                format!("ok {}", self.rx.last)
+            }
+            "quick-reply" => { self.quick_reply(cx); "ok".into() }
+            "tool" | "reader-tool" => {
+                let t = match rest { "primary-reply" => Tool::Reply, "alternate-reply" => Tool::ReplyAll, "forward" => Tool::Forward, "archive" => Tool::Archive, "delete" => Tool::Delete,
                     "spam" => Tool::Spam, "move" => Tool::Move, "tag" => Tool::Tag, "unread" => Tool::Unread, "star" => Tool::Star, "more" => Tool::More, _ => return Some("usage: tool reply|reply-all|forward|archive|delete|spam|move|tag|unread|star|more".into()) };
                 self.reader_tool(cx, t);
                 format!("ok {}", self.rx.last)
@@ -1808,24 +1909,24 @@ impl Shell {
                 let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
                 match m.pick_label(rest, std::time::Instant::now()) {
                     Some(Some(p)) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) }
-                    Some(None) => "ok submenu".into(),
+                    Some(None) => { cx.request_redraw_all(); "ok submenu".into() },
                     None => format!("no item {rest}"),
                 }
             }
             "menu-pick" => {
                 let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
                 let want = rest.trim().to_lowercase();
-                let i = rest.trim().parse::<usize>().ok().or_else(|| m.items.iter().position(|it| it.label.replace('&', "").to_lowercase().starts_with(&want)));
+                let available = |i: usize| m.is_shown(i) && m.items[i].enabled;
+                let i = rest.trim().parse::<usize>().ok().filter(|&i| available(i)).or_else(|| {
+                    m.items.iter().enumerate().position(|(i, it)| available(i) && it.label.replace('&', "").to_lowercase().starts_with(&want))
+                });
                 let Some(i) = i else { return Some(format!("no item {rest}")) };
-                let r = m.row_rect(i);
-                m.pointer(r.cx(), r.cy());
-                // not laid out where the pointer went: the keyboard's way down to it
-                if m.chosen() != m.items.get(i).map(|it| it.id.clone()) {
-                    m.pointer(-1.0, -1.0);
-                    for _ in 0..=i { m.step(true); }
-                }
-                match m.chosen() {
-                    Some(p) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) }
+                m.hover = Some(i);
+                match m.activate() {
+                    Some((p, keep)) => {
+                        if keep { self.menu_keep(cx, p); } else { self.menu_chose(cx, p); }
+                        format!("ok {}", self.rx.last)
+                    }
                     None => "that item cannot be chosen".into(),
                 }
             }
@@ -1938,12 +2039,6 @@ fn tag_of(id: &Pick) -> Option<String> {
 /// Whether the message `m` has tag `tag` (its `$label:` keyword).
 fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| m["keywords"][format!("$label:{tag}").as_str()].as_bool() == Some(true)) }
 
-/// What a press on a tag row does, by its tick: untag a ticked tag, tag an unticked one.
-fn tag_press(it: &Item<Pick>) -> Option<String> {
-    let tag = tag_of(&it.id)?;
-    Some(format!("{}:{tag}", if it.checked { "untag" } else { "tag" }))
-}
-
 /// Brings the tag rows of `lv` to what the messages have (`has(tag)`): the tick, and the id the
 /// next press runs.
 fn tick_tag_rows(lv: &mut Menu<Pick>, has: &dyn Fn(&str) -> bool) {
@@ -1959,8 +2054,7 @@ fn tick_tag_rows(lv: &mut Menu<Pick>, has: &dyn Fn(&str) -> bool) {
 mod tag_row_tests {
     use super::*;
 
-    /// A tick row says which way a press goes, and the rows follow the messages: a Tag submenu
-    /// made again shows the tags as they are now, and the number key after it acts by the tick.
+    /// A rebuilt Tag submenu reflects the tags on its message and the next toggle for each.
     #[test]
     fn tag_rows_follow_the_messages_and_a_press_goes_by_the_tick() {
         let row = |t: &str, on: bool| Item::new(Pick::Do(Cmd::Mail(format!("{}:{t}", if on { "untag" } else { "tag" }))), t.to_string());
@@ -1968,12 +2062,9 @@ mod tag_row_tests {
         // fresh from the tree (nothing ticked) while the message has "work": synced
         tick_tag_rows(&mut m, &|t: &str| t == "work");
         assert!(m.items[0].checked && !m.items[1].checked);
-        assert_eq!(tag_press(&m.items[0]).as_deref(), Some("untag:work"));
-        assert_eq!(tag_press(&m.items[1]).as_deref(), Some("tag:home"));
-        assert_eq!(tag_press(&m.items[2]), None, "not a tag row");
-        // a press turned the tick over (the menu does) without the id following: the tick decides
-        m.items[1].checked = true;
-        assert_eq!(tag_press(&m.items[1]).as_deref(), Some("untag:home"));
+        assert_eq!(m.items[0].id, Pick::Do(Cmd::Mail("untag:work".into())));
+        assert_eq!(m.items[1].id, Pick::Do(Cmd::Mail("tag:home".into())));
+        assert_eq!(tag_of(&m.items[2].id), None, "not a tag row");
         // both tagged now: the rows say so
         tick_tag_rows(&mut m, &|_: &str| true);
         assert!(m.items[0].checked && m.items[1].checked);

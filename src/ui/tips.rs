@@ -15,7 +15,7 @@ use crate::shortcuts;
 use crate::ui::layout::RailItem;
 use crate::ui::reader_pane::Tool;
 use mdshared_ui::gfx::{Painter, Rect};
-use mdshared_ui::overlay::{Bubble, ShortcutTip};
+use mdshared_ui::overlay::{Bubble, ShortcutTip, Side};
 use std::time::Duration;
 
 /// How long the pointer rests on a control before its tip shows (a little under Windows' 500 ms:
@@ -110,8 +110,11 @@ pub fn keyed(label: &str, cmd: Cmd) -> String { text(label, cmd.key()) }
 
 /// The reader toolbar's tip for `t` (`starred`: the open message is starred, `junk`: it is in Spam).
 pub fn reader_tool(t: Tool, starred: bool, junk: bool) -> String {
+    use super::actions::Kind;
+    let reply_cmd = |kind| if kind == Kind::ReplyAll { Cmd::ReplyAll } else { Cmd::Reply };
     let cmd = match t {
-        Tool::Reply => Some(Cmd::Reply), Tool::ReplyAll => Some(Cmd::ReplyAll), Tool::Forward => Some(Cmd::Forward),
+        Tool::Reply => Some(reply_cmd(Kind::primary_reply())), Tool::ReplyAll => Some(reply_cmd(Kind::alternate_reply())),
+        Tool::Forward => Some(Cmd::Forward),
         Tool::Archive => Some(Cmd::Archive), Tool::Delete => Some(Cmd::Delete), Tool::Spam => Some(Cmd::Spam),
         Tool::Move => Some(Cmd::Move), Tool::Tag => Some(Cmd::Tag), Tool::Unread => Some(Cmd::Unread), Tool::Star => Some(Cmd::Star),
         Tool::Back | Tool::Newer | Tool::Older | Tool::More => None,
@@ -162,18 +165,14 @@ pub const BESIDE: &str = "side:";
 /// window: the toolkit's tooltip with a greyed shortcut (`Bubble::tip_shortcut`: its card, shadow,
 /// 12 px text, the key muted after a 12 px gap, under the control or above it when there is no
 /// room, 8 px inside the window). A `BESIDE` key puts the same tip beside its control, centred on
-/// it (the toolkit places a tip under or above only): it is laid out again on an anchor that
-/// lands it there, so the card and the text are still the toolkit's.
+/// it, with the toolkit keeping the tip within the window.
 pub fn tip(p: &mut Painter, key: &str, text: &str, anchor: Rect, win_w: f32, win_h: f32) -> ShortcutTip {
     let (label, sc) = split(text);
-    let t = Bubble::tip_shortcut(p, label, sc.unwrap_or(""), anchor, win_w, win_h);
-    if !key.starts_with(BESIDE) || t.rect().w == 0.0 { return t; }
-    let r = t.rect();
-    let x = (anchor.right() + 6.0).min(win_w - r.w - 8.0).max(8.0).round();
-    let y = (anchor.cy() - r.h / 2.0).clamp(4.0, (win_h - r.h - 4.0).max(4.0)).round();
-    // the toolkit centres the tip on the anchor's middle, 6 px under its bottom
-    let beside = Rect::new(x + r.w / 2.0 - 0.5, y - 7.0, 1.0, 1.0);
-    Bubble::tip_shortcut(p, label, sc.unwrap_or(""), beside, win_w, win_h)
+    if key.starts_with(BESIDE) {
+        Bubble::tip_shortcut_beside(p, label, sc.unwrap_or(""), anchor, win_w, win_h, Side::Right, 6.0)
+    } else {
+        Bubble::tip_shortcut(p, label, sc.unwrap_or(""), anchor, win_w, win_h)
+    }
 }
 
 fn split(text: &str) -> (&str, Option<&str>) {

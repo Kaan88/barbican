@@ -46,6 +46,8 @@ pub struct Entry {
     pub priority: i8,
     /// When it was written (Unix ms).
     pub at: i64,
+    /// The answered message's attachments could not be copied in (`Composer::missing`): why.
+    pub missing: Option<String>,
 }
 
 impl Entry {
@@ -59,11 +61,14 @@ impl Entry {
             attachments: o.attachments.iter().map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size)).collect(),
             draft_id: o.replaces_draft.clone(), priority: o.priority,
             at: chrono::Utc::now().timestamp_millis(),
+            missing: None,
         }
     }
 
     /// The same entry naming identity `id`.
     pub fn with_from_id(mut self, id: &str) -> Entry { self.from_id = id.to_string(); self }
+
+    pub fn with_missing(mut self, why: Option<String>) -> Entry { self.missing = why; self }
 
     pub fn attachments(&self) -> Vec<Attachment> {
         self.attachments.iter().map(|(b, n, m, s)| Attachment { blob_id: b.clone(), name: n.clone(), mime: m.clone(), size: *s }).collect()
@@ -90,7 +95,7 @@ impl Entry {
             "to": self.to, "cc": self.cc, "bcc": self.bcc, "subject": self.subject, "text": self.text,
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
-            "draftId": self.draft_id, "priority": self.priority, "at": self.at,
+            "draftId": self.draft_id, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
         })
     }
 
@@ -113,6 +118,7 @@ impl Entry {
             draft_id: v["draftId"].as_str().map(String::from),
             priority: v["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8,
             at: v["at"].as_i64().unwrap_or(0),
+            missing: v["missingAttachments"].as_str().map(String::from),
         })
     }
 }
@@ -209,6 +215,19 @@ mod tests {
         assert_eq!(o.attachments.len(), 1);
         assert_eq!(o.attachments[0].blob_id, "b1");
         assert_eq!(o.from_override, Some(("Robin".to_string(), "r@x.org".to_string())));
+    }
+
+    /// v31-xacct: a reply whose answered message's attachments were not copied in keeps that
+    /// mark in the recovered draft (its Send still asks); an old file without it reads as none.
+    #[test]
+    fn a_missing_attachments_mark_survives_recovery() {
+        let p = tmp("missing");
+        let e = sample("one", "robin@example.com").with_missing(Some("plan.pdf: no answer".into()));
+        put_at(&p, e.clone());
+        assert_eq!(read_at(&p)[0].missing.as_deref(), Some("plan.pdf: no answer"));
+        let p2 = tmp("missing-old");
+        put_at(&p2, sample("two", "a@x"));
+        assert_eq!(read_at(&p2)[0].missing, None);
     }
 
     #[test]

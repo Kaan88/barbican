@@ -4,10 +4,21 @@ demo = "mockups"
 steps = ["settings open", "settings tab rules", "sleep 0.6", "settings rows ?? No active script"]
 
 [[probe]]
-id = "2.7.inline-tiles"
+id = "2.7.no-rules-tile"
 pkg = "2.7"
 kind = "present"
-rect = [310, 124, 358, 440]
+rect = [311, 350, 350, 391]
+on_mock = { rect = [311, 174, 350, 216] }
 token = "--pane"
 ctol = 2
-min = 1250
+min = 600
+
+[[probe]]
+id = "2.7.no-script-tile"
+pkg = "2.7"
+kind = "present"
+rect = [311, 524, 350, 565]
+on_mock = { rect = [311, 218, 350, 260] }
+token = "--pane"
+ctol = 2
+min = 600

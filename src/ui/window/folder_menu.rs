@@ -59,8 +59,9 @@ pub enum Ask {
     Files(Vec<(String, bool)>),
     Draft(u64),
     Recovered(Vec<String>),
-    SettingsDelete { key: String, title: String, body: &'static str, epoch: u64 },
+    SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
     SettingsReset,
+    OpenLink(String),
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
     Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<String> },
@@ -544,6 +545,14 @@ impl Shell {
             Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
+            Ask::OpenLink(url) => {
+                let body = if let Some(mail) = crate::mailto::parse(url) {
+                    mail.to.first().map_or_else(|| "Open a new draft in the current account.".into(), |to| format!("Open a new draft addressed to {to}."))
+                } else if let Some(file) = crate::protocol_links::calendar_file(url) {
+                    format!("Review events in {} before importing.", file.file_name().unwrap_or_default().to_string_lossy())
+                } else { "Review a calendar subscription in the current account.".into() };
+                ("Open this link?".into(), body, "Open")
+            }
             Ask::FolderRole { label, .. } => ("Change folder role?".into(), label.clone(), "Change role"),
             Ask::AfterFolderExport { ids, action, .. } => (
                 if *action == "archive" { format!("Archive {} exported messages?", ids.len()) }
@@ -620,8 +629,9 @@ impl Shell {
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
-            Ask::SettingsDelete { key, epoch, .. } => self.settings_delete(cx, &key, epoch),
+            Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
             Ask::SettingsReset => self.settings_reset(cx),
+            Ask::OpenLink(url) => self.open_protocol(cx, &url),
             Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
             Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),
             Ask::Phish { ids, address, .. } => self.report_phishing(cx, ids, &address),
@@ -639,7 +649,7 @@ impl Shell {
                 });
                 match ids {
                     Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
-                    Some(ids) => self.act_with_confirm(cx, ids, &action, true),
+                    Some(ids) => { self.act_with_confirm(cx, ids, &action, true); }
                     None => self.status = "The list changed. Check the selection and try again.".into(),
                 }
             }
@@ -908,9 +918,17 @@ impl Shell {
 
     /// Mail dropped on a sidebar row: moved or tagged as the menus do (the undo toast follows).
     fn drop_mail(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, target: MailDrop) {
+        // the sidebar holds the folders of the account on screen: another account's messages (a
+        // unified row of another login or a shared account) are not moved there (Copy to account
+        // copies them); a tag is a keyword and goes to each message's own account
+        if matches!(target, MailDrop::Folder(_)) && ids.iter().any(|i| mail::foreign(i)) {
+            self.status = super::reader_actions::OTHER_ACCOUNT_FOLDER.into();
+            self.rx.last = "drop refused: another account".into();
+            return;
+        }
         let msgs: Vec<Value> = ids.iter().filter_map(|i| mail::email(i)).collect();
         match mdnd::mail_drop_action(&target, &msgs) {
-            Some((action, ids)) => self.act(cx, ids, &action),
+            Some((action, ids)) => { self.act(cx, ids, &action); }
             None => {
                 if let MailDrop::Folder(f) = &target { self.status = format!("Already in {}", self.tree.label(&Key::Folder(f.clone()))); }
             }
@@ -921,7 +939,8 @@ impl Shell {
     pub(super) fn drop_lit(&self, key: &Key) -> bool {
         if self.fm.reorder.target().is_some_and(|t| t.zone == "inside" && matches!(key, Key::Folder(id) if *id == t.id)) { return true; }
         match (self.fm.drag.target(), key) {
-            (Some(MailDrop::Folder(f)), Key::Folder(k)) => f == k,
+            // another account's messages are not dropped into this account's folders: none lights
+            (Some(MailDrop::Folder(f)), Key::Folder(k)) => f == k && !self.fm.drag.source().is_some_and(|ids| ids.iter().any(|i| mail::foreign(i))),
             (Some(MailDrop::Tag(t)), Key::Tag(k)) => t == k,
             _ => false,
         }

@@ -405,7 +405,13 @@ pub enum Tool { Back, Reply, ReplyAll, Forward, Archive, Delete, Spam, Move, Tag
 impl Tool {
     fn icon(self) -> &'static str {
         match self {
-            Tool::Back => icons::BACK, Tool::Reply => icons::REPLY, Tool::ReplyAll => icons::REPLY_ALL, Tool::Forward => icons::FWD,
+            Tool::Back => icons::BACK,
+            Tool::Reply | Tool::ReplyAll => {
+                use super::actions::Kind;
+                let reply = if self == Tool::Reply { Kind::primary_reply() } else { Kind::alternate_reply() };
+                if reply == Kind::ReplyAll { icons::REPLY_ALL } else { icons::REPLY }
+            }
+            Tool::Forward => icons::FWD,
             Tool::Archive => icons::ARCHIVE, Tool::Delete => icons::DELETE, Tool::Spam => icons::SPAM, Tool::Move => icons::MOVE_TO,
             Tool::Tag => icons::TAG, Tool::Unread => icons::UNREAD, Tool::Star => icons::STAR, Tool::Newer => icons::UP,
             Tool::Older => icons::DOWN, Tool::More => icons::MORE,
@@ -414,7 +420,7 @@ impl Tool {
 
     pub fn label(self) -> &'static str {
         match self {
-            Tool::Back => "Back", Tool::Reply => "Reply", Tool::ReplyAll => "Reply all", Tool::Forward => "Forward", Tool::Archive => "Archive",
+            Tool::Back => "Back", Tool::Reply => super::actions::Kind::primary_reply().label(), Tool::ReplyAll => super::actions::Kind::alternate_reply().label(), Tool::Forward => "Forward", Tool::Archive => "Archive",
             Tool::Delete => "Delete", Tool::Spam => "Report spam", Tool::Move => "Move", Tool::Tag => "Tag", Tool::Unread => "Mark as unread",
             Tool::Star => "Star", Tool::Newer => "Newer", Tool::Older => "Older", Tool::More => "More actions",
         }
@@ -429,7 +435,7 @@ impl Tool {
         match self {
             Tool::Back => Some("Back"),
             _ if !labelled => None,
-            Tool::Reply => Some("Reply"), Tool::ReplyAll => Some("Reply all"), Tool::Forward => Some("Forward"), Tool::Archive => Some("Archive"),
+            Tool::Reply | Tool::ReplyAll => Some(self.label()), Tool::Forward => Some("Forward"), Tool::Archive => Some("Archive"),
             Tool::Delete => Some("Delete"), Tool::Spam => Some("Spam"), Tool::Move => Some("Move"), Tool::Tag => Some("Tag"),
             Tool::Unread => Some("Unread"), Tool::Star => Some("Star"),
             Tool::Newer | Tool::Older | Tool::More => None,

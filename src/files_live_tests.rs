@@ -152,7 +152,7 @@ fn live_large_eml() {
     let shown = std::thread::scope(|threads| threads.spawn(|| {
         preview::load_preview(&client, &acc, &blob, "message/rfc822", preview::Kind::Eml)
     }).join().expect("preview worker returned"));
-    assert!(matches!(shown, preview::Shown::Doc { page, .. }
-        if page.contains("Preview body.") && page.len() <= 2 * preview::TEXT_SHOW_BYTES));
+    assert!(matches!(shown, preview::Shown::Doc { page, cut: true, .. }
+        if page.contains("Preview body.") && page.contains(preview::CUT_NOTE) && page.len() <= 2 * preview::TEXT_SHOW_BYTES));
     eprintln!("40 MiB EML with a capped payload from Email/parse completed on the worker in {:?}", start.elapsed());
 }

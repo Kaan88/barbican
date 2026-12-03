@@ -43,7 +43,7 @@ const EDIT_H: f32 = 44.0;
 const COLS_H: f32 = 26.0;
 const ROW_H: f32 = 32.0;
 const FOOT_H: f32 = 30.0;
-const LIST_PITCH: f32 = 30.0;
+const LIST_ROW_GAP: f32 = 2.0;
 const LIST_ROW_H: f32 = 28.0;
 const TILE_H: f32 = 168.0;
 const GRID_GAP: f32 = 10.0;
@@ -217,6 +217,7 @@ pub struct Page {
     scroll: f32,
     hits: Vec<(Hit, Rect)>,
     list_area: Rect,
+    list_row_h: f32,
     /// The pressed hit, acted on at the release over it (buttons).
     pressed: Option<Hit>,
     new_rect: Option<Rect>,
@@ -240,7 +241,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None, moving: None,
-            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), pressed: None, new_rect: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
+            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -716,11 +717,13 @@ impl Page {
     }
 
     /// The height of what the list shows, and where row `i` starts in it.
+    fn list_pitch(&self) -> f32 { self.list_row_h + LIST_ROW_GAP }
+
     fn content_h(&self) -> f32 {
         if self.moving.is_some() { return self.moving.as_ref().map_or(0.0, |m| m.1.len() as f32 * ROW_H); }
         if self.pick { return self.rows.len() as f32 * ROW_H; }
         if self.grid { return 12.0 + self.grid_rows() as f32 * (TILE_H + GRID_GAP) + 2.0; }
-        4.0 + self.rows.len() as f32 * LIST_PITCH + 8.0
+        4.0 + self.rows.len() as f32 * self.list_pitch() + 8.0
     }
 
     fn grid_rows(&self) -> usize { self.rows.len().div_ceil(self.cols.max(1)) }
@@ -732,8 +735,8 @@ impl Page {
             let top = 12.0 + (i / self.cols.max(1)) as f32 * (TILE_H + GRID_GAP);
             return (top, top + TILE_H);
         }
-        let top = 4.0 + i as f32 * LIST_PITCH;
-        (top, top + LIST_ROW_H)
+        let top = 4.0 + i as f32 * self.list_pitch();
+        (top, top + self.list_row_h)
     }
 
     pub fn wheel(&mut self, dy: f32) -> bool {
@@ -997,6 +1000,7 @@ impl Page {
     /// Draws the Files view: the sidebar in `side`, the page in `r` (the head, the table or the
     /// tiles, the Details panel). `focused`: the keyboard is on it (the edit's caret).
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, side: Rect, r: Rect, m: &Metrics, focused: bool) {
+        self.list_row_h = (LIST_ROW_H * m.data_row_scale).max(m.text + 4.0);
         let (text, small) = (m.text, m.text_small);
         self.hits.clear();
         self.more_rect = None;
@@ -1218,7 +1222,7 @@ impl Page {
             }
         };
         for (i, row) in self.rows.iter().enumerate() {
-            let rr = Rect::new(area.x + 4.0, area.y + 4.0 + i as f32 * LIST_PITCH - self.scroll, area.w - 8.0, LIST_ROW_H);
+            let rr = Rect::new(area.x + 4.0, area.y + 4.0 + i as f32 * self.list_pitch() - self.scroll, area.w - 8.0, self.list_row_h);
             if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
             let selected = self.selected_keys.contains(&row.id);
             let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
@@ -1255,8 +1259,8 @@ impl Page {
         let c = skeleton::fill(pal, phase);
         let clip = p.clip(area);
         let mut i = 0usize;
-        while area.y + 4.0 + i as f32 * LIST_PITCH < area.bottom() {
-            let rr = Rect::new(area.x + 4.0, area.y + 4.0 + i as f32 * LIST_PITCH, area.w - 8.0, LIST_ROW_H);
+        while area.y + 4.0 + i as f32 * self.list_pitch() < area.bottom() {
+            let rr = Rect::new(area.x + 4.0, area.y + 4.0 + i as f32 * self.list_pitch(), area.w - 8.0, self.list_row_h);
             let cy = rr.cy() - 1.0;
             let c1 = self.table.cell(head, 1);
             p.rbox(Rect::new(c1.x + 10.0, cy - 8.0, 16.0, 16.0), 4.0, c);
