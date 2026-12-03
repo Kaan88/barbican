@@ -896,6 +896,7 @@ impl Shell {
 
     /// What card page `tag` said.
     pub(crate) fn card_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, ev: WebEvent) {
+        if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.tag == tag) else { return };
         match ev {
             WebEvent::FileNavigationFailed(_) => {}

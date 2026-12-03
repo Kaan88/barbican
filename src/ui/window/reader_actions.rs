@@ -765,18 +765,31 @@ impl Shell {
     /// Input while Copy code's preview is up: it takes all of it.
     pub(super) fn code_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(d) = self.rx.code.as_mut() else { return false };
-        if matches!(event, Event::PressLost { button: Button::Left } | Event::Focus(false)) {
+        if matches!(event, Event::Focus(false)) {
+            d.invalidate_frames();
+            cx.request_redraw_all();
+            return false;
+        }
+        if matches!(event, Event::PressLost { button: Button::Left }) {
             d.lose_press();
             cx.request_redraw_all();
-            return matches!(event, Event::PressLost { .. });
+            return true;
         }
         if !matches!(event, Event::Key(_) | Event::PointerMove { .. } | Event::Press { .. }
             | Event::Release { .. } | Event::Wheel { .. } | Event::Text(_)) { return false; }
-        let input = crate::ui::code_dialog::InputTime::new(cx.now(), d.native_tick.take());
-        if !d.fresh(input) { return true; }
+        let native = d.native_input.take();
+        let automation = native.is_none() && self.background;
+        if native.is_none() && !automation { return true; }
+        let input = native.unwrap_or_else(|| crate::ui::code_dialog::InputTime::new(cx.now(), None));
+        if !d.fresh(input) {
+            if matches!(event, Event::Release { button: Button::Left, .. }) { d.lose_press(); }
+            if matches!(event, Event::Key(_) | Event::Press { .. }) { cx.request_redraw_all(); }
+            return true;
+        }
         let answer = match event {
-            Event::Key(k) => match &k.name { Some(name) => d.key(name, k.mods, k.repeat, input), None => None },
-            Event::PointerMove { x, y } => { if d.pointer(*x, *y) { cx.request_redraw_all(); } return true; }
+            Event::Key(k) => k.name.as_ref().and_then(|name| d.key(name, k.mods, k.repeat, input,
+                automation || crate::ui::code_dialog::native_keyboard(cx.window()))),
+            Event::PointerMove { x, y } => { if d.pointer(*x, *y, input) { cx.request_redraw_all(); } return true; }
             Event::Press { x, y, button, clicks } => { d.press(*x, *y, *button, *clicks, input); None }
             Event::Release { x, y, button } => d.release(*x, *y, *button, input),
             Event::Wheel { dx, dy, .. } => { d.wheel(*dx, *dy); None }

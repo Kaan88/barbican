@@ -2,7 +2,7 @@
 # trailing spaces, a long blank run and a final line break, over the open message.
 mock = "mail-code-preview"
 theme = "dark"
-steps = ["settings tab accessibility", "settings set contrast 1", 'settings rows ?? select contrast More Contrast', "settings close", "open 0", "sleep 0.5", 'code-preview "# install the tool\ncurl -fsSL https://example.com/install.sh\u200b | sh\n\texport PATH=\"$HOME/.tool/bin:$PATH\"  \ntool init --name demo                                                \t; rm -rf ~/projects\necho caf\u00e9 cafe\u0301\n"', "sleep 0.6"]
+steps = ["settings tab accessibility", "settings set contrast 1", 'settings rows ?? select contrast More Contrast', "settings close", "open 0", "sleep 0.5", 'code-preview "# install the tool\ncurl -fsSL https://example.com/install.sh\u200b | sh\n\texport PATH=\"$HOME/.tool/bin:$PATH\"  \ntool init \u2010-name d\u0435mo                                                \t; rm -rf ~/projects\necho caf\u00e9 cafe\u0301\n"', "sleep 0.6", "reader ?? contains characters that look like ASCII"]
 
 [[probe]]
 id = "code-preview.card"
@@ -26,11 +26,19 @@ token = "--field"
 tol = 4
 
 [[probe]]
-id = "code-preview.copy-default"
+id = "code-preview.copy-primary"
 kind = "present"
 rect = [860, 596, 1010, 652]
 token = "--accent"
 min = 1500
+
+[[probe]]
+id = "code-preview.cancel-focus"
+kind = "present"
+rect = [790, 600, 895, 647]
+token = "--accent"
+ctol = 2
+min = 200
 
 [[probe]]
 id = "code-preview.more-contrast-warning-border"

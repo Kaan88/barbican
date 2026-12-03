@@ -102,6 +102,25 @@ pub enum WebEvent {
     Wheel(f32),
 }
 
+impl WebEvent {
+    pub(super) fn blocked_by_code_preview(&self, preview_open: bool) -> bool {
+        preview_open && matches!(self, Self::Key { .. } | Self::Wheel(_) | Self::Body(_) | Self::Link(_) | Self::CopyCode(..))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_code_blocks_webview_input_but_still_allows_frame_updates() {
+    for key in [KeyName::Space, KeyName::Enter, KeyName::Tab, KeyName::Char('c'), KeyName::F(6)] {
+        let event = WebEvent::Key { name: key, mods: Mods::default(), repeat: false };
+        assert!(!event.blocked_by_code_preview(false));
+        assert!(event.blocked_by_code_preview(true));
+    }
+    assert!(WebEvent::Wheel(80.0).blocked_by_code_preview(true));
+    assert!(WebEvent::CopyCode(1, "other".into(), String::new()).blocked_by_code_preview(true));
+    assert!(!WebEvent::Revealed(1).blocked_by_code_preview(true));
+}
+
 /// What a click on a link does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkAct {

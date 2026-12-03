@@ -187,6 +187,8 @@ def run():
         time.sleep(0.5)
         s(f"screenshot {out / ('dialog-' + a.theme + '.png')}")
         time.sleep(max(600, u32.GetDoubleClickTime() + 150) / 1000 + 0.05)
+        s("key Tab")
+        time.sleep(0.2)  # wait for focus to be painted on Copy
         r = s("key enter")
         time.sleep(0.4)
         got = clip_get()

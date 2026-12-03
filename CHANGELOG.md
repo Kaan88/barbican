@@ -11,6 +11,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Copy code waits for the preview to appear and observes the system double-click interval. The preview distinguishes invisible joiners, equivalent Unicode spellings, and different whitespace sequences, and counts Unicode scalar values.
 
+- Copy code opens with Cancel focused and waits for the Copy focus ring before accepting Enter or Space. The preview marks lookalike punctuation and mixed-script identifiers.
+
 - Conversation Undo preserves folders added after Delete or Spam. Files previews recover from a stalled WebView, and restored drafts are protected before their saves start.
 
 - Keep opened drafts safe during cleanup, track composer quotes after keyboard edits, respect conversation rights and later moves when undoing mail, retain calendar dropdown focus, show Undo in Files previews, and retry pending notification acknowledgements after restart.

@@ -4070,7 +4070,8 @@ impl App for Shell {
     fn message(&mut self, cx: &mut Cx<'_, Msg>, m: Msg) {
         match m {
             Msg::Automation(line, reply) => {
-                if let Some(d) = self.rx.code.as_mut() { d.native_tick = None; }
+                if !crate::automation::enabled() { return; }
+                if let Some(d) = self.rx.code.as_mut() { d.native_input = None; }
                 if let Some(answer) = self.automation(cx, &line, &reply) { let _ = reply.send(answer); }
             }
             Msg::Run(f) => f(self, cx),
@@ -4081,10 +4082,12 @@ impl App for Shell {
     }
 
     fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
-        #[cfg(windows)]
         if let Some(d) = self.rx.code.as_mut() {
             // Stamp the original OS event before host focus reconciliation can dispatch other events.
-            d.native_tick = Some(unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessageTime() } as u32);
+            use winit::event::WindowEvent;
+            d.native_input = matches!(event, WindowEvent::KeyboardInput { is_synthetic: false, .. }
+                | WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. })
+                .then(|| crate::ui::code_dialog::InputTime::native(cx.now()));
         }
         if matches!(event, winit::event::WindowEvent::KeyboardInput { event, .. }
             if event.state == winit::event::ElementState::Released
@@ -4179,7 +4182,7 @@ impl App for Shell {
             toast_page.h -= self.files_toast_offset();
             self.draw_toasts(p, cx.anim(), toast_page);
         }
-        self.draw_modals(cx, p);
+        self.draw_modals(cx, p, damage);
         self.draw_folder_rename(cx, p);
         self.draw_folder_ui(cx, p);
         self.draw_admin_dialog(cx, p);

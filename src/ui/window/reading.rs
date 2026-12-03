@@ -171,6 +171,7 @@ impl Shell {
 
     /// What the view said.
     pub(crate) fn web_event(&mut self, cx: &mut Cx<'_, Msg>, ev: WebEvent) {
+        if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         match ev {
             WebEvent::FileNavigationFailed(_) => {}
             WebEvent::Shell => {
@@ -1547,7 +1548,7 @@ impl Shell {
     }
 
     /// The picker and the composer placeholder over the window (after the content, before the menu).
-    pub(super) fn draw_modals(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+    pub(super) fn draw_modals(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         self.draw_picker(cx, p);
         self.draw_draft(cx, p);
         self.draw_risky(cx, p);
@@ -1556,17 +1557,28 @@ impl Shell {
         let hc = cx.high_contrast() || crate::a11y::A11y::load().more_contrast;
         if let Some(d) = self.rx.code.as_mut() {
             d.draw(p, &pal, Rect::new(0.0, 0.0, w, h), hc);
-            if d.first_draw.is_none() {
-                // The toolkit places children and presents synchronously after drawing. Its
-                // proxy callback runs on the event loop after that frame has returned.
-                let first_draw = Instant::now();
-                d.first_draw = Some(first_draw);
-                cx.proxy().send(Msg::Run(Box::new(move |shell, cx| {
-                    if let Some(d) = shell.rx.code.as_mut().filter(|d| d.first_draw == Some(first_draw)) {
-                        d.presented(cx.now());
-                    }
-                })));
+            let Some(geo) = d.geo else { return };
+            let card = geo.card;
+            if damage.right() <= card.x || damage.x >= card.right()
+                || damage.bottom() <= card.y || damage.y >= card.bottom() { return; }
+            if damage.x > card.x || damage.y > card.y || damage.right() < card.right() || damage.bottom() < card.bottom() {
+                d.invalidate_frames();
+                cx.request_redraw_all();
+                return;
             }
+            // Present runs synchronously after draw. The proxy turn follows it. Normal Win32
+            // windows verify their own blit; automation windows can be completely covered.
+            let stamp = Instant::now();
+            let sample = (!self.background).then(|| crate::ui::code_dialog::FrameSample::paint(p, geo, cx.scale(), pal.field));
+            d.wait_for_frame(stamp);
+            cx.proxy().send(Msg::Run(Box::new(move |shell, cx| {
+                let Some(d) = shell.rx.code.as_mut() else { return };
+                let verified = !cx.hidden() && !cx.window().is_minimized().unwrap_or(false)
+                    && sample.is_none_or(|sample| sample.verified(cx.window()));
+                let pointer = if shell.background { Some(shell.pointer) }
+                    else { crate::ui::code_dialog::native_pointer(cx.window(), cx.scale()) };
+                if d.frame_done(stamp, cx.now(), verified, pointer) { cx.request_redraw_all(); }
+            })));
         }
     }
 

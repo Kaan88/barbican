@@ -22,6 +22,8 @@
 //!   change how the text reads where it is pasted);
 //! - unattached combining marks, long stacks and marks that can compose or reorder under NFC:
 //!   `‹+U+0301›` (with counts for consecutive identical marks);
+//! - ASCII lookalikes and Greek or Cyrillic letters in a token with Latin letters: inline code
+//!   point labels and a lookalike warning;
 //! - right-to-left letters are drawn one by one, in the order they are copied (no reordering);
 //! - a line break at the very end (pasted into a terminal it runs the line): `↵`, and said.
 //!
@@ -29,7 +31,7 @@
 //! what is pasted would not be what was shown) and more than [`MAX_CHARS`] Unicode scalar values.
 
 use icu_normalizer::{properties::CanonicalCompositionBorrowed, ComposingNormalizerBorrowed};
-use icu_properties::{props::{DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup, NoncharacterCodePoint}, CodePointMapData, CodePointSetData};
+use icu_properties::{props::{DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup, NoncharacterCodePoint, Script}, CodePointMapData, CodePointSetData};
 
 /// Tab stops in the preview, in columns.
 pub const TAB: usize = 4;
@@ -88,6 +90,7 @@ pub struct Preview {
     pub hidden: usize,
     /// Of those, direction controls.
     pub bidi: usize,
+    pub lookalikes: bool,
     /// The text ends with a line break.
     pub newline_end: bool,
     /// The widest row, in columns.
@@ -109,6 +112,7 @@ impl Preview {
         if self.hidden == 0 { return None; }
         let n = if self.hidden == 1 { "1 invisible or special character is".to_string() } else { format!("{} invisible or special characters are", group(self.hidden)) };
         let mut s = format!("{n} marked by code point. They are copied too.");
+        if self.lookalikes { s.push_str(" This code contains characters that look like ASCII."); }
         if self.bidi > 0 { s.push_str(" Direction controls change how the text reads where you paste it."); }
         Some(s)
     }
@@ -144,6 +148,27 @@ pub fn invisible(c: char) -> bool {
 
 fn combining(c: char) -> bool {
     !c.is_ascii() && GeneralCategoryGroup::Mark.contains(CodePointMapData::<GeneralCategory>::new().get(c))
+}
+
+fn looks_like_ascii(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{02bc}' | '\u{2010}'..='\u{2015}' | '\u{2018}' | '\u{2019}'
+        | '\u{201c}' | '\u{201d}' | '\u{2024}' | '\u{2025}' | '\u{2212}' | '\u{ff01}'..='\u{ff5e}')
+}
+
+fn mixed_script_letters(line: &[char]) -> Vec<bool> {
+    let mut marked = vec![false; line.len()];
+    let word = |c: char| c.is_alphanumeric() || c == '_' || combining(c);
+    let script = CodePointMapData::<Script>::new();
+    let mut start = 0;
+    for token in line.chunk_by(|&a, &b| word(a) == word(b)) {
+        if token.iter().any(|c| !c.is_ascii()) && token.iter().any(|&c| script.get(c) == Script::Latin) {
+            for (i, &c) in token.iter().enumerate() {
+                marked[start + i] = c.is_alphabetic() && matches!(script.get(c), Script::Cyrillic | Script::Greek);
+            }
+        }
+        start += token.len();
+    }
+    marked
 }
 
 /// A right-to-left letter (Hebrew, Arabic, Syriac, Thaana, NKo, ... and their presentation
@@ -191,6 +216,7 @@ pub fn preview(text: String) -> Result<Preview, String> {
     let body = if newline_end { &text[..text.len() - 1] } else { text.as_str() };
     let lines: Vec<&str> = body.split('\n').collect();
     let (mut rows, mut hidden, mut bidi) = (Vec::new(), 0usize, 0usize);
+    let mut lookalikes = false;
     let mut i = 0;
     while i < lines.len() {
         // a long stretch of blank lines: one row
@@ -200,9 +226,10 @@ pub fn preview(text: String) -> Result<Preview, String> {
             i += count;
             continue;
         }
-        let (segs, cols, h, b) = row(lines[i]);
+        let (segs, cols, h, b, resemblance) = row(lines[i]);
         hidden += h;
         bidi += b;
+        lookalikes |= resemblance;
         rows.push(Row { first: i + 1, last: i + 1, segs, cols });
         i += 1;
     }
@@ -213,7 +240,7 @@ pub fn preview(text: String) -> Result<Preview, String> {
         }
     }
     let cols = rows.iter().map(|r| r.cols).max().unwrap_or(0);
-    Ok(Preview { lines: lines.len(), chars, hidden, bidi, newline_end, cols, rows, text })
+    Ok(Preview { lines: lines.len(), chars, hidden, bidi, lookalikes, newline_end, cols, rows, text })
 }
 
 /// Why a block too long for the preview is not copied.
@@ -244,8 +271,10 @@ fn mark_combining(segs: &mut Vec<Seg>, col: &mut usize, marks: &[char]) {
 }
 
 /// One line's segments, its width in columns, and its hidden characters (direction controls among them).
-fn row(line: &str) -> (Vec<Seg>, usize, usize, usize) {
+fn row(line: &str) -> (Vec<Seg>, usize, usize, usize, bool) {
     let v: Vec<char> = line.chars().collect();
+    let mixed = (!line.is_ascii()).then(|| mixed_script_letters(&v));
+    let mut lookalikes = false;
     let mut trail = v.len();
     while trail > 0 && (v[trail - 1] == ' ' || v[trail - 1] == '\t') { trail -= 1; }
     let (mut segs, mut col, mut hidden, mut bidi) = (Vec::<Seg>::new(), 0usize, 0usize, 0usize);
@@ -288,7 +317,9 @@ fn row(line: &str) -> (Vec<Seg>, usize, usize, usize) {
             i = j;
             continue;
         }
-        if invisible(c) {
+        let resembles_ascii = looks_like_ascii(c) || mixed.as_ref().is_some_and(|marked| marked[i]);
+        if resembles_ascii || invisible(c) {
+            lookalikes |= resembles_ascii;
             hidden += 1;
             if crate::attachments::is_bidi_control(c) { bidi += 1; }
             push_mark(&mut segs, &mut col, label(c), Look::Hidden);
@@ -324,7 +355,7 @@ fn row(line: &str) -> (Vec<Seg>, usize, usize, usize) {
         }
         i += 1;
     }
-    (segs, col, hidden, bidi)
+    (segs, col, hidden, bidi, lookalikes)
 }
 
 fn push_text(segs: &mut Vec<Seg>, open: &mut bool, col: &mut usize, c: char) {
@@ -441,6 +472,33 @@ mod tests {
 
     #[test]
     fn noncharacters_are_marked() { assert_invisible_run([0xfdd0, 0xffff, 0xffffe, 0x10ffff]); }
+
+    #[test]
+    fn ascii_lookalike_punctuation_and_fullwidth_forms_are_marked() {
+        let codes = (0x2010..=0x2015).chain(0xff01..=0xff5e)
+            .chain([0x2212, 0xad, 0x2018, 0x2019, 0x201c, 0x201d, 0x2024, 0x2025, 0x2bc]);
+        for u in codes {
+            let c = char::from_u32(u).unwrap();
+            let text = format!("a{c}b");
+            let p = preview(text.clone()).unwrap();
+            assert_eq!(p.text, text);
+            assert_eq!(p.rows[0].segs[1].text, label(c));
+            assert_eq!(p.rows[0].segs[1].look, Look::Hidden);
+            assert!(p.warning().unwrap().contains("contains characters that look like ASCII"));
+        }
+    }
+
+    #[test]
+    fn cyrillic_and_greek_letters_are_marked_within_a_latin_token() {
+        let text = "g\u{0435}t \u{0430}\u{043e}_value \u{03bf}pt tea\u{03b1}m";
+        let p = preview(text.into()).unwrap();
+        assert_eq!(p.text, text);
+        assert_eq!(row_text(&p.rows[0]), "g‹U+0435›t ‹U+0430›‹U+043E›_value ‹U+03BF›pt tea‹U+03B1›m");
+        assert!(p.warning().unwrap().contains("contains characters that look like ASCII"));
+        let separated = "café = \u{0430}\u{043e} + \u{03b1}\u{03bf} + ascii";
+        assert_eq!(shown(separated), [separated]);
+        assert!(preview(separated.into()).unwrap().warning().is_none());
+    }
 
     #[test]
     fn canonically_equivalent_spellings_have_distinct_visible_marks() {
