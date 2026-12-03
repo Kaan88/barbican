@@ -39,6 +39,7 @@ pub mod logins;
 pub mod markdown;
 pub mod openai;
 pub mod prompts;
+mod redact;
 pub mod sse;
 pub mod tools;
 

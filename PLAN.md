@@ -141,6 +141,12 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
 
 - Windows verification passed 2,106 unit tests and two integration tests (36 ignored) with a warning-free release build. The writing popup and assistant settings passed 22 probes across eight light and dark background captures. The result probes open the writing context menu, replace the draft and undo the replacement. Provider checks use loopback HTTP and the fake Claude CLI.
 
+- Review fixes gate chat memory and the remember tool, preserve signed-off signature blocks, and tie rich-text snapshots to undo states. Parking or closing the composer discards its writing run. Drafts with inline images can be rewritten one selected passage at a time, so an image and the passages around it are kept.
+- Provider keys carry their keystore origin in memory and the form clears them when an address changes. Model lists reject IDs and display names containing keys or fragments of eight characters or longer. Test responses and provider errors redact those fragments before truncation. Debug output hides key fields even while a Settings field is revealed.
+- `assistant::config::update_v2_settings(edit: impl FnOnce(&mut Settings)) -> Result<Settings, String>` migrates the legacy provider slot and credential before applying a v2 edit. The M13 Effort control can use this helper to avoid replacing the migrated setup.
+
+- Review verification passed 2,117 unit tests and two integration tests (36 ignored). All eight light and dark background screens passed 22 probes, including park and resume after a writing result. The release build emitted zero warnings. Fetch confirmed origin/main still at b97dd9c.
+
 ## v32-ai — assistant logic
 
 ### M7 — folder and compose tools

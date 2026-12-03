@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Assistant requests with memory off leave saved notes out. Provider setup keeps API keys bound to their address and filters credentials out of model lists and test results. Composer writing help keeps signatures apart, restores formatting on Undo and stops when parked.
+
 - Configure AI services, available models and standing instructions in Settings, and use AI writing help in the composer to draft, rewrite or translate text with Undo.
 
 - Conversation Undo preserves folders added after Delete or Spam. Files previews recover from a stalled WebView, and restored drafts are protected before their saves start.

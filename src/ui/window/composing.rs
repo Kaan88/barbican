@@ -868,7 +868,7 @@ impl Shell {
             let body_edit = if focused == Some(CPart::Body) && k.marker_text_input(event) {
                 AreaOutcome::Edited
             } else if !on_pill {
-                k.body.on_event(cx, area, focused == Some(CPart::Body), event)
+                k.body_event(cx, area, focused == Some(CPart::Body), event)
             } else { AreaOutcome::Unused };
             match body_edit {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
@@ -1351,7 +1351,6 @@ impl Shell {
         let Some(composer) = self.composer.as_mut() else { return false };
         if !composer.parts_rect(CPart::Body).contains(x, y) || composer.body.preedit().is_some() { return false; }
         let spelling = pointer.then(|| composer.spelling_at(x, y)).flatten();
-        if spelling.is_none() && !composer.writing_enabled { return false; }
         let has_spelling = spelling.is_some();
         let (range, word) = spelling.unwrap_or_default();
         let area = composer.body_area(&self.m, cx.scale());
@@ -1401,7 +1400,7 @@ impl Shell {
             SpellAction::Ignore => crate::rte::spell::ignore(word),
             SpellAction::Edit(action) => {
                 use mdshared_ui::textarea::MenuAction;
-                let changed = c.body.apply_menu(action);
+                let changed = c.body_menu_action(action);
                 if changed && !matches!(action, MenuAction::Copy | MenuAction::SelectAll) {
                     c.body_dirty = true;
                     c.track_quote();
@@ -1450,11 +1449,11 @@ impl Shell {
         match popup.event(cx, event) {
             writing::Action::Stay => {}
             writing::Action::Close => {
-                c.writing = None;
+                c.suspend_writing();
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
             writing::Action::Settings => {
-                c.writing = None;
+                c.suspend_writing();
                 if self.park(cx) {
                     self.open_settings();
                     if let Some(page) = self.settings_page.as_mut() { page.open_id("ai"); }
@@ -1881,6 +1880,10 @@ impl Shell {
     pub(super) fn compose_save(&mut self, cx: &mut Cx<'_, Msg>, close: bool) {
         if self.compose_offline() { return cx.request_redraw_all(); }
         let Some(k) = self.composer.as_mut() else { return };
+        if close {
+            k.suspend_writing();
+            cx.cancel_timer(writing::TIMER);
+        }
         k.sync_body();
         let f = k.saved_form();
         let key = compose::content_key(&f);
@@ -1953,6 +1956,8 @@ impl Shell {
 
     /// Close: an untouched composer goes; one with content is saved as a draft first.
     fn compose_close(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(c) = &mut self.composer { c.suspend_writing(); }
+        cx.cancel_timer(writing::TIMER);
         let blank = self.composer.as_ref().is_none_or(|k| k.is_blank());
         if blank && crate::autosave::in_flight() { crate::autosave::queue(crate::autosave::Queued::Discard); }
         if blank { return self.compose_discard(cx); }
@@ -1961,6 +1966,8 @@ impl Shell {
 
     /// Discard: the composer goes, and its saved draft with it.
     pub(super) fn compose_discard(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(c) = &mut self.composer { c.suspend_writing(); }
+        cx.cancel_timer(writing::TIMER);
         if crate::autosave::in_flight() {
             crate::autosave::queue(crate::autosave::Queued::Discard);
             if let Some(k) = self.composer.as_mut() { k.busy = Some("Discarding\u{2026}"); }
@@ -2161,6 +2168,7 @@ impl Shell {
                     "focus": format!("{:?}", self.focus.focused()),
                     "missing": k.missing, "gen": k.gen,
                     "warn": k.warn.as_ref().map(|w| format!("{:?}", w.kind)),
+                    "writing": k.writing.is_some(),
                 }).to_string()
             }
             // the answered message's attachments could not be copied in (as `carry_answered` marks
@@ -2182,7 +2190,7 @@ impl Shell {
                 let (f, text) = arg.split_once(' ').unwrap_or((arg, ""));
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
                 if f == "body" {
-                    k.body.set_text(&text.replace("\\n", "\n"));
+                    k.set_body_text(&text.replace("\\n", "\n"));
                     k.track_quote();
                     k.body_dirty = true;
                     cx.request_redraw_all();

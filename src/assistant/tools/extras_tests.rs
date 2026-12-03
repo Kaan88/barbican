@@ -47,6 +47,21 @@ fn tool(ctx: &Ctx, name: &str, args: Value) -> Result<String, String> {
 }
 
 #[test]
+fn remember_is_hidden_and_refused_when_memory_is_off() {
+    let dir = crate::assistant::claude::TestScratch::new();
+    let profile = Arc::new(Profile::new(dir.path(), None));
+    let host = Arc::new(tools::fake::TestHost::new(true));
+    for actions in [Actions::Ask, Actions::Auto] {
+        let settings = Settings { actions, memory: false, ..Default::default() };
+        let ctx = Ctx::new(&settings, host.clone(), profile.clone(), Cancel::new());
+        assert!(!tools::tools_for(&settings).iter().any(|tool| tool.name == "remember"));
+        assert!(tool(&ctx, "remember", json!({"note": "private note"})).unwrap().contains("switched off"));
+    }
+    assert!(host.asked().is_empty());
+    assert!(profile.memories().unwrap().is_empty());
+}
+
+#[test]
 fn approved_local_tools_change_only_the_reviewed_setting_and_send_memory_in_a_later_chat() {
     use crate::assistant::{config::{Kind, Provider}, conversation::Conversation, fake::{FakeServer, Reply}};
     let dir = crate::assistant::claude::TestScratch::new();

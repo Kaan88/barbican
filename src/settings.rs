@@ -820,6 +820,7 @@ impl Settings {
     pub fn export(&self) -> Value {
         let desktop: Value = std::fs::read_to_string(crate::config_dir().join("settings.json")).ok()
             .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+        let desktop = crate::assistant::config::backup_value(desktop);
         let scope = crate::mail::folder_scope();
         let mut prefs = self.prefs.clone();
         for key in crate::folders::APPEARANCE_KEYS {
@@ -1330,7 +1331,7 @@ impl Settings {
                 }
             }
             "ai.base" => cfg.edit_base(value.as_str().unwrap_or("")),
-            "ai.key" => cfg.key = value.as_str().unwrap_or("").trim().into(),
+            "ai.key" => cfg.set_key(value.as_str().unwrap_or("")),
             "ai.model" => {
                 let m = value.as_str().unwrap_or("").trim();
                 cfg.model = if m.is_empty() { crate::ai::DEFAULTS[cfg.provider as usize].1.into() } else { m.into() };

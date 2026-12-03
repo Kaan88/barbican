@@ -426,11 +426,18 @@ pub const MODEL_PAGES: usize = 5;
 /// [`MODEL_PAGES`] pages, each model as `{id, name: display_name || modelName(id)}`. A non-OK
 /// answer fails with `The Models API answered <status>: <first 200 characters of the body>`.
 /// (The settings page then keeps only the ids that start with `claude-`.)
-pub fn fetch_models(base_url: &str, api_key: &str, cancel: &Cancel) -> Result<Vec<ModelInfo>, ProviderError> {
-    super::block_on(fetch_models_async(trim_url(base_url), api_key.trim().to_string(), cancel))?
+#[cfg(test)]
+fn fetch_models(base_url: &str, api_key: &str, cancel: &Cancel) -> Result<Vec<ModelInfo>, ProviderError> {
+    fetch_models_with_redaction(base_url, api_key, &super::redact::Redactor::new([api_key]), cancel)
 }
 
-async fn fetch_models_async(base: String, key: String, cancel: &Cancel) -> Result<Vec<ModelInfo>, ProviderError> {
+pub(super) fn fetch_models_with_redaction(
+    base_url: &str, api_key: &str, redactor: &super::redact::Redactor, cancel: &Cancel,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    super::block_on(fetch_models_async(trim_url(base_url), api_key.trim().to_string(), redactor, cancel))?
+}
+
+async fn fetch_models_async(base: String, key: String, redactor: &super::redact::Redactor, cancel: &Cancel) -> Result<Vec<ModelInfo>, ProviderError> {
     let headers = auth_headers(&key)?;
     // GETs only
     let client = http::client(true)?;
@@ -446,7 +453,7 @@ async fn fetch_models_async(base: String, key: String, cancel: &Cancel) -> Resul
         let status = resp.status().as_u16();
         if !resp.status().is_success() {
             let body = http::read_body(&mut resp, cancel, http::MAX_ERROR_BODY).await?.unwrap_or_default();
-            let text: String = String::from_utf8_lossy(&body).chars().take(200).collect();
+            let text: String = redactor.json_text(&String::from_utf8_lossy(&body)).chars().take(200).collect();
             return Err(ProviderError::new(format!("The Models API answered {status}: {text}")));
         }
         let not_json = || ProviderError::new("The Models API sent an answer that is not JSON.");
@@ -455,6 +462,7 @@ async fn fetch_models_async(base: String, key: String, cancel: &Cancel) -> Resul
         for m in body["data"].as_array().into_iter().flatten() {
             let Some(id) = m["id"].as_str() else { continue };
             let name = m["display_name"].as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| model_name(id, &[]));
+            if redactor.contains(id) || redactor.contains(&name) { continue; }
             out.push(ModelInfo { id: id.to_string(), name });
         }
         let last = &body["last_id"];
@@ -462,6 +470,7 @@ async fn fetch_models_async(base: String, key: String, cancel: &Cancel) -> Resul
             break;
         }
         after = js_string(last);
+        if redactor.contains(&after) { break; }
     }
     Ok(out)
 }

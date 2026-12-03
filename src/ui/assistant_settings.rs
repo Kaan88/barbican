@@ -50,9 +50,7 @@ impl Check {
                 }
             }
         };
-        for key in [&form.openai_key, &form.anthropic_key] {
-            if !key.is_empty() { message = message.replace(key, "•••"); }
-        }
+        message = form.redact(&message);
         if !ok && cancel.timed_out() { ("The test timed out. Check the service and try again.".into(), false) }
         else { (message, ok) }
     }
@@ -82,10 +80,10 @@ fn validate_url(service: &str, base: &str) -> Result<(), String> {
 
 pub fn edit(form: &mut Settings, key: &str, value: Value) -> bool {
     match (key, value) {
-        ("ai.openaiBaseUrl", Value::Text(v)) => form.openai_base_url = v.trim().trim_end_matches('/').into(),
-        ("ai.anthropicBaseUrl", Value::Text(v)) => form.anthropic_base_url = v.trim().trim_end_matches('/').into(),
-        ("ai.openaiKey", Value::Text(v)) => form.openai_key = v.trim().into(),
-        ("ai.anthropicKey", Value::Text(v)) => form.anthropic_key = v.trim().into(),
+        ("ai.openaiBaseUrl", Value::Text(v)) => form.set_openai_base_url(&v),
+        ("ai.anthropicBaseUrl", Value::Text(v)) => form.set_anthropic_base_url(&v),
+        ("ai.openaiKey", Value::Text(v)) => form.set_key(Kind::OpenAi, &v),
+        ("ai.anthropicKey", Value::Text(v)) => form.set_key(Kind::Anthropic, &v),
         ("ai.openaiModel", Value::Text(v)) => form.openai_model = v.trim().into(),
         ("ai.anthropicModel", Value::Text(v)) => form.anthropic_model = v.trim().into(),
         ("ai.claudeModel", Value::Text(v)) => form.claude_model = v.trim().into(),
@@ -234,7 +232,7 @@ mod tests {
         assert!(!config::read_file().unwrap().to_string().contains("test-key"));
         let server = FakeServer::start(vec![Reply::json(200, r#"{"data":[{"id":"claude-preview","display_name":"Preview"},{"id":"other","display_name":"Other"}],"has_more":false}"#)]);
         s.anthropic_base_url = format!("{}/v1", server.base);
-        s.anthropic_key = "temporary-model-list-key".into();
+        s.set_key(Kind::Anthropic, "temporary-model-list-key");
         s.instructions = "This edit has not been saved.".into();
         assert_eq!(Check::Models.run(&mut s, &Cancel::new(), &mut |_| {}), ("1 models.".into(), true));
         s.save_model_menu().unwrap();

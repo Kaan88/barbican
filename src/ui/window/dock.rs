@@ -132,7 +132,9 @@ impl Shell {
             else { Save::Unsaved };
         let out = compose::outgoing(&f);
         let doc = crate::rte::doc();
-        let Some(comp) = self.composer.take() else { return true };
+        let Some(mut comp) = self.composer.take() else { return true };
+        comp.suspend_writing();
+        cx.cancel_timer(crate::ui::composer_writing::TIMER);
         self.dock.seq += 1;
         let id = self.dock.seq;
         let unsaved = save == Save::Unsaved;

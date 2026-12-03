@@ -29,7 +29,7 @@ pub enum Entry { Open, Rewrite(&'static str), Translate }
 pub struct Target {
     pub original: String,
     pub range: Range<usize>,
-    pub protected: bool,
+    pub blocked: Option<&'static str>,
     pub doc: ComposeDoc,
     pub details: ComposeDetails,
 }
@@ -162,7 +162,7 @@ impl Popup {
 
     pub fn start(&mut self, job: Job) {
         let Some(provider) = self.service.and_then(|i| self.services.get(i)).cloned() else { return };
-        if matches!(&job, Job::Write { ask } if ask.is_empty()) && self.target.doc == ComposeDoc::default() {
+        if self.target.blocked.is_none() && matches!(&job, Job::Write { ask } if ask.is_empty()) && self.target.doc == ComposeDoc::default() {
             self.focus = Control::Ask;
             return;
         }
@@ -173,8 +173,8 @@ impl Popup {
         self.error.clear();
         self.copied = false;
         self.focus = Control::Back;
-        if self.target.protected {
-            self.error = "Select text before the quote, signature or inline image.".into();
+        if let Some(reason) = self.target.blocked {
+            self.error = reason.into();
             return;
         }
         let Some(prompt) = prompts::build_prompt(&self.target.doc, &self.target.details, &self.settings.instructions, &job) else {
@@ -458,7 +458,7 @@ mod tests {
 
     fn target() -> Target {
         Target {
-            original: "Original".into(), range: 0..8, protected: false,
+            original: "Original".into(), range: 0..8, blocked: None,
             doc: ComposeDoc { own: "Original".into(), ..Default::default() },
             details: Default::default(),
         }
@@ -494,5 +494,21 @@ mod tests {
         finish(&mut outside);
         assert_eq!(outside.error, "Provider tests require a loopback address.");
         assert!(!outside.can_replace());
+    }
+
+    #[test]
+    fn suspending_the_composer_cancels_the_stream_and_discards_any_late_result() {
+        let server = FakeServer::start(vec![Reply::stream(200, vec![]).then_pause(500)]);
+        let config = config::Settings { openai_base_url: server.base.clone(), openai_model: "fake".into(), ..Default::default() };
+        let mut popup = Popup::new(target(), config, false);
+        popup.start(Job::Rewrite { how: "Make it shorter.".into() });
+        let run = popup.running.as_ref().unwrap();
+        let (cancel, stream) = (run.cancel.clone(), run.stream.clone());
+        let mut composer = crate::ui::composer::Composer::new("Draft", "", &Default::default());
+        composer.writing = Some(popup);
+        composer.suspend_writing();
+        assert!(cancel.is_cancelled());
+        stream.lock().unwrap().result = Some(Ok("late response".into()));
+        assert!(composer.writing.is_none(), "a composer resumed from the dock has no writing run");
     }
 }

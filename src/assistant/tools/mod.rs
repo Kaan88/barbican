@@ -524,6 +524,7 @@ pub fn tools_for(s: &Settings) -> Vec<ToolDef> {
     all()
         .iter()
         .filter(|t| if t.is_lookup() { s.lookups || actions } else { actions })
+        .filter(|t| s.memory || t.name != "remember")
         .map(|t| ToolDef { name: t.name.to_string(), description: t.description.to_string(), parameters: t.parameters.clone() })
         .collect()
 }
@@ -553,6 +554,9 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
 }
 
 fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, String> {
+    if tool.name == "remember" && !ctx.settings.memory {
+        return Ok(Outcome::error("Remember notes for later chats is switched off in Settings."));
+    }
     let risk = tool.risk_of(&args);
     let cancel = &ctx.signal;
 

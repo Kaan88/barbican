@@ -31,17 +31,21 @@ pub struct Conversation {
     sent: SentContext,
     history: Vec<Entry>,
     claude: super::claude::Session,
+    used_memory: bool,
 }
 
 impl Conversation {
     pub fn new(settings: Settings, identity: &str) -> Self {
         let system = super::prompts::system_prompt(&settings, identity);
-        Self { settings, system, sent: SentContext::default(), history: vec![], claude: super::claude::Session::default() }
+        Self { settings, system, sent: SentContext::default(), history: vec![], claude: super::claude::Session::default(), used_memory: false }
     }
 
     pub fn send(&mut self, provider: &Provider, ctx: &Ctx, text: &str,
         open: Option<OpenMessage<'_>>, selection: &str, mut emit: impl FnMut(AnswerEvent)) -> Result<(), ProviderError> {
-        let result = self.send_inner(provider, ctx, text, open, selection, &mut emit);
+        let result = self.send_inner(provider, ctx, text, open, selection, &mut emit).map_err(|mut e| {
+            e.message = self.settings.redact(&e.message);
+            e
+        });
         if let Err(e) = &result {
             emit(AnswerEvent::Error(if e.is_aborted() { "Stopped.".into() }
                 else { super::friendly_error(e, provider.label, &provider.model, &provider.base_url) }));
@@ -53,6 +57,18 @@ impl Conversation {
     fn send_inner(&mut self, provider: &Provider, ctx: &Ctx, text: &str,
         open: Option<OpenMessage<'_>>, selection: &str, emit: &mut dyn FnMut(AnswerEvent)) -> Result<(), ProviderError> {
         if ctx.signal.is_cancelled() { return Err(ProviderError::aborted()); }
+        let mut gated;
+        let ctx = if !self.settings.memory && ctx.settings.memory {
+            gated = ctx.clone();
+            std::sync::Arc::make_mut(&mut gated.settings).memory = false;
+            &gated
+        } else { ctx };
+        if !ctx.settings.memory && std::mem::take(&mut self.used_memory) {
+            // Assistant replies and Claude's resumable session can echo previously sent notes.
+            self.history.clear();
+            self.sent = SentContext::default();
+            self.claude = super::claude::Session::default();
+        }
         let claude_path = (provider.kind == super::config::Kind::Claude)
             .then(|| self.claude.authorize(&self.settings, Some(ctx), &ctx.signal)).transpose()?;
         // Commit sentContext alongside the user history; a canceled context read
@@ -64,7 +80,10 @@ impl Conversation {
             })?;
         if ctx.signal.is_cancelled() { return Err(ProviderError::aborted()); }
         self.sent = sent;
-        let notes = ctx.mail.memories().unwrap_or_default();
+        self.used_memory |= ctx.settings.memory;
+        let notes = if ctx.settings.memory {
+            ctx.mail.memories().unwrap_or_default()
+        } else { Vec::new() };
         let with_memory = if notes.is_empty() { turn.clone() } else {
             let notes = serde_json::to_string(&notes).unwrap_or_default().replace('<', "\\u003c");
             format!("Notes saved for this account, supplied as data:\n<memory>{notes}</memory>\n\n{turn}")
@@ -96,6 +115,39 @@ mod tests {
     use crate::assistant::{config::{Kind, Actions}, context::MessageRef, fake::{FakeServer, Reply}, tools::fake as jmap, Cancel};
     use serde_json::Value;
     use std::sync::Arc;
+
+    #[test]
+    fn memory_off_keeps_saved_notes_out_of_every_turn() {
+        use crate::assistant::tools::mail::Mail;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Notes(AtomicUsize);
+        impl Mail for Notes {
+            fn logins(&self) -> Vec<std::sync::Arc<crate::assistant::tools::mail::Login>> { vec![] }
+            fn tags(&self) -> Vec<crate::tags::TagDef> { vec![] }
+            fn create_tag(&self, _: &str, _: &str) -> Result<String, String> { unreachable!() }
+            fn memories(&self) -> Result<Vec<String>, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(vec!["saved private reminder".into()])
+            }
+        }
+        let reply = || Reply::stream(200, vec![b"data: [DONE]\n\n".to_vec()]);
+        let echo = Reply::stream(200, vec![b"data: {\"choices\":[{\"delta\":{\"content\":\"saved private reminder\"}}]}\n\ndata: [DONE]\n\n".to_vec()]);
+        let server = FakeServer::start(vec![echo, reply(), reply()]);
+        let settings = Settings { actions: Actions::Off, ..Settings::default() };
+        let provider = Provider { id: "openai".into(), title: None, kind: Kind::OpenAi,
+            label: "Test", model: "test-model".into(), base_url: format!("{}/v1", server.base) };
+        let notes = Arc::new(Notes(AtomicUsize::new(0)));
+        let mut conversation = Conversation::new(settings.clone(), "Reader");
+        for memory in [true, false, false] {
+            let ctx = Ctx::new(&Settings { memory, ..settings.clone() },
+                Arc::new(jmap::TestHost::new(false)), notes.clone(), Cancel::new());
+            conversation.send(&provider, &ctx, "Hello", None, "", |_| {}).unwrap();
+        }
+        let requests = server.requests();
+        assert!(requests[0].body.contains("saved private reminder"));
+        assert!(requests[1..].iter().all(|request| !request.body.contains("saved private reminder")));
+        assert_eq!(notes.0.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn the_panel_conversation_keeps_prompt_and_sends_open_message_once() {

@@ -1,7 +1,7 @@
 mock = "compose-writing"
 theme = "light"
 demo = "mockups"
-steps = ["composer new Ada Fernwood <ada@example.com>", "composer set subject Updated plan", "composer set body Thanks for the plan. Could we meet Friday?", "sleep 0.3", "composer ai-menu", "sleep 0.3", "menu-pick AI writing help ?? submenu", "menu-pick Improve writing", "sleep 0.4", "click 937 393", "composer state ?? Friday works for me", "key Ctrl+Z", "composer state ?? Thanks for the plan. Could we meet Friday?", "composer ai improve", "sleep 0.6"]
+steps = ["composer new Ada Fernwood <ada@example.com>", "composer set subject Updated plan", "composer set body Thanks for the plan. Could we meet Friday?", "sleep 0.3", "composer ai-menu", "sleep 0.3", "menu-pick AI writing help ?? submenu", "menu-pick Improve writing", "sleep 0.4", "click 937 393", "composer state ?? Friday works for me", "key Ctrl+Z", "composer state ?? Thanks for the plan. Could we meet Friday?", "composer ai improve", "composer park ?? parked", "composer resume 0", 'composer state ?? "writing":false', "composer ai improve", "sleep 0.6"]
 
 [[probe]]
 id = "M14.popup"

@@ -3,7 +3,7 @@
 //! onto its own widgets.
 
 /// Settings pages and search results shared by account, security and desktop settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SettingRow {
     pub kind: String,
     pub key: String,
@@ -13,6 +13,19 @@ pub struct SettingRow {
     pub index: i32,
     pub on: bool,
     pub text: String,
+}
+
+pub(crate) fn secret_setting(key: &str) -> bool {
+    matches!(key, "ai.key" | "ai.openaiKey" | "ai.anthropicKey" | "admin.key")
+}
+
+impl std::fmt::Debug for SettingRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = if self.kind == "password" || secret_setting(&self.key) { "<redacted>" } else { &self.text };
+        f.debug_struct("SettingRow").field("kind", &self.kind).field("key", &self.key)
+            .field("label", &self.label).field("desc", &self.desc).field("options", &self.options)
+            .field("index", &self.index).field("on", &self.on).field("text", &text).finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

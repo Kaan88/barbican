@@ -307,12 +307,34 @@ pub fn stored_value(s: &Settings, r: &SettingRow, v: &FormValue) -> Value {
 
 /// A text row typed into and not yet applied: the form's id while the page is unchanged, and the
 /// row's key and page, by which it is applied (a rebuilt page may have moved or dropped it).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Typed {
     pub id: u32,
     pub key: String,
     pub tab: String,
     pub text: String,
+}
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Pending input can also come from password rows supplied by the server.
+        f.debug_struct("Typed").field("id", &self.id).field("key", &self.key)
+            .field("tab", &self.tab).field("text", &"<redacted>").finish()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn assistant_rows_and_pending_edits_hide_keys_even_when_revealed() {
+    let sentinel = "synthetic-debug-credential";
+    let form = crate::assistant::config::Settings { openai_key: sentinel.into(), anthropic_key: sentinel.into(), ..Default::default() };
+    for mask in [[false; 2], [true; 2]] {
+        let rows = ai::rows(&form, &mask);
+        assert!(!format!("{rows:?}").contains(sentinel));
+    }
+    let pending = Typed { id: 0, key: "ai.openaiKey".into(), tab: "ai".into(), text: sentinel.into() };
+    assert!(!format!("{pending:?}").contains(sentinel));
+    assert!(!format!("{form:?}").contains(sentinel));
 }
 
 /// The settings view's state.
@@ -729,10 +751,26 @@ impl Page {
             return Act::Say("Not in the demo: this setting is kept with the AI key.".into());
         }
         if r.key.starts_with("ai.") && self.tab_id() == "ai" {
+            let resets_key = match (&r.key[..], &v) {
+                ("ai.openaiBaseUrl" | "ai.anthropicBaseUrl", FormValue::Text(text)) => r.text != text.trim().trim_end_matches('/'),
+                _ => false,
+            };
+            let cleared_key = resets_key && self.ai_form.as_ref().is_some_and(|form| {
+                if r.key == "ai.openaiBaseUrl" { !form.openai_key.is_empty() }
+                else { !form.anthropic_key.is_empty() }
+            });
             if self.ai_form.as_mut().is_some_and(|form| ai::edit(form, &r.key, v)) {
                 self.cancel_ai_check();
                 self.ai_feedback.clear();
+                if cleared_key {
+                    self.ai_feedback.insert(ai::SAVE.into(), ("Address changed. Re-enter the API key for this address.".into(), None));
+                }
+                if resets_key {
+                    self.ai_revealed = [false; 2];
+                    self.form.set_undo(false);
+                }
                 self.load();
+                if resets_key { self.form.set_undo(true); }
             }
             return Act::Redraw;
         }
