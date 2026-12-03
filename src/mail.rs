@@ -845,7 +845,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
 fn build_rows(st: &ListState, p: &crate::settings::Settings) -> Vec<Mail> {
     let ctx = RowCtx::new(p, st);
     if st.collapse {
-        return render_rows(st, displayed_emails(st, ctx.lp.per_page), 0, String::new(), &ctx);
+        return render_rows(st, displayed_emails(st, ctx.lp.per_page).into_iter(), 0, String::new(), &ctx);
     }
     build_rows_from(st, 0, String::new(), &ctx)
 }
@@ -1146,7 +1146,11 @@ fn fetch_unread_conversations(c: &Client, filter: &Value, size: usize, n: usize)
                     o.remove("__threadMe");
                 }
                 if let Some(siblings) = row["__threadMembers"].as_array_mut() {
-                    if siblings.len() == crate::thread_rows::HYDRATION_LIMIT - 1 { siblings.pop(); }
+                    if siblings.len() == crate::thread_rows::HYDRATION_LIMIT - 1 {
+                        if let Some((oldest, _)) = siblings.iter().enumerate().min_by_key(|(_, m)| crate::thread_rows::timestamp(m)) {
+                            siblings.swap_remove(oldest);
+                        }
+                    }
                     siblings.push(witness);
                 }
             }
@@ -1247,8 +1251,8 @@ pub fn acting_role(folder: &str, ids: &[String]) -> String {
 /// The role a message acts from: "trash" or "junk" only when that is the one mailbox it is in,
 /// else the first other role among its mailboxes ("" for a folder of the user's own).
 pub fn message_role(id: &str) -> String {
-    let Some(m) = email(id).or_else(|| conv_message(id)) else { return String::new() };
-    roles_role(&message_roles(id, &m))
+    LIST.with(|l| l.borrow().message(id).map(|m| roles_role(&message_roles(id, m))))
+        .or_else(|| conv_message(id).map(|m| roles_role(&message_roles(id, &m)))).unwrap_or_default()
 }
 
 /// The roles of the folders message `m` (list row `id`) is in, read in its own account: the
@@ -1933,6 +1937,17 @@ pub fn has_email(id: &str) -> bool {
     LIST.with(|l| l.borrow().location(id).is_some())
 }
 
+/// The count update needs only mailbox membership and whether a message was seen.
+pub fn messages_for_counts(ids: &[String]) -> Vec<Value> {
+    LIST.with(|l| {
+        let l = l.borrow();
+        ids.iter().filter_map(|id| {
+            let m = l.message(id)?;
+            Some(json!({"id": id, "mailboxIds": m["mailboxIds"], "keywords": {"$seen": m["keywords"]["$seen"]}}))
+        }).collect()
+    })
+}
+
 pub fn partial_conversations(ids: &[String]) -> Vec<Value> {
     LIST.with(|l| {
         let l = l.borrow();
@@ -2529,6 +2544,8 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
         p.ids.iter().map(|id| (id.clone(), target.clone())).collect()
     };
     let read_after = action == "delete" && crate::settings::str_pref("deleteAction", "trash") == "trash-and-read";
+    let replace_mailboxes = replaces_mailboxes(action);
+    let archive = action == "archive";
     let marks: &[(&str, bool)] = match action {
         "spam" => &[("$junk", true), ("$notjunk", false)],
         "notspam" => &[("$notjunk", true), ("$junk", false)],
@@ -2541,7 +2558,7 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
         let Some(target) = targets.get(id) else { continue; };
         let mut changes = serde_json::Map::new();
         let mut restore = serde_json::Map::new();
-        if replaces_mailboxes(action) {
+        if replace_mailboxes {
             let destination = json!({target: true});
             if message["mailboxIds"] != destination {
                 changes.insert("mailboxIds".into(), destination);
@@ -2563,7 +2580,7 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
         if !changes.is_empty() {
             updates.push((id.to_string(), Value::Object(changes)));
             p.restore_patches.insert(id.to_string(), Value::Object(restore));
-        } else if action == "archive" {
+        } else if archive {
             p.restore_patches.insert(id.to_string(), json!({}));
         } else {
             p.failures.push((id.to_string(), "The message is already in the destination folder.".into()));
@@ -3360,7 +3377,9 @@ mod tests {
     #[test]
     fn card_delete_promotes_a_sibling_without_shrinking_the_unread_section() {
         let mut first = rich("top", "Alice", "2026-12-03T10:02:00Z", false, false, None);
-        let sibling = rich("sibling", "Bob", "2026-12-03T10:01:00Z", false, false, None);
+        first["threadId"] = json!("same");
+        let mut sibling = rich("sibling", "Bob", "2026-12-03T10:01:00Z", false, false, None);
+        sibling["threadId"] = json!("same");
         first["__unreadSection"] = json!(true);
         first["__threadPartial"] = json!(true);
         first["__conversationFilter"] = json!({"inMailbox": "inbox"});

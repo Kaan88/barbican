@@ -114,7 +114,7 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
 
 pub fn run_resolved_rows(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String], expanded: bool) -> Planned {
     let action = action.to_string();
-    let msgs: Vec<Value> = ids.iter().filter_map(|i| mail::email(i)).collect();
+    let msgs = mail::messages_for_counts(ids);
     let role = mail::acting_role(folder, ids);
     let delete_how = crate::settings::str_pref("deleteAction", "trash");
     let permanent = action == "delete" && (role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false)) || delete_how == "permanent");

@@ -342,6 +342,218 @@ impl Drop for Cleanup<'_> {
     }
 }
 
+struct ReviewFixture<'a> {
+    client: &'a Client,
+    ids: Vec<String>,
+}
+
+impl ReviewFixture<'_> {
+    fn create(&mut self, messages: Vec<Value>) -> Vec<String> {
+        let create: serde_json::Map<_, _> = messages.into_iter().enumerate()
+            .map(|(i, m)| (format!("probe{i}"), m)).collect();
+        let n = create.len();
+        let reply = self.client.call(json!([["Email/set", {"accountId": self.client.account, "create": create}, "create"]])).unwrap();
+        let created = reply[0][1]["created"].as_object().unwrap_or_else(|| panic!("fixture create: {}", reply[0][1]));
+        let ids: Vec<_> = (0..n).filter_map(|i| created.get(&format!("probe{i}"))?["id"].as_str().map(String::from)).collect();
+        self.ids.extend(ids.iter().cloned());
+        assert_eq!(ids.len(), n);
+        ids
+    }
+}
+
+impl Drop for ReviewFixture<'_> {
+    fn drop(&mut self) {
+        let removed: usize = self.ids.chunks(64).map(|ids| self.client.destroy(ids).unwrap_or_default()).sum();
+        eprintln!("Cleaned {removed}/{} round-three fixture messages by id", self.ids.len());
+        if !std::thread::panicking() { assert_eq!(removed, self.ids.len()); }
+    }
+}
+
+fn review_message(tag: &str, i: usize, thread: bool, box_ids: Value, seen: bool, time: &str) -> Value {
+    let mut m = json!({
+        "mailboxIds": box_ids, "keywords": if seen { json!({"$seen": true}) } else { json!({}) },
+        "from": [{"email": "bob@barbican.test"}], "to": [{"email": "alice@barbican.test"}],
+        "messageId": [format!("{tag}.{i}@barbican.test")],
+        "subject": if thread { format!("{tag} conversation") } else { format!("{tag} other row {i}") },
+        "receivedAt": time, "bodyStructure": {"partId": "t", "type": "text/plain"}, "bodyValues": {"t": {"value": "Loopback fixture."}}
+    });
+    if thread && i != 0 {
+        m["inReplyTo"] = json!([format!("{tag}.0@barbican.test")]);
+        m["references"] = m["inReplyTo"].clone();
+    }
+    m
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice test account"]
+fn live_conversation_round_three() {
+    use crate::{mail, thread_rows, ui::actions, unified};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let alice = Arc::new(connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD"));
+    let roles = alice.role_ids().unwrap();
+    let (inbox, archive, junk, trash) = (&roles["inbox"], &roles["archive"], &roles["junk"], &roles["trash"]);
+    let tag = format!("v32roundthree{}", chrono::Utc::now().timestamp_millis());
+    let mut fixture = ReviewFixture { client: &alice, ids: vec![] };
+    let created = fixture.create((0..48).map(|i| {
+        let boxes = match i {
+            0 => json!({inbox: true, archive: true}),
+            40 => json!({junk: true}),
+            _ => json!({inbox: true}),
+        };
+        let hour = if i > 40 { 11 } else { 10 };
+        let time = format!("2026-11-02T{hour}:00:{i:02}Z");
+        review_message(&tag, i, i <= 40, boxes, i != 0 && i != 40, &time)
+    }).collect());
+    let root = &created[0];
+    let latest = &created[39];
+    let spam = &created[40];
+    let read = |ids: &[String]| alice.get_all("Email/get", &alice.account, &ids.iter().cloned().map(Value::from).collect::<Vec<_>>(),
+        Some(&json!(["id", "threadId", "mailboxIds", "keywords"]))).unwrap();
+    let tid = read(std::slice::from_ref(root))[0]["threadId"].as_str().unwrap().to_string();
+    mail::install_mailboxes(&alice.account, &alice.state_key(), alice.mailboxes().unwrap());
+    let server_thread = alice.thread_emails(latest).unwrap();
+    let (shown, _, hidden_spam) = mail::conversation_visibility(latest, &server_thread, false);
+    assert_eq!(hidden_spam, 1);
+    let marks = mail::unread_open_ids(latest, &shown);
+    assert_eq!(marks, [root.clone()]);
+    assert!(mail::unread_open_ids(latest, &mail::conversation_visibility(latest, &server_thread, true).0).contains(spam));
+    assert_eq!(alice.set_keyword(&marks, "$seen", true).unwrap().0, 1);
+    assert_ne!(read(std::slice::from_ref(spam))[0]["keywords"]["$seen"], true);
+    assert_eq!(alice.set_keyword(&marks, "$seen", false).unwrap().0, 1);
+    eprintln!("PASS opening selected visible unread messages and left the hidden Spam reply unread");
+
+    let filter = json!({"operator": "AND", "conditions": [
+        {"inMailbox": inbox}, {"after": "2026-11-02T09:59:59Z"}, {"before": "2026-11-02T12:00:00Z"}]});
+    let (page, section) = mail::fetch_list(&alice, filter.clone(), 1, &[], Some(5), true).unwrap();
+    let row = page.emails.iter().find(|m| m["threadId"] == tid).unwrap();
+    assert_eq!(page.emails[0]["id"], *latest);
+    assert_eq!(row["__unreadSection"], true);
+    assert_eq!(row["__threadPartial"], true);
+    assert_eq!(page.threads[&tid], 41);
+    assert!(thread_rows::members(row).count() <= thread_rows::HYDRATION_LIMIT);
+    assert!(thread_rows::unread(row));
+    let total = page.total;
+    let generation = mail::start_list(filter.clone()).generation;
+    mail::list_loaded(&alice, generation, Ok((page, section))).unwrap().unwrap();
+    let hydrate = |row_id: &str, filter: &Value, generation| {
+        let mut members = alice.complete_conversation(filter, &tid).unwrap();
+        members.retain(|m| m["id"] != unified::real_id(row_id));
+        if let Some((login, shared, _)) = unified::parse_row(row_id) {
+            let key = unified::source_key(login, shared);
+            for m in &mut members { unified::tag_row(m, login, shared, &key); }
+        }
+        assert!(mail::complete_conversations(generation, vec![(row_id.into(), members)]));
+        mail::action_ids(&[row_id.into()])
+    };
+    let ids = hydrate(latest, &filter, generation);
+    assert_eq!(ids.len(), 40);
+    let mut deleted = actions::run_resolved_rows(&ids, "delete", inbox, latest, &ids, true);
+    assert_eq!(mail::list_counts().0, total - 1);
+    mail::apply_remote_record(&alice, &mut deleted.plan).unwrap();
+    assert!(deleted.plan.failures.is_empty(), "{:?}", deleted.plan.failures);
+    assert_eq!(deleted.plan.restore_patches[root]["mailboxIds"], json!({inbox: true, archive: true}));
+    assert!(read(&ids).iter().all(|m| m["mailboxIds"] == json!({trash: true})));
+    assert_eq!(alice.update("Email/set", &alice.account, deleted.plan.restore_patches.into_iter().collect()).unwrap().0, 40);
+    assert_eq!(read(std::slice::from_ref(root))[0]["mailboxIds"], json!({inbox: true, archive: true}));
+    eprintln!("PASS old unread lead promoted in a 40-message Inbox row, Delete moved all 40 and Undo restored Inbox+Archive");
+
+    let archive_filter = json!({"inMailbox": archive});
+    let page = alice.list_page(archive_filter.clone(), 0, None, 200, true).unwrap();
+    let generation = mail::start_list(archive_filter).generation;
+    mail::list_landed_local(generation, page).unwrap();
+    let mut archived = actions::run_resolved_rows(std::slice::from_ref(root), "archive", archive, root, std::slice::from_ref(root), true);
+    mail::apply_remote_record(&alice, &mut archived.plan).unwrap();
+    assert!(archived.plan.failures.is_empty(), "{:?}", archived.plan.failures);
+    assert_eq!(read(std::slice::from_ref(root))[0]["mailboxIds"], json!({inbox: true, archive: true}));
+    eprintln!("PASS Archive in Archive succeeds with both mailbox memberships intact");
+
+    unified::set_active("alice@barbican.test", alice.clone());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (emails, total, threads) = loop {
+        let (rows, total, threads) = unified::fetch(Some(tag.clone()), &HashMap::new(), &HashMap::new(), 50, true).unwrap();
+        if rows.iter().any(|m| unified::real_id(m["id"].as_str().unwrap_or("")) == latest) { break (rows, total, threads); }
+        assert!(Instant::now() < deadline, "search index did not show the unified fixture");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let representative = emails.iter().find(|m| unified::real_id(m["id"].as_str().unwrap_or("")) == latest).unwrap()["id"].as_str().unwrap().to_string();
+    let generation = mail::start_list(json!({"unified": true, "text": tag})).generation;
+    mail::list_landed_local(generation, jmap::ListPage { emails, total, threads, ..Default::default() }).unwrap();
+    let single = std::slice::from_ref(&representative);
+    let removed = actions::run_resolved(single, "delete", mail::CONV, &representative, single);
+    mail::apply_remote(&alice, &removed.plan).unwrap();
+    let promoted = mail::list_ids().into_iter().find(|id| mail::email(id).is_some_and(|m| m["threadId"] == tid)).unwrap();
+    let partial = mail::partial_conversations(std::slice::from_ref(&promoted)).pop().unwrap();
+    assert_eq!(partial["__viewMailbox"], *inbox);
+    let filter = partial.get("__conversationFilter").unwrap();
+    let ids = hydrate(&promoted, filter, generation);
+    assert_eq!(ids.len(), 39);
+    let mut star = actions::run_resolved_rows(&ids, "star", unified::FOLDER_ID, &promoted, &ids, true);
+    mail::apply_remote_record(&alice, &mut star.plan).unwrap();
+    assert!(star.plan.failures.is_empty());
+    assert!(read(&created[..39]).iter().all(|m| m["keywords"]["$flagged"] == true));
+    assert_ne!(read(std::slice::from_ref(latest))[0]["keywords"]["$flagged"], true);
+    assert_ne!(read(std::slice::from_ref(spam))[0]["keywords"]["$flagged"], true);
+    unified::clear();
+    eprintln!("PASS All inboxes retained its source filter after card Delete and Star reached all 39 remaining Inbox members");
+}
+
+#[test]
+#[ignore = "creates a temporary 10,000-message thread on loopback Stalwart"]
+fn live_conversation_action_ten_thousand() {
+    use crate::{mail, ui::actions};
+    use std::time::Instant;
+
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let tag = format!("v32scale{}", chrono::Utc::now().timestamp_millis());
+    let folder = alice.create_mailbox(&tag, None).unwrap();
+    struct FolderCleanup<'a>(&'a Client, String);
+    impl Drop for FolderCleanup<'_> {
+        fn drop(&mut self) {
+            let result = self.0.delete_mailbox(&self.1);
+            eprintln!("Cleaned temporary scale-test folder: {result:?}");
+            if !std::thread::panicking() { result.unwrap(); }
+        }
+    }
+    let _folder_cleanup = FolderCleanup(&alice, folder.clone());
+    let mut fixture = ReviewFixture { client: &alice, ids: vec![] };
+    for start in (0..10_000).step_by(64) {
+        fixture.create((start..(start + 64).min(10_000)).map(|i| {
+            review_message(&tag, i, true, json!({folder.clone(): true}), true, "2026-11-02T10:00:00Z")
+        }).collect());
+    }
+    mail::install_mailboxes(&alice.account, &alice.state_key(), alice.mailboxes().unwrap());
+    let filter = json!({"inMailbox": folder});
+    let page = alice.list_page(filter.clone(), 0, None, 10, true).unwrap();
+    assert_eq!((page.total, page.emails.len()), (1, 1));
+    let row = &page.emails[0];
+    let lead = row["id"].as_str().unwrap().to_string();
+    let tid = row["threadId"].as_str().unwrap().to_string();
+    assert_eq!(page.threads[&tid], 10_000);
+    let generation = mail::start_list(filter.clone()).generation;
+    mail::list_landed_local(generation, page).unwrap();
+    let worker = Instant::now();
+    let mut members = alice.complete_conversation(&filter, &tid).unwrap();
+    let lookup_time = worker.elapsed();
+    members.retain(|m| m["id"] != lead);
+    let ui = Instant::now();
+    assert!(mail::complete_conversations(generation, vec![(lead.clone(), members)]));
+    let ids = mail::action_ids(std::slice::from_ref(&lead));
+    assert!(ids.iter().all(|id| mail::has_email(id)));
+    let mut planned = actions::run_resolved_rows(&ids, "delete", &folder, "", &ids, true);
+    let ui_time = ui.elapsed();
+    assert_eq!(planned.plan.ids.len(), 10_000);
+    assert_eq!(mail::list_counts(), (0, 0));
+    let remote = Instant::now();
+    mail::apply_remote_record(&alice, &mut planned.plan).unwrap();
+    let write_time = remote.elapsed();
+    assert!(planned.plan.failures.is_empty(), "{} failed: {:?}", planned.plan.failures.len(), planned.plan.failures.first());
+    assert_eq!(planned.plan.restore_patches.len(), 10_000);
+    eprintln!("PASS 10,000-message Delete: exact membership lookup {lookup_time:?}, list completion/validation/optimistic action {ui_time:?}, server write {write_time:?}");
+}
+
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_reader_parity() {

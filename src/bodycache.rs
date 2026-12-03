@@ -10,7 +10,7 @@
 //!
 //! Signing out clears it; a fetch that started before that (`generation`) stores nothing.
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const MAX_ENTRIES: usize = 120;
@@ -19,6 +19,19 @@ const MAX_THREADS: usize = 120;
 const MAX_THREAD_BYTES: usize = 8 * 1024 * 1024;
 
 type Key = (String, String);
+
+fn local_ids(ids: &[String], account: impl Fn(&str) -> Option<String>, real: impl Fn(&str) -> String)
+    -> (HashMap<String, HashSet<String>>, HashMap<String, HashSet<String>>) {
+    let mut listed = HashMap::<String, HashSet<String>>::new();
+    let mut server = HashMap::<String, HashSet<String>>::new();
+    for id in ids {
+        if let Some(owner) = account(id) {
+            listed.entry(owner.clone()).or_default().insert(id.clone());
+            server.entry(owner).or_default().insert(real(id));
+        }
+    }
+    (listed, server)
+}
 
 pub struct BodyCache {
     max_entries: usize,
@@ -215,13 +228,14 @@ impl BodyCache {
     /// cached conversations take the change too, in whichever account holds them. `ids` are
     /// list ids; `real` maps one to the server's id (conversation rows use those).
     pub fn patch_local(&mut self, ids: &[String], account: impl Fn(&str) -> Option<String>, real: impl Fn(&str) -> String, f: &dyn Fn(&mut Value)) {
-        let named: Vec<_> = ids.iter().filter_map(|id| Some((account(id)?, id))).collect();
+        if self.bodies.is_empty() && self.threads.is_empty() { return; }
+        let (listed, server) = local_ids(ids, account, real);
         for ((acc, id), (v, _)) in self.bodies.iter_mut() {
-            if named.iter().any(|(a, i)| a == acc && *i == id) { f(Arc::make_mut(v)); }
+            if listed.get(acc).is_some_and(|ids| ids.contains(id)) { f(Arc::make_mut(v)); }
         }
-        let real: Vec<_> = named.into_iter().map(|(a, id)| (a, real(id))).collect();
         for ((acc, _), (rows, _)) in self.threads.iter_mut() {
-            let matches = |row: &Value| real.iter().any(|(a, id)| a == acc && row["id"] == id.as_str());
+            let Some(ids) = server.get(acc) else { continue; };
+            let matches = |row: &Value| row["id"].as_str().is_some_and(|id| ids.contains(id));
             if rows.iter().any(matches) {
                 for r in Arc::make_mut(rows).iter_mut() {
                     if matches(r) { f(r); }
@@ -233,12 +247,14 @@ impl BodyCache {
     /// Messages left the list by a local action (moved, deleted): their bodies go, and so do
     /// the conversations they were in (re-read on the next open).
     pub fn remove_local(&mut self, ids: &[String], account: impl Fn(&str) -> Option<String>, real: impl Fn(&str) -> String) {
-        let named: Vec<_> = ids.iter().filter_map(|id| Some((account(id)?, id))).collect();
-        let keys: Vec<Key> = self.bodies.keys().filter(|(acc, id)| named.iter().any(|(a, i)| a == acc && *i == id)).cloned().collect();
+        if self.bodies.is_empty() && self.threads.is_empty() { return; }
+        let (listed, server) = local_ids(ids, account, real);
+        let keys: Vec<Key> = self.bodies.keys().filter(|(acc, id)| listed.get(acc).is_some_and(|ids| ids.contains(id))).cloned().collect();
         for (a, id) in keys { self.remove(&a, &id); }
-        let real: Vec<_> = named.into_iter().map(|(a, id)| (a, real(id))).collect();
         let gone: Vec<Key> = self.threads.iter()
-            .filter(|((acc, _), (rows, _))| rows.iter().any(|r| real.iter().any(|(a, id)| a == acc && r["id"] == id.as_str())))
+            .filter(|((acc, _), (rows, _))| server.get(acc).is_some_and(|ids| {
+                rows.iter().any(|r| r["id"].as_str().is_some_and(|id| ids.contains(id)))
+            }))
             .map(|(k, _)| k.clone()).collect();
         for (a, t) in gone { self.drop_thread(&a, &t); }
     }

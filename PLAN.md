@@ -1861,6 +1861,13 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - Kept rows preserve their members through raw deltas. An unread-first row keeps its section when a card deletion promotes a sibling. A sync begun before a local removal is discarded so it cannot restore the deleted card. Collapsed queries use the server's thread keyword sort when advertised and the list orders pins within each displayed page when using the time-sorted query.
 - Round-two mockshot passed 16 light and dark mail screens with no foreground capture, including single-message reader Delete and spam shortcut, a conversation Delete with one Undo, and the held-key guard. Comparisons are in `../review/img/v32-threads/round2/`. Loopback Stalwart advertised the thread keyword sort. A 4,300-message text search took 25.1 ms cold and 15.9 ms at the same query state, with 32 of 64 thread messages hydrated and all 64 resolved on action. The separate uncapped ID scan took 5.1 ms.
 
+#### Round-three conversation review
+
+- Unread-first promotion, card deletion and Undo transfer the conversation's hydration flag and source view together. The unread section can retain an older unread reply inside the 32-message display budget. A later row action resolves all matching members against the original view, including All inboxes after a card deletion.
+- Delete, Spam and Not spam recheck each member's source and replace the mailbox set with the destination. Undo records the fresh full mailbox set. Move and Archive still patch the source and destination. Archive treats a message already in that folder as successful. Virtual views use each member's source account and the folders eligible for the view.
+- Auto-read uses the same conversation visibility rule as the cards. Trash and Spam replies are eligible when opening in those folders or choosing Show. Mark all read uses the conversation's unread state. Navigation follows the displayed pin order.
+- Message lookups use a lazily rebuilt row-and-member index. Bulk actions use sets for membership and receipt reconciliation. The live checks cover a 40-message unread-first conversation, source routing after All inboxes promotion, Spam visibility, full mailbox Undo, Archive and a 10,000-message action.
+
 ## v31-pin2: toolkit Q1–Q8 (2026-12-03)
 
 - Pin Cargo.toml and Cargo.lock from 0ac7189 to f43818dfb6c31b84beef3e31d90246824a0c1ca3.
