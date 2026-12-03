@@ -114,16 +114,31 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
     let delete_how = crate::settings::str_pref("deleteAction", "trash");
     let permanent = action == "delete" && (role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false)) || delete_how == "permanent");
     let read_after = action == "delete" && delete_how == "trash-and-read";
-    let deltas = mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after);
+    // the folder counts on screen are the active account's: another account's message (a unified
+    // row) is in folders of its own, whose ids may be the same short ids as folders here
+    let deltas = if ids.iter().any(|i| mail::foreign(i)) { Vec::new() }
+        else { mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after) };
     mail::adjust_counts(&deltas);
     // what each message was, before the change (an undo puts it back)
     let mut undo = crate::undo::capture(&action, mail::listed_rows(ids), mail::list_generation(), deltas.clone(),
         ids.first().and_then(|i| mail::shared_account(i)), permanent, read_after);
     // which of them the list kept listed (a move takes them out of that set)
     if let Some(u) = undo.as_mut() { u.kept = mail::kept_among(ids); }
+    if let Some(u) = undo.as_mut() { u.text = undo_text(&action, ids, u.rows.len()); }
     let revert = mail::revert_for(ids, &action);
     let plan = mail::apply_local(ids, &action, folder, open, selection);
     Planned { plan, deltas, revert, undo }
+}
+
+/// The toast of `action` on `n` messages (of which `ids` are some): a move to another account's
+/// folder names that account's folder (its id may name another folder here). The whole
+/// selection's count when its groups are merged into one undo.
+pub fn undo_text(action: &str, ids: &[String], n: usize) -> String {
+    if let (Some(f), Some(first)) = (action.strip_prefix("move:"), ids.first().filter(|i| mail::foreign(i))) {
+        let name = crate::unified::row_boxes(first).and_then(|b| b.iter().find(|m| m["id"] == f).and_then(|m| m["name"].as_str().map(String::from)));
+        return crate::undo::move_toast(n, &name.unwrap_or_default());
+    }
+    crate::undo::toast_text(action, n)
 }
 
 /// A selection split by folder role (`mail::role_groups`) as the actions each group gets:
@@ -217,6 +232,8 @@ pub struct Picker {
     /// The filter field's text: only the folders whose name has it show.
     pub filter: mdshared_ui::textfield::TextField,
     pub filter_input: mdshared_ui::textfield::FieldInput,
+    /// The account the folders are of (`reader_actions::write_source`; "" the account on screen).
+    pub source: String,
 }
 
 impl Picker {
@@ -246,7 +263,7 @@ impl Picker {
         let mut filter = mdshared_ui::textfield::TextField::new();
         filter.set_undo(true);
         let filter_input = super::textin::input("mdmail.field.move");
-        Picker { outline, names, scroll: 0.0, ids, filter, filter_input }
+        Picker { outline, names, scroll: 0.0, ids, filter, filter_input, source: String::new() }
     }
 
     /// The chosen folder: only one the filter shows (a hidden choice is no choice).
