@@ -111,7 +111,18 @@ impl Shell {
     fn undo_refused(&self, u: &MailUndo) -> Option<String> {
         if !matches!(self.session, Session::Live { .. }) { return None; }
         if !u.pending.is_empty() { return Some("The conversation change is still being confirmed.".into()); }
-        undo_refusal(u, |g| self.write_client(g).map(|_| ()))
+        undo_refusal(u, |g| {
+            let client = self.write_client(g)?;
+            if g.first().is_some_and(|id| crate::shared_mail::is_shared(id)) {
+                crate::shared_mail::account_writable(&client, &client.account)?;
+            }
+            Ok(())
+        }).or_else(|| {
+            if undo::moves(&u.action) { return None; }
+            undo::keyword_undo(u).into_iter().find_map(|(action, ids)| {
+                self.resolved_shared_action_error(&ids, &action, self.open.as_deref().unwrap_or(mail::CONV)).map(str::to_string)
+            })
+        })
     }
 
     /// Undoes mail action `u` (entry `seq`): locally at once, then on the server. "Action undone"

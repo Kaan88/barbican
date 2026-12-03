@@ -69,6 +69,7 @@ mod rte;
 mod mail;
 mod undo;
 mod unified;
+mod shared_mail;
 mod oauth;
 mod profile;
 mod redirect;
@@ -868,11 +869,10 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
         return mail::folder_filter(m, text.as_deref());
     }
     match (mailbox, text) {
-        (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
+        (Some(m), t) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, t.as_deref()),
         (m, Some(t)) => search_filter(m.as_deref(), &t, &settings::str_pref("searchDefaultScope", "all")),
         (Some(m), None) if m == "__scheduled" => json!({"scheduled": true}),
         (Some(m), None) if m == mail::STARRED => mail::folder_filter(&m, None),
-        (Some(m), None) if m == unified::FOLDER_ID => json!({"unified": true}),
         (Some(m), None) => json!({"inMailbox": m}),
         _ => json!({}),
     }
@@ -882,7 +882,7 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
 /// default scope is (that one is for new searches); All inboxes keeps its merged inboxes.
 pub(crate) fn folder_search_filter(mailbox: Option<String>, text: Option<String>) -> Value {
     match (mailbox, text) {
-        (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
+        (Some(m), Some(t)) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, Some(&t)),
         (m, Some(t)) => search_filter(m.as_deref(), &t, "folder"),
         (m, None) => folder_filter_for(m, None),
     }

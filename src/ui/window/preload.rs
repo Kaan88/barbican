@@ -40,6 +40,7 @@ impl Shell {
     pub(super) fn store_left_list(&mut self) {
         let Session::Live { client, .. } = &self.session else { return };
         let Some((filter, unread_first, page, section)) = mail::first_page_snapshot() else { return };
+        if filter["__sharedAccount"].is_string() { return; }
         let key = listcache::key(&client.state_key(), &filter, unread_first, mail::list_collapsed());
         listcache::with(|c| c.put(key, page, section));
     }
@@ -47,7 +48,7 @@ impl Shell {
     /// The first page of a list just started (`mail::start_list`): from the cache at once when
     /// it is known, else from the demo or the server; a cached page is refreshed behind.
     pub(super) fn land_first_page(&mut self, cx: &mut Cx<'_, Msg>, load: mail::ListLoad, demo_list: Option<DemoList>) {
-        let cacheable = self.searching.is_none() && load.filter["text"].is_null() && load.filter["scheduled"] != true;
+        let cacheable = self.searching.is_none() && !load.filter["__sharedAccount"].is_string() && load.filter["text"].is_null() && load.filter["scheduled"] != true;
         match &self.session {
             Session::Demo { account } => {
                 let account = *account;
@@ -84,7 +85,10 @@ impl Shell {
             Session::Live { client, .. } => {
                 if load.filter["unified"] == true && crate::unified::cross_account() {
                     crate::unified::warm_up(Some(Arc::new(|| {
-                        post::post(Msg::Push(HashSet::from([crate::livesync::SHARED_MAIL.to_string()])));
+                        post::hop(|sh, cx| {
+                            sh.push_types.insert("SharedEmail".into());
+                            sh.timers.arm(Timer::Push, cx.now());
+                        });
                     })));
                 }
                 let c = client.clone();
@@ -115,7 +119,7 @@ impl Shell {
 
     /// Fetches the first page of folder `id` into the cache unless it is there or on its way.
     pub(super) fn prefetch_folder(&mut self, id: &str) {
-        if self.open.as_deref() == Some(id) && self.searching.is_none() { return; }
+        if crate::shared_mail::is_shared(id) || (self.open.as_deref() == Some(id) && self.searching.is_none()) { return; }
         // (a full cache drops its least recently used page: `ListCache::put` evicts)
         // one request at a time: the newest folder hovered while one is fetched waits its turn
         if HOVER_BUSY.swap(true, Ordering::SeqCst) { if let Ok(mut n) = HOVER_NEXT.lock() { *n = Some(id.to_string()); } return; }

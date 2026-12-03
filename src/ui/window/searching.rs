@@ -13,13 +13,17 @@ impl Shell {
         if self.searching.is_none() { return; }
         let Session::Live { client, .. } = &self.session else { return };
         let filter = mail::list_filter();
+        let (scope, filter) = match filter["__sharedAccount"].as_str() {
+            Some(account) => (Some(client.scoped(account)), filter["filter"].clone()),
+            None => (None, filter),
+        };
         if !crate::search_ui::wants_snippets(&filter) { return; }
         let ids = crate::search_ui::missing_snippets(mail::list_ids());
         if ids.is_empty() { return; }
         crate::search_ui::store_snippets(ids.iter().map(|id| (id.clone(), vec![], vec![])).collect());
         let (c, generation) = (client.clone(), mail::list_generation());
         std::thread::spawn(move || {
-            let Ok(found) = crate::search_ui::fetch_snippets(&c, &filter, &ids) else { return };
+            let Ok(found) = crate::search_ui::fetch_snippets(scope.as_ref().unwrap_or(&c), &filter, &ids) else { return };
             if found.is_empty() { return; }
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) || mail::list_generation() != generation { return; }
@@ -745,6 +749,7 @@ impl Shell {
     /// The open Trash or Junk's retention line (Bulwark's notice, or the offer to turn it on):
     /// its role and the note; None elsewhere, while searching, or with no days set.
     pub(super) fn retention_note(&self) -> Option<(&'static str, crate::retention::Note)> {
+        if self.shared_has_open() { return None; }
         if self.searching.is_some() { return None; }
         let role = mail::mailbox_role(self.open.as_deref()?);
         let role = crate::retention::ROLES.iter().find(|r| r.0 == role)?.0;

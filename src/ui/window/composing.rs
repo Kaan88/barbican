@@ -125,6 +125,7 @@ pub struct CompState {
     /// The identities were asked for with this reply; kept until they arrive (a send before
     /// then asks again instead of letting the server pick the sender).
     pub ids_pending: Option<compose::ReplyFrom>,
+    ids_reply: Option<compose::ReplyFrom>,
     /// Quitting waits for the draft save.
     pub quitting: bool,
     /// A save at quit failed or took too long: a quit before this quits anyway.
@@ -578,6 +579,7 @@ impl Shell {
     /// its signature.
     pub(super) fn load_identities(&mut self, reply: compose::ReplyFrom) {
         let (login, base) = self.compose_login();
+        self.comp.ids_reply = Some(reply.clone());
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();
@@ -622,6 +624,23 @@ impl Shell {
                 // a From the user picked (or a parked or recovered draft had) stays, by its address
                 if let Some(k) = self.composer.as_mut() { keep_chosen_from(k, idx); if !k.from_chosen { k.from_index = idx; } }
             }
+        }
+    }
+
+    pub(super) fn compose_identities_changed(&mut self, ids: &[Value]) {
+        if self.composer.is_none() || self.comp.ids_pending.is_some() { return; }
+        let Some(reply) = self.comp.ids_reply.clone() else { return };
+        self.comp.ids_error = None;
+        let (login, base) = self.compose_login();
+        let before = compose::from_list();
+        let (idx, over) = compose::set_identities(&login, &base, ids, &reply);
+        // An already rendered From menu holds indices into the old list.
+        if before != compose::from_list() { self.menu = None; }
+        let Some(k) = self.composer.as_mut() else { return };
+        keep_chosen_from(k, idx);
+        if !k.from_chosen {
+            k.from_index = idx;
+            if k.from_override.is_none() { k.from_override = over; }
         }
     }
 

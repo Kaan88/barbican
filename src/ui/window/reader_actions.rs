@@ -74,9 +74,11 @@ pub(super) fn undo_groups(u: &crate::undo::MailUndo, loaded: &[String], inbox: O
 pub(super) fn queue_restore(q: &crate::writeq::Queues, session: &Arc<jmap::Client>, active: &str, ids: &[String], patches: Vec<(String, Value)>, phish: bool,
                             login: impl Fn(&str) -> Option<Arc<jmap::Client>>, done: impl FnOnce(Result<(), String>) + Send + 'static) -> Result<(), String> {
     let owner = owner_of(session, active, ids, login)?;
+    let shared = ids.first().is_some_and(|id| crate::shared_mail::is_shared(id));
     crate::writeq::other(q, &owner, move |w: &jmap::Client| {
         // the client is scoped to the rows' account: its own id is theirs
         let acct = w.account.clone();
+        if shared { crate::shared_mail::check_restore(w, &patches)?; }
         if phish {
             let junk = w.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
             let ids: Vec<Value> = patches.iter().map(|(id, _)| Value::from(id.clone())).collect();
@@ -180,6 +182,7 @@ mod row_source_tests {
                 let name = c[0].as_str().unwrap_or("").to_string();
                 out.push(match name.as_str() {
                     "Mailbox/get" => json!([name, {"list": [{"id": "in", "role": "inbox", "name": "Inbox"}, {"id": format!("trash-{acct}"), "role": "trash", "name": "Trash"}], "state": "s"}, c[2]]),
+                    "Email/set" if c[1]["destroy"].is_array() => json!([name, {"destroyed": c[1]["destroy"]}, c[2]]),
                     _ => json!([name, {"updated": {}}, c[2]]),
                 });
             }
@@ -188,7 +191,7 @@ mod row_source_tests {
     }
 
     fn plan(action: &str, shared: Option<&str>) -> mail::ApplyPlan {
-        mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, received: vec![],
+        mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, read_after: false, received: vec![],
             archive_mode: "single".into(), removed: false, close_reader: false, open_next: None }
     }
 
@@ -636,16 +639,21 @@ impl Shell {
             self.tag_menu_ids(cx, vec![id], true, at);
         } else if action == CopyCode {
             self.copy_code(cx, &row.code);
-        } else {
-            let junk = mail::acting_role(self.open.as_deref().unwrap_or_default(), std::slice::from_ref(&id)) == "junk";
-            let name = match action {
-                Delete => "delete", Star if row.flagged => "unstar", Star => "star",
-                Read if row.unread => "read!", Read => "unread!", Archive => "archive",
-                Spam if junk => "notspam", Spam => "spam", _ => return,
-            };
+        } else if let Some(name) = self.row_mail_action(index, action) {
             self.act(cx, vec![id], name, true);
         }
         cx.request_redraw_all();
+    }
+
+    pub(super) fn row_mail_action(&self, index: usize, action: mlist::RowAction) -> Option<&'static str> {
+        use mlist::RowAction::*;
+        let row = self.mlist.rows.get(index)?;
+        Some(match action {
+            Delete => "delete", Star if row.flagged => "unstar", Star => "star",
+            Read if row.unread => "read!", Read => "unread!", Archive => "archive", Tag => "tag",
+            Spam if mail::acting_role(self.open.as_deref().unwrap_or_default(), std::slice::from_ref(&row.id)) == "junk" => "notspam",
+            Spam => "spam", More | CopyCode => return None,
+        })
     }
 
     pub(super) fn copy_code(&mut self, cx: &mut Cx<'_, Msg>, text: &str) {

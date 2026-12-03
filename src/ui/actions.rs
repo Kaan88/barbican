@@ -118,7 +118,7 @@ pub fn run_resolved_rows(ids: &[String], action: &str, folder: &str, open: &str,
     let role = mail::acting_role(folder, ids);
     let delete_how = crate::settings::str_pref("deleteAction", "trash");
     let permanent = action == "delete" && (role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false)) || delete_how == "permanent");
-    let read_after = action == "delete" && delete_how == "trash-and-read";
+    let read_after = action == "delete" && !permanent && delete_how == "trash-and-read";
     // the folder counts on screen are the active account's: another account's message (a unified
     // row) is in folders of its own, whose ids may be the same short ids as folders here
     let move_scope = if expanded && (crate::undo::moves(&action) || action.starts_with("moveto:")) {

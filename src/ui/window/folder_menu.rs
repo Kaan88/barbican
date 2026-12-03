@@ -49,6 +49,8 @@ pub enum FCmd {
     Import(String),
     ImportFiles(String, bool),
     CancelTransfer,
+    SharedSettings,
+    SharedPreference(String),
 }
 
 /// What the confirm dialog asks about.
@@ -141,7 +143,23 @@ impl Shell {
         let mut opens: Vec<(usize, Vec<MarkedItem<Pick>>)> = Vec::new();
         let items: Vec<MarkedItem<Pick>> = match &key {
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
+            Key::Section(Section::Shared) => vec![Item::new(f(FCmd::SharedSettings), "Manage shared mail accounts").icon(icons::GEAR).into()],
             Key::Section(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
+            Key::Folder(id) if crate::shared_mail::is_shared(id) => {
+                let Some((_, account, real)) = crate::shared_mail::folder_ref(id) else { return };
+                let mut items = Vec::new();
+                if let Some(box_) = crate::shared_mail::folder(id) {
+                    let can_mark = matches!(&self.session, Session::Live { client, user } if
+                        crate::shared_mail::check_read_filter(client, user, account, &json!({"inMailbox": real})).is_ok())
+                        && box_["unreadEmails"].as_i64().unwrap_or(0) > 0;
+                    items.push(Item::new(f(FCmd::MarkRead(id.clone(), false)), "Mark all as read").icon(icons::UNREAD).enabled(can_mark).into());
+                }
+                if real == crate::shared_mail::ACCOUNT_HEADER || self.tree.outline.parent(&key) == Some(&Key::Section(Section::Shared)) {
+                    items.push(Item::new(f(FCmd::SharedPreference(format!("{}visibility:{account}", crate::shared_mail::ACTION))), "Hide shared account").into());
+                    items.push(Item::new(f(FCmd::SharedSettings), "Manage shared mail accounts").icon(icons::GEAR).into());
+                }
+                items
+            }
             Key::Folder(id) if id == PENDING || mail::is_virtual_folder(id) => return,
             Key::Folder(id) => {
                 let role = mail::mailbox_role(id);
@@ -253,6 +271,11 @@ impl Shell {
         self.rx.last = format!("folder {c:?}");
         match c {
             FCmd::MarkRead(id, tree) => self.folder_mark_read(cx, &id, tree),
+            FCmd::SharedPreference(key) => self.shared_setting(cx, &key),
+            FCmd::SharedSettings => {
+                self.go_view(cx, RailItem::Settings);
+                if let Some(page) = self.settings_page.as_mut() { page.open_id("appearance"); }
+            }
             FCmd::NewFolder(parent) => {
                 if let Some(i) = self.tree.add_pending(parent.as_deref()) {
                     self.reveal_tree_row(cx, i);
@@ -440,6 +463,10 @@ impl Shell {
 
     /// Mark all as read: the list's rows at once when it shows that folder, the count, then the server.
     fn folder_mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str, tree: bool) {
+        if let Some((_, account, folder)) = crate::shared_mail::folder_ref(id) {
+            if crate::shared_mail::folder(id).is_none() { return; }
+            return self.mark_query_read(cx, Some(account), json!({"inMailbox": folder}));
+        }
         let name = self.tree.label(&Key::Folder(id.to_string()));
         let folders = if tree { crate::folders::subtree(&mail::mailboxes(), id) } else { vec![id.to_string()] };
         if self.demo {
@@ -750,7 +777,7 @@ impl Shell {
     /// F2 on the tree's selected folder or tag: rename it. True: taken.
     pub(super) fn tree_f2(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         match self.tree.outline.selected().cloned() {
-            Some(Key::Folder(id)) if mail::mailbox_role(&id).is_empty() && !mail::is_virtual_folder(&id) => { self.folder_cmd(cx, FCmd::Rename(id)); true }
+            Some(Key::Folder(id)) if !crate::shared_mail::is_shared(&id) && mail::mailbox_role(&id).is_empty() && !mail::is_virtual_folder(&id) => { self.folder_cmd(cx, FCmd::Rename(id)); true }
             Some(Key::Tag(id)) => { self.folder_cmd(cx, FCmd::TagRename(id)); true }
             _ => false,
         }
@@ -761,7 +788,7 @@ impl Shell {
     pub(super) fn arm_folder_drag(&mut self, cx: &mut Cx<'_, Msg>, row: usize, key: &Key, x: f32, y: f32) -> bool {
         let Key::Folder(id) = key else { return false };
         if self.fm.rename.is_some() || cx.mods().ctrl || cx.mods().shift || id == PENDING
-            || mail::is_virtual_folder(id) || !mail::mailbox_role(id).is_empty() { return false; }
+            || crate::shared_mail::is_shared(id) || mail::is_virtual_folder(id) || !mail::mailbox_role(id).is_empty() { return false; }
         let area = self.side_parts(self.frame(cx).side).tree;
         let Some(rect) = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, row) else { return false };
         self.fm.reorder.press(x, y, id.clone(), rect);
@@ -776,7 +803,7 @@ impl Shell {
         let area = self.side_parts(self.frame(cx).side).tree;
         let i = self.tree.outline.row_at(area, self.m.row_pitch, self.tree_scroll, x, y)?;
         let Key::Folder(target) = &self.tree.outline.visible().get(i)?.id else { return None };
-        if target == id || target == PENDING || mail::is_virtual_folder(target) { return None; }
+        if target == id || target == PENDING || crate::shared_mail::is_shared(target) || mail::is_virtual_folder(target) { return None; }
         let r = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i)?;
         let fraction = (y - r.y) / r.h;
         let zone = if fraction < 0.25 { "before" } else if fraction > 0.75 { "after" } else { "inside" };
@@ -884,7 +911,7 @@ impl Shell {
         };
         let open = self.open.clone().unwrap_or_default();
         match &key {
-            Key::Folder(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || mail::is_virtual_folder(f)),
+            Key::Folder(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || crate::shared_mail::is_shared(f) || mail::is_virtual_folder(f)),
             Key::Tag(t) => mdnd::mail_drop_target(None, Some(t), &open, |_| false),
             Key::Section(_) => None,
         }
