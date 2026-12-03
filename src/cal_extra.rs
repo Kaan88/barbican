@@ -782,27 +782,104 @@ const FEED_MAX_BYTES: u64 = 20_000_000;
 /// (the name is resolved once), so a DNS answer that changes cannot redirect it (G-006). The body
 /// is never read past FEED_MAX_BYTES (checked while reading). A system proxy is not used: it
 /// would resolve the name itself, beyond the check.
-fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
+pub fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
+    crate::feed_guard::follow(url, &crate::feed_guard::system_resolve, request_feed)
+}
+
+fn request_feed(hop: &crate::feed_guard::Hop) -> Result<crate::feed_guard::Step, String> {
     use std::io::Read;
-    crate::feed_guard::follow(url, &crate::feed_guard::system_resolve, |hop| {
-        let mut b = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).user_agent("mdmail calendar")
-            .redirect(reqwest::redirect::Policy::none()).no_proxy();
-        if let Some(pin) = &hop.pin { b = b.resolve_to_addrs(&hop.host, pin); }
-        let http = b.build().map_err(|e| e.to_string())?;
-        let mut req = http.get(hop.url.clone());
-        if let Some((user, pass)) = &hop.auth { req = req.basic_auth(user, Some(pass)); }
-        let resp = req.send().map_err(|e| format!("Could not fetch the calendar: {e}"))?;
-        if crate::redirect::is_redirect(resp.status().as_u16()) {
-            return Ok(crate::feed_guard::Step::Redirect(resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from)));
-        }
-        if !resp.status().is_success() { return Err(format!("The calendar address answered {}.", resp.status())); }
-        if resp.content_length().is_some_and(|n| n > FEED_MAX_BYTES) { return Err("The calendar is too large.".into()); }
-        let mut body = vec![];
-        resp.take(FEED_MAX_BYTES + 1).read_to_end(&mut body).map_err(|e| e.to_string())?;
-        if body.len() as u64 > FEED_MAX_BYTES { return Err("The calendar is too large.".into()); }
-        if !String::from_utf8_lossy(&body[..body.len().min(4096)]).contains("BEGIN:VCALENDAR") { return Err("This address doesn't return a calendar (.ics).".into()); }
-        Ok(crate::feed_guard::Step::Done(body))
-    })
+    use crate::feed_guard::Step;
+    let mut b = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).user_agent("mdmail calendar")
+        .redirect(reqwest::redirect::Policy::none()).no_proxy();
+    if let Some(pin) = &hop.pin { b = b.resolve_to_addrs(&hop.host, pin); }
+    let http = b.build().map_err(|e| e.to_string())?;
+    let mut req = http.get(hop.url.clone());
+    if let Some((user, pass)) = &hop.auth { req = req.basic_auth(user, Some(pass)); }
+    let resp = req.send().map_err(|e| format!("Could not fetch the calendar: {}", e.without_url()))?;
+    let status = resp.status();
+    if crate::redirect::is_redirect(status.as_u16()) {
+        return Ok(Step::Redirect(resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from)));
+    }
+    if status == reqwest::StatusCode::NOT_FOUND { return Err("Calendar not found (HTTP 404).".into()); }
+    if !status.is_success() { return Err(format!("The calendar address answered {status}.")); }
+    if resp.content_length().is_some_and(|n| n > FEED_MAX_BYTES) { return Err("The calendar is too large.".into()); }
+    let mut body = vec![];
+    resp.take(FEED_MAX_BYTES + 1).read_to_end(&mut body).map_err(|_| "Could not read the calendar download.")?;
+    if body.len() as u64 > FEED_MAX_BYTES { return Err("The calendar is too large.".into()); }
+    // Some servers serve .ics as plain text. Check the calendar header in the body itself.
+    let head = String::from_utf8_lossy(&body[..body.len().min(4096)]);
+    if !head.trim_start_matches('\u{feff}').trim_start().lines().next().is_some_and(|line| line.trim_end().eq_ignore_ascii_case("BEGIN:VCALENDAR")) {
+        return Err("This address doesn't return a calendar (.ics).".into());
+    }
+    Ok(Step::Done(body))
+}
+
+#[cfg(test)]
+pub(crate) mod url_fixture {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    pub(crate) fn calendar(body: &[u8]) -> Vec<u8> {
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/calendar\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    pub(crate) fn fetch(response: Vec<u8>) -> Result<Vec<u8>, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut conn = loop {
+                match listener.accept() {
+                    Ok((conn, _)) => break conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) => panic!("Calendar fixture received no connection: {e}"),
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut b = [0];
+                conn.read_exact(&mut b).unwrap();
+                request.push(b[0]);
+            }
+            assert!(request.starts_with(b"GET /calendar.ics HTTP/1.1\r\n"));
+            conn.write_all(&response).unwrap();
+        });
+        let url = format!("http://calendar.example.org:{}/calendar.ics", addr.port());
+        // Simulate a public DNS answer. Route only the already-checked fixture request to the
+        // local listener. Production still connects to the addresses approved by the guard.
+        let resolve = |host: &str, _: u16| {
+            assert_eq!(host, "calendar.example.org");
+            Ok(vec!["93.184.216.34".parse().unwrap()])
+        };
+        let result = crate::feed_guard::follow(&url, &resolve, |hop| {
+            assert_eq!(hop.url.as_str(), url);
+            let fixture = crate::feed_guard::Hop { url: hop.url.clone(), host: hop.host.clone(), pin: Some(vec![addr]), auth: None };
+            request_feed(&fixture)
+        });
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn url_download_uses_the_feed_checks() {
+        let ics = include_bytes!("../docs/mockups/assets/team-offsite.ics");
+        assert_eq!(fetch(calendar(ics)).unwrap(), ics);
+        assert!(fetch_feed("http://127.0.0.1:9/calendar.ics").unwrap_err().contains("local network"));
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://localhost/calendar.ics\r\nContent-Length: 0\r\n\r\n";
+        assert!(fetch(redirect.to_vec()).unwrap_err().contains("redirected to localhost"));
+        let oversized = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", FEED_MAX_BYTES + 1);
+        assert!(fetch(oversized.into_bytes()).unwrap_err().contains("too large"));
+        let html = calendar(b"<html>BEGIN:VCALENDAR is mentioned in an error page</html>");
+        assert!(fetch(html).unwrap_err().contains("doesn't return a calendar"));
+        assert!(fetch(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()).unwrap_err().contains("not found"));
+    }
 }
 
 /// A feed event without a UID gets one from what identifies it in the feed (url, start, title;

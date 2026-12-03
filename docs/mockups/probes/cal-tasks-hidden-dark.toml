@@ -1,0 +1,26 @@
+mock = "cal-week"
+demo = "mockups"
+theme = "dark"
+steps = ["cal open", "cal view week", "cal view tasks", "cal select t2", "settings open", "settings tab calendar", "settings set enableCalendarTasks off", "settings close", "cal open", 'cal state ?? "tasks_enabled":false', "key l", 'cal state ?? "view":"week"', 'cal state ?? "task_focus":false']
+
+[[probe]]
+id = "CAL.header"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 30
+to = 50
+token = "--line"
+ctol = 3
+expect = 40
+tol = 1
+
+[[probe]]
+id = "CAL.event-view"
+pkg = "CAL"
+kind = "present"
+rect = [960, 52, 1210, 84]
+token = "--accent"
+ctol = 4
+min = 100

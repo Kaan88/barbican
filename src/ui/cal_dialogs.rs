@@ -1,7 +1,6 @@
-//! The Calendar screen's two small dialogs (mockups `docs/mockups/cal-import.html` and
-//! `cal-subscribe.html`), opened from the head's More menu as in Bulwark's calendar toolbar:
+//! The Calendar screen's import and subscription dialogs, opened from the More menu.
 //!
-//! - **Import calendar** (G-004, Bulwark ical-import-modal): the events the server read from a
+//! - **Import calendar** (G-004, G-106): the events the server read from a local or fetched
 //!   .ics file, each with a tick, the calendar they go to, and, when the file carries reminders of
 //!   its own, whether to keep them (D-M4-09: kept, as Bulwark does, unless unticked);
 //! - **Subscribe to a calendar** (G-006, Bulwark ical-subscription-modal): the web address, a
@@ -27,6 +26,7 @@ use mdshared_ui::overlay;
 use mdshared_ui::theme::Palette;
 use mdshared_ui::textfield::FieldInput;
 use serde_json::Value;
+use std::sync::Arc;
 
 /// A row of the import's event list, and the height of a field or dropdown.
 const ROW: f32 = 32.0;
@@ -48,6 +48,8 @@ pub enum DAct {
     /// A key the dialog does not use.
     Unused,
     Close,
+    /// Fetch a calendar once, then show the import review.
+    FetchUrl(String),
     /// Import the ticked events (their indexes) into calendar `target`.
     Import { target: String, keep_alerts: bool, picked: Vec<usize> },
     /// Subscribe (`id` empty) or change subscription `id`; `interval` in minutes.
@@ -70,6 +72,40 @@ pub struct ImportDlg {
     pub busy: bool,
     pub error: Option<String>,
     first: usize,
+}
+
+pub struct UrlDlg {
+    url: FramedField,
+    input: FieldInput,
+    pub request: Option<Arc<()>>,
+    pub error: Option<String>,
+}
+
+impl UrlDlg {
+    pub fn new() -> Self {
+        Self {
+            url: FramedField::new().with_undo().with_placeholder("https://example.com/calendar.ics"),
+            input: textin::input("mdmail.field.cal-import-url"),
+            request: None,
+            error: None,
+        }
+    }
+
+    fn ready(&self) -> bool { self.request.is_none() && !self.url.text().trim().is_empty() }
+
+    fn submit(&mut self) -> DAct {
+        if !self.ready() { return DAct::None; }
+        match checked_address(self.url.text()) {
+            Ok(url) => DAct::FetchUrl(url),
+            Err(e) => { self.error = Some(e); DAct::Redraw }
+        }
+    }
+}
+
+fn checked_address(raw: &str) -> Result<String, String> {
+    let url = crate::cal_extra::normalize_feed_url(raw).ok_or("Enter an HTTPS, webcal or HTTP address.")?;
+    crate::feed_guard::precheck(&url).map_err(|r| r.message())?;
+    Ok(url)
 }
 
 impl ImportDlg {
@@ -128,16 +164,14 @@ impl SubDlg {
     fn submit(&mut self) -> DAct {
         if !self.ready() { return DAct::None; }
         let raw = self.url.text().trim().to_string();
-        let Some(url) = crate::cal_extra::normalize_feed_url(&raw) else { self.error = Some("Enter a webcal:// or https:// address.".into()); return DAct::Redraw };
-        // this computer or the local network: refused before anything is sent (G-006)
-        if let Err(r) = crate::feed_guard::precheck(&url) { self.error = Some(r.message().to_string()); return DAct::Redraw; }
+        if let Err(e) = checked_address(&raw) { self.error = Some(e); return DAct::Redraw; }
         self.error = None;
         DAct::Subscribe { id: self.id.clone(), url: raw, name: self.name.text().trim().to_string(),
             color: super::calendar_page::EVENT_COLORS[self.color.min(7)].1.to_string(), interval: crate::cal_extra::SUB_INTERVALS[self.interval.min(4)] }
     }
 }
 
-pub enum Dialog { Import(ImportDlg), Subscribe(SubDlg) }
+pub enum Dialog { Import(ImportDlg), Url(UrlDlg), Subscribe(SubDlg) }
 
 /// A dialog over the Calendar screen, with what the pointer does on it.
 pub struct Dlg {
@@ -178,30 +212,42 @@ impl Dlg {
 
     fn hit(&self, x: f32, y: f32) -> Option<DHit> { self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone()) }
 
-    fn busy(&self) -> bool { match &self.d { Dialog::Import(i) => i.busy, Dialog::Subscribe(s) => s.busy } }
+    fn busy(&self) -> bool {
+        match &self.d { Dialog::Import(i) => i.busy, Dialog::Url(u) => u.request.is_some(), Dialog::Subscribe(s) => s.busy }
+    }
 
     /// The window asked a running import or subscription to show its result: an error keeps the
     /// dialog with it, done closes it (the caller drops the dialog).
     pub fn failed(&mut self, e: String) {
-        match &mut self.d { Dialog::Import(i) => { i.busy = false; i.error = Some(e); } Dialog::Subscribe(s) => { s.busy = false; s.error = Some(e); } }
+        match &mut self.d {
+            Dialog::Import(i) => { i.busy = false; i.error = Some(e); }
+            Dialog::Url(u) => { u.request = None; u.error = Some(e); }
+            Dialog::Subscribe(s) => { s.busy = false; s.error = Some(e); }
+        }
     }
 
     /// The text field under the pointer: 0 the address, 1 the name.
     pub fn text_at(&self, x: f32, y: f32) -> Option<u8> {
-        if self.drop.as_ref().is_some_and(Drop::is_open) { return None; }
+        if self.busy() || self.drop.as_ref().is_some_and(Drop::is_open) { return None; }
         match self.hit(x, y) { Some(DHit::Url) => Some(0), Some(DHit::Name) => Some(1), _ => None }
     }
 
     pub fn text_focus(&self) -> Option<u8> {
-        match &self.d { Dialog::Subscribe(s) if s.focus < 2 && !s.busy => Some(s.focus), _ => None }
+        match &self.d {
+            Dialog::Url(u) if u.request.is_none() => Some(0),
+            Dialog::Subscribe(s) if s.focus < 2 && !s.busy => Some(s.focus),
+            _ => None,
+        }
     }
 
     pub fn wants_text(&self) -> bool { self.text_focus().is_some() }
 
     pub fn text_slots(&mut self) -> Vec<(u8, Slot<'_, u8>)> {
+        if self.busy() { return vec![]; }
         let at = |h: DHit| self.hits.iter().rev().find(|(k, _)| *k == h).map(|(_, r)| *r).unwrap_or_default();
         let (ur, nr) = (at(DHit::Url), at(DHit::Name));
         match &mut self.d {
+            Dialog::Url(u) => vec![(0, Slot { key: 0, field: textin::Field::Framed(&mut u.url), input: &mut u.input, r: ur })],
             Dialog::Subscribe(s) => vec![
                 (0, Slot { key: 0, field: textin::Field::Framed(&mut s.url), input: &mut s.url_in, r: ur }),
                 (1, Slot { key: 1, field: textin::Field::Framed(&mut s.name), input: &mut s.name_in, r: nr }),
@@ -211,7 +257,11 @@ impl Dlg {
     }
 
     pub fn text_menu_open(&self) -> bool {
-        match &self.d { Dialog::Subscribe(s) => s.url_in.menu_open() || s.name_in.menu_open(), Dialog::Import(_) => false }
+        match &self.d {
+            Dialog::Url(u) => u.input.menu_open(),
+            Dialog::Subscribe(s) => s.url_in.menu_open() || s.name_in.menu_open(),
+            Dialog::Import(_) => false,
+        }
     }
 
     /// Field `k` takes the keyboard (a press on it).
@@ -294,7 +344,7 @@ impl Dlg {
     }
 
     fn submit(&mut self) -> DAct {
-        match &mut self.d { Dialog::Import(d) => d.submit(), Dialog::Subscribe(s) => s.submit() }
+        match &mut self.d { Dialog::Import(d) => d.submit(), Dialog::Url(u) => u.submit(), Dialog::Subscribe(s) => s.submit() }
     }
 
     /// A key. `repeat`: a held key, which never presses Import or Subscribe a second time.
@@ -317,16 +367,15 @@ impl Dlg {
                 }
                 Dialog::Import(_) if self.drop.is_some() => self.drop = None,
                 Dialog::Import(_) => self.focus_dropdown(DHit::Target),
+                Dialog::Url(_) => {}
             }
             return DAct::Redraw;
         }
         match &mut self.d {
+            Dialog::Url(u) if !busy => Self::field_key(&mut u.url, &mut u.error, name, mods, typed, repeat),
             Dialog::Subscribe(s) if !busy => {
                 let f = match s.focus { 0 => &mut s.url, 1 => &mut s.name, _ => return DAct::Unused };
-                match f.key(name, mods, typed, true, repeat) {
-                    field::Outcome::Unused => DAct::Unused,
-                    _ => { s.error = None; DAct::Redraw }
-                }
+                Self::field_key(f, &mut s.error, name, mods, typed, repeat)
             }
             Dialog::Import(d) if !busy => match name {
                 KeyName::Char(' ') if !repeat => { let all = d.count() == d.picked.len(); for t in d.picked.iter_mut() { *t = !all; } DAct::Redraw }
@@ -335,6 +384,13 @@ impl Dlg {
                 _ => DAct::Unused,
             },
             _ => DAct::None,
+        }
+    }
+
+    fn field_key(f: &mut FramedField, error: &mut Option<String>, name: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> DAct {
+        match f.key(name, mods, typed, true, repeat) {
+            field::Outcome::Unused => DAct::Unused,
+            _ => { *error = None; DAct::Redraw }
         }
     }
 
@@ -358,6 +414,7 @@ impl Dlg {
         p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
         match &self.d {
             Dialog::Import(_) => self.draw_import(p, pal, win, m),
+            Dialog::Url(_) => self.draw_url(p, pal, win, m, focused),
             Dialog::Subscribe(_) => self.draw_subscribe(p, pal, win, m, focused),
         }
         if let Some(d) = self.drop.as_mut() { d.draw_menu(p, pal, win); }
@@ -407,6 +464,39 @@ impl Dlg {
     fn error_line(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, e: &str, m: &Metrics) {
         let ink = if pal.dark { [0xff, 0x99, 0xa4] } else { pal.danger };
         for (i, l) in wrap(p, m.text_small, e, w).iter().take(2).enumerate() { p.text(Face::Ui, m.text_small, x, y + i as f32 * 17.0, l, ink, w); }
+    }
+
+    const WARNING_H: f32 = 60.0;
+
+    fn address_warning(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, warning: &str, m: &Metrics) {
+        let wr = Rect::new(x, y + 8.0, w, Self::WARNING_H - 8.0);
+        let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
+        p.frame(wr, 6.0, fill, mix(pal.warn, fill, 0.45));
+        p.icon(icons::WARN, 16.0, wr.x + 18.0, wr.y + 17.0, pal.warn);
+        for (i, line) in wrap(p, m.text_small, warning, wr.w - 46.0).iter().take(2).enumerate() {
+            p.text(Face::Ui, m.text_small, wr.x + 34.0, wr.y + 17.0 + i as f32 * 17.0, line, pal.text, wr.w - 42.0);
+        }
+    }
+
+    fn draw_url(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics, focused: bool) {
+        let Dialog::Url(u) = &self.d else { return };
+        let warning = crate::cal_extra::url_warning(u.url.text());
+        let warn_h = if warning.is_empty() { 0.0 } else { Self::WARNING_H };
+        let error_h = if u.error.is_some() { 42.0 } else { 0.0 };
+        let (card, foot) = self.card(p, pal, win, SUB_W, 74.0 + ROW + warn_h + error_h + 20.0);
+        let x = card.x + overlay::DIALOG_PAD;
+        let w = card.w - 2.0 * overlay::DIALOG_PAD;
+        p.text(Face::Semibold, 17.0, x, card.y + 34.0, "Import from URL", pal.text, w);
+        Self::label(p, pal, x, card.y + 62.0, w, "Web address");
+        let ur = Rect::new(x, card.y + 74.0, w, ROW);
+        let Dialog::Url(u) = &mut self.d else { return };
+        let busy = u.request.is_some();
+        field::draw(p, pal, ur, &mut u.url, field::Look { focused: !busy, ..Default::default() }, crate::ui::caret::on(focused && !busy, ur));
+        if !warning.is_empty() { Self::address_warning(p, pal, x, ur.bottom(), w, warning, m); }
+        if let Some(e) = &u.error { Self::error_line(p, pal, x, ur.bottom() + warn_h + 16.0, w, e, m); }
+        let ready = u.ready();
+        self.hits.push((DHit::Url, ur));
+        self.footer(p, pal, foot, "Review events", ready, busy.then_some("Reading calendar\u{2026}"));
     }
 
     fn draw_import(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics) {
@@ -477,7 +567,7 @@ impl Dlg {
     fn draw_subscribe(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics, focused: bool) {
         let Dialog::Subscribe(s) = &self.d else { return };
         let warn = crate::cal_extra::url_warning(s.url.text());
-        let warn_h = if warn.is_empty() { 0.0 } else { 8.0 + 52.0 };
+        let warn_h = if warn.is_empty() { 0.0 } else { Self::WARNING_H };
         let body_h = 92.0 + 18.0 + ROW + warn_h + 16.0 + 18.0 + ROW + 16.0 + 18.0 + 28.0 + 16.0 + 18.0 + ROW + if s.error.is_some() { 42.0 } else { 0.0 } + 20.0;
         let edit = !s.id.is_empty();
         let (card, foot) = self.card(p, pal, win, SUB_W, body_h);
@@ -495,16 +585,8 @@ impl Dlg {
         field::draw(p, pal, ur, &mut s.url, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, ur));
         y += ROW;
         if !warn.is_empty() {
-            // plain http: accepted, with the warning (Bulwark: the same words under the field)
-            y += 8.0;
-            let wr = Rect::new(x, y, w, 52.0);
-            // the mock's --warning-fill and --warning-line (as `states::offline_bar`)
-            let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
-            p.frame(wr, 6.0, fill, mix(pal.warn, fill, 0.45));
-            p.icon(icons::WARN, 16.0, wr.x + 18.0, wr.y + 17.0, pal.warn);
-            let lines = wrap(p, m.text_small, warn, wr.w - 46.0);
-            for (i, l) in lines.iter().take(2).enumerate() { p.text(Face::Ui, m.text_small, wr.x + 34.0, wr.y + 17.0 + i as f32 * 17.0, l, pal.text, wr.w - 42.0); }
-            y += 52.0;
+            Self::address_warning(p, pal, x, y, w, warn, m);
+            y += warn_h;
         }
         y += 16.0;
         Self::label(p, pal, x, y, w, "Name");
@@ -542,6 +624,7 @@ impl Dlg {
         match &self.d {
             Dialog::Import(d) => serde_json::json!({"kind": "import", "file": d.file, "events": d.rows.len(), "picked": d.count(), "target": d.targets.get(d.target).map(|t| t.1.clone()),
                 "alerts": d.alerts, "keep_alerts": d.keep_alerts, "busy": d.busy, "error": d.error}),
+            Dialog::Url(u) => serde_json::json!({"kind": "import-url", "warning": crate::cal_extra::url_warning(u.url.text()), "busy": u.request.is_some(), "error": u.error}),
             Dialog::Subscribe(s) => serde_json::json!({"kind": "subscribe", "id": s.id, "url": s.url.text(), "name": s.name.text(), "color": super::calendar_page::EVENT_COLORS[s.color.min(7)].1,
                 "interval": crate::cal_extra::SUB_INTERVALS[s.interval.min(4)], "warning": crate::cal_extra::url_warning(s.url.text()), "busy": s.busy, "error": s.error}),
         }
@@ -549,9 +632,15 @@ impl Dlg {
 
     /// The automation's typing into the subscription's fields (`cal sub url|name TEXT`).
     pub fn set_field(&mut self, which: &str, text: &str) -> bool {
-        let Dialog::Subscribe(s) = &mut self.d else { return false };
-        match which { "url" => s.url.field_mut().set_text(text), "name" => s.name.field_mut().set_text(text), _ => return false }
-        s.error = None;
+        if self.busy() { return false; }
+        let (f, e) = match (&mut self.d, which) {
+            (Dialog::Url(u), "url") => (&mut u.url, &mut u.error),
+            (Dialog::Subscribe(s), "url") => (&mut s.url, &mut s.error),
+            (Dialog::Subscribe(s), "name") => (&mut s.name, &mut s.error),
+            _ => return false,
+        };
+        f.field_mut().set_text(text);
+        *e = None;
         true
     }
 
@@ -563,6 +652,25 @@ impl Dlg {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn url_import_checks_the_address_and_requests_a_single_fetch() {
+        let mut g = Dlg::new(Dialog::Url(UrlDlg::new()));
+        assert_eq!(g.text_focus(), Some(0));
+        assert_eq!(g.press_ok(), DAct::None);
+        assert!(g.set_field("url", "http://localhost/team.ics"));
+        assert_eq!(g.press_ok(), DAct::Redraw);
+        assert!(g.state_json()["error"].as_str().unwrap().contains("local network"));
+        assert!(g.set_field("url", "webcal://example.com/team.ics"));
+        assert_eq!(g.press_ok(), DAct::FetchUrl("https://example.com/team.ics".into()));
+        if let Dialog::Url(u) = &mut g.d { u.request = Some(Arc::new(())); }
+        assert_eq!(g.press_ok(), DAct::None);
+        g.failed("Calendar not found (HTTP 404).".into());
+        assert_eq!(g.text_focus(), Some(0));
+        assert!(g.set_field("url", "http://example.com/team.ics"));
+        assert!(g.state_json()["warning"].as_str().unwrap().contains("not encrypted"));
+        assert_eq!(g.press_ok(), DAct::FetchUrl("http://example.com/team.ics".into()));
+    }
 
     /// The subscription dialog's address and name undo and redo as every one-line field does.
     #[test]

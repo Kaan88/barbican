@@ -1,0 +1,42 @@
+mock = "cal-import-url"
+demo = "mockups"
+theme = "dark"
+steps = ["cal open", "cal view week", "cal more", "sleep 0.3", "click 1180 143", "cal dialog ?? import-url", "cal dialog url https://calendar.example.org/team-offsite.ics"]
+
+[[probe]]
+id = "URL.card"
+pkg = "IMP"
+kind = "color"
+at = [840, 330]
+token = "--popup"
+tol = 3
+
+[[probe]]
+id = "URL.address"
+pkg = "IMP"
+kind = "present"
+rect = [440, 366, 840, 420]
+token = "--field"
+ctol = 3
+min = 4000
+
+[[probe]]
+id = "URL.review-button"
+pkg = "IMP"
+kind = "present"
+rect = [700, 420, 850, 495]
+token = "--accent"
+ctol = 6
+min = 900
+
+[[probe]]
+id = "URL.address-focus"
+pkg = "IMP"
+kind = "span"
+axis = "x"
+at = [640, 405]
+scan = [400, 412]
+token = "--accent"
+ctol = 6
+expect = 404
+tol = 8

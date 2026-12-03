@@ -116,6 +116,7 @@ impl Shell {
             mail_flagged: flagged,
             in_junk: role == "junk",
             cal_view: self.cal.page.as_ref().map_or(0, |p| p.view as i32),
+            tasks_enabled: settings::bool_pref("enableCalendarTasks", true),
             in_trash: false,
             calendars: live_has("urn:ietf:params:jmap:calendars"),
             contacts: live_has("urn:ietf:params:jmap:contacts"),
@@ -339,6 +340,8 @@ impl Shell {
             "fl:trash" => { self.open_files(); self.files_tool(cx, crate::ui::files_page::Tool::Trash); }
             "fl:refresh" => self.files_tool(cx, crate::ui::files_page::Tool::Refresh),
             "cal:new" => self.cal_key(cx, KeyName::Char('c')),
+            "cal:task" if self.cal_on() => self.cal_act(cx, crate::ui::calendar_page::Act::NewTaskButton),
+            "cal:tasks" => self.cal_key(cx, KeyName::Char('l')),
             "cal:today" => self.cal_key(cx, KeyName::Char('t')),
             "cal:view0" => self.cal_key(cx, KeyName::Char('d')),
             "cal:view1" => self.cal_key(cx, KeyName::Char('w')),
@@ -522,6 +525,7 @@ impl Shell {
         keys::Ctx {
             has_mail: self.view == RailItem::Mail && self.reader.guard.current().is_some(),
             single_keys: settings::bool_pref("singleKeyShortcuts", true),
+            tasks_enabled: settings::bool_pref("enableCalendarTasks", true),
             ..Default::default()
         }
     }
@@ -679,7 +683,7 @@ impl Shell {
         let needle = s.filter.text().trim().to_lowercase();
         // the tab's rows by section, filtered
         let mut secs: Vec<(String, Vec<(String, Vec<String>)>)> = vec![];
-        for (head, label, alts) in keys::help_rows(s.tab) {
+        for (head, label, alts) in keys::help_rows(s.tab, settings::bool_pref("enableCalendarTasks", true)) {
             if !head.is_empty() { secs.push((head, vec![])); continue; }
             let hay = format!("{label} {}", alts.join(" ")).to_lowercase();
             if !needle.is_empty() && !needle.split_whitespace().all(|n| hay.contains(n)) { continue; }
