@@ -571,6 +571,10 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
         }
         Row::Answer { .. } => unreachable!("answer rows have an incremental layout"),
         Row::Step { call, result, expanded } => {
+            if let Some((_, label)) = &result.navigation {
+                page.control(Rect::new(0.0, 0.0, w, 23.0), Hit::Navigate(i), label, button::Kind::Subtle, true);
+                return page;
+            }
             let name = step_label(&call.name);
             let mut label = if call.name == "search_mail" && !result.is_error { format!("{name} · {} found", result.found.len()) } else { name.into() };
             if result.is_error { label.push_str(" · failed"); }

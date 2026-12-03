@@ -8,7 +8,7 @@ use log::{Log, ReplyTarget, Row};
 use super::*;
 use crate::assistant::{
     self as ai, config, context, conversation::{AnswerEvent, Approval, Conversation},
-    tools::{self, Host, mail::{Login, Mail, MessageId}}, Cancel,
+    tools::{self, Host, Navigation, NavigationTarget, mail::{Login, Mail, MessageId}}, Cancel,
 };
 use mdshared_ui::{controls::button, textarea::{Area, TabKey, TextArea}, theme::Palette};
 use ai::prompts::{self, MenuItem};
@@ -22,13 +22,43 @@ enum DraftAction { Reply, ReplyAll, Forward, New, Copy }
 enum Hit {
     Prompt, Transcript, Send, Stop, Close, Reset, Settings, Actions, Provider, Effort, ClearSelection, Chip(usize),
     Skip(usize), Approve(usize), Step(usize), Found(usize, usize), Draft(usize, usize, DraftAction),
-    Copy(usize), Link(usize),
+    Copy(usize), Link(usize), Navigate(usize), ConfirmClose,
 }
+
+#[derive(PartialEq, Eq)]
+enum NavigationScope { Current, Navigating, Superseded }
 
 struct Run {
     id: Arc<()>,
     cancel: Cancel,
     approval_scope: Cancel,
+    navigation: NavigationScope,
+    context: Option<(String, Option<MessageId>)>,
+    passage_subject: Option<String>,
+}
+
+impl Run {
+    fn new(context: Option<(String, Option<MessageId>)>, passage_subject: Option<String>) -> Self {
+        Self { id: Arc::new(()), cancel: Cancel::new(), approval_scope: Cancel::new(),
+            navigation: NavigationScope::Current, context, passage_subject }
+    }
+
+    fn matches_passage(&self, passage: &Passage) -> bool {
+        self.context.as_ref().is_some_and(|(row, message)| match (message, &passage.identity) {
+            (Some(a), Some(b)) => a == b,
+            _ => row == &passage.source_row,
+        })
+    }
+
+    fn begin_navigation(&mut self) -> bool {
+        if self.navigation != NavigationScope::Current { return false; }
+        self.navigation = NavigationScope::Navigating;
+        true
+    }
+
+    fn end_navigation(&mut self) {
+        if self.navigation == NavigationScope::Navigating { self.navigation = NavigationScope::Current; }
+    }
 }
 
 pub(super) struct Panel {
@@ -93,6 +123,7 @@ impl Panel {
         if let Some(run) = &self.run { run.approval_scope.cancel(); }
         while let Some(i) = self.log.pending { self.log.answer(i, false); }
         self.view.pressed = None;
+        self.view.offer_close(None);
     }
 
     fn accepts_approval(&self) -> bool {
@@ -107,8 +138,27 @@ impl Panel {
 
     fn message_changed(&mut self) {
         self.deny_approvals();
+        if let Some(run) = self.run.as_mut() {
+            if run.navigation == NavigationScope::Current { run.navigation = NavigationScope::Superseded; }
+            run.passage_subject = None;
+        }
         self.selection = None;
         self.view.invalidate_geometry();
+    }
+
+    fn set_passage(&mut self, passage: Passage) {
+        if self.run.as_ref().is_some_and(|run| !run.matches_passage(&passage)) {
+            self.message_changed();
+        }
+        self.selection = Some(passage);
+    }
+
+    fn passage(&self, row: Option<&str>) -> Option<&Passage> {
+        self.selection.as_ref().filter(|p| Some(p.reader_row.as_str()) == row)
+    }
+
+    fn context_subject<'a>(passage: Option<&'a Passage>, run: Option<&'a Run>, reader_subject: Option<&'a str>) -> Option<&'a str> {
+        passage.map(|p| p.subject.as_str()).or_else(|| run?.passage_subject.as_deref()).or(reader_subject)
     }
 
     pub(super) fn reset(&mut self) {
@@ -287,7 +337,6 @@ struct UiHost {
     generation: u64,
     approval_scope: Cancel,
     login: String,
-    sources: Vec<(String, String, String)>, // opaque id, app login, primary JMAP account
     events: Arc<std::sync::Mutex<Vec<AnswerEvent>>>,
 }
 
@@ -312,7 +361,7 @@ impl UiHost {
         })
     }
 
-    fn on_window(&self, f: impl FnOnce(&mut Shell, &mut Cx<'_, Msg>) -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    fn on_window<T: Send + 'static>(&self, f: impl FnOnce(&mut Shell, &mut Cx<'_, Msg>) -> Result<T, String> + Send + 'static) -> Result<T, String> {
         let (tx, rx) = mpsc::channel();
         let id = self.id.clone();
         let cancel = self.cancel.clone();
@@ -371,46 +420,9 @@ impl tools::Host for UiHost {
         }).is_ok()
     }
 
-    fn open_message(&self, m: context::MessageRef<'_>) -> Result<(), String> {
-        let (_, user, primary) = self.sources.iter().find(|(login, _, _)| login == m.login).ok_or(tools::LOGGED_OUT)?;
-        let shared = (primary != m.account).then_some(m.account);
-        let id = if self.login == m.login && shared.is_none() { m.id.into() }
-            else { crate::unified::row_id(user, shared, m.id) };
-        self.on_window(move |sh, cx| {
-            sh.go_view(cx, RailItem::Mail);
-            if sh.view != RailItem::Mail || sh.composer.is_some() {
-                return Err("Close or park the composer to show that message.".into());
-            }
-            sh.open_message_with_policy(cx, &id, false, crate::reader::ASSISTANT_AUTO_RECEIPT);
-            Ok(())
-        })
-    }
-
-    fn show_folder(&self, login: &str, account: &str, folder: &str) -> Result<(), String> {
-        if self.login != login || !self.sources.iter().any(|(l, _, a)| l == login && a == account) {
-            return Err("Switch to the folder's account to show it.".into());
-        }
-        let folder = folder.to_owned();
-        self.on_window(move |sh, cx| {
-            if !mail::mailboxes().iter().any(|m| m["id"] == folder) {
-                return Err("Refresh the folder list before showing that folder.".into());
-            }
-            sh.go_view(cx, RailItem::Mail);
-            if sh.view != RailItem::Mail || sh.composer.is_some() {
-                return Err("Close or park the composer to show that folder.".into());
-            }
-            sh.open_folder(cx, &folder);
-            Ok(())
-        })
-    }
-
-    fn open_contacts(&self) -> Result<(), String> {
-        self.on_window(|sh, cx| {
-            sh.go_view(cx, RailItem::Contacts);
-            if sh.view != RailItem::Contacts { return Err("Could not switch to Contacts.".into()); }
-            sh.ai_hide(cx);
-            Ok(())
-        })
+    fn navigate(&self, target: &NavigationTarget) -> Result<Navigation, String> {
+        let target = target.clone();
+        self.on_window(move |sh, cx| sh.ai_dispatch_navigation(cx, &target))
     }
 
     fn compose(&self, args: &Value) -> Result<(), String> {
@@ -438,6 +450,51 @@ fn panel_shortcut(open: bool, focused: bool) -> Shortcut {
 }
 
 impl Shell {
+    /// Check on the window queue so reader changes queued ahead of us take effect first.
+    fn ai_dispatch_navigation(&mut self, cx: &mut Cx<'_, Msg>, target: &NavigationTarget) -> Result<Navigation, String> {
+        if !self.ai.run.as_mut().is_some_and(Run::begin_navigation) { return Ok(Navigation::Deferred); }
+        let result = self.ai_navigate(cx, target);
+        if let Some(run) = &mut self.ai.run { run.end_navigation(); }
+        result.map(|()| Navigation::Opened)
+    }
+
+    fn ai_navigate(&mut self, cx: &mut Cx<'_, Msg>, target: &NavigationTarget) -> Result<(), String> {
+        match target {
+            NavigationTarget::Message(message) => {
+                let sources = self.ai_sources();
+                let (user, client) = sources.iter().find(|(_, c)| Login::id_for(c) == message.login)
+                    .ok_or(tools::LOGGED_OUT)?;
+                let shared = (client.account != message.account).then_some(message.account.as_str());
+                let row = if shared.is_none() && sources.first().is_some_and(|(active, _)| active == user) { message.id.clone() }
+                    else { crate::unified::row_id(user, shared, &message.id) };
+                self.go_view(cx, RailItem::Mail);
+                if self.view != RailItem::Mail || self.composer.is_some() {
+                    return Err("Close or park the composer to show that message.".into());
+                }
+                self.open_message_with_policy(cx, &row, false, crate::reader::ASSISTANT_AUTO_RECEIPT);
+            }
+            NavigationTarget::Folder { login, account, id } => {
+                if !self.ai_sources().first().is_some_and(|(_, c)| Login::id_for(c) == *login && c.account == *account) {
+                    return Err("Switch to the folder's account to show it.".into());
+                }
+                if !mail::mailboxes().iter().any(|m| m["id"] == *id) {
+                    return Err("Refresh the folder list before showing that folder.".into());
+                }
+                self.go_view(cx, RailItem::Mail);
+                if self.view != RailItem::Mail || self.composer.is_some() {
+                    return Err("Close or park the composer to show that folder.".into());
+                }
+                self.open_folder(cx, id);
+            }
+            NavigationTarget::Contacts => {
+                self.go_view(cx, RailItem::Contacts);
+                if self.view != RailItem::Contacts { return Err("Could not switch to Contacts.".into()); }
+                self.ai_hide(cx);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn ai_matches(&self, id: &Arc<()>) -> bool {
         self.ai.run.as_ref().is_some_and(|r| Arc::ptr_eq(&r.id, id))
     }
@@ -445,8 +502,18 @@ impl Shell {
     pub(super) fn ai_toggle(&mut self, cx: &mut Cx<'_, Msg>) {
         match panel_shortcut(self.ai_visible(), self.ai_has_keyboard()) {
             Shortcut::Open => self.ai_open(cx),
-            Shortcut::Focus => self.ai_focus_pane(cx),
-            Shortcut::Close => self.ai_hide(cx),
+            Shortcut::Focus => {
+                self.ai_focus_pane(cx);
+                self.ai.view.offer_close(self.ai.log.pending);
+            }
+            Shortcut::Close => self.ai_request_close(cx),
+        }
+        cx.request_redraw_all();
+    }
+
+    fn ai_request_close(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.ai.view.request_close(self.ai.log.pending) {
+            self.ai_hide(cx);
         }
         cx.request_redraw_all();
     }
@@ -524,7 +591,7 @@ impl Shell {
         let subject = message.as_ref().and_then(|m| m["subject"].as_str()).unwrap_or("").to_owned();
         let identity = if source == reader { self.shown_assistant_identity() }
             else { row_identity(&source, &self.ai_sources()).map(|(id, _)| id) };
-        self.ai.selection = Some(Passage {
+        self.ai.set_passage(Passage {
             reader_row: reader, source_row: source, subject, message: message.map(Arc::new),
             text: text.chars().take(context::MAX_PASSAGE).collect(),
             identity,
@@ -554,6 +621,8 @@ impl Shell {
             "state" => return json!({
                 "open": self.ai_visible(), "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
+                "close_confirmation": self.ai.log.pending.is_some() && self.ai.view.close_confirmation == self.ai.log.pending,
+                "dock_focused": self.ai_has_keyboard() && self.ai.view.focus == Some(Hit::Transcript),
                 "width": self.frame(cx).assistant.w,
                 "input_lines": self.ai.prompt.text().split('\n').count(),
                 "menu": self.ai.view.menu.is_some(),
@@ -596,11 +665,12 @@ impl Shell {
         let sources = self.ai_sources();
         if !self.demo && sources.is_empty() { return; }
         let shown = self.reader.guard.current().map(str::to_owned);
-        let passage = self.ai.selection.as_ref().filter(|p| shown.as_deref() == Some(&p.reader_row));
+        let passage = self.ai.passage(shown.as_deref());
         let visible = passage.map(|p| p.source_row.clone()).or(shown);
         let subject = passage.map(|p| p.subject.clone())
             .or_else(|| self.reader.head.as_ref().map(|h| h.subject.clone())).unwrap_or_default();
         let selection = passage.map(|p| p.text.clone()).unwrap_or_default();
+        let passage_subject = passage.map(|p| p.subject.clone());
         let (loaded_id, original) = if let Some(passage) = passage {
             (passage.identity.clone(), passage.message.as_deref())
         } else {
@@ -614,11 +684,10 @@ impl Shell {
         }
         let opened = opened.map(|(id, _)| id);
         let conversation = self.ai.conversation.take();
-        let id = Arc::new(());
-        let cancel = Cancel::new();
+        let run = Run::new(visible.map(|row| (row, opened.clone())), passage_subject);
+        let (id, cancel, approval_scope) = (run.id.clone(), run.cancel.clone(), run.approval_scope.clone());
         let generation = app::session_gen();
-        let approval_scope = Cancel::new();
-        self.ai.run = Some(Run { id: id.clone(), cancel: cancel.clone(), approval_scope: approval_scope.clone() });
+        self.ai.run = Some(run);
         self.ai.prompt.set_text("");
         self.ai.prompt.close_menu();
         self.ai.selection = None;
@@ -628,7 +697,7 @@ impl Shell {
         let demo = self.demo;
         std::thread::spawn(move || {
             if demo {
-                let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope, login: String::new(), sources: vec![], events: Default::default() });
+                let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope, login: String::new(), events: Default::default() });
                 demo_answer(host, &text, &cancel);
                 ai_finished(id, generation, None);
                 return;
@@ -644,9 +713,8 @@ impl Shell {
             convo.settings.anthropic_key = settings.anthropic_key;
             convo.settings.claude_path = settings.claude_path;
             let mail = Arc::new(AppMail::new(generation, sources));
-            let routes: Vec<_> = mail.list.iter().map(|(user, c, l)| (l.id.clone(), user.clone(), c.account.clone())).collect();
             let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope,
-                login: routes[0].0.clone(), sources: routes, events: Default::default() });
+                login: mail.list[0].2.id.clone(), events: Default::default() });
             let ctx = tools::Ctx::new(&convo.settings, host.clone(), mail, cancel);
             let open = opened.as_ref().map(|message| context::OpenMessage { message: message.message(), subject: &subject });
             let _ = convo.send(&provider, &ctx, &text, open, &selection, |event| { host.emit(event); });

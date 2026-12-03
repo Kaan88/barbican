@@ -241,6 +241,14 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   email fence builds its wrapped draft layout and enables its actions.
 - Effort uses the lane’s local migration through a single call site for the merge-time switch to
   the shared update_v2_settings helper.
+
+### Passage, close and navigation recheck
+- A highlighted passage from another card changes the panel context and revokes the old run’s
+  approvals while its read-only answer continues.
+- Escape moves from the prompt to the log. The log can close with Escape after approvals are
+  resolved. A close request during approval shows a confirmation line before denying the action.
+- Navigation dispatched after a reader switch is offered as a transcript link. Message links use
+  the tool’s verified login, account and email ID, with the subject fetched in that account.
 - The core owns conversation history, the frozen system prompt and the once-per-message context.
   Account changes and Stop cancel pending approvals. The window uses only connected sessions,
   and the open-message tool does not automatically mark the message as read. Showing folders

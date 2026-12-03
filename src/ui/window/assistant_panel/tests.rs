@@ -158,10 +158,9 @@ fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_appr
     let mut panel = Panel::default();
     for (change, cancels) in [(Panel::hide as fn(&mut Panel), true), (Panel::message_changed, false), (Panel::reset, true)] {
         panel.open = true;
-        let id = Arc::new(());
-        let cancel = Cancel::new();
-        let approval_scope = Cancel::new();
-        panel.run = Some(Run { id, cancel: cancel.clone(), approval_scope: approval_scope.clone() });
+        let run = Run::new(None, None);
+        let (cancel, approval_scope) = (run.cancel.clone(), run.approval_scope.clone());
+        panel.run = Some(run);
         let (pending, reply) = card();
         panel.event(pending);
         assert!(panel.log.pending.is_some());
@@ -187,6 +186,77 @@ fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_appr
             assert!(panel.log.pending.is_none());
         }
     }
+}
+
+#[test]
+fn passage_from_another_card_replaces_context_and_revokes_only_the_old_approval_scope() {
+    let card = || approval_event("Send update", tools::Approve {
+        name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+    });
+    let reader = MessageId { login: "login".into(), account: "a".into(), id: "same".into() };
+    let other = MessageId { account: "b".into(), ..reader.clone() };
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.run = Some(Run::new(Some(("row-a".into(), Some(reader.clone()))), None));
+    let (event, reply) = card();
+    panel.event(event);
+    let passage = |id, row: &str, subject: &str| Passage {
+        reader_row: "row-a".into(), source_row: row.into(), subject: subject.into(),
+        text: "Highlighted words".into(), message: None, identity: Some(id),
+    };
+    panel.set_passage(passage(reader, "alternate-row-a", "Subject A"));
+    assert!(panel.accepts_approval());
+    assert_eq!(reply.as_ref().unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    panel.set_passage(passage(other.clone(), "row-b", "Subject B"));
+    assert_eq!(reply.unwrap().try_recv(), Ok(false));
+    assert_eq!(Panel::context_subject(panel.passage(Some("row-a")), panel.run.as_ref(), Some("Subject A")), Some("Subject B"));
+    assert_eq!(panel.passage(Some("row-a")).unwrap().identity.as_ref(), Some(&other));
+    assert!(panel.log.pending.is_none());
+    assert!(!panel.run.as_ref().unwrap().cancel.is_cancelled());
+    let (late, late_reply) = card();
+    panel.event(late);
+    assert_eq!(late_reply.unwrap().try_recv(), Ok(false));
+    panel.event(AnswerEvent::Text("Read-only output from A".into()));
+    assert!(matches!(&panel.log.rows.last().unwrap().row, Row::Answer { text, .. } if text == "Read-only output from A"));
+}
+
+#[test]
+fn a_reader_switch_blocks_queued_navigation_but_an_assistant_move_does_not() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.run = Some(Run::new(None, None));
+    assert!(panel.run.as_mut().unwrap().begin_navigation());
+
+    panel.message_changed();
+    let run = panel.run.as_mut().unwrap();
+    assert!(run.approval_scope.is_cancelled());
+    run.end_navigation();
+    assert!(run.begin_navigation());
+    run.end_navigation();
+
+    panel.message_changed();
+    let run = panel.run.as_mut().unwrap();
+    assert!(!run.begin_navigation());
+    assert!(!run.cancel.is_cancelled());
+}
+
+#[test]
+fn deferred_navigation_is_a_visible_control_in_the_transcript() {
+    let target = NavigationTarget::Message(MessageId { login: "l1".into(), account: "a".into(), id: "m".into() });
+    let mut result = tools::Outcome::ok("Deferred");
+    result.navigation = Some((target.clone(), "Open The original subject".into()));
+    let call = ai::ToolCall { name: "open_message".into(), id: "tool".into(), args: json!({}), invalid: false };
+    let mut panel = Panel::default();
+    panel.event(AnswerEvent::Step { call, result });
+    let row = &panel.log.rows[0].row;
+    let mut bitmap = mdshared_text::Bitmap::new(430, 330);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let page = render::row(&mut p, mdshared_ui::theme::LIGHT, 0, row, 356.0, 13.0, false, None);
+    assert!(matches!(row, Row::Step { result, expanded: false, .. } if result.navigation.as_ref().unwrap().0 == target));
+    assert!(page.items.iter().any(|i| matches!(&i.shape, render::Shape::Control { hit: Hit::Navigate(0), label, .. }
+        if label == "Open The original subject")));
 }
 
 #[test]

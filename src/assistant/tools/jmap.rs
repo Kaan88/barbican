@@ -1,6 +1,6 @@
 //! Raw JMAP and window navigation tools (5.10–5.11).
 use super::mail::{self, str_arg, str_list_arg, BlobText, Login, Target};
-use super::{json as pretty, obj, records, str_, str_list, Ctx, Outcome, Risk, RiskOf, Tool, MAX_RESULT};
+use super::{json as pretty, obj, records, str_, str_list, Ctx, Navigation, NavigationTarget, Outcome, Risk, RiskOf, Tool, MAX_RESULT};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -49,22 +49,36 @@ pub(super) fn tools() -> Vec<Tool> {
 fn open_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let msg = mail::one_message(a, "id")?;
     let target = mail::resolve(&*ctx.mail, msg.message())?;
-    target.send(ctx, false, || ctx.host.open_message(msg.message()))?;
-    Ok(Outcome::ok("Opened in the reader."))
+    let destination = NavigationTarget::Message(msg.clone());
+    if target.send(ctx, false, || ctx.host.navigate(&destination))? == Navigation::Opened {
+        return Ok(Outcome::ok("Opened in the reader."));
+    }
+    let headers = target.send(ctx, false, || target.client.get_all(
+        "Email/get", &target.account, &[json!(msg.id)], Some(&json!(["id", "subject"]))
+    )).unwrap_or_default();
+    let subject = headers.iter().find(|m| m["id"] == msg.id).and_then(|m| m["subject"].as_str())
+        .filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
+    Ok(Outcome::deferred(destination, subject))
 }
 
 fn show_folder(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let folders = ctx.folders.get(ctx)?;
     let f = mail::folder_or_throw(&folders, str_arg(a, "folder"))?;
     let t = mail::target_of(&*ctx.mail, &f.login, &f.account)?;
-    t.send(ctx, false, || ctx.host.show_folder(&f.login, &f.account, &f.id))?;
-    Ok(Outcome::ok(format!("Showing {}.", f.path)))
+    let destination = NavigationTarget::Folder { login: f.login.clone(), account: f.account.clone(), id: f.id.clone() };
+    Ok(match t.send(ctx, false, || ctx.host.navigate(&destination))? {
+        Navigation::Opened => Outcome::ok(format!("Showing {}.", f.path)),
+        Navigation::Deferred => Outcome::deferred(destination, &f.path),
+    })
 }
 
 fn open_address_book(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     ctx.checkpoint()?;
-    ctx.host.open_contacts()?;
-    Ok(Outcome::ok("Opened Contacts."))
+    let destination = NavigationTarget::Contacts;
+    Ok(match ctx.host.navigate(&destination)? {
+        Navigation::Opened => Outcome::ok("Opened Contacts."),
+        Navigation::Deferred => Outcome::deferred(destination, "Contacts"),
+    })
 }
 
 fn identities(t: &Target, ctx: &Ctx) -> Result<Vec<Value>, String> {
