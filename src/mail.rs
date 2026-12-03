@@ -2311,7 +2311,7 @@ pub struct Revert {
     /// (list id, keyword, value the action set).
     keys: Vec<(String, String, bool)>,
     /// Rows a move or delete took out: (index, message), for the list of `generation`.
-    rows: Vec<(usize, Value)>,
+    rows: Arc<Vec<(usize, Value)>>,
     generation: u64,
 }
 
@@ -2323,17 +2323,17 @@ pub fn revert_for(ids: &[String], action: &str) -> Revert {
         UNCONFIRMED.with(|u| {
             let mut u = u.borrow_mut();
             LIST.with(|l| {
-            let state = l.borrow();
-            for id in ids {
-                let Some(m) = state.message(id) else { continue };
-                let now = m["keywords"][kw.as_str()] == true;
-                u.entry((id.clone(), kw.clone())).or_insert((now, 0)).1 += 1;
-                r.keys.push((id.clone(), kw.clone(), on));
-            }
+                let state = l.borrow();
+                for id in ids {
+                    let Some(m) = state.message(id) else { continue };
+                    let now = m["keywords"][kw.as_str()] == true;
+                    u.entry((id.clone(), kw.clone())).or_insert((now, 0)).1 += 1;
+                    r.keys.push((id.clone(), kw.clone(), on));
+                }
             });
         });
     } else if removes_rows(action) {
-        r.rows = listed_rows(ids);
+        r.rows = Arc::new(listed_rows(ids));
     }
     r
 }
@@ -2350,7 +2350,7 @@ pub fn settle_partial(r: &Revert, failed: &[String]) {
     missed.keys.retain(|(id, _, _)| failed.contains(id));
     // A failed move may have left the view before our write. The server refresh
     // decides which rows to show. A refused keyword reverts only that message.
-    missed.rows.clear();
+    missed.rows = Arc::default();
     settle(&missed, false);
 }
 
@@ -2378,7 +2378,7 @@ pub fn settle(r: &Revert, ok: bool) -> bool {
     }
     if ok && !r.rows.is_empty() {
         // moved for good: nothing of them comes back
-        ABSENT.with(|a| { let mut a = a.borrow_mut(); for (_, m) in &r.rows { if let Some(id) = m["id"].as_str() { a.remove(id); } } });
+        ABSENT.with(|a| { let mut a = a.borrow_mut(); for (_, m) in r.rows.iter() { if let Some(id) = m["id"].as_str() { a.remove(id); } } });
     }
     if !ok && !r.rows.is_empty() {
         changed |= insert_rows(r.generation, &r.rows, false);

@@ -57,7 +57,8 @@ pub(super) fn queue_mail(q: &crate::writeq::Queues, session: &Arc<jmap::Client>,
 /// left with no folder is not sent (an empty set is refused).
 pub(super) fn undo_groups(u: &crate::undo::MailUndo, loaded: &[String], inbox: Option<&str>) -> Vec<(Vec<String>, Vec<(String, Value)>)> {
     by_source(&u.ids()).into_iter().map(|(src, ids)| {
-        let patches = u.rows.iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i))).filter_map(|(_, m)| {
+        let selected: std::collections::HashSet<_> = ids.iter().map(String::as_str).collect();
+        let patches = u.rows.iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| selected.contains(i))).filter_map(|(_, m)| {
             let id = m["id"].as_str()?;
             let p = if !src.is_empty() { crate::undo::restore_patch(m, &u.action, u.read_after) } else { crate::undo::restore_patch_in(m, &u.action, u.read_after, loaded, inbox)? };
             (p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty())
