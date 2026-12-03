@@ -36,8 +36,8 @@ impl Check {
             Self::Connection(Kind::Claude) => Ok(()),
             Self::Connection(Kind::Anthropic) | Self::Models => validate_url("Anthropic", &form.anthropic_base_url),
         };
-        if let Err(e) = valid { return (e, false); }
-        let (mut message, ok) = match self {
+        if let Err(e) = valid { return (form.redact(&e), false); }
+        let (message, ok) = match self {
             Self::Models => config::refresh_models(form, cancel),
             Self::Connection(kind) => {
                 // A connection test checks the model typed into this service's field.
@@ -50,9 +50,8 @@ impl Check {
                 }
             }
         };
-        message = form.redact(&message);
-        if !ok && cancel.timed_out() { ("The test timed out. Check the service and try again.".into(), false) }
-        else { (message, ok) }
+        let message = if !ok && cancel.timed_out() { "The test timed out. Check the service and try again." } else { &message };
+        (form.redact(message), ok)
     }
 }
 

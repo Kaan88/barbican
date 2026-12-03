@@ -354,15 +354,17 @@ impl Anthropic {
     /// A 400 whose message mentions thinking is retried once with the thinking blocks of earlier
     /// turns left out (edited history can invalidate them); a 400 about `effort` or
     /// `output_config` is retried once without the effort. Nothing else is retried.
-    pub fn chat(
+    pub(super) fn chat(
         &self,
         system: &str,
         history: &[Entry],
         tools: &[ToolDef],
         cancel: &Cancel,
         on_text: &mut dyn FnMut(&str),
+        redactor: &super::redact::Redactor,
     ) -> Result<ChatOutcome, ProviderError> {
         super::block_on(self.chat_async(system, history, tools, cancel, on_text))?
+            .map_err(|e| http::display_error(e, redactor))
     }
 
     async fn chat_async(
@@ -384,7 +386,7 @@ impl Anthropic {
             let req = client.post(&url).headers(headers.clone()).header("content-type", "application/json").body(body.to_string());
             match self.request(req, cancel, on_text).await {
                 Err(e) if e.status == Some(400) => {
-                    let m = e.message.to_lowercase();
+                    let m = e.message.chars().take(505).collect::<String>().to_lowercase();
                     if m.contains("thinking") && !strip_thinking {
                         strip_thinking = true;
                     } else if (m.contains("effort") || m.contains("output_config")) && !effort.is_empty() {
@@ -435,6 +437,7 @@ pub(super) fn fetch_models_with_redaction(
     base_url: &str, api_key: &str, redactor: &super::redact::Redactor, cancel: &Cancel,
 ) -> Result<Vec<ModelInfo>, ProviderError> {
     super::block_on(fetch_models_async(trim_url(base_url), api_key.trim().to_string(), redactor, cancel))?
+        .map_err(|error| http::display_error(error, redactor))
 }
 
 async fn fetch_models_async(base: String, key: String, redactor: &super::redact::Redactor, cancel: &Cancel) -> Result<Vec<ModelInfo>, ProviderError> {
@@ -461,16 +464,16 @@ async fn fetch_models_async(base: String, key: String, redactor: &super::redact:
         let body: Value = serde_json::from_slice(&body).map_err(|_| not_json())?;
         for m in body["data"].as_array().into_iter().flatten() {
             let Some(id) = m["id"].as_str() else { continue };
+            if redactor.contains_key(id) { continue; }
             let name = m["display_name"].as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| model_name(id, &[]));
-            if redactor.contains(id) || redactor.contains(&name) { continue; }
-            out.push(ModelInfo { id: id.to_string(), name });
+            out.push(ModelInfo { id: id.to_string(), name: redactor.model_name(&name) });
         }
         let last = &body["last_id"];
         if !truthy(&body["has_more"]) || !truthy(last) {
             break;
         }
         after = js_string(last);
-        if redactor.contains(&after) { break; }
+        if redactor.contains_key(&after) { break; }
     }
     Ok(out)
 }
@@ -493,7 +496,7 @@ mod tests {
 
     fn run(p: &Anthropic, history: &[Entry], tools: &[ToolDef], cancel: &Cancel) -> (Result<ChatOutcome, ProviderError>, String) {
         let mut shown = String::new();
-        let r = p.chat("sys", history, tools, cancel, &mut |t| shown.push_str(t));
+        let r = p.chat("sys", history, tools, cancel, &mut |t| shown.push_str(t), &super::super::redact::Redactor::new([p.api_key.as_str()]));
         (r, shown)
     }
 
@@ -804,7 +807,7 @@ mod tests {
     #[test]
     fn other_errors_are_not_retried() {
         for (status, body, want) in [
-            (429, r#"{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your rate limit"}}"#, "429: Number of request tokens has exceeded your rate limit"),
+            (429, r#"{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your rate limit"}}"#, "429: Number of request to•••ens has exceeded your rate limit"),
             (529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#, "529: Overloaded"),
             (400, r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}"#, "400: prompt is too long"),
         ] {

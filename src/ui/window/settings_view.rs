@@ -511,7 +511,7 @@ impl Shell {
                 Ok(()) => ("Saved.".into(), true),
                 Err(e) => (e, false),
             };
-            page.ai_feedback.insert(key.into(), (status, Some(ok)));
+            page.ai_feedback.insert(key.into(), (form.redact(&status), Some(ok)));
             if ok { cx.timer_at(ASSISTANT_SAVED_TIMER, cx.now() + Duration::from_secs(6)); }
             else { cx.cancel_timer(ASSISTANT_SAVED_TIMER); }
             page.ai_revealed = [false; 2];
@@ -546,7 +546,7 @@ impl Shell {
         let cancel = crate::assistant::sse::Cancel::new().with_timeout(ai_setup::TEST_TIMEOUT);
         let token = Arc::new(());
         page.ai_check = Some((key.clone(), cancel.clone(), token.clone()));
-        page.ai_feedback.insert(key.clone(), (check.starting().into(), None));
+        page.ai_feedback.insert(key.clone(), (form.redact(check.starting()), None));
         page.load();
         cx.request_redraw_all();
         std::thread::spawn(move || {
@@ -579,7 +579,7 @@ impl Shell {
         if let (Some(form), Some(models)) = (&mut page.ai_form, models) {
             form.anthropic_model_list = models;
             if let Err(e) = form.save_model_menu() {
-                page.ai_feedback.insert(key, (e, Some(false)));
+                page.ai_feedback.insert(key, (form.redact(&e), Some(false)));
                 if page.tab_id() == "ai" { page.load(); }
                 cx.request_redraw_all();
                 return;

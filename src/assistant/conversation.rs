@@ -47,8 +47,8 @@ impl Conversation {
             e
         });
         if let Err(e) = &result {
-            emit(AnswerEvent::Error(if e.is_aborted() { "Stopped.".into() }
-                else { super::friendly_error(e, provider.label, &provider.model, &provider.base_url) }));
+            let message = super::friendly_error(e, provider.label, &provider.model, &provider.base_url);
+            emit(AnswerEvent::Error(self.settings.redact(&message)));
         }
         emit(AnswerEvent::Done);
         result

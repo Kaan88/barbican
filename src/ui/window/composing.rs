@@ -1423,7 +1423,8 @@ impl Shell {
         c.sugg = None;
         let settings = if live { crate::assistant::config::Settings::load() } else { Default::default() };
         if settings.hidden { return; }
-        let mut popup = writing::Popup::new(c.writing_target(), settings, fixture);
+        let identity_pending = self.comp.ids_pending.is_some() || self.comp.ids_error.is_some();
+        let mut popup = writing::Popup::new(c.writing_target(identity_pending), settings, fixture);
         if let Some(job) = popup.open_job(entry) { popup.start(job); }
         c.writing = Some(popup);
         self.focus.focus(Fid::Comp(CPart::Ai));

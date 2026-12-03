@@ -391,10 +391,7 @@ impl Settings {
             claude_local: flag(o, "claudeLocal", d.claude_local),
             claude_model: text(o, "claudeModel", &d.claude_model),
             claude_path: text(o, "claudePath", &d.claude_path),
-            anthropic_model_list: list("anthropicModelList")
-                .iter()
-                .filter_map(|m| Some(ModelInfo { id: m["id"].as_str()?.to_string(), name: m["name"].as_str().unwrap_or("").to_string() }))
-                .collect(),
+            anthropic_model_list: read_models(&list("anthropicModelList")),
             hidden_models: list("hiddenModels").iter().filter_map(|m| m.as_str().map(String::from)).collect(),
             effort: text(o, "effort", &d.effort),
             instructions: text(o, "instructions", &d.instructions),
@@ -509,7 +506,7 @@ impl Settings {
         if !file.is_object() {
             file = json!({});
         }
-        let redactor = self.redactor();
+        let redactor = self.provider_redactor();
         self.scrub_model_menu(&redactor);
         file["assistant"] = self.to_value();
         scrub_file_models(&mut file, &redactor);
@@ -552,13 +549,12 @@ impl Settings {
     }
 
     /// Merge a refreshed menu into the profile without saving other unsaved fields.
-    pub(crate) fn save_model_menu(&self) -> Result<(), String> {
-        let redactor = self.redactor();
-        let mut models = self.anthropic_model_list.clone();
-        scrub_models(&mut models, &redactor);
+    pub(crate) fn save_model_menu(&mut self) -> Result<(), String> {
+        let redactor = self.provider_redactor();
+        self.scrub_model_menu(&redactor);
         update_v2_settings(|saved| {
-            saved.anthropic_model_list = models;
-            saved.hidden_models = self.hidden_models.iter().filter(|id| !redactor.contains(id)).cloned().collect();
+            saved.anthropic_model_list.clone_from(&self.anthropic_model_list);
+            saved.hidden_models.clone_from(&self.hidden_models);
         }).map(|_| ())
     }
 
@@ -589,25 +585,22 @@ impl Settings {
 
     fn scrub_model_menu(&mut self, redactor: &super::redact::Redactor) {
         scrub_models(&mut self.anthropic_model_list, redactor);
-        self.hidden_models.retain(|id| !redactor.contains(id));
-    }
-
-    fn validate_models(&self, redactor: &super::redact::Redactor) -> Result<(), String> {
-        for (label, id) in [
-            (Kind::OpenAi.label(), &self.openai_model),
-            (Kind::Anthropic.label(), &self.anthropic_model),
-            (Kind::Claude.label(), &self.claude_model),
-        ] {
-            if redactor.contains(id) {
-                return Err(format!("The {label} model ID contains part of an API key. Enter a model ID without the key and save again."));
-            }
-        }
-        Ok(())
     }
 }
 
+fn read_models(list: &[Value]) -> Vec<ModelInfo> {
+    list.iter().filter_map(|m| Some(ModelInfo {
+        id: m["id"].as_str()?.into(),
+        name: m["name"].as_str().or_else(|| m["display_name"].as_str()).unwrap_or("").into(),
+    })).collect()
+}
+
 fn scrub_models(models: &mut Vec<ModelInfo>, redactor: &super::redact::Redactor) {
-    models.retain(|m| !redactor.contains(&m.id) && !redactor.contains(&m.name));
+    models.retain_mut(|m| {
+        if redactor.contains_key(&m.id) { return false; }
+        m.name = redactor.model_name(&m.name);
+        true
+    });
 }
 
 fn scrub_file_models(file: &mut Value, redactor: &super::redact::Redactor) {
@@ -615,11 +608,9 @@ fn scrub_file_models(file: &mut Value, redactor: &super::redact::Redactor) {
         a.remove("openaiKey");
         a.remove("anthropicKey");
         if let Some(list) = a.get_mut("anthropicModelList").and_then(Value::as_array_mut) {
-            list.retain(|m| ["id", "name", "display_name"].iter()
-                .all(|k| m[*k].as_str().is_none_or(|text| !redactor.contains(text))));
-        }
-        if let Some(hidden) = a.get_mut("hiddenModels").and_then(Value::as_array_mut) {
-            hidden.retain(|id| id.as_str().is_none_or(|id| !redactor.contains(id)));
+            let mut models = read_models(list);
+            scrub_models(&mut models, redactor);
+            *list = models.into_iter().map(|m| json!({"id": m.id, "name": m.name})).collect();
         }
     }
 }
@@ -636,28 +627,16 @@ pub(crate) fn backup_value(mut file: Value) -> Value {
     let keys = configured_keys();
     let redactor = super::redact::Redactor::new(keys.iter().map(String::as_str));
     scrub_file_models(&mut file, &redactor);
-    if let Some(a) = file.get_mut("assistant").and_then(Value::as_object_mut) {
-        for field in ["openaiModel", "anthropicModel", "claudeModel"] {
-            if let Some(Value::String(id)) = a.get_mut(field) { *id = redactor.text(id); }
-        }
-    }
-    if let Some(Value::String(id)) = file.get_mut("model") { *id = redactor.text(id); }
     file
 }
 
 /// Apply and save a v2 edit, migrating the legacy slot and its bound keystore entry first.
 /// The panel should use this for Effort and other single-setting edits.
 pub(crate) fn update_v2_settings(edit: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
-    let mut file = read_file()?;
+    let file = read_file()?;
     bind_unbound_keys();
     let mut settings = Settings::load_from(&file, &crate::secrets::get);
-    let previous = settings.redactor();
     edit(&mut settings);
-    let configured = settings.provider_redactor();
-    settings.validate_models(&previous)?;
-    settings.validate_models(&configured)?;
-    settings.scrub_model_menu(&previous);
-    scrub_file_models(&mut file, &previous);
     settings.save_v2(file)?;
     Ok(settings)
 }
@@ -907,18 +886,21 @@ pub fn chat(
     cancel: &Cancel,
     on_text: &mut dyn FnMut(&str),
 ) -> Result<ChatOutcome, ProviderError> {
-    key_check(s, p.kind, &p.base_url)?;
-    let result = match p.kind {
+    let redactor = s.provider_redactor();
+    key_check(s, p.kind, &p.base_url).map_err(|e| super::http::display_error(e, &redactor))?;
+    match p.kind {
         Kind::Anthropic => {
             let mut a = anthropic::Anthropic::new(&p.base_url, &p.model, s.anthropic_key.trim());
             a.effort = s.effort.clone();
-            a.chat(system, history, tools, cancel, on_text)
+            a.chat(system, history, tools, cancel, on_text, &redactor)
         }
-        Kind::OpenAi => OpenAi::new(&p.base_url, &p.model, s.openai_key.trim()).chat(system, history, tools, cancel, on_text),
-        Kind::Claude if tools.is_empty() => super::claude::complete(s, p, system, history, cancel, on_text),
-        Kind::Claude => Err(ProviderError::new("Claude Code tools need the assistant's tool context.")),
-    };
-    result.map_err(|mut e| { e.message = s.redact(&e.message); e })
+        Kind::OpenAi => OpenAi::new(&p.base_url, &p.model, s.openai_key.trim()).chat(system, history, tools, cancel, on_text, &redactor),
+        Kind::Claude => {
+            let result = if tools.is_empty() { super::claude::complete(s, p, system, history, cancel, on_text) }
+                else { Err(ProviderError::new("Claude Code tools need the assistant's tool context.")) };
+            result.map_err(|e| super::http::display_error(e, &redactor))
+        }
+    }
 }
 
 /// `complete`: a single prompt with no tools and no history; returns the text.
@@ -948,7 +930,7 @@ pub(crate) fn test_connection_progress(
             Kind::OpenAi => "Fill in the address and the model first.",
             Kind::Claude => "Turn on Claude on this computer first.",
         };
-        return (text.into(), false);
+        return (s.redact(text), false);
     };
     let version = if kind == Kind::Claude {
         match super::claude::ping(s, cancel) {
@@ -983,22 +965,22 @@ pub fn claude_only(list: Vec<ModelInfo>) -> Vec<ModelInfo> {
 /// `s.anthropic_model_list` (the caller saves `s`): the text to show and whether it worked.
 pub fn refresh_models(s: &mut Settings, cancel: &Cancel) -> (String, bool) {
     let base = trim_url(&s.anthropic_base_url);
+    let redactor = s.provider_redactor();
     if s.anthropic_key.trim().is_empty() || base.is_empty() {
-        return ("Fill in the address and the key first.".into(), false);
+        return (redactor.text("Fill in the address and the key first."), false);
     }
     if let Err(e) = key_check(s, Kind::Anthropic, &base) {
-        return (e.message, false);
+        return (redactor.text(&e.message), false);
     }
-    let redactor = s.provider_redactor();
     match anthropic::fetch_models_with_redaction(&base, &s.anthropic_key, &redactor, cancel) {
         Ok(list) => {
             let list = claude_only(list);
             if list.is_empty() {
-                return ("The list came back empty.".into(), false);
+                return (redactor.text("The list came back empty."), false);
             }
             let n = list.len();
             s.anthropic_model_list = list;
-            (format!("{n} models."), true)
+            (redactor.text(&format!("{n} models.")), true)
         }
         Err(e) => (redactor.text(&e.message), false),
     }
@@ -1399,21 +1381,23 @@ mod tests {
     }
 
     #[test]
-    fn hostile_model_names_cursor_and_errors_are_removed_before_display_or_backup() {
+    fn model_refresh_drops_ids_with_full_keys_and_redacts_names_before_display_or_backup() {
         let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         clean_store();
-        let openai_key = "UnrelatedKeyFixture-54178";
+        let openai_key = "zZ";
         let anthropic_key = "AnthropicKeyFixture-62819";
+        let prefix = &anthropic_key[..16];
         let page = json!({
-            "has_more": true, "last_id": "Fixture-62819",
+            "has_more": true, "last_id": format!("cursor-{openai_key}"),
             "data": [
                 {"id": "claude-plain", "display_name": "Plain"},
-                {"id": "claude-AnthropicKey", "display_name": "Bad id"},
-                {"id": "claude-other", "display_name": "Echo KeyFixture-54178"}
+                {"id": format!("claude-{openai_key}"), "display_name": "Bad short ID"},
+                {"id": format!("claude-{anthropic_key}"), "display_name": "Bad long ID"},
+                {"id": format!("claude-{prefix}"), "display_name": format!("Echo {prefix}")},
+                {"id": "claude-other", "display_name": format!("Echo {openai_key} and {anthropic_key}")}
             ]
         });
-        let auth = format!("{}{}",
-            "x".repeat(195), &anthropic_key[..12]);
+        let auth = format!("{} {prefix} {openai_key}", "x".repeat(189));
         let server = FakeServer::start(vec![
             Reply::json(200, &page.to_string()),
             Reply::json(401, &auth),
@@ -1425,43 +1409,54 @@ mod tests {
         form.set_key(Kind::Anthropic, anthropic_key);
         form.save().unwrap();
         assert!(refresh_models(&mut form, &Cancel::new()).1);
-        assert_eq!(form.anthropic_model_list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-plain"]);
+        assert_eq!(form.anthropic_model_list.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            ["claude-plain".into(), format!("claude-{prefix}"), "claude-other".into()]);
+        assert_eq!(form.anthropic_model_list[1].name, format!("Echo {prefix}"));
+        assert_eq!(form.anthropic_model_list[2].name, "Echo ••• and •••");
         assert_eq!(server.requests().len(), 1);
         form.save_model_menu().unwrap();
         let error = refresh_models(&mut form, &Cancel::new()).0;
-        assert!(!error.contains("Anthr") && error.contains("•••"));
+        assert!(!error.contains("Anthr") && !error.contains(openai_key) && error.contains("•••"));
 
         // Also prove backups and the form handle a list written by an older build.
         let mut poisoned = read_file().unwrap();
-        poisoned["assistant"]["anthropicModelList"].as_array_mut().unwrap().push(json!({
-            "id": "claude-stale", "name": format!("Echo {openai_key}")
-        }));
+        poisoned["assistant"]["anthropicModelList"].as_array_mut().unwrap().extend([
+            json!({"id": "claude-stale", "name": format!("Echo {openai_key}")}),
+            json!({"id": format!("claude-stale-{openai_key}"), "name": "Old ID"}),
+        ]);
         std::fs::write(path(), poisoned.to_string()).unwrap();
         let export = crate::settings::Settings::load().export().to_string();
-        assert!(!export.contains(openai_key) && !export.contains("claude-stale"));
-        assert_eq!(Settings::load().anthropic_model_list.len(), 1);
+        assert!(!export.contains(openai_key) && !export.contains(anthropic_key) && export.contains("claude-stale"));
+        let reloaded = Settings::load();
+        assert_eq!(reloaded.anthropic_model_list.len(), 4);
+        assert_eq!(reloaded.anthropic_model_list[3].name, "Echo •••");
         clean_store();
     }
 
     #[test]
     fn connection_test_redacts_before_cutting_the_answer_and_redacts_partial_errors() {
         let key = "TestConnectionFixture-2026";
-        let echo = format!("{}{key}", "A".repeat(36));
+        let other = "~";
+        let echo = format!("{other}{}{key}", "A".repeat(33));
         let event = json!({"choices":[{"delta":{"content":echo}}]});
+        let error_near_limit = json!({"error":{"message":format!("{}{}", "A".repeat(493), &key[..16])}});
         let server = FakeServer::start(vec![
             Reply::stream(200, vec![format!("data: {event}\n\ndata: [DONE]\n\n").into_bytes()]),
-            Reply::json(401, r#"{"error":{"message":"TestConn denied"}}"#),
+            Reply::json(401, &error_near_limit.to_string()),
+            Reply::json(401, r#"{"error":{"message":"TestConn ~ denied"}}"#),
         ]);
         let mut form = Settings { openai_model: "test".into(), ..Settings::default() };
         form.set_openai_base_url(&format!("{}/v1", server.base));
         form.set_key(Kind::OpenAi, key);
+        form.set_key(Kind::Anthropic, other);
         let (message, ok) = test_connection(&form, Kind::OpenAi, &Cancel::new());
-        assert!(ok && !message.contains("Test") && message.contains("•••"), "{message}");
-        assert_eq!(test_connection(&form, Kind::OpenAi, &Cancel::new()), ("401: ••• denied".into(), false));
+        assert!(ok && !message.contains("Test") && !message.contains(other) && message.contains("•••"), "{message}");
+        assert_eq!(test_connection(&form, Kind::OpenAi, &Cancel::new()), (format!("401: {}•••", "A".repeat(493)), false));
+        assert_eq!(test_connection(&form, Kind::OpenAi, &Cancel::new()), ("401: TestConn ••• denied".into(), false));
     }
 
     #[test]
-    fn short_local_keys_keep_valid_model_ids_and_credential_bearing_ids_refuse_save() {
+    fn user_typed_model_ids_save_unchanged_even_when_they_match_credentials() {
         let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         clean_store();
         let mut form = Settings { openai_model: "ollama/llama3.2:8b".into(),
@@ -1472,17 +1467,15 @@ mod tests {
         form.save().unwrap();
         assert_eq!(Settings::load().openai_model, "ollama/llama3.2:8b");
         assert_eq!(Settings::load().anthropic_model, "claude-local-provider");
-        assert_eq!(form.redact("ollama with a local-provider"), "ollama with a local-provider");
-        let before = read_file().unwrap();
+        assert_eq!(form.redact("ollama with a local-provider"), "••• with a •••");
         let credential = "synthetic-private-57049681";
         form.set_key(Kind::OpenAi, credential);
         form.openai_model = format!("some-model-{credential}");
-        let err = form.save().unwrap_err();
-        assert!(err.contains("model ID contains part of an API key"));
-        assert!(!err.contains(credential));
-        assert_eq!(read_file().unwrap(), before);
-        assert!(form.openai_model.ends_with(credential));
-        assert_eq!(Settings::load().openai_key, "ollama");
+        form.save().unwrap();
+        let saved = Settings::load();
+        assert_eq!(saved.openai_model, form.openai_model);
+        assert_eq!(saved.openai_key, credential);
+        assert_eq!(read_file().unwrap()["assistant"]["openaiModel"], form.openai_model);
         clean_store();
     }
 

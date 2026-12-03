@@ -142,13 +142,14 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
 - Windows verification passed 2,106 unit tests and two integration tests (36 ignored) with a warning-free release build. The writing popup and assistant settings passed 22 probes across eight light and dark background captures. The result probes open the writing context menu, replace the draft and undo the replacement. Provider checks use loopback HTTP and the fake Claude CLI.
 
 - Review fixes gate chat memory and the remember tool, preserve signed-off signature blocks, and tie rich-text snapshots to undo states. Parking or closing the composer discards its writing run. Drafts with inline images can be rewritten one selected passage at a time, so an image and the passages around it are kept.
-- Provider keys carry their keystore origin in memory and the form clears them when an address changes. Model lists reject IDs and display names containing keys or fragments of eight characters or longer. Test responses and provider errors redact those fragments before truncation. Debug output hides key fields even while a Settings field is revealed.
+- Provider keys carry their keystore origin in memory and the form clears them when an address changes. Debug output hides key fields even while a Settings field is revealed.
 - `assistant::config::update_v2_settings(edit: impl FnOnce(&mut Settings)) -> Result<Settings, String>` migrates the legacy provider slot and credential before applying a v2 edit. The M13 Effort control can use this helper to avoid replacing the migrated setup.
 
 - Review verification passed 2,117 unit tests and two integration tests (36 ignored). All eight light and dark background screens passed 22 probes, including park and resume after a writing result. The release build emitted zero warnings. Fetch confirmed origin/main still at b97dd9c.
 
 - Signature blocks carry their boundary through saved drafts and recovery. AI Replace keeps that boundary with or without the separator and uses the HTML signature that was inserted. Copied inline images have a separate projection at every occurrence. Rich Undo snapshots have their own byte budget and follow the text area's reachable undo and redo states. The toolkit could expose a stable undo-step ID and notify the app when it trims history.
-- Assistant Settings preserves model IDs with short local credentials or provider names and reports model IDs containing part of a long credential before saving.
+- Older drafts recover a signature boundary from either current identity signature at the end of the body. Writing help asks for a selection when it cannot locate a possible signature. At 500 undo steps, the composer drops old steps while keeping word-level typing groups.
+- Display messages redact full keys of any length and prefixes of 16 characters or more before truncation. Fetched models drop IDs that contain a full key and mask full keys in display names. Assistant Settings saves user-typed model IDs as entered.
 
 ## v32-ai — assistant logic
 

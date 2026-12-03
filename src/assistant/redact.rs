@@ -1,71 +1,76 @@
-//! Match overlapping eight-character fragments of real credentials in provider responses.
-use std::{collections::HashSet, ops::Range};
+//! Credential handling for provider messages and model lists.
+use std::ops::Range;
 
-const MIN_FRAGMENT: usize = 8;
-const MIN_SECRET: usize = 16;
-const PUBLIC_NAMES: &[&str] = &["openai", "openai-compatible", "anthropic", "ollama", "lmstudio",
-    "openrouter", "claude", "claude code", "claude on this computer"];
+const MIN_PREFIX: usize = 16;
 
 pub(super) struct Redactor {
-    fragments: HashSet<String>,
-    complete: Vec<String>,
-}
-
-fn windows(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    text.char_indices().map(|(i, _)| i).zip(
-        text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).skip(MIN_FRAGMENT),
-    ).map(|(start, end)| start..end)
+    keys: Vec<String>,
 }
 
 impl Redactor {
     pub fn new<'a>(keys: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut this = Self { fragments: HashSet::new(), complete: vec![] };
-        for key in keys {
-            let key = key.trim();
-            if key.chars().count() < MIN_SECRET || PUBLIC_NAMES.iter().any(|name| name.eq_ignore_ascii_case(key)) {
-                continue;
+        let mut keys: Vec<String> = keys.into_iter().map(str::trim).filter(|key| !key.is_empty()).map(String::from).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        Self { keys }
+    }
+
+    pub fn contains_key(&self, text: &str) -> bool {
+        self.keys.iter().any(|key| text.contains(key))
+    }
+
+    fn hits(&self, text: &str, prefixes: bool) -> Vec<Range<usize>> {
+        let mut hits = Vec::new();
+        for key in &self.keys {
+            let prefix = if prefixes { key.char_indices().nth(MIN_PREFIX).map_or(key.len(), |(i, _)| i) } else { key.len() };
+            let first = key.chars().next().unwrap().len_utf8();
+            let mut at = 0;
+            while let Some(found) = text[at..].find(&key[..prefix]) {
+                let start = at + found;
+                let mut end = start + prefix;
+                end += key[prefix..].chars().zip(text[end..].chars())
+                    .take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum::<usize>();
+                hits.push(start..end);
+                at = start + first;
             }
-            this.complete.push(key.into());
-            this.fragments.extend(windows(key).filter_map(|r| {
-                let part = &key[r];
-                // Common provider names can also occur as a fragment of a longer key.
-                (!PUBLIC_NAMES.iter().any(|name| name.contains(&part.to_ascii_lowercase()))).then(|| part.into())
-            }));
         }
-        this
+        hits
     }
 
-    fn fragments_in<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
-        windows(text).filter(|r| self.fragments.contains(&text[r.clone()]))
-    }
-
-    pub fn contains(&self, text: &str) -> bool {
-        self.complete.iter().any(|key| text.contains(key))
-            || (!self.fragments.is_empty() && self.fragments_in(text).next().is_some())
-    }
-
-    pub fn text(&self, text: &str) -> String {
-        if self.complete.is_empty() { return text.into(); }
-        let mut hits: Vec<_> = self.fragments_in(text).collect();
-        for key in &self.complete { hits.extend(text.match_indices(key).map(|(i, s)| i..i + s.len())); }
+    fn redact(&self, text: &str, prefixes: bool) -> String {
+        let mut hits = self.hits(text, prefixes);
+        if hits.is_empty() { return text.into(); }
+        let mask = ["•••", "***", "███", ""].into_iter().find(|mask| !self.contains_key(mask)).unwrap();
         hits.sort_unstable_by_key(|r| r.start);
         let (mut out, mut end) = (String::new(), 0);
         for hit in hits {
             if end == 0 || hit.start > end {
                 out.push_str(&text[end..hit.start]);
-                out.push_str("•••");
+                out.push_str(mask);
             }
             end = end.max(hit.end);
         }
         out.push_str(&text[end..]);
-        out
+        // A mask can itself complete an overlapping credential containing a mask character.
+        if self.hits(&out, prefixes).is_empty() { out } else { mask.into() }
     }
+
+    /// Display messages hide full keys and any provider echo of a prefix of 16 characters or more.
+    pub fn text(&self, text: &str) -> String { self.redact(text, true) }
+
+    /// Model names only hide exact occurrences of a configured key.
+    pub fn model_name(&self, name: &str) -> String { self.redact(name, false) }
 
     pub fn json_text(&self, text: &str) -> String {
         use serde_json::Value;
         fn scrub(redactor: &Redactor, value: &mut Value) -> bool {
             match value {
-                Value::String(text) if redactor.contains(text) => { *text = redactor.text(text); true }
+                Value::String(text) => {
+                    let safe = redactor.text(text);
+                    if safe == *text { return false; }
+                    *text = safe;
+                    true
+                }
                 Value::Array(values) => values.iter_mut().fold(false, |changed, value| scrub(redactor, value) || changed),
                 Value::Object(map) => {
                     let mut changed = false;
@@ -81,7 +86,7 @@ impl Redactor {
             }
         }
         if let Ok(mut value) = serde_json::from_str(text) {
-            if scrub(self, &mut value) { return value.to_string(); }
+            if scrub(self, &mut value) { return self.text(&value.to_string()); }
         }
         self.text(text)
     }
@@ -89,13 +94,11 @@ impl Redactor {
 
 #[cfg(test)]
 #[test]
-fn full_keys_and_overlapping_fragments_are_redacted() {
-    let r = Redactor::new(["αβγδεζηθικλμνξοπ", "xy", "qrstuvwxyz-94720", "openrouter-939075"]);
-    assert_eq!(r.text("αβγδεζηθικλ then δεζηθικλ and qrstuvwx or xyx"), "••• then ••• and ••• or xyx");
-    assert!(r.contains("found γδεζηθικ"));
-    assert!(!r.contains("γδεζηθι"));
-    let short = Redactor::new(["ollama", "local-provider", "test-key"]);
-    assert_eq!(short.text("ollama and local-provider got test-key"), "ollama and local-provider got test-key");
-    assert!(!r.contains("openrouter"));
-    assert!(!Redactor::new(["OpenAI-compatible"]).contains("OpenAI-compatible"));
+fn messages_hide_short_keys_and_long_prefixes_while_models_only_hide_full_keys() {
+    let r = Redactor::new(["αβγδεζηθικλμνξοπρστυ", " ollama ", "aba", "", "q"]);
+    assert_eq!(r.text("ollama, q, ababa, αβγδεζηθικλμνξοπρσ, αβγδεζηθικλμνξο, βγδεζηθικλμνξοπρσ"),
+        "•••, •••, •••, •••, αβγδεζηθικλμνξο, βγδεζηθικλμνξοπρσ");
+    assert_eq!(r.model_name("Claude (ollama, αβγδεζηθικλμνξοπρσ)"), "Claude (•••, αβγδεζηθικλμνξοπρσ)");
+    assert!(!r.contains_key("αβγδεζηθικλμνξοπρσ"));
+    assert!(r.contains_key("claude-ollama"));
 }

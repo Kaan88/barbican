@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Writing help protects signatures in older drafts and asks for a selection when it cannot find the boundary. Undo keeps grouping typed words at the history limit. Assistant Settings redacts full keys from service messages and fetched model names while preserving typed model IDs.
+
 - AI writing help keeps separatorless signatures out of rewrites, retains formatting on Undo after more typing, and can replace passages after copied inline images. Assistant Settings preserves model IDs with short local keys and reports credential-bearing model IDs before saving.
 
 - Assistant requests with memory off leave saved notes out. Provider setup keeps API keys bound to their address and filters credentials out of model lists and test results. Composer writing help keeps signatures apart, restores formatting on Undo and stops when parked.

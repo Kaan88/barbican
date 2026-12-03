@@ -386,6 +386,12 @@ pub struct ReplyFrom {
     draft_from: Option<(String, String)>,
 }
 
+impl ReplyFrom {
+    pub(crate) fn draft_sender(&self) -> Option<&str> {
+        self.draft_from.as_ref().map(|(_, address)| address.as_str())
+    }
+}
+
 fn domain_of(e: &str) -> String { e.rsplit_once('@').map(|(_, d)| d.to_lowercase()).unwrap_or_default() }
 
 /// Bulwark resolveReplyFrom's catch-all step (replyIdentityMatch "domain"): an address on one
@@ -558,8 +564,13 @@ pub fn apply_signature(from_index: i32) -> bool {
 
 /// The text of identity `i`'s signature (its HTML one as text when it has no text one).
 pub fn signature_text(i: usize) -> String {
-    let (text, html) = ST.with(|s| s.borrow().signatures.get(i).cloned()).unwrap_or_default();
+    let (text, html) = identity_signature(i).unwrap_or_default();
     if text.trim().is_empty() { rte::html::html_text(&html) } else { text }
+}
+
+/// The two forms of the signature, when the sender's identity is available.
+pub(crate) fn identity_signature(i: usize) -> Option<(String, String)> {
+    ST.with(|s| s.borrow().signatures.get(i).cloned())
 }
 
 /// Bulwark "Edit sender…": From becomes a name and an address to type, starting from identity

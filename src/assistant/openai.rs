@@ -285,15 +285,17 @@ impl OpenAi {
     /// worker thread: from inside an async runtime it fails. `on_text` runs on the request's own
     /// runtime, so it must not block on async code or use `reqwest::blocking`; it should hand the
     /// text on (a channel, a queued UI update) and return.
-    pub fn chat(
+    pub(super) fn chat(
         &self,
         system: &str,
         history: &[Entry],
         tools: &[ToolDef],
         cancel: &Cancel,
         on_text: &mut dyn FnMut(&str),
+        redactor: &super::redact::Redactor,
     ) -> Result<ChatOutcome, ProviderError> {
         super::block_on(self.chat_async(system, history, tools, cancel, on_text))?
+            .map_err(|e| http::display_error(e, redactor))
     }
 
     async fn chat_async(
@@ -325,7 +327,7 @@ impl OpenAi {
             let status = resp.status().as_u16();
             if !resp.status().is_success() {
                 let err = http::error_of(resp, cancel).await?;
-                if use_tools && !retried && status == 400 && err.message.to_lowercase().contains("tool") {
+                if use_tools && !retried && status == 400 && err.message.chars().take(505).collect::<String>().to_lowercase().contains("tool") {
                     mark_no_tools(&self.no_tools_key());
                     retried = true;
                     continue;
@@ -427,7 +429,7 @@ mod tests {
     /// Runs one chat against `server`, collecting the streamed text.
     fn run(p: &OpenAi, tools: &[ToolDef], cancel: &Cancel) -> (Result<ChatOutcome, ProviderError>, String) {
         let mut shown = String::new();
-        let r = p.chat("sys", &user("hello"), tools, cancel, &mut |t| shown.push_str(t));
+        let r = p.chat("sys", &user("hello"), tools, cancel, &mut |t| shown.push_str(t), &super::super::redact::Redactor::new([p.api_key.as_str()]));
         (r, shown)
     }
 
@@ -678,7 +680,7 @@ mod tests {
         let r = p.chat("sys", &user("hi"), &[], &cancel, &mut |s| {
             shown.push_str(s);
             cancel.cancel();
-        });
+        }, &super::super::redact::Redactor::new([]));
         let e = r.unwrap_err();
         assert!(e.is_aborted());
         assert_eq!(crate::assistant::friendly_error(&e, "x", "m", &p.base_url), "Stopped.");

@@ -383,7 +383,8 @@ impl Popup {
         }
         self.button(p, pal, r(w - 27.0, 10.0, 27.0), Control::Close, "", Subtle, true);
         p.icon(super::icons::CROSS, 14.0, x + w - 13.5, y + 24.0, pal.muted);
-        let target = prompts::target_line(&self.target.doc);
+        let target = self.target.blocked.filter(|_| self.job.is_none())
+            .map_or_else(|| prompts::target_line(&self.target.doc), String::from);
         p.paragraph(Face::Ui, 12.0, x, y + 47.0, w, &target, pal.muted);
         if self.service.is_none() {
             heading(p, "Set up an AI service first.", 93.0);
