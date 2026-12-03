@@ -1956,7 +1956,18 @@ impl Shell {
     /// the selection when the row is in it, else that row alone). A held key opens it once. True:
     /// taken.
     fn list_menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
-        if !is_shift_f10(k) || k.repeat || !matches!(self.focus.focused(), Some(Fid::List | Fid::RowActions)) || self.modal_open() { return false; }
+        if !is_shift_f10(k) || k.repeat || self.modal_open() { return false; }
+        match list_menu_key_target(self.focus.focused(), self.mlist.sel.cursor()) {
+            ListMenuKey::Nothing => return false,
+            // the keyboard on a row's Actions button: that row's own menu, as Enter there (the
+            // button is that row's even when the row is part of a checked selection)
+            ListMenuKey::RowActions(i) => {
+                self.row_action(cx, i, mlist::RowAction::More);
+                cx.request_redraw_all();
+                return true;
+            }
+            ListMenuKey::Context => {}
+        }
         let f = self.frame(cx);
         let Some(row) = self.mlist.sel.cursor().and_then(|r| self.mlist.row_rect(self.list_body(&f), r)) else { return false };
         if self.mlist.context_key().is_none() { return false; }
@@ -3935,11 +3946,47 @@ fn held_menu_key(name: &KeyName, repeat: bool) -> bool {
 }
 
 /// Shift+F10 with neither Ctrl nor Alt: the keyboard's context-menu key.
+/// What Shift+F10 (or the Menu key) opens in the message list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListMenuKey {
+    /// The cursor row's Actions menu, for that row alone (the keyboard is on its Actions button).
+    RowActions(usize),
+    /// The right-click rule (`context_key`): the selection when the cursor row is in it.
+    Context,
+    Nothing,
+}
+
+/// The menu key's target in the list: on a row's Actions button that row's own menu, as Enter
+/// on it opens; on the list the right-click rule.
+fn list_menu_key_target(focus: Option<Fid>, cursor: Option<usize>) -> ListMenuKey {
+    match (focus, cursor) {
+        (Some(Fid::RowActions), Some(i)) => ListMenuKey::RowActions(i),
+        (Some(Fid::List), _) => ListMenuKey::Context,
+        _ => ListMenuKey::Nothing,
+    }
+}
+
 pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt }
 
 fn light_page_hex(col: &Colours) -> String {
     let p = if col.pal.dark { crate::ui::metrics::branded(false).page } else { col.pal.page };
     format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2])
+}
+
+#[cfg(test)]
+mod list_menu_key_tests {
+    use super::{list_menu_key_target, Fid, ListMenuKey};
+
+    /// A, B, C checked, the cursor on B, the keyboard on B's Actions button: Shift+F10 / the Menu
+    /// key open B's own Actions menu (what Enter there opens), never the whole selection's.
+    #[test]
+    fn the_menu_key_on_an_actions_button_is_that_rows_alone() {
+        assert_eq!(list_menu_key_target(Some(Fid::RowActions), Some(1)), ListMenuKey::RowActions(1));
+        assert_eq!(list_menu_key_target(Some(Fid::List), Some(1)), ListMenuKey::Context, "on the list: the right-click rule");
+        assert_eq!(list_menu_key_target(Some(Fid::RowActions), None), ListMenuKey::Nothing);
+        assert_eq!(list_menu_key_target(Some(Fid::Reader), Some(1)), ListMenuKey::Nothing);
+        assert_eq!(list_menu_key_target(None, Some(1)), ListMenuKey::Nothing);
+    }
 }
 
 #[cfg(test)]
