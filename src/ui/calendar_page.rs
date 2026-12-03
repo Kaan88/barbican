@@ -149,6 +149,8 @@ pub enum Act {
     TaskDone(String, bool),
     /// Write these changes to a task (its id).
     TaskPatch(String, serde_json::Map<String, serde_json::Value>),
+    /// Write the task edits and keep routing the Tab key in the window.
+    TaskPatchAndTab(String, serde_json::Map<String, serde_json::Value>),
     /// Several, in order.
     Seq(Vec<Act>),
     NewTask(String),
@@ -779,6 +781,8 @@ impl Page {
         match a {
             TAct::None => Act::None,
             TAct::Redraw => Act::Redraw,
+            TAct::Unused => Act::Unused,
+            TAct::PatchAndTab(id, m) => Act::TaskPatchAndTab(id, m),
             TAct::Close => { self.task_panel = None; self.task_sel = None; Act::Redraw }
             TAct::Delete(id) => {
                 if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
@@ -1523,7 +1527,8 @@ impl Page {
         }
         if self.menu.is_some() && *name == KeyName::Escape { self.menu = None; return Act::Redraw; }
         if self.view == View::Tasks {
-            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.captures()) { let a = tp.key(name, mods, typed); return self.panel_act(a); }
+            let tab_into_panel = super::calendar_dropdown::tab_key(name, mods) && !self.task_focus;
+            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.captures() || tab_into_panel) { let a = tp.key(name, mods, typed); return self.panel_act(a); }
         }
         if self.task_focus && self.view == View::Tasks {
             match name {

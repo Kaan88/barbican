@@ -253,6 +253,20 @@ impl Dlg {
         }
     }
 
+    fn dropdown_for(&self, hit: &DHit, anchor: Rect) -> Option<Drop<DHit>> {
+        let (items, selected) = match (&self.d, hit) {
+            (Dialog::Import(d), DHit::Target) => (d.targets.iter().map(|(_, label, dot)| (label.clone(), Some(*dot))).collect(), d.target),
+            (Dialog::Subscribe(s), DHit::Interval) => (INTERVALS.iter().map(|label| (label.to_string(), None)).collect(), s.interval),
+            _ => return None,
+        };
+        Some(Drop::new(hit.clone(), anchor, items, selected))
+    }
+
+    fn focus_dropdown(&mut self, hit: DHit) {
+        self.drop = self.hits.iter().find(|(h, _)| *h == hit)
+            .and_then(|(_, r)| self.dropdown_for(&hit, *r));
+    }
+
     pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> bool {
         if self.busy() { return false; }
         if self.drop.as_ref().is_some_and(|d| calendar_dropdown::leaves(d, event)) {
@@ -262,12 +276,7 @@ impl Dlg {
         if self.drop.is_none() {
             let Some((x, y)) = calendar_dropdown::press_point(event) else { return false };
             let Some((kind, anchor)) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)) else { return false };
-            let (items, selected) = match (&self.d, kind) {
-                (Dialog::Import(d), DHit::Target) => (d.targets.iter().map(|(_, label, dot)| (label.clone(), Some(*dot))).collect(), d.target),
-                (Dialog::Subscribe(s), DHit::Interval) => (INTERVALS.iter().map(|label| (label.to_string(), None)).collect(), s.interval),
-                _ => return false,
-            };
-            self.drop = Some(Drop::new(kind.clone(), *anchor, items, selected));
+            self.drop = self.dropdown_for(kind, *anchor);
         }
         let Some((kind, out)) = Drop::route(&mut self.drop, cx, keyed, event) else { return false };
         if out == InputOutcome::Focus {
@@ -300,9 +309,19 @@ impl Dlg {
             return if busy { DAct::None } else { DAct::Close };
         }
         if *name == KeyName::Enter { return if repeat { DAct::None } else { self.submit() }; }
+        if calendar_dropdown::tab_key(name, mods) && !busy {
+            match &mut self.d {
+                Dialog::Subscribe(s) => {
+                    s.focus = (s.focus + if mods.shift { 2 } else { 1 }) % 3;
+                    if s.focus == 2 { self.focus_dropdown(DHit::Interval); } else { self.drop = None; }
+                }
+                Dialog::Import(_) if self.drop.is_some() => self.drop = None,
+                Dialog::Import(_) => self.focus_dropdown(DHit::Target),
+            }
+            return DAct::Redraw;
+        }
         match &mut self.d {
             Dialog::Subscribe(s) if !busy => {
-                if *name == KeyName::Tab { s.focus = if s.focus == 0 { 1 } else { 0 }; return DAct::Redraw; }
                 let f = match s.focus { 0 => &mut s.url, 1 => &mut s.name, _ => return DAct::Unused };
                 match f.key(name, mods, typed, true, repeat) {
                     field::Outcome::Unused => DAct::Unused,

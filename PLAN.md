@@ -2157,3 +2157,20 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
   in the new colours for one frame (8 ms) before its own fade from the old rendering runs (dark,
   white, grey, then light). It is inside the page (the reader shell's `reshow`/`reveal`, the view
   stays placed), `theme-reader` in tools/flicker.
+
+## v32-pin3 (2026-12-03)
+
+- Pin `mdshared-ui`, `mdshared-app` and `mdshared-text` to `3d1bae2`. The toolkit range contains the envelope glyph, the two optional Dropdown behaviors and PropGrid typography. `Dropdown::selected()` keeps its `Option<usize>` signature. mdmail has no callers on that widget.
+- Contact detail and Recent mail use PropGrid measurement and drawing with 11 px muted labels and notes and 12 px muted icons. Email address rows use `glyph::MAIL` beside their address type.
+- The Add reminder dropdown starts with muted placeholder text and opens directly on reminder presets. Existing reminder rows keep the No reminder removal action. The repeat list uses one Custom entry that can be chosen again to reopen the rule.
+- Tab and Shift+Tab traverse dropdowns in the event editor, custom repeat, task panel, and calendar import and subscription dialogs. Dragging away before release gives up dropdown focus. Choosing an end condition focuses its date or count field, or the repeat interval for Never.
+- All 39 probes passed across 12 background mockshots. Mockshots and interaction captures in both themes are in `../review/img/v32-pin3/`. Demo interaction checks cover custom repeat re-selection, reminder presets and removal, drag-off, and keyboard navigation. No live Stalwart writes were needed.
+- `cargo test --locked` passed 2,023 unit tests and the version-resource integration test, with 25 ignored. The release build had zero warnings.
+
+### v32-pin3 keyboard review and merge of origin/main c5a3285
+
+- Tab exits either end of the task pane and hands focus to the window. Pending edits still save when focus leaves. The modal event editor and calendar dialogs keep their own Tab cycles.
+- Keyboard picks keep the dropdown focused. If a reminder is added or removed, focus follows the remaining reminder control. Custom repeat Ends moves focus to its companion input.
+- Closed dropdowns pass Ctrl+Enter, Escape, Tab, F6 and window shortcuts through. Arrow keys and ordinary typing cannot change a closed dropdown or reach calendar navigation.
+- The merged `cargo test --locked` run passed 2,076 unit tests and two integration tests, with 30 ignored.
+- The background demo checked both directions out of the task pane, saving a note while tabbing out, keeping the chosen repeat focused, Ctrl+Enter, F6, and the event editor’s modal Tab cycle in both themes.

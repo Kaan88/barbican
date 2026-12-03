@@ -26,7 +26,7 @@ use mdshared_ui::controls::button;
 use mdshared_ui::controls::checkbox::{self, State};
 use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::controls::field::{self, FramedField};
-use super::calendar_dropdown::{self, Drop};
+use super::calendar_dropdown::{self, Drop, Stop};
 use mdshared_ui::dropdown::InputOutcome;
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::datepicker::{self, CalendarHit, Date, DatePicker, Labels, Outcome, Time, TimeList};
@@ -90,14 +90,14 @@ enum Foc { None, Title, StartDate, StartTime, EndDate, EndTime, Location, Guests
 
 #[derive(Clone, Debug, PartialEq)]
 enum EHit {
-    Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, Location, Guests, Notes, Send,
+    Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, AddReminderButton, Location, Guests, Notes, Send,
     Delete, FreeBusy, Cancel, Save, Backdrop, Sugg(usize),
     // the custom repeat dialog
     CustBackdrop, CustCard, CN, CUnit, CDay(usize), CMonth, CEnds, CUntil, CCount, CCancel, CDone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum DropKind { Calendar, Repeat, Reminder(Option<usize>), FreeBusy, CUnit, CMonth, CEnds }
+enum DropKind { Calendar, Repeat, Reminder(Option<usize>), AddReminderButton, FreeBusy, CUnit, CMonth, CEnds }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CFoc { None, N, Count, Until }
@@ -611,16 +611,21 @@ impl Editor {
         match name {
             KeyName::Escape => { self.close_cust(false); return Act::Redraw; }
             KeyName::Enter => { if c.focus == CFoc::Until { c.until.key(name, mods, ur, area, date_of(today), &labels); } else { self.close_cust(true); } return Act::Redraw; }
-            KeyName::Tab => {
-                let order: Vec<CFoc> = [Some(CFoc::N), (c.ends == 2).then_some(CFoc::Count), (c.ends == 1).then_some(CFoc::Until)].into_iter().flatten().collect();
-                let at = order.iter().position(|f| *f == c.focus);
-                let next = match (at, mods.shift) {
-                    (Some(i), true) => (i + order.len() - 1) % order.len(),
-                    (Some(i), false) => (i + 1) % order.len(),
-                    (None, true) => order.len() - 1,
-                    (None, false) => 0,
+            KeyName::Tab if calendar_dropdown::tab_key(name, mods) => {
+                let mut order = vec![Stop::Field(CFoc::N), Stop::Dropdown(DropKind::CUnit)];
+                if c.unit == 2 { order.push(Stop::Dropdown(DropKind::CMonth)); }
+                order.push(Stop::Dropdown(DropKind::CEnds));
+                match c.ends {
+                    1 => order.push(Stop::Field(CFoc::Until)),
+                    2 => order.push(Stop::Field(CFoc::Count)),
+                    _ => {}
+                }
+                let current = self.drop.as_ref().map_or(Stop::Field(c.focus), |d| Stop::Dropdown(d.kind));
+                let kind = match calendar_dropdown::next_stop(&order, current, mods.shift) {
+                    Stop::Field(focus) => { c.focus = focus; None }
+                    Stop::Dropdown(kind) => { c.focus = CFoc::None; Some(kind) }
                 };
-                c.focus = order[next];
+                self.drop = kind.and_then(|kind| self.dropdown_stop(kind));
                 return Act::Redraw;
             }
             _ => {}
@@ -849,6 +854,7 @@ impl Editor {
             EHit::FreeBusy => DropKind::FreeBusy,
             EHit::Reminder(i) => DropKind::Reminder(Some(i)),
             EHit::AddReminder => DropKind::Reminder(None),
+            EHit::AddReminderButton => DropKind::AddReminderButton,
             EHit::CUnit => DropKind::CUnit,
             EHit::CMonth => DropKind::CMonth,
             EHit::CEnds => DropKind::CEnds,
@@ -862,7 +868,6 @@ impl Editor {
             DropKind::Repeat => {
                 let mut v: Vec<String> = REPEATS.iter().map(|s| s.to_string()).collect();
                 v.push(match &self.custom { Some(r) => format!("Custom: {}", r.summary()), None => "Custom…".into() });
-                if self.repeat == 5 { v.push("Edit custom…".into()); }
                 (v, self.repeat as usize)
             }
             DropKind::FreeBusy => (vec!["Show as busy".into(), "Show as free".into()], self.freebusy as usize),
@@ -872,10 +877,13 @@ impl Editor {
                 let d = self.cust.as_ref().map_or(self.start_dt().date(), |c| c.start.date());
                 (vec![format!("Day {}", d.day()), format!("The {} {}", nth_name(nth_of(d)), d.format("%A"))], usize::from(self.cust.as_ref().is_some_and(|c| c.nth)))
             }
-            DropKind::Reminder(at) => {
+            DropKind::Reminder(None) | DropKind::AddReminderButton => (
+                PRESETS.iter().map(|&(value, unit)| reminders::row_label(&Row { value, unit, action: 0 })).collect(), 0,
+            ),
+            DropKind::Reminder(Some(at)) => {
                 let mut v: Vec<String> = PRESETS.iter().map(|&(value, unit)| reminders::row_label(&Row { value, unit, action: 0 })).collect();
-                v.insert(0, if at.is_some() { "No reminder".into() } else { "Add reminder…".into() });
-                let selected = at.and_then(|at| self.rows.get(at)).map_or(0, |row| {
+                v.insert(0, "No reminder".into());
+                let selected = self.rows.get(at).map_or(0, |row| {
                     if let Some(i) = PRESETS.iter().position(|&(value, unit)| row.row.value == value && row.row.unit == unit) {
                         i + 1
                     } else {
@@ -890,7 +898,23 @@ impl Editor {
             let dot = if kind == DropKind::Calendar { self.cals.get(i).map(|c| c.2) } else { None };
             (name, dot)
         }).collect();
-        Drop::new(kind, anchor, options, sel)
+        let drop = Drop::new(kind, anchor, options, sel);
+        match kind {
+            DropKind::Reminder(None) | DropKind::AddReminderButton => drop.reselect().with_placeholder(self.reminder_placeholder()),
+            DropKind::Repeat | DropKind::Reminder(Some(_)) | DropKind::CEnds => drop.reselect(),
+            _ => drop,
+        }
+    }
+
+    fn reminder_placeholder(&self) -> String {
+        if self.use_default { format!("Default: {}", reminders::alerts_label(self.default_alerts.as_ref())) }
+        else if self.rows.is_empty() { "No reminder".into() }
+        else { "Add reminder…".into() }
+    }
+
+    fn dropdown_stop(&self, kind: DropKind) -> Option<Drop<DropKind>> {
+        let (_, anchor) = self.hits.iter().find(|(hit, _)| Self::drop_kind(hit) == Some(kind))?;
+        Some(self.dropdown_for(kind, *anchor))
     }
 
     fn dropdown_at(&self, x: f32, y: f32) -> Option<(DropKind, Rect)> {
@@ -921,14 +945,24 @@ impl Editor {
             else { self.focus = Foc::None; }
         }
         if let InputOutcome::Chosen(i) = out {
-            if kind == DropKind::Reminder(None) {
-                if let Some(preset) = i.checked_sub(1) { self.choose(kind, preset); }
-                self.drop = None;
-            } else {
-                self.choose(kind, i);
-            }
+            self.dropdown_choice(kind, i);
         }
         out.taken()
+    }
+
+    fn dropdown_choice(&mut self, kind: DropKind, i: usize) {
+        self.choose(kind, i);
+        let Some(active) = &self.drop else { return };
+        let next = match kind {
+            DropKind::Reminder(None) if !self.rows.is_empty() => DropKind::AddReminderButton,
+            DropKind::Reminder(Some(at)) if at >= self.rows.len() => {
+                if self.rows.is_empty() { DropKind::Reminder(None) } else { DropKind::AddReminderButton }
+            }
+            _ => kind,
+        };
+        // The next draw places the focused control. Rebuild its choices now that the form has
+        // changed, including when adding or removing a reminder replaces the dropdown itself.
+        self.drop = Some(self.dropdown_for(next, active.anchor()));
     }
 
     fn choose(&mut self, kind: DropKind, i: usize) {
@@ -938,20 +972,33 @@ impl Editor {
             }
             DropKind::Repeat => { if i < 5 { self.repeat = i as i32; self.custom = None; } else { self.open_cust(); } }
             DropKind::CUnit => { if let Some(c) = self.cust.as_mut() { c.unit = i.min(3); if i == 1 && !c.days.iter().any(|d| *d) { c.days[c.start.weekday().num_days_from_monday() as usize] = true; } } }
-            DropKind::CEnds => { if let Some(c) = self.cust.as_mut() { c.ends = i.min(2); } }
+            DropKind::CEnds => {
+                if let Some(c) = self.cust.as_mut() {
+                    c.ends = i.min(2);
+                    c.focus = match c.ends { 1 => CFoc::Until, 2 => CFoc::Count, _ => CFoc::N };
+                    self.drop = None;
+                }
+            }
             DropKind::CMonth => { if let Some(c) = self.cust.as_mut() { c.nth = i == 1; } }
             DropKind::FreeBusy => self.freebusy = i as i32,
-            DropKind::Reminder(None) => {
+            DropKind::Reminder(None) | DropKind::AddReminderButton => {
                 if let Some(&(value, unit)) = PRESETS.get(i) {
                     self.touch_reminders();
                     self.rows.push(EdRow { row: Row { value, unit, action: 0 }, source: None });
                 }
             }
             DropKind::Reminder(Some(at)) => {
-                self.touch_reminders();
-                if i == 0 { if at < self.rows.len() { self.rows.remove(at); } }
-                else if let (Some(&(value, unit)), Some(r)) = (PRESETS.get(i - 1), self.rows.get_mut(at)) { r.row = Row { value, unit, action: r.row.action }; }
-                self.drop = None;
+                let Some(row) = self.rows.get(at) else { return };
+                if i == 0 {
+                    self.touch_reminders();
+                    self.rows.remove(at);
+                } else if let Some(&(value, unit)) = PRESETS.get(i - 1) {
+                    if (value, unit) == (row.row.value, row.row.unit) { return; }
+                    self.touch_reminders();
+                    let row = &mut self.rows[at].row;
+                    let action = row.action;
+                    *row = Row { value, unit, action };
+                }
             }
         }
     }
@@ -992,7 +1039,7 @@ impl Editor {
         if *name == KeyName::Escape && self.focus == Foc::Guests && !self.sug.is_empty() { self.sug.clear(); return Act::Redraw; }
         if *name == KeyName::Escape { return self.finish(EdAct::Close); }
         if *name == KeyName::Enter && mods.ctrl { return self.finish(EdAct::Save); }
-        if *name == KeyName::Tab { self.tab(mods.shift); return Act::Redraw; }
+        if calendar_dropdown::tab_key(name, mods) { self.tab(mods.shift); return Act::Redraw; }
         match self.focus {
             Foc::None if *name == KeyName::Enter => return self.finish(EdAct::Save),
             Foc::None => {}
@@ -1001,7 +1048,7 @@ impl Editor {
             Foc::StartTime => { let before = self.start_dt(); let o = self.start.time_key_in(name, mods, self.start_r); if o == Outcome::Changed { self.after_start_time(before); } }
             Foc::EndDate => { self.end.key(name, mods, self.end_r, self.area, td, &labels); }
             Foc::EndTime => { self.end.time_key_in(name, mods, self.end_r); }
-            Foc::Title => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Title, name, mods, typed); } }
+            Foc::Title => { if *name == KeyName::Enter { self.focus = Foc::StartDate; } else { self.text_key(Foc::Title, name, mods, typed); } }
             Foc::Location => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Location, name, mods, typed); } }
             Foc::Notes => { self.text_key(Foc::Notes, name, mods, typed); }
             Foc::Guests => self.guest_key(name, mods, typed),
@@ -1020,26 +1067,26 @@ impl Editor {
         let _ = fld.key_pass(name, mods, typed);
     }
 
-    fn stops(&self) -> Vec<Foc> {
-        let mut v = vec![Foc::Title, Foc::StartDate];
-        if !self.all_day.on() { v.push(Foc::StartTime); }
-        v.push(Foc::EndDate);
-        if !self.all_day.on() { v.push(Foc::EndTime); }
-        v.extend([Foc::Location, Foc::Guests, Foc::Notes]);
+    fn stops(&self) -> Vec<Stop<Foc, DropKind>> {
+        use Stop::{Dropdown, Field};
+        let mut v = vec![Field(Foc::Title), Dropdown(DropKind::Calendar), Field(Foc::StartDate)];
+        if !self.all_day.on() { v.push(Field(Foc::StartTime)); }
+        v.push(Field(Foc::EndDate));
+        if !self.all_day.on() { v.push(Field(Foc::EndTime)); }
+        v.push(Dropdown(DropKind::Repeat));
+        v.extend((0..self.rows.len()).map(|i| Dropdown(DropKind::Reminder(Some(i)))));
+        v.push(Dropdown(if self.rows.is_empty() { DropKind::Reminder(None) } else { DropKind::AddReminderButton }));
+        v.extend([Field(Foc::Location), Field(Foc::Guests), Field(Foc::Notes), Dropdown(DropKind::FreeBusy)]);
         v
     }
 
     fn tab(&mut self, back: bool) {
         if self.focus == Foc::Guests && !self.guest_tf.text().trim().is_empty() { self.add_guest(); }
-        let s = self.stops();
-        let at = s.iter().position(|f| *f == self.focus);
-        let next = match (at, back) {
-            (Some(i), true) => (i + s.len() - 1) % s.len(),
-            (Some(i), false) => (i + 1) % s.len(),
-            (None, true) => s.len() - 1,
-            (None, false) => 0,
-        };
-        self.focus = s[next];
+        let current = self.drop.as_ref().map_or(Stop::Field(self.focus), |d| Stop::Dropdown(d.kind));
+        match calendar_dropdown::next_stop(&self.stops(), current, back) {
+            Stop::Field(focus) => { self.focus = focus; self.drop = None; }
+            Stop::Dropdown(kind) => { self.focus = Foc::None; self.drop = self.dropdown_stop(kind); }
+        }
         self.guest_tf.focus_text();
         self.refresh_suggestions();
     }
@@ -1058,8 +1105,22 @@ impl Editor {
             active.set_anchor(r);
             hot |= active.is_open();
         }
-        calendar_dropdown::draw_field(p, pal, r, label, dot, hot, focused);
+        if hit == EHit::AddReminder {
+            calendar_dropdown::draw_placeholder(p, pal, r, label, hot, focused);
+        } else {
+            calendar_dropdown::draw_field(p, pal, r, label, dot, hot, focused);
+        }
         self.hits.push((hit, r));
+    }
+
+    fn draw_add_reminder(&mut self, p: &mut Painter, pal: &Palette, r: Rect) {
+        let active = self.drop.as_mut().filter(|d| d.kind == DropKind::AddReminderButton);
+        let focused = active.is_some();
+        let open = active.is_some_and(|drop| { drop.set_anchor(r); drop.is_open() });
+        let hovered = self.hover == Some(EHit::AddReminderButton);
+        button::draw_with_icon(p, pal, r, Some(icons::PLUS), "Add", button::Kind::Subtle,
+            button::Look { hovered, focused, open, ..Default::default() });
+        self.hits.push((EHit::AddReminderButton, r));
     }
 
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics, focused: bool, today: NaiveDate) {
@@ -1118,10 +1179,9 @@ impl Editor {
         self.dropdown(p, pal, Rect::new(x0 + 32.0, y, 260.0, ROW), &rep, EHit::Repeat, None);
         let bx = x0 + 32.0 + 260.0 + 24.0;
         p.icon(icons::BELL, 16.0, bx + 8.0, y + ROW / 2.0, pal.muted);
-        let first_label = if self.use_default { format!("Default: {}", reminders::alerts_label(self.default_alerts.as_ref())) } else if let Some(r) = self.rows.first() { reminders::row_label(&r.row) } else { "No reminder".into() };
         let mut ry = y;
         if self.rows.is_empty() {
-            self.dropdown(p, pal, Rect::new(bx + 32.0, ry, 220.0, ROW), &first_label, EHit::AddReminder, None);
+            self.dropdown(p, pal, Rect::new(bx + 32.0, ry, 220.0, ROW), &self.reminder_placeholder(), EHit::AddReminder, None);
         } else {
             for i in 0..self.rows.len() {
                 let label = reminders::row_label(&self.rows[i].row);
@@ -1133,8 +1193,7 @@ impl Editor {
                 if i == 0 {
                     let w = button::width_with_icon(p, "Add", button::Kind::Subtle);
                     let ar = Rect::new(xr.right() + 4.0, ry, w, ROW);
-                    button::draw_with_icon(p, pal, ar, Some(icons::PLUS), "Add", button::Kind::Subtle, button::Look { hovered: self.hover == Some(EHit::AddReminder), ..Default::default() });
-                    self.hits.push((EHit::AddReminder, ar));
+                    self.draw_add_reminder(p, pal, ar);
                 }
                 ry += ROW + 8.0;
             }
@@ -1142,8 +1201,7 @@ impl Editor {
         if self.rows.is_empty() {
             let w = button::width_with_icon(p, "Add", button::Kind::Subtle);
             let ar = Rect::new(bx + 32.0 + 224.0, y, w, ROW);
-            button::draw_with_icon(p, pal, ar, Some(icons::PLUS), "Add", button::Kind::Subtle, button::Look { hovered: self.hover == Some(EHit::AddReminder), ..Default::default() });
-            self.hits.push((EHit::AddReminder, ar));
+            self.draw_add_reminder(p, pal, ar);
         }
         y = ry.max(y + ROW) + if self.rows.len() > 1 { 0.0 } else { 0.0 } + GAP - if self.rows.len() > 1 { 8.0 } else { 0.0 };
         // where
@@ -1663,6 +1721,35 @@ mod tests {
         assert_eq!(reminders::row_label(&f.rows[0].row), "15 minutes before");
         e.choose(DropKind::Reminder(Some(0)), 0);
         assert!(e.form().rows.is_empty(), "No reminder removes the row");
+    }
+
+    #[test]
+    fn a_keyboard_repeat_pick_keeps_its_tab_position_and_allows_explicit_save() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        let r = Rect::new(0.0, 0.0, 220.0, 32.0);
+        e.hits.extend([(EHit::Repeat, r), (EHit::AddReminder, r)]);
+        e.focus = Foc::None;
+        e.drop = e.dropdown_stop(DropKind::Repeat);
+        e.dropdown_choice(DropKind::Repeat, 1);
+        assert_eq!(e.form().repeat, 1);
+        assert_eq!(e.drop.as_ref().map(|d| d.kind), Some(DropKind::Repeat));
+        e.key(&KeyName::Tab, Mods::default(), None, today);
+        assert_eq!(e.drop.as_ref().map(|d| d.kind), Some(DropKind::Reminder(None)));
+        e.key(&KeyName::Enter, Mods { ctrl: true, ..Mods::default() }, None, today);
+        assert_eq!(e.take_act(), EdAct::Save);
+    }
+
+    #[test]
+    fn adding_and_removing_reminders_keep_focus_on_a_visible_field() {
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        let r = Rect::new(0.0, 0.0, 220.0, 32.0);
+        e.drop = Some(e.dropdown_for(DropKind::Reminder(None), r));
+        e.dropdown_choice(DropKind::Reminder(None), 2);
+        assert_eq!(e.drop.as_ref().map(|d| d.kind), Some(DropKind::AddReminderButton));
+        e.drop = Some(e.dropdown_for(DropKind::Reminder(Some(0)), r));
+        e.dropdown_choice(DropKind::Reminder(Some(0)), 0);
+        assert_eq!(e.drop.as_ref().map(|d| d.kind), Some(DropKind::Reminder(None)));
     }
 
     #[test]
