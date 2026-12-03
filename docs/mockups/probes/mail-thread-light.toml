@@ -12,8 +12,9 @@ steps = ['shell ?? "list_total":12', "settings open", "settings tab reading", "s
          "open 8", "sleep 1.5", "act-row delete", "drag-state ?? Move this conversation to Trash?", "fask yes",
          'shell ?? "list_total":11', 'undo list ?? "stack":1', "undo",
          'shell ?? "list_total":12', "open 8", "sleep 1.5", 'reader ?? -m104',
-         "ctx list", "menu-pick copy to account ?? submenu", "menu-pick robin (work) ?? submenu",
-         "sleep 0.35", "menu-pick inbox", "drag-state ?? Copy this conversation?", "drag-state ?? -m100", "fask no"]
+         "ctx list", "sleep 0.35", "menu-pick copy to account ?? submenu", "sleep 0.35",
+         "menu-pick robin (work) ?? submenu", "sleep 0.35", "menu-pick inbox",
+         "drag-state ?? Copy this conversation?", "drag-state ?? -m100", "fask no"]
 
 [[probe]]
 id = "A4.card-fill"
