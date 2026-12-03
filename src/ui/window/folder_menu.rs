@@ -924,7 +924,11 @@ impl Shell {
             Event::PointerMove { x, y } => {
                 let step = self.fm.drag.move_to(*x, *y);
                 if step == Step::Nothing { return false; }
-                if step == Step::Started { self.rx.last = format!("drag {}", self.fm.drag.source().map(|s| s.len()).unwrap_or(0)); }
+                if step == Step::Started {
+                    self.pressed = None;
+                    self.rx.pressed_row = None;
+                    self.rx.last = format!("drag {}", self.fm.drag.source().map(|s| s.len()).unwrap_or(0));
+                }
                 let t = self.drop_target_at(cx, *x, *y);
                 self.fm.drag.set_target(t);
                 // the rows under the pointer do not light up as hovered while mail is carried

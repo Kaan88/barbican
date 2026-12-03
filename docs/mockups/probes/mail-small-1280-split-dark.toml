@@ -1,0 +1,23 @@
+mock = "mail-3pane"
+theme = "dark"
+demo = "mockups"
+size = [1280, 800]
+steps = ["head off", "sleep 0.4", "shell ?? \"folded\":false", "shell ?? \"listOnly\":false", "open 0", "sleep 0.8", "shell ?? \"reader\":\"ready\""]
+
+[[probe]]
+id = "small.content"
+kind = "color"
+at = [1266, 90]
+token = "--page"
+tol = 4
+
+[[probe]]
+id = "small.compose"
+kind = "edge"
+axis = "y"
+line = 110
+from = 40
+to = 80
+token = "--accent"
+expect = 46
+tol = 2

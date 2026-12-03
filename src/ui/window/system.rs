@@ -505,7 +505,7 @@ impl Shell {
     pub(super) fn show_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         self.desk.note(format!("open {id}"));
         self.mlist.select_id(id);
-        if self.pane_off { self.reading = true; }
+        if self.list_only() { self.show_full_reader(cx); }
         self.open_message(cx, id);
         self.focus.focus(Fid::Reader);
     }

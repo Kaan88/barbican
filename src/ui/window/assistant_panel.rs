@@ -481,6 +481,7 @@ impl Shell {
                 if self.view != RailItem::Mail || self.composer.is_some() {
                     return Err("Close or park the composer to show that message.".into());
                 }
+                if self.list_only() { self.show_full_reader(cx); }
                 self.open_message_with_policy(cx, &row, false, crate::reader::ASSISTANT_AUTO_RECEIPT);
             }
             NavigationTarget::Folder { login, account, id } => {
@@ -590,6 +591,10 @@ impl Shell {
         if settings.hidden { return; }
         if self.view != RailItem::Mail { self.go_view(cx, RailItem::Mail); }
         if self.view != RailItem::Mail || self.composer.is_some() { return; }
+        if !self.assistant_fits(cx) {
+            self.status = "Widen the window to open the AI assistant.".into();
+            return cx.request_redraw_all();
+        }
         self.menu = None;
         self.ai.configure(settings);
         self.ai.open = true;

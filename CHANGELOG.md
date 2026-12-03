@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Mail folds the folder sidebar in smaller windows and opens messages in a full-width reader with Back. Mail, Calendar, Contacts and Files move controls that run out of room into keyboard-accessible More menus.
+
 - Reopening a draft without a signature marker or separator requires a selection for AI rewriting. Composer Undo follows the editor's own undo step after a context menu and keeps autosave in sync.
 
 - Writing help protects signatures in older drafts and asks for a selection when it cannot find the boundary. Undo keeps grouping typed words at the history limit. Assistant Settings redacts full keys from service messages and fetched model names while preserving typed model IDs.

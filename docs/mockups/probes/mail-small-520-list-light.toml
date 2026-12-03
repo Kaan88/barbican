@@ -1,0 +1,31 @@
+mock = "shell-sidebar-folded"
+theme = "light"
+demo = "mockups"
+size = [520, 520]
+compact = "list"
+steps = ["head off", "sleep 0.4", "shell ?? \"folded\":true", "shell ?? \"listOnly\":true"]
+
+[[probe]]
+id = "small.content"
+kind = "color"
+at = [506, 90]
+token = "--page"
+tol = 4
+
+[[probe]]
+id = "small.compose"
+kind = "color"
+at = [70, 60]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "small.folded-edge"
+kind = "edge"
+axis = "x"
+line = 300
+from = 98
+to = 110
+token = "--line"
+expect = 104
+tol = 1

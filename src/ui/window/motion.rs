@@ -243,7 +243,7 @@ impl Shell {
         let pops = self.popups();
         Keys {
             view: self.view,
-            layout: (self.folded(), self.pane_off, self.reading, self.composer.is_some()),
+            layout: (self.folded(), self.list_only(), self.reading, self.composer.is_some()),
             cal_view: (self.view == RailItem::Calendar).then(|| self.cal.page.as_ref().map(|c| c.view as u8)).flatten(),
             admin_page: (self.view == RailItem::Admin).then(|| self.admin.page.as_ref().map(|p| p.motion_key())).flatten(),
             list,

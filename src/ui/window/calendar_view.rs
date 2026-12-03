@@ -1091,6 +1091,8 @@ impl Shell {
             }
         }
         let Some(page) = self.cal.page.as_mut() else { return false };
+        let closing_more = page.more_open()
+            && matches!(event, Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Tab)));
         let act = match *event {
             // the pointer left the window, or the window lost the keyboard: no preview stays
             Event::PointerLeave | Event::Focus(false) => {
@@ -1159,7 +1161,7 @@ impl Shell {
                 if k.repeat && (matches!(name, KeyName::Enter | KeyName::Space | KeyName::Escape)
                     || asking && matches!(name, KeyName::Char('1' | '2' | '3'))) { return true; }
                 if matches!(name, KeyName::F(6)) { return false; }
-                if name == KeyName::Escape && !self.status.is_empty() && !page.modal() && !page.ctx_open() { self.status.clear(); cx.request_redraw_all(); return true; }
+                if name == KeyName::Escape && !self.status.is_empty() && !page.popup_open() { self.status.clear(); cx.request_redraw_all(); return true; }
                 // the import or subscription dialog first: a held Enter never presses it twice
                 match page.dlg_key(&name, k.mods, k.text.as_deref(), k.repeat) { Some(a) => a, None => page.key(&name, k.mods, k.text.as_deref()) }
             }
@@ -1172,6 +1174,10 @@ impl Shell {
         if matches!(act, Act::Unused) { return self.cal.modal(); }
         let continue_tab = matches!(act, Act::TaskPatchAndTab(..));
         self.cal_act(cx, act);
+        if closing_more {
+            self.move_layout_focus(Fid::PageTools);
+            self.tips.restore_tool = Some("More".into());
+        }
         !continue_tab
     }
 

@@ -287,10 +287,10 @@ struct Drag {
 }
 
 #[derive(Clone, Debug)]
-struct MenuState { anchor: Rect, items: Vec<(String, MenuAct)> }
+struct MenuState { anchor: Rect, items: Vec<(String, MenuAct)>, at: usize }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum MenuAct { Refresh, GoToday, Import, Subscribe }
+enum MenuAct { Refresh, GoToday, Prev, Next, View(View), Import, Subscribe }
 
 pub struct Page {
     pub view: View,
@@ -364,6 +364,7 @@ pub struct Page {
     pub ev_colors: HashMap<String, Rgb>,
     /// The right-click menu over an event or an empty slot.
     ctx: Option<Menu<CtxAct>>,
+    toolbar_hidden: Vec<(String, MenuAct)>,
     /// The event that menu is open for: outlined while the menu is up; the selection and the
     /// details stay as they are.
     ctx_for: Option<String>,
@@ -536,7 +537,7 @@ impl Page {
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
-            fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
+            fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
             tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS, agenda_row_scale: 1.0,
@@ -1238,16 +1239,7 @@ impl Page {
             Hit::Seg(i) => { self.set_view(VIEWS[i.min(VIEWS.len() - 1)]); Act::Range }
             Hit::TaskClose => self.close_task_panel(),
             Hit::More => self.open_more(),
-            Hit::Menu(i) => {
-                let Some(m) = self.menu.take() else { return Act::None };
-                match m.items.get(i).map(|x| x.1) {
-                    Some(MenuAct::Refresh) => Act::Refresh,
-                    Some(MenuAct::GoToday) => self.nav("today"),
-                    Some(MenuAct::Import) => Act::ImportPick,
-                    Some(MenuAct::Subscribe) => self.open_subscribe(),
-                    None => Act::Redraw,
-                }
-            }
+            Hit::Menu(i) => self.choose_more(i),
             Hit::Rsvp(i) => self.rsvp_answer(i),
             Hit::AllHours => { self.toggle_all_hours(); Act::Redraw }
             Hit::AllDayToggle => { self.allday_open = !self.allday_open; Act::Redraw }
@@ -1436,16 +1428,37 @@ impl Page {
     /// and Subscribe not over Tasks).
     pub fn open_more(&mut self) -> Act {
         let anchor = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r).unwrap_or_default();
-        let mut items = vec![];
-        if self.view != View::Tasks { items.push(("Import\u{2026}".to_string(), MenuAct::Import)); items.push(("Subscribe to a calendar\u{2026}".to_string(), MenuAct::Subscribe)); }
+        let mut items = self.toolbar_hidden.clone();
+        if self.view != View::Tasks {
+            items.push(("Import…".into(), MenuAct::Import));
+            items.push(("Subscribe to a calendar…".into(), MenuAct::Subscribe));
+        }
         items.push(("Refresh".into(), MenuAct::Refresh));
-        items.push(("Go to today".into(), MenuAct::GoToday));
-        self.menu = Some(MenuState { anchor, items });
+        if !items.iter().any(|(_, a)| *a == MenuAct::GoToday) {
+            items.push(("Go to today".into(), MenuAct::GoToday));
+        }
+        self.menu = Some(MenuState { anchor, items, at: 0 });
         Act::Redraw
+    }
+
+    fn choose_more(&mut self, i: usize) -> Act {
+        let Some(m) = self.menu.take() else { return Act::None };
+        match m.items.get(i).map(|x| x.1) {
+            Some(MenuAct::Refresh) => Act::Refresh,
+            Some(MenuAct::GoToday) => self.nav("today"),
+            Some(MenuAct::Prev) => self.nav("prev"),
+            Some(MenuAct::Next) => self.nav("next"),
+            Some(MenuAct::View(view)) => { self.set_view(view); Act::Range }
+            Some(MenuAct::Import) => Act::ImportPick,
+            Some(MenuAct::Subscribe) => self.open_subscribe(),
+            None => Act::Redraw,
+        }
     }
 
     /// The head's More menu closes (a dialog takes its place).
     pub fn menu_close(&mut self) { self.menu = None; }
+
+    pub(super) fn more_open(&self) -> bool { self.menu.is_some() }
 
     pub fn open_subscribe(&mut self) -> Act {
         self.menu = None;
@@ -1525,7 +1538,22 @@ impl Page {
                 _ => Act::None,
             };
         }
-        if self.menu.is_some() && *name == KeyName::Escape { self.menu = None; return Act::Redraw; }
+        if let Some(menu) = self.menu.as_mut() {
+            let last = menu.items.len().saturating_sub(1);
+            match name {
+                KeyName::Escape | KeyName::Tab => self.menu = None,
+                KeyName::Down => menu.at = if menu.at == last { 0 } else { menu.at + 1 },
+                KeyName::Up => menu.at = if menu.at == 0 { last } else { menu.at - 1 },
+                KeyName::Home => menu.at = 0,
+                KeyName::End => menu.at = last,
+                KeyName::Enter | KeyName::Space => {
+                    let at = menu.at;
+                    return self.choose_more(at);
+                }
+                _ => {}
+            }
+            return Act::Redraw;
+        }
         if self.view == View::Tasks {
             let tab_into_panel = super::calendar_dropdown::tab_key(name, mods) && !self.task_focus;
             if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.captures() || tab_into_panel) { let a = tp.key(name, mods, typed); return self.panel_act(a); }
@@ -1681,35 +1709,58 @@ impl Page {
         // stays in every view (Tasks is its fifth segment)
         let more = Rect::new(head.right() - 12.0 - 32.0, cy - 16.0, 32.0, 32.0);
         self.icon_btn(p, pal, more, icons::MORE, Hit::More, self.menu.is_some());
+        self.toolbar_hidden.clear();
         let sw = segments::bar_width(p, &SEGMENTS);
-        let seg = Rect::new(more.x - 8.0 - sw, cy - 14.0, sw, 28.0);
-        let hov = match self.hover { Some(Hit::Seg(i)) => Some(i), _ => None };
-        let rects = segments::draw_selector(p, pal, seg, &SEGMENTS, Some(self.view as usize), hov);
-        for (i, rr) in rects.into_iter().enumerate() { self.hits.push((Hit::Seg(i), rr)); }
-        let room = (seg.x - 16.0 - head.x).max(0.0);
+        let today_w = button::width(p, "Today", button::Kind::Secondary);
+        let nav_w = if self.view == View::Tasks { 0.0 } else { today_w + 72.0 };
+        let show_views = head.w >= sw + nav_w + 170.0;
+        let mut end = more.x - 8.0;
+        if show_views {
+            let seg = Rect::new(end - sw, cy - 14.0, sw, 28.0);
+            let hover = match self.hover { Some(Hit::Seg(i)) => Some(i), _ => None };
+            let rects = segments::draw_selector(p, pal, seg, &SEGMENTS, Some(self.view as usize), hover);
+            for (i, rr) in rects.into_iter().enumerate() { self.hits.push((Hit::Seg(i), rr)); }
+            end = seg.x;
+        }
         if self.view == View::Tasks {
             let tt = self.tasks_title();
-            let tw = p.text(Face::Semibold, 20.0, head.x + 16.0, cy, &tt, pal.text, (room - 16.0).max(0.0));
+            let tx = head.x + 16.0;
+            let tw = p.text(Face::Semibold, 20.0, tx, cy, &tt, pal.text, (end - tx - 8.0).max(0.0));
             let open = self.tasks.iter().filter(|t| !t.done).count();
-            p.text(Face::Ui, m.text_small, head.x + 16.0 + tw + 12.0, cy + 1.0, &format!("{open} open"), pal.muted, (room - tw - 28.0).max(0.0));
+            p.text(Face::Ui, m.text_small, tx + tw + 12.0, cy + 1.0, &format!("{open} open"), pal.muted, (end - tx - tw - 20.0).max(0.0));
         } else {
+            // Keep date navigation and a readable heading before the view selector.
             let mut x = head.x + 16.0;
-            let tw = button::width(p, "Today", button::Kind::Secondary);
-            let today = Rect::new(x, cy - 14.0, tw, 28.0);
-            button::draw(p, pal, today, "Today", button::Kind::Secondary, button::Look { hovered: self.hover == Some(Hit::Today), pressed: self.pressed == Some(Hit::Today), ..Default::default() });
-            self.hits.push((Hit::Today, today));
-            x = today.right() + 8.0;
-            let prev = Rect::new(x, cy - 14.0, 28.0, 28.0);
-            self.icon_btn(p, pal, prev, icons::CHEV_LEFT, Hit::Prev, false);
-            let next = Rect::new(prev.right() + 8.0, cy - 14.0, 28.0, 28.0);
-            self.icon_btn(p, pal, next, icons::CHEV_RIGHT, Hit::Next, false);
+            let shown = super::layout::toolbar_prefix(end - x - 96.0, &[36.0, 36.0, today_w + 8.0], 0.0, false);
+            if shown == 3 {
+                let today = Rect::new(x, cy - 14.0, today_w, 28.0);
+                button::draw(p, pal, today, "Today", button::Kind::Secondary, button::Look { hovered: self.hover == Some(Hit::Today), pressed: self.pressed == Some(Hit::Today), ..Default::default() });
+                self.hits.push((Hit::Today, today));
+                x = today.right() + 8.0;
+            }
+            for (i, (hit, glyph, label, action)) in [
+                (Hit::Prev, icons::CHEV_LEFT, "Previous period", MenuAct::Prev),
+                (Hit::Next, icons::CHEV_RIGHT, "Next period", MenuAct::Next),
+            ].into_iter().enumerate() {
+                if i < shown {
+                    self.icon_btn(p, pal, Rect::new(x, cy - 14.0, 28.0, 28.0), glyph, hit, false);
+                    x += 36.0;
+                } else {
+                    self.toolbar_hidden.push((label.into(), action));
+                }
+            }
+            if shown < 3 { self.toolbar_hidden.push(("Go to today".into(), MenuAct::GoToday)); }
             let title = self.title();
-            let tx = next.right() + 16.0;
-            let tw = p.text(Face::Semibold, 20.0, tx, cy, &title, pal.text, (seg.x - 16.0 - tx).max(0.0));
+            let tx = x + 8.0;
+            let tw = p.text(Face::Semibold, 20.0, tx, cy, &title, pal.text, (end - 8.0 - tx).max(0.0));
             if let Some(h) = self.hidden_hint() {
                 let hx = tx + tw + 12.0;
-                if hx < seg.x - 40.0 { p.text(Face::Ui, m.text_small, hx, cy + 1.0, &h, pal.muted, seg.x - 16.0 - hx); }
+                if hx < end - 40.0 { p.text(Face::Ui, m.text_small, hx, cy + 1.0, &h, pal.muted, end - 16.0 - hx); }
             }
+        }
+        if !show_views {
+            self.toolbar_hidden.extend(["Day view", "Week view", "Month view", "Agenda", "Tasks"]
+                .into_iter().zip(VIEWS).map(|(label, view)| (label.into(), MenuAct::View(view))));
         }
     }
 
@@ -1725,7 +1776,7 @@ impl Page {
         p.frame(r, 8.0, pal.popup, pal.popup_line);
         for (i, (label, _)) in menu.items.iter().enumerate() {
             let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 32.0, r.w - 8.0, 32.0);
-            if self.hover == Some(Hit::Menu(i)) { p.rbox(row, 5.0, pal.hover); }
+            if menu.at == i || self.hover == Some(Hit::Menu(i)) { p.rbox(row, 5.0, pal.hover); }
             p.text(Face::Ui, 13.5, row.x + 12.0, row.cy(), label, pal.text, row.w - 24.0);
             self.hits.push((Hit::Menu(i), row));
         }
@@ -2787,6 +2838,21 @@ impl Fields for Page {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overflowed_calendar_view_is_selectable_by_keyboard() {
+        use super::*;
+        let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let mut page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        page.toolbar_hidden = vec![
+            ("Previous period".into(), MenuAct::Prev),
+            ("Month view".into(), MenuAct::View(View::Month)),
+        ];
+        page.open_more();
+        page.key(&KeyName::Down, Mods::default(), None);
+        assert!(matches!(page.key(&KeyName::Enter, Mods::default(), None), Act::Range));
+        assert_eq!(page.view, View::Month);
+        assert!(page.menu.is_none());
+    }
     use super::*;
 
     fn page() -> Page {

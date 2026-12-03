@@ -13,7 +13,7 @@ Needs Python 3.11+, Pillow, websockets, Chrome, and a release build (`--exe`, de
 `<screen>-mock.png`, `-app.png`, `-diff.png`, `-composite.png` (mock | app | diff, probe marks
 on the app) and `report.md` (removed at the start of each run). Exit code 1 when any probe fails,
 a probe fails on the mock, a screen has no probes, a step answers `error`/`usage`/`no ...`/`timeout`,
-the screenshot fails, the window is not 1280x800 at scale 1 (never rescaled), or mdmail came to the front.
+the screenshot fails, the window differs from the configured size or scale 1 (never rescaled), or mdmail came to the front.
 
 The app runs with `MDMAIL_AUTOMATION=1 MDMAIL_DEMO=1` (`MDMAIL_DEMO=mockups`, the mockups' own senders, folders, tags and open message, for the screens whose mock is `mail-*`; a probe file can say `demo = "1"` or `"mockups"`) on profile `mockshot`, port 8893
 (`--port`; when taken, the next free port: the tool connects only once `netstat` shows its own child
@@ -26,6 +26,8 @@ in the report). Chrome and the app are tied to a job object, so a killed run lea
 
     mock = "mail-3pane"          # docs/mockups/<mock>.html
     theme = "dark"               # the mock's theme, the app's theme and the token set
+    size = [1280, 800]           # optional logical window size, default 1280 × 800
+    compact = "reader"          # optional data-compact attribute for responsive mockups
     steps = ["open 0"]           # automation commands; "sleep N" waits
 
     [[probe]]

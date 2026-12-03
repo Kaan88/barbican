@@ -51,6 +51,8 @@ pub enum Pick {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Compose(Kind),
+    ReaderTool(Tool),
+    ListTab(super::list_head::Tab),
     Assistant,
     Mail(String),
     Move,
@@ -1012,7 +1014,11 @@ impl Shell {
             Tool::ReplyAll => self.compose(cx, Kind::alternate_reply(), false),
             Tool::Move => self.open_picker(cx, false),
             Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.tag_menu(cx, false, (r.x, r.bottom())); }
-            Tool::More => { let r = self.reader.tool_rect(Tool::More).unwrap_or_default(); self.more_menu(cx, (r.right(), r.bottom())); }
+            Tool::More => {
+                let r = self.focus_rect(cx, Fid::ReaderTool(Tool::More)).unwrap_or_else(|| self.frame(cx).reader);
+                let y = r.y + r.h.min(self.m.toolbar_h);
+                self.more_menu(cx, (r.right(), y));
+            }
             t => match actions::tool_action(t, flagged, unread, junk) {
                 Some(Do::Compose(k)) => self.compose(cx, k, false),
                 Some(Do::Mail(a)) => { let ids = self.targets(false); self.act(cx, ids, &a, false); }
@@ -1159,65 +1165,86 @@ impl Shell {
         let d = |c: Cmd| Pick::Do(c);
         let folder = self.open.as_deref().unwrap_or(mail::CONV);
         let enabled = |action| self.shared_action_error(&ids, action, folder).is_none();
-        let mut items = vec![
-            Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).enabled(enabled("move")),
-            Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).enabled(enabled("tag")),
-            Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep(),
-        ];
+        let overflow = self.reader.hidden_tools();
+        let message = menu_message(&ids, |id| mail::email(id), self.rx.msg.as_deref());
+        let junk = mail::acting_role(folder, &ids) == "junk";
+        let mut items: Vec<MarkedItem<Pick>> = Vec::new();
+        let mut tag_row = None;
+        for t in overflow.iter().copied().chain([Tool::Move, Tool::Tag].into_iter().filter(|t| !overflow.contains(t))) {
+            let cmd = match t {
+                Tool::Move => Cmd::Move,
+                Tool::Tag => { tag_row = Some(items.len()); Cmd::Tag }
+                _ => Cmd::ReaderTool(t),
+            };
+            let label = match t {
+                Tool::Move => "&Move to…",
+                Tool::Tag => "&Tag",
+                Tool::Star if message.as_ref().is_some_and(|m| m["keywords"]["$flagged"] == true) => "Unstar",
+                Tool::Unread if message.as_ref().is_some_and(|m| m["keywords"]["$seen"] != true) => "Mark as read",
+                Tool::Spam if junk => "Not spam",
+                _ => t.label(),
+            };
+            let item = Item::new(d(cmd), label).icon(t.icon()).enabled(self.shared_tool_error(t).is_none());
+            items.push(if t == Tool::Delete { item.danger() } else { item.into() });
+        }
+        items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into());
+        let base_items = items.len();
         if let Some(id) = ids.first().filter(|id| self.can_write_row(id)) {
             let pinned = mail::email(id).is_some_and(|m| m["keywords"]["$pinned"] == true);
             items.push(Item::new(d(Cmd::Mail(if pinned { "unpin" } else { "pin" }.into())),
-                if pinned { "Unpin" } else { "Pin" }).icon(mdshared_ui::glyph::PIN).enabled(enabled("pin")));
+                if pinned { "Unpin" } else { "Pin" }).icon(mdshared_ui::glyph::PIN).enabled(enabled("pin")).into());
         }
         // Bulwark's "Export as .eml" (the desktop's Save as): the open message's own file, read
         // through its own login and account (not offered when that login is not connected)
         let reachable = self.demo || self.reader_client().is_some();
         if reachable && self.rx.msg.as_ref().is_some_and(|m| m["blobId"].is_string() || self.demo) {
-            items.push(Item::new(d(Cmd::Source), if crate::reader::source_raw().is_some() { "Back to message" } else { "View source" }).icon(icons::MORE).sep());
-            items.push(Item::new(d(Cmd::ForwardAttachment), "Forward as attachment").icon(icons::FWD));
-            items.push(Item::new(d(Cmd::SaveEml), "Save as .e&ml\u{2026}").icon(mdshared_ui::glyph::DOWNLOAD));
+            items.push(Item::new(d(Cmd::Source), if crate::reader::source_raw().is_some() { "Back to message" } else { "View source" }).icon(icons::MORE).sep().into());
+            items.push(Item::new(d(Cmd::ForwardAttachment), "Forward as attachment").icon(icons::FWD).into());
+            items.push(Item::new(d(Cmd::SaveEml), "Save as .e&ml\u{2026}").icon(mdshared_ui::glyph::DOWNLOAD).into());
             if self.can_reader_files() {
-                items.push(Item::new(d(Cmd::Files(None)), "Save to Files…").icon(icons::FOLDER));
+                items.push(Item::new(d(Cmd::Files(None)), "Save to Files…").icon(icons::FOLDER).into());
             }
         }
         let can_rules = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has("urn:ietf:params:jmap:sieve"));
         if can_rules && ids.first().is_some_and(|id| self.draft_is_ours(id))
             && (self.demo || crate::reader::rule_subject().is_some_and(|s| !s.senders.is_empty())) {
-            items.push(Item::new(d(Cmd::Rules), "Filter from this message…").icon(icons::TAG).sep());
-            items.push(Item::new(d(Cmd::BlockSender), "Block sender…").icon(icons::SPAM));
+            items.push(Item::new(d(Cmd::Rules), "Filter from this message…").icon(icons::TAG).sep().into());
+            items.push(Item::new(d(Cmd::BlockSender), "Block sender…").icon(icons::SPAM).into());
         }
         if self.rx.msg.as_ref().is_some_and(|m| m["from"][0]["email"].as_str().is_some_and(crate::reader::valid_email)) {
-            items.push(Item::new(d(Cmd::AddSender), "Add sender to contacts").icon(icons::USER));
+            items.push(Item::new(d(Cmd::AddSender), "Add sender to contacts").icon(icons::USER).into());
         }
         if reachable && self.reader.atts.len() > 1 {
             let mut all = Item::new(d(Cmd::DownloadAll), "&Download all attachments").icon(mdshared_ui::glyph::DOWNLOAD);
-            if items.len() == 3 { all = all.sep(); }
-            items.push(all);
+            if items.len() == base_items { all = all.sep(); }
+            items.push(all.into());
         }
         if self.reader.conv.is_some() {
-            items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
-            items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
+            items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep().into());
+            items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":").into());
         }
         if self.ai_enabled() {
-            items.push(Item::new(d(Cmd::Assistant), "AI assistant").hint("Ctrl+Shift+Y").sep());
+            items.push(Item::new(d(Cmd::Assistant), "AI assistant").hint("Ctrl+Shift+Y").sep().into());
         }
         let copies = self.copy_rows(&ids);
         let copy_row = items.len();
         if !copies.is_empty() {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep());
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
         }
         // Tag opens the tags beside it (a cascade under the button, at its right edge)
         let tags = if enabled("tag") { self.tag_rows(&ids, false) } else { vec![] };
         let nodes: Vec<MarkedNode<Pick>> = items.into_iter().enumerate().map(|(i, it)| {
-            let kids: Vec<MarkedNode<Pick>> = if i == 1 { tags.iter().cloned().map(MarkedNode::new).collect() }
+            let tag = tag_row == Some(i);
+            let kids: Vec<MarkedNode<Pick>> = if tag { tags.iter().cloned().map(MarkedNode::new).collect() }
                 else if i == copy_row { copies.clone() } else { vec![] };
             let node = MarkedNode::submenu(it, kids);
-            if i == 1 { node.with_filter("Tag as…") } else { node }
+            if tag { node.with_filter("Tag as…") } else { node }
         }).collect();
         // the menu hangs from the button, kept on screen (right-aligned at the window's edge)
         self.rx.menu_for = ids;
         self.rx.menu_expand = false;
-        let anchor = self.reader.tool_rect(Tool::More).unwrap_or(Rect::new(at.0 - 1.0, at.1 - 1.0, 1.0, 1.0));
+        let anchor = self.focus_rect(cx, Fid::ReaderTool(Tool::More))
+            .unwrap_or(Rect::new(at.0 - 1.0, at.1 - 1.0, 1.0, 1.0));
         self.menu = Some(WinMenu::tree_right(nodes, anchor, 220.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
@@ -1316,6 +1343,9 @@ impl Shell {
         let live = still_here(&ids, |i| mail::has_email(i) || open.as_deref() == Some(i));
         let reader_id = ids.first().map(String::as_str).unwrap_or_default();
         match c {
+            Cmd::ReaderTool(t) if self.reader.guard.is_open(reader_id) => self.tool(cx, t),
+            Cmd::ReaderTool(_) => {}
+            Cmd::ListTab(t) => self.head_part(cx, super::list_head::HeadPart::Tab(t)),
             Cmd::Compose(k) => match live {
                 Some(l) => self.compose_for(cx, k, l.into_iter().next()),
                 None => {}
