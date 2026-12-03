@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 pub mod mail;
 mod folders;
 mod contacts;
+mod calendar;
 mod records;
 mod writing;
 
@@ -25,6 +26,8 @@ pub(crate) mod fake;
 mod m7_tests;
 #[cfg(test)]
 mod m8_tests;
+#[cfg(test)]
+mod m9_tests;
 
 /// `Stopped by the user.`: what a call left after Stop got back (2.0).
 pub const STOPPED: &str = "Stopped by the user.";
@@ -487,6 +490,7 @@ pub fn all() -> &'static [Tool] {
         tools.extend(folders::tools());
         tools.extend(writing::tools());
         tools.extend(contacts::tools());
+        tools.extend(calendar::tools());
         tools
     })
 }

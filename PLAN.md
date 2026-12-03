@@ -153,6 +153,17 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
 - The assistant suite passed 197 tests, including fake-server book selection, vCard export,
   unrelated-field preservation, group add/remove and action refusal.
 
+### M9 — calendar events and tasks
+
+- Seven tools use JMAP calendars and JSCalendar events and tasks, with account-qualified ids.
+  Event lists expand recurring occurrences, represent all-day dates and timed UTC instants,
+  and return the series id used by update and delete.
+- The tools choose a writable calendar for the item kind, default event durations and preserve a
+  duration when moving its start. Write approvals show which calendar and series they affect.
+  Calendar writes explicitly suppress scheduling email and deletion always asks.
+- The assistant suite passed 200 tests. Calendar cases cover dates, time zones, occurrence
+  expansion, task completion, series changes and skipped writes using fake JMAP only.
+
 ## Slint removal
 
 Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable
