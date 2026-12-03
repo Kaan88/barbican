@@ -464,7 +464,7 @@ mod row_source_tests {
         // its mark through the server (read back as a draft opened again reads it)
         let mut d = jmap::Outgoing { from: "alice@barbican.test".into(), to: "bob@barbican.test".into(), subject: format!("Re: {tag} draft"), text: "Here.".into(), ..Default::default() };
         d.missing_attachments = Some("plan.txt: the other account did not answer".into());
-        let draft = alice.save_draft(&d, None).expect("draft saved");
+        let draft = alice.save_draft(&d, None, &[]).expect("draft saved");
         let back = alice.email_body(&draft).unwrap();
         assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some("plan.txt: the other account did not answer"));
         eprintln!("PASS a draft keeps its missing-attachments mark on the server");

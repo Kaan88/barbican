@@ -3,6 +3,10 @@ use serde_json::{json, Value};
 use serde_json::Map;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const RETIRED_DRAFT_TTL: Duration = Duration::from_secs(3 * 60);
+type RetiredDrafts = HashMap<String, HashMap<String, Instant>>;
 
 pub struct Client {
     http: reqwest::blocking::Client,
@@ -30,6 +34,10 @@ pub struct Client {
     /// here, shared with `scoped` clients (`server_now`).
     clock: Arc<std::sync::Mutex<Option<(i64, std::time::Instant)>>>,
     search_hits: Arc<std::sync::Mutex<SearchHitCache>>,
+    // The SMTP submission policy can enforce a smaller limit than JMAP advertises.
+    hold_limit: Arc<std::sync::atomic::AtomicU64>,
+    // Replaced drafts and rejected send copies still awaiting server cleanup, by account.
+    retired_drafts: Arc<std::sync::Mutex<RetiredDrafts>>,
     /// Tests: answers the method calls instead of the server (see [`Client::fake`]).
     #[cfg(test)]
     fake: Option<Arc<FakeServer>>,
@@ -289,6 +297,8 @@ impl Client {
             roles: std::sync::Mutex::new(None),
             clock: Default::default(),
             search_hits: Default::default(),
+            hold_limit: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            retired_drafts: Default::default(),
             #[cfg(test)]
             fake: None,
         })
@@ -309,6 +319,8 @@ impl Client {
             roles: std::sync::Mutex::new(None),
             clock: self.clock.clone(),
             search_hits: self.search_hits.clone(),
+            hold_limit: self.hold_limit.clone(),
+            retired_drafts: self.retired_drafts.clone(),
             #[cfg(test)]
             fake: self.fake.clone(),
         }
@@ -330,6 +342,8 @@ impl Client {
             roles: std::sync::Mutex::new(None),
             clock: Default::default(),
             search_hits: Default::default(),
+            hold_limit: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            retired_drafts: Default::default(),
             fake: Some(Arc::new(answer)),
         }
     }
@@ -1359,6 +1373,7 @@ impl Client {
     /// futureRelease limit (7 days by default), as Bulwark notes.
     pub fn max_delayed_send(&self) -> u64 {
         delayed_send_limit(&self.account_cap("urn:ietf:params:jmap:submission"), self.is_stalwart())
+            .min(self.hold_limit.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub fn supports_delayed_send(&self) -> bool {
@@ -1647,7 +1662,26 @@ impl Client {
 
     /// Build the Email/set create object for a message.
     fn build_email(&self, o: &Outgoing, ident: &Value, mailbox: &str, draft: bool) -> R<Value> {
-        build_email_object(o, ident, mailbox, draft, &self.username)
+        let Some(id) = o.replaces_draft.as_deref().filter(|_| !o.inline.is_empty()) else {
+            return build_email_object(o, ident, mailbox, draft, &self.username);
+        };
+        // An extracted MIME blob can be tied to the email that held it. The
+        // composer, especially a restored slot, can still carry the blob ID of
+        // an earlier draft that a successful save has since retired.
+        let saved = self.get_all("Email/get", &self.account, &[json!(id)], Some(&json!(["attachments"])))?;
+        let mut outgoing = o.clone();
+        let parts = saved.first().and_then(|m| m["attachments"].as_array()).map(Vec::as_slice).unwrap_or(&[]);
+        for (cid, image) in &mut outgoing.inline {
+            if let Some(blob) = parts.iter().find_map(|part| {
+                let stored_cid = part["cid"].as_str()?.trim_matches(['<', '>']);
+                let stored_blob = part["blobId"].as_str().filter(|blob| !blob.is_empty())?;
+                (stored_cid == cid && part["type"].as_str() == Some(image.mime.as_str())
+                    && (image.size == 0 || part["size"].as_u64() == Some(image.size as u64))).then_some(stored_blob)
+            }) {
+                image.blob_id = blob.to_string();
+            }
+        }
+        build_email_object(&outgoing, ident, mailbox, draft, &self.username)
     }
 
     /// The identity a message goes out through. With a From override (Bulwark
@@ -1661,8 +1695,45 @@ impl Client {
         })
     }
 
-    /// Save or replace a draft. Returns the new draft id.
-    pub fn save_draft(&self, o: &Outgoing, replace: Option<&str>) -> R<String> {
+    /// Remove a draft copy the editor no longer needs. A server may return a per-ID
+    /// failure even when Email/set itself succeeds. Keep those IDs for the next save.
+    fn retire_draft(&self, id: &str) {
+        if !self.try_retire_draft(id) { self.defer_retirement(id, Instant::now()); }
+    }
+
+    fn try_retire_draft(&self, id: &str) -> bool {
+        (|| -> R<bool> {
+            let found = self.get_all("Email/get", &self.account, &[json!(id)], Some(&json!(["keywords"])))?;
+            // A client can send or remove a queued duplicate before we retry it.
+            if !found.first().is_some_and(|m| m["keywords"]["$draft"] == true) { return Ok(true); }
+            let r = self.call(json!([["Email/set", {"accountId": self.account, "destroy": [id]}, "d"]]))?;
+            let res = &r[0][1];
+            Ok(res["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|v| v == id))
+                || res["notDestroyed"][id]["type"] == "notFound")
+        })().unwrap_or(false)
+    }
+
+    fn defer_retirement(&self, id: &str, queued: Instant) {
+        let mut drafts = self.retired_drafts.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = drafts.entry(self.account.clone()).or_default();
+        pending.retain(|_, at| at.elapsed() < RETIRED_DRAFT_TTL);
+        if queued.elapsed() < RETIRED_DRAFT_TTL {
+            let at = pending.entry(id.to_string()).or_insert(queued);
+            *at = (*at).min(queued);
+        }
+    }
+
+    fn retry_retired_drafts(&self, current: &str, replacing: Option<&str>, protected: &[String]) {
+        let pending = self.retired_drafts.lock().unwrap_or_else(|e| e.into_inner())
+            .remove(&self.account).unwrap_or_default();
+        for (id, at) in pending {
+            if at.elapsed() >= RETIRED_DRAFT_TTL || id == current || Some(id.as_str()) == replacing { continue; }
+            if protected.contains(&id) || !self.try_retire_draft(&id) { self.defer_retirement(&id, at); }
+        }
+    }
+
+    /// Save or replace a draft. Keep open and parked draft IDs out of background cleanup.
+    pub fn save_draft(&self, o: &Outgoing, replace: Option<&str>, protected: &[String]) -> R<String> {
         let ident = self.pick_identity_for(&o.from, o.from_override.as_ref().map(|f| f.1.as_str()), o.identity_id.as_deref())?;
         let roles = self.role_ids()?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
@@ -1673,10 +1744,14 @@ impl Client {
             let line: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
             email[format!("header:{MISSING_HEADER}:asText")] = json!(if line.trim().is_empty() { "yes".to_string() } else { line });
         }
-        let mut args = json!({"accountId": self.account, "create": {"d": email}});
-        if let Some(old) = replace { args["destroy"] = json!([old]); }
+        let args = json!({"accountId": self.account, "create": {"d": email}});
         let r = self.call(json!([["Email/set", args, "e"]]))?;
-        created_id(&r[0][1], "d")
+        let id = created_id(&r[0][1], "d")?;
+        // Email/set may partially succeed. Keep the older draft until every new MIME
+        // part has been accepted. A failed cleanup leaves both copies available.
+        self.retry_retired_drafts(&id, replace, protected);
+        if let Some(old) = replace.filter(|old| *old != id) { self.retire_draft(old); }
+        Ok(id)
     }
 
     /// Send: create in Drafts, submit (with HOLDFOR for delayed/undo send), then move to Sent.
@@ -1694,7 +1769,8 @@ impl Client {
         let roles = self.role_ids()?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?.clone();
         let sent = roles.get("sent").ok_or("No Sent folder.")?.clone();
-        let email = self.build_email(o, &ident, &drafts, true)?;
+        let mut email = self.build_email(o, &ident, &drafts, true)?;
+        email["subject"] = json!(crate::classification::send_subject(&o.subject, o.classification));
         let sub_acc = self.account_for("urn:ietf:params:jmap:submission");
         let rcpts: Vec<String> = parse_addresses(&format!("{},{},{}", o.to, o.cc, o.bcc)).iter().filter_map(|a| a["email"].as_str().map(String::from)).collect();
         // HOLDFOR: a scheduled time (Schedule send), else the undo-send delay (RFC 4865 FUTURERELEASE)
@@ -1717,35 +1793,47 @@ impl Client {
             format!("mailboxIds/{sent}"): true,
             "keywords/$draft": null
         }});
-        let mut calls = vec![
-            json!(["Email/set", {"accountId": self.account, "create": {"d": email}, "destroy": o.replaces_draft.iter().collect::<Vec<_>>()}, "e"]),
-            json!(["EmailSubmission/set", {
+        // Learn the copy's ID before submitting it so even a failed submission
+        // request leaves a known draft to clean up.
+        let r = self.call(json!([["Email/set", {"accountId": self.account, "create": {"d": email}}, "e"]]))?;
+        let draft_response = r.first().ok_or("The server did not answer the draft request.")?;
+        let draft_copy = created_id(&draft_response[1], "d")?;
+        let submit = |sender: &str| -> R<Value> {
+            let r = self.call(json!([["EmailSubmission/set", {
                 "accountId": sub_acc,
-                "create": {"s": submission("#d", &mail_from)},
+                "create": {"s": submission(&draft_copy, sender)},
                 "onSuccessUpdateEmail": on_success
-            }, "s"]),
-        ];
+            }, "s"]]))?;
+            r.into_iter().next().and_then(|reply| reply.get(1).cloned())
+                .ok_or_else(|| "The server did not answer the send request.".into())
+        };
+        let submitted = (|| -> R<String> {
+            let submit_response = submit(&mail_from)?;
+            let failure = &submit_response["notCreated"]["s"];
+            if let Some(limit) = rejected_hold_limit(failure) {
+                self.hold_limit.fetch_min(limit, std::sync::atomic::Ordering::Relaxed);
+                return Err(hold_limit_error(limit));
+            }
+            match created_id(&submit_response, "s") {
+                // Retry a rejected MAIL FROM with the identity's own address (RFC 8621 §7.5).
+                Err(_) if mail_from_refused(failure) && !mail_from.eq_ignore_ascii_case(&identity_mail_from) => {
+                    created_id(&submit(&identity_mail_from)?, "s")
+                }
+                result => result,
+            }
+        })();
+        let sid = match submitted {
+            Ok(id) => id,
+            Err(error) => {
+                self.retire_draft(&draft_copy);
+                return Err(error);
+            }
+        };
         if let Some(orig) = &o.answering {
             let kw = if o.forwarding { "$forwarded" } else { "$answered" };
-            calls.push(json!(["Email/set", {"accountId": self.account, "update": { orig: { format!("keywords/{kw}"): true } }}, "a"]));
+            let _ = self.call(json!([["Email/set", {"accountId": self.account, "update": { orig: { format!("keywords/{kw}"): true } }}, "a"]]));
         }
-        let r = self.call(Value::Array(calls))?;
-        let draft_copy = created_id(&r[0][1], "d")?;
-        let sid = match created_id(&r[1][1], "s") {
-            Ok(sid) => sid,
-            // a server that only takes the identity's own address as MAIL FROM (RFC 8621
-            // §7.5 forbiddenMailFrom; Stalwart answers forbiddenFrom): the copy in Drafts is
-            // submitted once more with the identity's address (Bulwark sendEmail)
-            Err(_) if mail_from_refused(&r[1][1]["notCreated"]["s"]) && !mail_from.eq_ignore_ascii_case(&identity_mail_from) => {
-                let r2 = self.call(json!([["EmailSubmission/set", {
-                    "accountId": sub_acc,
-                    "create": {"s": submission(&draft_copy, &identity_mail_from)},
-                    "onSuccessUpdateEmail": on_success
-                }, "s"]]))?;
-                created_id(&r2[0][1], "s")?
-            }
-            Err(e) => return Err(e),
-        };
+        if let Some(old) = o.replaces_draft.as_deref().filter(|old| *old != draft_copy) { self.retire_draft(old); }
         Ok(hold.is_some_and(|h| h > 0).then_some(sid))
     }
 
@@ -1991,6 +2079,7 @@ pub struct Outgoing {
     pub read_receipt: bool,
     /// Importance (G-077): 1 high, -1 low, 0 normal (no header at all, as Bulwark).
     pub priority: i8,
+    pub classification: Option<crate::classification::Label>,
     /// Extra keywords (tags) to set on the message.
     pub keywords: Vec<String>,
     /// Bulwark's From override ("Edit sender…", or the catch-all reply rewrite): the header
@@ -2005,6 +2094,12 @@ pub struct Outgoing {
     /// The answered message's attachments could not be copied in (`Composer::missing`): why.
     /// Kept with a saved draft only (`MISSING_HEADER`), never in what is sent.
     pub missing_attachments: Option<String>,
+}
+
+/// One MIME part per CID, even if multiple body images refer to it.
+pub(crate) fn unique_inline(parts: impl Iterator<Item = (String, Attachment)>) -> Vec<(String, Attachment)> {
+    let mut seen = std::collections::HashSet::new();
+    parts.filter(|(cid, _)| seen.insert(cid.clone())).collect()
 }
 
 /// The private header a saved draft keeps its missing-attachments mark in (`save_draft`; read
@@ -2022,7 +2117,7 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
         "mailboxIds": { mailbox: true },
         "keywords": kw,
         "from": [from.clone()],
-        "to": addrs(&o.to), "subject": o.subject,
+        "to": addrs(&o.to), "subject": if draft { o.subject.clone() } else { crate::classification::send_subject(&o.subject, o.classification) },
     });
     if !o.cc.trim().is_empty() { email["cc"] = json!(addrs(&o.cc)); }
     if !o.bcc.trim().is_empty() { email["bcc"] = json!(addrs(&o.bcc)); }
@@ -2032,12 +2127,14 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
     if o.read_receipt { email["header:Disposition-Notification-To:asAddresses"] = json!([{"email": from["email"]}]); }
     // both headers, as Bulwark: Outlook reads Importance (RFC 4021), most others X-Priority
     match o.priority { 1.. => { email["header:X-Priority:asText"] = json!("1 (Highest)"); email["header:Importance:asText"] = json!("high"); } ..=-1 => { email["header:X-Priority:asText"] = json!("5 (Lowest)"); email["header:Importance:asText"] = json!("low"); } 0 => {} }
+    if let Some(label) = o.classification { label.write(&mut email, &o.subject, draft); }
     let mut values = json!({"t": {"value": o.text}});
     let text_part = json!({"partId": "t", "type": "text/plain"});
     let body = if let Some(html) = &o.html {
         values["h"] = json!({"value": html});
         let html_part = json!({"partId": "h", "type": "text/html"});
-        let used: Vec<&(String, Attachment)> = o.inline.iter().filter(|(cid, _)| html.contains(&format!("cid:{cid}"))).collect();
+        let refs = crate::rte::html::cid_references(html);
+        let used: Vec<&(String, Attachment)> = o.inline.iter().filter(|(cid, _)| refs.contains(cid)).collect();
         let html_part = if used.is_empty() { html_part } else {
             let mut parts = vec![html_part];
             for (cid, a) in used {
@@ -2185,7 +2282,18 @@ pub fn method_error(err: &Value) -> String {
     }
 }
 
+fn rejected_hold_limit(err: &Value) -> Option<u64> {
+    if err["type"] != "forbiddenMailFrom" { return None; }
+    let (_, limit) = err["description"].as_str()?.split_once("Requested hold time exceeds maximum of ")?;
+    limit.strip_suffix(" seconds.")?.parse().ok()
+}
+
+fn hold_limit_error(seconds: u64) -> String {
+    format!("The selected time is later than the server allows ({seconds} seconds ahead).")
+}
+
 pub fn set_error(err: &Value) -> String {
+    if let Some(limit) = rejected_hold_limit(err) { return hold_limit_error(limit); }
     let t = err["type"].as_str().unwrap_or("error");
     let d = err["description"].as_str().unwrap_or("");
     let props = err["properties"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
@@ -2596,6 +2704,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn draft_cleanup_retries_per_id_failures_and_keeps_the_current_copy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server = attempts.clone();
+        let client = Client::fake("http://example.test", "a", &[], move |calls| {
+            let call = &calls[0];
+            match call[0].as_str().unwrap() {
+                "Email/get" => {
+                    assert_eq!(call[1]["ids"], json!(["retired"]));
+                    Ok(vec![json!(["Email/get", {"list": [{"keywords": {"$draft": true}}]}, "g0"])])
+                }
+                "Email/set" => {
+                    assert_eq!(call[1]["destroy"], json!(["retired"]));
+                    let body = if server.fetch_add(1, Ordering::Relaxed) == 0 {
+                        json!({"notDestroyed": {"retired": {"type": "serverFail"}}})
+                    } else {
+                        json!({"destroyed": ["retired"]})
+                    };
+                    Ok(vec![json!(["Email/set", body, "d"])])
+                }
+                other => panic!("unexpected test call {other}"),
+            }
+        });
+        client.retire_draft("retired");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        let queued = Instant::now() - RETIRED_DRAFT_TTL;
+        client.retired_drafts.lock().unwrap().get_mut("a").unwrap().insert("expired".into(), queued);
+        client.retry_retired_drafts("new", Some("open"), &["retired".into()]);
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        client.retry_retired_drafts("new", Some("open"), &[]);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        client.retry_retired_drafts("newer", None, &[]);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn a_probe_without_credentials_accepts_a_jmap_server_only() {
         let session = json!({"capabilities": {"urn:ietf:params:jmap:core": {}}});
         assert_eq!(probe_verdict("https://example.com", 401, Some("Basic realm=\"x\""), None).unwrap(), "example.com");
@@ -2679,7 +2823,7 @@ mod tests {
         });
         let o = Outgoing { from: "ann@example.test".into(), to: "bob@example.test".into(), subject: "Re: plan".into(), text: "Here.".into(),
             missing_attachments: Some("plan.pdf: no\r\nanswer".into()), ..Default::default() };
-        assert_eq!(c.save_draft(&o, None).unwrap(), "D1");
+        assert_eq!(c.save_draft(&o, None, &[]).unwrap(), "D1");
         let calls = seen.lock().unwrap().clone();
         let set = calls.iter().find(|x| x[0] == "Email/set").expect("the draft written");
         let email = &set[1]["create"]["d"];

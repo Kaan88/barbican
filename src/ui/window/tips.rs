@@ -293,6 +293,13 @@ impl Shell {
         Some(match part {
             CPartTip::Attach => "Attach files".into(),
             CPartTip::FromFiles => "Attach from Files".into(),
+            CPartTip::ImagePrev => "Previous inline image".into(),
+            CPartTip::ImageNext => "Next inline image".into(),
+            CPartTip::Templates => "Templates".into(),
+            CPartTip::Proofread => "Proofread spelling".into(),
+            CPartTip::SpellingPrev => "Previous spelling issue".into(),
+            CPartTip::SpellingNext => "Next spelling issue".into(),
+            CPartTip::Classification => "Classification label".into(),
             CPartTip::Priority => format!("Priority: {} (click to change)", match k.priority_label() { "" => "Normal", l => l }),
             CPartTip::Discard => "Discard the draft".into(),
             CPartTip::Close => tip::keyed("Close (the draft is kept)", Cmd::CloseComposer),

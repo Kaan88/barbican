@@ -411,7 +411,7 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         "calendarDayEndHour" => (13..=24).map(|h| (json!(h), ["13:00","14:00","15:00","16:00","17:00","18:00","19:00","20:00","21:00","22:00","23:00","24:00"][(h - 13) as usize])).collect(),
         // Bulwark ReadReceiptResponse (privacy-settings.tsx)
         "readReceiptResponse" => vec![(json!("ask"), "Ask each time"), (json!("always"), "Always send"), (json!("never"), "Never send")],
-        "writingLanguage" => vec![(json!("auto"), "Detect automatically"), (json!("en"), "English"), (json!("de"), "German"), (json!("fr"), "French"), (json!("es"), "Spanish"), (json!("tr"), "Turkish")],
+        "writingLanguage" => vec![(json!("auto"), "Use system language"), (json!("en"), "English"), (json!("de"), "German"), (json!("fr"), "French"), (json!("es"), "Spanish"), (json!("tr"), "Turkish")],
         // Bulwark NOTIFICATION_SOUNDS (lib/notification-sound.ts) with its English labels
         // (locales/en: notification_settings.sounds.*); notify::Tone plays them
         crate::notify::TONE_KEY => crate::notify::Tone::ALL.iter().map(|t| (json!(t.id()), t.label())).collect(),
@@ -865,6 +865,7 @@ impl Settings {
         if kept.is_empty() { return Err("No setting in this file could be used.".into()); }
         self.prefs.extend(kept);
         self.save();
+        crate::rte::spell::reload();
         Ok(dropped)
     }
 
@@ -879,6 +880,9 @@ impl Settings {
         }
         // the custom accent's row only shows once "Custom colour" is chosen
         out.insert(ACCENT_CUSTOM_KEY.to_string(), "text".to_string());
+        if let Some(prefs) = self.schema["preferences"].as_object() {
+            out.extend(prefs.iter().filter_map(|(key, kind)| Some((key.clone(), kind.as_str()?.into()))));
+        }
         let acc = Account::default();
         let empty = Settings { schema: self.schema.clone(), prefs: Default::default() };
         for (id, ..) in empty.tab_list() {
@@ -925,6 +929,9 @@ impl Settings {
                 Some("toggle") => v.is_boolean(),
                 Some("select") => (v.is_string() || v.is_number()) && self.select_allows(&k, &v),
                 Some("text" | "password") => v.is_string() || v.is_number(),
+                Some("spellingDictionary") => v.as_object().is_some_and(|languages| languages.values().all(|words|
+                    words.as_object().is_some_and(|words| words.values().all(|added| added == &Value::Bool(true)))
+                )),
                 Some("textarea") => v.is_string() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some(_) => false,
             };
@@ -1624,6 +1631,12 @@ mod tests {
         for k in ["emailKeywords", "pinnedFolders", "sharedCalendarColors", "birthdayCalendarColor"] { assert_eq!(back["settings"][k], state[k], "{k}"); }
         assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"theme": "dark", "pinnedFolders": "m1"}})).unwrap(), 1);
         assert_eq!(s.prefs["pinnedFolders"], json!(["m1"]));
+
+        let dict = json!({"en-US": {"mdmailword": true}, "tr-TR": {"sözcük": true}});
+        assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"spellingDictionary": dict}})).unwrap(), 0);
+        assert_eq!(Settings::load().export()["settings"]["spellingDictionary"], dict);
+        assert!(s.import(&json!({"app": "mdmail", "settings": {"spellingDictionary": {"en-US": {"invalid": false}}}})).is_err());
+        assert_eq!(s.export()["settings"]["spellingDictionary"], dict);
 
         // An older export's plugin keys are dropped; the rest of the file is imported.
         s.import(&json!({"theme": "light", "enabledPlugins": ["spam-score"], "pluginBindings": {"spam-score": "C:/p/a.dll|abc"},

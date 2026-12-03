@@ -287,6 +287,17 @@ pub fn safe_style(v: &str, inline: bool) -> String {
         let prop = prop.trim().to_ascii_lowercase();
         if prop == "font" {
             if !val.contains(['\\', '&', '<', '>', '@', '{', '}']) { keep.extend(font_shorthand(val)); }
+        } else if matches!(prop.as_str(), "background" | "background-image") {
+            let value = val.trim();
+            let Some(url) = value.get(..4).filter(|p| p.eq_ignore_ascii_case("url("))
+                .and_then(|_| value.get(4..)).and_then(|s| s.strip_suffix(')')) else {
+                if property_ok(&prop) && style_value_ok(&prop, value, inline) { keep.push((*x).to_string()); }
+                continue;
+            };
+            let url = url.trim();
+            let url = url.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                .or_else(|| url.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))).unwrap_or(url);
+            if super::html::cid_url(url).is_some() { keep.push((*x).to_string()); }
         } else if property_ok(&prop) && style_value_ok(&prop, val.trim(), inline) {
             keep.push((*x).to_string());
         }
@@ -465,6 +476,11 @@ fn attributes(tag: &str, attrs: &str) -> Vec<(String, String)> {
             "href" | "src" => {
                 let ok = if k == "href" { tag == "a" && safe_url(&v, "a") } else { tag == "img" && safe_url(&v, "img") };
                 if ok { out.push((k, decode_entities(&v).chars().filter(|c| !c.is_control()).collect())); }
+                continue;
+            }
+            "background" if matches!(tag, "table" | "tr" | "td" | "th" | "div" | "body") => {
+                let url = decode_entities(&v);
+                if super::html::cid_url(&url).is_some() { out.push((k, url)); }
                 continue;
             }
             "alt" | "title" => { out.push((k, decode_entities(&v))); continue; }

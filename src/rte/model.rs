@@ -48,6 +48,8 @@ pub struct ImageData {
     pub blob_id: Option<String>,
     pub mime: String,
     pub name: String,
+    /// Encoded MIME part size, even when no preview has been downloaded.
+    pub size: usize,
     /// Display size in px (0 = natural, capped by the editor width).
     pub width: u32,
     pub height: u32,
