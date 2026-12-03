@@ -29,6 +29,7 @@ impl<K> Drop<K> {
     }
 
     pub fn is_open(&self) -> bool { self.widget.is_open() }
+    pub fn anchor(&self) -> Rect { self.anchor }
 
     pub fn set_anchor(&mut self, anchor: Rect) {
         self.anchor = anchor;
@@ -68,8 +69,12 @@ impl<K> Drop<K> {
     }
 }
 
+pub(super) fn tab_key(name: &KeyName, mods: Mods) -> bool {
+    *name == KeyName::Tab && !mods.ctrl && !mods.control && !mods.alt
+}
+
 fn is_tab(event: &Event) -> bool {
-    matches!(event, Event::Key(k) if k.name == Some(KeyName::Tab))
+    matches!(event, Event::Key(k) if k.name.as_ref().is_some_and(|name| tab_key(name, k.mods)))
 }
 
 fn opens_on(key: &KeyName, mods: Mods) -> bool {
@@ -85,18 +90,23 @@ fn opens_on(key: &KeyName, mods: Mods) -> bool {
 fn key_gate(open: bool, keyed: bool, event: &Event) -> Option<InputOutcome<usize>> {
     if open || !keyed { return None; }
     match event {
-        _ if is_tab(event) => Some(InputOutcome::Unused),
         Event::Key(k) if k.name.as_ref().is_some_and(|name| opens_on(name, k.mods)) => {
             k.repeat.then_some(InputOutcome::Taken)
         }
+        Event::Key(k) if k.mods.ctrl || k.mods.control || k.mods.alt
+            || matches!(k.name, Some(KeyName::Escape | KeyName::Tab | KeyName::F(_) | KeyName::Char('?' | '/'))) => Some(InputOutcome::Unused),
         Event::Key(_) | Event::Text(_) | Event::Preedit(_) => Some(InputOutcome::Taken),
         _ => None,
     }
 }
 
 fn finished(was_open: bool, open: bool, keyed: bool, event: &Event, out: &InputOutcome<usize>) -> bool {
+    // A key can close the menu by committing even when the selection is unchanged.
+    if was_open && keyed && matches!(event, Event::Key(k) if !matches!(k.name, Some(KeyName::Escape | KeyName::Tab))) {
+        return false;
+    }
     !open && (was_open
-        || keyed && matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape))
+        || keyed && matches!(event, Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::F(6))))
         || matches!(event, Event::Release { button: Button::Left, .. }) && *out == InputOutcome::Redraw
         || matches!(event, Event::PressLost { button: Button::Left }))
 }
@@ -173,14 +183,31 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_or_cancel_releases_dropdown_focus_even_when_the_value_stays_the_same() {
+    fn keyboard_picks_keep_focus_and_mouse_picks_and_escape_release_it() {
         let enter = key(KeyName::Enter, Mods::default(), false);
         let escape = key(KeyName::Escape, Mods::default(), false);
         let redraw = InputOutcome::Redraw;
-        assert!(finished(true, false, true, &enter, &redraw));
+        let release = Event::Release { x: 0.0, y: 0.0, button: Button::Left };
+        assert!(!finished(true, false, true, &enter, &InputOutcome::Chosen(1)));
+        assert!(!finished(true, false, true, &enter, &redraw));
+        assert!(finished(true, false, true, &release, &InputOutcome::Chosen(1)));
         assert!(finished(true, false, true, &escape, &redraw));
         assert!(finished(false, false, true, &escape, &redraw));
         assert!(!finished(false, true, true, &enter, &redraw));
+    }
+
+    #[test]
+    fn a_closed_dropdown_passes_form_and_window_shortcuts() {
+        let plain = Mods::default();
+        let ctrl = Mods { ctrl: true, ..plain };
+        let shift = Mods { shift: true, ..plain };
+        let alt = Mods { alt: true, ..plain };
+        for (name, mods) in [(KeyName::Enter, ctrl), (KeyName::Escape, plain), (KeyName::Tab, plain),
+                             (KeyName::Tab, shift), (KeyName::F(6), plain), (KeyName::Char('k'), ctrl),
+                             (KeyName::Char('a'), alt), (KeyName::F(5), plain), (KeyName::Char('?'), shift),
+                             (KeyName::Char('/'), plain)] {
+            assert_eq!(key_gate(false, true, &key(name, mods, false)), Some(InputOutcome::Unused));
+        }
     }
 
     #[test]

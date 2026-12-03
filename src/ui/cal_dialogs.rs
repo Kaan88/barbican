@@ -309,7 +309,7 @@ impl Dlg {
             return if busy { DAct::None } else { DAct::Close };
         }
         if *name == KeyName::Enter { return if repeat { DAct::None } else { self.submit() }; }
-        if *name == KeyName::Tab && !busy {
+        if calendar_dropdown::tab_key(name, mods) && !busy {
             match &mut self.d {
                 Dialog::Subscribe(s) => {
                     s.focus = (s.focus + if mods.shift { 2 } else { 1 }) % 3;

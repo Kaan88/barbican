@@ -37,6 +37,9 @@ const REPEATS: [&str; 5] = ["Never", "Daily", "Weekly", "Monthly", "Yearly"];
 pub enum TAct {
     None,
     Redraw,
+    Unused,
+    /// Save the task edits and let the window continue Tab navigation.
+    PatchAndTab(String, Map<String, Value>),
     Close,
     /// Ask to delete the task (its id).
     Delete(String),
@@ -359,15 +362,25 @@ impl TaskPanel {
         if self.adding { order.push((Field(PFoc::Step), PHit::StepField)); }
         order.push((Field(PFoc::Notes), PHit::Notes));
         let current = self.drop.as_ref().map_or(Field(self.focus), |d| Dropdown(d.kind));
-        let stops: Vec<_> = order.iter().map(|(stop, _)| *stop).collect();
-        let next = calendar_dropdown::next_stop(&stops, current, back);
-        let anchor = order.iter().find(|(stop, _)| *stop == next)
-            .and_then(|(_, hit)| self.hits.iter().find(|(h, _)| h == hit).map(|(_, r)| *r));
+        let at = order.iter().position(|(stop, _)| *stop == current);
+        let next = match (at, back) {
+            (Some(i), true) => i.checked_sub(1),
+            (Some(i), false) => Some(i + 1),
+            (None, true) => Some(order.len() - 1),
+            (None, false) => Some(0),
+        };
+        let Some((next, hit)) = next.and_then(|i| order.get(i)) else {
+            return match self.blur() {
+                TAct::Patch(id, patch) => TAct::PatchAndTab(id, patch),
+                _ => TAct::Unused,
+            };
+        };
+        let anchor = self.hits.iter().find(|(h, _)| h == hit).map(|(_, r)| *r);
         if let Some(r) = anchor {
             let dy = if r.y < self.body.y { r.y - self.body.y } else { (r.bottom() - self.body.bottom()).max(0.0) };
             self.scroll = (self.scroll + dy).clamp(0.0, (self.content_h - self.body.h).max(0.0));
         }
-        match next {
+        match *next {
             Field(focus) => { self.focus = focus; self.drop = None; }
             Dropdown(kind) => { self.focus = PFoc::None; self.drop = anchor.map(|r| self.dropdown_for(kind, r)); }
         }
@@ -384,7 +397,7 @@ impl TaskPanel {
         let td = date_of(self.today);
         let (r, area) = (self.due_r, self.rect);
         if self.due.is_open() { let o = self.due.key(name, mods, r, area, td, &labels); if o != Outcome::Unused { return if o == Outcome::Changed { self.flush_idle() } else { TAct::Redraw }; } }
-        if *name == KeyName::Tab { return self.tab(mods.shift); }
+        if calendar_dropdown::tab_key(name, mods) { return self.tab(mods.shift); }
         match self.focus {
             PFoc::Title => match name {
                 KeyName::Enter | KeyName::Escape => { self.focus = PFoc::None; return match self.flush() { TAct::None => TAct::Redraw, a => a }; }
@@ -398,7 +411,7 @@ impl TaskPanel {
             PFoc::Due => { let o = self.due.key(name, mods, r, area, td, &labels); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
             PFoc::DueTime => { let o = self.due.time_key_in(name, mods, r); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
             PFoc::Notes => { if *name == KeyName::Escape { self.focus = PFoc::None; return match self.flush() { TAct::None => TAct::Redraw, a => a }; } }
-            PFoc::None => { if *name == KeyName::Escape { return TAct::Close; } return TAct::None; }
+            PFoc::None => { if *name == KeyName::Escape { return TAct::Close; } return TAct::Unused; }
         }
         TAct::Redraw
     }
@@ -599,6 +612,31 @@ mod tests {
 
     fn panel() -> TaskPanel {
         TaskPanel::new(&item(), vec![("c1".into(), "My tasks".into(), [1, 2, 3]), ("c2".into(), "Work".into(), [4, 5, 6])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1)
+    }
+
+    #[test]
+    fn tab_leaves_the_task_pane_at_either_end() {
+        let mut p = panel();
+        assert_eq!(p.tab(false), TAct::Redraw);
+        assert_eq!(p.focus, PFoc::Title);
+        assert_eq!(p.tab(true), TAct::Unused);
+        assert!(!p.captures());
+        assert_eq!(p.tab(true), TAct::Redraw);
+        assert_eq!(p.focus, PFoc::Notes);
+        assert_eq!(p.tab(false), TAct::Unused);
+        assert!(!p.captures());
+    }
+
+    #[test]
+    fn tab_out_preserves_pending_task_edits() {
+        let mut p = panel();
+        p.focus = PFoc::Notes;
+        p.set_notes("Updated notes");
+        let TAct::PatchAndTab(id, patch) = p.tab(false) else { panic!("save and release Tab") };
+        assert_eq!(id, "t1");
+        assert_eq!(patch["description"], "Updated notes");
+        assert!(!p.captures());
+        assert!(p.is_clean());
     }
 
     #[test]

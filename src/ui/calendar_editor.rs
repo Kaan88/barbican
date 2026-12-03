@@ -611,7 +611,7 @@ impl Editor {
         match name {
             KeyName::Escape => { self.close_cust(false); return Act::Redraw; }
             KeyName::Enter => { if c.focus == CFoc::Until { c.until.key(name, mods, ur, area, date_of(today), &labels); } else { self.close_cust(true); } return Act::Redraw; }
-            KeyName::Tab => {
+            KeyName::Tab if calendar_dropdown::tab_key(name, mods) => {
                 let mut order = vec![Stop::Field(CFoc::N), Stop::Dropdown(DropKind::CUnit)];
                 if c.unit == 2 { order.push(Stop::Dropdown(DropKind::CMonth)); }
                 order.push(Stop::Dropdown(DropKind::CEnds));
@@ -945,9 +945,24 @@ impl Editor {
             else { self.focus = Foc::None; }
         }
         if let InputOutcome::Chosen(i) = out {
-            self.choose(kind, i);
+            self.dropdown_choice(kind, i);
         }
         out.taken()
+    }
+
+    fn dropdown_choice(&mut self, kind: DropKind, i: usize) {
+        self.choose(kind, i);
+        let Some(active) = &self.drop else { return };
+        let next = match kind {
+            DropKind::Reminder(None) if !self.rows.is_empty() => DropKind::AddReminderButton,
+            DropKind::Reminder(Some(at)) if at >= self.rows.len() => {
+                if self.rows.is_empty() { DropKind::Reminder(None) } else { DropKind::AddReminderButton }
+            }
+            _ => kind,
+        };
+        // The next draw places the focused control. Rebuild its choices now that the form has
+        // changed, including when adding or removing a reminder replaces the dropdown itself.
+        self.drop = Some(self.dropdown_for(next, active.anchor()));
     }
 
     fn choose(&mut self, kind: DropKind, i: usize) {
@@ -961,6 +976,7 @@ impl Editor {
                 if let Some(c) = self.cust.as_mut() {
                     c.ends = i.min(2);
                     c.focus = match c.ends { 1 => CFoc::Until, 2 => CFoc::Count, _ => CFoc::N };
+                    self.drop = None;
                 }
             }
             DropKind::CMonth => { if let Some(c) = self.cust.as_mut() { c.nth = i == 1; } }
@@ -1023,7 +1039,7 @@ impl Editor {
         if *name == KeyName::Escape && self.focus == Foc::Guests && !self.sug.is_empty() { self.sug.clear(); return Act::Redraw; }
         if *name == KeyName::Escape { return self.finish(EdAct::Close); }
         if *name == KeyName::Enter && mods.ctrl { return self.finish(EdAct::Save); }
-        if *name == KeyName::Tab { self.tab(mods.shift); return Act::Redraw; }
+        if calendar_dropdown::tab_key(name, mods) { self.tab(mods.shift); return Act::Redraw; }
         match self.focus {
             Foc::None if *name == KeyName::Enter => return self.finish(EdAct::Save),
             Foc::None => {}
@@ -1705,6 +1721,35 @@ mod tests {
         assert_eq!(reminders::row_label(&f.rows[0].row), "15 minutes before");
         e.choose(DropKind::Reminder(Some(0)), 0);
         assert!(e.form().rows.is_empty(), "No reminder removes the row");
+    }
+
+    #[test]
+    fn a_keyboard_repeat_pick_keeps_its_tab_position_and_allows_explicit_save() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        let r = Rect::new(0.0, 0.0, 220.0, 32.0);
+        e.hits.extend([(EHit::Repeat, r), (EHit::AddReminder, r)]);
+        e.focus = Foc::None;
+        e.drop = e.dropdown_stop(DropKind::Repeat);
+        e.dropdown_choice(DropKind::Repeat, 1);
+        assert_eq!(e.form().repeat, 1);
+        assert_eq!(e.drop.as_ref().map(|d| d.kind), Some(DropKind::Repeat));
+        e.key(&KeyName::Tab, Mods::default(), None, today);
+        assert_eq!(e.drop.as_ref().map(|d| d.kind), Some(DropKind::Reminder(None)));
+        e.key(&KeyName::Enter, Mods { ctrl: true, ..Mods::default() }, None, today);
+        assert_eq!(e.take_act(), EdAct::Save);
+    }
+
+    #[test]
+    fn adding_and_removing_reminders_keep_focus_on_a_visible_field() {
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        let r = Rect::new(0.0, 0.0, 220.0, 32.0);
+        e.drop = Some(e.dropdown_for(DropKind::Reminder(None), r));
+        e.dropdown_choice(DropKind::Reminder(None), 2);
+        assert_eq!(e.drop.as_ref().map(|d| d.kind), Some(DropKind::AddReminderButton));
+        e.drop = Some(e.dropdown_for(DropKind::Reminder(Some(0)), r));
+        e.dropdown_choice(DropKind::Reminder(Some(0)), 0);
+        assert_eq!(e.drop.as_ref().map(|d| d.kind), Some(DropKind::Reminder(None)));
     }
 
     #[test]
