@@ -2,7 +2,7 @@
 //! field and panel, the RSVP note, the Files name, the shortcuts filter): a click puts the caret
 //! where it lands, Shift+click extends the selection, a double click selects a word and a triple
 //! click everything, a drag selects and scrolls the text past the box's ends, and a right click
-//! opens Cut, Copy, Paste and Select all (`FieldInput::draw_menu`, with the toolkit's shadow). It is the toolkit's
+//! opens Undo, Redo, Cut, Copy, Paste and Select all (`FieldInput::draw_menu`, with the toolkit's shadow). It is the toolkit's
 //! `textfield::FieldInput` beside each field; this module routes a page's events to them.
 //!
 //! The page keeps its keys (its Enter, Tab, Escape, suggestion lists and digit filters) and decides
@@ -55,7 +55,7 @@ pub trait UndoPass {
 
 impl UndoPass for FramedField {
     fn on_event_pass<M: 'static>(&mut self, cx: &mut Cx<'_, M>, input: &mut FieldInput, r: Rect, focused: bool, event: &Event) -> FieldOutcome {
-        if focused && idle_undo_event(self.field(), event) { return FieldOutcome::Unused; }
+        if focused && !input.menu_open() && idle_undo_event(self.field(), event) { return FieldOutcome::Unused; }
         self.on_event(cx, input, r, focused, event)
     }
 
@@ -68,7 +68,7 @@ impl UndoPass for FramedField {
 /// A field's input: the rounded menu at the menu shadow (`elevation::menu_look`) and a host timer
 /// of its own, `name` (see [`timer_name`] for names made at run time).
 pub fn input(name: &'static str) -> FieldInput {
-    FieldInput::new().menu_look(super::elevation::menu_look()).timer_name(name)
+    FieldInput::new().undo_rows(true).menu_look(super::elevation::menu_look()).timer_name(name)
 }
 
 /// A timer name made at run time (the contacts editor's rows), kept for the life of the process:
@@ -364,7 +364,8 @@ mod tests {
         if stmt.contains(".with_undo()") || stmt.contains(".set_undo(true)") { return true; }
         // `let [mut] name = ...::new();` then `name.set_undo(true);`
         if b.get(end) != Some(&b';') { return false; }
-        let before = code[..at].trim_end();
+        // a path before the type (`mdshared_ui::textfield::TextField::new()`) is part of the call
+        let before = code[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':').trim_end();
         let Some(lhs) = before.strip_suffix('=') else { return false };
         let lhs = lhs.trim_end();
         let name: String = lhs.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();

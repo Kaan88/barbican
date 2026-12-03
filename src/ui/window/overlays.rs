@@ -174,6 +174,7 @@ impl Shell {
         self.contacts_prime();
         let (entries, acts, groups) = self.palette_entries();
         let mut w = TPalette::new();
+        w.set_undo(true);
         w.set_placeholder("Type a command or search\u{2026}");
         w.set_groups(groups);
         w.set_entries(entries);
@@ -354,6 +355,7 @@ impl Shell {
             "search" => { self.go_view(cx, RailItem::Mail); self.focus.focus(Fid::Search); self.focus.key_used(); }
             "search-everything" => {
                 let mut w = TPalette::new();
+                w.set_undo(true);
                 w.set_literal(true);
                 w.set_placeholder("Search mail, contacts, calendar and files…");
                 w.open("");

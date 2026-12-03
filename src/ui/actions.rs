@@ -256,7 +256,8 @@ pub struct Picker {
     /// The messages it moves.
     pub ids: Vec<String>,
     /// The filter field's text: only the folders whose name has it show.
-    pub filter: String,
+    pub filter: mdshared_ui::textfield::TextField,
+    pub filter_input: mdshared_ui::textfield::FieldInput,
     /// The account the folders are of (`reader_actions::write_source`; "" the account on screen).
     pub source: String,
     pub expand: bool,
@@ -286,7 +287,10 @@ impl Picker {
         }
         for p in kids.iter().filter_map(|k| k.0.as_ref()) { outline.expand(p); }
         if let Some(first) = outline.visible().first().map(|r| r.id.clone()) { outline.select(&first); }
-        Picker { outline, names, scroll: 0.0, ids, filter: String::new(), source: String::new(), expand: false }
+        let mut filter = mdshared_ui::textfield::TextField::new();
+        filter.set_undo(true);
+        let filter_input = super::textin::input("mdmail.field.move");
+        Picker { outline, names, scroll: 0.0, ids, filter, filter_input, source: String::new(), expand: false }
     }
 
     /// The chosen folder: only one the filter shows (a hidden choice is no choice).
@@ -299,7 +303,7 @@ impl Picker {
     /// outline's own keys (which fold and unfold too).
     pub fn step(&mut self, key: mdshared_ui::outline::Key, page: usize) {
         use mdshared_ui::outline::Key as K;
-        if self.filter.trim().is_empty() { self.outline.key(key, page); return; }
+        if self.filter.text().trim().is_empty() { self.outline.key(key, page); return; }
         let shown = self.shown();
         if shown.is_empty() { return; }
         let at = self.outline.selected_index().and_then(|i| shown.iter().position(|s| *s == i));
@@ -326,7 +330,7 @@ impl Picker {
     /// The rows the list shows (indexes into `outline.visible()`): all of them, or those whose
     /// name has the filter (any case).
     pub fn shown(&self) -> Vec<usize> {
-        let f = self.filter.trim().to_lowercase();
+        let f = self.filter.text().trim().to_lowercase();
         self.outline.visible().iter().enumerate()
             .filter(|(_, r)| f.is_empty() || self.names.get(&r.id).is_some_and(|(n, _)| n.to_lowercase().contains(&f)))
             .map(|(i, _)| i).collect()
@@ -686,7 +690,7 @@ mod tests {
             ("trash".to_string(), "Trash".to_string(), 0, ""), ("archb".to_string(), "Old archive".to_string(), 0, ""),
         ];
         let mut p = Picker::new(&rows, "none", vec!["m".into()]);
-        p.filter = "arch".into();
+        p.filter.set_text("arch");
         p.refilter();
         assert_eq!(p.chosen().map(String::as_str), Some("arch"));
         p.step(Key::Down, 5);
@@ -697,7 +701,7 @@ mod tests {
         assert_eq!(p.chosen().map(String::as_str), Some("arch"));
         p.step(Key::End, 5);
         assert_eq!(p.chosen().map(String::as_str), Some("archb"));
-        p.filter = "zzz".into();
+        p.filter.set_text("zzz");
         p.refilter();
         assert_eq!(p.chosen(), None, "nothing matches: Enter has nothing to move to");
     }

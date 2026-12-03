@@ -1,7 +1,9 @@
 //! Copy a frozen menu selection to a folder in another connected account.
 use super::*;
+use super::winmenu::WinMenu;
 use super::mail_transfer::{progress_for, JobKind};
 use super::reading::Cmd;
+use mdshared_ui::submenu::MarkedNode;
 use crate::{copymsg, unified};
 use std::sync::atomic::Ordering;
 
@@ -49,75 +51,47 @@ impl Shell {
         targets
     }
 
-    pub(super) fn has_copy_targets(&self, ids: &[String]) -> bool { !self.copy_targets(ids).is_empty() }
-
-    /// The accounts `ids` can be copied to, as the rows of Copy to account's submenu (empty: no
-    /// other writable account, and the row is left out).
-    pub(super) fn copy_rows(&self, ids: &[String]) -> Vec<MarkedItem<Pick>> {
-        self.copy_targets(ids).into_iter().map(|(place, name)|
-            Item::new(Pick::Do(Cmd::CopyFolders(place)), menu::escape_access(&name)).icon(icons::FOLDER).into()).collect()
+    /// Each writable account opens a folder level whose load belongs to this cascade.
+    pub(super) fn copy_rows(&self, ids: &[String]) -> Vec<MarkedNode<Pick>> {
+        self.copy_targets(ids).into_iter().map(|(place, name)| {
+            let row = Item::new(Pick::Do(Cmd::CopyFolders(place)), menu::escape_access(&name)).icon(icons::FOLDER);
+            MarkedNode::lazy(row, "Loading…").when_empty("No writable folders")
+        }).collect()
     }
 
-    fn copy_menu(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, items: Vec<MarkedItem<Pick>>) {
-        let (x, y) = self.rx.copy_anchor;
-        let mut m = Menu::new_marked(items, x, y, false).access_keys(true).min_width(240.0);
-        m.set_high_contrast(cx.high_contrast());
-        self.rx.menu_for = ids;
-        self.menu = Some(m.into());
-        cx.request_redraw_all();
-    }
-
-    pub(super) fn copy_account_menu(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
-        if ids.is_empty() { return; }
-        let mut items = vec![Item::new(Pick::Do(Cmd::CopyAccount), "Copy to account").heading()];
-        items.extend(self.copy_targets(&ids).into_iter().map(|(place, name)|
-            Item::new(Pick::Do(Cmd::CopyFolders(place)), menu::escape_access(&name)).icon(icons::FOLDER).into()));
-        if items.len() == 1 {
-            self.status = "No other writable accounts are connected.".into();
-            return;
-        }
-        self.copy_menu(cx, ids, items);
-    }
-
-    pub(super) fn copy_folder_menu(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, place: copymsg::Place) {
-        if self.demo {
-            if let Some(i) = demo::accounts().iter().position(|a| a.id == place.account) {
-                self.copy_folder_choices(cx, ids, place, Ok(copymsg::folder_choices(&demo::mailboxes(i))));
+    pub(super) fn load_copy_children(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some((generation, wanted)) = self.menu.as_mut().and_then(WinMenu::take_wanted) else { return };
+        for request in wanted {
+            let Pick::Do(Cmd::CopyFolders(place)) = request.id else { continue };
+            let path = request.path;
+            if self.demo {
+                let result = demo::accounts().iter().position(|a| a.id == place.account)
+                    .map(|i| copymsg::folder_choices(&demo::mailboxes(i))).ok_or("Account unavailable".into());
+                self.copy_folder_choices(cx, &generation, &path, place, result);
+            } else if let Some(client) = unified::cached(&place.login) {
+                let generation = generation.clone();
+                std::thread::spawn(move || {
+                    let result = unified::mailboxes_of(&client, &place.account).map(|boxes| copymsg::folder_choices(&boxes));
+                    post::hop(move |sh, cx| sh.copy_folder_choices(cx, &generation, &path, place, result));
+                });
+            } else {
+                self.copy_folder_choices(cx, &generation, &path, place, Err("Account unavailable".into()));
             }
-            return;
         }
-        let Some(c) = unified::cached(&place.login) else {
-            self.status = "That account is no longer connected.".into();
-            return;
-        };
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let marker = Pick::Do(Cmd::CopyLoading(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        self.copy_menu(cx, ids.clone(), vec![Item::new(marker.clone(), "Loading folders…").enabled(false).into()]);
-        std::thread::spawn(move || {
-            let res = unified::mailboxes_of(&c, &place.account).map(|boxes| copymsg::folder_choices(&boxes));
-            post::hop(move |sh, cx| {
-                if sh.menu.as_ref().is_some_and(|m| m.items.first().is_some_and(|i| i.id == marker)) {
-                    sh.copy_folder_choices(cx, ids, place, res);
-                }
-            });
-        });
     }
 
-    fn copy_folder_choices(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, place: copymsg::Place, res: Result<copymsg::Choices, String>) {
-        let mut items = vec![Item::new(Pick::Do(Cmd::CopyAccount), "Copy to folder").heading()];
-        match res {
-            Ok(choices) if !choices.is_empty() => items.extend(choices.into_iter().map(|(mailbox, name, depth)| {
+    fn copy_folder_choices(&mut self, cx: &mut Cx<'_, Msg>, generation: &Arc<()>, path: &[usize], place: copymsg::Place, result: Result<copymsg::Choices, String>) {
+        let Some(WinMenu::Tree(cascade, current)) = self.menu.as_mut() else { return };
+        if !Arc::ptr_eq(current, generation) { return; }
+        let changed = match result {
+            Ok(choices) => cascade.set_children(path, choices.into_iter().map(|(mailbox, name, depth)| {
                 let dest = copymsg::Dest { place: place.clone(), mailbox };
                 let label = format!("{}{name}", "\u{2002}".repeat(depth));
-                Item::new(Pick::Do(Cmd::CopyTo(dest)), menu::escape_access(&label)).icon(icons::FOLDER).into()
+                MarkedNode::new(Item::new(Pick::Do(Cmd::CopyTo(dest)), menu::escape_access(&label)).icon(icons::FOLDER))
             })),
-            other => {
-                let label = if other.is_err() { "Could not load folders" } else { "No writable folders" };
-                items.push(Item::new(Pick::Do(Cmd::CopyAccount), label).enabled(false).into());
-            }
-        }
-        items.push(Item::new(Pick::Do(Cmd::CopyAccount), "Choose another account…").icon(icons::BACK).sep().into());
-        self.copy_menu(cx, ids, items);
+            Err(_) => cascade.set_failed(path, "Could not load folders"),
+        };
+        if changed { cx.request_redraw_all(); }
     }
 
     pub(super) fn ask_copy_messages(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, dest: copymsg::Dest, expand: bool) {

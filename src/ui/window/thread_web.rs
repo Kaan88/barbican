@@ -9,6 +9,7 @@
 //! close. In a conversation every page is as tall as itself: the pane scrolls it, the page
 //! passes the wheel on and is told how far its top is scrolled out (`MailWeb::at`).
 use super::*;
+use super::winmenu::WinMenu;
 use crate::ui::actions::Kind;
 use super::reading::Cmd;
 use crate::ui::reader_pane::{CardBody, Head};
@@ -455,7 +456,7 @@ impl Shell {
         let flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
         let junk = mail::message_role(&id) == "junk";
         let d = |c: Cmd| Pick::Do(c);
-        let mut items = vec![
+        let items = vec![
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R"),
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"),
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Forward)), "&Forward").icon(icons::FWD).hint("F"),
@@ -468,10 +469,16 @@ impl Shell {
             Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep(),
             Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"),
         ];
-        if self.has_copy_targets(std::slice::from_ref(&id)) {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep());
+        let copies = self.copy_rows(std::slice::from_ref(&id));
+        let mut nodes: Vec<_> = items.into_iter().map(mdshared_ui::submenu::MarkedNode::new).collect();
+        if !copies.is_empty() {
+            nodes.push(mdshared_ui::submenu::MarkedNode::submenu(
+                Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep(), copies,
+            ));
         }
-        self.mail_menu(cx, (r.x, r.bottom()), vec![id], items);
+        self.rx.menu_for = vec![id];
+        self.menu = Some(WinMenu::tree(nodes, (r.x, r.bottom()), 220.0, cx.high_contrast()));
+        cx.request_redraw_all();
     }
 
     /// A mail action from a card's menu: from the card's own mailbox, never the folder shown.
