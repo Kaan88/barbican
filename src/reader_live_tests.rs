@@ -73,13 +73,64 @@ fn live_contact_activity_opens_bobs_messages() {
         }
     }));
     let fetched = contacts::fetch(&alice).unwrap().unwrap();
+    let alice_contacts = alice.account_for(contacts::CAP);
+    let bob_contacts = contacts::fetch(&bob).unwrap().unwrap();
+    let shared_book = bob_contacts.books.iter().find(|b| contacts::source(b) == alice_contacts).map(contacts::raw_id);
+    let book = shared_book.map(str::to_owned).or_else(|| contacts::default_book_in(&fetched.books)).expect("Alice's fixture book");
+    let missing_uid = crate::contacts_x::new_uid();
+    let other_key = crate::contacts_x::new_uid();
+    let contact = alice.call(json!([["ContactCard/set", {"accountId":alice_contacts,"create":{"source":{
+        "@type":"Card","version":"1.0","uid":crate::contacts_x::new_uid(),"addressBookIds":{&book:true},
+        "name":{"@type":"Name","full":format!("{tag} contact"),"sortAs":{"surname":"Fixture"}},
+        "emails":{"e":{"@type":"EmailAddress","address":"bob@barbican.test"}},
+        "relatedTo":{
+            &missing_uid:{"@type":"Relation","relation":{"friend":true,"colleague":true}},
+            &other_key:{"@type":"Relation","relation":{"parent":true,"kin":true}}
+        }
+    }}}, "create"]])).unwrap();
+    let source_id = contact[0][1]["created"]["source"]["id"].as_str().unwrap_or_else(|| panic!("create test contact: {}", contact[0][1]["notCreated"]));
+    let cleanup_card = |id: String| {
+        let (fixture, account) = (&alice, alice_contacts.clone());
+        Box::new(move || {
+            let r = fixture.call(json!([["ContactCard/set", {"accountId":account,"destroy":[id]}, "cleanup"]])).unwrap();
+            assert_eq!(r[0][1]["destroyed"], json!([id]));
+        }) as Box<dyn FnOnce() + '_>
+    };
+    cleanup.extra.push(cleanup_card(source_id.to_owned()));
+    let source = alice.get_all("ContactCard/get", &alice_contacts, &[json!(source_id)], None).unwrap().remove(0);
+    assert_eq!(source["name"]["sortAs"], json!({"surname":"Fixture"}));
+    contacts::install(fetched.books.clone(), fetched.cards.clone());
+    let scoped_source = contacts::fetch(&alice).unwrap().unwrap().cards.into_iter().find(|c| c["id"] == source_id).unwrap();
+    let mut editor = crate::ui::contacts_page::editor::Editor::for_related(&scoped_source, Some(&book), &missing_uid)
+        .expect("create contact for missing UUID");
+    editor.prefill(&format!("{tag} recovered"), "");
+    let (form, fields) = editor.collect().unwrap();
+    let new_id = crate::contacts_x::save_contact(&alice, None, &form, &fields, &crate::contacts_x::PhotoEdit::Unchanged, editor.book)
+        .expect("save contact with referenced UID");
+    let (_, new_raw) = contacts::server_ref(&alice, &new_id);
+    cleanup.extra.push(cleanup_card(new_raw.clone()));
+    let (form, mut fields) = crate::contacts_x::editor_of(Some(&scoped_source));
+    let field = fields.iter_mut().find(|f| f.a == other_key).unwrap();
+    let mut expected_types = source["relatedTo"][&other_key]["relation"].as_object().unwrap().clone();
+    expected_types.remove(crate::contacts_x::RELATIONS[field.kind as usize].0);
+    expected_types.insert("sibling".into(), json!(true));
+    field.kind = crate::contacts_x::RELATIONS.iter().position(|(key, _)| *key == "sibling").unwrap() as i32;
+    crate::contacts_x::save_contact(&alice, Some(&scoped_source), &form, &fields, &crate::contacts_x::PhotoEdit::Unchanged, None)
+        .expect("edit a different relationship");
+    let cards = contacts::fetch(&alice).unwrap().unwrap().cards;
+    let saved = cards.iter().find(|c| c["id"] == source_id).unwrap();
+    assert_eq!(saved["name"], source["name"]);
+    assert_eq!(saved["relatedTo"][&missing_uid], source["relatedTo"][&missing_uid]);
+    assert_eq!(saved["relatedTo"][&other_key]["relation"], Value::Object(expected_types));
+    assert_eq!(activity::related_people(saved, &missing_uid, &cards)[0].id, new_id);
     contacts::install(fetched.books, fetched.cards);
     let id = contacts::cards().into_iter().find(|c| contacts::display_name(c) == "Bob Test")
         .expect("Alice's existing Bob contact")["id"].as_str().unwrap().to_owned();
     let mut page = Page::new();
     page.select(&id);
-    let (generation, addresses, cursor) = page.mail_wanted().expect("Bob's email activity request");
-    assert!(addresses.contains("bob@barbican.test"));
+    let (request, cursor) = page.mail_wanted().expect("Bob's email activity request");
+    assert_eq!(request.key.account, alice.account_for(contacts::CAP));
+    assert!(request.key.addrs.contains("bob@barbican.test"));
     let account = alice.account_for(crate::calendar::CAL);
     let calendars = alice.call(json!([["Calendar/set", {"accountId":account,"create":{"activity":{"name":tag}}}, "create"]])).unwrap();
     let calendar = calendars[0][1]["created"]["activity"]["id"].as_str().expect("create activity calendar");
@@ -104,23 +155,58 @@ fn live_contact_activity_opens_bobs_messages() {
         let r = fixture.call(json!([["CalendarEvent/set", {"accountId":cal_account,"sendSchedulingMessages":false,"destroy":[event_id]}, "cleanup"]])).unwrap();
         assert_eq!(r[0][1]["destroyed"], json!([event_id]));
     }));
-    let (event_generation, event_addresses) = page.events_wanted().unwrap();
-    let upcoming = activity::upcoming(&alice, &event_addresses, now).unwrap();
-    let event_index = upcoming.rows.iter().position(|row| row.id == event && row.title == tag).expect("Bob's upcoming event");
-    page.events_loaded(event_generation, Ok(upcoming));
+    let event_request = page.events_wanted().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    let (upcoming, event_index) = loop {
+        let upcoming = activity::upcoming(&alice, &event_request.key.account, &event_request.key.addrs, now, || true).unwrap();
+        if let Some(index) = upcoming.rows.iter().position(|row| row.id == event && row.title == tag) { break (upcoming, index); }
+        assert!(std::time::Instant::now() < deadline, "Bob's event was not indexed in the contact account");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let (fresh, _) = activity::revalidate_event(&alice, &upcoming.rows[event_index], &event_request.key.addrs, now)
+        .unwrap().expect("revalidate the exact calendar event before opening");
+    assert_eq!(fresh.account, account);
+    assert_eq!(fresh.id, event);
+    page.events_loaded(&event_request, Ok(upcoming));
 
     let subjects = [format!("{tag} first"), format!("{tag} second")];
+    let private = format!("{tag} Bob-only");
+    bob.send("bob@barbican.test", &private, &private, None).expect("send Bob's private fixture to Bob");
     for subject in &subjects { bob.send("alice@barbican.test", subject, subject, None).expect("send from Bob to Alice"); }
     let start = std::time::Instant::now();
     let loaded = loop {
-        let result = activity::mail_page(&alice, &addresses, cursor.clone()).expect("query Bob's contact activity");
+        let result = activity::mail_page(&alice, &request.key.account, &request.key.addrs, cursor.clone(), || true).expect("query Bob's contact activity");
         if subjects.iter().all(|s| result.rows.iter().any(|m| &m.title == s)) { break result; }
         assert!(start.elapsed() < std::time::Duration::from_secs(20), "two delivered messages did not reach the contact page");
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
+    loop {
+        let bob_mail = activity::mail_page(&bob, &bob.account, &request.key.addrs, activity::Cursor::default(), || true).unwrap();
+        if bob_mail.rows.iter().any(|m| m.title == private) { break; }
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "Bob's own account must contain the private match");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(loaded.rows.iter().all(|m| m.title != private), "Alice's contact must not surface Bob's private mail");
+    let bob_view = contacts::fetch(&bob).unwrap().unwrap();
+    let shared = bob_view.cards.iter().find(|card| contacts::source(card) == alice_contacts && contacts::raw_id(card) == source_id);
+    if shared_book.is_some() {
+        let shared = shared.expect("the contact in Alice's shared book is loaded under Alice's account");
+        contacts::install(bob_view.books, bob_view.cards.clone());
+        let mut bob_page = Page::new();
+        bob_page.select(shared["id"].as_str().unwrap());
+        let (wanted, cursor) = bob_page.mail_wanted().unwrap();
+        assert_eq!(wanted.key.account, alice_contacts);
+        let scoped = activity::mail_page(&bob, &wanted.key.account, &wanted.key.addrs, cursor, || true).unwrap();
+        assert!(scoped.rows.iter().all(|m| m.title != private));
+        eprintln!("Account isolation verified through Alice's shared address book in Bob's session.");
+    } else {
+        let scoped = activity::mail_page(&bob, &request.key.account, &request.key.addrs, activity::Cursor::default(), || true).unwrap();
+        assert!(scoped.rows.is_empty());
+        eprintln!("Account isolation verified with separate Alice and Bob logins.");
+    }
     let rows: Vec<_> = loaded.rows.iter().enumerate().filter(|(_, r)| subjects.contains(&r.title))
         .map(|(i, r)| (i, r.clone())).collect();
-    page.mail_loaded(generation, Ok(loaded));
+    page.mail_loaded(&request, Ok(loaded));
     let mut bitmap = mdshared_text::Bitmap::new(1280, 1000);
     let mut gfx = Gfx::new();
     page.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &Colours::new(false),

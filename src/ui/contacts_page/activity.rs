@@ -1,15 +1,79 @@
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+const CACHE_AGE: Duration = Duration::from_secs(45);
+const CACHE_SIZE: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityKey {
+    pub account: String,
+    contact: String,
+    pub addrs: BTreeSet<String>,
+}
+
+pub struct Request {
+    pub key: ActivityKey,
+    ticket: Weak<()>,
+}
+
+impl Request {
+    pub fn current(&self) -> bool { self.ticket.strong_count() > 0 }
+}
+
+struct Slot<T> {
+    result: Option<T>,
+    ticket: Option<Arc<()>>,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self { Self { result: None, ticket: None } }
+}
+
+impl<T> Slot<T> {
+    fn start(&mut self, key: &ActivityKey) -> Option<Request> {
+        if self.result.is_some() || self.ticket.is_some() { return None; }
+        let ticket = Arc::new(());
+        let request = Request { key: key.clone(), ticket: Arc::downgrade(&ticket) };
+        self.ticket = Some(ticket);
+        Some(request)
+    }
+
+    fn land(&mut self, request: &Request, result: T) -> bool {
+        if !self.ticket.as_ref().is_some_and(|ticket| request.ticket.ptr_eq(&Arc::downgrade(ticket))) { return false; }
+        self.ticket = None;
+        self.result = Some(result);
+        true
+    }
+}
 
 pub(super) struct Activity {
-    addrs: BTreeSet<String>,
+    key: ActivityKey,
     cursor: timeline::Cursor,
     previous: Vec<timeline::Cursor>,
     expanded: bool,
-    mail_pending: bool,
-    events_pending: bool,
-    mail: Option<Result<timeline::MailPage, timeline::MailError>>,
-    events: Option<Result<timeline::Upcoming, String>>,
+    focus_result: bool,
+    first_page: Option<timeline::MailPage>,
+    mail: Slot<Result<timeline::MailPage, timeline::MailError>>,
+    events: Slot<Result<timeline::Upcoming, String>>,
+}
+
+impl Activity {
+    fn new(key: ActivityKey) -> Self {
+        Self {
+            key, cursor: Default::default(), previous: vec![], expanded: false, focus_result: false,
+            first_page: None, mail: Slot::default(), events: Slot::default(),
+        }
+    }
+
+    fn mail_landed(&mut self, request: &Request, page: Result<timeline::MailPage, timeline::MailError>) -> bool {
+        if !self.mail.land(request, page) { return false; }
+        if self.cursor.position == 0 {
+            self.first_page = self.mail.result.as_ref().and_then(|p| p.as_ref().ok()).cloned();
+        }
+        true
+    }
 }
 
 pub(super) fn detail_action(hit: Hit) -> bool {
@@ -18,54 +82,93 @@ pub(super) fn detail_action(hit: Hit) -> bool {
 }
 
 impl Page {
-    pub(super) fn reset_activity(&mut self) {
-        self.activity_generation = self.activity_generation.wrapping_add(1);
-        self.activity = self.detail.as_ref().filter(|d| !d.emails.is_empty()).map(|d| Activity {
-            addrs: timeline::addresses(&d.emails),
-            cursor: Default::default(),
-            previous: vec![],
-            expanded: false,
-            mail_pending: true,
-            events_pending: true,
-            mail: None,
-            events: None,
+    pub(super) fn sync_activity(&mut self) {
+        let key = self.detail.as_ref().filter(|d| !d.emails.is_empty()).map(|d| ActivityKey {
+            account: d.account.clone(), contact: d.id.clone(), addrs: timeline::addresses(&d.emails),
         });
+        if key.as_ref() == self.activity.as_ref().map(|a| &a.key) { return; }
+
+        let now = Instant::now();
+        self.activity_cache.retain(|(at, _)| now.saturating_duration_since(*at) < CACHE_AGE);
+        let next = key.map(|key| {
+            self.activity_cache.iter().position(|(_, a)| a.key == key)
+                .map(|i| self.activity_cache.remove(i).1).unwrap_or_else(|| Activity::new(key))
+        });
+        if let Some(mut previous) = self.activity.take() {
+            previous.focus_result = false;
+            self.activity_cache.push((now, previous));
+            if self.activity_cache.len() > CACHE_SIZE { self.activity_cache.remove(0); }
+        }
+        self.activity = next;
         self.pressed = None;
         if matches!(self.kb, Kb::Detail(_)) { self.kb = Kb::List; }
     }
 
-    pub fn mail_wanted(&mut self) -> Option<(u64, BTreeSet<String>, timeline::Cursor)> {
-        if !matches!(self.mode, Mode::View) { return None; }
-        let a = self.activity.as_mut()?;
-        std::mem::take(&mut a.mail_pending).then(|| (self.activity_generation, a.addrs.clone(), a.cursor.clone()))
+    pub(super) fn reset_activity(&mut self) {
+        if let Some(a) = self.activity.as_mut() { *a = Activity::new(a.key.clone()); }
+        self.activity_cache.clear();
+        self.pressed = None;
+        if matches!(self.kb, Kb::Detail(_)) { self.kb = Kb::List; }
     }
 
-    pub fn events_wanted(&mut self) -> Option<(u64, BTreeSet<String>)> {
+    pub fn mail_wanted(&mut self) -> Option<(Request, timeline::Cursor)> {
         if !matches!(self.mode, Mode::View) { return None; }
         let a = self.activity.as_mut()?;
-        std::mem::take(&mut a.events_pending).then(|| (self.activity_generation, a.addrs.clone()))
+        Some((a.mail.start(&a.key)?, a.cursor.clone()))
     }
 
-    pub fn mail_loaded(&mut self, generation: u64, page: Result<timeline::MailPage, timeline::MailError>) {
-        if generation == self.activity_generation {
-            if let Some(a) = self.activity.as_mut() { a.mail = Some(page); }
+    pub fn events_wanted(&mut self) -> Option<Request> {
+        if !matches!(self.mode, Mode::View) { return None; }
+        let a = self.activity.as_mut()?;
+        a.events.start(&a.key)
+    }
+
+    pub fn mail_loaded(&mut self, request: &Request, page: Result<timeline::MailPage, timeline::MailError>) {
+        if let Some(a) = self.activity.as_mut().filter(|a| a.key == request.key) {
+            if a.mail_landed(request, page) && std::mem::take(&mut a.focus_result)
+                && self.kb == Kb::Detail(Hit::MailPages)
+            {
+                let focus = match &a.mail.result {
+                    Some(Ok(p)) if !p.rows.is_empty() => Hit::ActivityMail(0),
+                    Some(Err(_)) => Hit::MailRetry,
+                    _ if !a.previous.is_empty() => Hit::MailPrevious,
+                    Some(Ok(p)) if p.next.is_some() => Hit::MailNext,
+                    _ => Hit::MailPages,
+                };
+                self.kb = Kb::Detail(focus);
+                self.reveal_activity_focus = true;
+            }
+        } else if let Some((_, a)) = self.activity_cache.iter_mut().find(|(_, a)| a.key == request.key) {
+            a.mail_landed(request, page);
         }
     }
 
-    pub fn events_loaded(&mut self, generation: u64, events: Result<timeline::Upcoming, String>) {
-        if generation == self.activity_generation {
-            if let Some(a) = self.activity.as_mut() { a.events = Some(events); }
+    pub fn events_loaded(&mut self, request: &Request, events: Result<timeline::Upcoming, String>) {
+        let activity = self.activity.as_mut().filter(|a| a.key == request.key)
+            .or_else(|| self.activity_cache.iter_mut().find(|(_, a)| a.key == request.key).map(|(_, a)| a));
+        if let Some(a) = activity { a.events.land(request, events); }
+    }
+
+    pub fn invalidate_events(&mut self, accounts: Option<&HashSet<String>>) {
+        for a in self.activity.iter_mut().chain(self.activity_cache.iter_mut().map(|(_, a)| a)) {
+            if accounts.is_none_or(|ids| ids.contains(&a.key.account)) { a.events = Slot::default(); }
         }
+    }
+
+    pub fn event_source(&self, row: &timeline::EventRow) -> Option<ActivityKey> {
+        let a = self.activity.as_ref()?;
+        let rows = &a.events.result.as_ref()?.as_ref().ok()?.rows;
+        rows.contains(row).then(|| a.key.clone())
     }
 
     pub fn activity_summary(&self) -> String {
         let Some(a) = &self.activity else { return "No activity".into() };
-        let mail = match &a.mail {
+        let mail = match &a.mail.result {
             Some(Ok(m)) => m.rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>().join(" | "),
             Some(Err(_)) => "Could not load mail".into(),
             None => "Loading mail".into(),
         };
-        let events = match &a.events {
+        let events = match &a.events.result {
             Some(Ok(ev)) => ev.rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>().join(" | "),
             Some(Err(_)) => "Could not load events".into(),
             None => "Loading events".into(),
@@ -78,6 +181,9 @@ impl Page {
     }
 
     pub(super) fn detail_tab(&mut self, back: bool) -> Act {
+        if self.kb == Kb::Detail(Hit::MailPages) && self.activity.as_ref().is_some_and(|a| a.focus_result) {
+            return Act::Redraw;
+        }
         let hits: Vec<_> = self.hits.iter().filter(|(h, _)| detail_action(*h)).collect();
         let target = match self.kb {
             Kb::Detail(hit) => hits.iter().position(|(h, _)| *h == hit)
@@ -92,54 +198,68 @@ impl Page {
             return if from_detail && back { Act::Redraw } else { Act::Unused };
         };
         self.kb = Kb::Detail(hit);
+        self.reveal_detail_rect(rect);
+        Act::Redraw
+    }
+
+    pub(super) fn reveal_detail_rect(&mut self, rect: Rect) {
         let viewport = self.detail_area;
         let offset = (rect.bottom() - viewport.bottom() + 6.0).max(0.0) + (rect.y - viewport.y - 6.0).min(0.0);
         self.detail_scroll = (self.detail_scroll + offset).clamp(0.0, (self.detail_h - viewport.h).max(0.0));
-        Act::Redraw
     }
 
     pub(super) fn activate_detail(&mut self, hit: Hit, anchor: Rect) -> Act {
         if let Hit::Related(i) | Hit::CreateRelated(i) = hit { return self.related_action(i, hit, anchor); }
         let Some(a) = self.activity.as_mut() else { return Act::None };
-        let mail = a.mail.as_ref().and_then(|r| r.as_ref().ok());
+        let mail = a.mail.result.as_ref().and_then(|r| r.as_ref().ok());
         match hit {
             Hit::ActivityMail(i) => return mail.and_then(|p| p.rows.get(i)).cloned().map_or(Act::None, Act::OpenMail),
-            Hit::ActivityEvent(i) => return a.events.as_ref().and_then(|r| r.as_ref().ok()).and_then(|p| p.rows.get(i))
+            Hit::ActivityEvent(i) => return a.events.result.as_ref().and_then(|r| r.as_ref().ok()).and_then(|p| p.rows.get(i))
                 .cloned().map_or(Act::None, Act::OpenEvent),
             Hit::MailPages => {
                 a.expanded = !a.expanded;
-                if !a.expanded && !a.previous.is_empty() {
+                if !a.expanded && (a.cursor.position != 0 || a.focus_result) {
                     a.cursor = Default::default();
                     a.previous.clear();
-                    a.mail = None;
-                    a.mail_pending = true;
+                    a.mail = Slot::default();
+                    a.mail.result = a.first_page.clone().map(Ok);
+                    a.focus_result = false;
                 }
             }
             Hit::MailPrevious => {
                 if let Some(previous) = a.previous.pop() {
+                    a.expanded = true;
                     a.cursor = previous;
-                    a.mail = None;
-                    a.mail_pending = true;
+                    a.mail = Slot::default();
+                    a.focus_result = true;
+                    self.kb = Kb::Detail(Hit::MailPages);
+                    self.reveal_activity_focus = true;
                 }
             }
             Hit::MailNext => {
                 if let Some(next) = mail.and_then(|m| m.next.clone()) {
+                    a.expanded = true;
                     a.previous.push(std::mem::replace(&mut a.cursor, next));
-                    a.mail = None;
-                    a.mail_pending = true;
+                    a.mail = Slot::default();
+                    a.focus_result = true;
+                    self.kb = Kb::Detail(Hit::MailPages);
+                    self.reveal_activity_focus = true;
                 }
             }
             Hit::MailRetry => {
-                if matches!(a.mail, Some(Err(timeline::MailError::Changed))) {
+                if matches!(a.mail.result, Some(Err(timeline::MailError::Changed))) {
                     a.cursor = Default::default();
                     a.previous.clear();
                 }
-                a.mail = None;
-                a.mail_pending = true;
+                a.expanded = true;
+                a.mail = Slot::default();
+                a.focus_result = true;
+                self.kb = Kb::Detail(Hit::MailPages);
+                self.reveal_activity_focus = true;
             }
             Hit::EventRetry => {
-                a.events = None;
-                a.events_pending = true;
+                self.kb = Kb::List;
+                a.events = Slot::default();
             }
             _ => return Act::None,
         }
@@ -172,20 +292,12 @@ impl Page {
         match matches.as_slice() {
             [person] => self.open_related(&key, &person.id),
             [] if hit == Hit::CreateRelated(i) => {
-                let name = key.trim();
-                let lowered = name.to_ascii_lowercase();
-                let (name, email) = if lowered.starts_with("mailto:") { ("", name[7..].trim()) }
-                    else if name.contains(':') { ("", "") }
-                    else if name.contains('@') { ("", name) }
-                    else { (name, "") };
-                let books = &source["addressBookIds"];
                 let filter = self.filter();
-                let mut books = books.as_object().into_iter().flatten()
-                    .filter(|(id, on)| **on == true && contacts::book(id).is_some()).map(|(id, _)| id);
-                let book = books.clone().find(|id| filter.strip_prefix("book:") == Some(id.as_str()))
-                    .or_else(|| books.next()).cloned();
-                self.start_new_for(name, email);
-                if let Mode::Edit(ed) = &mut self.mode { if book.is_some() { ed.book = book; } }
+                let Some(editor) = Editor::for_related(&source, filter.strip_prefix("book:"), &key) else {
+                    return Act::Say("This contact has no writable address book.".into());
+                };
+                self.mode = Mode::Edit(Box::new(editor));
+                self.kb = Kb::List;
                 Act::Redraw
             }
             [] => { self.refresh(); Act::Redraw }
@@ -200,9 +312,9 @@ impl Page {
     pub(super) fn draw_activity(&mut self, p: &mut Painter, cols: &Colours, start: Rect, m: &Metrics) -> f32 {
         let Some(a) = self.activity.take() else { return start.y };
         let mut y = start.y;
-        let page = a.mail.as_ref().and_then(|r| r.as_ref().ok());
+        let page = a.mail.result.as_ref().and_then(|r| r.as_ref().ok());
         let rows = page.map(|m| m.rows.as_slice()).unwrap_or_default();
-        let status = match &a.mail {
+        let status = match &a.mail.result {
             None => Some(("Loading mail…", None)),
             Some(Err(timeline::MailError::Changed)) => Some(("Mail has changed.", Some(("Reload", Hit::MailRetry)))),
             Some(Err(timeline::MailError::Request)) => Some(("Could not load mail.", Some(("Retry", Hit::MailRetry)))),
@@ -233,7 +345,7 @@ impl Page {
             let r = Rect::new(card.x, y, card.w, 36.0);
             p.fill(Rect::new(r.x, r.y, r.w, 1.0), cols.pal.line);
             let controls = [
-                ("Previous", Hit::MailPrevious, !a.previous.is_empty() && a.mail.is_some()),
+                ("Previous", Hit::MailPrevious, !a.previous.is_empty() && a.mail.result.is_some()),
                 ("Next", Hit::MailNext, page.is_some_and(|p| p.next.is_some())),
             ].map(|(label, hit, show)| (label, hit, show, p.measure(Face::Ui, m.text_small, label) + 16.0));
             let left = r.right() - 8.0 - controls.iter().map(|(_, _, _, w)| w).sum::<f32>();
@@ -246,8 +358,8 @@ impl Page {
         }
         y = card.bottom() + 12.0;
 
-        let rows = a.events.as_ref().and_then(|r| r.as_ref().ok()).map(|e| e.rows.as_slice()).unwrap_or_default();
-        let status = match &a.events {
+        let rows = a.events.result.as_ref().and_then(|r| r.as_ref().ok()).map(|e| e.rows.as_slice()).unwrap_or_default();
+        let status = match &a.events.result {
             None => Some(("Loading events…", None)),
             Some(Err(_)) => Some(("Could not load events.", Some(("Retry", Hit::EventRetry)))),
             Some(Ok(e)) if e.limited => Some(("Showing matches from the first 500 events.", None)),
@@ -298,5 +410,137 @@ impl Page {
     pub(super) fn detail_link(&mut self, p: &mut Painter, pal: &Palette, r: Rect, label: &str, hit: Hit, size: f32) {
         p.text_right(Face::Ui, size, r.right() - 6.0, r.cy(), label, if self.hover == Some(hit) { pal.text } else { pal.accent });
         self.hits.push((hit, r));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn page() -> Page {
+        contacts::set_client(None);
+        contacts::set_filter("");
+        contacts::search("");
+        let card = |account: &str, id: &str| json!({
+            "_acc":account, "id":id, "name":{"full":id}, "emails":{"e":{"address":"bob@example.test"}}
+        });
+        contacts::install(vec![], vec![card("account-a", "a"), card("account-b", "b")]);
+        let mut page = Page::new();
+        page.refresh();
+        page.select("a");
+        page
+    }
+
+    fn mail(title: &str, next: bool) -> timeline::MailPage {
+        timeline::MailPage {
+            rows: vec![timeline::MailRow {account:"account-a".into(), id:title.into(), title:title.into(), date:String::new()}],
+            next: next.then(|| timeline::Cursor::demo(5)),
+        }
+    }
+
+    fn draw(page: &mut Page) {
+        let mut bitmap = mdshared_text::Bitmap::new(1280, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        page.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &Colours::new(false),
+            Rect::new(0.0, 0.0, 240.0, 800.0), Rect::new(240.0, 0.0, 1040.0, 800.0), &Metrics::DEFAULT, true, false);
+    }
+
+    fn start_second_page(page: &mut Page) -> Request {
+        let (first, _) = page.mail_wanted().unwrap();
+        page.mail_loaded(&first, Ok(mail("Newest", true)));
+        page.activate_detail(Hit::MailPages, Rect::default());
+        draw(page);
+        page.kb = Kb::Detail(Hit::MailNext);
+        assert_eq!(page.key(&KeyName::Enter, Mods::default(), None), Act::Redraw);
+        let (next, cursor) = page.mail_wanted().unwrap();
+        assert_eq!(cursor.position, 5);
+        next
+    }
+
+    #[test]
+    fn show_less_cancels_the_second_page_and_ignores_its_late_result() {
+        let mut p = page();
+        let next = start_second_page(&mut p);
+        p.activate_detail(Hit::MailPages, Rect::default());
+        assert!(!next.current());
+        p.mail_loaded(&next, Ok(mail("Older", false)));
+        assert!(p.activity_summary().contains("Mail page 1 | Newest"));
+        assert!(p.mail_wanted().is_none());
+    }
+
+    #[test]
+    fn keyboard_paging_uses_the_header_then_focuses_the_first_result() {
+        let mut p = page();
+        let next = start_second_page(&mut p);
+        draw(&mut p);
+        assert!(!p.hits.iter().any(|(h, _)| *h == Hit::MailNext));
+        assert!(p.activity_hit(Hit::MailPages).is_some());
+        assert_eq!(p.key(&KeyName::Tab, Mods::default(), None), Act::Redraw);
+        assert_eq!(p.kb, Kb::Detail(Hit::MailPages));
+        p.mail_loaded(&next, Ok(mail("Older", false)));
+        draw(&mut p);
+        assert_eq!(p.kb, Kb::Detail(Hit::ActivityMail(0)));
+        assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::OpenMail(mail("Older", false).rows.remove(0)));
+    }
+
+    #[test]
+    fn a_pending_contact_does_not_block_another_and_returning_reuses_its_result() {
+        let mut p = page();
+        let (a1, _) = p.mail_wanted().unwrap();
+        p.select("b");
+        let (b1, _) = p.mail_wanted().unwrap();
+        assert_eq!(b1.key.account, "account-b");
+        p.mail_loaded(&a1, Ok(mail("First contact", false)));
+        assert!(p.activity_summary().contains("Loading mail"));
+        p.select("a");
+        assert!(p.mail_wanted().is_none());
+        assert!(p.activity_summary().contains("First contact"));
+        assert!(b1.current());
+        p.activity_cache[0].0 -= CACHE_AGE;
+        p.select("b");
+        assert!(!b1.current());
+        assert!(p.mail_wanted().is_some());
+    }
+
+    #[test]
+    fn calendar_push_invalidates_only_its_account_in_active_and_cached_activity() {
+        let mut p = page();
+        let first = p.events_wanted().unwrap();
+        p.select("b");
+        let second = p.events_wanted().unwrap();
+        let changed = crate::livesync::calendar_push_accounts(&json!({"changed":{
+            "account-a":{"CalendarEvent":"2"},"account-b":{"Email":"9"}
+        }}));
+        p.invalidate_events(Some(&changed));
+        assert!(!first.current());
+        assert!(second.current());
+        assert!(p.events_wanted().is_none());
+        p.select("a");
+        p.events_loaded(&first, Ok(timeline::Upcoming::default()));
+        assert!(p.events_wanted().is_some());
+    }
+
+    #[test]
+    fn create_for_an_unresolved_uuid_keeps_the_uid_and_offers_only_writable_source_books() {
+        let mut c = crate::jmap::Client::fake("https://mail.example.test", "A", &[contacts::CAP], |_| panic!("editor is local"));
+        c.session["primaryAccounts"][contacts::CAP] = json!("A");
+        c.set_live_session(json!({"accounts":{"A":{"isReadOnly":false},"B":{"isReadOnly":false},"C":{"isReadOnly":true}}}));
+        contacts::set_client(Some(Arc::new(c)));
+        let books = vec![
+            json!({"id":"B~read","_acc":"B","isDefault":true,"myRights":{"mayWrite":false}}),
+            json!({"id":"B~write","_acc":"B","myRights":{"mayWrite":true}}),
+            json!({"id":"B~unknown","_acc":"B"}),
+            json!({"id":"other","_acc":"A","myRights":{"mayWrite":true}}),
+        ];
+        contacts::install(books, vec![]);
+        let source = json!({"_acc":"B","addressBookIds":{"B~read":true,"B~write":true,"B~unknown":true,"other":true}});
+        let uuid = "urn:uuid:1327aef3-ff69-4bc3-9794-f3d132d12372";
+        let mut editor = Editor::for_related(&source, Some("B~read"), uuid).unwrap();
+        assert_eq!(editor.book.as_deref(), Some("B~write"));
+        assert_eq!(editor.books.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["B~write"]);
+        editor.prefill("Recovered person", "");
+        assert_eq!(editor.collect().unwrap().0.referenced_uid.as_deref(), Some(uuid));
+        assert!(Editor::for_related(&json!({"_acc":"B","addressBookIds":{"B~read":true}}), None, uuid).is_none());
     }
 }

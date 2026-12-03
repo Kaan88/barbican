@@ -374,6 +374,12 @@ pub fn pushed_types(change: &Value, account: &str) -> HashSet<String> {
     out
 }
 
+pub fn calendar_push_accounts(change: &Value) -> HashSet<String> {
+    change["changed"].as_object().into_iter().flatten()
+        .filter(|(_, types)| types.get("Calendar").is_some() || types.get("CalendarEvent").is_some())
+        .map(|(account, _)| account.clone()).collect()
+}
+
 /// Sign-out: every view forgets its states, deltas stop, the session and its identities and
 /// notifications go.
 pub fn forget_all() {

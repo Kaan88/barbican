@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Contact activity follows the account that owns the address book. Paging keeps keyboard focus and drops stale replies, calendar links check the latest occurrence, and recovering a missing related contact keeps its UUID.
+
 - Contact details show paged mail and upcoming events you can open directly. Related people link to contacts in the same address book, with a chooser for duplicate names and a Create contact action for missing people.
 
 - Reopening a draft without a signature marker or separator requires a selection for AI rewriting. Composer Undo follows the editor's own undo step after a context menu and keeps autosave in sync.

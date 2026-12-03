@@ -9,6 +9,14 @@ const MAIL_BATCHES: usize = 3;
 const EVENT_SCAN_LIMIT: usize = 500;
 const EVENT_DAYS: i64 = 365;
 const HEADERS: [&str; 4] = ["from", "to", "cc", "bcc"];
+pub const MAIL: &str = "urn:ietf:params:jmap:mail";
+
+fn available(client: &Client, cap: &str, account: &str) -> bool {
+    if account.is_empty() || !client.has(cap) { return false; }
+    let session = client.session_snapshot();
+    session["primaryAccounts"][cap] == account
+        || session["accounts"][account]["accountCapabilities"].get(cap).is_some()
+}
 
 pub fn addresses(addrs: &[String]) -> BTreeSet<String> {
     addrs.iter().map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect()
@@ -20,6 +28,13 @@ pub struct MailRow {
     pub id: String,
     pub title: String,
     pub date: String,
+}
+
+pub fn reader_id(client: &Client, login: &str, row: &MailRow) -> Option<String> {
+    available(client, MAIL, &row.account).then(|| {
+        if row.account == client.account { row.id.clone() }
+        else { crate::unified::row_id(login, Some(&row.account), &row.id) }
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,13 +66,13 @@ fn mail_filter(addrs: &BTreeSet<String>) -> Value {
     ]})
 }
 
-pub fn mail_page(client: &Client, addrs: &BTreeSet<String>, mut cursor: Cursor) -> Result<MailPage, MailError> {
+pub fn mail_page(client: &Client, account: &str, addrs: &BTreeSet<String>, mut cursor: Cursor, current: impl Fn() -> bool) -> Result<MailPage, MailError> {
     let mut out = MailPage::default();
-    if addrs.is_empty() { return Ok(out); }
-    let account = &client.account;
+    if addrs.is_empty() || !available(client, MAIL, account) { return Ok(out); }
     let filter = mail_filter(addrs);
     let props = json!(["id", "subject", "receivedAt", "from", "to", "cc", "bcc"]);
     for _ in 0..MAIL_BATCHES {
+        if !current() { return Err(MailError::Request); }
         let r = client.call(json!([["Email/query", {
             "accountId": account, "filter": filter,
             "sort": [{"property": "receivedAt", "isAscending": false}],
@@ -71,6 +86,7 @@ pub fn mail_page(client: &Client, addrs: &BTreeSet<String>, mut cursor: Cursor) 
         if ids.is_empty() { return Ok(out); }
         let limit = q["limit"].as_u64().map_or(MAIL_BATCH, |n| n as usize).min(MAIL_BATCH);
         let full = ids.len() >= limit;
+        if !current() { return Err(MailError::Request); }
         let list = client.get_all("Email/get", account, ids, Some(&props)).map_err(|_| MailError::Request)?;
         let by_id: HashMap<_, _> = list.iter().filter_map(|m| Some((m["id"].as_str()?, m))).collect();
         // Email/query searches address headers as text, so verify the actual addresses.
@@ -81,7 +97,7 @@ pub fn mail_page(client: &Client, addrs: &BTreeSet<String>, mut cursor: Cursor) 
                 a["email"].as_str().is_some_and(|s| addrs.contains(&s.trim().to_lowercase()))
             })) { continue; }
             out.rows.push(MailRow {
-                account: account.clone(),
+                account: account.into(),
                 id: id.into(),
                 title: title(&m["subject"], "(no subject)"),
                 date: crate::mail::recent_when(&m["receivedAt"]),
@@ -109,6 +125,7 @@ fn title(v: &Value, fallback: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventRow {
+    pub account: String,
     pub id: String,
     pub day: NaiveDate,
     pub title: String,
@@ -121,9 +138,8 @@ pub struct Upcoming {
     pub limited: bool,
 }
 
-pub fn upcoming(client: &Client, addrs: &BTreeSet<String>, now: DateTime<Utc>) -> Result<Upcoming, String> {
-    if addrs.is_empty() || !client.has(calendar::CAL) { return Ok(Upcoming::default()); }
-    let account = client.account_for(calendar::CAL);
+pub fn upcoming(client: &Client, account: &str, addrs: &BTreeSet<String>, now: DateTime<Utc>, current: impl Fn() -> bool) -> Result<Upcoming, String> {
+    if addrs.is_empty() || !available(client, calendar::CAL, account) { return Ok(Upcoming::default()); }
     let until = now + Duration::days(EVENT_DAYS);
     let iso = |date: DateTime<Utc>| date.to_rfc3339_opts(SecondsFormat::Secs, true);
     let range = json!({"after": iso(now), "before": iso(until)});
@@ -133,6 +149,7 @@ pub fn upcoming(client: &Client, addrs: &BTreeSet<String>, now: DateTime<Utc>) -
     let mut ids = Vec::new();
     // The range and scan budget bound work even when a calendar has many unrelated events.
     let limited = loop {
+        if !current() { return Err("Activity request superseded.".into()); }
         let limit = (EVENT_SCAN_LIMIT + 1 - ids.len()).min(100);
         let r = client.request(json!([["CalendarEvent/query", {
             "accountId": account, "filter": filter, "timeZone": crate::platform::local_tz(),
@@ -147,18 +164,34 @@ pub fn upcoming(client: &Client, addrs: &BTreeSet<String>, now: DateTime<Utc>) -
             }
             return Err(crate::jmap::method_error(error));
         }
-        let q = response(&r, "CalendarEvent/query", &account)?;
+        let q = response(&r, "CalendarEvent/query", account)?;
         let page = q["ids"].as_array().ok_or("Calendar activity has no event IDs")?;
         ids.extend(page.iter().cloned());
         if ids.len() > EVENT_SCAN_LIMIT { ids.truncate(EVENT_SCAN_LIMIT); break true; }
         let limit = q["limit"].as_u64().map_or(limit, |n| n as usize).min(limit);
         if page.is_empty() || page.len() < limit { break false; }
     };
-    let events = client.get_all("CalendarEvent/get", &account, &ids, None)?;
-    Ok(Upcoming { rows: event_rows(&events, addrs, now), limited })
+    if !current() { return Err("Activity request superseded.".into()); }
+    let events = client.get_all("CalendarEvent/get", account, &ids, None)?;
+    Ok(Upcoming { rows: event_rows(account, &events, addrs, now), limited })
 }
 
-pub fn event_rows(events: &[Value], addrs: &BTreeSet<String>, now: DateTime<Utc>) -> Vec<EventRow> {
+pub fn event_rows(account: &str, events: &[Value], addrs: &BTreeSet<String>, now: DateTime<Utc>) -> Vec<EventRow> {
+    occurrence_rows(account, events, addrs, now, None)
+}
+
+/// A timeline click checks the exact occurrence against the latest event in its source account.
+pub fn revalidate_event(client: &Client, row: &EventRow, addrs: &BTreeSet<String>, now: DateTime<Utc>) -> Result<Option<(EventRow, Value)>, String> {
+    if !available(client, calendar::CAL, &row.account) { return Ok(None); }
+    let base = calendar::base_id(&row.id);
+    let response = client.call(json!([["CalendarEvent/get", {"accountId":row.account,"ids":[base]}, "g"]]))?;
+    let result = self::response(&response, "CalendarEvent/get", &row.account)?;
+    let Some(event) = result["list"].as_array().into_iter().flatten().find(|e| e["id"] == base) else { return Ok(None) };
+    let current = occurrence_rows(&row.account, std::slice::from_ref(event), addrs, now, Some(&row.id)).pop();
+    Ok(current.map(|row| (row, event.clone())))
+}
+
+fn occurrence_rows(account: &str, events: &[Value], addrs: &BTreeSet<String>, now: DateTime<Utc>, occurrence: Option<&str>) -> Vec<EventRow> {
     let cp = calendar::cal_prefs();
     let now = crate::recurrence::zone_to_local(now.naive_utc(), Some("UTC"));
     let until = now + Duration::days(EVENT_DAYS);
@@ -168,6 +201,7 @@ pub fn event_rows(events: &[Value], addrs: &BTreeSet<String>, now: DateTime<Utc>
             p.as_object().is_some_and(|p| p.keys().any(|k| k.starts_with("participants") || k.starts_with("organizerCalendarAddress") || k.starts_with("replyTo")))
         }))).cloned().collect();
     calendar::expand(&candidates, &[], &cp, now.date(), until.date() + Duration::days(1)).into_iter().filter_map(|o| {
+        if occurrence.is_some_and(|id| id != o.id) { return None; }
         if o.kind != 0 || o.start >= until || if o.all_day { o.start.date() < now.date() } else { o.start < now } { return None; }
         let event = by_id.get(o.base.as_str())?;
         let patch = o.rid.as_ref().and_then(|rid| event["recurrenceOverrides"][rid].as_object());
@@ -181,7 +215,7 @@ pub fn event_rows(events: &[Value], addrs: &BTreeSet<String>, now: DateTime<Utc>
         if e["status"] == "cancelled" || !involves(e, addrs) { return None; }
         let when = if o.all_day { "All day".into() } else { calendar::fmt_time(o.start, cp.h12) };
         Some(EventRow {
-            id: o.id, day: o.start.date(), title: title(&json!(o.title), "(no title)"),
+            account: account.into(), id: o.id, day: o.start.date(), title: title(&json!(o.title), "(no title)"),
             date: format!("{} · {when}", o.start.format("%d %b %Y")),
         })
     }).take(PAGE_SIZE).collect()
@@ -218,7 +252,8 @@ pub fn related_people(source: &Value, key: &str, cards: &[Value]) -> Vec<Person>
     let folded = key.to_lowercase();
     let uid = folded.strip_prefix("urn:uuid:").map(|_| &key[9..]);
     let matches: Vec<_> = cards.iter().filter(|c| {
-        c["id"].is_string() && c["id"] != source["id"] && c["kind"] != "group" && in_book(c)
+        contacts::source(c) == contacts::source(source)
+            && c["id"].is_string() && c["id"] != source["id"] && c["kind"] != "group" && in_book(c)
     }).collect();
     let by_uid: Vec<_> = matches.iter().copied().filter(|c| c["uid"].as_str().is_some_and(|value| {
         if let Some(uid) = uid {
@@ -252,10 +287,72 @@ pub fn related_people(source: &Value, key: &str, cards: &[Value]) -> Vec<Person>
 mod tests {
     use super::*;
 
+    fn split_client(answer: impl Fn(&Value) -> Result<Vec<Value>, String> + Send + Sync + 'static) -> Client {
+        let mut c = Client::fake("https://mail.example.test", "A", &[MAIL, calendar::CAL, contacts::CAP], answer);
+        c.session["primaryAccounts"][contacts::CAP] = json!("B");
+        c.session["primaryAccounts"][calendar::CAL] = json!("A");
+        c.session["accounts"] = json!({
+            "A":{"accountCapabilities":{MAIL:{},(calendar::CAL):{}}},
+            "B":{"accountCapabilities":{MAIL:{},(calendar::CAL):{},(contacts::CAP):{}}},
+            "C":{"accountCapabilities":{(contacts::CAP):{}}}
+        });
+        c.set_live_session(c.session.clone());
+        c
+    }
+
+    #[test]
+    fn activity_and_reader_target_the_contact_account_and_skip_missing_capabilities() {
+        let c = split_client(|calls| {
+            let q = &calls[0];
+            assert_eq!(q[1]["accountId"], "B");
+            let body = match q[0].as_str().unwrap() {
+                "Email/query" => json!({"accountId":"B","ids":["mail"],"queryState":"1"}),
+                "Email/get" => json!({"accountId":"B","list":[{"id":"mail","subject":"Shared mail","from":[{"email":"bob@example.test"}]}]}),
+                "CalendarEvent/query" => json!({"accountId":"B","ids":[]}),
+                _ => panic!("unexpected activity request"),
+            };
+            Ok(vec![json!([q[0],body,q[2]])])
+        });
+        let addrs = addresses(&["bob@example.test".into()]);
+        let row = mail_page(&c, "B", &addrs, Cursor::default(), || true).unwrap().rows.remove(0);
+        assert_eq!(row.account, "B");
+        let target = reader_id(&c, "alice@example.test", &row).unwrap();
+        assert_eq!(crate::unified::parse_row(&target), Some(("alice@example.test", Some("B"), "mail")));
+        assert!(upcoming(&c, "B", &addrs, Utc::now(), || true).unwrap().rows.is_empty());
+        assert!(mail_page(&c, "C", &addrs, Cursor::default(), || true).unwrap().rows.is_empty());
+        assert!(upcoming(&c, "C", &addrs, Utc::now(), || true).unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn opening_rechecks_the_occurrence_in_its_account_when_moved_or_cancelled() {
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_state = state.clone();
+        let c = split_client(move |calls| {
+            assert_eq!(calls[0][0], "CalendarEvent/get");
+            assert_eq!(calls[0][1]["accountId"], "B");
+            assert_eq!(calls[0][1]["ids"], json!(["event"]));
+            let status = if server_state.load(std::sync::atomic::Ordering::Relaxed) { "cancelled" } else { "confirmed" };
+            Ok(vec![json!(["CalendarEvent/get", {"accountId":"B","list":[{
+                "id":"event","title":"Moved","start":"2026-12-05T14:00:00","timeZone":"UTC","status":status,"duration":"PT1H",
+                "participants":{"bob":{"calendarAddress":"mailto:bob@example.test"}}
+            }]}, "g"])])
+        });
+        let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let row = EventRow {account:"B".into(),id:"event".into(),title:"Old".into(),date:String::new(),day};
+        let now = "2026-12-01T00:00:00Z".parse().unwrap();
+        let addrs = addresses(&["bob@example.test".into()]);
+        let (fresh, _) = revalidate_event(&c, &row, &addrs, now).unwrap().unwrap();
+        assert_eq!(fresh.account, "B");
+        assert_eq!(fresh.title, "Moved");
+        assert_ne!(fresh.day, day);
+        state.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(revalidate_event(&c, &row, &addrs, now).unwrap().is_none());
+    }
+
     #[test]
     fn mail_pages_use_only_the_selected_account_and_all_distinct_addresses() {
         let addrs = addresses(&[" BOB@example.test ".into(), "bob@example.test".into(), "other@example.test".into(), "".into()]);
-        let client = Client::fake("https://mail.example.test", "alice-mail", &[], |calls| {
+        let client = Client::fake("https://mail.example.test", "alice-mail", &[MAIL], |calls| {
             let args = &calls[0][1];
             assert_eq!(args["accountId"], "alice-mail");
             let body = match calls[0][0].as_str().unwrap() {
@@ -291,24 +388,24 @@ mod tests {
             };
             Ok(vec![json!([calls[0][0],body,calls[0][2]])])
         });
-        let first = mail_page(&client, &addrs, Cursor::default()).unwrap();
+        let first = mail_page(&client, "alice-mail", &addrs, Cursor::default(), || true).unwrap();
         assert_eq!(first.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["m1", "m2", "m3", "m4", "m5"]);
         assert!(first.rows.iter().all(|r| r.account == "alice-mail"));
-        let rest = mail_page(&client, &addrs, first.next.unwrap()).unwrap();
+        let rest = mail_page(&client, "alice-mail", &addrs, first.next.unwrap(), || true).unwrap();
         assert_eq!(rest.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["m6", "m7", "m8"]);
         assert!(rest.next.is_none());
     }
 
     #[test]
     fn mail_empty_addresses_skip_the_server_and_stale_pages_restart() {
-        let client = Client::fake("https://mail.example.test", "alice-mail", &[], |calls| {
+        let client = Client::fake("https://mail.example.test", "alice-mail", &[MAIL], |calls| {
             assert_eq!(calls[0][0], "Email/query");
             Ok(vec![json!(["Email/query", {"accountId":"alice-mail","ids":[],"queryState":"new"}, "q"])])
         });
         let without_mail = Client::fake("https://mail.example.test", "alice-mail", &[], |_| panic!("empty address list queried"));
-        assert!(mail_page(&without_mail, &BTreeSet::new(), Cursor::default()).unwrap().rows.is_empty());
+        assert!(mail_page(&without_mail, "alice-mail", &BTreeSet::new(), Cursor::default(), || true).unwrap().rows.is_empty());
         let stale = Cursor { position: 10, query_state: "old".into() };
-        assert!(matches!(mail_page(&client, &addresses(&["a@example.test".into()]), stale), Err(MailError::Changed)));
+        assert!(matches!(mail_page(&client, "alice-mail", &addresses(&["a@example.test".into()]), stale, || true), Err(MailError::Changed)));
     }
 
     #[test]
@@ -327,6 +424,9 @@ mod tests {
         assert!(ids("urn:uuid:third", &cards).is_empty());
         assert!(ids("urn:uuid:first", &cards[2..]).is_empty());
         assert!(ids("Missing Person", &cards).is_empty());
+        let mut wrong_account = cards[1].clone();
+        wrong_account["_acc"] = json!("different-account");
+        assert!(ids("Lee Vale", &[wrong_account]).is_empty());
     }
 
     #[test]
@@ -340,7 +440,7 @@ mod tests {
             "participants":{"bob":{"sendTo":{"other":"mailto:alias@example.test"}}}});
         let past = json!({"id":"past","title":"Past","start":"2026-11-20T14:00:00","timeZone":"UTC","duration":"PT1H",
             "organizerCalendarAddress":"mailto:bob@example.test"});
-        let rows = event_rows(&[series, other, past], &addresses(&["bob@example.test".into(), "alias@example.test".into()]), now);
+        let rows = event_rows("alice-calendar", &[series, other, past], &addresses(&["bob@example.test".into(), "alias@example.test".into()]), now);
         assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.title.as_str())).collect::<Vec<_>>(),
             [("series|2026-12-02T14:00:00", "Check in"), ("future", "Handoff")]);
     }

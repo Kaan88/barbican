@@ -161,6 +161,7 @@ pub enum Mode {
 
 struct Detail {
     id: String,
+    account: String,
     photo_key: String,
     name: String,
     subtitle: String,
@@ -173,6 +174,7 @@ struct Detail {
 
 struct GroupData {
     id: String,
+    account: String,
     name: String,
     book: String,
     members: Vec<(String, String, String)>,
@@ -211,7 +213,8 @@ pub struct Page {
     photos: std::collections::HashMap<String, Option<Picture>>,
     want_photo: Option<(String, Value)>,
     activity: Option<activity::Activity>,
-    activity_generation: u64,
+    activity_cache: Vec<(std::time::Instant, activity::Activity)>,
+    reveal_activity_focus: bool,
     favs: std::collections::HashSet<String>,
     dupes: Vec<Vec<Value>>,
     folded: std::collections::HashSet<String>,
@@ -244,7 +247,7 @@ impl Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, ctx: None, group: None, mode: Mode::View, kb: Kb::List,
             search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
-            note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, activity: None, activity_generation: 0, favs: Default::default(), dupes: vec![], folded: Default::default(),
+            note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, activity: None, activity_cache: vec![], reveal_activity_focus: false, favs: Default::default(), dupes: vec![], folded: Default::default(),
             hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
@@ -278,11 +281,8 @@ impl Page {
     }
 
     fn load_detail(&mut self) {
-        let previous = self.detail.take();
         self.build_detail();
-        if self.detail.as_ref().map(|d| (&d.id, &d.emails)) != previous.as_ref().map(|d| (&d.id, &d.emails)) {
-            self.reset_activity();
-        }
+        self.sync_activity();
     }
 
     fn build_detail(&mut self) {
@@ -292,9 +292,9 @@ impl Page {
             let all = contacts::groups();
             if let Some(gc) = all.iter().find(|x| x["id"] == g) {
                 let book = gc["addressBookIds"].as_object().and_then(|o| o.keys().next().cloned()).and_then(|b| contacts::book_info(&b).map(|x| x.0)).unwrap_or_default();
-                let members: Vec<(String, String, String)> = contacts::cards().iter().filter(|c| is_member(gc, c))
+                let members: Vec<(String, String, String)> = contacts::cards().iter().filter(|c| contacts::is_member(gc, c))
                     .map(|c| (c["id"].as_str().unwrap_or("").to_string(), contacts::display_name(c), contacts::first(c, "emails", "address").unwrap_or_default())).collect();
-                self.gdata = Some(GroupData { id: g, name: contacts::display_name(gc), book, members });
+                self.gdata = Some(GroupData { id: g, account: contacts::source(gc).into(), name: contacts::display_name(gc), book, members });
             }
             return;
         }
@@ -319,7 +319,7 @@ impl Page {
             if let Some(r) = contacts_x::load_photo(None, &c) { self.photos.insert(photo_key.clone(), to_picture(&r)); }
             else if c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo" && x["blobId"].is_string())) { self.want_photo = Some((photo_key.clone(), c.clone())); }
         }
-        self.detail = Some(Detail { id, photo_key, fav: contacts::is_favourite(&c), name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines, emails, related });
+        self.detail = Some(Detail { id, account: contacts::source(&c).into(), photo_key, fav: contacts::is_favourite(&c), name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines, emails, related });
     }
 
     fn build_side(&mut self) {
@@ -496,7 +496,7 @@ impl Page {
             MenuCmd::DeleteGroup(id) => Act::DeleteGroup(id),
             MenuCmd::RenameGroup(id) => { self.begin_name(NameFor::Rename(id)); Act::Redraw }
             MenuCmd::Kind(i, k) => { if let Mode::Edit(ed) = &mut self.mode { ed.set_kind(i, k); } Act::Redraw }
-            MenuCmd::Book(b) => { if let Mode::Edit(ed) = &mut self.mode { ed.book = Some(b); } Act::Redraw }
+            MenuCmd::Book(b) => { if let Mode::Edit(ed) = &mut self.mode { if ed.books.iter().any(|(id, _)| *id == b) { ed.book = Some(b); } } Act::Redraw }
             MenuCmd::EdGroup(g) => { if let Mode::Edit(ed) = &mut self.mode { ed.toggle_group(&g); } Act::Redraw }
             MenuCmd::OpenRelated { key, id } => self.open_related(&key, &id),
         }
@@ -808,6 +808,7 @@ impl Page {
         let Some(g) = &self.gdata else { return vec![] };
         if q.is_empty() { return vec![]; }
         contacts::cards().iter().filter_map(|c| {
+            if contacts::source(c) != g.account { return None; }
             let name = contacts::display_name(c);
             let email = contacts::first(c, "emails", "address").unwrap_or_default();
             if !(name.to_lowercase().contains(&q) || email.to_lowercase().contains(&q)) { return None; }
@@ -940,7 +941,20 @@ impl Page {
         if let Mode::Edit(ed) = &mut self.mode {
             ed.draw(p, cols, detail, m, self.hover, &mut self.hits, focused_main);
         } else {
+            let split = self.hits.len();
             self.draw_detail(p, cols, detail, m, focused_main);
+            if std::mem::take(&mut self.reveal_activity_focus) {
+                if let Kb::Detail(hit) = self.kb {
+                    if let Some(rect) = self.activity_hit(hit) {
+                        let scroll = self.detail_scroll;
+                        self.reveal_detail_rect(rect);
+                        if self.detail_scroll != scroll {
+                            self.hits.truncate(split);
+                            self.draw_detail(p, cols, detail, m, focused_main);
+                        }
+                    }
+                }
+            }
         }
         // the inputs' menus, over everything
         let win = r;
@@ -1465,14 +1479,6 @@ impl Page {
         self.photos.insert(key, r.and_then(|r| to_picture(&r)));
     }
     pub fn write_all(&self) -> Act { Act::Write(self.detail.as_ref().map(|d| d.emails.clone()).unwrap_or_default()) }
-}
-
-/// Whether `card` is a member of `group` (members keyed by uid, bare or urn:uuid:, or by id).
-fn is_member(group: &Value, card: &Value) -> bool {
-    let bare = |k: &str| k.strip_prefix("urn:uuid:").unwrap_or(k).to_string();
-    let uid = card["uid"].as_str().map(bare).unwrap_or_default();
-    let id = card["id"].as_str().unwrap_or("");
-    group["members"].as_object().is_some_and(|m| m.iter().any(|(k, v)| *v == Value::Bool(true) && (bare(k) == id || (!uid.is_empty() && bare(k) == uid))))
 }
 
 #[cfg(test)]

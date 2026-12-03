@@ -997,11 +997,12 @@ impl Shell {
         }
         let c = client.clone();
         let source = Arc::downgrade(&client);
-        app::watch_push(client, move |types| {
+        app::watch_push(client, move |types, calendar_accounts| {
             let Some(source) = source.upgrade() else { return };
             post::hop(move |sh, cx| {
                 if !sh.is_live(&source) { return; }
                 sh.writes_ok();
+                sh.contacts_calendar_changed(calendar_accounts.as_ref());
                 sh.push_types.extend(types);
                 sh.timers.arm(Timer::Push, cx.now());
             });

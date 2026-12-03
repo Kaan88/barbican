@@ -20,8 +20,7 @@ pub(super) struct ContactsUi {
     error: Option<String>,
     /// A reload was asked while one ran.
     pub(super) again: bool,
-    mail_activity_loading: bool,
-    event_activity_loading: bool,
+    event_open_generation: u64,
 }
 
 impl ContactsUi {
@@ -264,12 +263,17 @@ impl Shell {
             Act::Menu(anchor, items) => self.contacts_menu(cx, anchor, items),
             Act::Favourite { id, on } => self.contacts_favourite(cx, id, on),
             Act::OpenMail(row) => {
-                if !self.live().is_some_and(|c| c.account != row.account) {
+                let id = match &self.session {
+                    Session::Live { client, user } => activity::reader_id(client, user, &row),
+                    Session::Demo { .. } => Some(row.id),
+                    _ => None,
+                };
+                if let Some(id) = id {
                     self.go_view(cx, RailItem::Mail);
-                    if self.view == RailItem::Mail && self.composer.is_none() { self.show_message(cx, &row.id); }
+                    if self.view == RailItem::Mail && self.composer.is_none() { self.show_message(cx, &id); }
                 }
             }
-            Act::OpenEvent(row) => self.open_global_event(&row.id, &row.day.to_string()),
+            Act::OpenEvent(row) => self.contacts_open_event(cx, row),
             Act::PickPhoto => self.contacts_pick_photo(),
             Act::ImportPick => self.contacts_import_pick(),
             Act::ImportRun { skip } => self.contacts_import_run(cx, skip),
@@ -328,6 +332,7 @@ impl Shell {
                     let res = contacts_x::save_contact(&c, orig.as_ref(), &form, &fields, &photo, book).and_then(|new_id| {
                         for (g, on) in &groups {
                             let Some(gc) = all_groups.iter().find(|x| x["id"] == g.as_str()) else { continue };
+                            if contacts::server_ref(&c, g).0 != contacts::server_ref(&c, &new_id).0 { continue; }
                             let uid = orig.as_ref().and_then(|o| o["uid"].as_str().map(String::from)).or_else(|| card_uid(&c, &new_id)).unwrap_or_else(|| new_id.clone());
                             contacts::set_member(&c, gc, &uid, *on).or_else(|e| if *on { Err(e) } else { Ok(()) })?;
                         }
@@ -344,16 +349,20 @@ impl Shell {
             }
             None => {
                 // the demo: the card is built the same way and kept in memory
-                let patch = match contacts_x::build_card(orig.as_ref(), &form, &fields) { Ok(p) => p, Err(e) => { self.status = e; return; } };
+                let mut patch = match contacts_x::build_card(orig.as_ref(), &form, &fields) { Ok(p) => p, Err(e) => { self.status = e; return; } };
                 let new_id = match &id {
-                    Some(i) => { demo_set(Vec::new(), vec![(i.clone(), Value::Object(patch))], vec![]); i.clone() }
+                    Some(i) => {
+                        if let Some(orig) = &orig { contacts_x::patch_contact(orig, &mut patch); }
+                        demo_set(Vec::new(), vec![(i.clone(), Value::Object(patch))], vec![]);
+                        i.clone()
+                    }
                     None => {
-                        let nid = format!("demo-ct-{}", crate::contacts_x::new_uid().chars().take(8).collect::<String>());
+                        let nid = format!("demo-ct-{}", &contacts_x::new_uid()[9..]);
                         let mut card = patch;
                         card.retain(|_, v| !v.is_null());
                         card.insert("@type".into(), json!("Card"));
                         card.insert("version".into(), json!("1.0"));
-                        card.insert("uid".into(), json!(contacts_x::new_uid()));
+                        card.insert("uid".into(), json!(form.referenced_uid.as_deref().and_then(contacts_x::referenced_uid).unwrap_or_else(contacts_x::new_uid)));
                         card.insert("id".into(), json!(nid));
                         card.insert("addressBookIds".into(), json!({ book.clone().or_else(contacts::default_book).unwrap_or_default(): true }));
                         demo_set(vec![Value::Object(card)], vec![], vec![]);
@@ -425,7 +434,7 @@ impl Shell {
         match self.live() {
             Some(c) => {
                 std::thread::spawn(move || {
-                    let res = contacts::card_set(&c, json!({"update": { id: patch }}));
+                    let res = contacts::patch_card(&c, &id, patch);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, format!("Could not rename: {e}")) }
@@ -460,6 +469,7 @@ impl Shell {
         let who = contacts::card(&contact).map(|c| contacts::display_name(&c)).unwrap_or_default();
         let said = if on { format!("Added {who} to {}", contacts::group_name(&group)) } else { format!("Removed {who} from {}", contacts::group_name(&group)) };
         let (Some(gc), Some(uid)) = (contacts::groups().into_iter().find(|x| x["id"] == group.as_str()), contacts::uid_of(&contact)) else { return };
+        if !contacts::card(&contact).is_some_and(|c| contacts::source(&c) == contacts::source(&gc)) { return; }
         match self.live() {
             Some(c) => {
                 std::thread::spawn(move || {
@@ -675,7 +685,7 @@ impl Shell {
 }
 
 fn card_uid(c: &jmap::Client, id: &str) -> Option<String> {
-    let acc = c.account_for("urn:ietf:params:jmap:contacts");
+    let (acc, id) = contacts::server_ref(c, id);
     c.call(json!([["ContactCard/get", {"accountId": acc, "ids": [id], "properties": ["uid"]}, "g"]])).ok()
         .and_then(|r| r[0][1]["list"][0]["uid"].as_str().map(String::from))
 }
@@ -917,69 +927,97 @@ impl Shell {
         }
     }
 
-    /// At most one worker per activity card. Selection changes supersede pending work;
-    /// both the session and the selected contact generation must match on return.
+    /// Each contact can begin loading while another contact's request finishes.
     fn contacts_activity(&mut self) {
         let (demo_day, demo_time) = self.cal_today();
         let live = self.live();
         let Some(page) = self.contacts.page.as_mut() else { return };
-        if !self.contacts.mail_activity_loading {
-            if let Some((generation, addrs, cursor)) = page.mail_wanted() {
-                if let Some(c) = live.clone() {
-                    self.contacts.mail_activity_loading = true;
-                    std::thread::spawn(move || {
-                        let result = activity::mail_page(&c, &addrs, cursor);
-                        post::hop(move |sh, cx| {
-                            if !sh.is_live(&c) { return; }
-                            sh.contacts.mail_activity_loading = false;
-                            if let Some(p) = sh.contacts.page.as_mut() { p.mail_loaded(generation, result); }
-                            cx.request_redraw_all();
-                        });
+        if let Some((request, cursor)) = page.mail_wanted() {
+            if let Some(c) = live.clone() {
+                std::thread::spawn(move || {
+                    let result = activity::mail_page(&c, &request.key.account, &request.key.addrs, cursor, || request.current());
+                    if !request.current() { return; }
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        if let Some(p) = sh.contacts.page.as_mut() { p.mail_loaded(&request, result); }
+                        cx.request_redraw_all();
                     });
-                } else {
-                    let mut next = None;
-                    let rows = match self.session {
-                        Session::Demo { account } if addrs.contains("ada.fernwood@example.com") => {
-                            let inbox = demo::inbox(account);
-                            if cursor.position == 0 { next = Some(activity::Cursor::demo(2)); }
-                            [0, 202, 200].into_iter().skip(cursor.position).take(2).filter_map(|i| {
-                                let m = demo::body(&format!("{inbox}-m{i}"), self.demo_now)?;
-                                Some(activity::MailRow {
-                                    account: String::new(), id: m["id"].as_str()?.into(), title: m["subject"].as_str()?.into(),
-                                    date: mail::recent_when(&m["receivedAt"]),
-                                })
-                            }).collect()
-                        }
-                        _ => vec![],
-                    };
-                    page.mail_loaded(generation, Ok(activity::MailPage { rows, next }));
-                }
+                });
+            } else {
+                let mut next = None;
+                let rows = match self.session {
+                    Session::Demo { account } if request.key.addrs.contains("ada.fernwood@example.com") => {
+                        let inbox = demo::inbox(account);
+                        if cursor.position == 0 { next = Some(activity::Cursor::demo(2)); }
+                        [0, 202, 200].into_iter().skip(cursor.position).take(2).filter_map(|i| {
+                            let m = demo::body(&format!("{inbox}-m{i}"), self.demo_now)?;
+                            Some(activity::MailRow {
+                                account: String::new(), id: m["id"].as_str()?.into(), title: m["subject"].as_str()?.into(),
+                                date: mail::recent_when(&m["receivedAt"]),
+                            })
+                        }).collect()
+                    }
+                    _ => vec![],
+                };
+                page.mail_loaded(&request, Ok(activity::MailPage { rows, next }));
             }
         }
-        if !self.contacts.event_activity_loading {
-            if let Some((generation, addrs)) = page.events_wanted() {
-                if let Some(c) = live {
-                    self.contacts.event_activity_loading = true;
-                    std::thread::spawn(move || {
-                        let result = activity::upcoming(&c, &addrs, chrono::Utc::now());
-                        post::hop(move |sh, cx| {
-                            if !sh.is_live(&c) { return; }
-                            sh.contacts.event_activity_loading = false;
-                            if let Some(p) = sh.contacts.page.as_mut() { p.events_loaded(generation, result); }
-                            cx.request_redraw_all();
-                        });
+        if let Some(request) = page.events_wanted() {
+            if let Some(c) = live {
+                std::thread::spawn(move || {
+                    let result = activity::upcoming(&c, &request.key.account, &request.key.addrs, chrono::Utc::now(), || request.current());
+                    if !request.current() { return; }
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        if let Some(p) = sh.contacts.page.as_mut() { p.events_loaded(&request, result); }
+                        cx.request_redraw_all();
                     });
-                } else {
-                    let now = crate::recurrence::local_to_zone(demo_time, Some("UTC")).and_utc();
-                    let rows = match self.session {
-                        Session::Demo { account } => crate::ui::demo_cal::data(account, demo_day)
-                            .map(|data| activity::event_rows(&data.events, &addrs, now)).unwrap_or_default(),
-                        _ => vec![],
-                    };
-                    page.events_loaded(generation, Ok(activity::Upcoming { rows, limited: false }));
-                }
+                });
+            } else {
+                let now = crate::recurrence::local_to_zone(demo_time, Some("UTC")).and_utc();
+                let rows = match self.session {
+                    Session::Demo { account } => crate::ui::demo_cal::data(account, demo_day)
+                        .map(|data| activity::event_rows("", &data.events, &request.key.addrs, now)).unwrap_or_default(),
+                    _ => vec![],
+                };
+                page.events_loaded(&request, Ok(activity::Upcoming { rows, limited: false }));
             }
         }
+    }
+
+    pub(super) fn contacts_calendar_changed(&mut self, accounts: Option<&HashSet<String>>) {
+        if let Some(p) = self.contacts.page.as_mut() { p.invalidate_events(accounts); }
+    }
+
+    fn contacts_open_event(&mut self, cx: &mut Cx<'_, Msg>, row: activity::EventRow) {
+        let Some(c) = self.live() else {
+            if matches!(self.session, Session::Demo { .. }) { self.open_global_event(&row.id, &row.day.to_string()); }
+            return;
+        };
+        let Some(key) = self.contacts.page.as_ref().and_then(|p| p.event_source(&row)) else { return };
+        self.contacts.event_open_generation = self.contacts.event_open_generation.wrapping_add(1);
+        let open_generation = self.contacts.event_open_generation;
+        self.status = "Checking the event…".into();
+        cx.request_redraw_all();
+        std::thread::spawn(move || {
+            let result = activity::revalidate_event(&c, &row, &key.addrs, chrono::Utc::now());
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) || sh.view != RailItem::Contacts || sh.contacts.event_open_generation != open_generation { return; }
+                if sh.contacts.page.as_ref().and_then(|p| p.event_source(&row)) != Some(key) {
+                    if sh.status == "Checking the event…" { sh.status.clear(); cx.request_redraw_all(); }
+                    return;
+                }
+                match result {
+                    Ok(Some((fresh, event))) => sh.open_validated_contact_event(&c, fresh, event),
+                    Ok(None) => {
+                        sh.status = "That event is no longer in the upcoming activity.".into();
+                        sh.contacts_calendar_changed(Some(&HashSet::from([row.account])));
+                    }
+                    Err(_) => { sh.status = "Could not check that event. Try opening it again.".into(); }
+                }
+                cx.request_redraw_all();
+            });
+        });
     }
 
     /// A contact's photo kept on the server is fetched off the UI thread, then shown.

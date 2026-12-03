@@ -154,8 +154,7 @@ pub fn fields_of(c: &Value) -> Vec<Field> {
         v.push(Field { section: "date".into(), key: Some(k), kind, a: date_text(&a["date"]), ..Default::default() });
     }
     for (name, r) in entries(c, "relatedTo") {
-        let rel = r["relation"].as_object().and_then(|o| o.iter().find(|(_, v)| **v == true).map(|(k, _)| k.clone())).unwrap_or_default();
-        let kind = RELATIONS.iter().position(|(x, _)| *x == rel).unwrap_or(0) as i32;
+        let kind = related_kind(&r).unwrap_or(0) as i32;
         v.push(Field { section: "related".into(), key: Some(name.clone()), kind, a: name, ..Default::default() });
     }
     v
@@ -175,6 +174,22 @@ pub fn new_uid() -> String {
     format!("urn:uuid:{}-{}-4{}-{}{}-{}", &h[0..8], &h[8..12], &h[13..16], ["8", "9", "a", "b"][(h.as_bytes()[16] % 4) as usize], &h[17..20], &h[20..32])
 }
 
+pub fn referenced_uid(key: &str) -> Option<String> {
+    let key = key.trim().to_ascii_lowercase();
+    let id = key.strip_prefix("urn:uuid:")?;
+    let mut parts = id.split('-');
+    for len in [8, 4, 4, 4, 12] {
+        let part = parts.next()?;
+        if part.len() != len || !part.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    }
+    parts.next().is_none().then_some(key)
+}
+
+fn related_kind(r: &Value) -> Option<usize> {
+    r["relation"].as_object()?.iter().filter(|(_, v)| **v == true)
+        .find_map(|(k, _)| RELATIONS.iter().position(|(x, _)| x == k))
+}
+
 fn free_key(m: &Map<String, Value>, prefix: &str) -> String {
     (0..).map(|i| format!("{prefix}{i}")).find(|k| !m.contains_key(k)).unwrap()
 }
@@ -187,6 +202,7 @@ fn put(o: &mut Map<String, Value>, k: &str, v: Value) { if v.is_null() { o.remov
 pub struct Form {
     pub prefix: String, pub given: String, pub middle: String, pub surname: String, pub suffix: String, pub nickname: String,
     pub org: String, pub dept: String, pub job_title: String, pub role: String, pub notes: String,
+    pub referenced_uid: Option<String>,
 }
 
 pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Map<String, Value>, String> {
@@ -204,13 +220,15 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
         }
     }
     let full = [&f.prefix, &f.given, &f.middle, &f.surname, &f.suffix].iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-    out.insert("name".into(), if comps.is_empty() && full.is_empty() { Value::Null } else {
+    let name_parts = |f: &Form| [&f.prefix, &f.given, &f.middle, &f.surname, &f.suffix].map(|s| s.trim().to_owned());
+    let name_unchanged = orig.is_some_and(|c| name_parts(&editor_of(Some(c)).0) == name_parts(f));
+    out.insert("name".into(), if name_unchanged { o["name"].clone() }
+    else if comps.is_empty() && full.is_empty() { Value::Null } else {
         let mut n = o["name"].as_object().cloned().unwrap_or_default();
         n.insert("@type".into(), json!("Name"));
         n.insert("components".into(), json!(comps));
         n.insert("isOrdered".into(), json!(true));
         n.insert("full".into(), json!(full));
-        n.remove("sortAs");
         Value::Object(n)
     });
     // first entry of single-value maps edited in place, the rest kept
@@ -327,16 +345,48 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
     let old_rel = o["relatedTo"].as_object().cloned().unwrap_or_default();
     let mut rel = Map::new();
     for fl in fields.iter().filter(|x| x.section == "related") {
-        let a = fl.a.trim();
+        let original_key = fl.key.as_deref();
+        let a = if original_key == Some(fl.a.as_str()) { fl.a.as_str() } else { fl.a.trim() };
         if a.is_empty() { continue; }
-        let mut e = fl.key.as_ref().and_then(|k| old_rel.get(k)).and_then(|x| x.as_object().cloned()).unwrap_or_default();
-        e.insert("@type".into(), json!("Relation"));
-        let r = RELATIONS.get(fl.kind as usize).map(|x| x.0).unwrap_or("contact");
-        e.insert("relation".into(), json!({ r: true }));
-        rel.insert(a.to_string(), Value::Object(e));
+        let original = original_key.and_then(|key| old_rel.get(key));
+        let old_kind = original.and_then(related_kind);
+        let entry = if let Some(entry) = original.filter(|_| fl.kind as usize == old_kind.unwrap_or(0)) {
+            entry.clone()
+        } else {
+            let mut entry = original.and_then(Value::as_object).cloned().unwrap_or_default();
+            let mut types = entry.get("relation").and_then(Value::as_object).cloned().unwrap_or_default();
+            if let Some(i) = old_kind { types.remove(RELATIONS[i].0); }
+            let kind = RELATIONS.get(fl.kind as usize).map_or("contact", |r| r.0);
+            types.insert(kind.into(), json!(true));
+            entry.entry("@type").or_insert(json!("Relation"));
+            entry.insert("relation".into(), Value::Object(types));
+            Value::Object(entry)
+        };
+        if rel.insert(a.into(), entry).is_some() { return Err("That related person appears twice.".into()); }
     }
     out.insert("relatedTo".into(), if rel.is_empty() { Value::Null } else { Value::Object(rel) });
     Ok(out)
+}
+
+/// Use JMAP patch paths for changed relations so a concurrent edit to another entry survives.
+pub fn patch_contact(orig: &Value, card: &mut Map<String, Value>) {
+    if card.get("name") == orig.get("name") || (card.get("name").is_some_and(Value::is_null) && orig["name"].is_null()) {
+        card.remove("name");
+    }
+    let related = card.remove("relatedTo").unwrap_or(Value::Null);
+    if related == orig["relatedTo"] { return; }
+    match orig["relatedTo"].as_object() {
+        Some(old) if !old.is_empty() => {
+            let new = related.as_object();
+            for key in old.keys().chain(new.into_iter().flat_map(Map::keys)) {
+                let value = new.and_then(|new| new.get(key));
+                if old.get(key) == value { continue; }
+                let escaped = key.replace('~', "~0").replace('/', "~1");
+                card.insert(format!("relatedTo/{escaped}"), value.cloned().unwrap_or(Value::Null));
+            }
+        }
+        _ => { card.insert("relatedTo".into(), related); }
+    }
 }
 
 /// The organisations after the form's organisation and department fields: the first
@@ -539,11 +589,14 @@ pub(crate) fn photo_media_bytes(c: Option<&Client>, p: &Value) -> Option<Vec<u8>
     }
     let blob = p["blobId"].as_str()?;
     let c = c?;
-    c.download_capped(&c.account_for(CAP), blob, p["mediaType"].as_str().unwrap_or("image/jpeg"), crate::vcard::MAX_IMAGE_BYTES).ok()
+    let account = p["_acc"].as_str().map(str::to_owned).unwrap_or_else(|| c.account_for(CAP));
+    c.download_capped(&account, blob, p["mediaType"].as_str().unwrap_or("image/jpeg"), crate::vcard::MAX_IMAGE_BYTES).ok()
 }
 
 fn photo_bytes(c: Option<&Client>, card: &Value) -> Option<Vec<u8>> {
-    photo_media_bytes(c, photo_entry(card)?)
+    let mut media = photo_entry(card)?.clone();
+    if let Some(account) = card["_acc"].as_str() { media["_acc"] = json!(account); }
+    photo_media_bytes(c, &media)
 }
 
 /// The chips over a card's detail: its kind when it is not a person, then its categories.
@@ -584,6 +637,7 @@ pub fn editor_of(card: Option<&Value>) -> (Form, Vec<Field>) {
         job_title: entries(c, "titles").iter().find(|(_, t)| t["kind"].as_str().unwrap_or("title") == "title").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default(),
         role: entries(c, "titles").iter().find(|(_, t)| t["kind"] == "role").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default(),
         notes: entries(c, "notes").first().and_then(|(_, n)| n["note"].as_str().map(String::from)).unwrap_or_default(),
+        referenced_uid: None,
     };
     let mut fields = fields_of(c);
     if card.is_none() { fields.push(Field { section: "email".into(), ..Default::default() }); fields.push(Field { section: "phone".into(), kind: 1, ..Default::default() }); }
@@ -615,19 +669,23 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
         PhotoEdit::Removed => { if let Some(k) = &photo_key { media.remove(k); } None }
         PhotoEdit::New(mime, bytes) => Some((photo_key.clone().unwrap_or_else(|| free_key(&media, "m")), mime.clone(), bytes.clone())),
     };
-    let id = orig.and_then(|o| o["id"].as_str().map(String::from));
-    let acc = c.account_for(CAP);
+    let id = orig.and_then(|o| o["id"].as_str()).map(|id| crate::contacts::server_ref(c, id));
+    let dest = book.as_deref().map(|id| crate::contacts::server_ref(c, id));
+    let acc = id.as_ref().or(dest.as_ref()).map(|(a, _)| a.clone()).unwrap_or_else(|| c.account_for(CAP));
+    let book = if id.is_none() {
+        Some(crate::contacts::create_book(c, &acc, dest.as_ref().map(|(_, id)| id.as_str()))?)
+    } else { None };
+    if let Some(orig) = orig { patch_contact(orig, &mut card); }
     let write = |card: &Map<String, Value>| -> Result<String, String> {
         let r = match &id {
-            Some(id) => c.call(json!([["ContactCard/set", {"accountId": acc, "update": { id.clone(): card }}, "s"]]))?,
+            Some((_, id)) => c.call(json!([["ContactCard/set", {"accountId": acc, "update": { id.clone(): card }}, "s"]]))?,
             None => {
                 let mut cc = card.clone();
                 cc.retain(|_, v| !v.is_null());
                 cc.insert("@type".into(), json!("Card"));
                 cc.insert("version".into(), json!("1.0"));
-                cc.insert("uid".into(), json!(new_uid()));
-                let b = book.clone().or_else(|| crate::contacts::default_book_for(c));
-                let Some(b) = b else { return Err("No address book".into()) };
+                cc.insert("uid".into(), json!(f.referenced_uid.as_deref().and_then(referenced_uid).unwrap_or_else(new_uid)));
+                let Some(b) = &book else { return Err("No address book".into()) };
                 cc.insert("addressBookIds".into(), json!({ b: true }));
                 c.call(json!([["ContactCard/set", {"accountId": acc, "create": {"c": cc}}, "s"]]))?
             }
@@ -639,7 +697,8 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
                 return Err(format!("{}{}", crate::jmap::set_error(e), if props.starts_with("media") { "\u{1}media" } else { "" }));
             }
         }
-        Ok(r[0][1]["created"]["c"]["id"].as_str().map(String::from).or(id.clone()).unwrap_or_default())
+        let raw = r[0][1]["created"]["c"]["id"].as_str().or(id.as_ref().map(|(_, id)| id.as_str())).ok_or("No saved contact ID")?;
+        Ok(crate::calendar::ns(&c.account_for(CAP), &acc, raw))
     };
     let res = match new_photo {
         None => { card.insert("media".into(), if media.is_empty() { Value::Null } else { Value::Object(media) }); write(&card) }
@@ -647,7 +706,7 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
             use base64::Engine;
             let uri = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
             // Stalwart 1.0 keeps photos as blobs; 0.16 refuses blobIds in media: retry inline
-            let blob = c.upload(bytes.clone(), &mime).ok().map(|b| b.0);
+            let blob = c.upload_to(&acc, bytes.clone(), &mime).ok().map(|b| b.0);
             let mut with = media.clone();
             let res = match blob {
                 Some(b) => {
@@ -673,8 +732,11 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
 // ---------------- duplicates ----------------
 
 pub fn dupe_groups() -> Vec<Vec<Value>> {
-    let cards = crate::contacts::cards();
-    crate::contact_merge::find_groups(&cards).into_iter().map(|g| g.into_iter().map(|i| cards[i].clone()).collect()).collect()
+    let mut accounts = std::collections::BTreeMap::<String, Vec<Value>>::new();
+    for card in crate::contacts::cards() { accounts.entry(crate::contacts::source(&card).into()).or_default().push(card); }
+    accounts.into_values().flat_map(|cards| {
+        crate::contact_merge::find_groups(&cards).into_iter().map(move |g| g.into_iter().map(|i| cards[i].clone()).collect())
+    }).collect()
 }
 
 fn card_summary(c: &Value) -> String {
@@ -716,7 +778,8 @@ pub fn dupe_ids() -> std::collections::HashSet<String> {
 /// (`groups`: the loaded group cards), and the cards to destroy. `None`: nothing to merge.
 pub fn merge_plan(cards: &[Value], groups: &[Value]) -> Option<(Map<String, Value>, Vec<Value>)> {
     let plan = crate::contact_merge::plan(cards).filter(|_| cards.len() > 1)?;
-    let moves = crate::contact_merge::group_moves(groups, &plan.keep, &plan.others);
+    let groups: Vec<_> = groups.iter().filter(|g| crate::contacts::source(g) == crate::contacts::source(&plan.keep)).cloned().collect();
+    let moves = crate::contact_merge::group_moves(&groups, &plan.keep, &plan.others);
     let keep_id = plan.keep["id"].as_str().unwrap_or("").to_string();
     let mut update = Map::new();
     if !plan.patch.is_empty() { update.insert(keep_id, Value::Object(plan.patch.clone())); }
@@ -729,7 +792,12 @@ pub fn merge_plan(cards: &[Value], groups: &[Value]) -> Option<(Map<String, Valu
 /// (a failed update leaves every card in place), then the others destroyed.
 pub fn merge(c: &Client, cards: &[Value], groups: &[Value]) -> Result<(), String> {
     let Some((update, destroy)) = merge_plan(cards, groups) else { return Ok(()) };
-    let acc = c.account_for(CAP);
+    let (acc, _) = crate::contacts::server_ref(c, cards[0]["id"].as_str().ok_or("Missing contact ID.")?);
+    if cards.iter().any(|card| crate::contacts::server_ref(c, card["id"].as_str().unwrap_or("")).0 != acc) {
+        return Err("Contacts from different accounts cannot be merged.".into());
+    }
+    let update: Map<String, Value> = update.into_iter().map(|(id, patch)| (crate::contacts::server_ref(c, &id).1, patch)).collect();
+    let destroy: Vec<String> = destroy.iter().filter_map(Value::as_str).map(|id| crate::contacts::server_ref(c, id).1).collect();
     let r = c.call(json!([["ContactCard/set", {"accountId": acc, "update": update}, "u"]]))?;
     if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
     if let Some(e) = r[0][1]["notUpdated"].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
@@ -803,7 +871,9 @@ pub fn read_import(files: &[std::path::PathBuf]) -> Result<ImportPlan, String> {
     }
     // all the files together stay within the card limit too
     if cards.len() > crate::vcard::MAX_CARDS { cards.truncate(crate::vcard::MAX_CARDS); notes.push(format!("Only the first {} contacts were read.", crate::vcard::MAX_CARDS)); }
-    let dupes = crate::vcard::detect_duplicates(&crate::contacts::cards(), &cards);
+    let account = crate::contacts::account().unwrap_or_default();
+    let existing: Vec<_> = crate::contacts::cards().into_iter().filter(|c| crate::contacts::source(c) == account).collect();
+    let dupes = crate::vcard::detect_duplicates(&existing, &cards);
     let n = cards.len();
     let note = if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" ")) };
     let summary = format!("{n} contact{} in {}.{note}", if n == 1 { "" } else { "s" }, names.join(", "));
@@ -826,8 +896,8 @@ pub fn import_batch(cards: &[Value], dupes: &[usize], skip: bool, book: &str) ->
 /// Create the imported cards in `book` (else the default book), in chunks: (created, the
 /// errors of those refused).
 pub fn import_cards(c: &Client, cards: &[Value], dupes: &[usize], skip: bool, book: Option<String>) -> Result<(usize, Vec<String>), String> {
-    let acc = c.account_for(CAP);
     let book = book.or_else(|| crate::contacts::default_book_for(c)).ok_or("No address book to import into")?;
+    let (acc, book) = crate::contacts::server_ref(c, &book);
     let batch = import_batch(cards, dupes, skip, &book);
     let (mut ok, mut bad) = (0, vec![]);
     for chunk in batch.chunks(c.max_set().min(100)) {
@@ -853,8 +923,8 @@ pub fn import_message(res: &Result<(usize, Vec<String>), String>) -> String {
 /// inlineContactMediaForExport); a photo that cannot be downloaded is left out.
 fn inline_media(c: &Client, cards: &mut [Value]) {
     use base64::Engine;
-    let acc = c.account_for(CAP);
     for card in cards.iter_mut() {
+        let acc = card["_acc"].as_str().map(str::to_owned).unwrap_or_else(|| c.account_for(CAP));
         let Some(m) = card["media"].as_object_mut() else { continue };
         let keys: Vec<String> = m.keys().cloned().collect();
         for k in keys {
@@ -1019,6 +1089,29 @@ mod tests {
         assert!(out["name"]["components"].as_array().unwrap().iter().any(|x| x["kind"] == "surname2"));
         assert_eq!(out["name"]["full"], "Ada Lovelace");
         assert_eq!(out["organizations"]["o0"]["units"][0]["name"], "R&D");
+    }
+
+    #[test]
+    fn editing_one_relation_patches_only_that_entry_and_preserves_other_types_and_name() {
+        let original = json!({
+            "name":{"@type":"Name","full":"Ada Example","sortAs":{"surname":"Example"}},
+            "relatedTo":{
+                "Keep Me":{"@type":"Relation","relation":{"colleague":true,"friend":true},"extra":17},
+                "https://example.test/edit":{"@type":"Relation","relation":{"parent":true,"kin":true}}
+            }
+        });
+        let (form, mut fields) = editor_of(Some(&original));
+        let changed = fields.iter_mut().find(|f| f.a.starts_with("https:")).unwrap();
+        changed.kind = RELATIONS.iter().position(|r| r.0 == "sibling").unwrap() as i32;
+        let out = build_card(Some(&original), &form, &fields).unwrap();
+        assert_eq!(out["name"], original["name"]);
+        assert_eq!(out["relatedTo"]["Keep Me"], original["relatedTo"]["Keep Me"]);
+        let mut patch = out;
+        patch_contact(&original, &mut patch);
+        assert!(patch.get("name").is_none());
+        assert!(patch.get("relatedTo").is_none());
+        assert!(patch.get("relatedTo/Keep Me").is_none());
+        assert_eq!(patch["relatedTo/https:~1~1example.test~1edit"]["relation"], json!({"kin":true,"sibling":true}));
     }
 
     #[test]

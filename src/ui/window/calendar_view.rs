@@ -33,6 +33,7 @@ pub(super) struct CalUi {
     /// A reload was asked for while one ran.
     pub(super) again: bool,
     search_event: Option<String>,
+    validated_contact_event: Option<Value>,
     pending_import: Option<std::path::PathBuf>,
     /// Demo ids of events made by the editor.
     demo_seq: u32,
@@ -200,6 +201,7 @@ impl Shell {
     }
 
     pub(super) fn open_global_event(&mut self, id: &str, date: &str) {
+        self.cal.validated_contact_event = None;
         self.open_calendar();
         if let Some(page) = self.cal.page.as_mut() {
             if page.editor.is_some() { self.status = "Save or close the event you’re editing first.".into(); return; }
@@ -213,14 +215,37 @@ impl Shell {
         self.select_global_event();
     }
 
+    pub(super) fn open_validated_contact_event(&mut self, c: &jmap::Client, row: crate::contacts_x::activity::EventRow, mut event: Value) {
+        self.open_calendar();
+        if let Some(page) = self.cal.page.as_mut() {
+            if page.editor.is_some() { self.status = "Save or close the event you are editing first.".into(); return; }
+            page.anchor = row.day;
+            page.set_view(cp::View::Day);
+        }
+        let primary = c.account_for(calendar::CAL);
+        calendar::namespace_event(&mut event, &primary, &row.account);
+        self.cal.search_event = Some(calendar::ns(&primary, &row.account, &row.id));
+        self.cal.validated_contact_event = Some(event);
+        self.select_global_event();
+    }
+
     fn select_global_event(&mut self) {
         if self.view != RailItem::Calendar || !self.cal.loaded { return; }
         let Some(id) = self.cal.search_event.take() else { return };
-        let occurrence = self.cal.page.as_ref().and_then(|p| p.occs.iter().find(|o| o.id == id || o.base == id).map(|o| o.id.clone()));
+        let validated = self.cal.validated_contact_event.take();
+        let exact = validated.is_some();
+        if let Some(event) = validated {
+            if let Some(old) = self.cal.events.iter_mut().find(|e| e["id"] == event["id"]) { *old = event; }
+            else { self.cal.events.push(event); }
+            self.cal_expand();
+        }
+        let occurrence = self.cal.page.as_ref().and_then(|p| p.occs.iter().find(|o| o.id == id || (!exact && o.base == id)).map(|o| o.id.clone()));
         if let Some(id) = occurrence {
             let details = self.cal_details(&id);
             if let Some(page) = self.cal.page.as_mut() { page.sel = Some(id); page.details = details; }
-        } else if let Err(error) = self.cal_open_editor(id.split_once('|').map_or(id.as_str(), |(base, _)| base)) { self.status = error; }
+        } else if exact {
+            self.status = "That occurrence is no longer available.".into();
+        } else if let Err(error) = self.cal_open_editor(calendar::base_id(&id)) { self.status = error; }
     }
 
     /// Something outside the Calendar screen changed the calendar (an invitation's banner): the

@@ -382,7 +382,7 @@ fn every_reconnect_checks_mail_and_supported_pim_types() {
 /// StateChange names. The stream is re-opened with exponential backoff (2 s .. 5 min, with
 /// jitter) after it drops or goes silent. A rejected sign-in is final: `on_rejected` runs once
 /// (tell the user to sign in again) and the watcher ends. A new session ends it too.
-pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::HashSet<String>) + Send + 'static, on_rejected: impl FnOnce() + Send + 'static) {
+pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::HashSet<String>, Option<std::collections::HashSet<String>>) + Send + 'static, on_rejected: impl FnOnce() + Send + 'static) {
     let gen = SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let live = move || is_current(gen);
     std::thread::spawn(move || {
@@ -396,12 +396,12 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
             let res = c.watch(&types_wanted, &mut |ev| {
                 if !live() { return false; }
                 if ev == jmap::PushEvent::Open { opened = true; }
-                let types: std::collections::HashSet<String> = match ev {
-                    jmap::PushEvent::Open => reconnect_types(&c),
-                    jmap::PushEvent::State(v) => livesync::pushed_types(&v, &c.account),
-                    _ => Default::default(),
+                let (types, calendar_accounts) = match ev {
+                    jmap::PushEvent::Open => (reconnect_types(&c), None),
+                    jmap::PushEvent::State(v) => (livesync::pushed_types(&v, &c.account), Some(livesync::calendar_push_accounts(&v))),
+                    _ => return true,
                 };
-                if !types.is_empty() { on_change(types); }
+                if !types.is_empty() { on_change(types, calendar_accounts); }
                 true
             });
             if !live() { return; }
