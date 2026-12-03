@@ -114,6 +114,18 @@ pub fn allow_foreground(pid: u32) {
     if pid != 0 { unsafe { let _ = AllowSetForegroundWindow(pid); } }
 }
 
+/// A background (automation) window can't be activated: WS_EX_NOACTIVATE, so a click in it, the
+/// HTML view taking the keyboard (WebView2 moves focus into its own child window) or anything
+/// else that would activate the top-level window leaves the foreground where it is.
+pub fn no_activate(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE};
+    let h = HWND(hwnd as *mut _);
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let _ = SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+    }
+}
+
 /// Flashes the window's taskbar button until it is activated, when it is not the foreground
 /// window (Windows kept the foreground from it).
 pub fn flash_unless_foreground(hwnd: isize) {

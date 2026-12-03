@@ -1,6 +1,6 @@
 mock = "mail-folder-actions"
 theme = "light"
-steps = ["open 0", "sleep 0.25", "ctx at 420 288", "sleep 0.25", "menu-pick copy to account", "sleep 0.25"]
+steps = ["open 0", "sleep 0.25", "ctx at 420 288", "sleep 0.25", "menu-pick copy to account ?? submenu", "sleep 0.35", "menu-pick robin (work) ?? submenu", "sleep 0.35"]
 
 [[probe]]
 id = "F.copy-account-menu"

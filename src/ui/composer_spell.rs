@@ -178,7 +178,8 @@ fn collect_word(p: &mut Painter, body: &mut TextArea, area: Area, issue: usize, 
         let left = rect.x.max(area.rect.x);
         let right = rect.right().min(area.rect.right());
         if right <= left { continue; }
-        let y = super::caret::text_caret(rect, area.size, p.scale).bottom();
+        let text_height = (area.size * 1.33).min(rect.h);
+        let y = ((rect.y + (rect.h + text_height) / 2.0) / px).round() * px;
         let steps = ((right - left) / (2.0 * px)).ceil().max(1.0) as usize;
         let point = |i: usize| (left + (right - left) * i as f32 / steps as f32, y + (i % 2) as f32 * 1.5 * px);
         let mut path: Vec<_> = (0..=steps).map(point).collect();

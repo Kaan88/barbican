@@ -1514,7 +1514,13 @@ impl Client {
         let ident = self.pick_identity_for(&o.from, o.from_override.as_ref().map(|f| f.1.as_str()), o.identity_id.as_deref())?;
         let roles = self.role_ids()?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
-        let email = self.build_email(o, &ident, drafts, true)?;
+        let mut email = self.build_email(o, &ident, drafts, true)?;
+        // a reply whose answered message's attachments were not copied in: the mark goes with the
+        // draft (one line, at most 200 characters), so a draft opened again still asks before Send
+        if let Some(why) = o.missing_attachments.as_deref() {
+            let line: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
+            email[format!("header:{MISSING_HEADER}:asText")] = json!(if line.trim().is_empty() { "yes".to_string() } else { line });
+        }
         let args = json!({"accountId": self.account, "create": {"d": email}});
         let r = self.call(json!([["Email/set", args, "e"]]))?;
         let id = created_id(&r[0][1], "d")?;
@@ -1862,6 +1868,9 @@ pub struct Outgoing {
     /// The chosen identity's id: two identities may share one address ("Alice Test" and "Alice
     /// Sales"), and the address alone would always pick the first.
     pub identity_id: Option<String>,
+    /// The answered message's attachments could not be copied in (`Composer::missing`): why.
+    /// Kept with a saved draft only (`MISSING_HEADER`), never in what is sent.
+    pub missing_attachments: Option<String>,
 }
 
 /// One MIME part per CID, even if multiple body images refer to it.
@@ -1869,6 +1878,10 @@ pub(crate) fn unique_inline(parts: impl Iterator<Item = (String, Attachment)>) -
     let mut seen = std::collections::HashSet::new();
     parts.filter(|(cid, _)| seen.insert(cid.clone())).collect()
 }
+
+/// The private header a saved draft keeps its missing-attachments mark in (`save_draft`; read
+/// back by `compose::missing_mark`). Only drafts get it: a send builds its message afresh.
+pub const MISSING_HEADER: &str = "X-Mdmail-Missing-Attachments";
 
 /// The Email/set create object for a message (a draft or a message to send).
 pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, draft: bool, username: &str) -> R<Value> {
@@ -2518,6 +2531,41 @@ mod tests {
         assert_eq!(basic_credentials(&h), Some(("ann@example.test".into(), "pa:ss$123456".into())));
         assert_eq!(basic_credentials("Bearer abc"), None);
         assert_eq!(basic_credentials("Basic !!!"), None);
+    }
+
+    /// v31-xacct round 4: a reply whose answered message's attachments were not copied in keeps
+    /// that mark in its saved draft (a private header, read back when the draft is opened again);
+    /// what a send builds never carries it.
+    #[test]
+    fn a_drafts_missing_attachments_mark_is_kept_and_never_sent() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let s2 = seen.clone();
+        let c = Client::fake("https://mail.example.test", "A", &[], move |calls| {
+            let mut out = vec![];
+            for call in calls.as_array().cloned().unwrap_or_default() {
+                s2.lock().unwrap().push(call.clone());
+                out.push(match call[0].as_str().unwrap_or("") {
+                    "Identity/get" => json!(["Identity/get", {"list": [{"id": "i1", "email": "ann@example.test", "name": "Ann"}]}, call[2]]),
+                    "Mailbox/get" => json!(["Mailbox/get", {"list": [{"id": "dr", "role": "drafts", "name": "Drafts"}], "state": "s"}, call[2]]),
+                    _ => json!([call[0], {"created": {"d": {"id": "D1"}}}, call[2]]),
+                });
+            }
+            Ok(out)
+        });
+        let o = Outgoing { from: "ann@example.test".into(), to: "bob@example.test".into(), subject: "Re: plan".into(), text: "Here.".into(),
+            missing_attachments: Some("plan.pdf: no\r\nanswer".into()), ..Default::default() };
+        assert_eq!(c.save_draft(&o, None).unwrap(), "D1");
+        let calls = seen.lock().unwrap().clone();
+        let set = calls.iter().find(|x| x[0] == "Email/set").expect("the draft written");
+        let email = &set[1]["create"]["d"];
+        assert_eq!(email[format!("header:{MISSING_HEADER}:asText")], "plan.pdf: no  answer", "one line");
+        // what reading the draft back gives
+        let back = json!({"headers": [{"name": "Subject", "value": "Re: plan"}, {"name": MISSING_HEADER, "value": " plan.pdf: no  answer"}]});
+        assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some("plan.pdf: no  answer"));
+        assert_eq!(crate::compose::missing_mark(&json!({"headers": [{"name": "Subject", "value": "x"}]})), None);
+        // a send's message: no mark
+        let sent = build_email_object(&o, &json!({"id": "i1", "email": "ann@example.test"}), "dr", true, "ann@example.test").unwrap();
+        assert!(sent.as_object().unwrap().keys().all(|k| !k.contains(MISSING_HEADER)), "{sent}");
     }
 
     #[test]

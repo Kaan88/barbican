@@ -50,6 +50,8 @@ pub struct Entry {
     pub classification: Option<crate::classification::Label>,
     /// When it was written (Unix ms).
     pub at: i64,
+    /// The answered message's attachments could not be copied in (`Composer::missing`): why.
+    pub missing: Option<String>,
 }
 
 impl Entry {
@@ -67,6 +69,7 @@ impl Entry {
             attachments: o.attachments.iter().map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size)).collect(),
             draft_id: o.replaces_draft.clone(), priority: o.priority, classification: o.classification,
             at: chrono::Utc::now().timestamp_millis(),
+            missing: o.missing_attachments.clone(),
         }
     }
 
@@ -133,6 +136,7 @@ impl Entry {
             forwarding: self.forwarding, replaces_draft: self.draft_id.clone().filter(|_| complete), priority: self.priority, classification: self.classification,
             from_override: self.from_override.clone(),
             identity_id: (!self.from_id.is_empty()).then(|| self.from_id.clone()),
+            missing_attachments: self.missing.clone(),
             ..Default::default()
         }
     }
@@ -146,7 +150,7 @@ impl Entry {
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
             "html": self.html, "inline": self.inline,
-            "draftId": self.draft_id, "priority": self.priority, "at": self.at,
+            "draftId": self.draft_id, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
             "classification": self.classification.map(crate::classification::Label::name),
         })
     }
@@ -172,6 +176,7 @@ impl Entry {
             priority: v["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8,
             classification: v["classification"].as_str().and_then(crate::classification::Label::from_name),
             at: v["at"].as_i64().unwrap_or(0),
+            missing: v["missingAttachments"].as_str().map(String::from),
         })
     }
 }
@@ -289,6 +294,22 @@ mod tests {
         assert_eq!(o.attachments.len(), 1);
         assert_eq!(o.attachments[0].blob_id, "b1");
         assert_eq!(o.from_override, Some(("Robin".to_string(), "r@x.org".to_string())));
+    }
+
+    /// v31-xacct: a reply whose answered message's attachments were not copied in keeps that
+    /// mark in the recovered draft (its Send still asks); an old file without it reads as none.
+    #[test]
+    fn a_missing_attachments_mark_survives_recovery() {
+        let p = tmp("missing");
+        let mut e = sample("one", "robin@example.com");
+        e.missing = Some("plan.pdf: no answer".into());
+        put_at(&p, e.clone());
+        let restored = &read_at(&p)[0];
+        assert_eq!(restored.missing.as_deref(), Some("plan.pdf: no answer"));
+        assert_eq!(restored.to_outgoing().missing_attachments.as_deref(), restored.missing.as_deref());
+        let p2 = tmp("missing-old");
+        put_at(&p2, sample("two", "a@x"));
+        assert_eq!(read_at(&p2)[0].missing, None);
     }
 
     #[test]

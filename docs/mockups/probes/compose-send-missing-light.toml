@@ -1,0 +1,59 @@
+# v31-xacct: "Send without the attachments?" (a reply or forward of another account's message whose
+# attachments could not be copied in). The same dialog as the send warnings (mock C3), with no
+# "Don't warn me" row: only the backdrop and the card's width and left edge are compared (its height
+# and its title differ by design). Steps: a reply in the composer, marked as missing its
+# attachments (`composer missing`), then Send.
+mock = "compose-send-warnings"
+theme = "light"
+demo = "mockups"
+steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "composer new Ada Fernwood <ada.fernwood@example.com>", "composer set subject Re: Q3 planning: draft agenda for Thursday", "composer set body Hi Ada,\\n\\nHere is the plan you forwarded.", "composer missing plan.pdf: the other account did not answer", "composer send", "sleep 0.5", "composer warn ?? Missing"]
+
+[[probe]]
+id = "C3x.backdrop-sidebar"
+pkg = "C3"
+kind = "color"
+at = [50, 300]
+hex = "#a5a6a6"
+tol = 6
+
+[[probe]]
+id = "C3x.backdrop-title"
+pkg = "C3"
+kind = "color"
+at = [600, 15]
+hex = "#b8b8b8"
+tol = 3
+
+[[probe]]
+id = "C3x.backdrop-page"
+pkg = "C3"
+kind = "color"
+at = [1100, 150]
+hex = "#b5b5b5"
+tol = 3
+
+[[probe]]
+id = "C3x.dialog-w"
+pkg = "C3"
+kind = "span"
+axis = "x"
+at = [640, 300]
+scan = [262, 560]
+token = "--popup"
+ctol = 2
+expect = 500
+tol = 2
+on_mock = { at = [640, 230], scan = [220, 560] }
+
+[[probe]]
+id = "C3x.dialog-left"
+pkg = "C3"
+kind = "edge"
+axis = "x"
+line = 300
+from = 370
+to = 410
+expect = 390
+tol = 1
+token = "--popup-line"
+ctol = 6

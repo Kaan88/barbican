@@ -9,6 +9,7 @@
 //! close. In a conversation every page is as tall as itself: the pane scrolls it, the page
 //! passes the wheel on and is told how far its top is scrolled out (`MailWeb::at`).
 use super::*;
+use super::winmenu::WinMenu;
 use crate::ui::actions::Kind;
 use super::reading::Cmd;
 use crate::ui::reader_pane::{CardBody, Head};
@@ -132,7 +133,8 @@ pub(super) fn cards_of(open_id: &str, thread: &[Value]) -> (Vec<Card>, String) {
             draft: m["keywords"]["$draft"].as_bool() == Some(true),
             received: m["receivedAt"].as_str().unwrap_or("").to_string(),
             away: {
-                let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+                // in the card's own account (a unified row's folder ids are not the active one's)
+                let roles = mail::message_roles(&t.id, m);
                 !roles.is_empty() && roles.iter().all(|r| r == "trash" || r == "junk")
             },
             id: t.id, sender: t.sender, date: t.date, preview: t.preview, unread: t.unread && !t.current,
@@ -210,7 +212,7 @@ impl Shell {
         let (mut trash, mut junk) = (0usize, 0usize);
         let shown = thread.iter().filter(|m| {
             if m["id"] == real || m["id"] == open { return true; }
-            let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+            let roles = mail::message_roles(&crate::unified::same_source(open, m["id"].as_str().unwrap_or("")), m);
             let away = !roles.is_empty() && roles.iter().all(|r| r == "trash" || r == "junk");
             if away { if roles.iter().any(|r| r == "junk") { junk += 1; } else { trash += 1; } }
             !away
@@ -439,7 +441,7 @@ impl Shell {
         let id = id.to_string();
         let loaded = self.reader.guard.current() == Some(id.as_str()) || self.reader.cards.get(&id).is_some_and(|b| b.msg.is_some());
         match (loaded, self.card_message(&id)) {
-            (true, Some(m)) => self.compose_answer(cx, kind, &m),
+            (true, Some(m)) => self.compose_answer(cx, kind, &id, &m),
             _ => { self.rx.cards.then = Some((id.clone(), kind)); self.load_card(cx, &id); }
         }
     }
@@ -462,7 +464,7 @@ impl Shell {
         let flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
         let junk = mail::message_role(&id) == "junk";
         let d = |c: Cmd| Pick::Do(c);
-        let mut items = vec![
+        let items = vec![
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R"),
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R"),
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Forward)), "&Forward").icon(icons::FWD).hint("F"),
@@ -475,10 +477,16 @@ impl Shell {
             Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep(),
             Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"),
         ];
-        if self.has_copy_targets(std::slice::from_ref(&id)) {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account…").icon(mdshared_ui::glyph::COPY).sep());
+        let copies = self.copy_rows(std::slice::from_ref(&id));
+        let mut nodes: Vec<_> = items.into_iter().map(mdshared_ui::submenu::MarkedNode::new).collect();
+        if !copies.is_empty() {
+            nodes.push(mdshared_ui::submenu::MarkedNode::submenu(
+                Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep(), copies,
+            ));
         }
-        self.mail_menu(cx, (r.x, r.bottom()), vec![id], items);
+        self.rx.menu_for = vec![id];
+        self.menu = Some(WinMenu::tree(nodes, (r.x, r.bottom()), 220.0, cx.high_contrast()));
+        cx.request_redraw_all();
     }
 
     /// A mail action from a card's menu: from the card's own mailbox, never the folder shown.
@@ -861,7 +869,7 @@ impl Shell {
                     if self.composer.is_none() && self.draft_is_ours(id) && crate::compose::composer_draft(&m) { self.compose_draft(cx, &m); }
                     else { self.status = "This draft opens from the Drafts folder.".into(); }
                 }
-                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) { self.compose_answer(cx, kind, &m); }
+                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) { self.compose_answer(cx, kind, id, &m); }
                 self.refresh_quick_who();
             }
             Err(e) => {
@@ -909,8 +917,8 @@ impl Shell {
             WebEvent::Body(hit) => {
                 if let Some(id) = w.owner.clone() { self.body_hit(cx, crate::ui::body_menu::BodyPage::Card(id), hit); }
             }
-            WebEvent::CopyCode(n, text) => {
-                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { self.copy_code_block(cx, &text); }
+            WebEvent::CopyCode(n, text, off, why) => {
+                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { self.copy_code_block(cx, &text, off, &why); }
             }
             // a key from the card's page goes the way the reader's page's keys go (its repeat flag
             // too); Shift+F10 then opens the menu in this card's page

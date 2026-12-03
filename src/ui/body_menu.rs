@@ -87,6 +87,11 @@ post('ctx:'+j)}
 function cm(e){try{if(!tr(e))return;prevent.call(e);var t=gTarget.call(e),d=gOwner.call(t)||t,kb=gBtn.call(e)!==2,
 p=kb?anchor(d):[gX.call(e),gY.call(e)];hit(d,t,p[0],p[1],kb)}catch(x){}}
 B.menuAttach=function(d){try{addL.call(d,'contextmenu',cm,true)}catch(e){}};
+// the shell's own document: the keyboard is there after F6 into the page (the Menu key, Shift+F10)
+// and a right-click lands there over a Copy code button. A trusted keyboard one opens the open
+// message's menu as from its page; the right button's opens nothing (a button has no menu)
+function shellCm(e){try{if(!tr(e))return;prevent.call(e);if(gBtn.call(e)!==2)B.menuKey()}catch(x){}}
+addL.call(document,'contextmenu',shellCm,true);
 // from the keyboard the target is the selection's (a link or quote it is in), else the focused element
 B.menuKey=function(){var cd=doc();if(!cd)return;var d=cd[1];try{var a=gActive.call(d)||gBody.call(d),s=gSel.call(d);
 if(s&&!gColl.call(s)&&gCount.call(s)>0)a=gCAC.call(rangeAt.call(s,0));var p=anchor(d);hit(d,a,p[0],p[1],true)}catch(e){}};
@@ -926,6 +931,9 @@ mod tests {
         // `isTrusted` is each event's own property (unforgeable): never a getter saved off
         // Event.prototype (it has none there; calling it threw and no real right-click ever opened the menu)
         assert!(js.contains("function tr(e){try{var d=gopd(e,'isTrusted'),gt=d&&d.get;return !!gt&&gt.call(e)===true}catch(x){return false}}"));
+        // v31-xacct: the shell's own document takes the keyboard's menu too (after F6), trusted only
+        assert!(js.contains("function shellCm(e){try{if(!tr(e))return;prevent.call(e);if(gBtn.call(e)!==2)B.menuKey()}catch(x){}}"));
+        assert!(js.contains("addL.call(document,'contextmenu',shellCm,true);"));
         assert!(!js.contains("g(EvP,'isTrusted')") && !js.contains("gTrusted"));
         // pointer or keyboard by the event itself (Chromium: the right button's has button 2, the
         // Menu key's and Shift+F10's -1), never by a recent right button (a right-click, Escape and

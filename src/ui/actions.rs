@@ -114,16 +114,31 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
     let delete_how = crate::settings::str_pref("deleteAction", "trash");
     let permanent = action == "delete" && (role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false)) || delete_how == "permanent");
     let read_after = action == "delete" && delete_how == "trash-and-read";
-    let deltas = mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after);
+    // the folder counts on screen are the active account's: another account's message (a unified
+    // row) is in folders of its own, whose ids may be the same short ids as folders here
+    let deltas = if ids.iter().any(|i| mail::foreign(i)) { Vec::new() }
+        else { mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after) };
     mail::adjust_counts(&deltas);
     // what each message was, before the change (an undo puts it back)
     let mut undo = crate::undo::capture(&action, mail::listed_rows(ids), mail::list_generation(), deltas.clone(),
         ids.first().and_then(|i| mail::shared_account(i)), permanent, read_after);
     // which of them the list kept listed (a move takes them out of that set)
     if let Some(u) = undo.as_mut() { u.kept = mail::kept_among(ids); }
+    if let Some(u) = undo.as_mut() { u.text = undo_text(&action, ids, u.rows.len()); }
     let revert = mail::revert_for(ids, &action);
     let plan = mail::apply_local(ids, &action, folder, open, selection);
     Planned { plan, deltas, revert, undo }
+}
+
+/// The toast of `action` on `n` messages (of which `ids` are some): a move to another account's
+/// folder names that account's folder (its id may name another folder here). The whole
+/// selection's count when its groups are merged into one undo.
+pub fn undo_text(action: &str, ids: &[String], n: usize) -> String {
+    if let (Some(f), Some(first)) = (action.strip_prefix("move:"), ids.first().filter(|i| mail::foreign(i))) {
+        let name = crate::unified::row_boxes(first).and_then(|b| b.iter().find(|m| m["id"] == f).and_then(|m| m["name"].as_str().map(String::from)));
+        return crate::undo::move_toast(n, &name.unwrap_or_default());
+    }
+    crate::undo::toast_text(action, n)
 }
 
 /// A selection split by folder role (`mail::role_groups`) as the actions each group gets:
@@ -215,7 +230,10 @@ pub struct Picker {
     /// The messages it moves.
     pub ids: Vec<String>,
     /// The filter field's text: only the folders whose name has it show.
-    pub filter: String,
+    pub filter: mdshared_ui::textfield::TextField,
+    pub filter_input: mdshared_ui::textfield::FieldInput,
+    /// The account the folders are of (`reader_actions::write_source`; "" the account on screen).
+    pub source: String,
 }
 
 impl Picker {
@@ -242,7 +260,10 @@ impl Picker {
         }
         for p in kids.iter().filter_map(|k| k.0.as_ref()) { outline.expand(p); }
         if let Some(first) = outline.visible().first().map(|r| r.id.clone()) { outline.select(&first); }
-        Picker { outline, names, scroll: 0.0, ids, filter: String::new() }
+        let mut filter = mdshared_ui::textfield::TextField::new();
+        filter.set_undo(true);
+        let filter_input = super::textin::input("mdmail.field.move");
+        Picker { outline, names, scroll: 0.0, ids, filter, filter_input, source: String::new() }
     }
 
     /// The chosen folder: only one the filter shows (a hidden choice is no choice).
@@ -255,7 +276,7 @@ impl Picker {
     /// outline's own keys (which fold and unfold too).
     pub fn step(&mut self, key: mdshared_ui::outline::Key, page: usize) {
         use mdshared_ui::outline::Key as K;
-        if self.filter.trim().is_empty() { self.outline.key(key, page); return; }
+        if self.filter.text().trim().is_empty() { self.outline.key(key, page); return; }
         let shown = self.shown();
         if shown.is_empty() { return; }
         let at = self.outline.selected_index().and_then(|i| shown.iter().position(|s| *s == i));
@@ -282,7 +303,7 @@ impl Picker {
     /// The rows the list shows (indexes into `outline.visible()`): all of them, or those whose
     /// name has the filter (any case).
     pub fn shown(&self) -> Vec<usize> {
-        let f = self.filter.trim().to_lowercase();
+        let f = self.filter.text().trim().to_lowercase();
         self.outline.visible().iter().enumerate()
             .filter(|(_, r)| f.is_empty() || self.names.get(&r.id).is_some_and(|(n, _)| n.to_lowercase().contains(&f)))
             .map(|(i, _)| i).collect()
@@ -642,7 +663,7 @@ mod tests {
             ("trash".to_string(), "Trash".to_string(), 0, ""), ("archb".to_string(), "Old archive".to_string(), 0, ""),
         ];
         let mut p = Picker::new(&rows, "none", vec!["m".into()]);
-        p.filter = "arch".into();
+        p.filter.set_text("arch");
         p.refilter();
         assert_eq!(p.chosen().map(String::as_str), Some("arch"));
         p.step(Key::Down, 5);
@@ -653,7 +674,7 @@ mod tests {
         assert_eq!(p.chosen().map(String::as_str), Some("arch"));
         p.step(Key::End, 5);
         assert_eq!(p.chosen().map(String::as_str), Some("archb"));
-        p.filter = "zzz".into();
+        p.filter.set_text("zzz");
         p.refilter();
         assert_eq!(p.chosen(), None, "nothing matches: Enter has nothing to move to");
     }
