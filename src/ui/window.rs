@@ -1424,6 +1424,9 @@ impl Shell {
                 if self.rx.reader_fixture {
                     if let Some(m) = m.as_mut() { crate::tnef::demo_message(m); }
                 }
+                if let (Some(b), Some(m)) = (self.rx.demo_body.as_ref(), m.as_mut()) {
+                    for k in ["subject", "from", "to", "htmlBody", "textBody", "bodyValues", "attachments"] { m[k] = b[k].clone(); }
+                }
                 let thread = if crate::msgload::threading(&settings::snapshot()) { self.listed_thread(id) } else { vec![] };
                 let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
                 // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
@@ -1897,7 +1900,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
-            modal: self.ai.open || self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
+            modal: self.ai.open || self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -4078,6 +4081,8 @@ impl App for Shell {
     fn message(&mut self, cx: &mut Cx<'_, Msg>, m: Msg) {
         match m {
             Msg::Automation(line, reply) => {
+                if !crate::automation::enabled() { return; }
+                if let Some(d) = self.rx.code.as_mut() { d.native_input = None; }
                 if let Some(answer) = self.automation(cx, &line, &reply) { let _ = reply.send(answer); }
             }
             Msg::Run(f) => f(self, cx),
@@ -4088,6 +4093,13 @@ impl App for Shell {
     }
 
     fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
+        if let Some(d) = self.rx.code.as_mut() {
+            // Stamp the original OS event before host focus reconciliation can dispatch other events.
+            use winit::event::WindowEvent;
+            d.native_input = matches!(event, WindowEvent::KeyboardInput { is_synthetic: false, .. }
+                | WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. })
+                .then(|| crate::ui::code_dialog::InputTime::native(cx.now()));
+        }
         if matches!(event, winit::event::WindowEvent::KeyboardInput { event, .. }
             if event.state == winit::event::ElementState::Released
                 && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter)) {
@@ -4181,7 +4193,7 @@ impl App for Shell {
             toast_page.h -= self.files_toast_offset();
             self.draw_toasts(p, cx.anim(), toast_page);
         }
-        self.draw_modals(cx, p);
+        self.draw_modals(cx, p, damage);
         self.draw_folder_rename(cx, p);
         self.draw_folder_ui(cx, p);
         self.draw_admin_dialog(cx, p);

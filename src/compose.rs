@@ -950,12 +950,17 @@ pub fn content_key(f: &Fields) -> u64 {
     h.finish()
 }
 
-/// The missing-attachments mark a saved draft keeps (`jmap::MISSING_HEADER`), if any.
+/// What a draft opened again says when its answered message's attachments were not copied in.
+pub const MISSING_AGAIN: &str = "the attachments of the message this answers were not copied into this account when it was written";
+
+/// The missing-attachments mark a saved draft keeps (`jmap::MISSING_HEADER`, "1"), as the reason
+/// the composer shows (`MISSING_AGAIN`); None when the draft has none.
 pub fn missing_mark(m: &Value) -> Option<String> {
     let direct = m[format!("header:{}:asText", crate::jmap::MISSING_HEADER)].as_str().map(String::from);
     direct.or_else(|| m["headers"].as_array()?.iter().find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(crate::jmap::MISSING_HEADER)))
-        .and_then(|h| h["value"].as_str()).map(|v| v.trim().to_string()))
-        .filter(|v| !v.is_empty())
+        .and_then(|h| h["value"].as_str()).map(String::from))
+        .filter(|v| !v.trim().is_empty())
+        .map(|_| MISSING_AGAIN.to_string())
 }
 
 /// Upload files to attach (picked or dropped): the attachments made, and the error that stopped

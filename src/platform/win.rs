@@ -114,6 +114,23 @@ pub fn allow_foreground(pid: u32) {
     if pid != 0 { unsafe { let _ = AllowSetForegroundWindow(pid); } }
 }
 
+/// WebView2 policy keys that hold settings: (root, how many values and subkeys) for HKCU and HKLM
+/// `Software\Policies\Microsoft\Edge\WebView2` (a policy can add browser switches, such as a
+/// debugging port, to every WebView2 of the user). Nothing of their values is read.
+pub fn webview2_policy_overrides() -> Vec<(&'static str, u32)> {
+    let path = wide("Software\\Policies\\Microsoft\\Edge\\WebView2");
+    let mut out = Vec::new();
+    for (name, root) in [("HKCU", HKEY_CURRENT_USER), ("HKLM", HKEY_LOCAL_MACHINE)] {
+        let mut key = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(path.as_ptr()), None, KEY_READ, &mut key) }.is_err() { continue; }
+        let (mut subkeys, mut values) = (0u32, 0u32);
+        let ok = unsafe { RegQueryInfoKeyW(key, None, None, None, Some(&mut subkeys), None, None, Some(&mut values), None, None, None, None) }.is_ok();
+        unsafe { let _ = RegCloseKey(key); }
+        if ok && subkeys + values > 0 { out.push((name, subkeys + values)); }
+    }
+    out
+}
+
 /// A background (automation) window can't be activated: WS_EX_NOACTIVATE, so a click in it, the
 /// HTML view taking the keyboard (WebView2 moves focus into its own child window) or anything
 /// else that would activate the top-level window leaves the foreground where it is.

@@ -29,6 +29,7 @@ mod composer_dialog;
 mod composer_spell;
 pub(crate) mod composer_writing;
 mod confirm;
+pub mod code_dialog;
 pub mod contacts_page;
 pub mod files_page;
 pub mod calendar_page;

@@ -1,0 +1,10 @@
+mock = "mail-reader-attachments"
+theme = "dark"
+steps = ["settings tab accessibility", "settings set contrast 1", 'settings rows ?? select contrast More Contrast', "settings close", "open 0", "sleep 0.8"]
+
+[[probe]]
+id = "attachments.page"
+kind = "present"
+rect = [697, 90, 1260, 750]
+token = "--page"
+min = 5000
