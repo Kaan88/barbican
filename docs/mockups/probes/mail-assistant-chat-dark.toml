@@ -5,7 +5,8 @@ demo = "mockups"
 steps = [
   "assistant open", "assistant send Open the address book.", "folder a0-sent",
   "sleep 1.0", "assistant state ?? \"navigation_links\":1",
-  "assistant send Open the address book.", "key Ctrl+2", "sleep 1.0", "key Ctrl+1",
+  "assistant send Open the address book.", "key F6", "key Ctrl+2", "assistant state ?? \"open\":false",
+  "sleep 1.0", "key Ctrl+1",
   "assistant open", "sleep 0.3", "assistant state ?? \"navigation_links\":2", "click 1207 63",
   "assistant state ?? \"rows\":0", "key Ctrl+Shift+Y", "assistant state ?? \"open\":false", "folder a0-inbox",
   "open 0", "sleep 0.5", "tool more", "menu-pick AI assistant", "sleep 0.2", "assistant state ?? \"width\":380.0",
