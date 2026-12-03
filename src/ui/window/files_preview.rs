@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::files_view::{self as model, Kind, Shown};
-use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
+use crate::ui::webview::{self, FileFailure, LinkAct, MailWeb, Place, WebEvent};
 use mdshared_ui::controls::button;
 use mdshared_ui::gfx::Wrap;
 
@@ -55,11 +55,15 @@ impl FilePreview {
 
     fn image(&self) -> bool { matches!(self.shown, Some(Shown::Image(_))) }
 
+    pub(super) fn gallery_height(&self) -> f32 {
+        if self.image() && self.order.len() > 1 { 84.0 } else { 0.0 }
+    }
+
     fn wheel(&mut self, by: f32) {
         self.scroll = (self.scroll + by).clamp(0.0, self.scroll_limit);
     }
 
-    fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), page: &mut Page, toast: bool) {
+    fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), page: &mut Page, notice_height: f32) {
         self.hits.clear();
         let pal = &mdshared_ui::theme::DARK;
         let r = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
@@ -90,10 +94,10 @@ impl FilePreview {
             self.button(p, id, Rect::new(right, head.y + 12.0, w, 32.0), label, icon, pointer);
             right -= 6.0;
         }
-        let strip_h = if self.image() && self.order.len() > 1 { 84.0 } else { 0.0 };
+        let strip_h = self.gallery_height();
         let details = if self.details { stage.w.min(280.0) } else { 0.0 };
         let mut body = Rect::new(stage.x + 64.0, stage.y + 14.0, (stage.w - details - 128.0).max(1.0), (stage.h - strip_h - 28.0).max(1.0));
-        if self.use_web && toast { body.h = (r.bottom() - FILES_STATUS_INSET - 8.0 - body.y).clamp(0.0, body.h); }
+        if self.use_web { body.h = (r.bottom() - notice_height - body.y).clamp(0.0, body.h); }
         if self.image() && body.w > 820.0 {
             body = Rect::new(body.cx() - 410.0, body.y, 820.0, body.h);
         }
@@ -230,7 +234,6 @@ impl Shell {
         });
         if !order.iter().any(|id| id == key) { order.push(key.into()); }
         self.files_close_preview(cx);
-        self.status.clear();
         files::note_recent(key);
         self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
         let seq = self.files.preview_seq;
@@ -275,23 +278,48 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    fn files_create_web(&mut self, cx: &mut Cx<'_, Msg>) -> Result<(), String> {
+        self.files.preview_web = Some(MailWeb::create_file(cx)?);
+        self.files.preview_web_starts += 1;
+        Ok(())
+    }
+
+    fn files_discard_web(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(web) = self.files.preview_web.take() { web.forget(cx); }
+        self.files.preview_web_place = Place::Hidden;
+        cx.cancel_timer(FILES_CLEAR_TIMER);
+    }
+
     fn files_preview_landed(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, shown: Shown) {
-        let Some(preview) = self.files.preview.as_mut().filter(|p| p.seq == seq && self.view == RailItem::Files) else { return };
-        if matches!(shown, Shown::Doc { .. } | Shown::Pdf(_)) {
-            if self.files.preview_web.is_none() {
-                match MailWeb::create_file(cx) {
-                    Ok(web) => {
-                        self.files.preview_web = Some(web);
-                        self.files.preview_web_starts += 1;
-                    }
-                    Err(error) => preview.web_error = Some(error),
-                }
+        if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| p.seq != seq) { return; }
+        let wants_web = matches!(shown, Shown::Doc { .. } | Shown::Pdf(_));
+        let mut error = None;
+        if wants_web {
+            if self.files.preview_web.as_ref().and_then(MailWeb::file_failure).is_some() {
+                self.files_discard_web(cx);
             }
-            preview.use_web = self.files.preview_web.is_some();
-            preview.start_web = preview.use_web;
+            if self.files.preview_web.is_none() { error = self.files_create_web(cx).err(); }
         }
-        preview.shown = Some(shown);
+        if let Some(preview) = self.files.preview.as_mut() {
+            preview.use_web = wants_web && error.is_none();
+            preview.start_web = preview.use_web;
+            preview.web_error = error;
+            preview.shown = Some(shown);
+        }
         cx.request_redraw_all();
+    }
+
+    fn files_clear_web(&mut self, cx: &mut Cx<'_, Msg>) {
+        let deadline = cx.now() + std::time::Duration::from_secs(2);
+        if self.files.preview_web.as_mut().is_some_and(|web| web.clear_file(deadline)) {
+            cx.timer_at(FILES_CLEAR_TIMER, deadline);
+        }
+    }
+
+    pub(in crate::ui::window) fn files_clear_timeout(&self, cx: &mut Cx<'_, Msg>) {
+        if self.files.preview_web.as_ref().is_some_and(|web| web.expire_file_clear(cx.now())) {
+            cx.request_redraw_all();
+        }
     }
 
     fn files_start_web(&mut self, cx: &mut Cx<'_, Msg>, seq: u64) {
@@ -316,6 +344,8 @@ impl Shell {
     pub(crate) fn files_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, event: WebEvent) {
         if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag) { return; }
         match event {
+            WebEvent::Key { name, mods, repeat: false }
+                if webview::preview_undo_key(&name, mods) && self.preview_undo_is_latest(self.files_undo_at()) => { self.undo_last(cx); }
             WebEvent::Shell => if let Some(web) = self.files.preview_web.as_mut() { web.shell_loaded(); },
             WebEvent::Ready(seq) => if let Some(web) = self.files.preview_web.as_mut() { web.reveal(seq, false); },
             WebEvent::Key { name: KeyName::Escape, repeat: false, .. } => self.files_close_preview(cx),
@@ -352,7 +382,7 @@ impl Shell {
                 }
             }
             WebEvent::FileNavigationFailed(error) => {
-                if let Some(web) = self.files.preview_web.as_mut() { web.clear_file(); }
+                self.files_clear_web(cx);
                 if let Some(preview) = self.files.preview.as_mut() { preview.use_web = false; preview.web_error = Some(error); }
             }
             _ => {}
@@ -361,7 +391,7 @@ impl Shell {
     }
 
     pub(super) fn files_close_preview(&mut self, cx: &mut Cx<'_, Msg>) {
-        if let Some(web) = self.files.preview_web.as_mut() { web.focus(false); web.clear_file(); }
+        self.files_clear_web(cx);
         if let Some(preview) = self.files.preview.take() {
             if let Some((_, _, reply)) = preview.shot { let _ = reply.send("error Files preview closed before capture".into()); }
             self.focus.focus(Fid::Files);
@@ -419,6 +449,28 @@ impl Shell {
             self.files_close_preview(cx);
             return;
         }
+        if let Some(failure) = self.files.preview_web.as_ref().and_then(MailWeb::file_failure) {
+            self.files_discard_web(cx);
+            // A different file is still waiting for the previous view to clear. Its bytes
+            // have not been handed to WebView2 yet, so it can start in a fresh child.
+            let waiting = self.files.preview.as_ref().is_some_and(|p| p.start_web);
+            let error = if failure == FileFailure::Clear && waiting {
+                self.files_create_web(cx).err()
+            } else {
+                Some("WebView2 stopped while displaying this preview.".to_string())
+            };
+            if let Some(preview) = self.files.preview.as_mut().filter(|p| p.use_web) {
+                preview.navigation_posted = false;
+                if let Some(error) = error {
+                    preview.use_web = false;
+                    preview.start_web = false;
+                    if let Some((_, _, reply)) = preview.shot.take() {
+                        let _ = reply.send(format!("error could not capture Files preview: {error}"));
+                    }
+                    preview.web_error = Some(error);
+                }
+            }
+        }
         if let Some(preview) = &self.files.preview {
             let covered = self.files_preview_covered(preview.slot);
             self.files_capture_cover(cx, covered);
@@ -438,7 +490,7 @@ impl Shell {
         let covered = self.files_preview_covered(slot);
         if covered { self.files_capture_cover(cx, true); }
         if let Some(web) = &self.files.preview_web {
-            let use_web = self.files.preview.as_ref().is_some_and(|p| p.use_web);
+            let use_web = web.file_clear_ready() && self.files.preview.as_ref().is_some_and(|p| p.use_web);
             let mut place = webview::placement(slot, use_web, covered);
             // coming on screen: this frame's pixels under it first (`MailWeb::prime_show`), or the
             // Files list behind shows through the preview until WebView2 has drawn (v32-flicker).
@@ -522,10 +574,11 @@ impl Shell {
         }
     }
 
-    pub(super) fn draw_files_preview(&mut self, p: &mut Painter, f: &Frame) {
-        let toast = !self.status.is_empty() || self.files_can_undo();
+    pub(super) fn draw_files_preview(&mut self, p: &mut Painter, f: &Frame, toast_height: f32) {
+        let notice_height = if toast_height > 0.0 { self.files_toast_offset() + toast_height }
+            else if self.files_can_undo() { FILES_STATUS_INSET + 8.0 } else { 0.0 };
         if let (Some(preview), Some(page)) = (self.files.preview.as_mut(), self.files.page.as_mut()) {
-            preview.draw(p, f, self.pointer, page, toast);
+            preview.draw(p, f, self.pointer, page, notice_height);
         }
     }
 
@@ -535,8 +588,8 @@ impl Shell {
         }
         if let Some(key) = name.strip_prefix("key ").filter(|_| self.demo && crate::automation::enabled()) {
             let Some(p) = self.files.preview.as_ref().filter(|p| p.use_web && !p.start_web) else { return "error preview unavailable".into(); };
-            let vk = match key { "escape" => 0x1B, "left" => 0x25, "right" => 0x27, "f5" => 0x74, "f12" => 0x7B, "ctrl-p" => 0x50, "ctrl-s" => 0x53, _ => return "error unknown key".into() };
-            let Some((name, mods)) = webview::file_accel_key(vk, key.starts_with("ctrl-"), false, false) else { return "error key not handled".into() };
+            let vk = match key { "escape" => 0x1B, "left" => 0x25, "right" => 0x27, "f5" => 0x74, "f12" => 0x7B, "ctrl-p" => 0x50, "ctrl-s" => 0x53, "ctrl-z" => 0x5A, _ => return "error unknown key".into() };
+            let Some((name, mods)) = webview::file_accel_key(vk, key.starts_with("ctrl-"), false, false, self.preview_undo_is_latest(self.files_undo_at())) else { return "error key not handled".into() };
             self.files_web_event(cx, webview::file_tag(p.seq), WebEvent::Key { name, mods, repeat: false });
             return "ok".into();
         }
@@ -583,7 +636,6 @@ impl Shell {
         if !meta.is_file() || meta.len() > model::MAX_IMAGE_BYTES { return "error invalid fixture size".into(); }
         let Ok(kind) = model::preview_start(&label, mime, meta.len()) else { return "error unsupported fixture".into(); };
         self.files_close_preview(cx);
-        self.status.clear();
         self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
         let seq = self.files.preview_seq;
         self.files.preview = Some(FilePreview {
@@ -618,6 +670,13 @@ impl Shell {
     }
 
     pub(super) fn files_preview_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.files.preview.is_some() && matches!(event, Event::Key(k) if !k.repeat
+            && k.name.as_ref().is_some_and(|name| webview::preview_undo_key(name, k.mods)))
+            && self.preview_undo_is_latest(self.files_undo_at())
+        {
+            self.undo_last(cx);
+            return true;
+        }
         let Some(preview) = self.files.preview.as_mut() else { return false };
         let action = match event {
             Event::Press { x, y, button: Button::Left, .. } => { preview.pressed = preview.at(*x, *y); None }

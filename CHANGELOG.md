@@ -8,6 +8,11 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 ## Unreleased
 
 - Copy code now shows the code first: the button opens a preview of exactly what will be copied, every character of the block, text the message hides included, with tabs, spaces at line ends, long blank runs and invisible characters (zero-width, direction controls, soft hyphens, odd spaces) marked and a warning when there are any. Copy (Enter) puts exactly that text on the clipboard and says how many lines; Cancel (Escape) copies nothing. Every code block gets a working Copy code again, wide and scrolling ones included: mdmail no longer inspects the message's styles. Wide characters such as emoji can no longer push the end of a line out of reach, stacked accents can't draw over other lines, and a double click or a held key can't answer the preview the moment it opens. Drafts keep only a "1" for the attachments question; mdmail notes WebView2 policies in its start log.
+
+- Conversation Undo preserves folders added after Delete or Spam. Files previews recover from a stalled WebView, and restored drafts are protected before their saves start.
+
+- Keep opened drafts safe during cleanup, track composer quotes after keyboard edits, respect conversation rights and later moves when undoing mail, retain calendar dropdown focus, show Undo in Files previews, and retry pending notification acknowledgements after restart.
+
 - Switching between light and dark with a message open no longer flashes it: the message cross-fades from the old colours to the new ones (it showed the new colours for a frame, then the old ones fading back), and a message in a conversation fades over its old colours instead of going blank first.
 
 - Automatic assistant actions still ask before saving a memory note, adding a mail filter, moving mail through raw JMAP, or moving, reassigning or deleting a folder through raw JMAP.

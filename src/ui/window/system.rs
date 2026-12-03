@@ -516,6 +516,7 @@ impl Shell {
     /// notices it has not shown.
     pub(super) fn start_runners(&mut self, cx: &mut Cx<'_, Msg>) {
         let Session::Live { client, .. } = &self.session else { return };
+        notices::flush_acknowledgements(client);
         self.reminders = reminders::Runner::start(client);
         self.fetch_reminders(cx, false);
         self.pull_notices();
@@ -791,7 +792,9 @@ impl Shell {
             if since.elapsed() < NOTICE_SHOWS { return; }
             let shown = self.status == *text;
             if shown { self.status.clear(); cx.request_redraw_all(); }
-            if let Some((item, _, _)) = self.desk.notice.take().filter(|_| shown) { notices::shown(item); }
+            if let Some((item, _, _)) = self.desk.notice.take().filter(|_| shown) {
+                if let Err(error) = notices::shown(item) { self.status = format!("Could not save notifications: {error}"); }
+            }
         }
         // the line is free when it is empty, or has said the same thing for a while
         if self.desk.status_seen.as_ref().is_none_or(|(s, _)| *s != self.status) {

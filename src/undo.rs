@@ -127,6 +127,10 @@ impl Stack {
         }).map(|(s, _, e)| (*s, e)).collect()
     }
 
+    pub fn recorded_at(&self, seq: u64) -> Option<Instant> {
+        self.items.iter().find(|(s, ..)| *s == seq).map(|(_, at, _)| *at)
+    }
+
     /// Entry `seq`, left on the stack.
     pub fn get(&self, seq: u64) -> Option<&Entry> { self.items.iter().find(|(s, ..)| *s == seq).map(|x| &x.2) }
 

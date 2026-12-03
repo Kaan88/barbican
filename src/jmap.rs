@@ -1,12 +1,13 @@
 use base64::Engine;
 use serde_json::{json, Value};
 use serde_json::Map;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const RETIRED_DRAFT_TTL: Duration = Duration::from_secs(3 * 60);
 type RetiredDrafts = HashMap<String, HashMap<String, Instant>>;
+pub(crate) type ProtectedDrafts = std::sync::Mutex<HashSet<String>>;
 
 pub struct Client {
     http: reqwest::blocking::Client,
@@ -1762,14 +1763,16 @@ impl Client {
     /// Remove a draft copy the editor no longer needs. A server may return a per-ID
     /// failure even when Email/set itself succeeds. Keep those IDs for the next save.
     fn retire_draft(&self, id: &str) {
-        if !self.try_retire_draft(id) { self.defer_retirement(id, Instant::now()); }
+        if !self.try_retire_draft(id, || false) { self.defer_retirement(id, Instant::now()); }
     }
 
-    fn try_retire_draft(&self, id: &str) -> bool {
+    fn try_retire_draft(&self, id: &str, protected: impl Fn() -> bool) -> bool {
+        if protected() { return false; }
         (|| -> R<bool> {
             let found = self.get_all("Email/get", &self.account, &[json!(id)], Some(&json!(["keywords"])))?;
             // A client can send or remove a queued duplicate before we retry it.
             if !found.first().is_some_and(|m| m["keywords"]["$draft"] == true) { return Ok(true); }
+            if protected() { return Ok(false); }
             let r = self.call(json!([["Email/set", {"accountId": self.account, "destroy": [id]}, "d"]]))?;
             let res = &r[0][1];
             Ok(res["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|v| v == id))
@@ -1777,7 +1780,7 @@ impl Client {
         })().unwrap_or(false)
     }
 
-    fn defer_retirement(&self, id: &str, queued: Instant) {
+    pub(crate) fn defer_retirement(&self, id: &str, queued: Instant) {
         let mut drafts = self.retired_drafts.lock().unwrap_or_else(|e| e.into_inner());
         let pending = drafts.entry(self.account.clone()).or_default();
         pending.retain(|_, at| at.elapsed() < RETIRED_DRAFT_TTL);
@@ -1787,17 +1790,19 @@ impl Client {
         }
     }
 
-    fn retry_retired_drafts(&self, current: &str, replacing: Option<&str>, protected: &[String]) {
+    fn retry_retired_drafts(&self, current: &str, replacing: Option<&str>, protected: &ProtectedDrafts) {
         let pending = self.retired_drafts.lock().unwrap_or_else(|e| e.into_inner())
             .remove(&self.account).unwrap_or_default();
         for (id, at) in pending {
             if at.elapsed() >= RETIRED_DRAFT_TTL || id == current || Some(id.as_str()) == replacing { continue; }
-            if protected.contains(&id) || !self.try_retire_draft(&id) { self.defer_retirement(&id, at); }
+            if !self.try_retire_draft(&id, || protected.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)) {
+                self.defer_retirement(&id, at);
+            }
         }
     }
 
     /// Save or replace a draft. Keep open and parked draft IDs out of background cleanup.
-    pub fn save_draft(&self, o: &Outgoing, replace: Option<&str>, protected: &[String]) -> R<String> {
+    pub fn save_draft(&self, o: &Outgoing, replace: Option<&str>, protected: &ProtectedDrafts) -> R<String> {
         let ident = self.pick_identity_for(&o.from, o.from_override.as_ref().map(|f| f.1.as_str()), o.identity_id.as_deref())?;
         let roles = self.role_ids()?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
@@ -2888,12 +2893,26 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
         let queued = Instant::now() - RETIRED_DRAFT_TTL;
         client.retired_drafts.lock().unwrap().get_mut("a").unwrap().insert("expired".into(), queued);
-        client.retry_retired_drafts("new", Some("open"), &["retired".into()]);
+        client.retry_retired_drafts("new", Some("open"), &ProtectedDrafts::new(HashSet::from(["retired".into()])));
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
-        client.retry_retired_drafts("new", Some("open"), &[]);
+        client.retry_retired_drafts("new", Some("open"), &ProtectedDrafts::default());
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
-        client.retry_retired_drafts("newer", None, &[]);
+        client.retry_retired_drafts("newer", None, &ProtectedDrafts::default());
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_draft_opened_during_the_retry_read_is_not_destroyed() {
+        let protected = Arc::new(ProtectedDrafts::default());
+        let opened = protected.clone();
+        let c = Client::fake("http://example.test", "a", &[], move |calls| {
+            assert_eq!(calls[0][0], "Email/get", "the newly protected draft must survive");
+            opened.lock().unwrap().insert("opened".into());
+            Ok(vec![json!(["Email/get", {"list": [{"keywords": {"$draft": true}}]}, "g0"])])
+        });
+        c.defer_retirement("opened", Instant::now());
+        c.retry_retired_drafts("new", None, &protected);
+        assert!(c.retired_drafts.lock().unwrap()["a"].contains_key("opened"));
     }
 
     #[test]
@@ -2980,7 +2999,7 @@ mod tests {
         });
         let o = Outgoing { from: "ann@example.test".into(), to: "bob@example.test".into(), subject: "Re: plan".into(), text: "Here.".into(),
             missing_attachments: Some("plan.pdf: no\r\nanswer".into()), ..Default::default() };
-        assert_eq!(c.save_draft(&o, None, &[]).unwrap(), "D1");
+        assert_eq!(c.save_draft(&o, None, &Default::default()).unwrap(), "D1");
         let calls = seen.lock().unwrap().clone();
         let set = calls.iter().find(|x| x[0] == "Email/set").expect("the draft written");
         let email = &set[1]["create"]["d"];
