@@ -117,6 +117,9 @@ pub struct Rx {
     pub covered: bool,
     /// A popup was open in the last frame.
     pub open_last: bool,
+    /// The pages' shows when they were parked (`Shell::page_shows`): one shown again while
+    /// parked has a stale still, so the pages come back rather than linger under it.
+    pub parked_shows: u64,
     /// How the last still was made.
     pub capture: String,
     pub preview: Option<(u64, Purpose)>,
@@ -275,10 +278,14 @@ impl Shell {
         // under their stills until it has, and for the frame it closed in, so the fade is of the
         // still and not cut where a page comes back over it, and the last frame copied under the
         // pages before they return shows them, not the menu (v32-flicker)
-        let lingering = !open && self.rx.covered && (self.rx.open_last || self.popup_fading());
+        // A page shown again while parked (a theme change, remote content let in) has a stale
+        // still: no lingering then, so a popup that opens next captures the page afresh
+        let lingering = !open && self.rx.covered && (self.rx.open_last || self.popup_fading())
+            && self.page_shows() == self.rx.parked_shows;
         self.rx.open_last = open;
         let covered = open || lingering;
         let shown = self.rx.place == Some(Place::Shown);
+        if covered && !self.rx.covered { self.rx.parked_shows = self.page_shows(); }
         if covered && !self.rx.covered && shown && self.reader.html {
             let img = self.web.as_ref().and_then(|w| w.capture(cx));
             match img {

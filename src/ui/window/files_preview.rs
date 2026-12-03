@@ -433,16 +433,21 @@ impl Shell {
             && self.files.preview.as_ref().is_some_and(|p| p.slot.x < r.right() && r.x < p.slot.right() && p.slot.y < r.bottom() && r.y < p.slot.bottom())
     }
 
-    pub(in crate::ui::window) fn files_place_preview(&mut self, cx: &mut Cx<'_, Msg>, bmp: &mdshared_text::Bitmap) {
+    pub(in crate::ui::window) fn files_place_preview(&mut self, cx: &mut Cx<'_, Msg>, bmp: &mdshared_text::Bitmap, damage: Rect) {
         let slot = self.files.preview.as_ref().map_or(Rect::default(), |p| p.slot);
         let covered = self.files_preview_covered(slot);
         if covered { self.files_capture_cover(cx, true); }
         if let Some(web) = &self.files.preview_web {
             let use_web = self.files.preview.as_ref().is_some_and(|p| p.use_web);
-            let place = webview::placement(slot, use_web, covered);
+            let mut place = webview::placement(slot, use_web, covered);
             // coming on screen: this frame's pixels under it first (`MailWeb::prime_show`), or the
-            // Files list behind shows through the preview until WebView2 has drawn (v32-flicker)
-            if place == Place::Shown && self.files.preview_web_place != Place::Shown { web.prime_show(slot, cx.scale(), bmp); }
+            // Files list behind shows through the preview until WebView2 has drawn (v32-flicker).
+            // Only from a draw call that drew the whole slot (the frame may come in pieces): else
+            // the view waits where it was for a frame that draws the slot
+            if place == Place::Shown && self.files.preview_web_place != Place::Shown {
+                let whole = damage.x <= slot.x + 0.5 && damage.y <= slot.y + 0.5 && damage.right() >= slot.right() - 0.5 && damage.bottom() >= slot.bottom() - 0.5;
+                if whole { web.prime_show(slot, cx.scale(), bmp); } else { place = self.files.preview_web_place; cx.request_redraw(slot); }
+            }
             if place != Place::Shown && self.files.preview_web_place == Place::Shown {
                 web.focus(false);
             }
