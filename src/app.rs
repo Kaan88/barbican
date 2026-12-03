@@ -663,11 +663,7 @@ pub fn chat_turn(conf: &ai::Config, c: &jmap::Client, history: &Mutex<Vec<agent:
 /// The account the settings pages describe.
 pub fn account_info(st: &Shared) -> settings::Account {
     let c = st.lock().unwrap().clone();
-    settings::Account {
-        email: c.as_ref().map(|c| c.username.clone()).unwrap_or_default(),
-        server: c.as_ref().map(|c| c.base.clone()).unwrap_or_default(),
-        auth: c.as_ref().map(|c| if c.tokens().is_some() { "OAuth / single sign-on" } else { "Password" }.to_string()).unwrap_or_default(),
-    }
+    settings::Account::from_client(c.as_deref())
 }
 
 /// A settings page as shown: its tabs, title and rows. `query` non-empty: search results across

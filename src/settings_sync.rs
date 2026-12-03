@@ -59,7 +59,7 @@ const DENY: &[&str] = &[
     DISABLED_KEY, "proInterface", "doNotDisturb",
     "vacationCalendarBlocks", "pinnedFolders", "subAddressTags", "replyDockShare", "explicitSettings", "debugMode",
     // the calendar's view (Bulwark keeps viewMode in the device's calendar-storage)
-    "calendarViewMode",
+    "calendarViewMode", "protocolOpenMode",
     // sends data somewhere, or tells senders something
     "pushRelayUrl", "phishingReportAddress", "readReceiptResponse", "requestReadReceiptDefault", "proofreading",
     // loads remote content
@@ -96,6 +96,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("showAdvancedSettings", "bool"), ("showAccountDot", "bool"),
     ("calendarNarrowWeekAllDays", "bool"), ("vacationBlockCalendar", "bool"), ("spellCheck", "bool"),
     ("birthdayCalendarColor", "text"),
+    ("defaultReplyMode", "oneof"), ("hideAccountSwitcher", "bool"),
     // Settings > Appearance > Colour and Shape (src/ui/metrics.rs, window.rs)
     ("accent", "oneof"), ("accentCustom", "text"), ("cornerRadius", "oneof"), ("menuShadow", "oneof"),
     ("emailKeywords", "arr"), ("sharedCalendarColors", "obj"), ("folderIcons", "obj"), ("folderCountModes", "obj"),

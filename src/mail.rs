@@ -155,6 +155,30 @@ pub(crate) fn role_icon(role: &str) -> &'static str {
     }
 }
 
+/// Another account's folders (the source of unified rows) in tree order for the Move picker:
+/// (id, name, depth, icon code), role folders named as the sidebar names them.
+pub fn source_folder_rows(list: &[Value]) -> Vec<(String, String, i32, &'static str)> {
+    let mut children: HashMap<String, Vec<&Value>> = HashMap::new();
+    for m in list { children.entry(m["parentId"].as_str().unwrap_or("").to_string()).or_default().push(m); }
+    for v in children.values_mut() { v.sort_by_key(|m| crate::folders::sibling_key(m, false)); }
+    fn walk(p: &str, d: i32, ch: &HashMap<String, Vec<&Value>>, out: &mut Vec<(String, String, i32, &'static str)>) {
+        let Some(kids) = ch.get(p) else { return };
+        for m in kids {
+            let (id, role) = (m["id"].as_str().unwrap_or(""), m["role"].as_str().unwrap_or(""));
+            if id.is_empty() || out.iter().any(|r| r.0 == id) { continue; }
+            let name = match role {
+                "inbox" => "Inbox", "sent" => "Sent", "trash" => "Trash", "junk" => "Spam",
+                "drafts" => "Drafts", "archive" => "Archive", _ => m["name"].as_str().unwrap_or(""),
+            };
+            out.push((id.to_string(), name.to_string(), d, role_icon(role)));
+            walk(id, d + 1, ch, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk("", 0, &children, &mut out);
+    out
+}
+
 fn role_color(role: &str) -> Color {
     rgb(crate::a11y::color(match role {
         "inbox" => 0x818cf8, "drafts" => 0xa78bfa, "sent" => 0x34d399, "archive" => 0xf59e0b,
@@ -610,19 +634,8 @@ pub fn from_addresses(m: &Value) -> Vec<String> {
         .filter_map(|f| f["email"].as_str().map(String::from)).collect()
 }
 
-fn message_mailbox_role(row: &str, mailbox: &str) -> String {
-    if crate::shared_mail::is_shared(row) {
-        return mailbox_role(&crate::unified::same_source(row, mailbox));
-    }
-    if owner(row).is_some_and(|o| o != crate::unified::active_user()) { return String::new(); }
-    mailbox_role(mailbox)
-}
-
 pub fn in_junk(m: &Value) -> bool {
-    m["keywords"]["$junk"] == true || m["mailboxIds"].as_object().is_some_and(|ids| {
-        let row = m["id"].as_str().unwrap_or("");
-        ids.iter().any(|(id, present)| *present == true && message_mailbox_role(row, id) == "junk")
-    })
+    m["keywords"]["$junk"] == true || message_roles(m["id"].as_str().unwrap_or(""), m).iter().any(|role| role == "junk")
 }
 
 /// Metadata only. No list rebuild, preload or message load starts a picture download.
@@ -904,10 +917,11 @@ pub fn attachment_names(m: &Value, hide_inline: bool) -> Vec<String> {
 
 /// Bulwark density: extra-compact / compact / regular / comfortable, as a row height.
 pub fn row_height(p: &crate::settings::Settings) -> f32 {
-    match p.str("density", "regular").as_str() {
+    let height = match p.str("density", "regular").as_str() {
         // the kit's .mrow.dense/.xdense (one line, no gap), .mrow (76 + 2 gap), .relaxed (40 px avatar)
         "extra-compact" => 26.0, "compact" => 32.0, "comfortable" => 86.0, _ => 78.0,
-    }
+    };
+    height * crate::a11y::font_scale(&p.str("fontSize", "medium")).max(1.0)
 }
 
 /// Every row of the list, from one read of the settings. A preview cache entry for a message the
@@ -1081,8 +1095,6 @@ fn unified_text(filter: &Value) -> Option<String> {
 /// The sidebar's Starred view (not a mailbox: the flagged mail of every folder).
 pub const STARRED: &str = "__starred";
 
-/// Starred: flagged mail of every folder but Trash and Spam (as the global search,
-/// `gsearch::global_mail_filter`).
 #[cfg(test)]
 #[test]
 fn shared_junk_lookup_does_not_use_a_same_named_primary_id() {
@@ -1101,6 +1113,8 @@ fn shared_junk_lookup_does_not_use_a_same_named_primary_id() {
     shared_mail::clear();
 }
 
+/// Starred: flagged mail of every folder but Trash and Spam (as the global search,
+/// `gsearch::global_mail_filter`).
 fn starred_filter() -> Value {
     let skip: Vec<String> = ["trash", "junk"].iter().filter_map(|r| role_id(r)).collect();
     if skip.is_empty() { json!({"hasKeyword": "$flagged"}) }
@@ -1144,9 +1158,28 @@ pub fn acting_role(folder: &str, ids: &[String]) -> String {
 /// else the first other role among its mailboxes ("" for a folder of the user's own).
 pub fn message_role(id: &str) -> String {
     let Some(m) = email(id).or_else(|| conv_message(id)) else { return String::new() };
-    let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.iter()
-        .filter(|(_, member)| **member == true).map(|(k, _)| message_mailbox_role(id, k)).collect()).unwrap_or_default();
-    roles_role(&roles)
+    roles_role(&message_roles(id, &m))
+}
+
+/// The roles of the folders message `m` (list row `id`) is in, read in its own account: the
+/// active account's folders for its own rows, the source's for a unified row of another login or
+/// a shared account (unknown there: none, so nothing is taken for Trash or Spam).
+pub fn message_roles(id: &str, m: &Value) -> Vec<String> {
+    if foreign(id) {
+        return crate::unified::row_boxes(id).map(|b| crate::unified::roles_in(&b, m)).unwrap_or_default();
+    }
+    m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, member)| **member == true)
+        .map(|(id, _)| mailbox_role(id)).collect()).unwrap_or_default()
+}
+
+/// Whether list row `id` is a message of another account than the one on screen: a unified row of
+/// another login, or of a shared account. Its ids and folders are that account's; every write on
+/// it goes through that login, to that account.
+pub fn foreign(id: &str) -> bool {
+    match crate::unified::parse_row(id) {
+        None => false,
+        Some((user, shared, _)) => shared.is_some() || user != crate::unified::active_user(),
+    }
 }
 
 fn roles_role(roles: &[String]) -> String {
@@ -1196,6 +1229,27 @@ mod role_tests {
         assert_eq!(acting_role("mb-tr", &ids(&["c-in"])), "trash");
         // a card the conversation does not know acts as from a folder of the user's own (never destroyed)
         assert_eq!(acting_role(CONV, &ids(&["nope"])), "");
+        set_conv_messages(Vec::new());
+        BOXES.with(|b| b.borrow_mut().list.clear());
+    }
+
+    /// v31-xacct: another account's message (a unified row) acts from the role of its own
+    /// account's folder, never from the folder that has the same short id on screen.
+    #[test]
+    fn another_accounts_card_acts_from_its_own_accounts_folders() {
+        // on screen "x1" is the Inbox; in the other login's account "x1" is its Trash
+        BOXES.with(|b| b.borrow_mut().list = vec![json!({"id": "x1", "role": "inbox"}), json!({"id": "x2", "role": "trash"})]);
+        crate::unified::remember_boxes("xacct-role@example.test", vec![json!({"id": "x1", "role": "trash"}), json!({"id": "x2", "role": "inbox"})]);
+        let other = |id: &str| crate::unified::row_id("xacct-role@example.test", None, id);
+        set_conv_messages(vec![json!({"id": "r1", "mailboxIds": {"x1": true}}), json!({"id": "r2", "mailboxIds": {"x2": true}})]);
+        assert_eq!(acting_role(CONV, &[other("r1")]), "trash");
+        assert!(delete_destroys(&acting_role(CONV, &[other("r1")])));
+        assert_eq!(acting_role(CONV, &[other("r2")]), "inbox", "not destroyed: its own account has it in the Inbox");
+        // a source not read in this run: no role, so nothing counts as Trash
+        let unknown = crate::unified::row_id("xacct-unread@example.test", None, "r1");
+        assert_eq!(acting_role(CONV, &[unknown]), "");
+        // the account on screen's own messages keep its folders
+        assert_eq!(acting_role(CONV, &["r1".to_string()]), "inbox");
         set_conv_messages(Vec::new());
         BOXES.with(|b| b.borrow_mut().list.clear());
     }
@@ -2090,27 +2144,17 @@ pub fn apply_remote(c: &Client, p: &ApplyPlan) -> Result<(), String> {
     let ids = &p.ids;
     let check = |r: (usize, Vec<String>)| if r.1.is_empty() { Ok(()) } else { Err(r.1.join("; ")) };
     if let Some(acct) = &p.shared {
-        let scoped = c.scoped(acct);
-        if p.action == "delete" && p.permanent { return scoped.destroy(ids).map(|_| ()); }
-        if p.action == "delete" && p.read_after {
-            let trash = scoped.role_ids()?.remove("trash").ok_or("The shared account has no Trash folder.")?;
-            let patches = ids.iter().map(|id| (id.clone(), json!({"mailboxIds": {&trash: true}, "keywords/$seen": true}))).collect();
-            return check(scoped.update("Email/set", acct, patches)?);
-        }
-        if matches!(p.action.as_str(), "spam" | "notspam") { return scoped.mark_spam(ids, p.action == "spam"); }
-        if p.action == "pin" || p.action == "unpin" { return check(scoped.set_keyword(ids, "$pinned", p.action == "pin")?); }
-        return crate::unified::shared_apply(c, acct, ids, &p.action);
+        let action = match p.action.as_str() {
+            "delete" if p.permanent => "destroy",
+            "delete" if p.read_after => "trash-read",
+            action => action,
+        };
+        return crate::unified::shared_apply(c, acct, ids, action);
     }
     match p.action.as_str() {
         "delete" if p.permanent => c.destroy(ids).map(|_| ()),
-        "delete" => {
-            // Bulwark's deleteAction: trash | trash-read | permanent
-            match crate::settings::str_pref("deleteAction", "trash").as_str() {
-                "permanent" => c.destroy(ids).map(|_| ()),
-                "trash-and-read" => { check(c.set_keyword(ids, "$seen", true)?)?; check(c.move_to_role(ids, "trash")?) }
-                _ => check(c.move_to_role(ids, "trash")?),
-            }
-        }
+        "delete" if p.read_after => { check(c.set_keyword(ids, "$seen", true)?)?; check(c.move_to_role(ids, "trash")?) }
+        "delete" => check(c.move_to_role(ids, "trash")?),
         "archive" if !p.received.is_empty() => archive_dated(c, &p.received, &p.archive_mode),
         "archive" => check(c.move_to_role(ids, "archive")?),
         "spam" => c.mark_spam(ids, true),
@@ -2152,7 +2196,7 @@ fn shared_trash_and_read_is_one_write_and_a_permanent_plan_only_destroys() {
             "Email/set" if args["destroy"] == json!(["hard"]) => Ok(vec![json!(["Email/set", {"destroyed": ["hard"]}, "d"])]),
             "Email/set" => {
                 assert_eq!(args["update"], json!({"soft": {"mailboxIds": {"trash": true}, "keywords/$seen": true}}));
-                Ok(vec![json!(["Email/set", {"updated": {"soft": null}}, "u"])])
+                Ok(vec![json!(["Email/set", {"updated": {"soft": null}}, "s"])])
             }
             other => panic!("Unexpected method {other}"),
         }

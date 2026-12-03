@@ -132,7 +132,8 @@ pub(super) fn cards_of(open_id: &str, thread: &[Value]) -> (Vec<Card>, String) {
             draft: m["keywords"]["$draft"].as_bool() == Some(true),
             received: m["receivedAt"].as_str().unwrap_or("").to_string(),
             away: {
-                let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+                // in the card's own account (a unified row's folder ids are not the active one's)
+                let roles = mail::message_roles(&t.id, m);
                 !roles.is_empty() && roles.iter().all(|r| r == "trash" || r == "junk")
             },
             id: t.id, sender: t.sender, date: t.date, preview: t.preview, unread: t.unread && !t.current,
@@ -210,7 +211,7 @@ impl Shell {
         let (mut trash, mut junk) = (0usize, 0usize);
         let shown = thread.iter().filter(|m| {
             if m["id"] == real || m["id"] == open { return true; }
-            let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+            let roles = mail::message_roles(&crate::unified::same_source(open, m["id"].as_str().unwrap_or("")), m);
             let away = !roles.is_empty() && roles.iter().all(|r| r == "trash" || r == "junk");
             if away { if roles.iter().any(|r| r == "junk") { junk += 1; } else { trash += 1; } }
             !away
@@ -439,7 +440,7 @@ impl Shell {
         let id = id.to_string();
         let loaded = self.reader.guard.current() == Some(id.as_str()) || self.reader.cards.get(&id).is_some_and(|b| b.msg.is_some());
         match (loaded, self.card_message(&id)) {
-            (true, Some(m)) => self.compose_answer(cx, kind, &m),
+            (true, Some(m)) => self.compose_answer(cx, kind, &id, &m),
             _ => { self.rx.cards.then = Some((id.clone(), kind)); self.load_card(cx, &id); }
         }
     }
@@ -448,7 +449,7 @@ impl Shell {
     pub(super) fn quick_reply(&mut self, cx: &mut Cx<'_, Msg>) {
         match self.reader.conv.as_ref().and_then(|c| c.newest()) {
             Some(i) => self.card_answer(cx, Kind::ReplyAll, i),
-            None => self.reader_tool(cx, Tool::ReplyAll),
+            None => self.compose(cx, Kind::ReplyAll, false),
         }
     }
 
@@ -862,7 +863,7 @@ impl Shell {
                     if self.composer.is_none() && self.draft_is_ours(id) && crate::compose::composer_draft(&m) { self.compose_draft(cx, &m); }
                     else { self.status = "This draft opens from the Drafts folder.".into(); }
                 }
-                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) { self.compose_answer(cx, kind, &m); }
+                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) { self.compose_answer(cx, kind, id, &m); }
                 self.refresh_quick_who();
             }
             Err(e) => {
@@ -883,6 +884,7 @@ impl Shell {
     pub(crate) fn card_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, ev: WebEvent) {
         let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.tag == tag) else { return };
         match ev {
+            WebEvent::FileNavigationFailed(_) => {}
             WebEvent::Shell => { w.shell = true; w.web.shell_loaded(); }
             // the page fades in over the card's skeleton, as the open message's does (v29-list)
             WebEvent::Ready(n) => { let fade = cx.anim().animates(); w.web.reveal(n, fade); }
@@ -909,8 +911,8 @@ impl Shell {
             WebEvent::Body(hit) => {
                 if let Some(id) = w.owner.clone() { self.body_hit(cx, crate::ui::body_menu::BodyPage::Card(id), hit); }
             }
-            WebEvent::CopyCode(n, text) => {
-                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { self.copy_code_block(cx, &text); }
+            WebEvent::CopyCode(n, text, off, why) => {
+                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { self.copy_code_block(cx, &text, off, &why); }
             }
             // a key from the card's page goes the way the reader's page's keys go (its repeat flag
             // too); Shift+F10 then opens the menu in this card's page

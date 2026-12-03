@@ -60,22 +60,44 @@ impl Shell {
 
     /// Ctrl+Z / `z`: the newest action still undoable is undone. False: there was none.
     pub(super) fn undo_last(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
-        let send_live = self.undo.as_ref().is_some_and(|u| Instant::now() < u.until);
-        match self.undo_stack.pop(Instant::now(), send_live) {
-            Some((_, Entry::Send)) => {
-                let r = self.undo_send(cx);
-                // the draft being written could not be parked (`undo_send` keeps the send held):
-                // the send stays the newest thing Ctrl+Z reaches
-                if self.undo.as_ref().is_some_and(|u| Instant::now() < u.until) { self.undo_stack.push(Entry::Send, Instant::now()); }
-                r
-            }
-            Some((seq, Entry::Mail(u))) => { self.undo_mail(cx, seq, u); true }
+        let now = Instant::now();
+        let send_live = self.undo.as_ref().is_some_and(|u| now < u.until);
+        // refused moments ago: this Ctrl+Z goes past them (they stay, for their toast's Undo)
+        let skip: Vec<u64> = match self.rx.undo_skip.1 { Some(at) if now.saturating_duration_since(at) <= SKIP_AFTER => self.rx.undo_skip.0.clone(), _ => Vec::new() };
+        let pick = undo_pick(&self.undo_stack, now, send_live, &skip, |u| self.undo_refused(u));
+        match pick {
             None => false,
+            // a login of its rows not connected: refused before anything changes, and it stays
+            Some(Err((seq, why))) => {
+                // only what is still refused stays skipped (a login back meanwhile: in order again)
+                let mut skipped: Vec<u64> = skip.into_iter().filter(|s| matches!(self.undo_stack.get(*s), Some(Entry::Mail(u)) if self.undo_refused(u).is_some())).collect();
+                skipped.push(seq);
+                self.rx.undo_skip = (skipped, Some(now));
+                self.status = format!("{why} Press Ctrl+Z again to skip it; Undo on its toast still works.");
+                cx.request_redraw_all();
+                true
+            }
+            Some(Ok(seq)) => {
+                self.rx.undo_skip = (Vec::new(), None);
+                match self.undo_stack.take(seq) {
+                    Some(Entry::Send) => {
+                        let r = self.undo_send(cx);
+                        // the draft being written could not be parked (`undo_send` keeps the send
+                        // held): the send stays the newest thing Ctrl+Z reaches
+                        if self.undo.as_ref().is_some_and(|u| Instant::now() < u.until) { self.undo_stack.push(Entry::Send, Instant::now()); }
+                        r
+                    }
+                    Some(Entry::Mail(u)) => { self.undo_mail(cx, seq, u); true }
+                    None => false,
+                }
+            }
         }
     }
 
     /// A toast's Undo link: its own action, wherever it is on the stack.
     pub(super) fn undo_entry(&mut self, cx: &mut Cx<'_, Msg>, seq: u64) {
+        let refused = match self.undo_stack.get(seq) { Some(Entry::Mail(u)) => self.undo_refused(u), _ => None };
+        if let Some(why) = refused { self.status = why; cx.request_redraw_all(); return; }
         match self.undo_stack.take(seq) {
             Some(Entry::Mail(u)) => self.undo_mail(cx, seq, u),
             Some(Entry::Send) => { self.undo_send(cx); }
@@ -84,37 +106,65 @@ impl Shell {
         }
     }
 
-    /// Undoes mail action `u` (entry `seq`): locally at once, then on the server.
+    /// The undo of `u` can't be sent now: a login of its rows is not connected here (checked for
+    /// every account before anything changes, as an action is). The reason; None: it can go.
+    fn undo_refused(&self, u: &MailUndo) -> Option<String> {
+        if !matches!(self.session, Session::Live { .. }) { return None; }
+        undo_refusal(u, |g| {
+            let client = self.write_client(g)?;
+            if g.first().is_some_and(|id| crate::shared_mail::is_shared(id)) {
+                crate::shared_mail::account_writable(&client, &client.account)?;
+            }
+            Ok(())
+        }).or_else(|| {
+            if undo::moves(&u.action) { return None; }
+            undo::keyword_undo(u).into_iter().find_map(|(action, ids)| {
+                self.shared_action_error(&ids, &action, self.open.as_deref().unwrap_or(mail::CONV)).map(str::to_string)
+            })
+        })
+    }
+
+    /// Undoes mail action `u` (entry `seq`): locally at once, then on the server. "Action undone"
+    /// only when every account's part was sent; else the status says what was not.
     fn undo_mail(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, u: MailUndo) {
         self.hide_undo_mail_toast(seq);
         self.rx.last = format!("undo {} {}", u.action, u.ids().join(","));
-        if undo::moves(&u.action) {
-            self.undo_move(cx, &u);
+        let sent = if undo::moves(&u.action) {
+            self.undo_move(cx, &u)
         } else {
             // a mark or tag: the opposite one, through the usual path (counts, list, the write
             // in order); it is not an action of its own to undo
             let folder = self.open.clone().unwrap_or_default();
             let open = self.reader.guard.current().unwrap_or("").to_string();
+            let mut all = true;
             for (back, ids) in undo::keyword_undo(&u) {
-                let p = actions::run_resolved(&ids, &back, &folder, &open, &ids);
-                self.applied_quiet(cx, p, &ids, &open);
+                // account by account, each through the login and lane its action went through
+                for (_, ids) in super::reader_actions::by_source(&ids) {
+                    let p = actions::run_resolved(&ids, &back, &folder, &open, &ids);
+                    all &= self.applied_quiet(cx, p, &ids, &open);
+                }
             }
+            all
+        };
+        if sent {
+            self.status = if u.action == "phish" && !self.demo {
+                "Restoring message. The phishing report was already sent.".into()
+            } else { "Action undone".into() };
         }
-        self.status = if u.action == "phish" && !self.demo {
-            "Restoring message. The phishing report was already sent.".into()
-        } else { "Action undone".into() };
         cx.request_redraw_all();
     }
 
-    /// The mark that undoes a mark: done as any action, with no undo of its own.
-    fn applied_quiet(&mut self, cx: &mut Cx<'_, Msg>, mut p: actions::Planned, ids: &[String], open: &str) {
+    /// The mark that undoes a mark: done as any action, with no undo of its own. True: sent.
+    fn applied_quiet(&mut self, cx: &mut Cx<'_, Msg>, mut p: actions::Planned, ids: &[String], open: &str) -> bool {
         p.undo = None;
-        self.applied(cx, p, ids, open, None);
+        self.applied(cx, p, ids, open, None)
     }
 
     /// A move undone: the rows back in the list (when it is the one they left), the folder
-    /// counts back, and every message back in its folders on the server.
-    fn undo_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo) {
+    /// counts back, and every message back in its folders on the server, account by account
+    /// through the login and lane its action went through (`queue_restore`), never through the
+    /// account on screen. True when every account's part was sent.
+    fn undo_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo) -> bool {
         let phish = u.action == "phish";
         let listed: Vec<_> = u.rows.iter().filter(|(index, _)| *index != usize::MAX).cloned().collect();
         if mail::restore_rows(u.generation, &listed) {
@@ -127,65 +177,54 @@ impl Shell {
         if phish && self.demo {
             for id in u.ids() { self.demo_out.gone.remove(&id); }
             self.clear_phishing_mark(cx, &u.ids());
-            return;
+            return true;
         }
-        let Session::Live { client, .. } = &self.session else { return };
-        let c = client.clone();
-        // a message listed with no folder known is left where it is (an empty set is refused)
-        // the open account's messages go back only into folders still there (else the Inbox); a
-        // shared account's folders are not loaded here and are taken as they were
+        let Session::Live { client, user } = &self.session else { return true };
+        let (session, user) = (client.clone(), user.clone());
         let loaded: Vec<String> = mail::mailboxes().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
         let inbox = mail::role_folder("inbox");
-        let patches: Vec<(String, Value)> = u.rows.iter().filter_map(|(_, m)| {
-            let id = m["id"].as_str()?;
-            let p = if u.shared.is_some() { undo::restore_patch(m, &u.action, u.read_after) } else { undo::restore_patch_in(m, &u.action, u.read_after, &loaded, inbox.as_deref())? };
-            p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty()).then(|| (crate::unified::real_id(id).to_string(), p))
-        }).collect();
-        // nothing to send: the rows put back are not on the server either
-        if patches.is_empty() { mail::unkeep(&u.ids()); self.mlist.rebuild(mail::list_rows()); return; }
-        let scoped = u.shared.as_deref().map(|account| Arc::new(client.scoped(account)));
-        let restored = u.ids();
-        let kept_before = u.kept.clone();
-        crate::writeq::other(crate::writeq::global(), scoped.as_ref().unwrap_or(client), move |c: &jmap::Client| {
-            let acct = &c.account;
-            if phish {
-                let junk = c.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
-                let ids: Vec<Value> = patches.iter().map(|(id, _)| Value::from(id.clone())).collect();
-                let current = c.get_all("Email/get", acct, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
-                if !ids.iter().all(|id| current.iter().any(|m| m["id"] == *id && m["mailboxIds"][&junk] == true && crate::phish::marked(m))) {
-                    return Err("A reported message is no longer in Junk.".into());
-                }
-            }
-            let (_, bad) = c.update("Email/set", acct, patches)?;
-            if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
-        }, move |res| {
-            post::hop(move |sh, cx| {
-                if !sh.is_live(&c) { return; }
-                match res {
-                    Ok(()) => {
-                        if phish {
-                            crate::bodycache::with(|b| for id in &restored { b.remove(&c.state_key(), id); });
-                            sh.clear_phishing_mark(cx, &restored);
-                            sh.status = "Message restored. The phishing report was already sent.".into();
+        let mut all = true;
+        for (ids, patches) in super::reader_actions::undo_groups(u, &loaded, inbox.as_deref()) {
+            // nothing to send: the rows put back are not on the server either
+            if patches.is_empty() { mail::unkeep(&ids); self.mlist.rebuild(mail::list_rows()); continue; }
+            let (c, restored, kept_before) = (session.clone(), ids.clone(), u.kept.clone());
+            let queued = super::reader_actions::queue_restore(crate::writeq::global(), &session, &user, &ids, patches, phish, super::reader_actions::pool_login, move |res| {
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&c) { return; }
+                    match res {
+                        Ok(()) => {
+                            if phish {
+                                crate::bodycache::with(|b| for id in &restored { b.remove(&c.state_key(), id); });
+                                sh.clear_phishing_mark(cx, &restored);
+                                sh.status = "Message restored. The phishing report was already sent.".into();
+                            }
+                            // kept until a sync begun from now on lands, then the server's list decides
+                            mail::undo_written(&restored, &kept_before);
+                            sh.writes_ok(); sh.reload_folders(); sh.sync_list();
                         }
-                        // kept until a sync begun from now on lands, then the server's list decides
-                        mail::undo_written(&restored, &kept_before);
-                        sh.writes_ok(); sh.reload_folders(); sh.sync_list();
+                        Err(e) => {
+                            // the server's own state is read again: the list and folders show what is true
+                            sh.status = format!("{}{}", undo_error(&e), super::reader_actions::account_note(&restored));
+                            // the rows put back are not on the server: they go with the reload
+                            mail::unkeep(&restored);
+                            sh.mlist.rebuild(mail::list_rows());
+                            sh.writes_stale.failed();
+                            sh.folders_changed(cx);
+                            if !crate::writeq::unreachable(&e) { sh.writes_ok(); }
+                        }
                     }
-                    Err(e) => {
-                        // the server's own state is read again: the list and folders show what is true
-                        sh.status = undo_error(&e);
-                        // the rows put back are not on the server: they go with the reload
-                        mail::unkeep(&restored);
-                        sh.mlist.rebuild(mail::list_rows());
-                        sh.writes_stale.failed();
-                        sh.folders_changed(cx);
-                        if !crate::writeq::unreachable(&e) { sh.writes_ok(); }
-                    }
-                }
-                cx.request_redraw_all();
+                    cx.request_redraw_all();
+                });
             });
-        });
+            if let Err(e) = queued {
+                // a login gone since the undo was checked: nothing is sent, the rows go with the next sync
+                self.status = format!("Could not undo: {e}");
+                mail::unkeep(&ids);
+                self.mlist.rebuild(mail::list_rows());
+                all = false;
+            }
+        }
+        all
     }
 
     fn clear_phishing_mark(&mut self, cx: &mut Cx<'_, Msg>, ids: &[String]) {
@@ -213,6 +252,34 @@ impl Shell {
             _ => "usage: undo [list|toast]".into(),
         }
     }
+}
+
+/// How soon a second Ctrl+Z skips the entry the first one refused.
+const SKIP_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why undo `u` can't be sent now, account by account (`write_ok` says whether rows of one account
+/// can be written; `Shell::write_client`): the first account that can't, as the status says it;
+/// None: every one can.
+pub(super) fn undo_refusal(u: &MailUndo, write_ok: impl Fn(&[String]) -> Result<(), String>) -> Option<String> {
+    super::reader_actions::by_source(&u.ids()).into_iter().find_map(|(_, g)| write_ok(&g).err()).map(|e| format!("Could not undo: {e}"))
+}
+
+/// What Ctrl+Z takes: the newest entry still undoable, past those in `skip` (refused by the
+/// Ctrl+Z just before) while they are still refused: one whose login is back is in order again,
+/// so nothing is undone out of order after a quick reconnect. Ok(its number) to undo it,
+/// Err((its number, why)) when it is refused (`refused`; it stays on the stack), None: nothing.
+pub(super) fn undo_pick(stack: &undo::Stack, now: Instant, send_live: bool, skip: &[u64], refused: impl Fn(&MailUndo) -> Option<String>) -> Option<Result<u64, (u64, String)>> {
+    for (seq, e) in stack.candidates(now, send_live) {
+        match e {
+            Entry::Mail(u) => match refused(u) {
+                Some(_) if skip.contains(&seq) => continue,
+                Some(why) => return Some(Err((seq, why))),
+                None => return Some(Ok(seq)),
+            },
+            Entry::Send => return Some(Ok(seq)),
+        }
+    }
+    None
 }
 
 /// The status line for an undo the server refused: the server's reasons without the message ids
@@ -243,6 +310,44 @@ pub(super) fn mail_undo_here(view: RailItem, focused: Option<Fid>, renaming: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(action: &str, ids: &[&str]) -> Entry {
+        Entry::Mail(undo::capture(action, ids.iter().enumerate().map(|(i, id)| (i, serde_json::json!({"id": id, "mailboxIds": {"in": true}, "keywords": {}}))).collect(),
+            1, vec![], None, false, false).expect("undoable"))
+    }
+
+    /// v31-xacct round 3: an undo of rows of a login that is not connected is refused with the
+    /// reason, before anything; the account on screen's own rows are not held up by it.
+    #[test]
+    fn an_undo_is_refused_while_a_login_of_its_rows_is_not_connected() {
+        let bob = crate::unified::row_id("undo-bob@example.test", None, "m1");
+        let Entry::Mail(u) = entry("archive", &["p1", bob.as_str()]) else { unreachable!() };
+        let bob_away = |g: &[String]| if g.iter().any(|i| i.contains("undo-bob")) { Err(super::super::reader_actions::not_connected("undo-bob@example.test")) } else { Ok(()) };
+        let why = undo_refusal(&u, bob_away).expect("refused");
+        assert!(why.starts_with("Could not undo: undo-bob@example.test is not connected"), "{why}");
+        assert_eq!(undo_refusal(&u, |_| Ok(())), None);
+        let Entry::Mail(own) = entry("archive", &["p2"]) else { unreachable!() };
+        assert_eq!(undo_refusal(&own, bob_away), None, "only the account on screen's rows");
+    }
+
+    /// A refused undo stays; a second Ctrl+Z moments later goes past it to the next one.
+    #[test]
+    fn a_second_ctrl_z_skips_a_refused_undo() {
+        let mut stack = undo::Stack::default();
+        let now = Instant::now();
+        let bob = crate::unified::row_id("skip-bob@example.test", None, "m1");
+        let older = stack.push(entry("archive", &["p1"]), now);
+        let newer = stack.push(entry("archive", &[bob.as_str()]), now);
+        let refused = |u: &MailUndo| u.ids().iter().any(|i| i.contains("skip-bob")).then(|| "Could not undo: away".to_string());
+        assert_eq!(undo_pick(&stack, now, false, &[], refused), Some(Err((newer, "Could not undo: away".into()))));
+        assert!(stack.contains(newer), "the refused entry stays");
+        assert_eq!(undo_pick(&stack, now, false, &[newer], refused), Some(Ok(older)), "skipped to the next");
+        assert_eq!(undo_pick(&stack, now, false, &[newer, older], refused), Some(Ok(older)), "a skip of one that is not refused does not hold");
+        // its toast's Undo still finds it
+        assert!(stack.get(newer).is_some());
+        // its login back: the skipped entry is the newest to undo again, before the older one
+        assert_eq!(undo_pick(&stack, now, false, &[newer], |_| None), Some(Ok(newer)), "in order again after a reconnect");
+    }
 
     #[test]
     fn a_refused_undo_names_no_ids() {

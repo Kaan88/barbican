@@ -123,7 +123,13 @@ pub struct CompState {
     pub masked: Vec<(String, String)>,
     /// A masked address is being made (New masked address waits for it).
     pub masked_making: bool,
+    /// The composer (its generation) whose answered message's attachments are being carried in
+    /// from another account (`Shell::carry_answered`): it neither sends nor parks meanwhile.
+    pub carrying: Option<u64>,
 }
+
+/// Why the composer waits (`Shell::carry_answered`).
+pub(super) const CARRYING: &str = "Wait for the attachments to finish copying from the other account.";
 
 impl Shell {
     /// Neither the demo nor a live session (signing in again, restoring): nothing may be sent or
@@ -197,8 +203,8 @@ impl Shell {
         });
     }
 
-    /// Reply, reply all or forward of message `m`.
-    pub(super) fn compose_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, m: &serde_json::Value) {
+    /// Reply, reply all or forward of message `m` (list row or card `id`).
+    pub(super) fn compose_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, id: &str, m: &serde_json::Value) {
         if self.composer_busy(cx) { return; }
         let (me, _) = self.compose_login();
         let o = compose::start(kind.compose(), Some(m), &me, &self.me());
@@ -219,6 +225,72 @@ impl Shell {
             // the people being answered are not flagged as outside on their chips
             if kind != actions::Kind::Forward { k.quiet = [Fld::To, Fld::Cc].iter().flat_map(|f| k.chips(*f)).map(|c| crate::recipients::split_mailbox(&c.full).1).collect(); }
         }
+        if crate::mail::foreign(id) { self.carry_answered(cx, id); }
+    }
+
+    /// Reply, reply all or forward of another account's message (a unified row of another login
+    /// or a shared account). The composer stays the active login's, as in Bulwark (it sends from
+    /// the signed-in account's identities; Forward as attachment does the same), so the
+    /// original's attachments and the quote's inline pictures, blobs of the message's own
+    /// account, are carried into this one first (`reader::carry_blob`: downloaded and uploaded
+    /// across logins, `Blob/copy` within one); until they are, the composer neither sends nor
+    /// parks. Nothing here is marked answered: the original's id is another message here.
+    fn carry_answered(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        compose::not_answering();
+        let (atts, inline) = compose::take_carried();
+        if atts.is_empty() && inline.is_empty() { return; }
+        let Session::Live { client, .. } = &self.session else { compose::put_carried(atts, inline); return };
+        let to = client.clone();
+        let Some(gen) = self.composer.as_ref().map(|k| k.gen) else { return };
+        let Some(from) = self.row_client(id) else {
+            // that login is not connected here: its blobs can't be read
+            let who = crate::mail::owner(id).unwrap_or_else(|| "That account".into());
+            let why = format!("{who} is not connected, so the original's attachments can't be read.");
+            if let Some(k) = self.composer.as_mut() { k.note = format!("Not attached: {why}"); k.note_error = true; k.missing = Some(why); }
+            return cx.request_redraw_all();
+        };
+        self.dock.upload_started(gen);
+        self.comp.carrying = Some(gen);
+        if let Some(k) = self.composer.as_mut() { k.note = "Copying the attachments\u{2026}".into(); k.note_error = false; }
+        std::thread::spawn(move || {
+            let mut errors: Vec<String> = Vec::new();
+            let mut carry = |mut a: jmap::Attachment| {
+                let part = serde_json::json!({"blobId": a.blob_id, "name": a.name, "type": a.mime});
+                match crate::reader::carry_blob(&from, &to, &to.account, &part) {
+                    Ok(blob) => { a.blob_id = blob; Some(a) }
+                    Err(e) => { errors.push(format!("{}: {e}", a.name)); None }
+                }
+            };
+            let atts: Vec<jmap::Attachment> = atts.into_iter().filter_map(&mut carry).collect();
+            let inline: Vec<(String, jmap::Attachment)> = inline.into_iter().filter_map(|(cid, a)| carry(a).map(|a| (cid, a))).collect();
+            let error = (!errors.is_empty()).then(|| errors.join("; "));
+            post::hop(move |sh, cx| if sh.is_live(&to) { sh.carried_landed(cx, gen, atts, inline, error); });
+        });
+        cx.request_redraw_all();
+    }
+
+    /// The answered message's parts are blobs of this account now (`carry_answered`): into the
+    /// composer they were carried for, if it is still open (it could not park meanwhile).
+    fn carried_landed(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, atts: Vec<jmap::Attachment>, inline: Vec<(String, jmap::Attachment)>, error: Option<String>) {
+        if self.comp.carrying == Some(gen) { self.comp.carrying = None; }
+        // some did not come: Send asks before it goes without them (the note can be replaced; the
+        // mark is the composer's own, open or parked)
+        if let Some(e) = &error { self.mark_missing(gen, e); }
+        if self.composer.as_ref().is_some_and(|k| k.gen == gen) && crate::autosave::gen() == gen { compose::put_carried(Vec::new(), inline); }
+        self.attachments_landed(cx, gen, atts, error);
+    }
+
+    /// The composer of generation `gen` (open, or parked since) lacks its answered message's
+    /// attachments (`why`): its Send asks first.
+    pub(super) fn mark_missing(&mut self, gen: u64, why: &str) {
+        if let Some(k) = self.composer.as_mut().filter(|k| k.gen == gen) { k.missing = Some(why.to_string()); return; }
+        let g = crate::parked::resolve_gen(&self.dock.renames, gen);
+        if let Some(s) = self.dock.slots.iter_mut().find(|s| s.comp.gen == g || s.comp.gen == gen) { s.comp.missing = Some(why.to_string()); s.out.missing_attachments = Some(why.to_string()); }
+    }
+
+    /// The open composer waits for an answered message's attachments (`carry_answered`).
+    pub(super) fn carrying_now(&self) -> bool {
+        self.composer.as_ref().is_some_and(|k| self.comp.carrying == Some(k.gen))
     }
 
     /// Where the open composer is drawn: the whole content area, or (an inline reply) the
@@ -269,6 +341,8 @@ impl Shell {
         if self.composer_busy(cx) { return; }
         let (o, _inline) = compose::start_draft(m);
         self.open_composer(cx, "Draft", "", o, true);
+        // a reply saved while its answered message's attachments were missing: Send still asks
+        if let Some(k) = self.composer.as_mut() { k.missing = compose::missing_mark(m); }
         if let Some(k) = self.composer.as_ref() {
             let f = k.saved_form();
             crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
@@ -575,6 +649,7 @@ impl Shell {
             let over_rects = [k.parts_rect(CPart::OverName), k.parts_rect(CPart::OverAddr)];
             if let Some(ov) = k.over.as_mut() {
                 for (i, part) in [CPart::OverName, CPart::OverAddr].into_iter().enumerate() {
+                    if k.sub_address_edit && part == CPart::OverName { continue; }
                     let r = over_rects[i];
                     let (ff, input) = &mut ov[i];
                     match ff.on_event_pass(cx, input, r, focused == Some(part), event) {
@@ -872,7 +947,9 @@ impl Shell {
             CPart::WarnSend => {
                 let w = self.composer.as_mut().and_then(|k| k.warn.take());
                 if let Some(w) = w {
-                    if w.dont { crate::settings::set_pref(w.kind.key(), serde_json::Value::Bool(false)); }
+                    if w.dont && !w.kind.key().is_empty() { crate::settings::set_pref(w.kind.key(), serde_json::Value::Bool(false)); }
+                    // "Send without the attachments": answered for this composer
+                    if w.kind == composer::WarnKind::Missing { if let Some(k) = self.composer.as_mut() { k.missing = None; } }
                     return self.compose_send(cx, w.at);
                 }
             }
@@ -930,6 +1007,12 @@ impl Shell {
             items.push(Item::new(Pick::From(composer::FROM_NEW_MASKED), "New masked address\u{2026}").icon(icons::PLUS).enabled(!self.comp.masked_making).into());
         }
         items.push(Item::new(Pick::From(composer::FROM_OVERRIDE), "Send from another address\u{2026}").icon(icons::EDIT).sep().into());
+        if k.is_some_and(|k| k.from_override.is_none() && crate::reader::valid_email(&compose::from_address(k.from_index as i32))) {
+            items.push(Item::new(Pick::From(composer::FROM_SUB_ADDRESS), "Use a sub-address…").icon(icons::TAG).into());
+            if !compose::sub_tag().is_empty() {
+                items.push(Item::new(Pick::From(composer::FROM_CLEAR_SUB_ADDRESS), "Clear sub-address tag").into());
+            }
+        }
         items.push(Item::new(Pick::From(composer::FROM_EDIT_IDS), "Edit addresses and signatures").icon(icons::GEAR).into());
         items
     }
@@ -939,6 +1022,11 @@ impl Shell {
     pub(super) fn compose_from(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         match i {
             composer::FROM_NONE => {}
+            composer::FROM_SUB_ADDRESS => {
+                if let Some(k) = self.composer.as_mut() { k.open_sub_address(); }
+                self.focus.focus(Fid::Comp(CPart::OverAddr));
+            }
+            composer::FROM_CLEAR_SUB_ADDRESS => crate::subaddr::clear_tag(),
             composer::FROM_OVERRIDE => return self.composer_act(cx, CPart::Override),
             composer::FROM_NEW_MASKED => return self.new_masked(cx),
             composer::FROM_EDIT_IDS => {
@@ -986,6 +1074,24 @@ impl Shell {
             return cx.request_redraw_all();
         }
         if self.compose_offline() { return cx.request_redraw_all(); }
+        // the answered message's attachments are still being carried in from its own account
+        if self.carrying_now() {
+            if let Some(k) = self.composer.as_mut() { k.note = CARRYING.into(); k.note_error = true; }
+            if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+            return cx.request_redraw_all();
+        }
+        // some of them could not be carried in: asked each time (Back to editing the default)
+        if let Some(why) = self.composer.as_ref().and_then(|k| k.missing.clone()) {
+            if let Some(k) = self.composer.as_mut() {
+                k.warn = Some(composer::SendWarn::missing(&format!("Not copied: {why}"), at));
+                k.note = format!("Not attached: {why}");
+                k.note_error = true;
+            }
+            self.menu = None;
+            if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
+            if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+            return cx.request_redraw_all();
+        }
         // no identities yet: the server would pick the sender; ask for them again instead
         if matches!(self.session, Session::Live { .. }) && compose::from_list().is_empty() {
             match self.comp.ids_pending.clone() {
@@ -1512,7 +1618,24 @@ impl Shell {
                     "attachments": compose::attachment_rows().iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
                     "draft_saved": crate::autosave::is_saved(compose::content_key(&k.saved_form())),
                     "focus": format!("{:?}", self.focus.focused()),
+                    "missing": k.missing, "gen": k.gen,
+                    "warn": k.warn.as_ref().map(|w| format!("{:?}", w.kind)),
                 }).to_string()
+            }
+            // the answered message's attachments could not be copied in (as `carry_answered` marks
+            // it when a copy fails): `composer missing <why>`
+            "missing" => {
+                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                k.missing = Some(if arg.is_empty() { "plan.pdf: the other account did not answer".to_string() } else { arg.to_string() });
+                "ok".into()
+            }
+            // park the open composer (a chip at the foot of the mail view), resume chip `n` (0 first)
+            "park" => if self.park(cx) { format!("ok parked {}", self.dock.slots.len()) } else { format!("not parked: {}", self.status) },
+            "resume" => {
+                let n = arg.parse::<usize>().unwrap_or(0);
+                let Some(id) = self.dock.slots.get(n).map(|s| s.id) else { return format!("no chip {n}") };
+                self.resume(cx, id);
+                "ok".into()
             }
             "set" => {
                 let (f, text) = arg.split_once(' ').unwrap_or((arg, ""));

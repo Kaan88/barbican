@@ -37,6 +37,14 @@ pub fn install(owner: String, login: String, accounts: Vec<Account>) -> bool {
     SIDE.with(|s| {
         let mut before = s.borrow_mut();
         let changed = before.owner != owner || before.login != login || catalog_changed(&before.accounts, &accounts);
+        for account in &before.accounts {
+            if before.login != login || !accounts.iter().any(|a| a.id == account.id) {
+                unified::forget_boxes(&unified::source_key(&before.login, Some(&account.id)));
+            }
+        }
+        for account in &accounts {
+            unified::remember_boxes(&unified::source_key(&login, Some(&account.id)), account.boxes.clone());
+        }
         *before = Sidebar { owner, login, accounts };
         changed
     })
@@ -91,7 +99,7 @@ pub fn account_writable(c: &Client, account: &str) -> Result<(), &'static str> {
 
 fn can(folder: &Value, right: &str) -> bool { folder["myRights"][right] == true }
 
-pub fn may_add(id: &str) -> bool { folder(id).is_some_and(|b| can(&b, "mayAddItems")) }
+pub fn may_add(box_: &Value) -> bool { can(box_, "mayAddItems") }
 
 fn source_rights(action: &str, permanent: bool, read_after: bool) -> &'static [&'static str] {
     match action {
@@ -102,7 +110,7 @@ fn source_rights(action: &str, permanent: bool, read_after: bool) -> &'static [&
         "spam" | "notspam" => &["mayRemoveItems", "maySetKeywords"],
         "delete" | "archive" | "move" => &["mayRemoveItems"],
         a if a.starts_with("tag:") || a.starts_with("untag:") => &["maySetKeywords"],
-        a if a.starts_with("move:") || a.starts_with("moveto:") => &["mayRemoveItems"],
+        a if a.starts_with("move:") || a.starts_with("movein:") || a.starts_with("moveto:") => &["mayRemoveItems"],
         _ => &[],
     }
 }
@@ -128,20 +136,25 @@ fn message_rights(
     Ok(())
 }
 
-pub fn check_message(c: &Client, row: &str, m: Option<&Value>, action: &str, permanent: bool, read_after: bool)
+pub fn check_message(c: &Client, row: &str, m: Option<&Value>, action: &str, permanent: bool, read_after: bool, target: Option<&str>)
     -> Result<(), &'static str>
 {
-    let Some((login, account, _)) = folder_ref(row) else { return Ok(()) };
+    let Some((_, account, _)) = folder_ref(row) else { return Ok(()) };
     let rights = source_rights(action, permanent, read_after);
     if rights.is_empty() { return Ok(()); }
     account_writable(c, account)?;
     let m = m.ok_or("The shared message is unavailable.")?;
-    message_rights(m, rights, |id| folder(&unified::row_id(login, Some(account), id)))?;
-    let role = match action {
-        "delete" if !permanent => "trash", "archive" => "archive", "spam" => "junk", "notspam" => "inbox", _ => return Ok(()),
+    let boxes = unified::row_boxes(row).ok_or("The shared message’s folders are unavailable.")?;
+    message_rights(m, rights, |id| boxes.iter().find(|b| b["id"] == id).cloned())?;
+    let target = if let Some(id) = target {
+        Some(id.to_string())
+    } else {
+        let role = match action {
+            "delete" if !permanent => "trash", "archive" => "archive", "spam" => "junk", "notspam" => "inbox", _ => return Ok(()),
+        };
+        unified::match_mailbox(&boxes, role, "")
     };
-    let targets = destinations(account);
-    if targets.iter().any(|b| mail::mailbox_role(&b.id) == role && may_add(&b.id)) { return Ok(()); }
+    if target.is_some_and(|id| boxes.iter().any(|b| b["id"] == id && may_add(b))) { return Ok(()); }
     Err("You don’t have a writable destination folder in this shared account.")
 }
 
@@ -181,6 +194,32 @@ pub fn mark_read_by_query(c: &Client, filter: Value) -> Result<usize, String> {
     let ids: Vec<_> = messages.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
     let (n, errors) = c.set_keyword(&ids, "$seen", true)?;
     if errors.is_empty() { Ok(n) } else { Err(errors.join("; ")) }
+}
+
+/// A move can be undone only with the rights that apply to the message's current
+/// memberships and the folders it is about to rejoin.
+pub fn check_restore(c: &Client, patches: &[(String, Value)]) -> Result<(), String> {
+    account_writable(c, &c.account)?;
+    let boxes = c.mailboxes()?;
+    let ids: Vec<Value> = patches.iter().map(|(id, _)| json!(id)).collect();
+    let messages = c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "mailboxIds"])))?;
+    let folder = |id: &str| boxes.iter().find(|b| b["id"] == id).cloned();
+    for (id, patch) in patches {
+        let current = messages.iter().find(|m| m["id"] == id.as_str()).ok_or("The shared message is unavailable.")?;
+        message_rights(current, &["mayRemoveItems"], folder)?;
+        if let Some(keywords) = patch.as_object() {
+            for key in keywords.keys().filter(|k| k.starts_with("keywords/")) {
+                let right = if key == "keywords/$seen" { "maySetSeen" } else { "maySetKeywords" };
+                message_rights(current, &[right], folder)?;
+            }
+        }
+        if !patch["mailboxIds"].as_object().into_iter().flatten().all(|(id, member)|
+            *member != true || current["mailboxIds"][id] == true || folder(id).is_some_and(|b| may_add(&b)))
+        {
+            return Err("You don’t have permission to restore mail to its original shared folders.".into());
+        }
+    }
+    Ok(())
 }
 
 pub fn ids(prefs: &Settings, key: &str, owner: &str) -> Option<Vec<String>> {
@@ -381,16 +420,18 @@ mod tests {
         ] };
         install("own".into(), LOGIN.into(), vec![account]);
         scope(&c, true);
-        assert!(check_message(&c, &row, Some(&m), "read", false, false).unwrap_err().contains("read-only"));
+        assert!(check_message(&c, &row, Some(&m), "read", false, false, None).unwrap_err().contains("read-only"));
         scope(&c, false);
-        assert!(check_message(&c, &row, Some(&m), "read", false, false).is_ok());
+        assert!(check_message(&c, &row, Some(&m), "read", false, false, None).is_ok());
         for action in ["star", "pin", "tag:work", "untag:work", "spam"] {
-            assert!(check_message(&c, &row, Some(&m), action, false, false).unwrap_err().contains("flags or tags"), "{action}");
+            assert!(check_message(&c, &row, Some(&m), action, false, false, None).unwrap_err().contains("flags or tags"), "{action}");
         }
-        assert!(check_message(&c, &row, Some(&m), "delete", true, false).unwrap_err().contains("permanently"));
-        assert!(check_message(&c, &row, Some(&m), "archive", false, false).unwrap_err().contains("destination"));
-        assert!(check_message(&c, &row, Some(&m), "delete", false, true).is_ok());
-        assert!(check_message(&c, &row, Some(&json!({"mailboxIds": {"in": true, "restricted": true}})), "read", false, false).is_err());
+        assert!(check_message(&c, &row, Some(&m), "delete", true, false, None).unwrap_err().contains("permanently"));
+        assert!(check_message(&c, &row, Some(&m), "archive", false, false, None).unwrap_err().contains("destination"));
+        assert!(check_message(&c, &row, Some(&m), "delete", false, true, None).is_ok());
+        assert!(check_message(&c, &row, Some(&m), "movein:ignored", false, false, Some("trash")).is_ok());
+        assert!(check_message(&c, &row, Some(&m), "movein:ignored", false, false, Some("archive")).unwrap_err().contains("destination"));
+        assert!(check_message(&c, &row, Some(&json!({"mailboxIds": {"in": true, "restricted": true}})), "read", false, false, None).is_err());
         assert!(check_read_filter(&c, LOGIN, "team", &json!({"inMailbox": "in"})).is_ok());
         assert!(check_read_filter(&c, LOGIN, "team", &json!({"operator": "OR", "conditions": [
             {"inMailbox": "in"}, {"inMailbox": "restricted"}]})).is_err());

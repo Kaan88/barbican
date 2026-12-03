@@ -119,6 +119,11 @@ pub struct MentionList {
 
 /// The composer's state on screen.
 pub struct Composer {
+    /// The answered message's attachments could not be carried into the account that sends
+    /// (a reply or forward of another account's message), and why: Send asks "Send without the
+    /// attachments?" until it is answered. Kept on the composer, so it goes with it when it is
+    /// parked and resumed and into the recovered draft.
+    pub missing: Option<String>,
     /// Written under the message in the reading pane (Reply, Reply all, Forward) rather than in
     /// the whole content area; "pop out" makes it the full composer. Nothing else differs.
     pub inline: Option<InlineHead>,
@@ -204,6 +209,7 @@ pub struct Composer {
     pub ids_note: String,
     /// The sender override being edited: name, address.
     pub over: Option<[(FramedField, FieldInput); 2]>,
+    pub sub_address_edit: bool,
     /// What is wrong with the override's address.
     pub over_error: Option<String>,
     /// The send warnings dialog, while open.
@@ -228,6 +234,8 @@ pub const FROM_EDIT_IDS: usize = usize::MAX;
 pub const FROM_OVERRIDE: usize = usize::MAX - 1;
 pub const FROM_NEW_MASKED: usize = usize::MAX - 2;
 pub const FROM_NONE: usize = usize::MAX - 3;
+pub const FROM_SUB_ADDRESS: usize = usize::MAX - 4;
+pub const FROM_CLEAR_SUB_ADDRESS: usize = usize::MAX - 5;
 const FROM_MASKED0: usize = usize::MAX - 16;
 const MASKED_MAX: usize = 1 << 20;
 pub fn from_masked(i: usize) -> usize { FROM_MASKED0 - i.min(MASKED_MAX - 1) }
@@ -254,6 +262,7 @@ impl Composer {
         let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
         body.set_caret(0);
         Composer {
+            missing: None,
             inline: None,
             quiet: Vec::new(),
             priority: 0,
@@ -295,6 +304,7 @@ impl Composer {
             head_rects: Vec::new(),
             ids_note: "Loading\u{2026}".into(),
             over: None,
+            sub_address_edit: false,
             over_error: None,
             warn: None,
             high_contrast: false,
@@ -488,6 +498,7 @@ impl Composer {
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
             priority: self.priority,
+            missing_attachments: self.missing.clone(),
             ..Fields::default()
         }
     }
@@ -572,7 +583,10 @@ impl Composer {
     pub fn stops(&self) -> Vec<Part> {
         let mut v = vec![Part::Close];
         if self.inline.is_some() { v.push(Part::PopOut); }
-        if self.over.is_some() { v.extend([Part::OverName, Part::OverAddr, Part::OverDone, Part::OverCancel]); }
+        if self.over.is_some() {
+            if !self.sub_address_edit { v.push(Part::OverName); }
+            v.extend([Part::OverAddr, Part::OverDone, Part::OverCancel]);
+        }
         else { v.extend([Part::From, Part::Override]); }
         v.push(Part::Field(Fld::To));
         if !self.show_cc { v.extend([Part::CcBcc, Part::BccLink]); }
@@ -608,7 +622,7 @@ impl Composer {
 
     /// The body's area for the toolkit (also between frames: the last one drawn).
     pub fn body_area(&self, m: &Metrics, scale: f32) -> Area {
-        Area::new(self.body_rect, Face::Ui, m.text_body, scale)
+        Area::new(self.body_rect, Face::Ui, m.composer_text_size(), scale)
     }
 
     pub fn any_menu_open(&self) -> bool {
@@ -657,6 +671,7 @@ impl Composer {
 
     /// Opens the sender override editor, seeded with the sender shown now.
     pub fn open_override(&mut self) {
+        self.sub_address_edit = false;
         let (n, e) = match &self.from_override {
             Some(o) => o.clone(),
             None => crate::recipients::split_mailbox(compose::from_list().get(self.from_index).map(String::as_str).unwrap_or("")),
@@ -670,10 +685,30 @@ impl Composer {
         self.over_error = None;
     }
 
+    pub fn open_sub_address(&mut self) {
+        self.open_override();
+        self.sub_address_edit = true;
+        if let Some(ov) = &mut self.over {
+            let mut field = FramedField::new().with_undo().with_placeholder("Sub-address tag");
+            field.field_mut().set_text(&compose::sub_tag());
+            ov[1].0 = field;
+        }
+    }
+
     /// Done in the override editor: the name and address become From (true), or the address is
     /// not one and the editor stays with the reason.
     pub fn commit_override(&mut self) -> bool {
         let Some(ov) = &self.over else { return false };
+        if self.sub_address_edit {
+            let tag = ov[1].0.text().trim();
+            if tag.is_empty() { crate::subaddr::clear_tag(); }
+            else if let Err(err) = crate::subaddr::use_tag(tag, self.input(Fld::To)) {
+                self.over_error = Some(err);
+                return false;
+            }
+            self.cancel_override();
+            return true;
+        }
         let typed_name = ov[0].0.text().trim().to_string();
         let addr = ov[1].0.text().trim().to_string();
         let list = crate::recipients::parse_list(&addr);
@@ -697,6 +732,7 @@ impl Composer {
     pub fn cancel_override(&mut self) {
         self.over = None;
         self.over_error = None;
+        self.sub_address_edit = false;
     }
 
     /// Anything else happened (or the wait ran out): the bin starts over. True when it was armed.
@@ -876,7 +912,7 @@ impl Composer {
 
 /// What a send warning is about: the setting its "Don't warn me" check turns off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WarnKind { Subject, Placeholder, Attachment, External, Confirm }
+pub enum WarnKind { Subject, Placeholder, Attachment, External, Confirm, Missing }
 
 impl WarnKind {
     pub fn key(self) -> &'static str {
@@ -886,6 +922,8 @@ impl WarnKind {
             WarnKind::Attachment => "attachmentReminderEnabled",
             WarnKind::External => crate::trust::RECIPIENT_CONFIRM_KEY,
             WarnKind::Confirm => "sendConfirmation",
+            // asked each time: no setting turns it off
+            WarnKind::Missing => "",
         }
     }
     pub fn check_label(self) -> &'static str {
@@ -895,6 +933,7 @@ impl WarnKind {
             WarnKind::Attachment => "Don't warn me about attachments again",
             WarnKind::External => "Don't warn me about recipients outside my organisation again",
             WarnKind::Confirm => "Don't ask before sending again",
+            WarnKind::Missing => "",
         }
     }
 }
@@ -1026,15 +1065,25 @@ impl SendWarn {
 
     /// The dialog's title.
     pub fn heading(&self) -> &'static str {
-        if self.kind == WarnKind::Confirm { "Send this message?" } else { "Send this message anyway?" }
+        if self.kind == WarnKind::Confirm { "Send this message?" } else if self.kind == WarnKind::Missing { "Send without the attachments?" } else { "Send this message anyway?" }
     }
 
     /// Tab (or Shift+Tab) in the dialog.
     pub fn step(&mut self, forward: bool) {
-        let order = [Part::WarnDont, Part::WarnBack, Part::WarnSend];
-        let i = order.iter().position(|p| *p == self.focus).unwrap_or(1) as i32;
-        self.focus = order[(i + if forward { 1 } else { -1 }).rem_euclid(3) as usize];
+        // a warning no setting turns off has no check to stop on
+        let order: &[Part] = if self.kind == WarnKind::Missing { &[Part::WarnBack, Part::WarnSend] } else { &[Part::WarnDont, Part::WarnBack, Part::WarnSend] };
+        let n = order.len() as i32;
+        let i = order.iter().position(|p| *p == self.focus).unwrap_or(n as usize - 2) as i32;
+        self.focus = order[(i + if forward { 1 } else { -1 }).rem_euclid(n) as usize];
         self.kbd = true;
+    }
+
+    /// The original's attachments could not be copied into the account that sends (a reply or
+    /// forward of another account's message, `Shell::carry_answered`): Send asks first, Back to
+    /// editing the default; asked every time until the composer is sent or changed.
+    pub fn missing(why: &str, at: Option<i64>) -> SendWarn {
+        SendWarn { kind: WarnKind::Missing, title: "The original's attachments are not attached.".into(), msg: why.to_string(), at,
+            dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None }
     }
 }
 
@@ -1056,7 +1105,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let bar = (w.kind != WarnKind::Confirm).then(|| {
         let b = InfoBar::new(sev, w.title.clone(), w.msg.clone()).closable(false);
         match w.kind {
-            WarnKind::Attachment => b.icon(icons::CLIP),
+            WarnKind::Attachment | WarnKind::Missing => b.icon(icons::CLIP),
             WarnKind::External => b.icon(mdshared_ui::glyph::GLOBE),
             _ => b,
         }
@@ -1064,7 +1113,8 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let bar_h = bar.as_ref().map(|b| b.height(p, inner_w)).unwrap_or(0.0);
     // kit `.dlg-body`: the title (17 px, a 25 px line), 14 px between its rows, the check row 30 px
     let title_h = 25.0;
-    let check_h = 30.0;
+    // a warning no setting turns off has no "Don't warn me" check
+    let check_h = if w.kind == WarnKind::Missing { 0.0 } else { 30.0 };
     let body_h = 1.0 + WARN_PAD + title_h + 14.0 + if bar.is_some() { bar_h + 14.0 } else { 0.0 } + check_h + WARN_PAD;
     let card = overlay::dialog_card(WARN_W, body_h + overlay::DIALOG_FOOTER, window.w, window.h);
     overlay::draw_backdrop(p, pal, window.w, window.h);
@@ -1081,16 +1131,18 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     // the check: "Don't warn me ... again"
     let label = w.kind.check_label();
     let cr = Rect::new(x - 4.0, y, p.measure(Face::Ui, 13.0, label) + 34.0, check_h);
-    if w.hover == Some(Part::WarnDont) { p.rbox(cr, 5.0, pal.hover); }
-    let bx = Rect::new(x, cr.cy() - 8.0, 16.0, 16.0);
-    if w.dont {
-        p.rbox(bx, 4.0, pal.accent);
-        p.icon(icons::CHECK, 12.0, bx.cx(), bx.cy(), pal.on_accent);
-    } else {
-        p.frame(bx, 4.0, pal.popup, super::fieldstyle::rest_edge(pal, high_contrast));
+    if !label.is_empty() {
+        if w.hover == Some(Part::WarnDont) { p.rbox(cr, 5.0, pal.hover); }
+        let bx = Rect::new(x, cr.cy() - 8.0, 16.0, 16.0);
+        if w.dont {
+            p.rbox(bx, 4.0, pal.accent);
+            p.icon(icons::CHECK, 12.0, bx.cx(), bx.cy(), pal.on_accent);
+        } else {
+            p.frame(bx, 4.0, pal.popup, super::fieldstyle::rest_edge(pal, high_contrast));
+        }
+        p.text(Face::Ui, 13.0, bx.right() + 10.0, cr.cy(), label, pal.text, inner_w - 30.0);
+        c.parts.push((Part::WarnDont, cr));
     }
-    p.text(Face::Ui, 13.0, bx.right() + 10.0, cr.cy(), label, pal.text, inner_w - 30.0);
-    c.parts.push((Part::WarnDont, cr));
     // the footer: Back to editing, Send anyway
     let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
     let sw = overlay::dialog_button_w(p, "Send anyway") + 20.0;
@@ -1268,7 +1320,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let mut y = area.y;
     let head_glyph = match (c.inline.is_some(), c.title.as_str()) { (false, _) => icons::EDIT, (_, "Reply all") => icons::REPLY_ALL, (_, "Forward") => icons::FWD, _ => icons::REPLY };
     p.icon(head_glyph, 16.0, x + 16.0 + 8.0, y + HEAD_H / 2.0, pal.accent);
-    p.text(Face::Semibold, m.text_body, x + 16.0 + 16.0 + 8.0, y + HEAD_H / 2.0, &c.title, pal.text, w - 120.0);
+    p.text(Face::Semibold, m.composer_text_size(), x + 16.0 + 16.0 + 8.0, y + HEAD_H / 2.0, &c.title, pal.text, w - 120.0);
     let cr = Rect::new(x + w - 8.0 - ICON_BTN, y + (HEAD_H - ICON_BTN) / 2.0, ICON_BTN, ICON_BTN);
     button::draw(p, pal, cr, "", button::Kind::Subtle, lk(Part::Close));
     p.icon(icons::CROSS, 16.0, cr.cx(), cr.cy(), pal.text);
@@ -1343,10 +1395,12 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let br = right - dw - 6.0 - cw;
         let nw = ((br - 12.0 - x0) * 0.4).clamp(80.0, 220.0);
         let nr = Rect::new(x0 - 8.0, y + 4.0, nw, ROW_H - 8.0);
-        let ar = Rect::new(nr.right() + 8.0, y + 4.0, (br - 12.0 - nr.right() - 8.0).max(80.0), ROW_H - 8.0);
+        let ax = if c.sub_address_edit { x0 - 8.0 } else { nr.right() + 8.0 };
+        let ar = Rect::new(ax, y + 4.0, (br - 12.0 - ax).max(80.0), ROW_H - 8.0);
         let over_err = c.over_error.clone();
         if let Some(ov) = c.over.as_mut() {
             for (i, (part, r)) in [(Part::OverName, nr), (Part::OverAddr, ar)].into_iter().enumerate() {
+                if c.sub_address_edit && part == Part::OverName { continue; }
                 let fl = field::Look { focused: look.focus == Some(part), high_contrast: look.high_contrast, ..field::Look::default() };
                 let caret = look.caret_on && fl.focused;
                 super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, crate::ui::caret::on(caret, r));
@@ -1363,6 +1417,16 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         if let Some(e) = over_err {
             // what is wrong with the address, under the row
             p.text(Face::Ui, m.text_small, x0, y + 8.0, &e, pal.danger, right - x0);
+            y += 18.0;
+        } else if c.sub_address_edit {
+            let tag = c.over.as_ref().map(|ov| ov[1].0.text()).unwrap_or_default();
+            let preview = crate::subaddr::preview(&compose::from_address(c.from_index as i32), tag);
+            let (recent, suggested) = crate::subaddr::offered(c.input(Fld::To));
+            let hint = if tag.is_empty() {
+                let hints: Vec<_> = suggested.iter().chain(&recent).take(3).map(String::as_str).collect();
+                if hints.is_empty() { crate::subaddr::help_text() } else { format!("Suggested tags: {}", hints.join(", ")) }
+            } else { preview };
+            p.text(Face::Ui, m.text_small, x0, y + 8.0, &hint, pal.muted, right - x0);
             y += 18.0;
         }
         hairline(p, pal, x, y - 1.0, w);
@@ -1538,7 +1602,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let inner = Rect::new(x + BODY_PAD_X, y + BODY_PAD_Y.min(body_h), (w - 2.0 * BODY_PAD_X).max(1.0), (body_h - BODY_PAD_Y - 4.0 - strip).max(1.0));
     c.body_rect = inner;
     let colors = AreaColors::from_palette(pal);
-    let body_area = Area::new(inner, Face::Ui, m.text_body, p.scale);
+    let body_area = Area::new(inner, Face::Ui, m.composer_text_size(), p.scale);
     let focused = look.focus == Some(Part::Body);
     let clip = p.clip(Rect::new(x, y, w, body_h));
     // v29-caret's text-height caret; the line it stands in places the suggestion
@@ -1558,7 +1622,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let shown = if free { g.insert.clone() } else { g.insert.replace('\n', "  \u{21b5} ") };
         let at = g.at.min(c.body.text().len());
         let prefix = &c.body.text()[c.body.text()[..at].rfind('\n').map_or(0, |i| i + 1)..at];
-        draw_ghost(p, inner, m.text_body, line, prefix, &shown, &colors);
+        draw_ghost(p, inner, m.composer_text_size(), line, prefix, &shown, &colors);
     }
     c.body.draw_bars(p, pal, body_area, hot(Part::Body));
     p.restore(clip);
@@ -1568,13 +1632,13 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     if strip > 0.0 {
         // Bulwark's pill: a rounded chip of the ink at 10% (20% under the pointer) with three dots
         // under the text when it is short (its lines counted, wrapped by their width), else in the strip
-        let line_h = m.text_body * BODY_LINE;
+        let line_h = m.composer_text_size() * BODY_LINE;
         // text below a folded quote is shown below the pill (as it is sent): the pill goes on the
         // blank line after the text above it
         let shown = c.body.text();
         let shown = c.quote.as_ref().and_then(|q| q.gap_at(shown)).map_or(shown, |at| &shown[..at]);
         let rows: f32 = if c.body.text().len() > 20_000 { 1e4 } else {
-            shown.split('\n').map(|l| (p.measure(Face::Ui, m.text_body, l) / inner.w).ceil().max(1.0)).sum()
+            shown.split('\n').map(|l| (p.measure(Face::Ui, m.composer_text_size(), l) / inner.w).ceil().max(1.0)).sum()
         };
         let low = tray_top - 4.0 - strip + (strip - QUOTE_HIT_H) / 2.0;
         let under = inner.y + rows * line_h + 4.0;
@@ -1974,6 +2038,15 @@ mod tests {
         assert_eq!(w.focus, Part::WarnDont);
         w.step(false);
         assert_eq!(w.focus, Part::WarnSend);
+        // v31-xacct: the original's attachments were not copied: asked each time, no check to
+        // turn it off, Back to editing first
+        let mut w = SendWarn::missing("Not copied: plan.pdf: no connection", None);
+        assert_eq!((w.kind, w.kind.key(), w.kind.check_label(), w.focus), (WarnKind::Missing, "", "", Part::WarnBack));
+        assert_eq!(w.heading(), "Send without the attachments?");
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnSend);
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnBack, "no check to stop on");
     }
 
     #[test]

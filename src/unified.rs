@@ -269,7 +269,43 @@ pub fn clear() {
     WATCHING.lock().unwrap().take();
     FAILED.lock().unwrap().take();
     REJECTED.lock().unwrap().take();
+    SOURCE_BOXES.lock().unwrap().take();
     WATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Each source's folders (id, name, role, parentId, myRights), as the last read of it found them,
+/// keyed by [`source_key`]. A unified row's mailbox ids are its own account's: the active
+/// account's folder list says nothing about them (Stalwart reuses short ids, so it may even
+/// name the wrong folder).
+static SOURCE_BOXES: Mutex<Option<HashMap<String, Vec<Value>>>> = Mutex::new(None);
+
+/// Remember source `key`'s folders.
+pub fn remember_boxes(key: &str, list: Vec<Value>) {
+    SOURCE_BOXES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), list);
+}
+
+pub fn forget_boxes(key: &str) {
+    if let Some(map) = SOURCE_BOXES.lock().unwrap().as_mut() { map.remove(key); }
+}
+
+/// The source key of unified row `id` (None: a plain id of the account on screen).
+pub fn row_source_key(id: &str) -> Option<String> {
+    parse_row(id).map(|(user, shared, _)| source_key(user, shared))
+}
+
+/// The folders of the account unified row `id` came from, when read (None: not a unified row, or
+/// its source was not read in this run).
+pub fn row_boxes(id: &str) -> Option<Vec<Value>> {
+    let key = row_source_key(id)?;
+    SOURCE_BOXES.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned())
+}
+
+/// The roles of the folders `m` is in, among `boxes` (its own account's folders).
+pub fn roles_in(boxes: &[Value], m: &Value) -> Vec<String> {
+    boxes.iter().filter_map(|b| {
+        let id = b["id"].as_str()?;
+        (m["mailboxIds"][id] == true).then(|| b["role"].as_str().unwrap_or("").to_owned())
+    }).collect()
 }
 
 /// Whether the "All inboxes" folder is shown (Settings > Appearance > Unified mailbox).
@@ -329,7 +365,12 @@ fn users() -> Vec<String> {
     let active = active_user();
     if !cross_account() { return if active.is_empty() { vec![] } else { vec![active] }; }
     let mut all: Vec<String> = crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).collect();
-    if !active.is_empty() && !all.contains(&active) { all.insert(0, active); }
+    if !active.is_empty() {
+        all.retain(|user| user != &active);
+        // A shared account reachable through the active login gets the same row ID here as
+        // in its sidebar folder, even if another remembered login was listed first.
+        all.insert(0, active);
+    }
     all
 }
 
@@ -423,13 +464,12 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, 
     let key = src.key();
     let host = crate::avatars::host_of(&src.client.base);
     for m in &mut emails {
-        let roles: Vec<_> = boxes.iter().filter_map(|b| {
-            let id = b["id"].as_str()?;
-            (m["mailboxIds"][id] == true).then(|| b["role"].as_str().unwrap_or("").to_owned())
-        }).collect();
+        let roles = roles_in(&boxes, m);
         crate::auth::prepare_sender_row(m, &host, &roles, false);
         tag_row(m, &src.user, shared, &key);
     }
+    // the rows' folders are this account's: their roles and move targets are read from here
+    remember_boxes(&key, boxes);
     Ok((emails, total, threads, unread))
 }
 
@@ -593,6 +633,8 @@ pub fn shared_apply(c: &Client, account: &str, ids: &[String], action: &str) -> 
     let set = |patch: Value| -> Result<(), String> {
         let update: serde_json::Map<String, Value> = ids.iter().map(|i| (i.clone(), patch.clone())).collect();
         let r = c.call(json!([["Email/set", {"accountId": account, "update": update}, "s"]]))?;
+        // a refused call (no rights in that account, an unknown account) is no success
+        if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
         match r[0][1]["notUpdated"].as_object() {
             Some(o) if !o.is_empty() => Err(o.values().map(crate::jmap::set_error).collect::<Vec<_>>().join("; ")),
             _ => Ok(()),
@@ -606,10 +648,15 @@ pub fn shared_apply(c: &Client, account: &str, ids: &[String], action: &str) -> 
         "unread" => set(json!({"keywords/$seen": null})),
         "star" => set(json!({"keywords/$flagged": true})),
         "unstar" => set(json!({"keywords/$flagged": null})),
+        "pin" => set(json!({"keywords/$pinned": true})),
+        "unpin" => set(json!({"keywords/$pinned": null})),
         a if a.starts_with("tag:") => set(json!({format!("keywords/$label:{}", &a[4..]): true})),
         a if a.starts_with("untag:") => set(json!({format!("keywords/$label:{}", &a[6..]): null})),
-        "delete" | "archive" | "spam" | "notspam" => {
-            let role = match action { "delete" => "trash", "archive" => "archive", "spam" => "junk", _ => "inbox" };
+        "destroy" => c.scoped(account).destroy(ids).map(|_| ()),
+        "trash-read" => { let t = role_target("trash")?; set(json!({"mailboxIds": {t: true}, "keywords/$seen": true})) }
+        "spam" | "notspam" => c.scoped(account).mark_spam(ids, action == "spam"),
+        "delete" | "archive" => {
+            let role = if action == "delete" { "trash" } else { "archive" };
             let t = role_target(role)?;
             set(json!({"mailboxIds": {t: true}}))
         }
