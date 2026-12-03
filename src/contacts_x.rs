@@ -453,7 +453,7 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
     for (name, r) in entries(c, "relatedTo") {
         let rel = r["relation"].as_object().and_then(|o| o.iter().find(|(_, v)| **v == true).map(|(k, _)| k.clone())).unwrap_or_default();
         let l = RELATIONS.iter().find(|(k, _)| *k == rel).map(|x| x.1.to_string()).unwrap_or_else(|| if rel.is_empty() { "Related".into() } else { rel.clone() });
-        v.push(line("RELATED PEOPLE", &l, name.strip_prefix("urn:uuid:").map(|_| "(contact)").unwrap_or(&name), "", ""));
+        v.push(line("RELATED PEOPLE", &l, &name, "related", ""));
     }
     let nicks: Vec<String> = entries(c, "nicknames").iter().filter_map(|(_, n)| n["name"].as_str().map(String::from)).collect();
     if !nicks.is_empty() { v.push(line("ABOUT", "Nickname", &nicks.join(", "), "", "")); }
@@ -553,23 +553,7 @@ pub fn chips(c: &Value) -> Vec<String> {
     chips
 }
 
-/// The newest `n` messages from or to any of `addrs` (JMAP Email/query with a from/to filter,
-/// newest first): (subject, date label).
-pub fn recent_mail(client: &Client, addrs: &[String], n: usize) -> Result<Vec<(String, String)>, String> {
-    if addrs.is_empty() { return Ok(vec![]); }
-    let conds: Vec<Value> = addrs.iter().flat_map(|a| [json!({"from": a}), json!({"to": a})]).collect();
-    let r = client.request(json!([
-        ["Email/query", {"accountId": client.account, "filter": {"operator": "OR", "conditions": conds},
-            "sort": [{"property": "receivedAt", "isAscending": false}], "limit": n}, "0"],
-        ["Email/get", {"accountId": client.account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
-            "properties": ["subject", "receivedAt"]}, "1"]
-    ])).map_err(|e| e.to_string())?;
-    if let Some(e) = r.iter().find(|x| x[0] == "error") { return Err(e[1]["description"].as_str().or(e[1]["type"].as_str()).unwrap_or("error").to_string()); }
-    let mut rows: Vec<(String, Value)> = r[1][1]["list"].as_array().cloned().unwrap_or_default().into_iter()
-        .map(|m| (m["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string(), m["receivedAt"].clone())).collect();
-    rows.sort_by(|a, b| b.1.as_str().cmp(&a.1.as_str()));
-    Ok(rows.into_iter().map(|(s, t)| (s, crate::mail::recent_when(&t))).collect())
-}
+pub mod activity;
 
 /// A card's photo, decoded and at most 256 px (from its data: URI, or its blob on the server).
 pub fn load_photo(client: Option<&Client>, card: &Value) -> Option<Raster> {

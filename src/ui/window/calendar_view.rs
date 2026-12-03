@@ -66,22 +66,7 @@ enum Op {
     EventPatch(String, serde_json::Map<String, Value>),
 }
 
-/// JSON-pointer style patches as a CalendarEvent/set update (`a/b/c`: nested, null removes),
-/// applied to an event the demo holds.
-fn apply_patch(target: &mut Value, patch: &serde_json::Map<String, Value>) {
-    for (k, v) in patch {
-        let parts: Vec<&str> = k.split('/').collect();
-        let mut cur = &mut *target;
-        for (i, part) in parts.iter().enumerate() {
-            if i + 1 == parts.len() {
-                if v.is_null() { if let Some(o) = cur.as_object_mut() { o.remove(*part); } } else { cur[*part] = v.clone(); }
-            } else {
-                if !cur[*part].is_object() { cur[*part] = json!({}); }
-                cur = &mut cur[*part];
-            }
-        }
-    }
-}
+use crate::calendar::apply_event_patch as apply_patch;
 
 /// What a scoped save of an occurrence does, as steps on the events the demo holds (the same
 /// steps `cal_editor::save_scoped` takes against a server).
@@ -231,11 +216,11 @@ impl Shell {
     fn select_global_event(&mut self) {
         if self.view != RailItem::Calendar || !self.cal.loaded { return; }
         let Some(id) = self.cal.search_event.take() else { return };
-        let occurrence = self.cal.page.as_ref().and_then(|p| p.occs.iter().find(|o| o.base == id).map(|o| o.id.clone()));
+        let occurrence = self.cal.page.as_ref().and_then(|p| p.occs.iter().find(|o| o.id == id || o.base == id).map(|o| o.id.clone()));
         if let Some(id) = occurrence {
             let details = self.cal_details(&id);
             if let Some(page) = self.cal.page.as_mut() { page.sel = Some(id); page.details = details; }
-        } else if let Err(error) = self.cal_open_editor(&id) { self.status = error; }
+        } else if let Err(error) = self.cal_open_editor(id.split_once('|').map_or(id.as_str(), |(base, _)| base)) { self.status = error; }
     }
 
     /// Something outside the Calendar screen changed the calendar (an invitation's banner): the

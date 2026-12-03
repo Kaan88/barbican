@@ -975,6 +975,25 @@ pub fn participant_email(p: &Value) -> String {
         .map(|a| a.trim().trim_start_matches("mailto:").trim_start_matches("MAILTO:").to_string()).unwrap_or_default()
 }
 
+/// Applies CalendarEvent/set or JSCalendar recurrence-override patch paths.
+pub fn apply_event_patch(target: &mut Value, patch: &serde_json::Map<String, Value>) {
+    for (key, value) in patch {
+        let mut parts = key.split('/').peekable();
+        let mut current = &mut *target;
+        while let Some(part) = parts.next() {
+            let part = part.replace("~1", "/").replace("~0", "~");
+            if parts.peek().is_some() {
+                if !current[&part].is_object() { current[&part] = json!({}); }
+                current = &mut current[&part];
+            } else if value.is_null() {
+                if let Some(object) = current.as_object_mut() { object.remove(&part); }
+            } else {
+                current[&part] = value.clone();
+            }
+        }
+    }
+}
+
 /// Answer an invitation in the loaded copy of the events (`events`, the view's raw events), so
 /// the answer shows at once; then send it with [`rsvp`]. False when the event is not loaded.
 pub fn rsvp_local(events: &mut [Value], id: &str, pid: &str, status: &str, comment: Option<&str>) -> bool {

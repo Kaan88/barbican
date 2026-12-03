@@ -35,6 +35,118 @@ fn refresh_loopback(c: &Client) -> Result<(), String> {
 
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_contact_activity_opens_bobs_messages() {
+    use crate::contacts;
+    use crate::contacts_x::activity;
+    use crate::ui::{contacts_page::{Act, Hit, Page}, metrics::{Colours, Metrics}};
+    use mdshared_ui::gfx::{Gfx, Painter, Rect};
+    use std::collections::BTreeSet;
+
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let submissions = |c: &Client| c.query_all("EmailSubmission/query", &c.account, json!({})).unwrap();
+    let snapshot = |c: &Client| {
+        let contacts = contacts::fetch(c).expect("contacts offered").expect("read contacts");
+        let ids = |list: Vec<Value>| list.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
+        let strings = |list: Vec<Value>| list.iter().map(|v| v.as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
+        [
+            strings(c.query_all("Email/query", &c.account, json!({})).unwrap()),
+            strings(submissions(c)),
+            ids(c.mailboxes().unwrap()),
+            ids(contacts.cards),
+            ids(contacts.books),
+            ids(c.call(json!([["Calendar/get", {"accountId":c.account_for(crate::calendar::CAL),"ids":null}, "g"]]))
+                .unwrap()[0][1]["list"].as_array().unwrap().clone()),
+            strings(c.query_all("CalendarEvent/query", &c.account_for(crate::calendar::CAL), json!({})).unwrap()),
+        ]
+    };
+    let before = [snapshot(&alice), snapshot(&bob)];
+    let tag = format!("v33activity{}", chrono::Utc::now().timestamp_nanos_opt().unwrap());
+    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
+    cleanup.extra.push(Box::new(|| {
+        let ids: BTreeSet<_> = matching(&bob, &tag).into_iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect();
+        let subs: Vec<Value> = bob.get_all("EmailSubmission/get", &bob.account, &submissions(&bob), Some(&json!(["id","emailId"])))
+            .unwrap().into_iter().filter(|s| s["emailId"].as_str().is_some_and(|id| ids.contains(id))).map(|s| s["id"].clone()).collect();
+        if !subs.is_empty() {
+            let r = bob.call(json!([["EmailSubmission/set", {"accountId":bob.account,"destroy":subs}, "cleanup"]])).unwrap();
+            assert_eq!(r[0][1]["destroyed"].as_array().unwrap().len(), subs.len());
+        }
+    }));
+    let fetched = contacts::fetch(&alice).unwrap().unwrap();
+    contacts::install(fetched.books, fetched.cards);
+    let id = contacts::cards().into_iter().find(|c| contacts::display_name(c) == "Bob Test")
+        .expect("Alice's existing Bob contact")["id"].as_str().unwrap().to_owned();
+    let mut page = Page::new();
+    page.select(&id);
+    let (generation, addresses, cursor) = page.mail_wanted().expect("Bob's email activity request");
+    assert!(addresses.contains("bob@barbican.test"));
+    let account = alice.account_for(crate::calendar::CAL);
+    let calendars = alice.call(json!([["Calendar/set", {"accountId":account,"create":{"activity":{"name":tag}}}, "create"]])).unwrap();
+    let calendar = calendars[0][1]["created"]["activity"]["id"].as_str().expect("create activity calendar");
+    let (fixture, cal_account, calendar_id) = (&alice, account.clone(), calendar.to_owned());
+    cleanup.extra.push(Box::new(move || {
+        let r = fixture.call(json!([["Calendar/set", {"accountId":cal_account,"destroy":[calendar_id],"onDestroyRemoveEvents":true}, "cleanup"]])).unwrap();
+        assert_eq!(r[0][1]["destroyed"], json!([calendar_id]));
+    }));
+    let now = chrono::Utc::now();
+    let start = (now + chrono::Duration::days(2)).format("%Y-%m-%dT%H:%M:%S").to_string();
+    let events = alice.call(json!([["CalendarEvent/set", {"accountId":account,"sendSchedulingMessages":false,"create":{"event":{
+        "@type":"Event","title":tag,"start":start,"timeZone":"Etc/UTC","duration":"PT1H","calendarIds":{calendar:true},
+        "organizerCalendarAddress":"mailto:alice@barbican.test",
+        "participants":{
+            "alice":{"@type":"Participant","calendarAddress":"mailto:alice@barbican.test","roles":{"owner":true,"attendee":true}},
+            "bob":{"@type":"Participant","calendarAddress":"mailto:bob@barbican.test","roles":{"attendee":true}}
+        }
+    }}}, "create"]])).unwrap();
+    let event = events[0][1]["created"]["event"]["id"].as_str().expect("create contact activity event");
+    let (fixture, cal_account, event_id) = (&alice, account.clone(), event.to_owned());
+    cleanup.extra.push(Box::new(move || {
+        let r = fixture.call(json!([["CalendarEvent/set", {"accountId":cal_account,"sendSchedulingMessages":false,"destroy":[event_id]}, "cleanup"]])).unwrap();
+        assert_eq!(r[0][1]["destroyed"], json!([event_id]));
+    }));
+    let (event_generation, event_addresses) = page.events_wanted().unwrap();
+    let upcoming = activity::upcoming(&alice, &event_addresses, now).unwrap();
+    let event_index = upcoming.rows.iter().position(|row| row.id == event && row.title == tag).expect("Bob's upcoming event");
+    page.events_loaded(event_generation, Ok(upcoming));
+
+    let subjects = [format!("{tag} first"), format!("{tag} second")];
+    for subject in &subjects { bob.send("alice@barbican.test", subject, subject, None).expect("send from Bob to Alice"); }
+    let start = std::time::Instant::now();
+    let loaded = loop {
+        let result = activity::mail_page(&alice, &addresses, cursor.clone()).expect("query Bob's contact activity");
+        if subjects.iter().all(|s| result.rows.iter().any(|m| &m.title == s)) { break result; }
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "two delivered messages did not reach the contact page");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let rows: Vec<_> = loaded.rows.iter().enumerate().filter(|(_, r)| subjects.contains(&r.title))
+        .map(|(i, r)| (i, r.clone())).collect();
+    page.mail_loaded(generation, Ok(loaded));
+    let mut bitmap = mdshared_text::Bitmap::new(1280, 1000);
+    let mut gfx = Gfx::new();
+    page.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &Colours::new(false),
+        Rect::new(0.0, 0.0, 240.0, 1000.0), Rect::new(240.0, 0.0, 1040.0, 1000.0), &Metrics::DEFAULT, true, false);
+    let row = page.activity_hit(Hit::ActivityEvent(event_index)).expect("visible event");
+    page.press(row.cx(), row.cy());
+    assert!(matches!(page.release(row.cx(), row.cy()), Act::OpenEvent(row) if row.id == event));
+    for (i, row) in rows {
+        let hit = page.activity_hit(Hit::ActivityMail(i)).expect("visible timeline row");
+        page.press(hit.cx(), hit.cy());
+        assert_eq!(page.release(hit.cx(), hit.cy()), Act::OpenMail(row.clone()));
+        assert_eq!(row.account, alice.account);
+        let (message, _) = crate::msgload::fetch_for_open(&alice, &row.id, false).expect("reader opens clicked message");
+        assert_eq!(message["subject"], row.title);
+        assert_eq!(message["from"][0]["email"], "bob@barbican.test");
+    }
+
+    drop(cleanup);
+    let after = [snapshot(&alice), snapshot(&bob)];
+    assert_eq!(after, before, "fixture IDs changed after test cleanup");
+    eprintln!("Fixture counts (mail, submissions, mailboxes, cards, books, calendars, events) restored: Alice {:?}, Bob {:?}",
+        after[0].each_ref().map(BTreeSet::len), after[1].each_ref().map(BTreeSet::len));
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_shared_mailbox() {
     let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
     let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");

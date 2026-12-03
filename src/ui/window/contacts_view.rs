@@ -7,6 +7,7 @@
 use super::*;
 use crate::contacts;
 use crate::contacts_x;
+use crate::contacts_x::activity;
 use crate::ui::contacts_page::{self as cp, Act, MenuItem, Page};
 
 #[derive(Default)]
@@ -19,6 +20,8 @@ pub(super) struct ContactsUi {
     error: Option<String>,
     /// A reload was asked while one ran.
     pub(super) again: bool,
+    mail_activity_loading: bool,
+    event_activity_loading: bool,
 }
 
 impl ContactsUi {
@@ -248,6 +251,7 @@ impl Shell {
         match act {
             Act::None | Act::Unused => {}
             Act::Redraw | Act::Reload => {}
+            Act::ClearSearch => { self.search.clear(); }
             Act::Refetch => self.contacts_load(true),
             Act::Say(s) => self.status = s,
             Act::Copy(t) => { mail::copy_to_clipboard(&t); self.status = "Copied".into(); }
@@ -259,13 +263,13 @@ impl Shell {
             }
             Act::Menu(anchor, items) => self.contacts_menu(cx, anchor, items),
             Act::Favourite { id, on } => self.contacts_favourite(cx, id, on),
-            Act::ShowMail(addr) => {
-                self.leave_settings();
-                self.view = RailItem::Mail;
-                self.status.clear();
-                self.search.field_mut().set_text(&addr);
-                self.run_search(cx, true);
+            Act::OpenMail(row) => {
+                if !self.live().is_some_and(|c| c.account != row.account) {
+                    self.go_view(cx, RailItem::Mail);
+                    if self.view == RailItem::Mail && self.composer.is_none() { self.show_message(cx, &row.id); }
+                }
             }
+            Act::OpenEvent(row) => self.open_global_event(&row.id, &row.day.to_string()),
             Act::PickPhoto => self.contacts_pick_photo(),
             Act::ImportPick => self.contacts_import_pick(),
             Act::ImportRun { skip } => self.contacts_import_run(cx, skip),
@@ -581,7 +585,7 @@ impl Shell {
         if !self.contacts.loaded && !self.contacts.loading && !self.contacts.none && self.contacts.error.is_none() { self.contacts_load(false); }
         let side = if self.folded() { Rect::default() } else { f.side };
         self.contacts_photo();
-        self.contacts_recent();
+        self.contacts_activity();
         let cols = self.col;
         if let Some(page) = self.contacts.page.as_mut() { page.draw(p, &cols, side, f.content, &m, on, on_side); }
         if !self.status.is_empty() {
@@ -623,6 +627,21 @@ impl Shell {
             "rows" => return page.rows.iter().enumerate().map(|(i, r)| format!("{i}:{} <{}>", r.name, r.email)).collect::<Vec<_>>().join("\n"),
             "openside" => match n { Some(i) if i < page.side_len() && page.side_is_target(i) => page.open_side_at(i), _ => return "error no such row".into() },
             "select" => match n.and_then(|i| page.rows.get(i).map(|r| r.id.clone())) { Some(id) => { page.select(&id); Act::Redraw } None => return "error no such row".into() },
+            "activity" => return page.activity_summary(),
+            "hit" => {
+                let hit = match arg.split_once(' ').unwrap_or((arg, "")) {
+                    ("mail", i) => i.parse().ok().map(cp::Hit::ActivityMail),
+                    ("event", i) => i.parse().ok().map(cp::Hit::ActivityEvent),
+                    ("related", i) => i.parse().ok().map(cp::Hit::Related),
+                    ("create", i) => i.parse().ok().map(cp::Hit::CreateRelated),
+                    ("pages", _) => Some(cp::Hit::MailPages),
+                    ("next", _) => Some(cp::Hit::MailNext),
+                    ("previous", _) => Some(cp::Hit::MailPrevious),
+                    _ => None,
+                };
+                return hit.and_then(|h| page.activity_hit(h)).map_or_else(|| "error missing contact activity target".into(),
+                    |r| format!("{:.0} {:.0}", r.cx(), r.cy()));
+            }
             "edit" => { page.start_edit(); Act::Redraw }
             "new" => { page.start_new(); Act::Redraw }
             "cancel" => { page.close_editor(); Act::Redraw }
@@ -745,6 +764,14 @@ pub(super) fn demo_contacts(account: usize) -> Option<(Vec<Value>, Vec<Value>)> 
         }
         if *first || i == 4 { c["keywords"] = json!({"$favorite": true}); }
         if *first { c["addressBookIds"] = json!({"b-work": true}); }
+        if i == 2 {
+            c["addressBookIds"]["b-personal"] = json!(true);
+            c["relatedTo"] = json!({
+                "Lena Sorrel": {"relation": {"colleague": true}},
+                "Ada Fernwood": {"relation": {"colleague": true}},
+                "Morgan Lane": {"relation": {"friend": true}}
+            });
+        }
         if i == 15 { c["name"]["full"] = json!("Ada Fernwood"); }
         cards.push(c);
     }
@@ -890,24 +917,69 @@ impl Shell {
         }
     }
 
-    /// The contact's recent mail is fetched off the UI thread (the demo has two fixed rows).
-    fn contacts_recent(&mut self) {
-        let Some((key, addrs)) = self.contacts.page.as_mut().and_then(|p| p.recent_wanted()) else { return };
-        let Some(c) = self.live() else {
-            if addrs.iter().any(|a| a == "ada.fernwood@example.com") {
-                let rows = vec![("Q3 planning: draft agenda for Thursday".to_string(), "Today".to_string()), ("Re: Hiring plan, second round".to_string(), "18 Nov".to_string())];
-                if let Some(p) = self.contacts.page.as_mut() { p.recent_loaded(key, rows); }
+    /// At most one worker per activity card. Selection changes supersede pending work;
+    /// both the session and the selected contact generation must match on return.
+    fn contacts_activity(&mut self) {
+        let (demo_day, demo_time) = self.cal_today();
+        let live = self.live();
+        let Some(page) = self.contacts.page.as_mut() else { return };
+        if !self.contacts.mail_activity_loading {
+            if let Some((generation, addrs, cursor)) = page.mail_wanted() {
+                if let Some(c) = live.clone() {
+                    self.contacts.mail_activity_loading = true;
+                    std::thread::spawn(move || {
+                        let result = activity::mail_page(&c, &addrs, cursor);
+                        post::hop(move |sh, cx| {
+                            if !sh.is_live(&c) { return; }
+                            sh.contacts.mail_activity_loading = false;
+                            if let Some(p) = sh.contacts.page.as_mut() { p.mail_loaded(generation, result); }
+                            cx.request_redraw_all();
+                        });
+                    });
+                } else {
+                    let mut next = None;
+                    let rows = match self.session {
+                        Session::Demo { account } if addrs.contains("ada.fernwood@example.com") => {
+                            let inbox = demo::inbox(account);
+                            if cursor.position == 0 { next = Some(activity::Cursor::demo(2)); }
+                            [0, 202, 200].into_iter().skip(cursor.position).take(2).filter_map(|i| {
+                                let m = demo::body(&format!("{inbox}-m{i}"), self.demo_now)?;
+                                Some(activity::MailRow {
+                                    account: String::new(), id: m["id"].as_str()?.into(), title: m["subject"].as_str()?.into(),
+                                    date: mail::recent_when(&m["receivedAt"]),
+                                })
+                            }).collect()
+                        }
+                        _ => vec![],
+                    };
+                    page.mail_loaded(generation, Ok(activity::MailPage { rows, next }));
+                }
             }
-            return;
-        };
-        std::thread::spawn(move || {
-            let rows = contacts_x::recent_mail(&c, &addrs, 5).unwrap_or_default();
-            post::hop(move |sh, cx| {
-                if !sh.is_live(&c) { return; }
-                if let Some(p) = sh.contacts.page.as_mut() { p.recent_loaded(key, rows); }
-                cx.request_redraw_all();
-            });
-        });
+        }
+        if !self.contacts.event_activity_loading {
+            if let Some((generation, addrs)) = page.events_wanted() {
+                if let Some(c) = live {
+                    self.contacts.event_activity_loading = true;
+                    std::thread::spawn(move || {
+                        let result = activity::upcoming(&c, &addrs, chrono::Utc::now());
+                        post::hop(move |sh, cx| {
+                            if !sh.is_live(&c) { return; }
+                            sh.contacts.event_activity_loading = false;
+                            if let Some(p) = sh.contacts.page.as_mut() { p.events_loaded(generation, result); }
+                            cx.request_redraw_all();
+                        });
+                    });
+                } else {
+                    let now = crate::recurrence::local_to_zone(demo_time, Some("UTC")).and_utc();
+                    let rows = match self.session {
+                        Session::Demo { account } => crate::ui::demo_cal::data(account, demo_day)
+                            .map(|data| activity::event_rows(&data.events, &addrs, now)).unwrap_or_default(),
+                        _ => vec![],
+                    };
+                    page.events_loaded(generation, Ok(activity::Upcoming { rows, limited: false }));
+                }
+            }
+        }
     }
 
     /// A contact's photo kept on the server is fetched off the UI thread, then shown.
