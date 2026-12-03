@@ -214,7 +214,26 @@ impl QuoteView {
                 return;
             }
         }
+
         let r = edit_region(&self.last, text);
+        self.shift_edit(text, r);
+        self.last.clear();
+        self.last.push_str(text);
+    }
+
+    /// Follow a replacement whose range was captured before the text area edited it.
+    pub fn track_replacement(&mut self, text: &str, old_len: usize, replaced: std::ops::Range<usize>, end: usize) {
+        if self.toggled.is_some() || self.last.len() != old_len || !self.last.is_char_boundary(replaced.start)
+            || !self.last.is_char_boundary(replaced.end) {
+            self.track(text);
+            return;
+        }
+        let start = replaced.start;
+        self.shift_edit(text, (start, replaced.end, end));
+        self.last.replace_range(replaced, &text[start..end]);
+    }
+
+    fn shift_edit(&mut self, text: &str, r: (usize, usize, usize)) {
         // an edit that starts above the open quote and ends inside it: all the changed text is
         // the user's, whole lines of it, and the quote starts after them
         let crossed = self.open && r.0 < self.at && self.at < r.1;
@@ -222,7 +241,6 @@ impl QuoteView {
         let at = floor(text, shift(self.at, r, true));
         self.at = if crossed { line_end(text, r.2) } else { line_end(text, at) };
         self.end = if self.open { floor(text, shift(self.end, r, false)).max(self.at) } else { self.at };
-        self.last = text.to_string();
     }
 
     /// Where the folded quote sits when text follows it: the pill belongs there, on the blank line

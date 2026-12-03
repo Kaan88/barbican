@@ -23,7 +23,8 @@ pub enum Pick {
     Acct(Acct),
     Do(Cmd),
     From(usize),
-    Schedule(i64),
+    Classification(Option<crate::classification::Label>),
+    Spelling(std::ops::Range<usize>, String, crate::ui::composer::SpellAction),
     File(crate::ui::files_page::Tool),
     /// An entry of a Contacts menu (an index into the page's menu).
     Contact(u32),
@@ -322,8 +323,8 @@ impl Shell {
         match res {
             // a draft opens in the composer (Bulwark), unless one is open already; only the active
             // login's own account (a unified row of another login or a shared account would be
-            // saved and sent through this one) and only a plain one (the composer has no rich text:
-            // an HTML draft would lose its formatting and images)
+            // saved and sent through this one). Rich drafts stay in the reader so their formatting
+            // and inline images are preserved.
             Ok((m, _, _)) if m["keywords"]["$draft"].as_bool() == Some(true) && self.composer.is_none() && self.view == RailItem::Mail
                 && self.draft_is_ours(id) && crate::compose::composer_draft(&m) => {
                 self.reader_closed();
@@ -1848,6 +1849,9 @@ impl Shell {
     /// A screenshot is asked for while the page is on screen: the painter has no page pixels,
     /// so WebView2's own picture is drawn in the slot first. False: nothing to wait for.
     pub(super) fn shot_waits(&mut self, path: PathBuf, reply: &Sender<String>) -> bool {
+        // The composer replaces the reader. Its menus must not make a screenshot wait
+        // on the reader's parked WebView.
+        if !self.reader_shown() { return false; }
         // the conversation's card pages too (`window/thread_web.rs`)
         let cards = self.card_shots_wait();
         let main = (self.reader.html && self.rx.place == Some(Place::Shown)) || (self.rx.covered && self.reader.html && self.reader.still.is_none());

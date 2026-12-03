@@ -29,13 +29,21 @@ pub fn presets(now: DateTime<Local>) -> Vec<(&'static str, DateTime<Local>)> {
     v
 }
 
+pub fn parse_date(date: &str) -> Option<NaiveDate> {
+    let date = date.trim();
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+        .or_else(|| NaiveDate::parse_from_str(date, "%d.%m.%Y").ok())
+        .or_else(|| NaiveDate::parse_from_str(date, "%d/%m/%Y").ok())
+}
+
 /// Parse the dialog's date ("2026-11-17", also "17.11.2026" / "17/11/2026") and time
 /// ("08:00", "8:00 pm", "20.15") as local time.
 pub fn parse_local(date: &str, time: &str) -> Option<DateTime<Local>> {
-    let date = date.trim();
-    let d = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
-        .or_else(|| NaiveDate::parse_from_str(date, "%d.%m.%Y").ok())
-        .or_else(|| NaiveDate::parse_from_str(date, "%d/%m/%Y").ok())?;
+    parse_in(&Local, date, time)
+}
+
+fn parse_in<T: TimeZone>(zone: &T, date: &str, time: &str) -> Option<DateTime<T>> {
+    let d = parse_date(date)?;
     let t = time.trim().to_lowercase().replace('.', ":");
     let (clock, pm, am) = match (t.strip_suffix("pm"), t.strip_suffix("am")) {
         (Some(c), _) => (c.trim().to_string(), true, false),
@@ -48,7 +56,7 @@ pub fn parse_local(date: &str, time: &str) -> Option<DateTime<Local>> {
         (h % 12) + if pm { 12 } else { 0 }
     } else { h };
     let t = NaiveTime::from_hms_opt(h, m, 0)?;
-    Local.from_local_datetime(&d.and_time(t)).earliest()
+    zone.from_local_datetime(&d.and_time(t)).earliest()
 }
 
 /// Bulwark's checks before a time is taken. `max` is maxDelayedSend in seconds (0: no hold).
@@ -168,6 +176,14 @@ mod tests {
         assert_eq!(validate(Some(local(2026, 11, 16, 11, 0)), now, 7 * 86400, true), Err("Choose a future date and time."));
         assert_eq!(validate(Some(local(2026, 11, 30, 8, 0)), now, 7 * 86400, true), Err("This time is later than the server allows."));
         assert_eq!(validate(Some(local(2026, 11, 17, 8, 0)), now, 0, true), Err("Scheduled send is not supported for this account."));
+    }
+
+    #[test]
+    fn daylight_saving_rejects_a_gap_and_picks_the_first_repeated_minute() {
+        let zone = chrono_tz::America::New_York;
+        assert!(parse_in(&zone, "2026-03-08", "02:30").is_none());
+        let time = parse_in(&zone, "2026-11-01", "01:30").unwrap();
+        assert_eq!(time.with_timezone(&chrono::Utc).format("%H:%M").to_string(), "05:30");
     }
 
     #[test]

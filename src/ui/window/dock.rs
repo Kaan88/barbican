@@ -154,8 +154,14 @@ impl Shell {
         true
     }
 
+    pub(super) fn draft_ids_in_use(&self) -> Vec<String> {
+        let active = self.composer.as_ref().and_then(|_| compose::snapshot().draft_id().map(String::from));
+        active.into_iter().chain(self.dock.slots.iter().filter_map(|s| s.state.draft_id().map(String::from))).collect()
+    }
+
     /// Saves parked draft `id` to the server (over its earlier draft, if it has one).
     fn park_save(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
+        let protected = self.draft_ids_in_use();
         let offline = !matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let Some(s) = self.dock.slot(id) else { return };
         if offline { s.save = Save::Failed("Not connected".into()); s.then = Then::Stay; return cx.request_redraw_all(); }
@@ -169,7 +175,7 @@ impl Shell {
                 let c = client.clone();
                 let replace = o.replaces_draft.clone();
                 std::thread::spawn(move || {
-                    let r = c.save_draft(&o, replace.as_deref());
+                    let r = c.save_draft(&o, replace.as_deref(), &protected);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         sh.park_saved(cx, id, r.map(|d| (d, key)));
@@ -266,6 +272,7 @@ impl Shell {
         // a file still uploading for it follows it to its new generation
         self.dock.renames.push((k.gen, crate::autosave::gen()));
         k.gen = crate::autosave::gen();
+        k.spelling.rearm();
         k.busy = None;
         k.body_dirty = true;
         k.sync_body();
@@ -277,6 +284,8 @@ impl Shell {
         self.menu = None;
         self.rx.draft = None;
         self.load_recipients();
+        self.load_mention_directory();
+        self.load_inline_previews();
         // parked before its identities came (or recovered): read them again; a From the user
         // picked stays (`identities_loaded` keeps a chosen one)
         if matches!(self.session, Session::Live { .. } | Session::Demo { .. }) && compose::from_list().is_empty() {
@@ -356,7 +365,7 @@ impl Shell {
         let account = self.rec_account();
         let Some(s) = self.dock.slot(id) else { return };
         if s.comp.recovery.is_empty() { s.comp.recovery = crate::recovery::new_id(); }
-        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out).with_from_id(&s.comp.from_id).with_missing(s.comp.missing.clone());
+        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out).with_from_id(&s.comp.from_id);
         crate::recovery::put(e);
     }
 
@@ -378,7 +387,7 @@ impl Shell {
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
         let o = compose::outgoing(f);
         let id = compose::identity_id_at(k.from_index);
-        crate::recovery::put(crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o).with_from_id(&id).with_missing(k.missing.clone()));
+        crate::recovery::put(crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o).with_from_id(&id));
         self.dock.rec_written = Some(k.recovery.clone());
         self.dock.rec_key = key;
     }
@@ -420,16 +429,21 @@ impl Shell {
         // the open composer's own state is put aside while the slots are built, and given back
         let (cur, cur_doc) = (compose::snapshot(), crate::rte::doc());
         let mut ids = vec![];
+        let mut kept_original = false;
         for e in entries {
+            let (doc, quoted_inline, complete) = e.document();
+            kept_original |= !complete && e.draft_id.is_some();
             compose::set_recovered(compose::Recovered {
                 in_reply_to: e.in_reply_to.clone(), references: e.references.clone(), answering: e.answering.clone(),
-                forwarding: e.forwarding, attachments: e.attachments(), draft_id: e.draft_id.clone(),
+                forwarding: e.forwarding, attachments: e.attachments(),
+                draft_id: e.draft_id.clone().filter(|_| complete), quoted_inline,
             });
-            crate::rte::set_doc(crate::rte::model::Doc::from_text(&e.text));
+            crate::rte::set_doc(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
             let mut comp = Composer::new(&e.title, &e.of, &o);
             comp.recovery = e.id.clone();
             comp.priority = e.priority;
+            comp.classification = e.classification;
             comp.from_index = e.from_index;
             comp.from_override = e.from_override.clone();
             // the identity is found again by its address when the list is read (not its place)
@@ -447,13 +461,18 @@ impl Shell {
             let key = compose::content_key(&comp.saved_form());
             self.dock.seq += 1;
             let id = self.dock.seq;
-            self.dock.slots.push(Slot { id, comp, state: compose::snapshot(), doc: crate::rte::doc(), key, out: e.to_outgoing(), save: Save::Unsaved, then: Then::Stay, reply: None });
+            let out = e.to_outgoing();
+            self.dock.slots.push(Slot { id, comp, state: compose::snapshot(), doc: crate::rte::doc(), key, out, save: Save::Unsaved, then: Then::Stay, reply: None });
             ids.push(id);
         }
         compose::restore(cur);
         crate::rte::set_doc(cur_doc);
         for id in ids { self.park_save(cx, id); }
-        self.status = "Recovered drafts restored: they are being saved to Drafts.".into();
+        self.status = if kept_original {
+            "Recovered copies are being saved to Drafts. The original drafts were kept."
+        } else {
+            "Recovered drafts restored: they are being saved to Drafts."
+        }.into();
         cx.request_redraw_all();
     }
 

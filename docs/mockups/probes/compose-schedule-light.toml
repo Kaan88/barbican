@@ -1,0 +1,46 @@
+mock = "compose-schedule"
+theme = "light"
+demo = "mockups"
+steps = ["composer new Ada Fernwood <ada.fernwood@example.com>", "composer set subject Re: Q3 planning", "composer set body Hi Ada,\\n\\nHere is the agenda.", "composer schedule-dialog", "sleep 0.3", "composer state ?? Schedule send"]
+
+[[probe]]
+id = "C4.dialog-left"
+pkg = "C4"
+kind = "edge"
+axis = "x"
+line = 325
+from = 343
+to = 378
+token = "--popup-line"
+ctol = 4
+expect = 360
+tol = 2
+
+[[probe]]
+id = "C4.dialog-width"
+pkg = "C4"
+kind = "span"
+axis = "x"
+at = [640, 235]
+scan = [211, 565]
+token = "--popup"
+ctol = 3
+expect = 558
+tol = 3
+
+[[probe]]
+id = "C4.schedule-action"
+pkg = "C4"
+kind = "present"
+rect = [768, 535, 895, 630]
+token = "--accent"
+ctol = 4
+min = 1000
+
+[[probe]]
+id = "C4.backdrop-page"
+pkg = "C4"
+kind = "color"
+at = [1100, 150]
+hex = "#b5b5b5"
+tol = 4
