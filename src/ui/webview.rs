@@ -732,6 +732,79 @@ mod imp {
             Some((img.width, img.height, img.rgba))
         }
 
+        /// Writes `still` (RGBA, the view's size) into the window's own pixels under the view, just
+        /// before the view is parked (v32-flicker). The window's frame is copied to the screen with
+        /// its children clipped out, so under a shown view its pixels are whatever was last copied
+        /// there while nothing covered it: the frame that showed the last menu, or the reader as it
+        /// loaded. The host moves the view away before it copies the new frame, and the compositor
+        /// can show those old pixels for a frame in between (a flash of an old menu or of a blank
+        /// page under a new menu). With the still painted there first, that frame shows the page.
+        /// Nothing when the view's place on screen does not match the still's size.
+        pub fn prime(&self, still: &(u32, u32, Vec<u8>)) {
+            use windows::Win32::Foundation::{POINT, RECT};
+            use windows::Win32::Graphics::Gdi::MapWindowPoints;
+            use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+            let (w, h, rgba) = still;
+            if *w == 0 || *h == 0 || rgba.len() != *w as usize * *h as usize * 4 { return; }
+            let hwnd = HWND(self.view.hwnd().0 as _);
+            // SAFETY: handle queries on this thread's windows.
+            let at = unsafe {
+                let root = GetAncestor(hwnd, GA_ROOT);
+                let mut r = RECT::default();
+                if root.is_invalid() || GetWindowRect(hwnd, &mut r).is_err() { return; }
+                let mut at = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+                MapWindowPoints(None, Some(root), &mut at);
+                at
+            };
+            if at[1].x - at[0].x != *w as i32 || at[1].y - at[0].y != *h as i32 { return; }
+            let bgra: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+            self.paint_under((at[0].x, at[0].y, *w, *h), &bgra);
+        }
+
+        /// The view is about to be shown at `slot` (it was hidden or parked): the frame's own pixels
+        /// there (`bmp`, the painter's premultiplied BGRA) are written under it first. Until
+        /// WebView2 has drawn its first frame the view shows what is under it, and the frame was
+        /// copied to the screen with the view clipped out: without this, the window as it was
+        /// before (the Files list behind a new preview) shows through it for a few frames.
+        pub fn prime_show(&self, slot: Rect, scale: f32, bmp: &mdshared_text::Bitmap) {
+            let edge = |v: f32| (v * scale).round() as i64;
+            let (x0, y0) = (edge(slot.x).max(0), edge(slot.y).max(0));
+            let (x1, y1) = (edge(slot.right()).min(bmp.width as i64), edge(slot.bottom()).min(bmp.height as i64));
+            if x1 <= x0 || y1 <= y0 { return; }
+            let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+            let stride = bmp.width as usize * 4;
+            let mut rows = Vec::with_capacity(w * h * 4);
+            for y in y0 as usize..y1 as usize {
+                let o = y * stride + x0 as usize * 4;
+                rows.extend(bmp.pixels[o..o + w * 4].chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]));
+            }
+            self.paint_under((x0 as i32, y0 as i32, w as u32, h as u32), &rows);
+        }
+
+        /// Writes `bgra` (`w` x `h` opaque pixels) at device `x, y` of the window's own pixels,
+        /// under its children: a cache DC with no DCX_CLIPCHILDREN.
+        fn paint_under(&self, (x, y, w, h): (i32, i32, u32, u32), bgra: &[u8]) {
+            use windows::Win32::Graphics::Gdi::{GdiFlush, GetDCEx, ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DCX_CACHE, DIB_RGB_COLORS};
+            // tools/flicker's A/B switch (automation runs only): the build as it was without it
+            if crate::automation::enabled() && std::env::var_os("MDMAIL_FLICKER_NO_PRIME").is_some() { return; }
+            if w == 0 || h == 0 || bgra.len() != w as usize * h as usize * 4 { return; }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+                ..Default::default()
+            };
+            // SAFETY: handles of this thread's windows; the DIB rows are `w` x `h` 32-bit pixels we
+            // own for the length of the call; the cache DC is released on every path.
+            unsafe {
+                let root = GetAncestor(HWND(self.view.hwnd().0 as _), GA_ROOT);
+                if root.is_invalid() { return; }
+                let dc = GetDCEx(Some(root), None, DCX_CACHE);
+                if dc.is_invalid() { return; }
+                SetDIBitsToDevice(dc, x, y, w, h, 0, 0, 0, h, bgra.as_ptr().cast(), &info, DIB_RGB_COLORS);
+                let _ = GdiFlush();
+                ReleaseDC(Some(root), dc);
+            }
+        }
+
         /// Asks WebView2 for its own picture; it comes back as `WebEvent::Preview(n, png)`.
         pub fn preview(&mut self) -> Result<u64, String> {
             self.previews += 1;
@@ -815,6 +888,8 @@ impl MailWeb {
     pub fn script(&self, _js: &str) {}
     pub fn place(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _slot: Rect, _place: Place) {}
     pub fn capture(&self, _cx: &mdshared_ui::host::Cx<'_, super::Msg>) -> Option<(u32, u32, Vec<u8>)> { None }
+    pub fn prime(&self, _still: &(u32, u32, Vec<u8>)) {}
+    pub fn prime_show(&self, _slot: Rect, _scale: f32, _bmp: &mdshared_text::Bitmap) {}
     pub fn preview(&mut self) -> Result<u64, String> { Err("no HTML view".into()) }
     pub fn focus(&self, _into: bool) {}
     pub fn forget(self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}

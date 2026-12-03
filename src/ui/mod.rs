@@ -44,6 +44,7 @@ pub mod empty;
 pub mod caret;
 pub mod fieldstyle;
 pub mod fx;
+pub mod framerec;
 pub mod folder_tree;
 pub mod icons;
 pub mod layout;
