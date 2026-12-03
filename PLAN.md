@@ -2082,3 +2082,78 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 
 - Merged main `15f8d82`. The composer keeps its directory, templates, priority and classification, while identity changes update the From list and preserve a chosen sender. Shared-mail and spelling-dictionary settings retain their validation. Shared state and the mention directory both reset on sign-out. The loopback tests use main's connector and the merged draft calls use the current signature.
 - Empty Trash checks for a stalled page of missing IDs and bounds retries from the first result count. An already-removed draft still discards successfully. The bell's Mark all read updates local state only. An individual notice is acknowledged after it is opened, dismissed or fully shown in its own toast. Notice retention uses an ID set to check existing entries.
+
+## v32-flicker — animations and transitions, frame by frame (2026-12-03)
+
+- `tools/flicker/` (README there) records every frame the window draws (`rec start DIR` on the
+  automation channel, `src/ui/framerec.rs`, automation runs only) and every frame DWM composes for
+  it (Windows Graphics Capture), on one QPC clock, then `analyze.py` flags pixels that go somewhere
+  and come back. Cases: Settings hover (slow, fast, in and out), the body menu in the reader and in
+  a conversation card (open, close, click away, repeated parks), list and sidebar hover, row menu
+  and cascade, account menu, toast, palette, shortcuts sheet, notification centre, tooltip, reader
+  switching, Files PDF preview; light and dark at 100 %. Evidence and index:
+  `review/img/flicker/index.md`.
+- Settings categories hover (owner's report): the hover fill faded with `rbox_a` over the side
+  pane, which is frosted chrome while the window has the focus. Below 1 the blend keeps the chrome
+  mark and the compositor shows it as a shade of Mica; at 1 it is an opaque flat pixel, so the row
+  jumped from the backdrop's tint to flat grey on the fade's last frame and back on the first frame
+  of the fade out. `fx::fade_fill` draws the row without and with the fill and mixes them with the
+  painter's key-aware fade. The background test window is never focused, so this is shown by
+  `a_nav_hover_over_frosted_chrome_fades_without_a_step` (toolkit painter, frost key, DWM over):
+  a final step of 8+ levels before, at most 3 per frame after. The folder drop mark uses it too.
+- Message body menu (owner's report): the window's frame is copied with its children clipped out,
+  and the host moves a WebView2 child before copying the new frame. Under a page the window kept
+  the last frame copied while nothing covered it, and WGC caught it for one composed frame: the
+  previous menu inside the page slot when a new one opened, pixel-identical to the frame drawn when
+  the earlier menu closed (3 of 6 trials). The page also came back over the menu as its fade-out
+  started, cutting the menu where it covered the page. Now the pages stay parked under their
+  stills until the popup's fade is done, the fade runs over the still, and `MailWeb::prime`
+  writes the still under the page just before it parks (0 of 6). Card pages and Files previews
+  do the same.
+- Files PDF preview: the view was shown before WebView2 drew, and the Files list showed through
+  it for about 22 ms. `MailWeb::prime_show` writes the frame's pixels under the view before it
+  shows. A popup over the preview flashed the whole Files list for one frame; with the prime it
+  does not (A/B with `MDMAIL_FLICKER_NO_PRIME=1`). The placeholder stays white: a grey one (the
+  viewer's #333333) showed WebView2's light first PDF frame as a flash (4 of 5 runs, 0 of 3 with
+  white); the viewer's own grey before its white page remains (WebView2's).
+- Menus never faded in: the motion read the menu's rectangle before the menu's draw placed it, so
+  the fade ran over an empty rectangle at the window's corner (the stray 14 x 14 redraws) and the
+  menu appeared in one frame. The open menu is placed before the motion step (`WinMenu::place`).
+  With fades working, one over a live Files preview started from the placeholder under it (a white
+  block for a frame): fades skip a live Files page as they skip the reader's and the cards', and
+  the preview stays parked through a popup's fade-out as the pages do.
+- After the reboot: merged origin/main 64a2952 (toolkit f43818d; its host, frost, painter and
+  crossfade code behind these findings is unchanged). The fixed cases were captured again on the
+  merged build and on a baseline of main with only the recorder added (`flicker-m-base`,
+  `flicker-m-fix`): main still flashes under the pages (the first right-click in a fresh message
+  showed "No message selected" inside it for 13 ms; a card page 7 ms; the Files list through a
+  PDF preview at open and under a popup), the merged fix does not. It showed one more: the Files
+  preview coming back from parked had its still dropped a frame early, so the prime wrote a white
+  placeholder under it (one frame); the still is now drawn through the un-park frame (0 of 6).
+- Not changed: a list row's hover cross-fades the date and its hover buttons (by design); leaving
+  an HTML message hides the page at once and the next message fades in from the reader's
+  background (no blank frame beyond the fade's first); a body menu over a live page still opens
+  without a fade, since no still is in the last frame to fade from.
+- Toolkit asks (not edited): present a child's old and new rectangles before `children.apply`
+  moves or shows it (the general fix for what `MailWeb::prime*` works around); make blended fills
+  over frosted chrome key-aware (or document it). Details in the lane report.
+- Not verified: 150 % scale (one 100 % monitor here), the focused window's Mica on a real screen,
+  the keyboard focus returning to a page that stays parked a few frames longer after its menu.
+
+### v32-flicker review fixes and merge of origin/main 72b2947
+
+- A page shown again while parked under a closing popup (theme change, remote content let in)
+  kept a stale still for a popup opened within the fade-out. The pages' shows are recorded when
+  they park (`Shell::page_shows`) and the linger holds only while none changed; a changed page
+  comes back at once (its fade-out is then cut, as before v32-flicker) and the next popup captures
+  it afresh. `park-restyle` in tools/flicker drives it.
+- The Files preview is primed and shown only from a draw call whose damage holds its whole slot;
+  otherwise it waits a frame (redraw of the slot asked).
+- Merged origin/main 72b2947 (v32-composer, v32-push; toolkit still f43818d): only CHANGELOG and
+  PLAN conflicted; the park code in `reading.rs` merged untouched. On the merged build: park-repeat
+  0 flashes in 12 trials (light, dark), card and reader menus 0, Files preview only WebView2's own
+  PDF toolbar and bootstrap frames. Tests 2048 passed; mockshot 80/80 on 20 screens.
+- Found, not changed (also on main): switching the theme with an HTML message open shows the page
+  in the new colours for one frame (8 ms) before its own fade from the old rendering runs (dark,
+  white, grey, then light). It is inside the page (the reader shell's `reshow`/`reveal`, the view
+  stays placed), `theme-reader` in tools/flicker.

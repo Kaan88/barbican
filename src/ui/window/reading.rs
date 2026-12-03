@@ -115,8 +115,13 @@ pub struct Rx {
     pub thumbs: ThumbGuard,
     /// Links clicked in the page and what was done with them.
     pub links: Vec<String>,
-    /// A popup covers the page (it is parked, its still drawn).
+    /// A popup covers the page (it is parked, its still drawn), or one that closed still fades.
     pub covered: bool,
+    /// A popup was open in the last frame.
+    pub open_last: bool,
+    /// The pages' shows when they were parked (`Shell::page_shows`): one shown again while
+    /// parked has a stale still, so the pages come back rather than linger under it.
+    pub parked_shows: u64,
     /// How the last still was made.
     pub capture: String,
     pub preview: Option<(u64, Purpose)>,
@@ -270,12 +275,25 @@ impl Shell {
     /// (`capture_child`, else WebView2's own picture), so the page can be parked under it.
     pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
         // the page is a native child: left in place it would hide a popup and take its pointer
-        let covered = self.popups().any();
+        let open = self.popups().any();
+        // a popup that closed over the pages fades out where it was (`fx.popup`): they stay parked
+        // under their stills until it has, and for the frame it closed in, so the fade is of the
+        // still and not cut where a page comes back over it, and the last frame copied under the
+        // pages before they return shows them, not the menu (v32-flicker)
+        // A page shown again while parked (a theme change, remote content let in) has a stale
+        // still: no lingering then, so a popup that opens next captures the page afresh
+        let lingering = !open && self.rx.covered && (self.rx.open_last || self.popup_fading())
+            && self.page_shows() == self.rx.parked_shows;
+        self.rx.open_last = open;
+        let covered = open || lingering;
         let shown = self.rx.place == Some(Place::Shown);
+        if covered && !self.rx.covered { self.rx.parked_shows = self.page_shows(); }
         if covered && !self.rx.covered && shown && self.reader.html {
             let img = self.web.as_ref().and_then(|w| w.capture(cx));
             match img {
                 Some(i) => {
+                    // the window's own pixels under the page, before the host parks it (`MailWeb::prime`)
+                    if let Some(w) = self.web.as_ref() { w.prime(&i); }
                     self.reader.still = Some(i);
                     self.reader.show_still = true;
                     self.rx.capture = "capture_child (Parent): real pixels".into();
@@ -294,6 +312,9 @@ impl Shell {
 
     /// After the frame: the view goes in its slot (shown, parked under a popup, or hidden).
     pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame) {
+        // parked after its popup closed (`web_before_draw`): the next frame brings the pages (the
+        // reader's, the cards', the Files preview's) back once nothing fades over them any more
+        if self.rx.covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
         let shown = self.reader_shown() && self.view == RailItem::Mail;
         self.place_card_webs(cx, shown);
