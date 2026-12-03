@@ -63,6 +63,7 @@ mod masked;
 mod subaddr;
 mod jmap;
 mod mailview;
+mod code_preview;
 mod msgload;
 mod rte;
 mod mail;

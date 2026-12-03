@@ -89,9 +89,9 @@ pub enum WebEvent {
     /// A right-click (or Shift+F10, the Menu key) in the message: what is under it, validated
     /// (`body_menu::parse`).
     Body(crate::ui::body_menu::Hit),
-    /// Text from the app-created Copy code button of show `n`, how much of it was scrolled off
-    /// screen, and why the page refused it (empty: it did not).
-    CopyCode(u64, String, usize, String),
+    /// The whole text (textContent) of the code block whose app-created Copy code button was
+    /// clicked in show `n`, or why none came ("size": too long). The app previews it before copying.
+    CopyCode(u64, String, String),
     /// A conversation card's page (`MailWeb::create_card`) measured show `n`: its height (CSS px)
     /// and whether it is wider than its view.
     Height(u64, f32, bool),
@@ -164,11 +164,9 @@ fn page_code(json: &str) -> Option<WebEvent> {
     let v: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
     let seq = v.first()?.as_u64()?;
     let text = v.get(1)?.as_str()?.to_string();
-    let off = v.get(2).and_then(|o| o.as_u64()).unwrap_or(0) as usize;
-    let mut why: String = v.get(3).and_then(|w| w.as_str()).unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
-    // a cut: which line (`code_refused` says it)
-    if why == "cut" || why == "scrolled" { if let Some(line) = v.get(4).and_then(|l| l.as_u64()).filter(|l| *l > 0) { why = format!("{why}{}", line.min(9_999_999)); } }
-    (seq > 0 && (!text.is_empty() || !why.is_empty()) && text.len() <= 512 * 1024).then_some(WebEvent::CopyCode(seq, text, off, why))
+    // why the page posted no text ("size": past what it posts)
+    let why: String = v.get(2).and_then(|w| w.as_str()).unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
+    (seq > 0 && (!text.is_empty() || !why.is_empty()) && text.len() <= 512 * 1024).then_some(WebEvent::CopyCode(seq, text, why))
 }
 
 /// A key WebView2 raised as an accelerator (virtual key `vk`, the modifiers held): the window's

@@ -138,6 +138,11 @@ pub struct Rx {
     pub hover_pick: Option<usize>,
     /// "Open anyway?" about a risky attachment, while it is up.
     pub risky: Option<RiskyAsk>,
+    /// Copy code's preview, while it is up (`ui/code_dialog.rs`).
+    /// The demo's body for the messages opened next (`reader-pref body-from FILE`, automation):
+    /// a real message's body parts, so a delivered mail can be shown in the demo window.
+    pub demo_body: Option<Value>,
+    pub code: Option<crate::ui::code_dialog::CodeDialog>,
     /// The conversation's card pages and what its cards wait for (`window/thread_web.rs`).
     pub cards: super::thread_web::Pool,
 }
@@ -193,9 +198,9 @@ impl Shell {
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
             WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
-            WebEvent::CopyCode(n, text, off, why) => {
+            WebEvent::CopyCode(n, text, why) => {
                 if n == self.rx.seq && n == self.rx.revealed && self.reader.html && !self.rx.covered && self.reader.is_ready() {
-                    self.copy_code_block(cx, &text, off, &why);
+                    self.copy_code_block(cx, text, &why, None);
                 }
             }
             // a conversation's page passes the wheel on: the pane scrolls
@@ -268,6 +273,7 @@ impl Shell {
         self.rx.shown_row = None;
         self.rx.closed.clear();
         self.risky_close();
+        self.rx.code = None;
         if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); }
     }
 
@@ -1436,6 +1442,10 @@ impl Shell {
         self.draw_picker(cx, p);
         self.draw_draft(cx, p);
         self.draw_risky(cx, p);
+        let (w, h) = cx.size();
+        let pal = self.col.pal;
+        let hc = cx.high_contrast() || crate::a11y::A11y::load().more_contrast;
+        if let Some(d) = self.rx.code.as_mut() { d.draw(p, &pal, Rect::new(0.0, 0.0, w, h), hc); }
     }
 
     // ---------------- "Open anyway?" ----------------
@@ -1491,6 +1501,7 @@ impl Shell {
 
     /// Events while the picker or the composer placeholder is up: they take them all. True: taken.
     pub(super) fn modal_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.rx.code.is_some() { return self.code_event(cx, event); }
         if self.rx.risky.is_some() {
             match event {
                 // a press beside the buttons does nothing: the second click of a double click lands there
@@ -1918,6 +1929,10 @@ impl Shell {
             "conv": self.conv_probe(),
             "attachments": self.reader.atts.iter().map(|a| json!({"name": a.name, "size": a.size, "thumb": a.thumb.is_some()})).collect::<Vec<_>>(),
             "last": self.rx.last,
+            "code": self.rx.code.as_ref().map(|d| json!({"rows": d.preview.rows.iter().map(crate::code_preview::row_text).collect::<Vec<_>>(),
+                "gutter": d.preview.rows.iter().map(|r| [r.first, r.last]).collect::<Vec<_>>(), "lines": d.preview.lines, "chars": d.preview.chars,
+                "hidden": d.preview.hidden, "bidi": d.preview.bidi, "summary": d.preview.summary(), "warning": d.preview.warning(),
+                "focus": format!("{:?}", d.focus), "offset": d.scroll.offset(), "card": d.card, "text": d.preview.text})),
             "risky": self.rx.risky.as_ref().map(|q| json!({"name": q.name, "age_ms": cx.now().saturating_duration_since(q.at).as_millis() as u64})),
             "draft": self.rx.draft.as_ref().map(|d| json!({"kind": d.kind, "to": d.to, "cc": d.cc, "bcc": d.bcc, "subject": d.subject, "of": d.of})),
             "picker": self.rx.picker.as_ref().map(|p| json!({"ids": p.ids, "chosen": p.chosen(), "source": p.source, "names": p.outline.visible().iter().map(|r| p.names.get(&r.id).map(|n| n.0.clone()).unwrap_or_default()).collect::<Vec<_>>(), "rows": p.outline.visible().iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
@@ -1942,7 +1957,11 @@ impl Shell {
                         settings::Settings::put("showRowActionButton", Some(json!(rest.ends_with("on"))));
                     }
                     "fixture on" => self.rx.reader_fixture = true,
-                    _ => return Some("usage: reader-pref showRowActionButton on|off | fixture on".into()),
+                    r if r.starts_with("body-from ") => match std::fs::read_to_string(r[10..].trim()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                        Some(m) if m.is_object() => self.rx.demo_body = Some(m),
+                        _ => return Some("error body-from: no message JSON there".into()),
+                    },
+                    _ => return Some("usage: reader-pref showRowActionButton on|off | fixture on | body-from FILE".into()),
                 }
                 cx.request_redraw_all();
                 "ok".into()
@@ -2073,6 +2092,27 @@ impl Shell {
                 self.refresh_banners();
                 cx.request_redraw_all();
                 "ok".into()
+            }
+            // Copy code's preview: `code-preview "json string"` (or plain text) opens it as a button
+            // click would; `code-preview copy|cancel|key K`
+            "code-preview" => {
+                let arg = rest.trim();
+                match arg {
+                    "copy" => { self.code_answer(cx, crate::ui::code_dialog::Answer::Copy); format!("ok {}", self.status) }
+                    "cancel" => { self.code_answer(cx, crate::ui::code_dialog::Answer::Cancel); "ok".into() }
+                    k if k.starts_with("key ") => match mdshared_ui::keys::parse(&k[4..]) {
+                        Some(chord) => {
+                            self.code_event(cx, &Event::Key(KeyPress { name: Some(chord.key), mods: chord.mods, text: None, repeat: false }));
+                            format!("ok open={} {}", self.rx.code.is_some(), self.status)
+                        }
+                        None => format!("unknown key {}", &k[4..]),
+                    },
+                    _ => {
+                        let text = if arg.starts_with('"') { match serde_json::from_str::<String>(arg) { Ok(t) => t, Err(e) => return Some(format!("error {e}")) } } else { arg.to_string() };
+                        self.copy_code_block(cx, text, "", None);
+                        format!("ok open={} {}", self.rx.code.is_some(), self.status)
+                    }
+                }
             }
             "att" if rest == "confirm" => { self.risky_answer(cx, 1); format!("ok {} asked={}", self.rx.last, self.rx.risky.is_some()) }
             "att" if rest == "cancel" => { self.risky_close(); cx.request_redraw_all(); "ok".into() }

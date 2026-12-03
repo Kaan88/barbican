@@ -99,7 +99,7 @@ impl Shell {
 
     /// The show on screen in the page, when it is the latest one asked for (None while the next
     /// message's page is loading, or on another page).
-    fn body_page_show(&self, page: &BodyPage) -> Option<u64> {
+    pub(super) fn body_page_show(&self, page: &BodyPage) -> Option<u64> {
         match page {
             BodyPage::Reader => {
                 let view = self.web.as_ref().map(|w| w.seq()).unwrap_or(0);
@@ -163,7 +163,7 @@ impl Shell {
     }
 
     /// The keyboard into the page, or out of it to the window.
-    fn body_page_focus(&self, page: &BodyPage, into: bool) {
+    pub(super) fn body_page_focus(&self, page: &BodyPage, into: bool) {
         // a background (automation) window never moves native focus (`ui::background`): WebView2's
         // focus move would bring it to the front, as the reader's own F6 path knows
         if self.background { return; }

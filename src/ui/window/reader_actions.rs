@@ -664,17 +664,60 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// A message's Copy code button: the text that showed in the block goes to the clipboard,
-    /// and the toast shows its start, its end and its line count (`reader::code_copy`). `off`:
-    /// how much of it was scrolled off screen; `why`: the page refused it (text cut off by its box).
-    pub(super) fn copy_code_block(&mut self, cx: &mut Cx<'_, Msg>, text: &str, off: usize, why: &str) {
-        let res = if why.is_empty() { reader::code_copy(text, off) } else { Err(reader::code_refused(why)) };
-        self.status = match res {
-            Ok((toast, copy)) => if crate::platform::copy_text(&copy) { toast } else { "Could not copy the code.".into() },
-            Err(why) => why,
-        };
-        self.rx.last = format!("copy code {} off {off} {why}", text.len());
+    /// A message's Copy code button (`card`: in that conversation card's page): the code block's
+    /// whole text is shown in the preview (`ui/code_dialog.rs`) and nothing is copied until Copy
+    /// there. `why`: the page posted no text ("size": too long to post).
+    pub(super) fn copy_code_block(&mut self, cx: &mut Cx<'_, Msg>, text: String, why: &str, card: Option<String>) {
+        self.rx.last = format!("copy code {} {why}", text.len());
+        let res = if why.is_empty() { crate::code_preview::preview(text) } else { Err(crate::code_preview::too_long()) };
+        match res {
+            Ok(p) => {
+                // the keys go to the dialog, never to the page under it (as for the body's menu;
+                // a background window never moves native focus, `body_page_focus`); the page gets
+                // the keyboard back after if it had it
+                let back = self.rx.web_focus;
+                let page = card.clone().map_or(crate::ui::body_menu::BodyPage::Reader, crate::ui::body_menu::BodyPage::Card);
+                self.body_page_focus(&page, false);
+                self.focus.focus(Fid::Reader);
+                self.rx.code = Some(crate::ui::code_dialog::CodeDialog::new(p, back, card));
+                self.popup_opened(cx);
+            }
+            Err(why) => self.status = why,
+        }
         cx.request_redraw_all();
+    }
+
+    /// Copy or Cancel in Copy code's preview: Copy writes the previewed text as it is (byte for
+    /// byte, `platform::copy_exact`) and says how many lines; the page gets the keyboard back if
+    /// it had it.
+    pub(super) fn code_answer(&mut self, cx: &mut Cx<'_, Msg>, answer: crate::ui::code_dialog::Answer) {
+        let Some(d) = self.rx.code.take() else { return };
+        if answer == crate::ui::code_dialog::Answer::Copy {
+            self.status = if crate::platform::copy_exact(&d.preview.text) { d.preview.copied() } else { "Could not copy the code.".into() };
+        }
+        self.rx.last = format!("copy code {answer:?} {}", d.preview.text.len());
+        if d.back_to_page {
+            let page = d.card.clone().map_or(crate::ui::body_menu::BodyPage::Reader, crate::ui::body_menu::BodyPage::Card);
+            if self.body_page_show(&page).is_some() { self.body_page_focus(&page, true); }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Input while Copy code's preview is up: it takes all of it.
+    pub(super) fn code_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(d) = self.rx.code.as_mut() else { return false };
+        let answer = match event {
+            Event::Key(k) => match &k.name { Some(name) => d.key(name, k.mods, k.repeat), None => None },
+            Event::PointerMove { x, y } => { if d.pointer(*x, *y) { cx.request_redraw_all(); } return true; }
+            Event::Press { x, y, .. } => { d.press(*x, *y); None }
+            Event::Release { x, y, .. } => d.release(*x, *y),
+            Event::Wheel { dx, dy, .. } => { d.wheel(*dx, *dy); None }
+            Event::Text(_) => None,
+            _ => return false,
+        };
+        if let Some(a) = answer { self.code_answer(cx, a); }
+        cx.request_redraw_all();
+        true
     }
 
     fn phish_rows(&self, ids: &[String]) -> Vec<(String, Option<Value>, Vec<String>)> {
