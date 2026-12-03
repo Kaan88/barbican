@@ -368,7 +368,7 @@ function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setPropert
 window.__bb={
  show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
-f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;background:'+bg;
+f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;opacity:0;background:'+bg;
  f._bg=bg;f._s=s;f._terms=terms||[];nxt=f;var done=false,t0=0;
 function ready(){if(done||seq!==s)return;done=true;post('ready:'+s)}
  addL.call(f,'load',function(){try{fix(f.contentDocument,f)}catch(e){}ready()});f.srcdoc=html;document.body.appendChild(f);
@@ -378,12 +378,12 @@ requestAnimationFrame(poll)})();},
 reveal:function(s,fade){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
 if(f._keep&&cur){try{sST.call(gDE.call(f.contentDocument),gST.call(gDE.call(cur.contentDocument)))}catch(e){}}
 var old=cur;cur=f;ov(f);codeBuild();
-if(fade){f.style.opacity='0';f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibility='visible';
+if(fade){f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibility='visible';
 var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
 // each reveal removes only the frame it faded over: a quicker next reveal still has its own
 // (now fading) frame underneath until its own fade is done, so nothing flashes
 setTimeout(function(){for(var i=0;i<mine.length;i++){var g=mine[i],k=going.indexOf(g);if(k>=0)going.splice(k,1);if(g!==cur&&g!==nxt)g.remove()}},180)}
-else{f.style.visibility='visible';if(old)old.remove()}
+else{f.style.opacity='1';f.style.visibility='visible';if(old)old.remove()}
 watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
 conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
 at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}if(cbox)codePlace()},
@@ -1246,6 +1246,21 @@ setTimeout(function(){{{script}}},300)}})();
         assert!(!reveal.contains("going=[]"), "the timer must not drop frames of a later reveal");
         // images: ready waits for their sizes, at most 350 ms after the page is laid out
         assert!(js.contains("imgsDone(d)||Date.now()-t0>350"));
+    }
+
+    /// A frame is made transparent and its fade only ever goes up (v32-flicker2): setting
+    /// `opacity:0` and the transition in the same style change, on a frame whose opacity had been
+    /// computed as 1 while it hid, ran a transition from 1 down to 0 and back up, so a theme
+    /// change showed the new page whole for a frame, then the old one through it.
+    #[test]
+    fn a_revealed_frame_fades_up_from_transparent() {
+        let js = super::SHELL_JS;
+        let show = &js[js.find("show:function").unwrap()..js.find("reveal:function").unwrap()];
+        assert!(show.contains("visibility:hidden;opacity:0;"), "{show}");
+        let reveal = &js[js.find("reveal:function").unwrap()..js.find("conv:function").unwrap()];
+        assert!(!reveal.contains("opacity='0'"), "{reveal}");
+        assert!(reveal.contains("f.style.opacity='1'})})"), "the fade goes up two frames later");
+        assert!(reveal.contains("else{f.style.opacity='1';f.style.visibility='visible'"), "no fade: a cut");
     }
 
     #[test]

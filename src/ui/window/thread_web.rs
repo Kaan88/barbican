@@ -972,8 +972,23 @@ impl Shell {
     fn card_pages(&mut self, cx: &mut Cx<'_, Msg>) {
         let want: Vec<String> = self.reader.other_open().into_iter().filter(|id| self.reader.cards.get(id).is_some_and(|b| b.html && b.state == rp::Shown::Ready)).collect();
         let bg = crate::mailview::reader_bg();
+        let prefs = settings::snapshot();
         for w in self.rx.cards.webs.iter_mut() {
-            let keep = w.owner.as_ref().is_some_and(|o| want.contains(o)) && w.bg == bg;
+            let wanted = w.owner.as_ref().is_some_and(|o| want.contains(o));
+            // a theme change: the page is shown again in the new colours and fades in over its
+            // old frame, as the open message's does (`MailWeb::reshow`); blanked first, the card
+            // cut to an empty page of the new colour ahead of the window's own cross-fade (v32-flicker2)
+            if wanted && w.bg != bg {
+                let id = w.owner.clone().unwrap_or_default();
+                if let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) {
+                    let (html, script, page_bg, blocked) = crate::page_for(&m, prep, self.rx.cards.images.contains(&id), &prefs);
+                    w.seq = w.web.reshow(&html, script, &page_bg);
+                    w.bg = bg.clone();
+                    if let Some(b) = self.reader.cards.get_mut(&id) { b.images_blocked = blocked; }
+                    continue;
+                }
+            }
+            let keep = wanted && w.bg == bg;
             if !keep && w.owner.is_some() {
                 if let Some(b) = w.owner.take().and_then(|o| self.reader.cards.get_mut(&o)) { b.page_shown = false; b.page_h = None; }
                 w.web.blank(&bg);
@@ -994,7 +1009,7 @@ impl Shell {
             };
             let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) else { continue };
             let images = self.rx.cards.images.contains(&id);
-            let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &settings::snapshot());
+            let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &prefs);
             let w = &mut self.rx.cards.webs[at];
             w.web.set_links_off(crate::ui::actions::links_off_at_open(&m, false));
             w.seq = w.web.show(&html, script, &page_bg);
