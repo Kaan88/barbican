@@ -1,0 +1,18 @@
+# Task time selection keeps the panel in place in both clock formats.
+mock = "cal-tasks"
+demo = "mockups"
+theme = "dark"
+steps = ["settings open", "settings tab general", "settings set timeFormat 0", "settings close", "cal open", "cal view tasks", "cal select t2", "sleep 0.6", "cal tp due 2026-11-25 12:30", "sleep 0.3", "click 1215 251", "key Down", "key Enter", 'cal tp state ?? "time":"12:45"', "click 1215 251"]
+
+[[probe]]
+id = "CAL.panel-left"
+pkg = "CAL"
+kind = "edge"
+axis = "x"
+line = 300
+from = 900
+to = 980
+token = "--line"
+ctol = 3
+expect = 940
+tol = 1

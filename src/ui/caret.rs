@@ -13,29 +13,14 @@
 //! screenshots), and starts again, on, after every key and press ([`restart`]), so it stays
 //! solid while the user types or moves it.
 //!
-//! The toolkit's text area draws its caret as tall as its line, leading and all, at the default
-//! line height, and (since toolkit K-caret, #182) 1.25em tall centred on the line under a line
-//! height of the caller's: with the composer's 1.6 that is 17.5 px over 14 px text, its top 2 px
-//! above the letters. [`draw_area`] draws the text area with no caret and puts one as tall as the
-//! text on the text instead: the mockups' caret (`docs/mockups/kit.css` `.caret`), 1 px wide,
-//! 1.15em tall, standing on the text's bottom ([`text_caret`], on the line box [`area_line`]
-//! gives back from the toolkit's caret).
-
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use mdshared_ui::gfx::{Painter, Rect};
-use mdshared_ui::textarea::{Area, AreaColors, TextArea};
+use mdshared_ui::gfx::Rect;
+use mdshared_ui::textarea::{CaretAnchor, TextArea};
 
 /// The host timer of the blink: `Shell::timer_fired` asks for [`rects`] to be drawn again.
 pub const TIMER: &str = "mdmail.caret";
-
-/// A caret's height as a multiple of the text size (the mockups' `.caret`, 1.15em).
-pub const TEXT_HEIGHT: f32 = 1.15;
-
-/// The text's own height, ascent and descent, as a multiple of its size (Segoe UI's 2210 and
-/// 514 units of 2048): the box a line's leading is shared out around.
-pub const TEXT_BOX: f32 = 1.33;
 
 /// The blink of one window, frame by frame.
 #[derive(Debug, Default)]
@@ -141,57 +126,9 @@ pub fn restart() { CLOCK.with(|c| c.borrow_mut().restart()); }
 /// [`Clock::rects`] of the window's clock.
 pub fn rects() -> Vec<Rect> { CLOCK.with(|c| c.borrow().rects().to_vec()) }
 
-/// A caret as tall as text of `size` (1.15em), standing on the bottom of the text's box in the
-/// middle of `line` (the caret the toolkit's text area gives, as tall as its line, leading and
-/// all), on whole device pixels at `scale`.
-pub fn text_caret(line: Rect, size: f32, scale: f32) -> Rect {
-    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let h = (size * TEXT_HEIGHT).min(line.h).max(0.0);
-    let bottom = line.y + (line.h + (size * TEXT_BOX).min(line.h)) / 2.0;
-    let top = ((bottom - h) * s).round() / s;
-    let h = ((h * s).round() / s).max(1.0 / s);
-    Rect::new(line.x, top, line.w, h)
-}
-
-/// The toolkit's default line height (`textarea::layout::LINE`, not exported): at it a text area's
-/// caret is its whole line box.
-pub const AREA_LINE: f32 = 1.45;
-
-/// The line box the caret `caret` of a text area stands in, from that caret as the toolkit gives
-/// it (`TextArea::draw`, `caret_rect`) at text `size` and line height `multiple`: the caret itself
-/// at the default line height, else the line `size * multiple` tall the toolkit centred its
-/// 1.25em caret on (K-caret, #182). What a line's own drawing is placed by (the composer's
-/// suggestion) and [`text_caret`] start from this box, as they did when the caret was the line.
-pub fn line_of(caret: Rect, size: f32, multiple: f32) -> Rect {
-    if (multiple - AREA_LINE).abs() < 1e-6 || !size.is_finite() || !multiple.is_finite() { return caret; }
-    let lh = size * multiple;
-    let h = (size * 1.25).min(lh).max(0.0);
-    Rect::new(caret.x, caret.y - (lh - h) / 2.0, caret.w, lh)
-}
-
-/// [`line_of`] for the caret of `ta`.
-pub fn area_line(ta: &TextArea, caret: Rect, size: f32) -> Rect { line_of(caret, size, ta.line_height_multiple()) }
-
-/// The toolkit's [`TextArea::draw`] with a caret as tall as the text ([`text_caret`]) in place of
-/// its own. Returns that caret's rectangle in window coordinates (the input method's place),
-/// whether or not the blink shows it.
-pub fn draw_area(p: &mut Painter, ta: &mut TextArea, area: Area, colors: &AreaColors, focused: bool, caret_on: bool) -> Option<Rect> {
-    draw_area_lined(p, ta, area, colors, focused, caret_on).map(|l| l.1)
-}
-
-/// [`draw_area`], also giving the caret's line as the text area has it (its top is the value the
-/// line was drawn at): (line, caret). What is drawn after the caret as the line's own text (the
-/// composer's suggestion) is placed by the line, not by the rounded caret.
-pub fn draw_area_lined(p: &mut Painter, ta: &mut TextArea, area: Area, colors: &AreaColors, focused: bool, caret_on: bool) -> Option<(Rect, Rect)> {
-    let caret = ta.draw(p, area, colors, focused, false)?;
-    let line = area_line(ta, caret, area.size);
-    let c = text_caret(line, area.size, p.scale);
-    if focused && caret_on && (!ta.has_selection() || ta.preedit().is_some()) && c.bottom() > area.rect.y && c.y < area.rect.bottom() {
-        let old = p.clip(area.rect);
-        p.fill(c, colors.caret);
-        p.restore(old);
-    }
-    Some((line, c))
+/// The mockups' 1.15em caret, standing on the text's bottom.
+pub fn style(area: TextArea) -> TextArea {
+    area.caret_height(1.15).caret_anchor(CaretAnchor::TextBottom)
 }
 
 /// The part of `r` inside `view` (an empty rectangle when none is).
@@ -292,62 +229,5 @@ mod tests {
             assert_eq!(frame(&mut c, t0, ms(t), None, field, &[field]), (vec![true], vec![field], None));
         }
         assert_eq!(frame(&mut c, t0, ms(1300), Some(Duration::ZERO), field, &[field]), (vec![true], vec![field], None));
-    }
-
-    /// The toolkit's caret under a line height of the caller's is 1.25em centred on the line; the
-    /// line given back is the line box (its pitch is the line height) and the caret mdmail draws on
-    /// it is the one it drew when the toolkit's caret was the whole line.
-    #[test]
-    fn the_line_comes_back_from_the_toolkits_caret() {
-        let mut bmp = mdshared_text::Bitmap::new(300, 200);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
-        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-        let colors = AreaColors::from_palette(&mdshared_ui::theme::LIGHT);
-        let area = Area::new(Rect::new(10.0, 10.0, 280.0, 180.0), mdshared_ui::gfx::Face::Ui, 14.0, 1.0);
-        let mut ta = TextArea::with_text("one
-two").line_height(1.6);
-        ta.set_caret(0);
-        let c0 = ta.draw(&mut p, area, &colors, true, false).unwrap();
-        ta.set_caret(5);
-        let c1 = ta.draw(&mut p, area, &colors, true, false).unwrap();
-        // the toolkit's caret: 1.25em, centred on the line
-        assert!((c0.h - 17.5).abs() < 0.01, "{c0:?}");
-        // the line given back is centred where the toolkit's line is (its caret is centred on it),
-        // with the line height's pitch; parley's own box may be a fraction shorter (22 here, the
-        // second line starts 22 px lower), which moves nothing mdmail draws: the caret stands on
-        // the text's box around the line's middle (both lines alike)
-        for c in [c0, c1] {
-            let l = area_line(&ta, c, 14.0);
-            assert!((l.h - 22.4).abs() < 0.01 && (l.cy() - c.cy()).abs() < 0.01, "{l:?} {c:?}");
-            let t = text_caret(l, 14.0, 1.0);
-            assert!((t.h - 16.0).abs() < 0.01, "{t:?}");
-            assert!((t.bottom() - (c.cy() + 14.0 * TEXT_BOX / 2.0)).abs() <= 0.5, "{t:?} {c:?}");
-        }
-        assert!(c1.y > c0.y + 20.0);
-        // the default line height: the toolkit's caret is the line, and stays so
-        let mut d = TextArea::with_text("one");
-        d.set_caret(0);
-        let cd = d.draw(&mut p, area, &colors, true, false).unwrap();
-        assert_eq!(area_line(&d, cd, 14.0), cd);
-        assert!(cd.h >= 14.0 * TEXT_BOX && cd.h <= 14.0 * AREA_LINE + 0.5, "the whole line: {cd:?}");
-    }
-
-    #[test]
-    fn the_caret_is_as_tall_as_the_text_and_stands_on_its_bottom() {
-        // the composer's body: 14 px text on 1.6 lines, the toolkit's caret a whole line tall
-        // (22.4 px); the mockups' is 1.15em (16 px) on the bottom of the text's box (the line's
-        // middle and half of 1.33em: 120.5)
-        let line = Rect::new(20.0, 100.0, 1.0, 14.0 * 1.6);
-        let c = text_caret(line, 14.0, 1.0);
-        assert_eq!((c.x, c.w), (20.0, 1.0));
-        assert!((c.h - 16.0).abs() < 0.01, "{c:?}");
-        assert!((c.bottom() - 120.5).abs() <= 0.5, "{c:?}");
-        assert!(c.y > line.y && c.bottom() < line.bottom(), "{c:?}");
-        // at 150%: whole device pixels
-        let c = text_caret(line, 14.0, 1.5);
-        let whole = |v: f32| (v - v.round()).abs() < 1e-3;
-        assert!(whole(c.y * 1.5) && whole(c.h * 1.5), "{c:?}");
-        // a line shorter than the text keeps the line's height
-        assert_eq!(text_caret(Rect::new(0.0, 0.0, 1.0, 12.0), 14.0, 1.0), Rect::new(0.0, 0.0, 1.0, 12.0));
     }
 }
