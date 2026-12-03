@@ -69,6 +69,15 @@ fn lift_body(mut doc: crate::rte::model::Doc) -> (String, Option<crate::rte::quo
     (text, quote, images)
 }
 
+fn has_draft_formatting(doc: &crate::rte::model::Doc) -> bool {
+    use crate::rte::model::{Kind, Marks};
+    doc.blocks.iter().any(|b| {
+        !matches!(b.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
+            || b.align != Default::default()
+            || b.runs.iter().any(|r| r.marks != Marks::default())
+    })
+}
+
 /// The form's fields, in tab order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fld { To = 0, Cc = 1, Bcc = 2, Subject = 3 }
@@ -125,6 +134,7 @@ pub enum Part {
     Priority,
     Classification,
     Proofread,
+    Ai,
     Templates,
     SpellingPrev,
     SpellingNext,
@@ -200,6 +210,10 @@ pub struct Composer {
     pub fields: [(FramedField, FieldInput); 4],
     pub show_cc: bool,
     pub body: TextArea,
+    pub(crate) writing: Option<super::composer_writing::Popup>,
+    pub(crate) writing_enabled: bool,
+    writing_edits: Vec<(String, crate::rte::model::Doc, Option<crate::rte::quote::QuoteView>)>,
+    rich_body_text: Option<String>,
     /// The reply's or forward's original, taken out of the body's text while it is folded (the
     /// "•••" pill under the body opens it).
     pub quote: Option<crate::rte::quote::QuoteView>,
@@ -318,7 +332,9 @@ impl Composer {
         // the subject is semibold (kit `.cfield` with font-weight 600)
         let mut fields = [mk(Face::Ui, "mdmail.field.compose-to"), mk(Face::Ui, "mdmail.field.compose-cc"), mk(Face::Ui, "mdmail.field.compose-bcc"), mk(Face::Semibold, "mdmail.field.compose-subject")];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
-        let (text, quote, images) = lift_body(crate::rte::doc());
+        let doc = crate::rte::doc();
+        let rich = has_draft_formatting(&doc);
+        let (text, quote, images) = lift_body(doc);
         let mut body = crate::ui::caret::style(TextArea::with_text(&text)).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
         body.set_caret(0);
         Composer {
@@ -335,6 +351,11 @@ impl Composer {
             show_cc: !o.cc.is_empty() || !o.bcc.is_empty(),
             fields,
             body,
+            writing: None,
+            writing_enabled: !crate::automation::enabled() && !crate::ui::demo::enabled()
+                && !crate::ai::Config::load_local().hidden,
+            writing_edits: Vec::new(),
+            rich_body_text: rich.then_some(text),
             quote,
             from_index: 0,
             busy: None,
@@ -650,6 +671,30 @@ impl Composer {
     /// Copies the body into `compose`'s document, when it changed.
     pub fn sync_body(&mut self) {
         if !self.body_dirty { return; }
+        if let Some((_, doc, quote)) = self.writing_edits.iter().rev().find(|(body, _, _)| body == self.body.text()) {
+            self.quote.clone_from(quote);
+            crate::rte::set_doc(doc.clone());
+            self.rich_body_text = Some(self.body.text().into());
+            self.body_dirty = false;
+            return;
+        }
+        if let Some(old) = self.rich_body_text.take() {
+            let body = self.body.text();
+            let (start, end, after) = crate::rte::quote::edit_region(&old, body);
+            let before = crate::rte::doc();
+            let projected = self.writing_projection(&before);
+            if let Some(doc) = crate::rte::replace_projected(before, &projected, &old, start..end, &body[start..after]) {
+                let (visible, quote) = crate::rte::quote::QuoteView::lift(&self.writing_projection(&doc));
+                if visible.trim_end_matches('\n') == body.trim_end_matches('\n') {
+                    self.quote = quote;
+                    if let Some(q) = &mut self.quote { q.track(body); }
+                    self.rich_body_text = Some(body.into());
+                    crate::rte::set_doc(doc);
+                    self.body_dirty = false;
+                    return;
+                }
+            }
+        }
         if self.quote.as_ref().is_some_and(|q| !q.alive(self.body.text())) { self.quote = None; }
         let mut doc = match &self.quote {
             Some(q) => q.doc(self.body.text()),
@@ -736,6 +781,91 @@ impl Composer {
         true
     }
 
+    pub(crate) fn writing_target(&self) -> super::composer_writing::Target {
+        use crate::assistant::prompts::{ComposeDetails, ComposeDoc};
+        let body = self.body.text();
+        let (quote_at, quote_end) = self.quote.as_ref().map_or((body.len(), body.len()), |q| q.span(body));
+        let before_quote = &body[..quote_at];
+        let signature = compose::signature_text(self.from_index);
+        let signature_at = before_quote.split_inclusive('\n').scan(0, |at, line| {
+            let start = *at;
+            *at += line.len();
+            Some((start, line.trim_end_matches('\n')))
+        }).find(|(at, line)| {
+            matches!(*line, "-- " | "--") || (!signature.trim().is_empty() && before_quote[*at..].trim_end() == signature.trim_end())
+        }).map_or(quote_at, |(at, _)| at);
+        let own_end = self.images.iter().filter_map(|image| before_quote.find(&image.marker))
+            .fold(signature_at, usize::min);
+        let own = before_quote[..own_end].trim_end();
+        let selection = self.body.selection();
+        let selected = !selection.is_empty() && !body[selection.clone()].trim().is_empty();
+        let protected = selected && (selection.end > signature_at || self.images.iter().any(|image| {
+            body.match_indices(&image.marker).any(|(i, s)| selection.start < i + s.len() && selection.end > i)
+        }));
+        let range = if selected { selection } else { 0..own.len() };
+        let quote = self.quote.as_ref().map_or_else(String::new, |q| {
+            if q.open { body[quote_at..quote_end].chars().take(crate::assistant::prompts::MAX_QUOTE).collect() }
+            else { q.origin.text.chars().take(crate::assistant::prompts::MAX_QUOTE).collect() }
+        });
+        let fields = self.form();
+        let from = if fields.from_custom {
+            format!("{} <{}>", fields.from_name, fields.from_email)
+        } else { compose::from_list().get(self.from_index).cloned().unwrap_or_default() };
+        let to = crate::recipients::split_recipients(&self.text(Fld::To), ",");
+        super::composer_writing::Target {
+            original: body.into(), range: range.clone(), protected,
+            doc: ComposeDoc { selection: if selected && !protected { body[range].into() } else { String::new() }, own: own.into(), quote },
+            details: ComposeDetails { from, to, subject: fields.subject },
+        }
+    }
+
+    fn writing_projection(&self, doc: &crate::rte::model::Doc) -> crate::rte::model::Doc {
+        let mut projected = doc.clone();
+        for block in &mut projected.blocks {
+            if let Some(image) = self.images.iter().find(|entry| entry.block == *block) {
+                *block = crate::rte::model::Block::para(&image.marker);
+            }
+        }
+        projected
+    }
+
+    pub(crate) fn apply_writing(&mut self, target: &super::composer_writing::Target, text: &str) -> bool {
+        use crate::rte::quote::{clean, QuoteView};
+        if target.protected || self.body.text() != target.original || text.trim().is_empty() { return false; }
+        self.sync_body();
+        let before = crate::rte::doc();
+        let projected = self.writing_projection(&before);
+        let mut text = clean(text);
+        // A new draft body goes above a signature already at the first visible line.
+        if target.range.is_empty() && !target.original.is_empty() && !target.original.starts_with('\n') {
+            text.push_str("\n\n");
+        }
+        let Some(doc) = crate::rte::replace_projected(before.clone(), &projected, &target.original, target.range.clone(), &text) else { return false };
+        let (new, quote) = QuoteView::lift(&self.writing_projection(&doc));
+        if new == target.original { return true; }
+        let prefix = &target.original[..target.range.start];
+        let suffix = &target.original[target.range.end..];
+        let (range, preview) = match new.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) {
+            Some(preview) => (target.range.clone(), preview),
+            // A rich block can change its plain projection, such as list numbering.
+            None => (0..target.original.len(), new.as_str()),
+        };
+        if !self.body.replace_range(range, preview) { return false; }
+        self.writing_edits.push((target.original.clone(), before, self.quote.clone()));
+        self.writing_edits.push((new, doc.clone(), quote.clone()));
+        // The editor's regular undo stack changes the visible text. Preserve both rich
+        // documents so undo and redo also restore marks, images and quoted HTML.
+        if self.writing_edits.len() > 32 { self.writing_edits.drain(..2); }
+        self.quote = quote;
+        self.rich_body_text = Some(self.body.text().into());
+        crate::rte::set_doc(doc);
+        self.body_dirty = false;
+        self.images_dirty.set(true);
+        self.spelling.body_changed();
+        self.note.clear();
+        true
+    }
+
     fn restore_inline_blocks(&self, doc: &mut crate::rte::model::Doc) {
         use crate::rte::model::{Block, Kind};
         let markers = crate::rte::image_markers();
@@ -791,13 +921,17 @@ impl Composer {
     /// The body again from `compose`'s document (a signature went into it): the quote is taken
     /// out of it again, folded or open as it was.
     pub fn reload_body(&mut self) {
-        let (text, quote, mut images) = lift_body(crate::rte::doc());
+        let doc = crate::rte::doc();
+        let rich = has_draft_formatting(&doc);
+        let (text, quote, mut images) = lift_body(doc);
         for image in &mut images {
             image.thumbnail = self.images.iter().find(|old| old.block == image.block)
                 .and_then(|old| old.thumbnail.clone());
         }
         self.images = images;
+        self.writing_edits.clear();
         self.body.set_text(&text);
+        self.rich_body_text = rich.then_some(text);
         self.body.set_caret(0);
         self.quote = quote;
         self.spelling.body_changed();
@@ -846,6 +980,7 @@ impl Composer {
     pub fn stops(&self) -> Vec<Part> {
         let mut v = vec![Part::Close];
         if self.inline.is_some() { v.push(Part::PopOut); }
+        if self.writing_enabled { v.push(Part::Ai); }
         if self.over.is_some() {
             if !self.sub_address_edit { v.push(Part::OverName); }
             v.extend([Part::OverAddr, Part::OverDone, Part::OverCancel]);
@@ -1596,6 +1731,12 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         p.icon(POP_OUT, 16.0, pr.cx(), pr.cy(), pal.text);
         c.parts.push((Part::PopOut, pr));
     }
+    if c.writing_enabled {
+        let right = cr.x - if c.inline.is_some() { ICON_BTN + 8.0 } else { 4.0 };
+        let rect = Rect::new(right - 44.0, cr.y, 44.0, cr.h);
+        button::draw(p, pal, rect, "AI", button::Kind::Subtle, lk(Part::Ai));
+        c.parts.push((Part::Ai, rect));
+    }
     y += HEAD_H;
     hairline(p, pal, x, y - 1.0, w);
     let label_x = x + ROW_PAD;
@@ -2209,6 +2350,53 @@ pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writing_replace_keeps_rich_runs_and_undo_restores_draft() {
+        use mdshared_ui::textarea::MenuAction;
+        let html = "<p>Hello <b>Ada</b>, see the <i>agenda</i>.</p><p>-- </p><p><u>Robin</u></p>";
+        let before = crate::rte::model::Doc { blocks: crate::rte::html::import(html) };
+        crate::rte::set_doc(before.clone());
+        let mut c = Composer::new("Draft", "", &opening("", "", ""));
+        let start = c.body.text().find("Ada").unwrap();
+        c.body.select_range(start..start + 3);
+        let target = c.writing_target();
+        assert_eq!(target.doc.selection, "Ada");
+        assert!(!target.doc.own.contains("Robin"));
+        assert!(c.apply_writing(&target, "Avery"));
+        let rendered = crate::rte::to_html();
+        assert!(rendered.contains("<b>Avery</b>") || rendered.contains("<strong>Avery</strong>"), "{rendered}");
+        assert!(rendered.contains("agenda") && rendered.contains("<u>Robin</u>"), "{rendered}");
+        assert!(!c.apply_writing(&target, "Stale answer"));
+        assert!(c.body.apply_menu(MenuAction::Undo));
+        c.body_dirty = true;
+        c.track_quote();
+        c.sync_body();
+        assert_eq!(crate::rte::doc(), before);
+        assert!(c.body.apply_menu(MenuAction::Redo));
+        c.body_dirty = true;
+        c.sync_body();
+        assert_eq!(crate::rte::to_html(), rendered);
+    }
+
+    #[test]
+    fn writing_replace_draft_keeps_folded_quote_and_preserves_its_html() {
+        use crate::rte::model::{Block, Doc, Kind};
+        let quoted = Block::new(Kind::Quoted {
+            html: "<b>Original</b>".into(), text: "Original".into(), open: false, cite: true,
+        });
+        let mut doc = Doc { blocks: vec![Block::para("My answer"), Block::para(""), Block::para("On Friday, Ada wrote:"), quoted.clone()] };
+        doc.fix();
+        crate::rte::set_doc(doc);
+        let mut c = Composer::new("Reply", "", &opening("", "", ""));
+        let target = c.writing_target();
+        assert_eq!(target.doc.own, "My answer");
+        assert_eq!(target.doc.quote, "Original");
+        assert!(c.apply_writing(&target, "A better answer\n\nThanks!"));
+        assert!(!c.body.text().contains("Original"));
+        assert!(crate::rte::doc().blocks.contains(&quoted));
+        assert!(c.body.can_undo());
+    }
 
     fn opening(to: &str, cc: &str, subject: &str) -> compose::Opening {
         compose::Opening { to: to.into(), cc: cc.into(), subject: subject.into(), ..Default::default() }

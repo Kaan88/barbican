@@ -1,0 +1,30 @@
+mock = "compose-writing"
+theme = "dark"
+demo = "mockups"
+steps = ["composer new Ada Fernwood <ada@example.com>", "composer set subject Updated plan", "composer set body Thanks for the plan. Could we meet Friday?", "composer ai", "sleep 0.6"]
+
+[[probe]]
+id = "M14.popup"
+pkg = "M14"
+kind = "color"
+at = [1190, 151]
+token = "--popup"
+tol = 3
+
+[[probe]]
+id = "M14.field"
+pkg = "M14"
+kind = "present"
+rect = [875, 182, 1220, 326]
+token = "--field"
+ctol = 3
+min = 1000
+
+[[probe]]
+id = "M14.action"
+pkg = "M14"
+kind = "present"
+rect = [880, 241, 1060, 414]
+token = "--accent"
+ctol = 5
+min = 500

@@ -133,6 +133,14 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   - `test result: ok. 1268 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 15.32s`
   - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.75s`
 
+## v32-aisettings — assistant setup and writing help
+
+- M15 replaces the legacy provider rows with the v2 provider slots in Settings. Save commits the form. Test buttons use the draft values with a 30-second deadline. Anthropic fetches and filters its model list, and Claude Code offers model suggestions and an optional executable path. Model visibility uses the same keys as the assistant menu. Provider keys stay in the profile keystore with their origin bindings. The existing account-scoped memory notes remain on this page.
+- M14 adds the composer's AI button and writing context-menu commands. The popup can draft, rewrite or translate using the selected service, shows plain streamed text and supports Stop, Retry, Copy and Replace. Replace checks the captured draft and uses the rich-text document. The composer restores formatting on Undo and Redo. Quotes, signatures and inline images mark protected boundaries for replacement.
+- The desktop Settings shell supplies the card layout and the existing multi-line editor for instructions and saved prompts. The toolkit could supply editable combo boxes, text-field suffix controls, checkboxes and colored action feedback in forms, and an anchored popover with keyboard focus and text input.
+
+- Windows verification passed 2,106 unit tests and two integration tests (36 ignored) with a warning-free release build. The writing popup and assistant settings passed 22 probes across eight light and dark background captures. The result probes open the writing context menu, replace the draft and undo the replacement. Provider checks use loopback HTTP and the fake Claude CLI.
+
 ## v32-ai — assistant logic
 
 ### M7 — folder and compose tools

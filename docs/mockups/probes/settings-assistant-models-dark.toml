@@ -1,0 +1,22 @@
+mock = "settings-assistant"
+theme = "dark"
+demo = "mockups"
+steps = ["settings tab ai", "sleep 0.5", "settings scroll 570", "settings rows ?? ai.show-model.claude:default", "sleep 0.5"]
+
+[[probe]]
+id = "M15.model-checks"
+pkg = "M15"
+kind = "present"
+rect = [1050, 230, 1130, 630]
+token = "--accent"
+ctol = 6
+min = 50
+
+[[probe]]
+id = "M15.sticky-save"
+pkg = "M15"
+kind = "present"
+rect = [309, 750, 404, 795]
+token = "--accent"
+ctol = 5
+min = 600

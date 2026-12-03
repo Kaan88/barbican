@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<meta charset="utf-8">
+<title>AI Assistant settings</title>
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<style>
+.ai-page { gap: 12px; padding-bottom: 52px; }
+.ai-sections { overflow: auto; max-width: 820px; scrollbar-width: none; }
+.ai-sections section { margin-bottom: 18px; }
+.ai-sections p { margin: 0 0 8px; }
+.ai-sections .set-card { background: var(--popup); }
+.ai-sections .field { width: 236px; justify-content: space-between; }
+.ai-sections input { accent-color: var(--accent); }
+.ai-save { position: absolute; inset: auto 0 0; height: 52px; padding: 9px 28px; border-top: 1px solid var(--line); background: var(--page); }
+.ai-save .btn { width: 72px; height: 32px; justify-content: center; }
+</style>
+<div class="mk"><a href="index.html">← All mockups</a><span class="mk-t">AI Assistant settings</span></div>
+<div class="stage"><div class="win">
+<header class="titlebar"><span class="appmark"><i class="ic ic-mail"></i>mdmail</span><span class="field search "><i class="ic ic-search"></i><span class="ph">Search mail</span><span class="end"><span class="kbd">/</span></span></span><span class="capbtns"><span class="capbtn"><i class="ic ic-win-min s10"></i></span><span class="capbtn"><i class="ic ic-win-max s10"></i></span><span class="capbtn close"><i class="ic ic-win-close s10"></i></span></span></header><div class="winbody"><nav class="rail"><span class="rail-btn" title="Mail"><i class="ic ic-mail s20"></i><span class="badge">12</span></span><span class="rail-btn" title="Calendar"><i class="ic ic-calendar s20"></i></span><span class="rail-btn" title="Contacts"><i class="ic ic-contacts s20"></i></span><span class="rail-btn" title="Files"><i class="ic ic-folder s20"></i></span><span class="spacer"></span><span class="rail-btn" title="Notifications"><i class="ic ic-bell s20"></i><span class="dot"></span></span><span class="rail-btn on" title="Settings"><i class="ic ic-gear s20"></i></span><span class="rail-btn" title="Robin Ashgrove"><span class="av t8 s28 ">RA</span></span></nav><aside class="sidebar" style="gap:2px"><div style="padding:4px 2px 8px"><span class="field search "><i class="ic ic-search"></i><span class="ph">Search settings</span></span></div><div class="scroll"><div class="set-item"><i class="ic ic-user"></i><span>Account &amp; addresses</span></div><div class="set-item"><i class="ic ic-gear"></i><span>General</span></div><div class="set-item"><i class="ic ic-palette"></i><span>Appearance</span></div><div class="set-item"><i class="ic ic-eye"></i><span>Accessibility</span></div><div class="set-item"><i class="ic ic-bell"></i><span>Notifications</span></div><div class="set-item"><i class="ic ic-shield"></i><span>Privacy &amp; security</span></div><div class="pane-label" style="padding:12px 12px 4px">Mail</div><div class="set-item"><i class="ic ic-mail"></i><span>Reading</span></div><div class="set-item"><i class="ic ic-edit"></i><span>Composing</span></div><div class="set-item"><i class="ic ic-filter"></i><span>Rules &amp; out of office</span></div><div class="set-item"><i class="ic ic-folder"></i><span>Folders</span></div><div class="pane-label" style="padding:12px 12px 4px">Apps</div><div class="set-item"><i class="ic ic-calendar"></i><span>Calendar</span></div><div class="set-item"><i class="ic ic-contacts"></i><span>Contacts</span></div><div class="set-item"><i class="ic ic-folder-open"></i><span>Files</span></div><div class="set-item on"><i class="ic ic-sparkle"></i><span>AI Assistant</span></div></div><div class="set-item" style="margin-top:6px"><i class="ic ic-archive"></i><span>About &amp; backup</span></div></aside>
+<main class="content">
+<div class="set-page ai-page">
+  <header class="vstack" style="gap:4px">
+    <h1 class="set-h1">AI Assistant</h1>
+    <span class="muted">When you ask, the assistant sends your request and relevant mail data to the selected service.</span>
+  </header>
+  <div class="ai-sections">
+    <section>
+      <h2 class="set-h2">OpenAI-compatible service</h2>
+      <p class="muted small">OpenAI, Ollama, LM Studio, OpenRouter or any service that speaks the Chat Completions API.</p>
+      <div class="set-card">
+        <div class="set-row"><span class="lbl"><span>API address</span><span class="help">Include /v1. For Ollama use http://localhost:11434/v1. Leave blank to disable.</span></span><span class="field muted">https://api.openai.com/v1</span></div>
+        <div class="set-row"><span class="lbl"><span>API key</span><span class="help">Stored in the system keystore. Ollama needs no key.</span></span><span class="field muted">sk-… <span class="acc">Show</span></span></div>
+        <div class="set-row"><span class="lbl"><span>Model</span><span class="help">For example, gpt-4o-mini or qwen2.5:7b on Ollama.</span></span><span class="field muted">gpt-4o-mini</span></div>
+        <div class="set-row"><span class="lbl">OpenAI-compatible connection</span><span class="btn std sm">Test connection</span></div>
+      </div>
+    </section>
+    <section>
+      <h2 class="set-h2">Anthropic</h2>
+      <p class="muted small">Connect to the Messages API or a compatible gateway.</p>
+      <div class="set-card">
+        <div class="set-row"><span class="lbl">API address</span><span class="field">https://api.anthropic.com/v1</span></div>
+        <div class="set-row"><span class="lbl">API key</span><span class="field muted">sk-ant-… <span class="acc">Show</span></span></div>
+        <div class="set-row"><span class="lbl">Model</span><span class="field">claude-haiku-5-5</span></div>
+        <div class="set-row"><span class="lbl">Anthropic connection</span><span class="btn std sm">Test connection</span></div>
+      </div>
+    </section>
+    <section>
+      <h2 class="set-h2">Anthropic models in the panel’s menu</h2>
+      <p class="muted small">Uncheck models to hide them. If every model is unchecked, the default is offered.</p>
+      <div class="set-card">
+        <div class="set-row"><span class="lbl">Anthropic model list</span><span class="btn std sm">Get the list from Anthropic</span></div>
+        <label class="set-row"><span class="lbl">Opus 5.5</span><code>claude-opus-5-5</code><input type="checkbox" checked></label>
+        <label class="set-row"><span class="lbl">Sonnet 5.5</span><code>claude-sonnet-5-5</code><input type="checkbox" checked></label>
+        <label class="set-row"><span class="lbl">Haiku 5.5</span><code>claude-haiku-5-5</code><input type="checkbox" checked></label>
+      </div>
+    </section>
+    <section>
+      <h2 class="set-h2">Claude on this computer</h2>
+      <p class="muted small">Uses the installed Claude Code app and its login. No API key is needed.</p>
+      <div class="set-card">
+        <label class="set-row"><span class="lbl">Use Claude on this computer</span><input type="checkbox"></label>
+        <div class="set-row"><span class="lbl">Model</span><span class="field">claude-sonnet-5-5 <i class="ic ic-down s12"></i></span></div>
+        <div class="set-row"><span class="lbl">Path to claude.exe</span><span class="field muted">Found automatically</span></div>
+        <div class="set-row"><span class="lbl">Claude Code connection</span><span class="btn std sm">Test</span></div>
+      </div>
+    </section>
+  </div>
+  <footer class="ai-save"><span class="btn accent">Save</span></footer>
+</div>
+</main></div></div></div>
+<script>document.documentElement.dataset.theme = location.hash.includes("dark") ? "dark" : "light"; if (location.search.includes("models")) document.querySelector(".ai-sections").scrollTop = 475;</script>

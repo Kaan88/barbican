@@ -4,10 +4,12 @@
 use crate::ui::textin::UndoPass;
 use super::*;
 use crate::ui::settings_page::{self as sp, Act, Page};
+use crate::ui::assistant_settings as ai_setup;
 use mdshared_ui::textarea::Outcome as AreaOutcome;
 
 /// The host timer of a settings text row's drag past its ends.
 pub(super) const SETTINGS_TEXT_TIMER: &str = "mdmail.field.settings-row";
+const ASSISTANT_SAVED_TIMER: &str = "mdmail.field.settings-assistant-saved";
 
 /// The settings that change how a message list row reads: a change builds the rows again.
 const LIST_KEYS: [&str; 12] = [
@@ -83,6 +85,7 @@ impl Shell {
         let Some(p) = self.settings_page.as_mut() else { return };
         let mut acts = p.take_deferred();
         acts.push(p.flush());
+        p.forget_ai_form();
         for a in acts {
             match a {
                 Act::Server(key, value) => self.settings_server_edit(&key, value),
@@ -333,6 +336,7 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            k if k.starts_with("ai.") => self.assistant_settings_button(cx, k),
             k if k.starts_with("memory.delete") => {
                 if let Some(page) = self.settings_page.as_mut() {
                     self.status = match page.delete_memory(k) {
@@ -489,6 +493,101 @@ impl Shell {
                 self.status = format!("{label}: not built yet (U8).");
             }
         }
+    }
+
+    fn assistant_settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "ai") else { return };
+        if !page.store {
+            self.status = "Assistant setup is unavailable in this session.".into();
+            cx.request_redraw_all();
+            return;
+        }
+        page.flush();
+        if key == ai_setup::SAVE {
+            page.cancel_ai_check();
+            let Some(form) = page.ai_form.as_mut() else { return };
+            let result = ai_setup::validate(form).and_then(|()| form.save());
+            let (status, ok) = match result {
+                Ok(()) => ("Saved.".into(), true),
+                Err(e) => (e, false),
+            };
+            page.ai_feedback.insert(key.into(), (status, Some(ok)));
+            if ok { cx.timer_at(ASSISTANT_SAVED_TIMER, cx.now() + Duration::from_secs(6)); }
+            else { cx.cancel_timer(ASSISTANT_SAVED_TIMER); }
+            page.ai_revealed = [false; 2];
+            page.load();
+            cx.request_redraw_all();
+            return;
+        }
+        if let Some(service) = key.strip_prefix("ai.reveal.") {
+            let i = usize::from(service == "anthropic");
+            page.ai_revealed[i] = !page.ai_revealed[i];
+            // Drop the field’s undo history when switching between masked and visible modes.
+            page.form.set_undo(false);
+            page.load();
+            page.form.set_undo(true);
+            cx.request_redraw_all();
+            return;
+        }
+        if key == "ai.suggest.claude" {
+            if let Some(anchor) = page.assistant_trailing("ai.claudeModel") {
+                let items = crate::assistant::config::CLAUDE_MODELS.iter().enumerate().map(|(i, (id, label))| {
+                    Item::new(Pick::AssistantSettingsModel(i), menu::escape_access(label)).hint(*id)
+                }).collect();
+                self.menu = Some(Menu::new(items, anchor.x, anchor.bottom(), false).min_width(220.0).into());
+                cx.request_redraw_all();
+            }
+            return;
+        }
+        let Some(check) = ai_setup::Check::of(key) else { return };
+        let Some(mut form) = page.ai_form.clone() else { return };
+        page.cancel_ai_check();
+        let key = key.to_string();
+        let cancel = crate::assistant::sse::Cancel::new().with_timeout(ai_setup::TEST_TIMEOUT);
+        let token = Arc::new(());
+        page.ai_check = Some((key.clone(), cancel.clone(), token.clone()));
+        page.ai_feedback.insert(key.clone(), (check.starting().into(), None));
+        page.load();
+        cx.request_redraw_all();
+        std::thread::spawn(move || {
+            let (message, ok) = check.run(&mut form, &cancel, &mut |status| {
+                let (key, token) = (key.clone(), token.clone());
+                post::hop(move |sh, cx| sh.finish_assistant_check(cx, key, &token, status, None, None));
+            });
+            let models = (ok && check == ai_setup::Check::Models).then_some(form.anthropic_model_list);
+            post::hop(move |sh, cx| sh.finish_assistant_check(cx, key, &token, message, Some(ok), models));
+        });
+    }
+
+    pub(super) fn choose_claude_settings_model(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        let Some(page) = self.settings_page.as_mut() else { return };
+        let Some(row) = page.row_by_key("ai", "ai.claudeModel") else { return };
+        let Some((model, _)) = crate::assistant::config::CLAUDE_MODELS.get(i) else { return };
+        let act = page.apply(row as u32, mdshared_ui::settings::Value::Text((*model).into()));
+        self.settings_act(cx, act);
+        cx.request_redraw_all();
+    }
+
+    fn finish_assistant_check(
+        &mut self, cx: &mut Cx<'_, Msg>, key: String, token: &Arc<()>, message: String,
+        ok: Option<bool>, models: Option<Vec<crate::assistant::anthropic::ModelInfo>>,
+    ) {
+        let Some(page) = self.settings_page.as_mut() else { return };
+        page.flush();
+        if !page.ai_check.as_ref().is_some_and(|(_, _, t)| Arc::ptr_eq(t, token)) { return; }
+        if ok.is_some() { page.ai_check = None; }
+        if let (Some(form), Some(models)) = (&mut page.ai_form, models) {
+            form.anthropic_model_list = models;
+            if let Err(e) = form.save_model_menu() {
+                page.ai_feedback.insert(key, (e, Some(false)));
+                if page.tab_id() == "ai" { page.load(); }
+                cx.request_redraw_all();
+                return;
+            }
+        }
+        page.ai_feedback.insert(key, (message, ok));
+        if page.tab_id() == "ai" { page.load(); }
+        cx.request_redraw_all();
     }
 
     /// The page list is in the side pane (as the mockup), unless the pane is folded: then it is
@@ -661,6 +760,11 @@ impl Shell {
     /// The settings view's text timers: a text row's edge scroll, the search field's. True: taken.
     pub(super) fn settings_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
         let Some(page) = self.settings_page.as_mut() else { return false };
+        if name == ASSISTANT_SAVED_TIMER {
+            page.ai_feedback.remove(ai_setup::SAVE);
+            cx.request_redraw_all();
+            return true;
+        }
         if name == SETTINGS_TEXT_TIMER {
             let now = cx.now();
             let moved = cx.gfx().is_some_and(|g| page.form.tick_text_scroll(now, g));
@@ -736,7 +840,12 @@ impl Shell {
             },
             "tab" => if page.open_id(arg) { format!("tab {}", page.tab_id()) } else { format!("error no page {arg}") },
             "rows" => page.rows.iter().enumerate().map(|(i, r)| format!("{i} {} {} {} {}", r.kind, if r.key.is_empty() { "-" } else { &r.key },
-                match r.kind.as_str() { "toggle" => r.on.to_string(), "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(), _ => r.text.clone() }, r.label)).collect::<Vec<_>>().join(" | "),
+                match r.kind.as_str() {
+                    _ if matches!(r.key.as_str(), "ai.openaiKey" | "ai.anthropicKey") => String::new(),
+                    "toggle" | "model" => r.on.to_string(),
+                    "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
+                    _ => r.text.clone(),
+                }, r.label)).collect::<Vec<_>>().join(" | "),
             // set N on|off|<choice index>|<text>: as the form would report it
             "set" => {
                 let (n, v) = arg.split_once(' ').unwrap_or((arg, ""));

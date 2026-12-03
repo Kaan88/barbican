@@ -4,12 +4,12 @@
 //! (`docs/mockups/settings-shell.html`); a change is applied and saved at once through
 //! `Settings::set`, as Bulwark does.
 //!
-//! What waits: multi-line rows (trusted senders, the AI instructions) and most buttons say so
-//! instead of acting; the page search; the AI and admin pages outside a live session (they read
-//! and write the keystore, which the demo and the automation never touch).
+//! Assistant setup keeps edits in memory until Save. The background mockup can draw the
+//! setup page without opening the keystore or running a provider check.
 
 use crate::settings::{self, Settings};
 use crate::ui_types::{SettingRow, SettingTab};
+use super::assistant_settings as ai;
 use super::metrics::Metrics;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::anim::{document, fluent, Animator};
@@ -74,6 +74,15 @@ fn action_help(r: &SettingRow) -> String {
 }
 /// The page title's size (tokens.css --text-display).
 const TITLE_PX: f32 = 28.0;
+
+fn assistant_feedback_ink(pal: &Palette, ok: Option<bool>) -> mdshared_ui::gfx::Rgb {
+    match ok {
+        Some(false) => pal.danger,
+        Some(true) if pal.dark => [125, 203, 146],
+        Some(true) => [35, 115, 57],
+        None => pal.muted,
+    }
+}
 
 /// What a change or a press asks of the window.
 #[derive(Clone, Debug, PartialEq)]
@@ -159,12 +168,27 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     Some(match r.kind.as_str() {
         "section" | "empty" => Row::header(r.label.clone()),
         "toggle" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
+        "model" => Row::toggle(id, r.label.clone(), r.on),
         "select" if !r.options.is_empty() => {
             let opts: Vec<&str> = r.options.iter().map(|o| o.as_str()).collect();
             Row::choice(id, r.label.clone(), &opts, (r.index.max(0) as usize).min(opts.len() - 1)).help(r.desc.clone())
         }
-        "text" => Row::text(id, r.label.clone(), r.text.clone()).help(r.desc.clone()),
-        "password" => Row::text(id, r.label.clone(), r.text.clone()).help(r.desc.clone()).secret(),
+        "text" | "password" => {
+            let placeholder = match r.key.as_str() {
+                "ai.openaiBaseUrl" => "https://api.openai.com/v1",
+                "ai.anthropicBaseUrl" => "https://api.anthropic.com/v1",
+                "ai.openaiKey" => "sk-…",
+                "ai.anthropicKey" => "sk-ant-…",
+                "ai.openaiModel" => "gpt-4o-mini",
+                "ai.anthropicModel" => crate::assistant::config::DEFAULT_ANTHROPIC_MODEL,
+                "ai.claudeModel" => crate::assistant::config::DEFAULT_CLAUDE_MODEL,
+                "ai.claudePath" => "Found automatically",
+                "ai.translateTo" => "English",
+                _ => "",
+            };
+            let row = Row::text(id, r.label.clone(), r.text.clone()).help(r.desc.clone()).placeholder(placeholder);
+            if r.kind == "password" { row.secret() } else { row }
+        }
         // a multi-line box comes later: the row says what it holds and opens nothing
         "textarea" => Row::action(id, r.label.clone(), "Edit\u{2026}").help(lines_preview(&r.text, &r.desc)),
         // a filter rule: on or off (its other parts are edited in the rule editor)
@@ -221,7 +245,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "calendar" => "Views, working days, invitations and tasks, and your calendars.",
         "contacts" => "The contact list, import and export, and your address books.",
         "files" => "How files show, and how messages saved as files are named.",
-        "ai" => "The assistant's service, instructions and prompts.",
+        "ai" => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
         "backup" => "Settings sync, backup, fixing problems, updates and the version.",
         _ => "",
     }
@@ -339,15 +363,25 @@ pub struct Page {
     /// change is refused (it would be written over data the page has not seen).
     pub server_ready: bool,
     deferred: Vec<Act>,
+    pub ai_form: Option<crate::assistant::config::Settings>,
+    pub ai_check: Option<(String, crate::assistant::sse::Cancel, std::sync::Arc<()>)>,
+    pub ai_feedback: std::collections::HashMap<String, (String, Option<bool>)>,
+    pub ai_revealed: [bool; 2],
+    ai_save: Rect,
 }
 
 impl Page {
     pub fn new(store: bool, account: settings::Account) -> Page {
         let s = Settings::load();
-        let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
+        let mut tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
+        if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
+            tabs = s.tab_models(s.bool("showAdvancedSettings", false));
+            tabs.retain(|tab| tab.id != "admin");
+        }
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
-            find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![] };
+            find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
+            ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_revealed: [false; 2], ai_save: Rect::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -374,6 +408,7 @@ impl Page {
         self.flush_deferred();
         // the editor's row may leave the page: it closes
         self.lines = None;
+        self.ai_revealed = [false; 2];
         let was = self.tab;
         self.query = q;
         let s = Settings::load();
@@ -412,7 +447,7 @@ impl Page {
     pub fn tab_id(&self) -> &str { self.tabs.get(self.tab).map(|t| t.id.as_str()).unwrap_or("") }
 
     fn config(&self) -> crate::ai::Config {
-        if self.store { crate::ai::Config::load() } else { crate::ai::Config::load_local() }
+        if self.store && self.tab_id() != "ai" { crate::ai::Config::load() } else { crate::ai::Config::load_local() }
     }
 
     /// (Re)reads the page's rows from the settings, keeping the form's scroll and focus when the
@@ -420,6 +455,9 @@ impl Page {
     pub fn load(&mut self) {
         let s = Settings::load();
         let id = self.tab_id().to_string();
+        if id == "ai" && self.ai_form.is_none() {
+            self.ai_form = Some(if self.store { crate::assistant::config::Settings::load() } else { ai::for_file() });
+        }
         let rows = self.rows_of(&s, &id, &self.config());
         let rows = filter_rows(rows, &self.query, &self.title_of(&id));
         let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
@@ -471,10 +509,21 @@ impl Page {
     /// and the like come from the server).
     fn rows_of(&self, s: &Settings, id: &str, cfg: &crate::ai::Config) -> Vec<SettingRow> {
         let srv = self.srv.clone();
-        let mut rows = s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
-            Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
-            None => offline_rows(part).unwrap_or(rows),
-        });
+        let mut rows = if id == "ai" {
+            // Search can read these rows before the AI page is opened. Never read keys for search.
+            let scratch;
+            let draft = if let Some(draft) = &self.ai_form { draft } else { scratch = ai::for_file(); &scratch };
+            let mut rows = ai::rows(draft, &self.ai_revealed);
+            for row in &mut rows {
+                if let Some((message, _)) = self.ai_feedback.get(&row.key) { row.desc.clone_from(message); }
+            }
+            rows
+        } else {
+            s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
+                Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
+                None => offline_rows(part).unwrap_or(rows),
+            })
+        };
         if id == "ai" && self.store && !self.account.email.is_empty() {
             let store = crate::assistant::memory::Store::profile();
             let account = self.memory_account();
@@ -588,6 +637,7 @@ impl Page {
         if i >= self.tabs.len() || !self.shown.contains(&i) { return false; }
         self.flush_deferred();
         self.lines = None;
+        if i != self.tab { self.ai_revealed = [false; 2]; }
         if i != self.tab { self.server_ready = false; }
         self.tab = i;
         self.form = Form::new("", vec![]);
@@ -630,6 +680,25 @@ impl Page {
     /// What the page did that the window has not handled yet.
     pub fn take_deferred(&mut self) -> Vec<Act> { std::mem::take(&mut self.deferred) }
 
+    pub fn forget_ai_form(&mut self) {
+        self.cancel_ai_check();
+        self.ai_form = None;
+        self.ai_revealed = [false; 2];
+        self.ai_feedback.clear();
+        if self.tab_id() == "ai" {
+            self.lines = None;
+            self.rows.clear();
+            self.reset_form();
+        }
+    }
+
+    pub fn cancel_ai_check(&mut self) {
+        if let Some((key, cancel, _)) = self.ai_check.take() {
+            cancel.cancel();
+            self.ai_feedback.remove(&key);
+        }
+    }
+
     /// Applies a change of the form's row `id`.
     pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
         let Some(r) = self.rows.get(id as usize).cloned() else { return Act::None };
@@ -659,6 +728,14 @@ impl Page {
             self.load();
             return Act::Say("Not in the demo: this setting is kept with the AI key.".into());
         }
+        if r.key.starts_with("ai.") && self.tab_id() == "ai" {
+            if self.ai_form.as_mut().is_some_and(|form| ai::edit(form, &r.key, v)) {
+                self.cancel_ai_check();
+                self.ai_feedback.clear();
+                self.load();
+            }
+            return Act::Redraw;
+        }
         // registers with Windows: not from the demo or a test run
         if needs_system(&r.key) && !self.store {
             self.load();
@@ -673,7 +750,6 @@ impl Page {
             let value = stored_value(s, &r, &v);
             s.set(&r.key, value, &mut cfg);
         });
-        if r.key == "ai.base" { cfg.commit_base(); cfg.save(); }
         // Bulwark's desktop page: autostart is registered, a channel change checks again
         let said = if r.key.starts_with("desktop.") && !needs_system(&r.key) && self.store {
             let on = !matches!(v, FormValue::Bool(false));
@@ -814,6 +890,23 @@ impl Page {
                 _ => Act::Unused,
             };
         }
+        if self.tab_id() == "ai" && !self.dropdown_open() {
+            let action = if (mods.ctrl && !mods.alt && matches!(key, KeyName::Char('s' | 'S')))
+                || (self.form.focus_on_close() && matches!(key, KeyName::Enter | KeyName::Space)) {
+                Some(ai::SAVE)
+            } else if let Some(row) = self.form.focus_id().and_then(|i| self.rows.get(i as usize)) {
+                match (row.key.as_str(), key) {
+                    ("ai.claudeModel", KeyName::Down) if mods.ctrl => Some("ai.suggest.claude"),
+                    ("ai.openaiKey", KeyName::Char('u' | 'U')) if mods.ctrl && mods.shift => Some("ai.reveal.openai"),
+                    ("ai.anthropicKey", KeyName::Char('u' | 'U')) if mods.ctrl && mods.shift => Some("ai.reveal.anthropic"),
+                    _ => None,
+                }
+            } else { None };
+            if let Some(action) = action {
+                self.flush_deferred();
+                return Act::Button(action.into());
+            }
+        }
         // Ctrl+PageUp / PageDown: the page before or after
         if mods.ctrl && matches!(key, KeyName::PageUp | KeyName::PageDown) {
             let n = self.shown.len();
@@ -833,7 +926,7 @@ impl Page {
         let enter = *key == KeyName::Enter && self.pending.is_some();
         let mut o = self.form.key(key, mods, typed);
         // the form's Close button is not shown: Tab goes past it
-        if *key == KeyName::Tab && self.form.focus_on_close() { o = self.form.key(key, mods, typed); }
+        if *key == KeyName::Tab && self.form.focus_on_close() && self.tab_id() != "ai" { o = self.form.key(key, mods, typed); }
         // the page is not a dialog: Escape does not leave it
         if o == Outcome::Closed { o = Outcome::Unused; }
         let a = self.outcome(o);
@@ -852,6 +945,21 @@ impl Page {
         if let Some(i) = self.nav_at(x, y) {
             if i != self.tab { self.open(i); }
             return Act::Redraw;
+        }
+        if self.tab_id() == "ai" && !self.dropdown_open() && self.ai_save.contains(x, y) {
+            self.flush_deferred();
+            return Act::Button(ai::SAVE.into());
+        }
+        if self.tab_id() == "ai" && !self.dropdown_open() {
+            for (key, action) in [
+                ("ai.openaiKey", "ai.reveal.openai"), ("ai.anthropicKey", "ai.reveal.anthropic"),
+                ("ai.claudeModel", "ai.suggest.claude"),
+            ] {
+                if self.assistant_trailing(key).is_some_and(|r| r.contains(x, y)) && self.form.body_rect().contains(x, y) {
+                    self.flush_deferred();
+                    return Act::Button(action.into());
+                }
+            }
         }
         // a press beside the card closes an open dropdown, never the view: the card is the page
         self.kb = false;
@@ -1047,7 +1155,7 @@ impl Page {
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
         let save = if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" }
-            else if l.key.starts_with("server.vacation.") { "Apply to draft" } else { "Save" };
+            else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") { "Apply to draft" } else { "Save" };
         let sw = button::width(p, save, button::Kind::Primary);
         l.save = Rect::new(x + w - sw, by, sw, button::HEIGHT);
         let cw = button::width(p, "Cancel", button::Kind::Secondary);
@@ -1056,7 +1164,10 @@ impl Page {
         let look = |on: bool| button::Look { hovered: hover == Some(on), disabled: l.saving.is_some(), ..Default::default() };
         button::draw(p, pal, l.cancel, "Cancel", button::Kind::Secondary, look(false));
         button::draw(p, pal, l.save, save, button::Kind::Primary, look(true));
-        p.text(Face::Ui, text - 2.0, x, l.cancel.cy(), "Ctrl+Enter saves, Escape cancels", pal.muted, (l.cancel.x - x - 14.0).max(0.0));
+        let hint = if l.key == "ai.instructions" {
+            format!("{} characters · Ctrl+Enter applies", l.area.text().chars().count())
+        } else { "Ctrl+Enter applies, Escape cancels".into() };
+        p.text(Face::Ui, text - 2.0, x, l.cancel.cy(), &hint, pal.muted, (l.cancel.x - x - 14.0).max(0.0));
     }
 
     /// The list in `area`'s left column, the page in the rest (the side pane is folded).
@@ -1181,18 +1292,37 @@ impl Page {
         // the find box has the keyboard: no caret in the page (two carets otherwise)
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
-        let body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
+        let mut body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
+        if self.tab_id() == "ai" {
+            body.h = (body.h - 52.0).max(0.0);
+            p.fill(Rect::new(page.x, body.bottom(), page.w, 1.0), pal.line);
+            let rect = Rect::new(body.x, body.bottom() + 10.0, 72.0, button::HEIGHT);
+            self.ai_save = rect;
+            button::draw(p, pal, rect, "Save", button::Kind::Primary, button::Look::default());
+            if self.kb && !self.find_focus && self.form.focus_on_close() {
+                mdshared_ui::focus::draw_ring(p, pal, rect, 5.0);
+            }
+            if let Some((message, ok)) = self.ai_feedback.get(ai::SAVE) {
+                let ink = assistant_feedback_ink(pal, *ok);
+                p.text(Face::Ui, m.text, rect.right() + 12.0, rect.cy(), message, ink, (page.right() - rect.right() - 24.0).max(0.0));
+            }
+        }
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
         // move by the toolkit's own motion (`Form::draw_animated`)
         // named by the page and the filter: another page's rows at the same index start at rest
         let id = ("settings-form", self.tab_id().to_string(), self.query.clone());
         // the colours of the segments and drop-downs follow the theme (no new layout)
-        self.form.set_style(form_style(Some(pal)));
+        let mut style = form_style(Some(pal));
+        if self.tab_id() == "ai" { style.card_fill = Some(pal.popup); }
+        self.form.set_style(style);
         // the focused text row's caret (the find box has its own), redrawn alone
         let want = caret_on && !self.find_focus && self.focused_text_row().is_some();
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
         let caret_on = super::caret::on(want, row);
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
+        if self.tab_id() == "ai" && !self.dropdown_open() {
+            self.draw_assistant_rows(p, pal, body);
+        }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, super::caret::clip(r, body)); }
@@ -1209,6 +1339,46 @@ impl Page {
             p.restore(clip);
         }
         self.draw_meters(p, pal, body);
+    }
+
+    fn draw_assistant_rows(&self, p: &mut Painter, pal: &Palette, body: Rect) {
+        use mdshared_ui::controls::{ChoiceLook, checkbox::{self, State}};
+        let clip = p.clip(body);
+        for (index, row) in self.rows.iter().enumerate() {
+            let rect = self.form.rect_of_row(index);
+            if rect.bottom() <= body.y || rect.y >= body.bottom() { continue; }
+            let control = self.form.control_rect(index);
+            if row.kind == "model" {
+                // Keep the form's Tab and Space behavior while drawing the toolkit's checkbox.
+                p.fill(control, pal.popup);
+                let state = if row.on { State::Checked } else { State::Unchecked };
+                checkbox::draw(p, pal, control, "", state, ChoiceLook::default());
+                let w = p.measure(Face::Mono, 11.5, &row.desc).min((rect.w * 0.43).max(0.0));
+                p.text(Face::Mono, 11.5, control.x - w - 12.0, rect.cy(), &row.desc, pal.muted, w);
+            } else if let Some((status, ok)) = self.ai_feedback.get(&row.key) {
+                let w = (control.x - rect.x - 30.0).max(0.0);
+                p.fill(Rect::new(rect.x + 9.0, rect.cy() + 1.0, w, 18.0), pal.popup);
+                p.text(Face::Ui, 11.5, rect.x + 14.0, rect.cy() + 9.0, status, assistant_feedback_ink(pal, *ok), w);
+            }
+        }
+        for (i, key) in ["ai.openaiKey", "ai.anthropicKey"].into_iter().enumerate() {
+            if let Some(rect) = self.assistant_trailing(key) {
+                p.rbox(rect, 4.0, pal.field);
+                p.text_center(Face::Ui, 12.0, rect, if self.ai_revealed[i] { "Hide" } else { "Show" }, pal.accent);
+            }
+        }
+        if let Some(rect) = self.assistant_trailing("ai.claudeModel") {
+            p.rbox(rect, 4.0, pal.field);
+            p.icon(super::icons::DOWN, 12.0, rect.cx(), rect.cy(), pal.text);
+        }
+        p.restore(clip);
+    }
+
+    pub fn assistant_trailing(&self, key: &str) -> Option<Rect> {
+        let id = self.row_by_key("ai", key)?;
+        let control = self.form.control_rect(id);
+        let w = if key == "ai.claudeModel" { 24.0 } else { 44.0 };
+        (control.w > w).then(|| Rect::new(control.right() - w - 2.0, control.y + 2.0, w, control.h - 4.0))
     }
 
     /// Draws each usage meter's bar (kit `.progress`, 220 px, 4 px high) over its row's button;

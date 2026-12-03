@@ -1,0 +1,498 @@
+use crate::assistant::{config, prompts::{self, ComposeDetails, ComposeDoc, Job}, sse::Cancel};
+use mdshared_ui::{
+    controls::{button, field::{self, FramedField}},
+    gfx::{Face, Painter, Rect},
+    host::{Button, Cx, Event},
+    keys::KeyName,
+    textarea::{Area, AreaColors, Outcome as AreaOutcome, TabKey, TextArea},
+    textfield::{FieldInput, FieldOutcome},
+    theme::Palette,
+};
+use std::{ops::Range, sync::{Arc, Mutex}, time::{Duration, Instant}};
+
+pub const TIMER: &str = "mdmail.compose.ai";
+pub const LANGUAGES: &[&str] = &["English", "Turkish", "German", "French", "Spanish", "Italian", "Dutch", "Portuguese", "Arabic", "Japanese", "Chinese"];
+pub const TONES: &[(&str, &str)] = &[("More formal", "formal"), ("Friendlier", "friendly"), ("More direct", "direct")];
+pub const CONTEXT: &[(&str, Entry)] = &[
+    ("Improve writing", Entry::Rewrite("improve")),
+    ("Fix spelling", Entry::Rewrite("grammar")),
+    ("Make shorter", Entry::Rewrite("shorter")),
+    ("More formal", Entry::Rewrite("formal")),
+    ("Friendlier", Entry::Rewrite("friendly")),
+    ("Translate…", Entry::Translate),
+    ("More…", Entry::Open),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry { Open, Rewrite(&'static str), Translate }
+
+pub struct Target {
+    pub original: String,
+    pub range: Range<usize>,
+    pub protected: bool,
+    pub doc: ComposeDoc,
+    pub details: ComposeDetails,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice { Service, Tone, Language }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Control {
+    Ask, Custom, Language, Result, Settings, Write, Rewrite(&'static str), ChangeTone,
+    Translate, Choose(Choice), CustomRewrite, Replace, Copy, Again, Stop, Back, Close,
+}
+
+pub enum Action {
+    Stay, Close, Settings, Start(Job), Choose(Choice, Rect), Replace,
+}
+
+struct Input {
+    field: FramedField,
+    input: FieldInput,
+    rect: Rect,
+}
+
+impl Input {
+    fn new(timer: &'static str, hint: &str, value: &str) -> Self {
+        let mut field = FramedField::new().with_undo().with_placeholder(hint);
+        field.field_mut().set_text(value);
+        Self { field, input: crate::ui::textin::input(timer), rect: Rect::default() }
+    }
+}
+
+#[derive(Default)]
+struct Stream {
+    pending: String,
+    result: Option<Result<String, String>>,
+}
+
+struct Running {
+    cancel: Cancel,
+    stream: Arc<Mutex<Stream>>,
+}
+
+pub struct Popup {
+    pub target: Target,
+    settings: config::Settings,
+    services: Vec<config::Provider>,
+    service: Option<usize>,
+    tone: usize,
+    ask: TextArea,
+    custom: Input,
+    language: Input,
+    output: TextArea,
+    job: Option<Job>,
+    running: Option<Running>,
+    answer: String,
+    error: String,
+    copied: bool,
+    demo: bool,
+    focus: Control,
+    keyboard: bool,
+    hover: Option<Control>,
+    pressed: Option<Control>,
+    parts: Vec<(Control, Rect, bool)>,
+    ask_rect: Rect,
+    output_rect: Rect,
+    bounds: Rect,
+    blink_from: Instant,
+}
+
+impl Drop for Popup {
+    fn drop(&mut self) {
+        if let Some(run) = &self.running { run.cancel.cancel(); }
+    }
+}
+
+fn area(rect: Rect, scale: f32) -> Area { Area::new(rect.inset(7.0), Face::Ui, 13.0, scale) }
+
+impl Popup {
+    pub fn new(target: Target, settings: config::Settings, demo: bool) -> Self {
+        let mut services = config::available_providers(&settings);
+        if demo {
+            services.push(config::Provider {
+                id: "preview".into(), kind: config::Kind::OpenAi, label: "OpenAI-compatible",
+                title: None, model: "mockup".into(), base_url: String::new(),
+            });
+        }
+        let service = config::pick_provider(&settings, None).and_then(|p| services.iter().position(|s| s.id == p.id))
+            .or_else(|| (!services.is_empty()).then_some(0));
+        let language = Input::new("mdmail.field.ai-language", "Language", prompts::translate_to(&settings));
+        Self {
+            target, settings, services, service, tone: 0,
+            ask: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus)
+                .placeholder("What should the email say? e.g. accept, but ask to move it to Friday")
+                .timer_name("mdmail.area.ai-ask"),
+            custom: Input::new("mdmail.field.ai-rewrite", "Or say how to change it…", ""),
+            language,
+            output: TextArea::new().read_only(true).tab_key(TabKey::MoveFocus).timer_name("mdmail.area.ai-output"),
+            job: None, running: None, answer: String::new(), error: String::new(), copied: false, demo,
+            focus: if service.is_some() { Control::Ask } else { Control::Settings },
+            keyboard: true, hover: None, pressed: None, parts: vec![],
+            ask_rect: Rect::default(), output_rect: Rect::default(), bounds: Rect::default(),
+            blink_from: Instant::now(),
+        }
+    }
+
+    pub fn open_job(&self, entry: Entry) -> Option<Job> {
+        match entry {
+            Entry::Open => None,
+            Entry::Translate => Some(Job::Translate { lang: self.language.field.text().trim().into() }),
+            Entry::Rewrite(id) => prompts::rewrite(id).map(|how| Job::Rewrite { how: how.into() }),
+        }
+    }
+
+    pub fn choice_rows(&self, choice: Choice) -> Vec<String> {
+        match choice {
+            Choice::Service => self.services.iter().map(|p| p.title.clone().unwrap_or_else(|| format!("{} · {}", p.label, p.model))).collect(),
+            Choice::Tone => TONES.iter().map(|(label, _)| (*label).into()).collect(),
+            Choice::Language => LANGUAGES.iter().map(|lang| (*lang).into()).collect(),
+        }
+    }
+
+    pub fn choose(&mut self, choice: Choice, index: usize) {
+        match choice {
+            Choice::Service if index < self.services.len() => self.service = Some(index),
+            Choice::Tone if index < TONES.len() => self.tone = index,
+            Choice::Language if index < LANGUAGES.len() => self.language.field.field_mut().set_text(LANGUAGES[index]),
+            _ => {}
+        }
+    }
+
+    pub fn start(&mut self, job: Job) {
+        let Some(provider) = self.service.and_then(|i| self.services.get(i)).cloned() else { return };
+        if matches!(&job, Job::Write { ask } if ask.is_empty()) && self.target.doc == ComposeDoc::default() {
+            self.focus = Control::Ask;
+            return;
+        }
+        if let Some(run) = self.running.take() { run.cancel.cancel(); }
+        self.job = Some(job.clone());
+        self.answer.clear();
+        self.output.set_text("");
+        self.error.clear();
+        self.copied = false;
+        self.focus = Control::Back;
+        if self.target.protected {
+            self.error = "Select text before the quote, signature or inline image.".into();
+            return;
+        }
+        let Some(prompt) = prompts::build_prompt(&self.target.doc, &self.target.details, &self.settings.instructions, &job) else {
+            self.error = prompts::NOTHING_TO_WORK_ON.into();
+            return;
+        };
+        if self.demo {
+            self.answer = "Hi Ada,\n\nThanks for sending the updated plan. Friday works for me. Could we meet at 10?\n\nKind regards,\nRobin".into();
+            self.output.set_text(&self.answer);
+            self.focus = Control::Result;
+            return;
+        }
+        let settings = self.settings.clone();
+        let cancel = Cancel::new();
+        let stream = Arc::new(Mutex::new(Stream::default()));
+        self.running = Some(Running { cancel: cancel.clone(), stream: stream.clone() });
+        self.blink_from = Instant::now();
+        let started = std::thread::Builder::new().name("mdmail-writing".into()).spawn(move || {
+            let result = config::complete(&settings, &provider, prompts::COMPOSE_SYSTEM, &prompt, &cancel, &mut |chunk| {
+                stream.lock().unwrap_or_else(|e| e.into_inner()).pending.push_str(chunk);
+            }).map(|raw| prompts::clean_result(&raw)).map_err(|e| e.message);
+            stream.lock().unwrap_or_else(|e| e.into_inner()).result = Some(result);
+        });
+        if let Err(e) = started {
+            self.running = None;
+            self.error = format!("The writing help could not start: {e}");
+        }
+    }
+
+    pub fn running(&self) -> bool { self.running.is_some() }
+
+    pub fn tick(&mut self) {
+        let Some(run) = &self.running else { return };
+        let (chunk, result) = {
+            let mut stream = run.stream.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut stream.pending), stream.result.take())
+        };
+        let changed = !chunk.is_empty() || result.is_some();
+        self.answer.push_str(&chunk);
+        if let Some(result) = result {
+            self.running = None;
+            match result {
+                Ok(answer) if !answer.is_empty() => self.answer = answer,
+                Ok(_) => { self.answer.clear(); self.error = "The AI service returned no text.".into(); }
+                Err(e) => { self.answer.clear(); self.error = e; }
+            }
+            if self.focus == Control::Stop { self.focus = Control::Back; }
+        }
+        if changed {
+            self.output.set_text(&self.answer);
+            self.output.set_caret(self.answer.len());
+        }
+    }
+
+    pub fn can_replace(&self) -> bool { !self.running() && !self.answer.is_empty() && self.error.is_empty() }
+    pub fn result(&self) -> &str { &self.answer }
+    pub fn replace_failed(&mut self) { self.error = "Could not change the draft. Copy the text instead.".into(); }
+    fn can_copy(&self) -> bool { !self.running() && !self.answer.is_empty() }
+
+    fn act(&mut self, control: Control) -> Action {
+        let rewrite = |how: &str| Action::Start(Job::Rewrite { how: how.into() });
+        match control {
+            Control::Close => Action::Close,
+            Control::Settings => Action::Settings,
+            Control::Write => Action::Start(Job::Write { ask: self.ask.text().trim().into() }),
+            Control::Rewrite(id) => rewrite(prompts::rewrite(id).unwrap_or("")),
+            Control::ChangeTone => rewrite(prompts::rewrite(TONES[self.tone].1).unwrap_or("")),
+            Control::CustomRewrite if !self.custom.field.text().trim().is_empty() => rewrite(self.custom.field.text().trim()),
+            Control::Translate if !self.language.field.text().trim().is_empty() => Action::Start(Job::Translate { lang: self.language.field.text().trim().into() }),
+            Control::Choose(choice) => self.parts.iter().find(|(id, _, _)| *id == control)
+                .map_or(Action::Stay, |(_, rect, _)| Action::Choose(choice, *rect)),
+            Control::Replace if self.can_replace() => Action::Replace,
+            Control::Copy if self.can_copy() => {
+                self.copied = crate::mail::copy_to_clipboard(&self.answer);
+                if !self.copied { self.error = "Could not copy to the clipboard.".into(); }
+                Action::Stay
+            }
+            Control::Again if !self.running() => self.job.clone().map_or(Action::Stay, Action::Start),
+            Control::Stop => {
+                if let Some(run) = self.running.take() { run.cancel.cancel(); }
+                self.answer.clear();
+                self.output.set_text("");
+                self.error = "Stopped.".into();
+                self.focus = Control::Back;
+                Action::Stay
+            }
+            Control::Back => {
+                if let Some(run) = self.running.take() { run.cancel.cancel(); }
+                self.job = None;
+                self.error.clear();
+                self.focus = Control::Ask;
+                Action::Stay
+            }
+            _ => Action::Stay,
+        }
+    }
+
+    pub fn event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event) -> Action {
+        if let Event::Key(key) = event {
+            self.keyboard = true;
+            if !key.repeat {
+                match key.name {
+                    Some(KeyName::Escape) if !self.ask.menu_open() && !self.output.menu_open()
+                        && !self.custom.input.menu_open() && !self.language.input.menu_open() => return Action::Close,
+                    Some(KeyName::Tab) => {
+                        let stops: Vec<_> = self.parts.iter().filter(|(_, _, enabled)| *enabled).map(|(c, _, _)| *c).collect();
+                        if !stops.is_empty() {
+                            let start = stops.iter().position(|c| *c == self.focus);
+                            self.focus = match start {
+                                Some(i) if key.mods.shift => stops[(i + stops.len() - 1) % stops.len()],
+                                Some(i) => stops[(i + 1) % stops.len()],
+                                None if key.mods.shift => *stops.last().unwrap(),
+                                None => stops[0],
+                            };
+                        }
+                        return Action::Stay;
+                    }
+                    Some(KeyName::Enter) if self.service.is_some() => match self.focus {
+                        Control::Ask if key.mods.ctrl => return self.act(Control::Write),
+                        Control::Custom => return self.act(Control::CustomRewrite),
+                        Control::Language => return self.act(Control::Translate),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        let context_open = self.ask.menu_open() || self.output.menu_open()
+            || self.custom.input.menu_open() || self.language.input.menu_open();
+        if !context_open && matches!(event, Event::Press { x, y, .. } if !self.bounds.contains(*x, *y)) {
+            return Action::Close;
+        }
+        for (control, input) in [(Control::Custom, &mut self.custom), (Control::Language, &mut self.language)] {
+            if input.rect.w <= 0.0 { continue; }
+            let out = input.field.on_event(cx, &mut input.input, input.rect, self.focus == control, event);
+            if matches!(out, FieldOutcome::Focus) { self.focus = control; self.keyboard = false; }
+            if out.taken() { return Action::Stay; }
+        }
+        for (control, rect, text) in [
+            (Control::Ask, self.ask_rect, &mut self.ask), (Control::Result, self.output_rect, &mut self.output)
+        ] {
+            if rect.w <= 0.0 { continue; }
+            let out = text.on_event(cx, area(rect, cx.scale()), self.focus == control, event);
+            if out == AreaOutcome::Focus { self.focus = control; self.keyboard = false; }
+            if out.taken() { return Action::Stay; }
+        }
+        let hit = |x, y| self.parts.iter().rev().find(|(_, r, enabled)| *enabled && r.contains(x, y)).map(|(c, _, _)| *c);
+        match event {
+            Event::PointerMove { x, y } => self.hover = hit(*x, *y),
+            Event::Press { x, y, button: Button::Left, .. } => {
+                self.keyboard = false;
+                self.pressed = hit(*x, *y);
+                if let Some(control) = self.pressed { self.focus = control; }
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                if let Some(control) = self.pressed.take().filter(|c| Some(*c) == hit(*x, *y)) { return self.act(control); }
+            }
+            Event::Key(key) if !key.repeat && matches!(key.name, Some(KeyName::Enter | KeyName::Space))
+                && self.parts.iter().any(|(c, _, enabled)| *c == self.focus && *enabled) => return self.act(self.focus),
+            _ => {}
+        }
+        Action::Stay
+    }
+
+    pub fn timer<M: 'static>(&mut self, cx: &mut Cx<'_, M>, name: &str) -> bool {
+        let scale = cx.scale();
+        self.ask.on_timer(cx, area(self.ask_rect, scale), name).taken()
+            || self.output.on_timer(cx, area(self.output_rect, scale), name).taken()
+            || self.custom.field.on_timer(cx, &mut self.custom.input, self.custom.rect, name).taken()
+            || self.language.field.on_timer(cx, &mut self.language.input, self.language.rect, name).taken()
+    }
+
+    fn button(&mut self, p: &mut Painter, pal: &Palette, r: Rect, id: Control, label: &str, kind: button::Kind, enabled: bool) {
+        button::draw(p, pal, r, label, kind, button::Look {
+            hovered: self.hover == Some(id), pressed: self.pressed == Some(id),
+            disabled: !enabled, ..Default::default()
+        });
+        if enabled && self.keyboard && self.focus == id {
+            mdshared_ui::focus::draw_ring(p, pal, r, 5.0);
+        }
+        self.parts.push((id, r, enabled));
+    }
+
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, window: Rect, anchor: Rect) {
+        use button::Kind::{Primary, Secondary, Subtle};
+        self.parts.clear();
+        self.ask_rect = Rect::default();
+        self.output_rect = Rect::default();
+        self.custom.rect = Rect::default();
+        self.language.rect = Rect::default();
+        let w = 368.0f32.min(window.w - 16.0);
+        let h: f32 = if self.service.is_none() { 151.0 } else if self.job.is_some() { 333.0 } else { 365.0 };
+        let x = (anchor.right() - w).clamp(window.x + 8.0, (window.right() - w - 8.0).max(8.0));
+        let y = (anchor.bottom() + 5.0).min(window.bottom() - h - 8.0).max(8.0);
+        let card = Rect::new(x, y, w, h);
+        self.bounds = card;
+        crate::ui::elevation::mid(p, card, 8.0, pal.dark);
+        p.frame(card, 8.0, pal.popup, pal.popup_line);
+        let (x, w) = (x + 13.0, w - 26.0);
+        let r = |dx, dy, w| Rect::new(x + dx, y + dy, w, 28.0);
+        let heading = |p: &mut Painter, text, yy| p.text(Face::Semibold, 13.0, x, y + yy, text, pal.text, w);
+        p.text(Face::Semibold, 15.0, x, y + 24.0, "AI writing help", pal.text, w);
+        if self.services.len() >= 2 {
+            let label = self.service.and_then(|i| self.services.get(i)).map_or("AI service", |p| p.label);
+            self.button(p, pal, r(w - 184.0, 10.0, 149.0), Control::Choose(Choice::Service), label, Secondary, !self.running());
+        }
+        self.button(p, pal, r(w - 27.0, 10.0, 27.0), Control::Close, "", Subtle, true);
+        p.icon(super::icons::CROSS, 14.0, x + w - 13.5, y + 24.0, pal.muted);
+        let target = prompts::target_line(&self.target.doc);
+        p.paragraph(Face::Ui, 12.0, x, y + 47.0, w, &target, pal.muted);
+        if self.service.is_none() {
+            heading(p, "Set up an AI service first.", 93.0);
+            self.button(p, pal, r(0.0, 109.0, 110.0), Control::Settings, "Open settings", Primary, true);
+            return;
+        }
+        let colors = AreaColors::from_palette(pal);
+        if let Some(job) = &self.job {
+            heading(p, &prompts::result_title(job), 92.0);
+            if self.running() && (self.blink_from.elapsed().as_millis() / 500) % 2 == 0 {
+                p.text(Face::Ui, 13.0, x + w - 22.0, y + 92.0, "…", pal.accent, 22.0);
+            }
+            self.output_rect = Rect::new(x, y + 107.0, w, 144.0);
+            p.frame(self.output_rect, 5.0, pal.field, pal.line);
+            let a = area(self.output_rect, p.scale);
+            self.output.draw(p, a, &colors, self.focus == Control::Result, false);
+            self.output.draw_bars(p, pal, a, true);
+            self.parts.push((Control::Result, self.output_rect, true));
+            if !self.error.is_empty() {
+                p.paragraph(Face::Ui, 12.0, x, y + 257.0, w, &self.error, pal.danger);
+            }
+            self.button(p, pal, r(0.0, h - 39.0, 126.0), Control::Replace, prompts::apply_label(&self.target.doc), Primary, self.can_replace());
+            self.button(p, pal, r(131.0, h - 39.0, 56.0), Control::Copy, if self.copied { "Copied" } else { "Copy" }, Secondary, self.can_copy());
+            let (id, label) = if self.running() { (Control::Stop, "Stop") } else { (Control::Again, "Try again") };
+            self.button(p, pal, r(192.0, h - 39.0, 69.0), id, label, Secondary, true);
+            self.button(p, pal, r(w - 55.0, h - 39.0, 55.0), Control::Back, "Back", Subtle, true);
+            self.output.draw_menu(p, pal, window);
+            return;
+        }
+        heading(p, "Write", 93.0);
+        self.ask_rect = Rect::new(x, y + 106.0, w, 55.0);
+        p.frame(self.ask_rect, 5.0, pal.field, if self.focus == Control::Ask { pal.accent } else { pal.line });
+        let a = area(self.ask_rect, p.scale);
+        let focused = self.focus == Control::Ask;
+        self.ask.draw(p, a, &colors, focused, super::caret::on(focused, self.ask_rect));
+        self.parts.push((Control::Ask, self.ask_rect, true));
+        self.button(p, pal, r(0.0, 167.0, 100.0), Control::Write, "Write draft", Primary, true);
+        heading(p, "Rewrite", 216.0);
+        let mut left = 0.0;
+        for (label, id, width) in [("Improve", "improve", 70.0), ("Fix spelling", "grammar", 86.0), ("Shorter", "shorter", 65.0), ("Longer", "longer", 65.0)] {
+            self.button(p, pal, r(left, 229.0, width), Control::Rewrite(id), label, Secondary, true);
+            left += width + 5.0;
+        }
+        p.text(Face::Ui, 13.0, x, y + 276.0, "Tone", pal.muted, 36.0);
+        self.button(p, pal, r(39.0, 262.0, 140.0), Control::Choose(Choice::Tone), TONES[self.tone].0, Secondary, true);
+        self.button(p, pal, r(w - 100.0, 262.0, 100.0), Control::ChangeTone, "Change tone", Secondary, true);
+        for (id, rect) in [(Control::Custom, r(0.0, 296.0, w - 84.0)), (Control::Language, r(0.0, 330.0, w - 120.0))] {
+            let input = if id == Control::Custom { &mut self.custom } else { &mut self.language };
+            input.rect = rect;
+            let focused = self.focus == id;
+            field::draw(p, pal, rect, &mut input.field, field::Look { focused, ..Default::default() }, super::caret::on(focused, rect));
+            self.parts.push((id, rect, true));
+            if id == Control::Custom {
+                self.button(p, pal, r(w - 77.0, 296.0, 77.0), Control::CustomRewrite, "Rewrite", Secondary, true);
+            }
+        }
+        self.button(p, pal, r(w - 114.0, 330.0, 28.0), Control::Choose(Choice::Language), "", Secondary, true);
+        p.icon(super::icons::DOWN, 12.0, x + w - 100.0, y + 344.0, pal.text);
+        self.button(p, pal, r(w - 80.0, 330.0, 80.0), Control::Translate, "Translate", Secondary, true);
+        self.ask.draw_menu(p, pal, window);
+        self.custom.input.draw_menu(p, pal, window);
+        self.language.input.draw_menu(p, pal, window);
+    }
+}
+
+pub fn tick_after(now: Instant) -> Instant { now + Duration::from_millis(40) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::fake::{FakeServer, Reply};
+
+    fn target() -> Target {
+        Target {
+            original: "Original".into(), range: 0..8, protected: false,
+            doc: ComposeDoc { own: "Original".into(), ..Default::default() },
+            details: Default::default(),
+        }
+    }
+
+    fn finish(popup: &mut Popup) {
+        let until = Instant::now() + Duration::from_secs(2);
+        while popup.running() && Instant::now() < until {
+            popup.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!popup.running());
+    }
+
+    #[test]
+    fn popup_streams_clean_text_without_a_tool_or_a_real_host() {
+        let reply = |text| format!("data: {}\n\n", serde_json::json!({"choices":[{"delta":{"content":text}}]})).into_bytes();
+        let server = FakeServer::start(vec![Reply::stream(200, vec![reply("<text>Revised "), reply("draft</text>"), b"data: [DONE]\n\n".to_vec()])]);
+        let mut settings = config::Settings { openai_base_url: server.base.clone(), openai_model: "fake".into(), instructions: "Keep it brief.".into(), ..Default::default() };
+        let mut popup = Popup::new(target(), settings.clone(), false);
+        let job = popup.open_job(Entry::Rewrite("improve")).unwrap();
+        popup.start(job.clone());
+        assert!(!popup.can_replace());
+        finish(&mut popup);
+        assert_eq!(popup.result(), "Revised draft");
+        assert!(popup.can_replace());
+        let request: serde_json::Value = serde_json::from_str(&server.requests()[0].body).unwrap();
+        assert!(request.get("tools").is_none());
+        assert!(request["messages"][1]["content"].as_str().unwrap().contains("Keep it brief."));
+        settings.openai_base_url = "https://writing.invalid/v1".into();
+        let mut outside = Popup::new(target(), settings, false);
+        outside.start(job);
+        finish(&mut outside);
+        assert_eq!(outside.error, "Provider tests require a loopback address.");
+        assert!(!outside.can_replace());
+    }
+}

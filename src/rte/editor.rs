@@ -703,6 +703,28 @@ impl Editor {
         self.insert_text(text);
     }
 
+    /// Applies a reviewable plain-text suggestion without interpreting it as markup or typing
+    /// shortcuts. Preserve the surrounding runs, the first block's style, and common marks.
+    pub(crate) fn replace_suggestion(&mut self, a: Pos, b: Pos, text: &str) {
+        self.select(a, b);
+        let marks = self.current_marks();
+        self.checkpoint(EditKind::Other);
+        self.delete_selection();
+        let mut at = self.sel.focus;
+        let kind = self.doc.blocks[at.b].kind.clone();
+        if matches!(kind, Kind::Code) {
+            at = self.doc.insert_text(at, text, &marks);
+        } else {
+            for (i, line) in text.split('\n').enumerate() {
+                if i != 0 {
+                    at = self.doc.split(at);
+                }
+                at = self.doc.insert_text(at, line, &marks);
+            }
+        }
+        self.set_caret(at);
+    }
+
     pub fn toggle_quoted(&mut self, b: usize) {
         if let Some(Kind::Quoted { open, .. }) = self.doc.blocks.get_mut(b).map(|x| &mut x.kind) { *open = !*open; self.version += 1; }
     }

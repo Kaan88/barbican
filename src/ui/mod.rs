@@ -21,11 +21,13 @@
 //!   `window::system`).
 pub mod actions;
 pub mod admin_page;
+pub(crate) mod assistant_settings;
 pub mod background;
 pub mod body_menu;
 pub mod composer;
 mod composer_dialog;
 mod composer_spell;
+pub(crate) mod composer_writing;
 mod confirm;
 pub mod contacts_page;
 pub mod files_page;

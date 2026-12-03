@@ -114,6 +114,7 @@ impl Config {
 
     /// The address field accepted or left: when the edit changed the address, the stored key
     /// moves with it to the new origin; entering and leaving the field unchanged moves nothing.
+    #[cfg(test)]
     pub fn commit_base(&mut self) {
         if let Some(from) = self.base_edit_from.take() {
             if from.trim() != self.base {

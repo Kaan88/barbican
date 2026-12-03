@@ -718,8 +718,15 @@ pub fn export(doc: &Doc) -> String {
 
 /// The text/plain alternative.
 pub fn to_text(doc: &Doc) -> String {
+    let mut text = text_parts(doc).into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n");
+    text.truncate(text.trim_end_matches('\n').len());
+    text
+}
+
+/// Text projected by each editable block or atomic group, indexed into the source document.
+pub(crate) fn text_parts(doc: &Doc) -> Vec<(usize, String)> {
     let bl = &doc.blocks;
-    let mut out: Vec<String> = vec![];
+    let mut out = vec![];
     let runs_text = |runs: &[Run]| -> String {
         runs.iter().map(|r| match &r.marks.link {
             Some(l) if l.trim_start_matches("mailto:") != r.text.trim() && !r.text.contains(l.as_str()) => format!("{} <{l}>", r.text),
@@ -729,36 +736,36 @@ pub fn to_text(doc: &Doc) -> String {
     let mut i = 0;
     while i < bl.len() {
         let b = &bl[i];
-        match &b.kind {
-            Kind::Para | Kind::Code => out.push(runs_text(&b.runs)),
-            Kind::Heading(_) => out.push(runs_text(&b.runs)),
-            Kind::Quote => out.extend(runs_text(&b.runs).split('\n').map(|l| format!("> {l}"))),
+        let part = match &b.kind {
+            Kind::Para | Kind::Code | Kind::Heading(_) => runs_text(&b.runs),
+            Kind::Quote => runs_text(&b.runs).split('\n').map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"),
             Kind::Bullet | Kind::Ordered => {
                 let pad = "   ".repeat(b.indent as usize);
                 let marker = if b.kind == Kind::Ordered { format!("{}. ", doc.ordinal(i)) } else { "- ".into() };
                 let t = runs_text(&b.runs).replace('\n', &format!("\n{pad}  "));
-                out.push(format!("{pad}{marker}{t}"));
+                format!("{pad}{marker}{t}")
             }
             Kind::Cell { .. } => {
                 let r = doc.table_range(i).unwrap_or(i..i + 1);
-                for row in doc.table_grid(&r) {
-                    out.push(row.iter().map(|c| runs_text(&c.runs).replace('\n', " ")).collect::<Vec<_>>().join(" | "));
-                }
+                let table = doc.table_grid(&r).into_iter().map(|row| {
+                    row.iter().map(|c| runs_text(&c.runs).replace('\n', " ")).collect::<Vec<_>>().join(" | ")
+                }).collect::<Vec<_>>().join("\n");
+                out.push((i, table));
                 i = r.end;
                 continue;
             }
-            Kind::Image(img) => out.push(format!("[{}]", if img.alt.is_empty() { if img.name.is_empty() { "image" } else { &img.name } } else { &img.alt })),
+            Kind::Image(img) => format!("[{}]", if img.alt.is_empty() { if img.name.is_empty() { "image" } else { &img.name } } else { &img.alt }),
+            Kind::Quoted { text, cite: true, .. } if text.is_empty() => { i += 1; continue; }
             Kind::Quoted { text, cite, .. } => {
-                if *cite { out.extend(text.lines().map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") })); }
-                else { out.push(text.clone()); }
+                if *cite { text.lines().map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") }).collect::<Vec<_>>().join("\n") }
+                else { text.clone() }
             }
-            Kind::Rule => out.push("----------".into()),
-        }
+            Kind::Rule => "----------".into(),
+        };
+        out.push((i, part));
         i += 1;
     }
-    let mut s = out.join("\n");
-    while s.ends_with('\n') { s.pop(); }
-    s
+    out
 }
 
 #[cfg(test)]

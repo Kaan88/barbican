@@ -276,7 +276,7 @@ fn save_key(slot: &str, key: &str, base_url: &str) -> bool {
     let key = key.trim();
     if key.is_empty() {
         crate::secrets::delete(slot);
-        return true;
+        return crate::secrets::get(slot).is_none();
     }
     let origin = match stored_origin(slot, key) {
         Some(o) => o.unwrap_or_default(),
@@ -454,16 +454,42 @@ impl Settings {
             file = json!({});
         }
         file["assistant"] = self.to_value();
-        write_file(&file)?;
-        for (name, key, base) in [
+        let slots = [
             (OPENAI_SECRET, &self.openai_key, &self.openai_base_url),
             (ANTHROPIC_SECRET, &self.anthropic_key, &self.anthropic_base_url),
-        ] {
-            if !save_key(name, key, base) {
-                return Err(format!("The key could not be saved in {}.", crate::platform::keystore_name()));
+        ];
+        let before = slots.map(|(name, _, _)| crate::secrets::get(name));
+        let result = if slots.iter().all(|(name, key, base)| save_key(name, key, base)) {
+            write_file(&file)
+        } else {
+            Err(format!("The key could not be saved in {}.", crate::platform::keystore_name()))
+        };
+        if let Err(e) = result {
+            let mut restored = true;
+            for ((name, _, _), old) in slots.into_iter().zip(before) {
+                if crate::secrets::get(name) == old { continue; }
+                if let Some(raw) = old {
+                    restored &= crate::secrets::set(name, &raw);
+                } else {
+                    crate::secrets::delete(name);
+                    restored &= crate::secrets::get(name).is_none();
+                }
             }
+            return if restored { Err(e) } else { Err(format!("{e} Check both API keys before trying again.")) };
         }
         Ok(())
+    }
+
+    /// Merge a refreshed menu into an existing v2 profile without saving other unsaved fields.
+    /// A legacy profile picks up the list when its first complete setup is saved.
+    pub(crate) fn save_model_menu(&self) -> Result<(), String> {
+        let mut file = read_file()?;
+        let Some(assistant) = file["assistant"].as_object_mut() else { return Ok(()); };
+        let mut values = self.to_value();
+        for field in ["anthropicModelList", "hiddenModels"] {
+            assistant.insert(field.into(), values[field].take());
+        }
+        write_file(&file)
     }
 }
 
@@ -735,6 +761,12 @@ pub const TEST_PROMPT: &str = "Reply with the single word OK.";
 /// `Test connection` for the OpenAI-compatible service or Anthropic, over the form's unsaved
 /// values: the text to show and whether it worked.
 pub fn test_connection(s: &Settings, kind: Kind, cancel: &Cancel) -> (String, bool) {
+    test_connection_progress(s, kind, cancel, &mut |_| {})
+}
+
+pub(crate) fn test_connection_progress(
+    s: &Settings, kind: Kind, cancel: &Cancel, progress: &mut dyn FnMut(String),
+) -> (String, bool) {
     let provider = pick_provider(s, Some(kind.id())).filter(|p| p.kind == kind);
     let Some(provider) = provider else {
         let text = match kind {
@@ -746,7 +778,10 @@ pub fn test_connection(s: &Settings, kind: Kind, cancel: &Cancel) -> (String, bo
     };
     let version = if kind == Kind::Claude {
         match super::claude::ping(s, cancel) {
-            Ok((version, _)) => Some(version),
+            Ok((version, _)) => {
+                progress(format!("Found {version}. Asking {}…", provider.model));
+                Some(version)
+            }
             Err(e) => return (e.message, false),
         }
     } else { None };
