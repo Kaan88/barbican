@@ -19,6 +19,10 @@ const LIST_KEYS: [&str; 12] = [
 impl Shell {
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
     pub(super) fn open_settings(&mut self) {
+        // A later chat uses the settings the user is about to edit, even if a
+        // navigation tool hid the dialog with a conversation still in memory.
+        self.ai.reset();
+        self.ai.open = false;
         let (store, account) = match &self.session {
             Session::Live { client, .. } => (!crate::automation::enabled(), settings::Account::from_client(Some(client))),
             Session::Demo { account } => (false, settings::Account {
@@ -322,6 +326,15 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            k if k.starts_with("memory.delete") => {
+                if let Some(page) = self.settings_page.as_mut() {
+                    self.status = match page.delete_memory(k) {
+                        Ok(()) => "Deleted assistant memory.".into(),
+                        Err(e) => format!("Could not delete assistant memory: {e}"),
+                    };
+                    cx.request_redraw_all();
+                }
+            }
             k if k.starts_with(crate::shared_mail::ACTION) => self.shared_setting(cx, k),
             "server.rule.reload" => {
                 self.settings_server_tab.clear();

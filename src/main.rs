@@ -27,7 +27,6 @@ mod admin;
 mod dashboard;
 mod automation;
 mod otp;
-mod agent;
 mod ai;
 mod assistant;
 mod bodycache;
@@ -950,6 +949,17 @@ fn webview_env_to_clear(names: impl Iterator<Item = std::ffi::OsString>, keep: b
 }
 
 fn main() -> std::io::Result<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    // Claude starts another copy of this exe with stdio pipes. Dispatch before the
+    // instance mutex, the updater and any profile or window initialization.
+    if args.first().is_some_and(|arg| arg == "--ai-mcp-bridge") {
+        return assistant::bridge::stdio(&args[1..]);
+    }
+    struct ClaudeCleanup;
+    impl Drop for ClaudeCleanup {
+        fn drop(&mut self) { assistant::claude::shutdown(); }
+    }
+    let _claude_cleanup = ClaudeCleanup;
     // before anything (and any thread) starts: no WebView2 switch from the user's environment
     // (kept only for the automation mode on a throwaway profile: the tools drive the page so)
     let keep = automation::enabled() && !profile::is_default(profile::current());
@@ -969,13 +979,16 @@ fn main() -> std::io::Result<()> {
     let first = platform::first_instance();
     if first && profile::is_default(profile::current()) && updater::on_start() { return Ok(()); }
     // a mailto: link from the OS while mdmail already runs: hand it over and quit
-    let link = instance::launch_arg(&std::env::args().skip(1).collect::<Vec<_>>());
+    let link = instance::launch_arg(&args.iter().filter_map(|arg| arg.to_str().map(str::to_owned)).collect::<Vec<_>>());
     if link.as_deref().is_some_and(instance::forward) { return Ok(()); }
     // the window; the opt-in automation channel (a test profile only) is served from it, and
     // the demo data source runs only there (ui::demo::enabled)
     let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
-        Start::Window { demo } => ui::run(demo),
+        Start::Window { demo } => {
+            if !demo { assistant::memory::remove_old_chats(); }
+            ui::run(demo)
+        },
         Start::DemoRefused => {
             platform::attach_parent_console();
             eprintln!("MDMAIL_DEMO runs only with MDMAIL_AUTOMATION=1 on a test profile (MDMAIL_PROFILE); not starting on this profile.");

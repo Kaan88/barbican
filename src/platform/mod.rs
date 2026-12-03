@@ -16,6 +16,11 @@ pub mod hunspell;
 #[cfg(windows)]
 pub mod win;
 
+/// The computer's IANA time zone, for calendar times and assistant prompts.
+pub fn local_tz() -> String {
+    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into())
+}
+
 /// Settings, sessions and caches that belong to the user (roams on Windows), per profile.
 pub fn config_dir() -> PathBuf {
     let root = app_config_dir();

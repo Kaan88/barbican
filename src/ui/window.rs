@@ -9,6 +9,7 @@
 //! composer placeholder and attachments are in `reading` (window/reading.rs); the tray, badge,
 //! notifications, reminders and server notices are in `system` (window/system.rs).
 mod centre;
+mod assistant_panel;
 mod shared_mail_view;
 mod composing;
 mod dock;
@@ -196,6 +197,7 @@ pub struct Shell {
     /// Automation mode: the window never takes focus or comes to the front (`background`).
     background: bool,
     session: Session,
+    ai: assistant_panel::Panel,
     accounts: Vec<Account>,
     /// A switch to another live account is running on its worker (a second one waits), and the
     /// message to open once it lands.
@@ -413,6 +415,7 @@ impl Shell {
             demo,
             background: background::wanted(),
             session: Session::Restoring,
+            ai: Default::default(),
             accounts: Vec::new(),
             switching: false,
             switch_then: None,
@@ -665,6 +668,8 @@ impl Shell {
             self.status = format!("{name} is not signed in here any more; add it again.");
             return;
         };
+        self.ai.reset();
+        self.ai.open = false;
         app::before_switch(&self.srv);
         self.switching = true;
         self.switch_then = then;
@@ -787,6 +792,8 @@ impl Shell {
 
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
+        self.ai.reset();
+        self.ai.open = false;
         self.fm.ask = None;
         self.cancel_folder_drag();
         mail::cancel_permanent_delete();
@@ -1388,6 +1395,10 @@ impl Shell {
     /// Opens message `id` in the reader: the list's copy for the header at once, the full
     /// message from the demo or a worker, and the mark as read by the setting.
     fn open_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        self.open_message_with_policy(cx, id, true, true);
+    }
+
+    fn open_message_with_policy(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool) {
         // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
@@ -1396,7 +1407,7 @@ impl Shell {
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
         let unseen = listed.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
-        let plan = rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), unseen);
+        let plan = if may_mark_read { rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), unseen) } else { MarkRead::Never };
         let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
         // the mark waits for the message to show: one that fails to load is not marked read
         match &self.session {
@@ -1414,10 +1425,10 @@ impl Shell {
                     let id = id.to_string();
                     std::thread::spawn(move || {
                         std::thread::sleep(lat);
-                        post::hop(move |sh, cx| sh.message_landed(cx, seq, &id, res, plan, hide_inline, None));
+                        post::hop(move |sh, cx| sh.message_landed(cx, seq, &id, res, plan, may_send_receipt, hide_inline, None));
                     });
                 } else {
-                    self.message_landed(cx, seq, id, res, plan, hide_inline, None);
+                    self.message_landed(cx, seq, id, res, plan, may_send_receipt, hide_inline, None);
                 }
             }
             Session::Live { client, .. } => {
@@ -1426,7 +1437,7 @@ impl Shell {
                 // account or another login): never the same id in the active account
                 let Some(c) = self.row_client(id) else {
                     let res = Err("That account is not connected.".to_string());
-                    return self.message_landed(cx, seq, id, res, plan, hide_inline, None);
+                    return self.message_landed(cx, seq, id, res, plan, may_send_receipt, hide_inline, None);
                 };
                 let id = id.to_string();
                 // the HTML, its inline pictures and the conversation (U5: no longer text only)
@@ -1438,7 +1449,7 @@ impl Shell {
                     });
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&session) { return; }
-                        sh.message_landed(cx, seq, &id, res, plan, hide_inline, Some(c.clone()));
+                        sh.message_landed(cx, seq, &id, res, plan, may_send_receipt, hide_inline, Some(c.clone()));
                     });
                 });
             }
@@ -1870,7 +1881,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
+            modal: self.ai.open || self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -2567,6 +2578,11 @@ impl Shell {
     /// field has a rect (a form that was not drawn yet has none): until then it stays unsent and
     /// the next event or frame sends it.
     fn sync_ime(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.ai.open {
+            self.ime = None;
+            cx.set_ime_focus(if cx.focused() { self.ai.caret() } else { None });
+            return;
+        }
         let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
         if want == self.ime { return; }
         let caret = match want {
@@ -2590,6 +2606,8 @@ impl Shell {
         let (cmd, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
         let rest = rest.trim();
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
+        if super::framerec::recording() { super::framerec::event(&format!("cmd {}", line.trim())); }
+        if cmd == "rec" { return Some(super::framerec::command(rest)); }
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
         if cmd == "files" { return Some(self.files_command(cx, rest)); }
@@ -2597,6 +2615,7 @@ impl Shell {
         if cmd == "contacts" { return Some(self.contacts_command(cx, rest)); }
         if cmd == "body" { return Some(self.body_command(cx, rest)); }
         if cmd == "admin" { return Some(self.admin_command(cx, rest)); }
+        if cmd == "assistant" { return Some(self.ai_command(cx, rest)); }
         if let Some(a) = self.reader_command(cx, cmd, rest) { return Some(a); }
         if let Some(a) = self.desk_command(cx, cmd, rest) { return Some(a); }
         let mut args = rest.split_whitespace();
@@ -3202,7 +3221,8 @@ impl Shell {
             self.draw_folder_drop(p, &row.id, b, row.depth);
             if lit > 0.0 {
                 mdshared_ui::dnd::draw_lit(p, &pal, b, lit);
-                p.rbox_a(Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0));
+                // its accent mark fades over the frosted pane without a step at the end (`fx::fade_fill`)
+                super::fx::fade_fill(p, Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0), |_| {});
             }
             let x = b.x + row.depth as f32 * m.indent;
             // the top-level system folders (Inbox, Starred, Drafts...) have no chevron gutter, as
@@ -3638,12 +3658,14 @@ impl App for Shell {
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
+        if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
         // a key, typed text or a press: the caret is solid from here and blinks again later
         if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(); }
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
         self.tip_event(cx, &event);
+        if self.ai_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
@@ -3956,6 +3978,7 @@ impl App for Shell {
         }
         if self.picker_timer(cx, name) { return self.after(cx); }
         if self.panel_timer(cx, name) { return self.after(cx); }
+        if self.ai_timer(cx, name) { return self.after(cx); }
         if self.folder_ui_timer(cx, name) { return self.after(cx); }
         if let Some(r) = self.frame(cx).search {
             if self.search.on_timer(cx, &mut self.search_input, r, name).taken() { return self.after(cx); }
@@ -4062,6 +4085,8 @@ impl App for Shell {
         super::caret::begin(cx.now(), half, typing, Rect::new(0.0, 0.0, w, h));
         let f = self.frame(cx);
         let pal = self.col.pal;
+        // an open menu stands where this frame draws it before the motion reads its bounds
+        if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
         // what changed since the last frame is saved to blend from, before this one draws
         self.motion_begin(cx, p, &f);
         self.settings_motion_begin(cx, p, &f);
@@ -4135,6 +4160,7 @@ impl App for Shell {
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_text_menus(p, w, h);
+        self.draw_ai(cx, p);
         self.settings_motion_end(cx, p);
         self.motion_end(cx, p, &f);
         if self.signed_out() {
@@ -4167,7 +4193,11 @@ impl App for Shell {
         }
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
-        self.files_place_preview(cx);
+        self.files_place_preview(cx, p.bmp, damage);
+        // the frame recorder (`rec start`, automation only): the bitmap as this call leaves it
+        if super::framerec::recording() {
+            super::framerec::frame(cx.now(), [damage.x, damage.y, damage.w, damage.h], p.bmp.width, p.bmp.height, &p.bmp.pixels);
+        }
     }
 }
 

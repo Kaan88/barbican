@@ -449,8 +449,11 @@ pub struct Followup {
     pub files: bool,
 }
 
+/// Assistant navigation exposes a receipt for manual review, without an automatic send.
+pub(crate) const ASSISTANT_AUTO_RECEIPT: bool = false;
+
 /// The open message is shown: work out its banners and what loads in the background.
-pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snapshot) -> Followup {
+pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snapshot, may_send_receipt: bool) -> Followup {
     let headers = m["headers"].as_array().cloned().unwrap_or_default();
     // in the message's own account (a unified row's folder ids are not the active account's)
     let roles = mail::message_roles(id, m);
@@ -460,7 +463,7 @@ pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snap
     let offer = !shared && crate::mdn::should_offer(m, &roles, &response) && !crate::mdn::sent_this_run(id);
     // "Always send" is the active login's setting; another login's message asks instead, and so
     // does a receipt asked for an address other than the Return-Path (RFC 8098 §2.1)
-    let auto = offer && response == "always" && !other_login && crate::mdn::auto_send_ok(m);
+    let auto = may_send_receipt && offer && response == "always" && !other_login && crate::mdn::auto_send_ok(m);
     let unsub = header(&headers, "List-Unsubscribe").and_then(|h| parse_unsubscribe(&h, header(&headers, "List-Unsubscribe-Post").as_deref()));
     let invite_part = (crate::settings::get_bool(prefs, "calendarInvitationParsingEnabled", true) && c.has(invite::CAP)).then(|| invite::find_part(m)).flatten();
     ST.with(|s| {
@@ -1463,7 +1466,7 @@ mod tests {
         let bob = Arc::new(Client::connect(url, "bob@barbican.test", "bob-pw-1234", "").expect("bob signs in"));
         let tag = format!("v31cnt-{}", chrono::Utc::now().timestamp_millis());
         let subject = format!("Counter probe {tag}");
-        let tz = crate::agent::local_tz();
+        let tz = crate::platform::local_tz();
         let cal = crate::calendar::fetch_all(&alice).unwrap();
         let target = cal.cals.iter().find(|x| x["isDefault"] == true).or(cal.cals.first()).and_then(|x| x["id"].as_str()).unwrap().to_string();
         let acc = alice.account_for(crate::calendar::CAL);
@@ -1502,7 +1505,7 @@ mod tests {
         if let Some(m) = got.first().cloned() {
             let id = m["id"].as_str().unwrap().to_string();
             // the reader, as when alice opens it
-            let f = loaded(alice.clone(), &m, &id, &crate::settings::snapshot());
+            let f = loaded(alice.clone(), &m, &id, &crate::settings::snapshot(), true);
             let job = f.invite.expect("the reader finds the invitation part");
             let read = load_invite(job);
             assert!(invite_loaded(read));

@@ -47,6 +47,7 @@ pub enum Pick {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Compose(Kind),
+    Assistant,
     Mail(String),
     Move,
     CopyAccount,
@@ -114,8 +115,13 @@ pub struct Rx {
     pub thumbs: ThumbGuard,
     /// Links clicked in the page and what was done with them.
     pub links: Vec<String>,
-    /// A popup covers the page (it is parked, its still drawn).
+    /// A popup covers the page (it is parked, its still drawn), or one that closed still fades.
     pub covered: bool,
+    /// A popup was open in the last frame.
+    pub open_last: bool,
+    /// The pages' shows when they were parked (`Shell::page_shows`): one shown again while
+    /// parked has a stale still, so the pages come back rather than linger under it.
+    pub parked_shows: u64,
     /// How the last still was made.
     pub capture: String,
     pub preview: Option<(u64, Purpose)>,
@@ -269,12 +275,25 @@ impl Shell {
     /// (`capture_child`, else WebView2's own picture), so the page can be parked under it.
     pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
         // the page is a native child: left in place it would hide a popup and take its pointer
-        let covered = self.popups().any();
+        let open = self.popups().any();
+        // a popup that closed over the pages fades out where it was (`fx.popup`): they stay parked
+        // under their stills until it has, and for the frame it closed in, so the fade is of the
+        // still and not cut where a page comes back over it, and the last frame copied under the
+        // pages before they return shows them, not the menu (v32-flicker)
+        // A page shown again while parked (a theme change, remote content let in) has a stale
+        // still: no lingering then, so a popup that opens next captures the page afresh
+        let lingering = !open && self.rx.covered && (self.rx.open_last || self.popup_fading())
+            && self.page_shows() == self.rx.parked_shows;
+        self.rx.open_last = open;
+        let covered = open || lingering;
         let shown = self.rx.place == Some(Place::Shown);
+        if covered && !self.rx.covered { self.rx.parked_shows = self.page_shows(); }
         if covered && !self.rx.covered && shown && self.reader.html {
             let img = self.web.as_ref().and_then(|w| w.capture(cx));
             match img {
                 Some(i) => {
+                    // the window's own pixels under the page, before the host parks it (`MailWeb::prime`)
+                    if let Some(w) = self.web.as_ref() { w.prime(&i); }
                     self.reader.still = Some(i);
                     self.reader.show_still = true;
                     self.rx.capture = "capture_child (Parent): real pixels".into();
@@ -293,6 +312,9 @@ impl Shell {
 
     /// After the frame: the view goes in its slot (shown, parked under a popup, or hidden).
     pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame) {
+        // parked after its popup closed (`web_before_draw`): the next frame brings the pages (the
+        // reader's, the cards', the Files preview's) back once nothing fades over them any more
+        if self.rx.covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
         let shown = self.reader_shown() && self.view == RailItem::Mail;
         self.place_card_webs(cx, shown);
@@ -316,7 +338,7 @@ impl Shell {
     /// conversation and the thumbnails.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn message_landed(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, id: &str, res: Result<(Arc<Value>, Vec<Value>, Option<crate::Prepared>), String>,
-        plan: MarkRead, hide_inline: bool, client: Option<Arc<jmap::Client>>) {
+        plan: MarkRead, may_send_receipt: bool, hide_inline: bool, client: Option<Arc<jmap::Client>>) {
         let me = self.me();
         let view = res.as_ref().map(|(m, _, _)| m.as_ref()).map_err(|e| e.clone());
         if !self.reader.landed(seq, id, view, &me, hide_inline) { return; }
@@ -331,7 +353,7 @@ impl Shell {
                 self.compose_draft(cx, &m);
                 return cx.request_redraw_all();
             }
-            Ok((m, thread, prepared)) => self.show_body(cx, id, m, thread, prepared, client),
+            Ok((m, thread, prepared)) => self.show_body(cx, id, m, thread, prepared, client, may_send_receipt),
             Err(_) => self.reader_closed(),
         }
         self.mark_when_shown(cx, id, plan);
@@ -352,7 +374,7 @@ impl Shell {
         }
     }
 
-    fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>) {
+    fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>, may_send_receipt: bool) {
         if let Some(head) = self.reader.head.as_mut() {
             let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
             head.avatar_sender = mail::avatar_sender(&m, junk);
@@ -374,7 +396,7 @@ impl Shell {
         if self.status != super::dock::PARKED_NOTE { self.status.clear(); }
         match &client {
             Some(c) => {
-                let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot());
+                let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot(), may_send_receipt);
                 self.followup(f);
             }
             None => crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now)),
@@ -1062,6 +1084,9 @@ impl Shell {
             items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
             items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
         }
+        if !self.demo && !crate::ai::Config::load_local().hidden {
+            items.push(Item::new(d(Cmd::Assistant), "AI assistant").hint("Ctrl+Shift+Y").sep());
+        }
         let copies = self.copy_rows(&ids);
         let copy_row = items.len();
         if !copies.is_empty() {
@@ -1182,6 +1207,7 @@ impl Shell {
                 self.run_search(cx, true);
             }
             Cmd::Mail(a) => { self.act(cx, ids, &a); }
+            Cmd::Assistant => self.ai_toggle(cx),
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
             Cmd::CopyAccount | Cmd::CopyFolders(_) => {}
             Cmd::CopyTo(dest) => self.copy_messages(cx, ids, dest),

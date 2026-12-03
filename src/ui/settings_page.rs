@@ -172,6 +172,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         // an address: an action row with a help line, drawn by the form with its Edit button, its
         // Primary pill and its overflow button (`Form::show_with_controls`, `decorate`)
         "identity" => Row::action(id, r.label.clone(), r.text.clone()),
+        "memory-note" => Row::action(id, r.label.clone(), "Delete").help(r.desc.clone()),
         "button" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
         // a read-only value (the account's address): the label and its text, muted, no control
         // (`Form::show_as_value`, `decorate`); with no text it is a note ("Could not load from the
@@ -220,7 +221,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "calendar" => "Views, working days, invitations and tasks, and your calendars.",
         "contacts" => "The contact list, import and export, and your address books.",
         "files" => "How files show, and how messages saved as files are named.",
-        "ai" => "The assistant's service, instructions, prompts and memory.",
+        "ai" => "The assistant's service, instructions and prompts.",
         "backup" => "Settings sync, backup, fixing problems, updates and the version.",
         _ => "",
     }
@@ -474,8 +475,46 @@ impl Page {
             Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
             None => offline_rows(part).unwrap_or(rows),
         });
+        if id == "ai" && self.store && !self.account.email.is_empty() {
+            let store = crate::assistant::memory::Store::profile();
+            let account = self.memory_account();
+            let row = |kind: &str, key: String, label: &str, desc: &str, text: &str| SettingRow {
+                kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default()
+            };
+            rows.push(row("section", String::new(), "Assistant memory", "", ""));
+            rows.push(row("value", String::new(), "These notes are stored on this PC for this account and sent to your AI provider with later chats.", "", ""));
+            match store.notes(&account) {
+                Ok(notes) if notes.is_empty() => rows.push(row("value", String::new(), "No saved notes.", "", "")),
+                Ok(notes) => for (i, note) in notes.iter().enumerate() {
+                    rows.push(row("memory-note", format!("memory.delete.{i}"), "Saved note", note, note));
+                },
+                Err(_) => rows.push(row("value", String::new(), "Could not read saved notes.", "", "")),
+            }
+            if store.has_legacy() {
+                rows.push(row("button", "memory.delete-legacy".into(), "Old notes from before account memory", "", "Delete old notes"));
+            }
+        }
         if id == "appearance" { rows.extend(crate::shared_mail::settings_rows(s)); }
         without_store_rows(rows, self.store)
+    }
+
+    fn memory_account(&self) -> String {
+        crate::assistant::memory::account_key(&self.account.server, &self.account.email)
+    }
+
+    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {
+        if !self.store || self.tab_id() != "ai" || self.account.email.is_empty() {
+            return Err("Assistant memory is unavailable here.".into());
+        }
+        let store = crate::assistant::memory::Store::profile();
+        let result = if key == "memory.delete-legacy" {
+            store.delete_legacy()
+        } else {
+            let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
+            store.delete(&self.memory_account(), &row.text)
+        };
+        self.load();
+        result.map_err(|e| e.to_string())
     }
 
     /// What the inline form draws beyond its rows: each group's description under its heading,
@@ -669,7 +708,7 @@ impl Page {
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
                     }
-                    "button" => Act::Button(r.key.clone()),
+                    "button" | "memory-note" => Act::Button(r.key.clone()),
                     // an address's Edit, or its overflow button (the window's menu under it)
                     "identity" => match self.form.take_control_press() {
                         Some(ControlPress { slot: Slot::Button, .. }) => Act::Button(r.key.clone()),
@@ -1115,11 +1154,12 @@ impl Page {
         // the hover fill fades in and out (`document::HOVER`)
         let want = self.hover == Some(i) && i != self.tab;
         let h = if self.hc { anim.forget(("settings-nav-hover", i)); if want { 1.0 } else { 0.0 } } else { anim.toggle(("settings-nav-hover", i), want, document::HOVER) };
-        if h > 0.0 { p.rbox_a(r, radius, pal.hover, h); }
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
-        p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
-        p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
+        super::fx::fade_fill(p, r, radius, pal.hover, h, |p| {
+            p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
+            p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
+        });
     }
 
     /// The page inline, as the mockups: its title at the top left and the toolkit's inline form
@@ -1204,7 +1244,122 @@ const METER_W: f32 = 220.0;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn assistant_memory_rows_show_the_active_accounts_note_and_delete_it() {
+        use crate::assistant::memory;
+        let store = memory::Store::profile();
+        let account = settings::Account { email: "memory-ui-alice@example.test".into(),
+            server: "https://memory-ui.example.test".into(), auth: "Test".into(), ..Default::default() };
+        let key = memory::account_key(&account.server, &account.email);
+        let other = memory::account_key(&account.server, "memory-ui-bob@example.test");
+        let note = "Use a short greeting.";
+        let hidden = "Use a longer greeting.";
+        store.add(&key, note).unwrap();
+        store.add(&other, hidden).unwrap();
+        let mut page = Page::new(true, account);
+        assert!(page.open_id("ai"));
+        let row = page.rows.iter().find(|r| r.kind == "memory-note").unwrap();
+        let action = row.key.clone();
+        assert_eq!(row.text, note);
+        assert!(!page.rows.iter().any(|r| r.text == hidden));
+        page.delete_memory(&action).unwrap();
+        assert!(store.notes(&key).unwrap().is_empty());
+        assert_eq!(store.notes(&other).unwrap(), [hidden]);
+        store.delete(&other, hidden).unwrap();
+    }
+
     use super::*;
+
+    /// v32-flicker: the nav row's hover fade over the frosted side pane, as the screen shows it:
+    /// drawn by the toolkit's painter on chrome marked for the backdrop (`frost::mark`), taken off
+    /// the key as the host's present does (`frost::key_out`) and laid over a Mica colour `mica`
+    /// as the compositor does (premultiplied over). Answers the shade at the row's right end for
+    /// each `h` (`fx::fade_fill`, or the old single blended fill), and the frames as BGRA rows.
+    fn frosted_hover(dark: bool, mica: [u8; 3], old: bool, hs: &[f32]) -> (Vec<[u8; 3]>, Vec<Vec<u8>>) {
+        use mdshared_ui::frost::{self, Key};
+        let pal = crate::ui::metrics::Colours::resolve(if dark { "dark" } else { "light" }, None, "theme", "").pal;
+        let key = Key::new(frost::key_colour(&pal), frost::veil(mdshared_app::backdrop::Backdrop::Mica));
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let (w, h) = (220u32, 42u32);
+        let row = Rect::new(4.0, 4.0, 212.0, 34.0);
+        let (mut shades, mut frames) = (vec![], vec![]);
+        for &t in hs {
+            let mut bmp = mdshared_text::Bitmap::new(w, h);
+            {
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                p.set_frost_key(Some(key));
+                // the side pane: flat chrome, marked (`draw_sidebar`: the fill, then `cx.frost`)
+                p.fill(Rect::new(0.0, 0.0, w as f32, h as f32), pal.title);
+                frost::mark(p.bmp, (0, 0, w as i32, h as i32));
+                let label = |p: &mut Painter| {
+                    p.icon(tab_icon("appearance"), 16.0, row.x + 22.0, row.cy(), pal.muted);
+                    p.text(Face::Ui, 14.0, row.x + 39.0, row.cy() - 1.0, "Appearance", pal.muted, 160.0);
+                };
+                if old {
+                    if t > 0.0 { p.rbox_a(row, 6.0, pal.hover, t); }
+                    label(&mut p);
+                } else {
+                    super::super::fx::fade_fill(&mut p, row, 6.0, pal.hover, t, label);
+                }
+            }
+            // the present: marked pixels off the key; then the compositor: premultiplied over Mica
+            let mut px: Vec<u32> = bmp.pixels.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            frost::key_out(&key, &mut px, w as usize, (0, 0, w as usize, h as usize));
+            let out: Vec<u8> = px.iter().flat_map(|&v| {
+                let a = v >> 24;
+                let over = |c: u32, d: u8| (c + (255 - a) * d as u32 / 255).min(255) as u8;
+                [over(v & 0xff, mica[2]), over((v >> 8) & 0xff, mica[1]), over((v >> 16) & 0xff, mica[0]), 255]
+            }).collect();
+            let at = ((row.cy() as u32 * w + 200) * 4) as usize;
+            shades.push([out[at + 2], out[at + 1], out[at]]);
+            frames.push(out);
+        }
+        (shades, frames)
+    }
+
+    /// The largest change of any channel between two neighbouring frames, and the later frame.
+    fn largest_step(shades: &[[u8; 3]]) -> (i32, usize) {
+        shades.windows(2).enumerate()
+            .map(|(i, s)| ((0..3).map(|c| (s[1][c] as i32 - s[0][c] as i32).abs()).max().unwrap(), i + 1))
+            .max().unwrap()
+    }
+
+    #[test]
+    fn a_nav_hover_over_frosted_chrome_fades_without_a_step() {
+        // a light and a dark Mica tinted by a blue wallpaper (the backdrop is not the flat key)
+        let hs: Vec<f32> = (0..=20).map(|i| i as f32 / 20.0).collect();
+        for (dark, mica) in [(false, [226u8, 232, 242]), (true, [30u8, 34, 46])] {
+            let (before, bf) = frosted_hover(dark, mica, true, &hs);
+            let (after, af) = frosted_hover(dark, mica, false, &hs);
+            let (old_step, at) = largest_step(&before);
+            let (new_step, _) = largest_step(&after);
+            // the old fill jumps on the fade's last frame (from the tinted backdrop to the flat grey)
+            assert_eq!(at, hs.len() - 1, "dark {dark}: {before:?}");
+            assert!(old_step >= 8, "dark {dark}: the old fill's last step {old_step}: {before:?}");
+            // the new one moves by a little every frame of the fade
+            assert!(new_step <= 3, "dark {dark}: a step of {new_step}: {after:?}");
+            // both start on the backdrop and end on the same flat hover colour
+            assert_eq!(before[0], after[0]);
+            assert_eq!(before.last(), after.last());
+            // the frames as pictures (tools/flicker): MDMAIL_FLICKER_OUT=<dir> cargo test frosted
+            if let Some(dir) = std::env::var_os("MDMAIL_FLICKER_OUT") {
+                let strip = |fr: &[Vec<u8>]| -> Vec<u8> {
+                    let mut v = Vec::new();
+                    for y in 0..42usize { for f in fr { v.extend_from_slice(&f[y * 220 * 4..(y + 1) * 220 * 4]); } }
+                    v
+                };
+                let n = hs.len() as u32;
+                let dir = std::path::PathBuf::from(dir);
+                let theme = if dark { "dark" } else { "light" };
+                crate::ui::shot::write_png(&dir.join(format!("settings-hover-mica-{theme}-before.png")), 220 * n, 42, &strip(&bf)).unwrap();
+                crate::ui::shot::write_png(&dir.join(format!("settings-hover-mica-{theme}-after.png")), 220 * n, 42, &strip(&af)).unwrap();
+                let line = |v: &[[u8; 3]]| v.iter().map(|c| format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2])).collect::<Vec<_>>().join(" ");
+                let hs_line = hs.iter().map(|h| format!("{h:.2}  ")).collect::<String>();
+                std::fs::write(dir.join(format!("settings-hover-mica-{theme}.txt")), format!("h:      {hs_line}\nbefore: {}\nafter:  {}\n", line(&before), line(&after))).unwrap();
+            }
+        }
+    }
 
     fn tab(id: &str) -> SettingTab { SettingTab { id: id.into(), label: id.into(), ..Default::default() } }
 

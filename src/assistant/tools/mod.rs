@@ -14,9 +14,24 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod mail;
+mod folders;
+mod contacts;
+mod calendar;
+mod jmap;
+mod records;
+mod extras;
+mod writing;
 
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(test)]
+mod m7_tests;
+#[cfg(test)]
+mod m8_tests;
+#[cfg(test)]
+mod m9_tests;
+#[cfg(test)]
+mod m10_tests;
 
 /// `Stopped by the user.`: what a call left after Stop got back (2.0).
 pub const STOPPED: &str = "Stopped by the user.";
@@ -474,11 +489,32 @@ pub fn obj(properties: Value, required: &[&str]) -> Value {
 /// The tools in the order the model gets them: 5.4's reading tools, then 5.5's.
 pub fn all() -> &'static [Tool] {
     static R: std::sync::OnceLock<Vec<Tool>> = std::sync::OnceLock::new();
-    R.get_or_init(mail::tools)
+    R.get_or_init(|| {
+        let mut tools = mail::tools();
+        tools.extend(folders::tools());
+        tools.extend(writing::tools());
+        tools.extend(contacts::tools());
+        tools.extend(calendar::tools());
+        tools.extend(jmap::tools());
+        tools.extend(extras::tools());
+        tools
+    })
 }
 
 pub fn find(name: &str) -> Option<&'static Tool> {
     all().iter().find(|t| t.name == name)
+}
+
+/// Read the visible message for an explicit chat turn, using the same stop and login
+/// boundaries as the tools. Merely opening a message never calls this.
+pub fn load_open_message(ctx: &Ctx, m: crate::assistant::context::MessageRef<'_>) -> Result<String, String> {
+    let id = mail::MessageId { id: m.id.into(), login: m.login.into(), account: m.account.into() };
+    match wait_for_work(ctx, Some(3000), move |ctx| mail::open_context(ctx, &id))? {
+        Wait::Done(result, _) => result,
+        Wait::TimedOut { .. } => Err("The open message did not load within 3 seconds.".into()),
+        Wait::Stopped { .. } => Err(STOPPED.into()),
+        Wait::Died => Err("The open message could not be loaded.".into()),
+    }
 }
 
 /// `toolsFor(settings)`: the tool definitions the model is offered. The lookups need "look things
@@ -510,6 +546,9 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
         return Ok(Outcome::error(cap(&format!("Unknown tool {}.", call.name), MAX_RESULT)));
     };
     let args = if call.args.is_null() { Value::Object(Map::new()) } else { call.args.clone() };
+    if !args.is_object() {
+        return Ok(Outcome::error(INVALID_JSON));
+    }
     run_registered(tool, args, ctx)
 }
 
@@ -737,7 +776,7 @@ mod tests {
 
     #[test]
     fn the_registry_has_the_m6_tools_and_their_risks() {
-        let names: Vec<&str> = all().iter().map(|t| t.name).collect();
+        let names: Vec<&str> = mail::tools().iter().map(|t| t.name).collect();
         assert_eq!(
             names,
             [
@@ -1189,12 +1228,9 @@ mod tests {
     fn a_full_worker_bound_waits_and_honours_the_deadline_and_stop() {
         let workers = Workers::new(1);
         let ctx = ctx(&settings(true, Actions::Ask), Arc::new(TestHost::new(true))).with_workers(workers.clone());
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let held = wait_for_work(&ctx, Some(50), move |_| {
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-        }).unwrap();
-        assert!(matches!(held, Wait::TimedOut { wrote: false }));
-        assert_eq!(workers.live(), 1, "the stuck worker keeps its slot");
+        // Reserve the slot before testing the saturated path. Other tests cover a worker
+        // retaining its slot after timeout. A 50 ms race to start one made this test flaky.
+        let held = workers.enter(|| false).unwrap();
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let r2 = ran.clone();
         let next = wait_for_work(&ctx, Some(100), move |_| r2.store(true, std::sync::atomic::Ordering::SeqCst)).unwrap();
@@ -1205,7 +1241,7 @@ mod tests {
         c.signal = stopped;
         assert!(matches!(wait_for_work(&c, None, |_| ()).unwrap(), Wait::Stopped { wrote: false }));
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "no second worker started");
-        release_tx.send(()).unwrap();
+        drop(held);
         eventually("the slot frees", || workers.live() == 0);
         assert!(matches!(wait_for_work(&ctx, Some(1000), |_| 7).unwrap(), Wait::Done(7, false)));
     }

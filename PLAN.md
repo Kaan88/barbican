@@ -133,6 +133,134 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   - `test result: ok. 1268 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 15.32s`
   - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.75s`
 
+## v32-ai — assistant logic
+
+### M7 — folder and compose tools
+
+- Folder actions resolve and pin the account and mailbox before approval. Deleting a folder
+  always asks, includes the approved subfolders and protects system folders.
+- The composer tools share mdmail's quote, recipient and attachment preparation. Send approval
+  shows the resolved sender, To, Cc, Bcc (including identity Bcc) and text. Save writes only a
+  draft. Send creates the draft and submits it together, then marks the original when applicable.
+- Fake JMAP covers folder writes, read marking, default reply recipients, identity selection,
+  draft and submission payloads, and refusal to write when the user skips or actions are off.
+
+### M8 — contacts and mailing lists
+
+- Eight tools use JMAP address books and JSContact cards. Contact and group ids include the
+  login and account. Contact updates patch only the named properties, and get_contact adds
+  a vCard 4.0 rendering. Mailing list members use the contact UIDs on JSContact group cards.
+- Writes pin the selected account and record before presenting approval. Contact deletion
+  always asks. Versions from ContactCard/get protect contact updates and membership edits.
+- The assistant suite passed 197 tests, including fake-server book selection, vCard export,
+  unrelated-field preservation, group add/remove and action refusal.
+
+### M9 — calendar events and tasks
+
+- Seven tools use JMAP calendars and JSCalendar events and tasks, with account-qualified ids.
+  Event lists expand recurring occurrences, represent all-day dates and timed UTC instants,
+  and return the series id used by update and delete.
+- The tools choose a writable calendar for the item kind, default event durations and preserve a
+  duration when moving its start. Write approvals show which calendar and series they affect.
+  Calendar writes explicitly suppress scheduling email and deletion always asks.
+- The assistant suite passed 200 tests. Calendar cases cover dates, time zones, occurrence
+  expansion, task completion, series changes and skipped writes using fake JMAP only.
+
+### M10 — raw JMAP and window tools
+
+- Seven tools complete the 43-tool registry. Raw JMAP uses the selected login, sends a single
+  capability-bearing request with intact result references, and returns method responses and
+  created ids. Uploads take approval in Ask. Blob downloads keep bounded text and indicate
+  truncation. Navigation goes through the Host interface.
+- Raw submission, import and destroy require approval in both action modes. The classifier
+  also catches result-referenced destruction, destructive copy and calendar scheduling mail.
+- The assistant suite passed 204 tests. Raw risk and approval, blob upload and download, and
+  all three window routes used fake JMAP and a recording Host.
+
+### M11 — Claude Code and the MCP bridge
+
+- The bridge subcommand is dispatched before the instance mutex, updater, mailto and profile work.
+  Hub COMPLIANCE.md covers the existing process name. The bridge uses the same executable, so
+  the release manifest, version resource and installer need no separate helper entry.
+- Claude Code uses an isolated working directory and the mdmail-only MCP configuration. Every
+  RPC gets its own token-authenticated request on an ephemeral IPv4 loopback listener. Stop
+  closes the process tree and the bridge. A failed resume falls back to a transcript before any
+  text or tool use has occurred. Progress and approval go through the shared tool runner.
+- Fake Claude tests cover version, recorded stream parsing, fallback, and Windows child-tree
+  cancellation. The real exe's bridge entry was tested with piped stdio and a fake listener.
+  One stale pre-M11 test discovered the installed CLI and sent its literal test prompts `s`
+  and `p` without context or tools. It was replaced and unit-test discovery is now disabled.
+  After that fix the full suite passed 1,988 unit tests and two integration tests, 11 ignored.
+
+### M12 — assistant in the current shell
+
+- The toolkit shell at the lane base had no chat surface or on_ai_reader callback. Its reader
+  menu and Ctrl+Shift+Y now open a small chat dialog using the existing controls. It streams
+  answers, uses the shared approval gate with Stop and Skip, and opens email drafts for review.
+  The full docked panel, writing help and provider setup screens are M13–M15.
+- The core owns conversation history, the frozen system prompt and the once-per-message context.
+  Account changes and Stop cancel pending approvals. The window uses only connected sessions,
+  and the open-message tool does not automatically mark the message as read. Showing folders
+  and opening a composer require the matching account to be active.
+- Removed the dead legacy reader prompts, agent loop and on-disk chat writer. The first pass
+  deferred the extra tools and existing memory notes to the owner. The follow-up below records
+  those decisions. The existing show/hide preference stays in Settings.
+- Local Stalwart accepted and round-tripped a disposable folder, unsent draft, contact, group,
+  event and completed task in Alice's fixture. All six were removed. No live submission was made.
+- Final Windows tests passed 1,986 unit tests and two integration tests, with 11 ignored.
+  The release build emitted zero warnings. The chat and approval dialog passed all 12 light/dark
+  mockshot probes, including Close, Skip and Stop, while the demo stayed in the background.
+
+### M12 follow-up — owner's decisions for §§8.4 and 8.5
+
+- Restore all five mdmail extras: read threads, read and set vacation, list and edit filters,
+  change a display setting, and remember. Rule previews use the same managed Sieve rendering
+  as Settings. The card shows the actual diff and a change after review invalidates the write.
+  Vacation cards show the reply and dates, audience, and any forwarding.
+- Chat history stays in memory. Obsolete chat files are removed once and the log records the
+  cleanup. Old unscoped memory can be deleted in Settings. New notes belong to the signed-in
+  account and stay outside preferences sync and export. The approval card and Settings say
+  that the assistant includes these notes with later chats. The user can view and delete them.
+- Raw JMAP cards show the whole request. Sending, destruction and changes to mail routing or
+  access ask even in Automatic. Assistant-open never sends a receipt automatically.
+- Claude Code reuses its private working directory for a conversation. Closing or resetting
+  the chat, switching accounts, and quitting remove the working directory and its exact
+  transcript directory. If the project path cannot be identified safely, runs use transcript
+  fallback with CLI session persistence off. Explicit executables require approval, and the
+  loopback token is passed in the bridge environment. The merge of origin/main at 64a2952
+  keeps the rule editor, WebView2 environment cleanup, and the original row id for assistant replies.
+- Windows verification passed 2,031 unit tests and two integration tests. The default run
+  skipped 21 tests. The new loopback fixture was run separately and passed. Alice's vacation
+  reply was restored and the test message was deleted. Bob's rules were removed, including the
+  concurrent change used to test stale approval. Automatic Bcc was refused, and opening the
+  receipt-eligible fixture generated no receipt. The throwaway profile verified setting
+  changes and memory deletion.
+- The release build emitted zero warnings. All 12 chat and approval mockshot probes passed in
+  light and dark from the delivered mdmail-ai2.exe. The window stayed in the background.
+  The report and images are in review/img/v32-ai/round2. Claude verification used recorded
+  streams, fake executables and an isolated home. No live provider or installed Claude CLI
+  was used for this round.
+
+### M12 follow-up — Automatic-mode approvals
+
+- Remembering a note and adding any mail filter always require approval. The memory card
+  shows the exact text to be saved, and later chats label it as notes saved for this account.
+- Raw JMAP moves and folder hierarchy or role changes always ask, as does folder deletion.
+  The classifier checks full objects and patch paths, compares method names without regard
+  to case, and covers identity extensions such as ParticipantIdentity.
+- Claude starts in the canonical directory used to locate its transcript. The bridge keeps
+  64 peer slots with a 200 ms handshake deadline so 32 stalled handshakes leave room for
+  the authenticated CLI.
+- Merged origin/main at 72b2947 after the fixes. Both assistant memory and shared-mail
+  Settings rows and actions are available on the merged branch.
+- The Windows suite passed 2,069 unit tests and two integration tests, with 30 ignored by
+  default. The separate loopback fixture passed on Alice and Bob. It reviewed and stored
+  the exact approved memory text, declined a filter with Bob's Sieve script unchanged,
+  refused both raw move forms and removed the test message and note.
+- The release build emitted zero warnings. The verified mdmail-ai3.exe copy passed all 12
+  light and dark chat and approval probes in the background. The mockshot report is in
+  review/img/v32-ai/round3. Claude verification used a fake CLI and an isolated home.
+
 ## Slint removal
 
 Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable
@@ -1974,3 +2102,78 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 
 - Merged main `15f8d82`. The composer keeps its directory, templates, priority and classification, while identity changes update the From list and preserve a chosen sender. Shared-mail and spelling-dictionary settings retain their validation. Shared state and the mention directory both reset on sign-out. The loopback tests use main's connector and the merged draft calls use the current signature.
 - Empty Trash checks for a stalled page of missing IDs and bounds retries from the first result count. An already-removed draft still discards successfully. The bell's Mark all read updates local state only. An individual notice is acknowledged after it is opened, dismissed or fully shown in its own toast. Notice retention uses an ID set to check existing entries.
+
+## v32-flicker — animations and transitions, frame by frame (2026-12-03)
+
+- `tools/flicker/` (README there) records every frame the window draws (`rec start DIR` on the
+  automation channel, `src/ui/framerec.rs`, automation runs only) and every frame DWM composes for
+  it (Windows Graphics Capture), on one QPC clock, then `analyze.py` flags pixels that go somewhere
+  and come back. Cases: Settings hover (slow, fast, in and out), the body menu in the reader and in
+  a conversation card (open, close, click away, repeated parks), list and sidebar hover, row menu
+  and cascade, account menu, toast, palette, shortcuts sheet, notification centre, tooltip, reader
+  switching, Files PDF preview; light and dark at 100 %. Evidence and index:
+  `review/img/flicker/index.md`.
+- Settings categories hover (owner's report): the hover fill faded with `rbox_a` over the side
+  pane, which is frosted chrome while the window has the focus. Below 1 the blend keeps the chrome
+  mark and the compositor shows it as a shade of Mica; at 1 it is an opaque flat pixel, so the row
+  jumped from the backdrop's tint to flat grey on the fade's last frame and back on the first frame
+  of the fade out. `fx::fade_fill` draws the row without and with the fill and mixes them with the
+  painter's key-aware fade. The background test window is never focused, so this is shown by
+  `a_nav_hover_over_frosted_chrome_fades_without_a_step` (toolkit painter, frost key, DWM over):
+  a final step of 8+ levels before, at most 3 per frame after. The folder drop mark uses it too.
+- Message body menu (owner's report): the window's frame is copied with its children clipped out,
+  and the host moves a WebView2 child before copying the new frame. Under a page the window kept
+  the last frame copied while nothing covered it, and WGC caught it for one composed frame: the
+  previous menu inside the page slot when a new one opened, pixel-identical to the frame drawn when
+  the earlier menu closed (3 of 6 trials). The page also came back over the menu as its fade-out
+  started, cutting the menu where it covered the page. Now the pages stay parked under their
+  stills until the popup's fade is done, the fade runs over the still, and `MailWeb::prime`
+  writes the still under the page just before it parks (0 of 6). Card pages and Files previews
+  do the same.
+- Files PDF preview: the view was shown before WebView2 drew, and the Files list showed through
+  it for about 22 ms. `MailWeb::prime_show` writes the frame's pixels under the view before it
+  shows. A popup over the preview flashed the whole Files list for one frame; with the prime it
+  does not (A/B with `MDMAIL_FLICKER_NO_PRIME=1`). The placeholder stays white: a grey one (the
+  viewer's #333333) showed WebView2's light first PDF frame as a flash (4 of 5 runs, 0 of 3 with
+  white); the viewer's own grey before its white page remains (WebView2's).
+- Menus never faded in: the motion read the menu's rectangle before the menu's draw placed it, so
+  the fade ran over an empty rectangle at the window's corner (the stray 14 x 14 redraws) and the
+  menu appeared in one frame. The open menu is placed before the motion step (`WinMenu::place`).
+  With fades working, one over a live Files preview started from the placeholder under it (a white
+  block for a frame): fades skip a live Files page as they skip the reader's and the cards', and
+  the preview stays parked through a popup's fade-out as the pages do.
+- After the reboot: merged origin/main 64a2952 (toolkit f43818d; its host, frost, painter and
+  crossfade code behind these findings is unchanged). The fixed cases were captured again on the
+  merged build and on a baseline of main with only the recorder added (`flicker-m-base`,
+  `flicker-m-fix`): main still flashes under the pages (the first right-click in a fresh message
+  showed "No message selected" inside it for 13 ms; a card page 7 ms; the Files list through a
+  PDF preview at open and under a popup), the merged fix does not. It showed one more: the Files
+  preview coming back from parked had its still dropped a frame early, so the prime wrote a white
+  placeholder under it (one frame); the still is now drawn through the un-park frame (0 of 6).
+- Not changed: a list row's hover cross-fades the date and its hover buttons (by design); leaving
+  an HTML message hides the page at once and the next message fades in from the reader's
+  background (no blank frame beyond the fade's first); a body menu over a live page still opens
+  without a fade, since no still is in the last frame to fade from.
+- Toolkit asks (not edited): present a child's old and new rectangles before `children.apply`
+  moves or shows it (the general fix for what `MailWeb::prime*` works around); make blended fills
+  over frosted chrome key-aware (or document it). Details in the lane report.
+- Not verified: 150 % scale (one 100 % monitor here), the focused window's Mica on a real screen,
+  the keyboard focus returning to a page that stays parked a few frames longer after its menu.
+
+### v32-flicker review fixes and merge of origin/main 72b2947
+
+- A page shown again while parked under a closing popup (theme change, remote content let in)
+  kept a stale still for a popup opened within the fade-out. The pages' shows are recorded when
+  they park (`Shell::page_shows`) and the linger holds only while none changed; a changed page
+  comes back at once (its fade-out is then cut, as before v32-flicker) and the next popup captures
+  it afresh. `park-restyle` in tools/flicker drives it.
+- The Files preview is primed and shown only from a draw call whose damage holds its whole slot;
+  otherwise it waits a frame (redraw of the slot asked).
+- Merged origin/main 72b2947 (v32-composer, v32-push; toolkit still f43818d): only CHANGELOG and
+  PLAN conflicted; the park code in `reading.rs` merged untouched. On the merged build: park-repeat
+  0 flashes in 12 trials (light, dark), card and reader menus 0, Files preview only WebView2's own
+  PDF toolbar and bootstrap frames. Tests 2048 passed; mockshot 80/80 on 20 screens.
+- Found, not changed (also on main): switching the theme with an HTML message open shows the page
+  in the new colours for one frame (8 ms) before its own fade from the old rendering runs (dark,
+  white, grey, then light). It is inside the page (the reader shell's `reshow`/`reveal`, the view
+  stays placed), `theme-reader` in tools/flicker.

@@ -19,6 +19,7 @@ pub struct Login {
     /// `logins::assistant_login_id(&logins::login_key(&client.base, &client.username))`
     pub id: String,
     pub client: Client,
+    generation: u64,
     /// The assistant's requests on this login go out one at a time, and the wait for a turn
     /// ends with Stop and the deadline. A worker stuck in a transport call that cannot be
     /// interrupted then holds this, not more and more of the client's own request slots.
@@ -38,7 +39,11 @@ impl Login {
 
     /// A login under a given id (tests, and a host that already knows it).
     pub fn with_id(id: impl Into<String>, client: Client) -> Login {
-        Login { id: id.into(), client, queue: Queue::default() }
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Login {
+            id: id.into(), client, queue: Queue::default(),
+            generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
     }
 }
 
@@ -80,6 +85,15 @@ pub trait Mail: Send + Sync + 'static {
     /// still signed in.
     fn is_live(&self, login: &Arc<Login>) -> bool {
         self.logins().iter().any(|l| Arc::ptr_eq(l, login))
+    }
+    /// The selected account's PC-local notes.
+    fn memories(&self) -> Result<Vec<String>, String> { Ok(vec![]) }
+    fn remember(&self, _note: &str) -> Result<(), String> { Err("Memory is unavailable here.".into()) }
+
+    /// Settings the assistant may change on this profile.
+    fn setting(&self, _key: &str) -> Result<Value, String> { Err("This setting is unavailable here.".into()) }
+    fn change_setting(&self, _key: &str, _old: &Value, _new: &Value) -> Result<(), String> {
+        Err("This setting is unavailable here.".into())
     }
     /// The user's tags: key, name, colour.
     fn tags(&self) -> Vec<TagDef>;
@@ -385,11 +399,17 @@ pub struct Target {
 }
 
 impl Target {
+    pub(super) fn generation(&self) -> u64 { self.source.generation }
+
+    pub(super) fn for_account(login: Arc<Login>, account: &str) -> Self {
+        Self { login: login.id.clone(), account: account.to_owned(), client: login.client.scoped(account), source: login }
+    }
+
     /// Every request to the server goes through here: the login's turn (a wait Stop and the
     /// deadline end), the live registry (a login signed out since is refused), then
     /// [`Ctx::begin`], which records a change as sent. A read's answer is followed by a
     /// checkpoint; a write's is not, so a change that landed is not turned into "Stopped" here.
-    fn send<T>(&self, ctx: &Ctx, write: bool, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    pub(super) fn send<T>(&self, ctx: &Ctx, write: bool, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let turn = self.source.queue.enter(ctx)?;
         if !ctx.mail.is_live(&self.source) {
             return Err(LOGGED_OUT.into());
@@ -404,16 +424,25 @@ impl Target {
         Ok(out)
     }
 
+    /// A shared writer with several requests, each observed by the same stop and login guard.
+    pub(super) fn guarded<T>(&self, ctx: &Ctx, work: impl FnOnce(&dyn Fn(bool) -> Result<(), String>) -> Result<T, String>) -> Result<T, String> {
+        let _turn = self.source.queue.enter(ctx)?;
+        work(&|write| {
+            if !ctx.mail.is_live(&self.source) { return Err(LOGGED_OUT.into()); }
+            ctx.begin(write)
+        })
+    }
+
     /// One JMAP method per dispatch, with a checkpoint between requests. Do not put a multi-call
     /// write helper behind this check: it could start a second request after the deadline.
-    fn request(&self, ctx: &Ctx, method: &str, mut args: Value) -> Result<Value, String> {
+    pub(super) fn request(&self, ctx: &Ctx, method: &str, mut args: Value) -> Result<Value, String> {
         args["accountId"] = json!(self.account);
         let r = self.send(ctx, method.ends_with("/set"), || self.client.call(json!([[method, args, "m"]])))?;
         r.into_iter().next().filter(|v| v[0] == method).map(|v| v[1].clone())
             .ok_or_else(|| "The server returned no result for the mail request.".into())
     }
 
-    fn get(&self, ctx: &Ctx, method: &str, args: Value) -> Result<Vec<Value>, String> {
+    pub(super) fn get(&self, ctx: &Ctx, method: &str, args: Value) -> Result<Vec<Value>, String> {
         self.request(ctx, method, args)?["list"].as_array().cloned()
             .ok_or_else(|| "The server returned no list for the mail request.".into())
     }
@@ -429,7 +458,7 @@ impl Target {
 }
 
 /// Count the omitted characters without keeping a full source or attachment in memory.
-struct BlobText<'a> {
+pub(super) struct BlobText<'a> {
     ctx: &'a Ctx,
     prefix: String,
     chars: usize,
@@ -438,7 +467,7 @@ struct BlobText<'a> {
 }
 
 impl<'a> BlobText<'a> {
-    fn new(ctx: &'a Ctx) -> Self {
+    pub(super) fn new(ctx: &'a Ctx) -> Self {
         Self { ctx, prefix: String::new(), chars: 0, pending: [0; 4], pending_len: 0 }
     }
 
@@ -447,6 +476,11 @@ impl<'a> BlobText<'a> {
             self.prefix.extend(text.chars().take(MAX_RESULT - self.chars));
         }
         self.chars = self.chars.saturating_add(text.chars().count());
+    }
+
+    pub(super) fn into_parts(mut self) -> (String, usize) {
+        if self.pending_len != 0 { self.push("\u{fffd}"); }
+        (self.prefix, self.chars)
     }
 
     fn output(self, budget: usize, neutralise: bool) -> String {
@@ -519,7 +553,16 @@ pub fn gone(r: MessageRef<'_>) -> String {
     format!("No message {} in account {}. Use search_mail or list_messages to find it again.", r.id, r.account)
 }
 
-fn target_of(mail: &dyn Mail, login: &str, account: &str) -> Result<Target, String> {
+pub(super) fn open_context(ctx: &Ctx, id: &MessageId) -> Result<String, String> {
+    let target = resolve(&*ctx.mail, id.message())?;
+    let raw = target.send(ctx, false, || target.client.email_body(&id.id))?;
+    let boxes = target.send(ctx, false, || target.client.mailboxes())?;
+    let path = raw["mailboxIds"].as_object().into_iter().flat_map(|m| m.keys())
+        .find_map(|key| context::mailbox_path(&boxes, key));
+    Ok(context::message_for_model(&raw, id.message(), path.as_deref()))
+}
+
+pub(super) fn target_of(mail: &dyn Mail, login: &str, account: &str) -> Result<Target, String> {
     let l = mail.logins().into_iter().find(|l| l.id == login && accounts_of(&l.client).iter().any(|a| a == account))
         .ok_or_else(|| LOGGED_OUT.to_string())?;
     Ok(Target { login: l.id.clone(), account: account.to_string(), client: l.client.scoped(account), source: l })
@@ -739,7 +782,7 @@ pub fn tools() -> Vec<Tool> {
 
 // ---------------------------------------------------------------- arguments
 
-fn str_arg<'a>(a: &'a Value, k: &str) -> &'a str {
+pub(super) fn str_arg<'a>(a: &'a Value, k: &str) -> &'a str {
     a[k].as_str().unwrap_or("").trim()
 }
 
@@ -751,7 +794,7 @@ fn bool_arg(a: &Value, k: &str) -> Option<bool> {
     a[k].as_bool()
 }
 
-fn str_list_arg(a: &Value, k: &str) -> Vec<String> {
+pub(super) fn str_list_arg(a: &Value, k: &str) -> Vec<String> {
     a[k].as_array().map(|v| v.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
 }
 
@@ -760,7 +803,7 @@ fn limit_arg(a: &Value, default: i64) -> i64 {
 }
 
 /// One message from a single id argument.
-fn one_message(a: &Value, k: &str) -> Result<MessageId, String> {
+pub(super) fn one_message(a: &Value, k: &str) -> Result<MessageId, String> {
     ref_from(&a[k]).ok_or_else(|| "No message id given.".to_string())
 }
 
@@ -872,7 +915,7 @@ fn search_mail(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     Ok(outcome)
 }
 
-fn account_matches(login: &Login, account: &str, spec: &str) -> bool {
+pub(super) fn account_matches(login: &Login, account: &str, spec: &str) -> bool {
     let spec = spec.trim().to_lowercase();
     if spec.is_empty() {
         return true;
@@ -1103,6 +1146,38 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     Ok(Outcome::ok(out))
 }
 
+pub(super) fn read_thread(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let id = one_message(a, "id")?;
+    let t = resolve(ctx.mail.as_ref(), id.message())?;
+    let message = message_get(ctx, &t, &id, json!({"properties": ["id", "threadId"]}))?;
+    let thread = message["threadId"].as_str().ok_or("This message has no thread id.")?;
+    let threads = t.get(ctx, "Thread/get", json!({"ids": [thread], "properties": ["id", "emailIds"]}))?;
+    let ids = threads.first().and_then(|v| v["emailIds"].as_array()).ok_or("The thread could not be read.")?;
+    let folders = ctx.folders.get(ctx)?;
+    let mut properties = context::EMAIL_PROPERTIES.to_vec();
+    properties.push("mailboxIds");
+    let mut out = String::new();
+    for batch in ids.iter().take(MAX_IDS).cloned().collect::<Vec<_>>().chunks(t.client.max_get().max(1).min(10)) {
+        let mut got = t.get(ctx, "Email/get", json!({"ids": batch, "properties": properties,
+            "fetchTextBodyValues": true, "fetchHTMLBodyValues": true, "maxBodyValueBytes": crate::jmap::OPEN_BODY_MAX_BYTES}))?;
+        for id in batch {
+            let Some(index) = got.iter().position(|m| m["id"] == *id) else { continue; };
+            let m = got.swap_remove(index);
+            let r = MessageRef { login: &t.login, account: &t.account, id: id.as_str().unwrap_or_default() };
+            let folder = folder_of(&m, &folders, &t.login, &t.account);
+            let block = context::message_for_model(&m, r, folder.map(|f| f.path.as_str()));
+            if out.chars().count() + block.chars().count() + 2 > MAX_RESULT - 100 {
+                out.push_str("More messages in this thread were omitted.\n");
+                return Ok(Outcome::ok(out));
+            }
+            out.push_str(&block);
+            out.push_str("\n\n");
+        }
+    }
+    if ids.len() > MAX_IDS { out.push_str("More messages in this thread were omitted."); }
+    Ok(Outcome::ok(out))
+}
+
 fn message_get(ctx: &Ctx, t: &Target, id: &MessageId, mut args: Value) -> Result<Value, String> {
     args["ids"] = json!([id.id]);
     t.get(ctx, "Email/get", args)?.into_iter().find(|m| m["id"] == id.id).ok_or_else(|| gone(id.message()))
@@ -1326,7 +1401,7 @@ fn check_messages(ctx: &Ctx, groups: &[(Target, Vec<String>)]) -> Result<(), Str
     Ok(())
 }
 
-fn check_set(r: &Value, ids: &[String], destroy: bool) -> Result<(), String> {
+pub(super) fn check_set(r: &Value, ids: &[String], destroy: bool) -> Result<(), String> {
     let (done, refused) = if destroy { ("destroyed", "notDestroyed") } else { ("updated", "notUpdated") };
     let mut errors = Vec::new();
     for id in ids {
@@ -1347,7 +1422,7 @@ fn check_set(r: &Value, ids: &[String], destroy: bool) -> Result<(), String> {
     }
 }
 
-fn update(ctx: &Ctx, t: &Target, ids: &[String], patch: &Value) -> Result<(), String> {
+pub(super) fn update(ctx: &Ctx, t: &Target, ids: &[String], patch: &Value) -> Result<(), String> {
     for chunk in ids.chunks(t.client.max_set()) {
         let patches: Map<String, Value> = chunk.iter().map(|id| (id.clone(), patch.clone())).collect();
         let r = t.request(ctx, "Email/set", json!({"update": patches}))?;

@@ -108,6 +108,8 @@ impl FilePreview {
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
             Some(Shown::Pdf(_) | Shown::Doc { .. }) if self.use_web => {
+                // white until WebView2 draws, for a PDF too: WebView2's first frame of a PDF is a
+                // light one, which a grey placeholder showed as a flash (v32-flicker captures)
                 p.fill(body, [255, 255, 255]);
                 if let Some(still) = self.still.as_ref().or(self.covered_still.as_ref()) { p.image(still.as_raw(), still.width(), still.height(), body, 0.0, 1.0); }
             }
@@ -385,19 +387,28 @@ impl Shell {
 
     fn files_preview_covered(&self, slot: Rect) -> bool {
         let popups = self.popups();
-        popups.modal || popups.field_menu || popups.menu.is_some_and(|menu| menu == Rect::default()
+        // parked last frame and a popup that closed still fades out (`rx.covered`, see
+        // `web_before_draw`): it stays parked under its still until the fade is done (v32-flicker)
+        let lingering = !popups.any() && self.rx.covered && self.files.preview_web_place == Place::Parked;
+        lingering || popups.modal || popups.field_menu || popups.menu.is_some_and(|menu| menu == Rect::default()
             || (slot.x < menu.right() && menu.x < slot.right() && slot.y < menu.bottom() && menu.y < slot.bottom()))
     }
 
     fn files_capture_cover(&mut self, cx: &mut Cx<'_, Msg>, covered: bool) {
         let Some(preview) = self.files.preview.as_mut() else { return; };
-        if !covered {
+        // the frame the preview comes back in still draws its still: `prime_show` writes that frame
+        // under the view, and WebView2 takes a frame to draw again after it was parked (a white
+        // placeholder flashed there, v32-flicker); it goes once the view was shown
+        if !covered && self.files.preview_web_place != Place::Parked {
             preview.covered_still = None;
             preview.cover_capture = None;
         } else if self.files.preview_web_place == Place::Shown && !preview.start_web
             && preview.covered_still.is_none() && preview.cover_capture.is_none() {
             if let Some(web) = self.files.preview_web.as_mut() {
-                preview.covered_still = web.capture(cx).and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)).map(Arc::new);
+                let shot = web.capture(cx);
+                // the window's own pixels under the preview, before the host parks it (`MailWeb::prime`)
+                if let Some(i) = shot.as_ref() { web.prime(i); }
+                preview.covered_still = shot.and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)).map(Arc::new);
                 if preview.covered_still.is_none() { preview.cover_capture = web.preview().ok(); }
             }
         }
@@ -414,18 +425,37 @@ impl Shell {
         }
     }
 
-    pub(in crate::ui::window) fn files_place_preview(&mut self, cx: &mut Cx<'_, Msg>) {
+    /// Whether the Files preview's page was live (WebView2's, shown) in the last frame and its
+    /// slot meets `r`: a fade from the last frame's pixels there would start from the placeholder
+    /// under the page, not from the page (v32-flicker).
+    pub(in crate::ui::window) fn live_files_page_meets(&self, r: Rect) -> bool {
+        self.view == RailItem::Files && self.files.preview_web_place == Place::Shown
+            && self.files.preview.as_ref().is_some_and(|p| p.slot.x < r.right() && r.x < p.slot.right() && p.slot.y < r.bottom() && r.y < p.slot.bottom())
+    }
+
+    pub(in crate::ui::window) fn files_place_preview(&mut self, cx: &mut Cx<'_, Msg>, bmp: &mdshared_text::Bitmap, damage: Rect) {
         let slot = self.files.preview.as_ref().map_or(Rect::default(), |p| p.slot);
         let covered = self.files_preview_covered(slot);
         if covered { self.files_capture_cover(cx, true); }
         if let Some(web) = &self.files.preview_web {
             let use_web = self.files.preview.as_ref().is_some_and(|p| p.use_web);
-            let place = webview::placement(slot, use_web, covered);
+            let mut place = webview::placement(slot, use_web, covered);
+            // coming on screen: this frame's pixels under it first (`MailWeb::prime_show`), or the
+            // Files list behind shows through the preview until WebView2 has drawn (v32-flicker).
+            // Only from a draw call that drew the whole slot (the frame may come in pieces): else
+            // the view waits where it was for a frame that draws the slot
+            if place == Place::Shown && self.files.preview_web_place != Place::Shown {
+                let whole = damage.x <= slot.x + 0.5 && damage.y <= slot.y + 0.5 && damage.right() >= slot.right() - 0.5 && damage.bottom() >= slot.bottom() - 0.5;
+                if whole { web.prime_show(slot, cx.scale(), bmp); } else { place = self.files.preview_web_place; cx.request_redraw(slot); }
+            }
             if place != Place::Shown && self.files.preview_web_place == Place::Shown {
                 web.focus(false);
             }
             web.place(cx, slot, place);
             self.files.preview_web_place = place;
+            // back from parked with its still drawn once more (`files_capture_cover`): the next
+            // frame lets the still go, so the next park takes a new one
+            if place == Place::Shown && self.files.preview.as_ref().is_some_and(|p| p.covered_still.is_some()) { cx.request_redraw(slot); }
             if place == Place::Shown && (cx.focused() || crate::automation::enabled()) {
                 if let Some(p) = self.files.preview.as_mut().filter(|p| p.start_web && !p.navigation_posted) {
                     p.navigation_posted = true;
