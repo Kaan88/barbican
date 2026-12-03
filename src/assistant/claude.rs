@@ -169,6 +169,7 @@ pub(super) struct Session {
 
 struct Workspace {
     scratch: Scratch,
+    cwd: PathBuf,
     project: Option<PathBuf>,
     #[cfg(test)]
     home: Option<PathBuf>,
@@ -192,16 +193,25 @@ pub(crate) fn shutdown() {
     }
 }
 
-fn standard_path(p: &Path) -> Option<&str> {
-    let s = p.to_str()?;
+fn canonical_cwd(scratch: &Scratch) -> io::Result<PathBuf> {
+    let cwd = scratch.0.join("cwd");
+    fs::create_dir(&cwd)?;
+    let absolute = cwd.canonicalize()?;
+    // Child processes see the ordinary Windows path spelling, without the verbatim prefix.
     #[cfg(windows)]
-    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
-    Some(s)
+    if let Some(s) = absolute.to_str() {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{unc}")));
+        }
+        if let Some(drive) = s.strip_prefix(r"\\?\") {
+            if drive.as_bytes().get(1) == Some(&b':') { return Ok(PathBuf::from(drive)); }
+        }
+    }
+    Ok(absolute)
 }
 
 fn project_path(cwd: &Path, home: &Path) -> Option<PathBuf> {
-    let absolute = cwd.canonicalize().ok()?;
-    let path = standard_path(&absolute)?;
+    let path = cwd.to_str()?;
     // Claude versions hash longer slugs. Disable session persistence if the exact key is unknown.
     if path.encode_utf16().count() > 200 || !home.is_absolute() { return None; }
     let slug: String = path.encode_utf16().map(|ch| {
@@ -233,12 +243,11 @@ fn plain_dir(path: &Path) -> bool {
 impl Workspace {
     fn new(home: Option<&Path>) -> io::Result<Arc<Self>> {
         let scratch = Scratch::new()?;
-        let cwd = scratch.0.join("cwd");
-        fs::create_dir(&cwd)?;
+        let cwd = canonical_cwd(&scratch)?;
         let project = home.and_then(|home| project_path(&cwd, home))
             // Never take ownership of a preexisting transcript entry.
             .filter(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
-        let workspace = Arc::new(Self { scratch, project, active: Mutex::new(None), finished: Mutex::new(()),
+        let workspace = Arc::new(Self { scratch, cwd, project, active: Mutex::new(None), finished: Mutex::new(()),
             #[cfg(test)]
             home: home.map(Path::to_path_buf),
         });
@@ -307,9 +316,7 @@ impl Session {
     }
 }
 
-fn base_command(path: &Path, scratch: &Scratch) -> io::Result<Command> {
-    let cwd = scratch.0.join("cwd");
-    fs::create_dir_all(&cwd)?;
+fn base_command(path: &Path, cwd: &Path) -> Command {
     let mut c = Command::new(path);
     c.current_dir(cwd);
     // This provider uses the CLI's login. Do not pass an inherited API key, a gateway override,
@@ -320,7 +327,7 @@ fn base_command(path: &Path, scratch: &Scratch) -> io::Result<Command> {
         "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_PROJECT_DIR_NAME", "MDMAIL_MCP_TOKEN"] {
         c.env_remove(key);
     }
-    Ok(c)
+    c
 }
 
 pub fn ping(settings: &Settings, cancel: &Cancel) -> Result<(String, PathBuf), ProviderError> {
@@ -336,7 +343,8 @@ pub fn ping(settings: &Settings, cancel: &Cancel) -> Result<(String, PathBuf), P
 
 fn ping_path(path: &Path, cancel: &Cancel) -> Result<String, ProviderError> {
     let scratch = Scratch::new().map_err(io_error)?;
-    let mut cmd = base_command(path, &scratch).map_err(io_error)?;
+    let cwd = canonical_cwd(&scratch).map_err(io_error)?;
+    let mut cmd = base_command(path, &cwd);
     cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut process = Process::start(&mut cmd).map_err(io_error)?;
     let stdout = tail(process.child.stdout.take().ok_or_else(|| ProviderError::new("Claude Code stdout was not available."))?, 4000)?;
@@ -504,9 +512,9 @@ impl Stream {
     }
 }
 
-fn command(path: &Path, scratch: &Scratch, system: &str, model: &str, effort: &str, session: Option<&str>, server: Option<&Server>) -> Result<Command, ProviderError> {
-    let mut cmd = base_command(path, scratch).map_err(io_error)?;
-    let system_file = scratch.0.join("system.txt");
+fn command(path: &Path, workspace: &Workspace, system: &str, model: &str, effort: &str, session: Option<&str>, server: Option<&Server>) -> Result<Command, ProviderError> {
+    let mut cmd = base_command(path, &workspace.cwd);
+    let system_file = workspace.scratch.0.join("system.txt");
     fs::write(&system_file, system).map_err(io_error)?;
     cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         "--system-prompt-file"]).arg(system_file)
@@ -515,7 +523,7 @@ fn command(path: &Path, scratch: &Scratch, system: &str, model: &str, effort: &s
     if ["low", "medium", "high", "xhigh", "max"].contains(&effort) { cmd.args(["--effort", effort]); }
     if let Some(session) = session { cmd.args(["--resume", session]); }
     if let Some(server) = server {
-        let config_file = scratch.0.join("mcp.json");
+        let config_file = workspace.scratch.0.join("mcp.json");
         let config = json!({"mcpServers": {(bridge::NAME): {"type": "stdio",
             "command": std::env::current_exe().map_err(io_error)?,
             "args": ["--ai-mcp-bridge", server.port.to_string()], "env": {"MDMAIL_MCP_TOKEN": server.token}}}});
@@ -603,7 +611,7 @@ fn run_with_path(path: &Path, workspace: &Workspace, settings: &Settings, provid
             Some(ctx) => Some(Server::start(ctx, &defs, tx).map_err(io_error)?),
             None => None,
         };
-        let mut cmd = command(path, &workspace.scratch, system, &provider.model, &settings.effort, resume.as_deref(), server.as_ref())?;
+        let mut cmd = command(path, workspace, system, &provider.model, &settings.effort, resume.as_deref(), server.as_ref())?;
         if !persistence { cmd.arg("--no-session-persistence"); }
         #[cfg(test)]
         if let Some(home) = &workspace.home { cmd.env("HOME", home).env("USERPROFILE", home); }
@@ -669,13 +677,15 @@ if ($args -contains '--resume') {
 }
 if (!($args -contains '--model=fixture')) { exit 9 }
 [void][IO.Directory]::CreateDirectory($bucket)
+[IO.File]::WriteAllText((Join-Path $bucket 'cwd.txt'), $cwd)
 [IO.File]::AppendAllText($file, $prompt)
 [Console]::WriteLine('{"type":"system","subtype":"init","session_id":"resume-fixture"}')
 [Console]::WriteLine('{"type":"result","subtype":"success","result":"answer"}')
 "#;
     fs::write(fake.path().join("session.ps1"), script).unwrap();
     let workspace = Workspace::new(Some(&home)).unwrap();
-    let cwd = workspace.scratch.0.clone();
+    let scratch = workspace.scratch.0.clone();
+    let cwd = workspace.cwd.clone();
     let project = workspace.project.clone().unwrap();
     let mut session = Session { workspace: Some(workspace), approved_cli: None };
     let settings = Settings { claude_path: cli.to_string_lossy().into_owned(), ..Settings::default() };
@@ -687,10 +697,11 @@ if (!($args -contains '--model=fixture')) { exit 9 }
     let cli = session.authorize(&settings, None, &cancel).unwrap();
     history.push(Entry::Assistant(session.run_authorized(&cli, &settings, &provider, "test system", &history, None, &cancel, &mut sink).unwrap().turn));
     assert!(project.join("resume-fixture.jsonl").is_file(), "fixture wrote its project slug");
+    assert_eq!(PathBuf::from(fs::read_to_string(project.join("cwd.txt")).unwrap()), cwd);
     history.push(Entry::User { text: "second".into() });
     session.run_authorized(&cli, &settings, &provider, "test system", &history, None, &cancel, &mut sink).unwrap();
     assert_eq!(fs::read_to_string(project.join("resume-fixture.jsonl")).unwrap(), "firstsecond");
     drop(session);
-    assert!(!cwd.exists() && !project.exists());
+    assert!(!scratch.exists() && !cwd.exists() && !project.exists());
     assert_eq!(fs::read_to_string(other.join("session.jsonl")).unwrap(), "must stay");
 }

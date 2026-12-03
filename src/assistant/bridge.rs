@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 pub const NAME: &str = "mdmail";
 const FRAME_LIMIT: usize = super::sse::MAX_EVENT;
+// Keep room for the CLI while stalled handshakes expire. Authenticated calls share this bound.
+const MAX_PEERS: usize = 64;
 const HANDSHAKE: Duration = Duration::from_millis(200);
 const CALL_WAIT: Duration = Duration::from_secs(3600);
 const TOKEN_LENGTH: usize = 48;
@@ -59,7 +61,7 @@ impl Server {
                 match listener.accept() {
                     Ok((socket, _)) => {
                         workers.retain(|worker| !worker.is_finished());
-                        if workers.len() >= 32 { continue; }
+                        if workers.len() >= MAX_PEERS { continue; }
                         let (expected, tools, ctx, step) = (expected.clone(), tools.clone(), ctx.clone(), step.clone());
                         let (used, handling, serial) = (used.clone(), handling.clone(), serial.clone());
                         if let Ok(worker) = std::thread::Builder::new().name("assistant-mcp-peer".into()).spawn(move || {
@@ -244,8 +246,13 @@ mod tests {
         }
         assert!(host.asked().is_empty() && store.requests().is_empty());
 
-        // An unauthenticated socket withholding its frame must not delay an independent peer.
-        let stalled = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], server.port))).unwrap();
+        // A batch of partial handshakes leaves room for a complete, authenticated RPC.
+        let address = SocketAddr::from(([127, 0, 0, 1], server.port));
+        let stalled: Vec<_> = (0..32).map(|_| {
+            let mut socket = TcpStream::connect_timeout(&address, HANDSHAKE).unwrap();
+            socket.write_all(b"{").unwrap();
+            socket
+        }).collect();
         let ping_start = Instant::now();
         let reply = exchange(server.port, &json!({"token": server.token, "rpc": rpc(9, "ping", json!({}))})).unwrap();
         assert_eq!(reply["id"], 9);

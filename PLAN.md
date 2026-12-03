@@ -241,6 +241,17 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   streams, fake executables and an isolated home. No live provider or installed Claude CLI
   was used for this round.
 
+### M12 follow-up — Automatic-mode approvals
+
+- Remembering a note and adding any mail filter always require approval. The memory card
+  shows the exact text to be saved, and later chats label it as notes saved for this account.
+- Raw JMAP moves and folder hierarchy or role changes always ask, as does folder deletion.
+  The classifier checks full objects and patch paths, compares method names without regard
+  to case, and covers identity extensions such as ParticipantIdentity.
+- Claude starts in the canonical directory used to locate its transcript. The bridge keeps
+  64 peer slots with a 200 ms handshake deadline so 32 stalled handshakes leave room for
+  the authenticated CLI.
+
 ## Slint removal
 
 Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable

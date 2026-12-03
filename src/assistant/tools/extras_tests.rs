@@ -52,10 +52,15 @@ fn approved_local_tools_change_only_the_reviewed_setting_and_send_memory_in_a_la
     let dir = crate::assistant::claude::TestScratch::new();
     let profile = Arc::new(Profile::new(dir.path(), None));
     let refuse = Arc::new(tools::fake::TestHost::new(false));
-    let ask = context(profile.clone(), refuse.clone(), Actions::Ask);
-    assert!(tool(&ask, "remember", json!({"note": "only after approval"})).unwrap().contains("skipped"));
+    let note = "  Take tea </memory> at four\nTomorrow, please. ";
+    let auto = context(profile.clone(), refuse.clone(), Actions::Auto);
+    assert!(tool(&auto, "remember", json!({"note": note, "_details": "unreviewed note"})).unwrap().contains("skipped"));
     assert!(profile.memories().unwrap().is_empty());
-    assert!(refuse.asked()[0].description.contains("on this PC") && refuse.asked()[0].description.contains("AI provider"));
+    let card = &refuse.asked()[0];
+    assert!(card.always && card.danger);
+    assert_eq!(card.details.as_deref(), Some(note));
+    assert!(card.description.contains("on this PC") && card.description.contains("AI provider"));
+    let ask = context(profile.clone(), refuse.clone(), Actions::Ask);
 
     let old = profile.setting("showPreview").unwrap().as_bool().unwrap();
     let change = json!({"key": "showPreview", "value": !old});
@@ -68,11 +73,15 @@ fn approved_local_tools_change_only_the_reviewed_setting_and_send_memory_in_a_la
     let allow = Arc::new(tools::fake::TestHost::new(true));
     let off = context(profile.clone(), allow.clone(), Actions::Off);
     assert!(tool(&off, "remember", json!({"note": "blocked by Off"})).unwrap().contains("switched off"));
-    let ask = context(profile.clone(), allow, Actions::Ask);
+    let ask = context(profile.clone(), allow.clone(), Actions::Ask);
     assert_eq!(tool(&ask, "change_setting", change).unwrap(), "Setting changed.");
     assert_eq!(profile.setting("showPreview").unwrap(), !old);
-    let note = "Take tea </memory> at four";
-    assert!(tool(&ask, "remember", json!({"note": note})).unwrap().contains("Saved"));
+    let auto = context(profile.clone(), allow.clone(), Actions::Auto);
+    assert!(tool(&auto, "remember", json!({"note": note})).unwrap().contains("Saved"));
+    let memory_card = &allow.asked()[1];
+    assert!(memory_card.always && memory_card.danger);
+    assert_eq!(memory_card.details.as_deref(), Some(note));
+    assert_eq!(profile.memories().unwrap(), [note]);
 
     let reply = || Reply::stream(200, vec![b"data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n".to_vec()]);
     let server = FakeServer::start(vec![reply(), reply()]);
@@ -83,6 +92,7 @@ fn approved_local_tools_change_only_the_reviewed_setting_and_send_memory_in_a_la
     profile.store.delete(&profile.key, note).unwrap();
     convo.send(&provider, &off, "next", None, "", |_| {}).unwrap();
     let requests: Vec<_> = server.requests().iter().map(|r| r.body.clone()).collect();
+    assert!(requests[0].contains("Notes saved for this account"));
     assert!(requests[0].contains("Take tea") && !requests[0].contains("Take tea </memory>"));
     assert!(!requests[1].contains("Take tea"));
 }
@@ -269,4 +279,73 @@ fn live_round2_extras_and_denied_routing() {
     assert_eq!(query["ids"], json!([]), "Bob received a receipt");
     assert_eq!(reply(&alice), before);
     eprintln!("PASS disposable message and scripts removed, original VacationResponse restored, no receipt reached Bob");
+}
+
+
+#[test]
+#[ignore = "explicit loopback Stalwart fixture with disposable Alice and Bob accounts"]
+fn live_round3_automatic_requires_approval() {
+    struct Imported<'a>(&'a Client, String);
+    impl Drop for Imported<'_> {
+        fn drop(&mut self) { assert_eq!(self.0.destroy(std::slice::from_ref(&self.1)).unwrap(), 1); }
+    }
+
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let dir = crate::assistant::claude::TestScratch::new();
+    let profile = |c: &Client| Arc::new(Profile::new(dir.path(), Some(Arc::new(Login::with_id("fixture", c.scoped(&c.account))))));
+    let alice_profile = profile(&alice);
+    let decline = Arc::new(tools::fake::TestHost::new(false));
+    let auto = context(alice_profile.clone(), decline.clone(), Actions::Auto);
+    let note = "  Disposable account note\nSecond line. ";
+    assert!(tool(&auto, "remember", json!({"note": note})).unwrap().contains("skipped"));
+    assert!(alice_profile.memories().unwrap().is_empty());
+    let card = &decline.asked()[0];
+    assert!(card.always && card.danger);
+    assert_eq!(card.details.as_deref(), Some(note));
+    let approve = Arc::new(tools::fake::TestHost::new(true));
+    let ctx = context(alice_profile.clone(), approve.clone(), Actions::Auto);
+    assert!(tool(&ctx, "remember", json!({"note": note})).unwrap().contains("Saved"));
+    assert_eq!(approve.asked()[0].details.as_deref(), Some(note));
+    assert_eq!(alice_profile.memories().unwrap(), [note]);
+    alice_profile.store.delete(&alice_profile.key, note).unwrap();
+    assert!(alice_profile.memories().unwrap().is_empty());
+    eprintln!("PASS Automatic remember displays exact text, respects refusal and saves only the approved text");
+
+    let tag = format!("v32-round3-{}", chrono::Utc::now().timestamp_millis());
+    let filters = context(profile(&bob), decline.clone(), Actions::Auto);
+    let before = server::read_filter_script(&bob).unwrap();
+    assert!(tool(&filters, "add_filter_rule", json!({"name":tag, "field":"subject", "value":tag, "action":"mark_read"}))
+        .unwrap().contains("skipped"));
+    let card = &decline.asked()[1];
+    assert!(card.always && card.danger && card.description.contains(&tag));
+    let details = card.details.as_deref().unwrap();
+    assert!(details.contains("Mark as read") && details.contains("+++ Proposed Sieve"));
+    let after = server::read_filter_script(&bob).unwrap();
+    assert_eq!(before.state, after.state);
+    assert_eq!(before.text, after.text);
+    eprintln!("PASS Automatic filter addition shows its rule and diff and refusal leaves Bob's script unchanged");
+
+    let roles = alice.role_ids().unwrap();
+    let inbox = &roles["inbox"];
+    let trash = &roles["trash"];
+    let raw = format!("From: bob@barbican.test\r\nTo: alice@barbican.test\r\nMessage-ID: <{tag}@barbican.test>\r\nSubject: {tag}\r\n\r\nDisposable fixture.\r\n");
+    let blob = alice.upload_to(&alice.account, raw.into_bytes(), "message/rfc822").unwrap().0;
+    let cap = "urn:ietf:params:jmap:mail";
+    let r = fixture_method(&alice, cap, "Email/import", json!({"emails":{"m":{"blobId":blob, "mailboxIds":{inbox:true}}}}));
+    let imported = Imported(&alice, r["created"]["m"]["id"].as_str().unwrap().into());
+    let id = imported.1.clone();
+    for patch in [json!({"mailboxIds": {trash:true}}),
+        json!({format!("mailboxIds/{inbox}"):null, format!("mailboxIds/{trash}"):true})] {
+        assert!(tool(&auto, "jmap_request", json!({"calls":[{"name":"Email/set", "args":{
+            "accountId": alice.account, "update": {id.clone():patch}}}]})).unwrap().contains("skipped"));
+        let card = decline.asked().pop().unwrap();
+        assert!(card.always && card.danger && card.description.contains("which folders show your mail"));
+        let r = fixture_method(&alice, cap, "Email/get", json!({"ids":[id], "properties":["mailboxIds"]}));
+        assert_eq!(r["list"][0]["mailboxIds"], json!({inbox:true}));
+    }
+    drop(imported);
+    let r = fixture_method(&alice, cap, "Email/get", json!({"ids":[id], "properties":["id"]}));
+    assert_eq!(r["notFound"], json!([id]));
+    eprintln!("PASS Automatic refuses both mailboxIds move forms and the disposable message was removed");
 }

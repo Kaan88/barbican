@@ -156,20 +156,25 @@ fn any_key(value: &Value, want: &impl Fn(&str, &Value, bool) -> bool) -> bool {
 }
 
 fn sends(call: &Value) -> bool {
-    str_arg(call, "name") == "EmailSubmission/set" || any_key(&call["args"], &|key, v, reference| {
+    str_arg(call, "name").eq_ignore_ascii_case("EmailSubmission/set") || any_key(&call["args"], &|key, v, reference| {
         key == "sendschedulingmessages" && (reference || truthy(v))
     })
 }
 
 fn read_method(method: &str) -> bool {
-    matches!(method, "get" | "query" | "changes" | "queryChanges" | "parse" | "lookup" | "validate" | "getAvailability" | "echo")
+    ["get", "query", "changes", "queryChanges", "parse", "lookup", "validate", "getAvailability", "echo"]
+        .iter().any(|name| method.eq_ignore_ascii_case(name))
 }
 
 fn routing(call: &Value) -> Option<&'static str> {
     let (kind, method) = str_arg(call, "name").split_once('/')?;
     if read_method(method) { return None; }
-    match kind.to_ascii_lowercase().as_str() {
-        "identity" => Some("Changes where your mail goes or where recipients reply."),
+    let kind = kind.to_ascii_lowercase();
+    let method = method.to_ascii_lowercase();
+    match kind.as_str() {
+        kind if kind.ends_with("identity") => Some("Changes where your mail goes or where recipients reply."),
+        "email" if method == "set" && update_has(call, &["mailboxids"]) => Some("Changes which folders show your mail."),
+        "mailbox" if method == "set" && update_has(call, &["parentid", "role"]) => Some("Changes a folder's position or its role in handling mail."),
         "sievescript" => Some("Changes mail filtering and can change where your mail goes."),
         "vacationresponse" => Some("Changes automatic replies sent from this account."),
         "pushsubscription" => Some("Changes where this account sends push notifications."),
@@ -178,7 +183,7 @@ fn routing(call: &Value) -> Option<&'static str> {
                 ["share", "sharing", "forward", "redirect", "acl", "permission", "delegat", "subscription", "accesscontrol"]
                     .iter().any(|term| key.contains(term))
             };
-            if routing_term(&kind.to_ascii_lowercase()) || routing_term(&method.to_ascii_lowercase())
+            if routing_term(&kind) || routing_term(&method)
                 || any_key(&call["args"], &|key, _, _| routing_term(key)) {
                 Some("Changes where your mail goes or who can access it.")
             } else {
@@ -188,13 +193,17 @@ fn routing(call: &Value) -> Option<&'static str> {
     }
 }
 
+fn update_has(call: &Value, keys: &[&str]) -> bool {
+    any_key(&call["args"]["update"], &|key, _, _| keys.contains(&key))
+}
+
 pub(super) fn jmap_risk(a: &Value) -> Risk {
     let mut risk = Risk::Read;
     for call in a["calls"].as_array().into_iter().flatten() {
         let name = str_arg(call, "name");
         let method = name.rsplit_once('/').map_or("", |(_, method)| method);
-        if sends(call) || routing(call).is_some() || name == "Email/import"
-            || matches!(method, "destroy" | "delete" | "purge")
+        if sends(call) || routing(call).is_some() || name.eq_ignore_ascii_case("Email/import")
+            || ["destroy", "delete", "purge"].iter().any(|verb| method.eq_ignore_ascii_case(verb))
             || any_key(&call["args"], &|key, value, reference| {
                 matches!(key, "destroy" | "ondestroyremoveemails" | "onsuccessdestroyoriginal" | "onsuccessdestroyemail")
                     && (reference || truthy(value))
@@ -245,7 +254,7 @@ fn describe_jmap(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let names: Vec<_> = calls.iter().map(|call| {
         let name = str_arg(call, "name");
         let args = &call["args"];
-        if name.ends_with("/set") {
+        if name.split_once('/').is_some_and(|(_, method)| method.eq_ignore_ascii_case("set")) {
             format!("{name} (create {}, update {}, destroy {})", count(&args["create"]), count(&args["update"]),
                 count(&args["destroy"]) + usize::from(truthy(&args["#destroy"])))
         } else { name.to_owned() }

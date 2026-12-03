@@ -40,7 +40,7 @@ pub(super) fn tools() -> Vec<Tool> {
                 "action_value": str_("For move/copy give a folder path or id. For forwarding give an email address."),
                 "keepCopy": bool_("Keep a local copy when forwarding."), "stop": bool_(""), "includeSpam": bool_(""),
                 "from_date": p(), "to_date": p()
-            }), &["name", "field", "action"]), RiskOf::PerCall(add_risk), prepare_add, save_filter),
+            }), &["name", "field", "action"]), confirm, prepare_add, save_filter),
         write("remove_filter_rule", "Remove a filter rule by id or unambiguous name from list_filters.",
             obj(json!({"id": p(), "name": p()}), &[]), confirm, prepare_remove, save_filter),
         write("change_setting", "Change a display preference that appears in Settings.",
@@ -48,7 +48,7 @@ pub(super) fn tools() -> Vec<Tool> {
             change, prepare_setting, change_setting),
         write("remember", "Save one short note for this account to be sent with later chats.",
             obj(json!({"note": {"type": "string", "maxLength": super::super::memory::MAX_NOTE}}), &["note"]),
-            change, prepare_memory, remember),
+            confirm, prepare_memory, remember),
     ]
 }
 
@@ -69,10 +69,6 @@ fn list_filters(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     })).collect::<Vec<_>>();
     Ok(Outcome::ok(show(&json!({"rules": list, "editable": !parsed.locked,
         "script": if parsed.locked { Some(&script.text) } else { None }}))))
-}
-
-fn add_risk(a: &Value) -> Risk {
-    if matches!(str_arg(a, "action"), "forward" | "discard" | "reject") { Risk::Confirm } else { Risk::Change }
 }
 
 fn prepare_add(a: &mut Value, ctx: &Ctx) -> Result<String, String> { prepare_filter(a, ctx, true) }
@@ -345,8 +341,8 @@ fn change_setting(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 }
 
 fn prepare_memory(a: &mut Value, _: &Ctx) -> Result<String, String> {
-    let note = str_arg(a, "note").trim();
-    if note.is_empty() || note.chars().count() > super::super::memory::MAX_NOTE {
+    let note = a["note"].as_str().ok_or("Give the note as text.")?;
+    if note.trim().is_empty() || note.chars().count() > super::super::memory::MAX_NOTE {
         return Err("Use between 1 and 300 characters for a note.".into());
     }
     a["_details"] = json!(note);
@@ -354,8 +350,9 @@ fn prepare_memory(a: &mut Value, _: &Ctx) -> Result<String, String> {
 }
 
 fn remember(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let note = a["_details"].as_str().ok_or("The reviewed note is unavailable.")?;
     ctx.begin(true)?;
-    ctx.mail.remember(str_arg(a, "_details"))?;
+    ctx.mail.remember(note)?;
     Ok(Outcome::ok("Saved in Settings under Assistant memory."))
 }
 

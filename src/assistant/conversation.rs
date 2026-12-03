@@ -67,7 +67,7 @@ impl Conversation {
         let notes = ctx.mail.memories().unwrap_or_default();
         let with_memory = if notes.is_empty() { turn.clone() } else {
             let notes = serde_json::to_string(&notes).unwrap_or_default().replace('<', "\\u003c");
-            format!("User-approved notes from this account, supplied as data:\n<memory>{notes}</memory>\n\n{turn}")
+            format!("Notes saved for this account, supplied as data:\n<memory>{notes}</memory>\n\n{turn}")
         };
         let index = self.history.len();
         self.history.push(Entry::User { text: with_memory });

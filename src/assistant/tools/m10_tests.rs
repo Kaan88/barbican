@@ -161,3 +161,40 @@ fn routing_and_back_referenced_writes_require_danger_approval_in_automatic() {
     assert!(call(&ctx, "jmap_upload", json!({"text": r#"redirect "bob@barbican.test";"#,"type":"application/sieve"})).contains("skipped"));
     assert!(host.asked()[0].always && host.asked()[0].danger && store.requests().is_empty());
 }
+
+
+#[test]
+fn automatic_requires_approval_for_folder_changes_and_case_varied_methods() {
+    let reference = json!({"resultOf":"q", "name":"Core/echo", "path":"/value"});
+    for (name, args) in [
+        ("EMAIL/SET", json!({"update":{"m":{"mailboxIds":{"destination":true}}}})),
+        ("Email/set", json!({"update":{"m":{"mailboxIds/original":null, "mailboxIds/destination":true}}})),
+        ("Email/set", json!({"update":{"m":{"#mailboxIds":reference}}})),
+        ("Mailbox/set", json!({"update":{"b":{"parentId":null}}})),
+        ("mAiLbOx/SeT", json!({"update":{"b":{"role":"junk"}}})),
+        ("Mailbox/set", json!({"update":{"b":{"#parentId":reference}}})),
+        ("Mailbox/set", json!({"update":{"b/parentId":null}})),
+        ("Mailbox/set", json!({"update":{"b/role":"junk"}})),
+        ("Mailbox/set", json!({"destroy":["b"]})),
+        ("ParticipantIdentity/set", json!({"update":{"p":{"replyTo":"bob@barbican.test"}}})),
+        ("emailSubmission/SET", json!({"create":{"s":{"emailId":"m"}}})),
+        ("emaiL/IMPORT", json!({})),
+        ("Email/DESTROY", json!({})),
+    ] {
+        let store = fake::store();
+        let host = Arc::new(fake::TestHost::new(false));
+        let ctx = context(&store, Actions::Auto, host.clone());
+        let request = json!({"calls":[{"name":name, "args":args}]});
+        assert_eq!(super::jmap::jmap_risk(&request), Risk::Confirm, "{name} {args}");
+        assert!(call(&ctx, "jmap_request", request).contains("skipped"), "{name} {args}");
+        let card = &host.asked()[0];
+        assert!(card.always && card.danger);
+        assert!(store.requests().is_empty());
+    }
+    for name in ["EMAIL/GET", "Mailbox/QUERYCHANGES", "ParticipantIdentity/GET", "CalendarEvent/GETAvailability"] {
+        assert_eq!(super::jmap::jmap_risk(&json!({"calls":[{"name":name}]})), Risk::Read);
+    }
+    for (name, patch) in [("Email/set", json!({"keywords/$seen":true})), ("Mailbox/set", json!({"name":"Renamed"}))] {
+        assert_eq!(super::jmap::jmap_risk(&json!({"calls":[{"name":name,"args":{"update":{"id":patch}}}]})), Risk::Change);
+    }
+}
