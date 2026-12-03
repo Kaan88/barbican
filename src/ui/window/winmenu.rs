@@ -10,12 +10,13 @@
 
 use super::reading::Pick;
 use mdshared_ui::gfx::{Painter, Rect};
-use mdshared_ui::keys::KeyName;
+use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::{Look, Menu};
 use mdshared_ui::popup::PointerOutcome;
 use mdshared_ui::submenu::{Cascade, MarkedNode, Outcome};
 use mdshared_ui::theme::Palette;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// The host timer of a cascade's hover delay (a submenu opens or closes when the pointer rests).
@@ -23,20 +24,7 @@ pub(super) const TIMER: &str = "mdmail.menu.cascade";
 
 pub(super) enum WinMenu {
     Flat(Menu<Pick>),
-    /// A cascade; for one opened at a point, what it was made of until its first draw (see
-    /// [`Refit`]).
-    Tree(Box<Cascade<Pick>>, Option<Box<Refit>>),
-}
-
-/// A cascade opened at a point is placed by the toolkit around that point: where it does not fit
-/// below, it opens wholly above. The window's menus have always slid up just enough to fit,
-/// their top at the point otherwise (the mockups' context menu): on its first draw, a cascade
-/// that would open above is made again at the point that slides it up so.
-pub(super) struct Refit {
-    nodes: Vec<MarkedNode<Pick>>,
-    at: (f32, f32),
-    min_width: f32,
-    high_contrast: bool,
+    Tree(Box<Cascade<Pick>>, Arc<()>),
 }
 
 /// What a key did to the open menu.
@@ -57,23 +45,24 @@ impl WinMenu {
     /// A cascade of `nodes` at the point `at` (a right click's place), its root at least
     /// `min_width` wide, with access keys, in high contrast or not.
     pub fn tree(nodes: Vec<MarkedNode<Pick>>, at: (f32, f32), min_width: f32, high_contrast: bool) -> WinMenu {
-        let refit = Refit { nodes: nodes.clone(), at, min_width, high_contrast };
-        match WinMenu::tree_around(nodes, Rect::new(at.0, at.1, 0.0, 0.0), min_width, high_contrast) {
-            WinMenu::Tree(c, _) => WinMenu::Tree(c, Some(Box::new(refit))),
-            m => m,
-        }
+        let cascade = Self::cascade(nodes, Rect::new(at.0, at.1, 0.0, 0.0), min_width, high_contrast).slide_to_fit();
+        WinMenu::Tree(Box::new(cascade), Arc::new(()))
     }
 
-    /// [`tree`](Self::tree) hanging from `anchor` (a button), kept on screen.
-    pub fn tree_around(nodes: Vec<MarkedNode<Pick>>, anchor: Rect, min_width: f32, high_contrast: bool) -> WinMenu {
-        // Escape and Left act on what is open, not on a change the pointer still waits to make
-        let mut c = Cascade::new_marked(nodes, anchor).access_keys(true).keys_cancel_wait(true);
-        if let Some(root) = c.menu_mut(0) {
-            let taken = std::mem::replace(root, Menu::new(Vec::new(), 0.0, 0.0, false));
-            *root = taken.min_width(min_width);
-            root.set_high_contrast(high_contrast);
-        }
-        WinMenu::Tree(Box::new(c), None)
+    /// A cascade under a toolbar button, with its right edge aligned to the button.
+    pub fn tree_right(nodes: Vec<MarkedNode<Pick>>, anchor: Rect, min_width: f32, high_contrast: bool) -> WinMenu {
+        let cascade = Self::cascade(nodes, anchor, min_width, high_contrast).align_right();
+        WinMenu::Tree(Box::new(cascade), Arc::new(()))
+    }
+
+    fn cascade(nodes: Vec<MarkedNode<Pick>>, anchor: Rect, min_width: f32, high_contrast: bool) -> Cascade<Pick> {
+        Cascade::new_marked(nodes, anchor).access_keys(true).keys_cancel_wait(true).min_width(min_width).high_contrast(high_contrast)
+    }
+
+    pub fn take_wanted(&mut self) -> Option<(Arc<()>, Vec<mdshared_ui::submenu::ChildrenWanted<Pick>>)> {
+        let WinMenu::Tree(c, generation) = self else { return None };
+        let wanted = c.take_wanted();
+        (!wanted.is_empty()).then(|| (generation.clone(), wanted))
     }
 
     /// The first level: the menu that was opened.
@@ -127,15 +116,21 @@ impl WinMenu {
     }
 
     /// A key (not a tag digit, which the window gives the tag rows first).
-    pub fn key(&mut self, name: &KeyName) -> KeyOut {
+    #[cfg(test)]
+    pub fn key(&mut self, name: &KeyName) -> KeyOut { self.key_typed(name, Mods::default(), None, false) }
+
+    pub fn key_typed(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> KeyOut {
         match self {
-            WinMenu::Flat(m) => match name {
+            WinMenu::Flat(m) => {
+                if m.filter_key(name, mods, typed, repeat) != mdshared_ui::menu::FilterKey::Unused { return KeyOut::Taken; }
+                match name {
                 KeyName::Down => { m.step(true); KeyOut::Taken }
                 KeyName::Up => { m.step(false); KeyOut::Taken }
                 KeyName::Escape | KeyName::Tab => KeyOut::Close,
                 KeyName::Enter | KeyName::Space => match m.activate() { Some((p, keep)) => KeyOut::Chose(p, keep), None => KeyOut::Taken },
                 KeyName::Char(ch) => match m.access_key(*ch) { Some(p) => KeyOut::Chose(p, false), None => KeyOut::Taken },
                 _ => KeyOut::Taken,
+                }
             },
             WinMenu::Tree(c, _) => {
                 if *name == KeyName::Tab { return KeyOut::Close; }
@@ -144,7 +139,7 @@ impl WinMenu {
                 // never picks a row the pointer only passed over (Escape and Left do this
                 // themselves: `keys_cancel_wait`)
                 if matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char(_)) { c.cancel_wait(); }
-                match c.key(name) {
+                match c.key_typed(name, mods, typed, repeat) {
                     Outcome::Chosen(p) => KeyOut::Chose(p, c.keeps_open()),
                     Outcome::Close => KeyOut::Close,
                     _ => KeyOut::Taken,
@@ -202,25 +197,18 @@ impl WinMenu {
     /// placed inside `area` and drawn.
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, look: Look, high_contrast: bool) {
         match self {
-            WinMenu::Flat(m) => { m.set_look(look); m.draw_in(p, pal, area); }
-            WinMenu::Tree(c, refit) => {
-                if let Some(r) = refit.take() {
-                    c.place_in(p, area);
-                    let root = c.menu(0).map(|m| m.rect()).unwrap_or_default();
-                    if root.y < r.at.1 - 0.5 && root.h > 0.0 {
-                        // half a pixel more room than it needs, so it fits below the new point
-                        // whatever the float sum gives
-                        let y = (area.bottom() - 4.0 - root.h - 0.5).max(area.y + 4.0).min(r.at.1);
-                        if let WinMenu::Tree(mut again, _) = WinMenu::tree_around(r.nodes, Rect::new(r.at.0, y, 0.0, 0.0), r.min_width, r.high_contrast) {
-                            // the root's rows as the caller left them (a separator it added)
-                            let rows = c.menu(0).map(|m| m.items.clone());
-                            if let (Some(rows), Some(m)) = (rows, again.menu_mut(0)) { if rows.len() == m.items.len() { m.items = rows; } }
-                            *c = again;
-                        }
-                    }
-                }
+            WinMenu::Flat(m) => {
+                m.set_look(look);
+                m.set_high_contrast(high_contrast);
+                m.draw_in(p, pal, area);
+            }
+            WinMenu::Tree(c, _) => {
+                c.set_high_contrast(high_contrast);
                 for k in 0..c.depth() {
-                    if let Some(m) = c.menu_mut(k) { m.set_look(look); m.set_high_contrast(high_contrast); }
+                    if let Some(m) = c.menu_mut(k) {
+                        m.set_look(look);
+                        m.set_filter_undo(true);
+                    }
                 }
                 c.draw_in(p, pal, area);
             }
@@ -238,13 +226,13 @@ impl WinMenu {
         let want = label.trim().to_lowercase();
         let found = (0..c.depth()).rev().find_map(|k| {
             let m = c.menu(k)?;
-            m.items.iter().position(|it| it.label.replace('&', "").to_lowercase().starts_with(&want)).map(|i| (m.row_rect(i), m.items[i].id.clone()))
+            m.items.iter().enumerate().position(|(i, it)| m.is_shown(i) && it.enabled && it.label.replace('&', "").to_lowercase().starts_with(&want))
+                .map(|i| (k, i, m.row_rect(i), m.items[i].id.clone()))
         });
-        let (r, id) = found?;
-        let depth = c.depth();
+        let (level, index, r, id) = found?;
         c.pointer(r.cx(), r.cy(), now);
         c.tick(now + std::time::Duration::from_secs(5));
-        Some(if c.depth() > depth { None } else { Some(id) })
+        Some(if c.path().get(level) == Some(&index) { None } else { Some(id) })
     }
 }
 
@@ -287,6 +275,33 @@ mod tests {
     /// The message menu's shape: a plain row, then Tag opening its multi-check rows beside it.
     /// Down, Down, Right opens the tags; Enter on one keeps the menu open (and flips its mark);
     /// Escape closes the submenu, then the menu.
+    #[test]
+    fn a_loading_account_gets_its_folders_inside_the_same_cascade() {
+        let copy = Pick::Do(Cmd::CopyAccount);
+        let place = crate::copymsg::Place { login: "work".into(), account: "other".into() };
+        let account = Pick::Do(Cmd::CopyFolders(place.clone()));
+        let inbox = Pick::Do(Cmd::CopyTo(crate::copymsg::Dest { place, mailbox: "inbox".into() }));
+        let nodes = vec![MarkedNode::submenu(Item::new(copy, "Copy to account"), vec![
+            MarkedNode::lazy(Item::new(account.clone(), "Work"), "Loading…"),
+        ])];
+        let mut menu = WinMenu::tree(nodes, (10.0, 10.0), 240.0, false);
+        for key in [KeyName::Down, KeyName::Right, KeyName::Right] { menu.key(&key); }
+        let (generation, wanted) = menu.take_wanted().expect("the account's folders");
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].id, account);
+        assert_eq!(wanted[0].path, [0, 0]);
+        assert_eq!(menu.depth_open(), 3);
+        assert_eq!(menu.deepest().items[0].label, "Loading…");
+        assert!(menu.take_wanted().is_none());
+        menu.key(&KeyName::Left);
+        let WinMenu::Tree(cascade, current) = &mut menu else { panic!("expected cascade") };
+        assert!(Arc::ptr_eq(&generation, current));
+        assert!(cascade.set_children(&wanted[0].path, [MarkedNode::new(Item::new(inbox.clone(), "Inbox"))]));
+        menu.key(&KeyName::Right);
+        assert_eq!(menu.depth_open(), 3);
+        assert!(matches!(menu.key(&KeyName::Enter), KeyOut::Chose(id, false) if id == inbox));
+    }
+
     #[test]
     fn a_tag_row_opens_beside_and_a_tick_keeps_the_menu_open() {
         let nodes = vec![

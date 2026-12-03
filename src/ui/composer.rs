@@ -251,7 +251,7 @@ impl Composer {
         let mut fields = [mk(Face::Ui, "mdmail.field.compose-to"), mk(Face::Ui, "mdmail.field.compose-cc"), mk(Face::Ui, "mdmail.field.compose-bcc"), mk(Face::Semibold, "mdmail.field.compose-subject")];
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
         let (text, quote) = crate::rte::quote::QuoteView::lift(&crate::rte::doc());
-        let mut body = TextArea::with_text(&text).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
+        let mut body = crate::ui::caret::style(TextArea::with_text(&text)).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
         body.set_caret(0);
         Composer {
             inline: None,
@@ -1541,14 +1541,13 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let body_area = Area::new(inner, Face::Ui, m.text_body, p.scale);
     let focused = look.focus == Some(Part::Body);
     let clip = p.clip(Rect::new(x, y, w, body_h));
-    // v29-caret's text-height caret; the line it stands in places the suggestion
-    let lined = super::caret::draw_area_lined(p, &mut c.body, body_area, &colors, focused, super::caret::on(look.caret_on && focused, inner));
-    let caret = lined.map(|l| l.1);
+    let caret = c.body.draw(p, body_area, &colors, focused, super::caret::on(look.caret_on && focused, inner));
     // the suggested greeting or sign-off after the caret, in the placeholder's ink (a moved caret
     // or another edit has made it stale: it goes)
     // the body without the keyboard drops it too (it is not shown, and Tab is not its)
     if c.ghost.is_some() && (!focused || c.ghost_shown().is_none()) { c.ghost = None; }
-    if let (true, Some(g), Some((line, _))) = (focused, c.ghost_shown(), lined) {
+    let line = if focused && c.ghost.is_some() { c.body.caret_line_box(p.gfx, body_area) } else { None };
+    if let (Some(g), Some(line), Some(caret)) = (c.ghost_shown(), line, caret) {
         // the name line goes under the caret's line when that is free; over text, or over the
         // "•••" pill that sits right under the last line, it would hide them, so then it follows
         // on the same line after a return mark
@@ -1558,7 +1557,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let shown = if free { g.insert.clone() } else { g.insert.replace('\n', "  \u{21b5} ") };
         let at = g.at.min(c.body.text().len());
         let prefix = &c.body.text()[c.body.text()[..at].rfind('\n').map_or(0, |i| i + 1)..at];
-        draw_ghost(p, inner, m.text_body, line, prefix, &shown, &colors);
+        draw_ghost(p, inner, m.text_body, line, caret.x, prefix, &shown, &colors);
     }
     c.body.draw_bars(p, pal, body_area, hot(Part::Body));
     p.restore(clip);
@@ -1746,20 +1745,18 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
 /// width, placed where the paragraph is, and drawn clipped to what follows the caret: the very
 /// layout the line gets when the suggestion is taken (kerning, sub-pixel positions, wrapping and
 /// rounding included), at any display scale, whatever caret is drawn there.
-pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, prefix: &str, shown: &str, colors: &AreaColors) {
-    // `line`: the caret's line as the text area gives it (`caret::draw_area_lined`), its top the
+pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, caret_x: f32, prefix: &str, shown: &str, colors: &AreaColors) {
+    // The caret's toolkit line box gives the top at
     // very value the line was drawn at, so the rounding is the line's
-    let (cr, top, line_h) = (line, line.y, size * BODY_LINE);
+    let top = line.y;
+    let line_h = size * BODY_LINE;
     // which visual line of its paragraph the caret is on: the paragraph laid out alone, unseen
     let mut probe = TextArea::with_text(prefix).line_height(BODY_LINE);
     probe.set_caret(prefix.len());
     let tall = |lines: f32| (lines + 2.0) * line_h;
     let lines = (prefix.len() as f32 / 4.0).max(1.0);
-    let hidden = p.clip(Rect::new(inner.x, inner.y, 0.0, 0.0));
-    let at = probe.draw(p, Area::new(Rect::new(inner.x, 0.0, inner.w, tall(lines)), Face::Ui, size, p.scale), colors, true, false);
-    p.restore(hidden);
-    // the toolkit's caret is 1.25em centred on its line (K-caret): the line it stands in
-    let Some(at) = at.map(|c| super::caret::area_line(&probe, c, size)) else { return };
+    let probe_area = Area::new(Rect::new(inner.x, 0.0, inner.w, tall(lines)), Face::Ui, size, p.scale);
+    let Some(at) = probe.caret_line_box(p.gfx, probe_area) else { return };
     let para_top = top - at.y;
     let ink = AreaColors { text: colors.placeholder, ..*colors };
     let full = format!("{prefix}{shown}");
@@ -1776,8 +1773,8 @@ pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, prefix: &
         // after a space the column before it is empty of typed ink too, and a glyph's edge (an A,
         // a W) may reach into it
         let back = if prefix.ends_with(char::is_whitespace) { 1.0 } else { 0.0 };
-        if (x - cr.x).abs() <= 1.0 { ((x * p.scale).floor() - back) / p.scale } else { cr.x }
-    } else { cr.x };
+        if (x - caret_x).abs() <= 1.0 { ((x * p.scale).floor() - back) / p.scale } else { caret_x }
+    } else { caret_x };
     for clip in [Rect::new(from, top, inner.right() - from, line_h), Rect::new(inner.x, top + line_h, inner.w, inner.bottom() - top - line_h)] {
         if clip.w <= 0.0 || clip.h <= 0.0 { continue; }
         let body = p.clip(inner);

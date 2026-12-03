@@ -18,6 +18,9 @@ use crate::cal_fmt::DateFmt;
 use mdshared_ui::controls::checkbox::{self, State};
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::ChoiceLook;
+use super::calendar_dropdown::{self, Drop};
+use mdshared_ui::dropdown::InputOutcome;
+use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay;
@@ -35,7 +38,7 @@ const SUB_W: f32 = 460.0;
 const INTERVALS: [&str; 5] = ["Every 15 minutes", "Every 30 minutes", "Every hour", "Every 6 hours", "Every day"];
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum DHit { Row(usize), All, Target, Keep, Url, Name, Swatch(usize), Interval, Choice(usize), Cancel, Ok, Card }
+pub enum DHit { Row(usize), All, Target, Keep, Url, Name, Swatch(usize), Interval, Cancel, Ok, Card }
 
 /// What a dialog asks of the page and the window.
 #[derive(Clone, Debug, PartialEq)]
@@ -142,8 +145,7 @@ pub struct Dlg {
     hits: Vec<(DHit, Rect)>,
     pub hover: Option<DHit>,
     pressed: Option<DHit>,
-    /// The dropdown open (the import's calendar, the subscription's interval): its rows' labels.
-    drop: Option<(DHit, Vec<(String, Option<Rgb>)>, usize)>,
+    drop: Option<Drop<DHit>>,
     card: Rect,
 }
 
@@ -186,7 +188,7 @@ impl Dlg {
 
     /// The text field under the pointer: 0 the address, 1 the name.
     pub fn text_at(&self, x: f32, y: f32) -> Option<u8> {
-        if self.drop.is_some() { return None; }
+        if self.drop.as_ref().is_some_and(Drop::is_open) { return None; }
         match self.hit(x, y) { Some(DHit::Url) => Some(0), Some(DHit::Name) => Some(1), _ => None }
     }
 
@@ -224,8 +226,6 @@ impl Dlg {
 
     pub fn press(&mut self, x: f32, y: f32) -> DAct {
         let h = self.hit(x, y);
-        // an open dropdown takes the press: a row picks, anything else closes it
-        if self.drop.is_some() && !matches!(h, Some(DHit::Choice(_))) { self.drop = None; self.pressed = None; return DAct::Redraw; }
         self.pressed = h.clone();
         if let (Some(DHit::Url | DHit::Name), Dialog::Subscribe(s)) = (&h, &mut self.d) { s.focus = if h == Some(DHit::Url) { 0 } else { 1 }; }
         DAct::Redraw
@@ -238,16 +238,6 @@ impl Dlg {
         match p {
             DHit::Cancel if !busy => DAct::Close,
             DHit::Ok => self.submit(),
-            DHit::Choice(i) => {
-                if let Some((what, _, _)) = self.drop.take() {
-                    match (&mut self.d, what) {
-                        (Dialog::Import(d), DHit::Target) => if i < d.targets.len() { d.target = i; },
-                        (Dialog::Subscribe(s), DHit::Interval) => if i < INTERVALS.len() { s.interval = i; },
-                        _ => {}
-                    }
-                }
-                DAct::Redraw
-            }
             _ if busy => DAct::Redraw,
             DHit::Row(i) => { if let Dialog::Import(d) = &mut self.d { if let Some(t) = d.picked.get_mut(i) { *t = !*t; } } DAct::Redraw }
             DHit::All => {
@@ -256,16 +246,36 @@ impl Dlg {
             }
             DHit::Keep => { if let Dialog::Import(d) = &mut self.d { d.keep_alerts = !d.keep_alerts; } DAct::Redraw }
             DHit::Swatch(i) => { if let Dialog::Subscribe(s) = &mut self.d { s.color = i; } DAct::Redraw }
-            DHit::Target => {
-                if let Dialog::Import(d) = &self.d { self.drop = Some((DHit::Target, d.targets.iter().map(|t| (t.1.clone(), Some(t.2))).collect(), d.target)); }
-                DAct::Redraw
-            }
-            DHit::Interval => {
-                if let Dialog::Subscribe(s) = &self.d { self.drop = Some((DHit::Interval, INTERVALS.iter().map(|l| (l.to_string(), None)).collect(), s.interval)); }
-                DAct::Redraw
-            }
             _ => DAct::Redraw,
         }
+    }
+
+    pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> bool {
+        if self.busy() { return false; }
+        if self.drop.as_ref().is_some_and(|d| calendar_dropdown::leaves(d, event)) {
+            self.drop = None;
+            cx.request_redraw_all();
+        }
+        if self.drop.is_none() {
+            let Some((x, y)) = calendar_dropdown::press_point(event) else { return false };
+            let Some((kind, anchor)) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)) else { return false };
+            let (items, selected) = match (&self.d, kind) {
+                (Dialog::Import(d), DHit::Target) => (d.targets.iter().map(|(_, label, dot)| (label.clone(), Some(*dot))).collect(), d.target),
+                (Dialog::Subscribe(s), DHit::Interval) => (INTERVALS.iter().map(|label| (label.to_string(), None)).collect(), s.interval),
+                _ => return false,
+            };
+            self.drop = Some(Drop::new(kind.clone(), *anchor, items, selected));
+        }
+        let d = self.drop.as_mut().unwrap();
+        let out = d.event(cx, keyed, event);
+        if let InputOutcome::Chosen(i) = out {
+            match (&mut self.d, &d.kind) {
+                (Dialog::Import(d), DHit::Target) => d.target = i,
+                (Dialog::Subscribe(s), DHit::Interval) => s.interval = i,
+                _ => {}
+            }
+        }
+        out.taken() || (keyed && matches!(event, Event::Text(_) | Event::Preedit(_)))
     }
 
     fn submit(&mut self) -> DAct {
@@ -274,20 +284,6 @@ impl Dlg {
 
     /// A key. `repeat`: a held key, which never presses Import or Subscribe a second time.
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> DAct {
-        if let Some((_, items, sel)) = self.drop.as_mut() {
-            match name {
-                KeyName::Escape => { self.drop = None; return DAct::Redraw; }
-                KeyName::Down => { *sel = (*sel + 1).min(items.len().saturating_sub(1)); return DAct::Redraw; }
-                KeyName::Up => { *sel = sel.saturating_sub(1); return DAct::Redraw; }
-                KeyName::Enter | KeyName::Space if !repeat => {
-                    let i = *sel;
-                    self.pressed = Some(DHit::Choice(i));
-                    let r = self.hits.iter().find(|(h, _)| *h == DHit::Choice(i)).map(|(_, r)| *r).unwrap_or_default();
-                    return self.release(r.cx(), r.cy());
-                }
-                _ => return DAct::None,
-            }
-        }
         let busy = self.busy();
         if *name == KeyName::Escape && !repeat {
             // a field with text keeps its own Escape (it clears); then the dialog closes
@@ -339,7 +335,7 @@ impl Dlg {
             Dialog::Import(_) => self.draw_import(p, pal, win, m),
             Dialog::Subscribe(_) => self.draw_subscribe(p, pal, win, m, focused),
         }
-        self.draw_drop(p, pal, win);
+        if let Some(d) = self.drop.as_mut() { d.draw_menu(p, pal, win); }
     }
 
     fn card(&mut self, p: &mut Painter, pal: &Palette, win: Rect, w: f32, body_h: f32) -> (Rect, Rect) {
@@ -356,12 +352,14 @@ impl Dlg {
     }
 
     fn dropdown(&mut self, p: &mut Painter, pal: &Palette, r: Rect, text: &str, dot: Option<Rgb>, hit: DHit) {
-        let hot = self.hover.as_ref() == Some(&hit) || self.drop.as_ref().is_some_and(|d| d.0 == hit);
-        p.frame(r, 6.0, if hot { pal.hover } else { pal.field }, mix(pal.line, pal.text, 0.3));
-        let mut x = r.x + 10.0;
-        if let Some(c) = dot { p.rbox(Rect::new(x, r.cy() - 3.5, 7.0, 7.0), 1.5, c); x += 14.0; }
-        p.text(Face::Ui, 13.0, x, r.cy(), text, pal.text, r.right() - x - 26.0);
-        p.icon(icons::DOWN, 12.0, r.right() - 14.0, r.cy(), pal.muted);
+        let active = self.drop.as_mut().filter(|d| d.kind == hit);
+        let focused = active.is_some();
+        let mut hot = self.hover.as_ref() == Some(&hit);
+        if let Some(active) = active {
+            active.set_anchor(r);
+            hot |= active.is_open();
+        }
+        calendar_dropdown::draw_field(p, pal, r, text, dot, hot, focused);
         self.hits.push((hit, r));
     }
 
@@ -512,26 +510,6 @@ impl Dlg {
         if let Some(e) = &error { Self::error_line(p, pal, x, y + 16.0, w, e, m); }
         let ok = if edit { "Save" } else { "Subscribe" };
         self.footer(p, pal, foot, ok, ready, busy.then_some(if edit { "Saving\u{2026}" } else { "Subscribing\u{2026}" }));
-    }
-
-    fn draw_drop(&mut self, p: &mut Painter, pal: &Palette, win: Rect) {
-        let Some((what, items, sel)) = self.drop.clone() else { return };
-        let Some(anchor) = self.hits.iter().find(|(h, _)| *h == what).map(|(_, r)| *r) else { return };
-        let w = anchor.w.max(items.iter().map(|(s, _)| p.measure(Face::Ui, 13.0, s)).fold(0.0f32, f32::max) + 46.0);
-        let h = items.len() as f32 * 30.0 + 8.0;
-        let mut r = Rect::new(anchor.x, anchor.bottom() + 2.0, w, h);
-        if r.bottom() > win.bottom() - 8.0 { r.y = (anchor.y - h - 2.0).max(8.0); }
-        crate::ui::elevation::mid(p, r, 8.0, pal.dark);
-        p.frame(r, 8.0, pal.popup, pal.popup_line);
-        for (i, (label, dot)) in items.iter().enumerate() {
-            let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 30.0, r.w - 8.0, 30.0);
-            if self.hover == Some(DHit::Choice(i)) || (i == sel && !matches!(self.hover, Some(DHit::Choice(_)))) { p.rbox(row, 5.0, pal.hover); }
-            if i == sel { p.rbox(Rect::new(row.x, row.y + 6.0, 3.0, row.h - 12.0), 1.5, pal.accent); }
-            let mut tx = row.x + 12.0;
-            if let Some(c) = dot { p.rbox(Rect::new(tx, row.cy() - 3.5, 7.0, 7.0), 1.5, *c); tx += 14.0; }
-            p.text(Face::Ui, 13.0, tx, row.cy(), label, pal.text, row.right() - tx - 8.0);
-            self.hits.push((DHit::Choice(i), row));
-        }
     }
 
     /// What the automation's `cal dialog` reads.

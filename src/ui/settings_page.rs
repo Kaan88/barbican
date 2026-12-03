@@ -422,6 +422,7 @@ impl Page {
         self.title = s.title(&id);
         if self.form.rows().is_empty() {
             self.form = Form::new("", rows).inline(COLUMN_W).style(form_style(None));
+            self.form.set_undo(true);
         } else {
             self.form.set_rows(rows);
         }
@@ -619,7 +620,7 @@ impl Page {
                 let Some(r) = self.rows.get(id as usize) else { return Act::None };
                 match r.kind.as_str() {
                     "textarea" => {
-                        let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
+                        let mut area = crate::ui::caret::style(TextArea::with_text(&r.text)).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
                         area.set_caret(r.text.len());
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
@@ -790,17 +791,17 @@ impl Page {
 
     /// The edit menu of the text row at `x`, `y` (or the one with the keyboard for `None`): Cut,
     /// Copy, Paste and Select all, the row taking the keyboard. None off a text row.
-    pub fn edit_menu(&mut self, at: Option<(f32, f32)>) -> Option<Vec<mdshared_ui::menu::Item<mdshared_ui::textfield::ContextAction>>> {
+    pub fn edit_menu(&mut self, at: Option<(f32, f32)>) -> Option<Vec<mdshared_ui::menu::Item<mdshared_ui::textarea::MenuAction>>> {
         if self.lines.is_some() { return None; }
-        let items = self.form.context_menu(at)?;
+        let items = self.form.edit_menu(at)?;
         self.kb = at.is_none();
         Some(items)
     }
 
     /// A chosen item of [`edit_menu`](Self::edit_menu), applied to the row with the keyboard as
     /// typing would be.
-    pub fn edit_action(&mut self, action: mdshared_ui::textfield::ContextAction) -> Act {
-        let o = self.form.apply_context_action(action);
+    pub fn edit_action(&mut self, action: mdshared_ui::textarea::MenuAction) -> Act {
+        let o = self.form.apply_edit_action(action);
         self.outcome(o)
     }
 
@@ -932,7 +933,7 @@ impl Page {
         l.rect = Rect::new(frame.x + 10.0, frame.y + 6.0, (frame.w - 14.0).max(1.0), (frame.h - 8.0).max(1.0));
         let colors = AreaColors::from_palette(pal);
         let area = Area::new(l.rect, Face::Ui, text, p.scale);
-        super::caret::draw_area(p, &mut l.area, area, &colors, caret_on, super::caret::on(caret_on, frame));
+        l.area.draw(p, area, &colors, caret_on, super::caret::on(caret_on, frame));
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
         let save = if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" } else { "Save" };
@@ -1164,7 +1165,7 @@ mod tests {
 
     #[test]
     fn a_text_row_takes_the_pointer_where_it_lands_and_has_an_edit_menu() {
-        use mdshared_ui::textfield::ContextAction;
+        use mdshared_ui::textarea::MenuAction;
         let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
         let mut p = Page::new(false, acc);
         assert!(p.open_id("privacy"));
@@ -1192,9 +1193,13 @@ mod tests {
             p.release_with(at, y, Some((t0 + std::time::Duration::from_millis(80 * k + 10), &mut gfx, 1.0)));
         }
         let items = p.edit_menu(Some((at, y))).expect("the edit menu of a text row");
-        assert_eq!(items.len(), 4);
-        let _ = p.edit_action(ContextAction::Cut);
+        assert!(items.iter().any(|item| item.id == MenuAction::Undo && item.enabled));
+        assert!(items.iter().any(|item| item.id == MenuAction::Redo && !item.enabled));
+        let _ = p.edit_action(MenuAction::Cut);
         assert_eq!(p.pending.as_ref().map(|t| t.text.as_str()), Some(" desk example"));
+        let _ = p.edit_menu(Some((at, y))).expect("reopen the menu after Cut");
+        let _ = p.edit_action(MenuAction::Undo);
+        assert_eq!(p.pending.as_ref().map(|t| t.text.as_str()), Some("abuse desk example"));
         // no menu off the text boxes
         assert!(p.edit_menu(Some((row.x + 4.0, y))).is_none());
     }

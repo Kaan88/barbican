@@ -1004,6 +1004,14 @@ impl Shell {
         let Some(page) = self.cal.page.as_mut() else { return false };
         // the single-line fields' edit menus, drags and Shift+F10 (`ui::textin`), before the notes
         if crate::ui::textin::before(cx, page, keys_here, event) { cx.request_redraw_all(); return true; }
+        if let Some(act) = page.dropdown_event(cx, keys_here, event) {
+            if matches!(event, Event::Press { .. }) {
+                self.focus.focus(Fid::Calendar);
+                self.focus.pointer_used();
+            }
+            self.cal_act(cx, act);
+            return true;
+        }
         // the editor's notes: a text area of the toolkit, given every event first
         let asking = page.has_ask_pub();
         if let Some(ed) = page.editor.as_mut().filter(|e| !asking && !e.overlay_open()) {
@@ -1093,7 +1101,8 @@ impl Shell {
             Event::Wheel { .. } if area.contains(self.pointer.0, self.pointer.1) => return true,
             Event::Key(ref k) if keys_here || asking => {
                 let Some(name) = k.name.clone() else { return false };
-                if asking && k.repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char('1' | '2' | '3')) { return true; }
+                if k.repeat && (matches!(name, KeyName::Enter | KeyName::Space | KeyName::Escape)
+                    || asking && matches!(name, KeyName::Char('1' | '2' | '3'))) { return true; }
                 if matches!(name, KeyName::F(6)) { return false; }
                 if name == KeyName::Escape && !self.status.is_empty() && !page.modal() && !page.ctx_open() { self.status.clear(); cx.request_redraw_all(); return true; }
                 // the import or subscription dialog first: a held Enter never presses it twice

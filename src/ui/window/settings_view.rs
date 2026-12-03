@@ -595,7 +595,7 @@ impl Shell {
 
     /// A text row's edit menu at `at`, in the window's menu (its look and shadow); a chosen item is
     /// `Pick::Edit`.
-    fn open_edit_menu(&mut self, cx: &mut Cx<'_, Msg>, items: Vec<Item<mdshared_ui::textfield::ContextAction>>, at: (f32, f32)) {
+    fn open_edit_menu(&mut self, cx: &mut Cx<'_, Msg>, items: Vec<Item<mdshared_ui::textarea::MenuAction>>, at: (f32, f32)) {
         let items: Vec<MarkedItem<Pick>> = items.into_iter().map(|i| Item {
             id: Pick::Edit(i.id), label: i.label, hint: i.hint, icon: i.icon, enabled: i.enabled, checked: i.checked, checkable: i.checkable, separator_before: i.separator_before,
         }.into()).collect();
@@ -606,7 +606,7 @@ impl Shell {
     }
 
     /// The edit menu's choice, for the text row with the keyboard.
-    pub(super) fn settings_edit(&mut self, cx: &mut Cx<'_, Msg>, action: mdshared_ui::textfield::ContextAction) {
+    pub(super) fn settings_edit(&mut self, cx: &mut Cx<'_, Msg>, action: mdshared_ui::textarea::MenuAction) {
         let Some(page) = self.settings_page.as_mut() else { return };
         let a = page.edit_action(action);
         if a != Act::None && a != Act::Unused { self.settings_act(cx, a); }

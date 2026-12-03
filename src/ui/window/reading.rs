@@ -38,7 +38,7 @@ pub enum Pick {
     /// An entry of the message body's menu (`window/body_ctx.rs`).
     Body(crate::ui::body_menu::BodyCmd),
     /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
-    Edit(mdshared_ui::textfield::ContextAction),
+    Edit(mdshared_ui::textarea::MenuAction),
     /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
     Admin(u8),
 }
@@ -51,7 +51,6 @@ pub enum Cmd {
     CopyAccount,
     CopyFolders(crate::copymsg::Place),
     CopyTo(crate::copymsg::Dest),
-    CopyLoading(u64),
     Tag,
     /// The tag flyout's "Create tag" and "Manage tags": the settings page that holds the tags.
     ManageTags,
@@ -121,7 +120,6 @@ pub struct Rx {
     pub menu_for: Vec<String>,
     pub pressed_row: Option<String>,
     pub reader_fixture: bool,
-    pub copy_anchor: (f32, f32),
     pub place: Option<Place>,
     /// The picker's row under the pointer.
     pub hover_pick: Option<usize>,
@@ -905,8 +903,7 @@ impl Shell {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
-        // Copy to account opens the accounts beside it (their folders load, and open as a menu of
-        // their own, once one is chosen)
+        // Each account opens a third level when its folders arrive.
         let copies = self.copy_rows(ids);
         let copy_row = items.len();
         if !copies.is_empty() {
@@ -915,8 +912,9 @@ impl Shell {
         let tags = self.tag_rows(ids);
         Some(items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == tag_row { tags.iter().cloned().map(MarkedNode::new).collect() }
-                else if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
-            MarkedNode::submenu(it, kids)
+                else if i == copy_row { copies.clone() } else { vec![] };
+            let node = MarkedNode::submenu(it, kids);
+            if i == tag_row { node.with_filter("Tag as…") } else { node }
         }).collect())
     }
 
@@ -971,13 +969,14 @@ impl Shell {
         let tags = self.tag_rows(&ids);
         let nodes: Vec<MarkedNode<Pick>> = items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == 1 { tags.iter().cloned().map(MarkedNode::new).collect() }
-                else if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
-            MarkedNode::submenu(it, kids)
+                else if i == copy_row { copies.clone() } else { vec![] };
+            let node = MarkedNode::submenu(it, kids);
+            if i == 1 { node.with_filter("Tag as…") } else { node }
         }).collect();
         // the menu hangs from the button, kept on screen (right-aligned at the window's edge)
         self.rx.menu_for = ids;
         let anchor = self.reader.tool_rect(Tool::More).unwrap_or(Rect::new(at.0 - 1.0, at.1 - 1.0, 1.0, 1.0));
-        self.menu = Some(WinMenu::tree_around(nodes, anchor, 220.0, cx.high_contrast()));
+        self.menu = Some(WinMenu::tree_right(nodes, anchor, 220.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
 
@@ -1010,7 +1009,8 @@ impl Shell {
         if items.len() <= 2 { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
         // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
         let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0);
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0)
+            .with_filter("Tag as…").with_filter_undo();
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
         self.menu = Some(m.into());
@@ -1059,7 +1059,9 @@ impl Shell {
     pub(super) fn tag_toggle_at(&mut self, cx: &mut Cx<'_, Msg>, n: usize) -> bool {
         let ids = self.rx.menu_for.clone();
         let Some(m) = self.menu.as_mut() else { return false };
-        let Some(act) = m.deepest_mut().items.get(n).and_then(tag_press) else { return false };
+        let level = m.deepest_mut();
+        if !level.query().is_empty() { return false; }
+        let Some(act) = level.items.get(n).and_then(tag_press) else { return false };
         self.act(cx, ids.clone(), &act);
         self.rx.menu_for = ids;
         self.sync_tag_rows();
@@ -1095,10 +1097,8 @@ impl Shell {
             }
             Cmd::Mail(a) => self.act(cx, ids, &a),
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
-            Cmd::CopyAccount => self.copy_account_menu(cx, ids),
-            Cmd::CopyFolders(place) => self.copy_folder_menu(cx, ids, place),
+            Cmd::CopyAccount | Cmd::CopyFolders(_) => {}
             Cmd::CopyTo(dest) => self.copy_messages(cx, ids, dest),
-            Cmd::CopyLoading(_) => {}
             Cmd::ManageTags => {
                 self.open_settings();
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
@@ -1184,13 +1184,26 @@ impl Shell {
         Some(PickerGeo { panel, list, rows, cancel, ok, field })
     }
 
+    fn picker_field(&self, g: &PickerGeo, scale: f32) -> mdshared_ui::textfield::FieldArea {
+        let text = Rect::new(g.field.x + 32.0, g.field.y, g.field.w - 44.0, g.field.h);
+        let hit = mdshared_ui::textfield::FieldHit { area: text, face: Face::Ui, size: self.m.text, scale };
+        mdshared_ui::textfield::FieldArea::new(g.field, hit)
+    }
+
+    pub(super) fn picker_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        let Some(g) = self.picker_geo(cx) else { return false };
+        let area = self.picker_field(&g, cx.scale());
+        let Some(p) = self.rx.picker.as_mut() else { return false };
+        p.filter_input.on_timer(cx, &mut p.filter, area, name).taken()
+    }
+
     fn draw_picker(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
         let Some(g) = self.picker_geo(cx) else { return };
-        let Some(pk) = self.rx.picker.as_ref() else { return };
+        let area = self.picker_field(&g, p.scale);
+        let Some(pk) = self.rx.picker.as_mut() else { return };
         let pal = self.col.pal;
         let m = self.m;
         let (w, h) = cx.size();
-        let _ = (w, h);
         crate::ui::elevation::mid(p, g.panel, 8.0, pal.dark);
         p.frame(g.panel, 8.0, pal.popup, pal.popup_line);
         let n = pk.ids.len();
@@ -1205,10 +1218,8 @@ impl Shell {
         p.frame(g.field, 6.0, pal.field, pal.accent);
         p.fill(Rect::new(g.field.x + 4.0, g.field.bottom() - 2.0, g.field.w - 8.0, 2.0), pal.accent);
         p.icon(icons::SEARCH, 14.0, g.field.x + 16.0, g.field.cy(), pal.muted);
-        let tx = g.field.x + 32.0;
-        if pk.filter.is_empty() { p.text(Face::Ui, m.text, tx, g.field.cy(), "Find a folder", pal.faint, g.field.w - 44.0); }
-        let fw = if pk.filter.is_empty() { 0.0 } else { p.text(Face::Ui, m.text, tx, g.field.cy(), &pk.filter, pal.text, g.field.w - 44.0) };
-        p.fill(Rect::new(tx + fw + 1.0, g.field.y + 7.0, 1.0, 14.0), pal.text);
+        let colors = mdshared_ui::textfield::FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text };
+        pk.filter.draw(p, area.text().area, Face::Ui, m.text, &colors, "Find a folder", true, crate::ui::caret::on(true, g.field));
         let clip = p.clip(g.list);
         let sel = pk.chosen().and(pk.outline.selected_index());
         for (i, r) in &g.rows {
@@ -1218,7 +1229,7 @@ impl Shell {
                 p.rbox(Rect::new(r.x + 1.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, pal.accent);
             } else if self.rx.hover_pick == Some(*i) { p.rbox(r.inset(1.0), m.radius, pal.hover); }
             let (name, icon) = pk.names.get(&row.id).cloned().unwrap_or_default();
-            let flat = !pk.filter.trim().is_empty();
+            let flat = !pk.filter.text().trim().is_empty();
             let x = r.x + 10.0 + if flat { 0.0 } else { row.depth as f32 * m.indent };
             // a folder with folders in it has its chevron (a click on it folds)
             if row.has_children && !flat { p.icon(if row.expanded { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, x + 6.0, r.cy(), pal.muted); }
@@ -1229,6 +1240,7 @@ impl Shell {
         for (r, label, kind) in [(g.cancel, "Cancel", button::Kind::Secondary), (g.ok, "Move", button::Kind::Primary)] {
             button::draw(p, &pal, r, label, kind, button::Look { hovered: r.contains(self.pointer.0, self.pointer.1), disabled: label == "Move" && sel.is_none(), ..Default::default() });
         }
+        pk.filter_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
     }
 
     // ---------------- the composer placeholder ----------------
@@ -1358,17 +1370,35 @@ impl Shell {
             cx.request_redraw_all();
             return true;
         }
-        if self.rx.picker.is_none() { return false; }
         let Some(g) = self.picker_geo(cx) else { return false };
+        let area = self.picker_field(&g, cx.scale());
+        if let Some(p) = self.rx.picker.as_mut() {
+            let field_event = match event {
+                Event::Key(k) => match k.name {
+                    Some(KeyName::Enter | KeyName::Escape | KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown) => false,
+                    Some(KeyName::Left | KeyName::Right | KeyName::Home | KeyName::End) => !p.filter.is_empty() || k.mods.shift,
+                    _ => true,
+                },
+                _ => true,
+            };
+            if p.filter_input.menu_open() || field_event {
+                let out = p.filter_input.on_event(cx, &mut p.filter, area, true, event);
+                if out == FieldOutcome::Edited { p.refilter(); }
+                if out.taken() { return true; }
+            }
+            if let Event::PointerMove { x, y } = *event {
+                cx.set_cursor(if g.field.contains(x, y) { Cursor::Text } else { Cursor::Default });
+            }
+        }
         match event {
             Event::PointerMove { x, y } => {
                 self.rx.hover_pick = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)).map(|(i, _)| *i);
             }
-            Event::Press { x, y, clicks, .. } => {
+            Event::Press { x, y, clicks, button: Button::Left } => {
                 if !g.panel.contains(*x, *y) || g.cancel.contains(*x, *y) { self.rx.picker = None; }
                 else if g.ok.contains(*x, *y) { self.picker_move(cx); }
                 else if let Some((i, r)) = g.rows.iter().find(|(_, r)| r.contains(*x, *y) && g.list.contains(*x, *y)) {
-                    let id = self.rx.picker.as_ref().and_then(|p| p.outline.visible().get(*i).map(|r| (r.id.clone(), r.has_children, r.depth, p.filter.trim().is_empty())));
+                    let id = self.rx.picker.as_ref().and_then(|p| p.outline.visible().get(*i).map(|r| (r.id.clone(), r.has_children, r.depth, p.filter.text().trim().is_empty())));
                     if let (Some(p), Some((id, kids, depth, tree))) = (self.rx.picker.as_mut(), id) {
                         let chev = r.x + 10.0 + depth as f32 * self.m.indent;
                         if kids && tree && *x < chev + 14.0 { p.outline.toggle(&id); } else { p.outline.select(&id); }
@@ -1384,11 +1414,7 @@ impl Shell {
             }
             Event::Key(k) => match &k.name {
                 Some(KeyName::Escape) => self.rx.picker = None,
-                Some(KeyName::Enter) => self.picker_move(cx),
-                Some(KeyName::Backspace) => { if let Some(p) = self.rx.picker.as_mut() { p.filter.pop(); p.refilter(); } }
-                Some(KeyName::Char(_) | KeyName::Space) if !k.mods.ctrl && k.text.as_deref().is_some_and(|t| !t.chars().any(char::is_control)) => {
-                    if let (Some(p), Some(t)) = (self.rx.picker.as_mut(), k.text.as_deref()) { p.filter.push_str(t); p.refilter(); }
-                }
+                Some(KeyName::Enter) if !k.repeat => self.picker_move(cx),
                 Some(n) => {
                     let key = match n {
                         KeyName::Up => outline::Key::Up, KeyName::Down => outline::Key::Down, KeyName::Home => outline::Key::Home, KeyName::End => outline::Key::End,
@@ -1407,7 +1433,7 @@ impl Shell {
                 }
                 None => {}
             },
-            Event::Release { .. } | Event::Text(_) => {}
+            Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Preedit(_) => {}
             _ => return false,
         }
         cx.request_redraw_all();

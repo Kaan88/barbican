@@ -1528,9 +1528,8 @@ mod ghost_pixels {
 
     /// The body as the composer draws it (`typed`, caret at its end) and the ghost `ghost` after
     /// it, or (`Reference`) the body holding `typed` + `ghost` with the ghost's part in the ghost's
-    /// ink. `merged`: the body drawn as the composer draws it since v29-caret (`caret::draw_area_lined`,
-    /// a caret as tall as the text), else with the toolkit's own whole-line caret.
-    pub(super) fn render(scale: f32, bg: Rgb, ink: Rgb, gink: Rgb, typed: &str, ghost: &str, how: How, merged: bool) -> mdshared_text::Bitmap {
+    /// ink.
+    pub(super) fn render(scale: f32, bg: Rgb, ink: Rgb, gink: Rgb, typed: &str, ghost: &str, how: How) -> mdshared_text::Bitmap {
         let mut bmp = mdshared_text::Bitmap::new((W * scale).ceil() as u32, (H * scale).ceil() as u32);
         bmp.clear(bg);
         let mut gfx = Gfx::new();
@@ -1555,19 +1554,14 @@ mod ghost_pixels {
             } else {
                 let mut ta = TextArea::with_text(typed).line_height(BODY_LINE);
                 ta.set_caret(typed.len());
-                let cr = if merged {
-                    crate::ui::caret::draw_area_lined(&mut p, &mut ta, area, &colors(ink, gink), true, false).expect("a caret").0
-                } else {
-                    // the line the toolkit's caret stands in (since K-caret it is 1.25em, centred)
-                    let c = ta.draw(&mut p, area, &colors(ink, gink), true, false).expect("a caret");
-                    crate::ui::caret::area_line(&ta, c, SIZE)
-                };
+                let caret = ta.draw(&mut p, area, &colors(ink, gink), true, false).expect("a caret");
+                let line = ta.caret_line_box(p.gfx, area).expect("a caret line");
                 match how {
                     How::New => {
                         let prefix = &typed[typed.rfind('\n').map_or(0, |i| i + 1)..];
-                        draw_ghost(&mut p, inner, SIZE, cr, prefix, ghost, &colors(ink, gink));
+                        draw_ghost(&mut p, inner, SIZE, line, caret.x, prefix, ghost, &colors(ink, gink));
                     }
-                    _ => old_ghost(&mut p, inner, cr, ghost, gink),
+                    _ => old_ghost(&mut p, inner, Rect::new(caret.x, line.y, caret.w, line.h), ghost, gink),
                 }
             }
         }
@@ -1602,15 +1596,13 @@ mod ghost_pixels {
     fn the_ghost_is_drawn_where_its_text_goes() {
         let (bg, ink) = ([251, 251, 251], [27, 27, 27]);
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            for merged in [false, true] {
-                for (typed, ghost) in CASES {
-                    // one ink for both, so taking the suggestion changes nothing on screen
-                    let want = render(scale, bg, ink, ink, typed, ghost, How::Reference, false);
-                    let got = render(scale, bg, ink, ink, typed, ghost, How::New, merged);
-                    let alone = render(scale, bg, ink, ink, typed, "", How::New, merged);
-                    let n = differing(&want, &got, &alone, bg);
-                    assert_eq!(n, 0, "{n} pixels differ at {scale}x, v29-caret drawing {merged}, {typed:?} + {ghost:?}");
-                }
+            for (typed, ghost) in CASES {
+                // one ink for both, so taking the suggestion changes nothing on screen
+                let want = render(scale, bg, ink, ink, typed, ghost, How::Reference);
+                let got = render(scale, bg, ink, ink, typed, ghost, How::New);
+                let alone = render(scale, bg, ink, ink, typed, "", How::New);
+                let n = differing(&want, &got, &alone, bg);
+                assert_eq!(n, 0, "{n} pixels differ at {scale}x, {typed:?} + {ghost:?}");
             }
         }
     }
@@ -1619,9 +1611,9 @@ mod ghost_pixels {
     fn the_old_placement_was_off() {
         // what the owner saw: the previous drawing differs from the accepted text at 100%
         let (bg, ink) = ([251, 251, 251], [27, 27, 27]);
-        let want = render(1.0, bg, ink, ink, "H", "i Nimrod,", How::Reference, false);
-        let old = render(1.0, bg, ink, ink, "H", "i Nimrod,", How::Old, false);
-        let alone = render(1.0, bg, ink, ink, "H", "", How::New, false);
+        let want = render(1.0, bg, ink, ink, "H", "i Nimrod,", How::Reference);
+        let old = render(1.0, bg, ink, ink, "H", "i Nimrod,", How::Old);
+        let alone = render(1.0, bg, ink, ink, "H", "", How::New);
         assert!(differing(&want, &old, &alone, bg) > 0);
     }
 
@@ -1636,10 +1628,10 @@ mod ghost_pixels {
             for scale in [1.0f32, 1.25, 1.5] {
                 for (k, (typed, ghost)) in CASES.iter().enumerate() {
                     for (name, how) in [("accepted", How::Reference), ("before", How::Old), ("after", How::New)] {
-                        let b = render(scale, bg, ink, gink, typed, ghost, how, false);
+                        let b = render(scale, bg, ink, gink, typed, ghost, how);
                         b.write_png(&dir.join(format!("{theme}-{}-{k}-{name}.png", (scale * 100.0) as u32))).unwrap();
                         // one ink: what the equality test compares
-                        let b = render(scale, bg, ink, ink, typed, ghost, how, false);
+                        let b = render(scale, bg, ink, ink, typed, ghost, how);
                         b.write_png(&dir.join(format!("{theme}-{}-{k}-{name}-same.png", (scale * 100.0) as u32))).unwrap();
                     }
                 }

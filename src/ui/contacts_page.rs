@@ -22,7 +22,8 @@ use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::link;
+use mdshared_ui::controls::icon_button::IconButton;
+use mdshared_ui::propgrid::{self, PropGrid};
 use mdshared_ui::pane;
 use mdshared_ui::picture::Picture;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
@@ -44,7 +45,6 @@ pub const MERGE: &str = "M3 3.5l5 5v5M13 3.5l-5 5";
 pub const GLOBE: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM2 8h12M8 2c2 1.8 2.8 3.8 2.8 6S10 12.2 8 14c-2-1.8-2.8-3.8-2.8-6S6 3.8 8 2z";
 pub const CAKE: &str = "M3 13.5h10v-4H3zM3 9.5c1.3 0 1.3-1.2 2.6-1.2s1.3 1.2 2.7 1.2 1.3-1.2 2.6-1.2 1.3 1.2 2.1 1.2M8 8V5M8 2.8v.7";
 pub const PIN: &str = "M8 14s4.5-4 4.5-7.5a4.5 4.5 0 1 0-9 0C3.5 10 8 14 8 14zM6.5 6.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z";
-pub const COPY: &str = "M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1zM3 10.5v-7a1 1 0 0 1 1-1h7";
 
 /// A name as the avatar letters (the first letters of the first two words).
 pub fn initials_of(name: &str) -> String {
@@ -1190,10 +1190,11 @@ impl Page {
             for (k, (subject, when)) in rows.iter().enumerate() {
                 let ry = r.y + CARD_HEAD + k as f32 * 36.0;
                 p.fill(Rect::new(r.x, ry, r.w, 1.0), pal.line);
-                p.icon(icons::MAIL, 14.0, r.x + 21.0, ry + 18.0, pal.muted);
-                let ww = p.measure(Face::Ui, small, when);
-                p.text(Face::Ui, text, r.x + 38.0, ry + 18.0, subject, pal.text, r.w - 38.0 - ww - 28.0);
-                p.text_right(Face::Ui, small, r.right() - 14.0, ry + 18.0, when, pal.muted);
+                let mut grid = PropGrid::new().with_columns(18.0, 6.0).with_overflow(propgrid::Overflow::Ellipsis);
+                let row = grid.row("", subject);
+                let grid = grid.with_lead_icon(row, icons::MAIL).with_note(row, when);
+                let layout = propgrid::measure(p, &pal, &grid, r.x + 14.0, ry + 9.0, r.w - 28.0);
+                propgrid::draw(p, &pal, &grid, &layout, false);
             }
             y += h + 12.0;
         }
@@ -1225,35 +1226,40 @@ impl Page {
             let l = &d.lines[i];
             let rr = Rect::new(box_.x, y, box_.w, hs[k]);
             p.fill(Rect::new(rr.x, rr.y, rr.w, 1.0), pal.line);
-            let icon = match l.section.as_str() { "DATES" => Some(CAKE), "WEB" => Some(GLOBE), "ADDRESS" => None, _ => None };
-            let mut tx = rr.x + 14.0;
-            let ink = if l.tint == "rose" { pal.accent } else { pal.text };
-            if let Some(ic) = icon { p.icon(ic, 14.0, tx + 7.0, rr.y + 17.0, pal.muted); tx += 22.0; }
-            else {
-                p.text(Face::Ui, small, tx, rr.y + 17.0, &l.label, pal.muted, label_w + 10.0);
-                tx += label_w + 14.0;
+            let mut palette = pal;
+            if l.tint == "rose" { palette.text = pal.accent; }
+            let icon = match l.section.as_str() { "DATES" => Some(CAKE), "WEB" => Some(GLOBE), _ => None };
+            let lead_w = if icon.is_some() { 18.0 } else { label_w };
+            let clickable = matches!(l.act.as_str(), "mail" | "url");
+            let mut grid = PropGrid::new().with_columns(lead_w, if icon.is_some() { 4.0 } else { 14.0 });
+            if l.value.lines().count() <= 1 || clickable { grid = grid.with_overflow(propgrid::Overflow::Ellipsis); }
+            let label = if icon.is_some() { "" } else { &l.label };
+            let entry = if clickable { grid.link_row(label, &l.value) } else { grid.row(label, &l.value) };
+            if let Some(icon) = icon { grid.set_lead_icon(entry, Some(icon)); }
+            if l.section == "DATES" { grid.set_note(entry, &l.label); }
+            if matches!(l.act.as_str(), "mail" | "tel") {
+                grid.set_button(entry, Some(IconButton::new(mdshared_ui::glyph::COPY, "Copy")));
             }
-            let clickable = l.act == "mail" || l.act == "url";
-            let copy = matches!(l.act.as_str(), "mail" | "tel");
-            let vw = rr.right() - tx - if copy { 38.0 } else { 14.0 };
-            if clickable {
-                // an address or a site: the toolkit's link (the accent, underlined under the
-                // pointer, deeper while pressed: the mockups' `.link`), one line
-                let look = link::Look { hovered: self.hover == Some(Hit::WriteLine(i)), pressed: self.pressed == Some(Hit::WriteLine(i)), ..Default::default() };
-                link::draw_link(p, &pal, Rect::new(tx, rr.y + 17.0 - link::LINK_H / 2.0, vw.max(0.0), link::LINK_H), l.value.lines().next().unwrap_or(""), look);
-            } else {
-                for (j, line) in l.value.lines().enumerate() {
-                    p.text(Face::Ui, m.text, tx, rr.y + 17.0 + j as f32 * LINE_H, line, ink, vw);
+            let line_h = propgrid::line_height(p);
+            let layout = propgrid::measure(p, &palette, &grid, rr.x + 14.0, rr.y + 17.0 - line_h / 2.0, rr.w - 28.0);
+            let parts = grid.parts(&layout, entry);
+            if let Some(place) = layout.place(entry).filter(|_| clickable) {
+                self.hits.push((Hit::WriteLine(i), place.value));
+                if self.hover == Some(Hit::WriteLine(i)) { grid.hover(&layout, place.value.cx(), place.value.cy()); }
+                if self.pressed == Some(Hit::WriteLine(i)) {
+                    grid.press(&layout, &[], place.value.cx(), place.value.cy(), Mods::default(), 1);
                 }
             }
-            if l.section == "DATES" && !l.label.is_empty() { p.text_right(Face::Ui, small, rr.right() - 14.0, rr.y + 17.0, &l.label, pal.muted); }
-            if clickable { self.hits.push((Hit::WriteLine(i), Rect::new(tx, rr.y + 4.0, vw, 26.0))); }
-            if copy {
-                let cb = Rect::new(rr.right() - 34.0, rr.y + 4.0, 26.0, 26.0);
-                if self.hover == Some(Hit::CopyLine(i)) { p.rbox(cb, 5.0, pal.hover); }
-                p.icon(COPY, 12.0, cb.cx(), cb.cy(), pal.muted);
-                self.hits.push((Hit::CopyLine(i), cb));
+            if let Some(button) = parts.button {
+                self.hits.push((Hit::CopyLine(i), button));
+                if self.hover == Some(Hit::CopyLine(i)) { grid.hover(&layout, button.cx(), button.cy()); }
+                if self.pressed == Some(Hit::CopyLine(i)) {
+                    grid.press(&layout, &[], button.cx(), button.cy(), Mods::default(), 1);
+                }
             }
+            let clip = p.clip(rr);
+            propgrid::draw(p, &palette, &grid, &layout, false);
+            p.restore(clip);
             y += hs[k];
         }
         total
