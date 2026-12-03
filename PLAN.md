@@ -1754,3 +1754,66 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - Ctrl+Z skips a refused undo only while it is still refused: once its login is back it is the next one again, so nothing is undone out of order.
 - Background (automation) windows: the reader's F6 no longer moves native focus, and the window gets `WS_EX_NOACTIVATE` at start, so neither a click nor WebView2's own focus move can activate it.
 - v32-bodyfix follow-ups: the reader's page counts as the open message only for the row it was shown for (`Rx::shown_row`, compared exactly; the server id only when none was kept), so a body-menu action under Select all can't reach the other account's message with the same id; the shell document takes a trusted keyboard `contextmenu` (the Menu key after F6 into the page) and opens the open message's menu, while a right-click there (a Copy code button) opens nothing; the undo guard test reads whole statements with comments and strings blanked, accepts `with_undo()`/`set_undo(true)` only in the statement that makes the field (or `set_undo(true)` on the bound name in the very next statement), and also catches `FramedField::default()`; outside automation mode every `WEBVIEW2_*` variable is dropped at start before any WebView2 exists, so the environment can't open a remote debugging port or swap the browser (`tools/cdp_bodymenu.py` runs in automation mode and keeps working).
+
+## v32-files — Files depth (2026-12-03)
+
+- G-013 previews supported raster images and text in Files. HTML and EML use the locked reader shell
+  with scripts disabled. Imported EML uses the global remote-content policy without trusting a From
+  header from a file. The reader's global policy also governs remote resources in standalone HTML.
+  Windows PDF preview serves one capped file from
+  memory to WebView2 and falls back to Download if the runtime cannot display it.
+- G-015 adds on-screen thumbnail loading for list, grid and image preview. Selection is keyed by
+  file ID and supports Ctrl, Shift and keyboard range selection. Sort and search work in both views.
+  Bulk move, ZIP and delete are available from the selection menu. Trash moves offer Undo and
+  permanent deletion requires confirmation. G-102 reuses the mail drag model for Files row and
+  sidebar folder targets.
+- G-016 adds Replace, Keep both, Skip and apply to all. Replace preserves the node and its shares
+  and checks the file and server state before updating. G-017 adds selection and folder ZIPs.
+  G-018 creates empty text files. G-019 applies the download filename settings to Files and ZIPs.
+  After export continues to apply to mail and mailbox exports.
+- Owner decisions: initial keyboard focus is Keep both on a conflict and Cancel on a delete.
+  In-app raster decoding covers PNG, JPEG, WebP, GIF, BMP and ICO. SVG and AVIF keep their external
+  open behavior. Windows WebView2 provides PDF rendering. Public file links, file links in mail,
+  Files sync and WOPI are cut.
+- Loopback FileNode workers verified on alice and bob for empty text, all conflict choices, blob
+  replacement, moves, ZIP, Trash and restore, and HTML and EML payloads. Fixtures were removed.
+  Background UI checks exercised range selection, ZIP, both drag targets, delete and Undo,
+  upload conflict choices and preview for raster images, text, PDF, HTML and EML.
+
+### v32-files review of 847d98c
+
+- Files reuses one hidden WebView2. The native child shows without activation, and PDF navigation
+  starts after the host places it. Closing, switching or parking it returns focus when Files owns
+  the keyboard. Left and Right move between previews. Links use the reader's click-time policy,
+  and automation records external-open requests. Toasts draw above the preview.
+- The Files Trash toast and its Undo action expire together at 15 seconds. A retired Undo click is
+  consumed. Delete counts successful moves and purges, skipped items and failures separately. Stale
+  selection hits are ignored. ZIP shows byte progress and can be cancelled before the archive is
+  saved. A failed thumbnail fetch can retry, and preview size errors identify the file type.
+- Text lays out a capped prefix and repaints the visible lines. Image dimensions and decoder
+  allocations are bounded, including for PNG images embedded in ICO. EML parsing runs on a worker.
+  Closing the native picker with Enter requires a release before Enter can answer a conflict.
+  Files loads and preview callbacks from the previous account are discarded after a switch.
+- Merged main at 946c23c with toolkit 0ac7189. The new Files name fields use the toolkit's typing
+  undo. The background monitor saw zero window or keyboard focus changes to mdmail on both builds.
+  All 50 probes passed for the eight Files mockshots. Alice and Bob fixtures were removed after
+  loopback checks, including the 40 MiB EML and Trash Undo to several folders. Native input into the
+  PDF viewer and native file picker remain unverified under the background-only test rule.
+
+### v32-files2 recheck of 7b22300
+
+- Files result and Undo toasts reserve a strip below the PDF and HTML WebView. The toast close
+  button and Undo take input before the preview. An overlapping popup parks the child and can use
+  WebView2 CapturePreview if the host grab is unavailable. Timed toasts still expire, and toasts
+  set to stay until closed can be dismissed from an open preview.
+- Only the Undo expiry timer retires its hit area. The retired area lasts at most one second and
+  any pointer movement clears it. The WebView only accepts top-level `about:blank` when empty.
+  Truncated EML bodies show the download notice in the WebView and the plain-text fallback.
+- Files ZIP jobs track their own `.mdmail-zip.part` files. Cancel removes the part as the worker
+  stops, and normal exit or an account reset removes it through the same job. Existing sibling
+  files are preserved. A forced process termination can still leave a partial ZIP.
+- Background demo verified timed and persistent PDF download toasts, popup parking, Back history
+  between HTML and PDF, the EML truncation notice, Undo and the post-expiry pointer move, and
+  cancellation and normal exit during an 80 MiB ZIP. No foreground or focus hits in 2,845 samples.
+  Full test results were 1,977 main tests and one integration test passed. The release build had
+  zero warnings and all 50 probes passed across eight light and dark Files mockshots.
