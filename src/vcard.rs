@@ -764,7 +764,10 @@ fn one(c: &Value) -> String {
         for (uri, rel) in r {
             let mut p = vec![];
             if !has_scheme(uri) { p.push("VALUE=text".to_string()); }
-            if let Some(t) = rel["relation"].as_object().and_then(|o| o.iter().find(|(_, v)| **v == true).map(|(k, _)| k.clone())) { p.push(format!("TYPE={t}")); }
+            let types: Vec<_> = rel["relation"].as_object().into_iter().flatten()
+                .filter(|(k, v)| **v == true && !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                .map(|(k, _)| k.as_str()).collect();
+            if !types.is_empty() { p.push(format!("TYPE={}", types.join(","))); }
             l.push(format!("RELATED{}:{}", params_str(&p), if has_scheme(uri) { uri.clone() } else { encode_value(uri) }));
         }
     }
@@ -826,6 +829,15 @@ pub fn detect_duplicates(existing: &[Value], incoming: &[Value]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn export_related_keeps_every_enabled_type() {
+        let out = super::generate(&[serde_json::json!({
+            "name":{"full":"Person"},
+            "relatedTo":{"Example":{"relation":{"parent":true,"friend":true,"colleague":false}}}
+        })]);
+        assert!(out.contains("RELATED;VALUE=text;TYPE=parent,friend:Example\r\n"), "{out}");
+    }
+
     use super::*;
 
     #[test]

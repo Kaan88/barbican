@@ -2402,3 +2402,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The related-person editor filters writable books and rechecks the chosen book before saving. Recovering a missing UUID keeps that UID. Edits patch only changed relation entries and retain untouched relation types and name metadata.
 - Full Windows tests passed 2,211 unit tests and both integration tests, with 39 ignored. The deeply nested quotes timing test passed. Local Stalwart exposed no shared address book, so the live check used separate Alice and Bob logins. Bob-only mail stayed out of Alice's contact activity. The test confirmed both delivered messages, event revalidation, UID recovery and preservation of the untouched relation and name. Cleanup restored the same fixture IDs and counts as the first round.
 - The release build emitted zero warnings. All 26 probes passed across eight background light and dark mockshots. Review images and interaction captures are in `../review/img/v33-contacts/round-2/`.
+
+### v33-contacts second review round
+
+- Activity checks current account grants before showing cached results. Mail and calendar pushes invalidate the named accounts. Results expire 45 seconds after fetch, and a changed or deleted card drops its previous activity and requests. Calendar refreshes restore keyboard focus by occurrence ID or hold it on the section heading.
+- A revalidated shared occurrence can open while the rest of Calendar loads or when the primary load fails. Sender photos are indexed by source account and email address.
+- The contact editor patches only changed JSContact properties and entries. Export writes all enabled RELATED types. Preserving unknown properties in vCard import remains a separate follow-up.
+- Windows tests passed 2,219 unit tests and both integration tests, with 39 ignored. On loopback Stalwart, Alice's mail push invalidated the loaded timeline, a RELATED-only edit evicted the contact's pending activity, and saving preserved a concurrent phone change and every phone feature. Alice and Bob's fixture IDs and counts matched their starting snapshots after cleanup.
+- The release build emitted zero warnings. All 56 probes passed across 12 background light and dark mockshots. Review images are in `../review/img/v33-contacts/round-3/`.

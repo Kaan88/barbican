@@ -61,7 +61,7 @@ pub enum Hit {
     NewContact, SideRow(usize), SideHead(usize), SidePlus(usize),
     Search, SearchClear, SortBtn, MoreBtn, ListRow(usize),
     Email, Edit, More, Star, CopyLine(usize), WriteLine(usize),
-    MailPages, MailPrevious, MailNext, MailRetry, EventRetry, ActivityMail(usize), ActivityEvent(usize),
+    MailPages, MailPrevious, MailNext, MailRetry, EventRetry, MailHeading, EventHeading, ActivityMail(usize), ActivityEvent(usize),
     Related(usize), CreateRelated(usize),
     GroupEmail, GroupRename, GroupMore, GroupRemove(usize), GroupAdd, Suggest(usize),
     DupMerge(usize), DupMergeAll,
@@ -213,7 +213,8 @@ pub struct Page {
     photos: std::collections::HashMap<String, Option<Picture>>,
     want_photo: Option<(String, Value)>,
     activity: Option<activity::Activity>,
-    activity_cache: Vec<(std::time::Instant, activity::Activity)>,
+    activity_cache: Vec<activity::Activity>,
+    activity_event_focus: Option<String>,
     reveal_activity_focus: bool,
     favs: std::collections::HashSet<String>,
     dupes: Vec<Vec<Value>>,
@@ -247,7 +248,7 @@ impl Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, ctx: None, group: None, mode: Mode::View, kb: Kb::List,
             search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
-            note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, activity: None, activity_cache: vec![], reveal_activity_focus: false, favs: Default::default(), dupes: vec![], folded: Default::default(),
+            note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, activity: None, activity_cache: vec![], activity_event_focus: None, reveal_activity_focus: false, favs: Default::default(), dupes: vec![], folded: Default::default(),
             hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
@@ -633,7 +634,7 @@ impl Page {
             }
             Some(Hit::EdInput(n)) => { if let Mode::Edit(ed) = &mut self.mode { ed.kb = editor::Kb::Input(n); } Act::Redraw }
             Some(hit) => {
-                if activity::detail_action(hit) { self.kb = Kb::Detail(hit); }
+                if activity::detail_action(hit) { self.focus_activity(hit); }
                 Act::Redraw
             }
             None => Act::None,

@@ -83,6 +83,7 @@ fn live_contact_activity_opens_bobs_messages() {
         "@type":"Card","version":"1.0","uid":crate::contacts_x::new_uid(),"addressBookIds":{&book:true},
         "name":{"@type":"Name","full":format!("{tag} contact"),"sortAs":{"surname":"Fixture"}},
         "emails":{"e":{"@type":"EmailAddress","address":"bob@barbican.test"}},
+        "phones":{"p":{"@type":"Phone","number":"+1 555 0100","features":{"voice":true,"mobile":true}}},
         "relatedTo":{
             &missing_uid:{"@type":"Relation","relation":{"friend":true,"colleague":true}},
             &other_key:{"@type":"Relation","relation":{"parent":true,"kin":true}}
@@ -99,8 +100,12 @@ fn live_contact_activity_opens_bobs_messages() {
     cleanup.extra.push(cleanup_card(source_id.to_owned()));
     let source = alice.get_all("ContactCard/get", &alice_contacts, &[json!(source_id)], None).unwrap().remove(0);
     assert_eq!(source["name"]["sortAs"], json!({"surname":"Fixture"}));
-    contacts::install(fetched.books.clone(), fetched.cards.clone());
-    let scoped_source = contacts::fetch(&alice).unwrap().unwrap().cards.into_iter().find(|c| c["id"] == source_id).unwrap();
+    let loaded_source = contacts::fetch(&alice).unwrap().unwrap();
+    contacts::install(loaded_source.books, loaded_source.cards);
+    let scoped_source = contacts::card(source_id).unwrap();
+    let mut edited = Page::new();
+    edited.select(source_id);
+    let (stale, _) = edited.mail_wanted().expect("request for the contact before its edit");
     let mut editor = crate::ui::contacts_page::editor::Editor::for_related(&scoped_source, Some(&book), &missing_uid)
         .expect("create contact for missing UUID");
     editor.prefill(&format!("{tag} recovered"), "");
@@ -115,6 +120,7 @@ fn live_contact_activity_opens_bobs_messages() {
     expected_types.remove(crate::contacts_x::RELATIONS[field.kind as usize].0);
     expected_types.insert("sibling".into(), json!(true));
     field.kind = crate::contacts_x::RELATIONS.iter().position(|(key, _)| *key == "sibling").unwrap() as i32;
+    contacts::patch_card(&alice, source_id, json!({"phones/p/number":"+1 555 0101"})).expect("change another field on the server");
     crate::contacts_x::save_contact(&alice, Some(&scoped_source), &form, &fields, &crate::contacts_x::PhotoEdit::Unchanged, None)
         .expect("edit a different relationship");
     let cards = contacts::fetch(&alice).unwrap().unwrap().cards;
@@ -122,7 +128,13 @@ fn live_contact_activity_opens_bobs_messages() {
     assert_eq!(saved["name"], source["name"]);
     assert_eq!(saved["relatedTo"][&missing_uid], source["relatedTo"][&missing_uid]);
     assert_eq!(saved["relatedTo"][&other_key]["relation"], Value::Object(expected_types));
+    assert_eq!(saved["phones"]["p"]["features"], source["phones"]["p"]["features"]);
+    assert_eq!(saved["phones"]["p"]["number"], "+1 555 0101");
     assert_eq!(activity::related_people(saved, &missing_uid, &cards)[0].id, new_id);
+    contacts::install(fetched.books.clone(), cards);
+    edited.refresh();
+    assert!(!stale.current(), "an edit must evict activity even when addresses are unchanged");
+    assert!(edited.mail_wanted().is_some());
     contacts::install(fetched.books, fetched.cards);
     let id = contacts::cards().into_iter().find(|c| contacts::display_name(c) == "Bob Test")
         .expect("Alice's existing Bob contact")["id"].as_str().unwrap().to_owned();
@@ -131,6 +143,9 @@ fn live_contact_activity_opens_bobs_messages() {
     let (request, cursor) = page.mail_wanted().expect("Bob's email activity request");
     assert_eq!(request.key.account, alice.account_for(contacts::CAP));
     assert!(request.key.addrs.contains("bob@barbican.test"));
+    let initial = activity::mail_page(&alice, &request.key.account, &request.key.addrs, cursor, || true).unwrap();
+    page.mail_loaded(&request, Ok(initial));
+    assert!(page.mail_wanted().is_none());
     let account = alice.account_for(crate::calendar::CAL);
     let calendars = alice.call(json!([["Calendar/set", {"accountId":account,"create":{"activity":{"name":tag}}}, "create"]])).unwrap();
     let calendar = calendars[0][1]["created"]["activity"]["id"].as_str().expect("create activity calendar");
@@ -169,10 +184,27 @@ fn live_contact_activity_opens_bobs_messages() {
     assert_eq!(fresh.id, event);
     page.events_loaded(&event_request, Ok(upcoming));
 
+    let (send, pushes) = std::sync::mpsc::channel();
+    let listener = alice.scoped(&alice.account);
+    let worker = std::thread::spawn(move || listener.watch(&["Email"], &mut |event| {
+        match event {
+            jmap::PushEvent::Open => send.send(None).is_ok(),
+            jmap::PushEvent::State(v) => {
+                let push = crate::livesync::activity_push_accounts(&v);
+                if push.mail.contains(&listener.account) { let _ = send.send(Some(push)); false } else { true }
+            }
+            _ => true,
+        }
+    }));
+    assert!(pushes.recv_timeout(std::time::Duration::from_secs(10)).expect("start Alice's mail push stream").is_none());
     let subjects = [format!("{tag} first"), format!("{tag} second")];
     let private = format!("{tag} Bob-only");
     bob.send("bob@barbican.test", &private, &private, None).expect("send Bob's private fixture to Bob");
     for subject in &subjects { bob.send("alice@barbican.test", subject, subject, None).expect("send from Bob to Alice"); }
+    let push = pushes.recv_timeout(std::time::Duration::from_secs(15)).expect("Alice's mail push").expect("mail account from push");
+    worker.join().unwrap().unwrap();
+    page.activity_push(Some(&push));
+    let (request, cursor) = page.mail_wanted().expect("mail push invalidates the held timeline");
     let start = std::time::Instant::now();
     let loaded = loop {
         let result = activity::mail_page(&alice, &request.key.account, &request.key.addrs, cursor.clone(), || true).expect("query Bob's contact activity");

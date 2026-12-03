@@ -54,7 +54,9 @@ pub fn create_book(c: &Client, account: &str, selected: Option<&str>) -> Result<
 #[derive(Default)]
 struct State {
     cards: Vec<Value>,
-    photos: HashMap<String, crate::avatars::ContactPhoto>,
+    photos: HashMap<(String, String), crate::avatars::ContactPhoto>,
+    revisions: HashMap<String, u64>,
+    next_revision: u64,
     groups: Vec<Value>,
     books: Vec<Value>,
     query: String,
@@ -114,10 +116,12 @@ pub fn current_filter() -> String { ST.with(|s| s.borrow().filter.clone()) }
 pub fn client() -> Option<Arc<Client>> { CLIENT.with(|c| c.borrow().clone()) }
 pub fn set_client(c: Option<Arc<Client>>) { CLIENT.with(|x| *x.borrow_mut() = c); }
 
-pub fn sender_photo(email: &str) -> Option<crate::avatars::ContactPhoto> {
-    let key = crate::trust::sender_key(email);
+pub fn sender_photo(account: &str, email: &str) -> Option<crate::avatars::ContactPhoto> {
+    let key = (account.to_owned(), crate::trust::sender_key(email));
     ST.with(|s| s.borrow().photos.get(&key).cloned())
 }
+
+pub fn card_revision(id: &str) -> Option<u64> { ST.with(|s| s.borrow().revisions.get(id).copied()) }
 
 /// The cards the list shows (filter and search applied).
 pub fn shown_cards() -> Vec<Value> {
@@ -216,10 +220,26 @@ pub fn install(books: Vec<Value>, mut cards: Vec<Value>) {
         if !account.is_empty() { media["_acc"] = json!(account); }
         let photo = crate::avatars::ContactPhoto::new(&scope, &media);
         for email in all(card, "emails", "address") {
-            photos.entry(crate::trust::sender_key(&email)).or_insert_with(|| photo.clone());
+            photos.entry((account.to_owned(), crate::trust::sender_key(&email))).or_insert_with(|| photo.clone());
         }
     }
-    ST.with(|s| { let mut s = s.borrow_mut(); s.books = books; s.cards = cards; s.groups = groups; s.photos = photos; });
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.next_revision = s.next_revision.wrapping_add(1);
+        let previous: HashMap<_, _> = s.cards.iter().filter_map(|c| Some((c["id"].as_str()?, c))).collect();
+        let revisions = cards.iter().filter_map(|card| {
+            let id = card["id"].as_str()?;
+            let revision = if previous.get(id) == Some(&card) {
+                s.revisions.get(id).copied().unwrap_or(s.next_revision)
+            } else { s.next_revision };
+            Some((id.to_owned(), revision))
+        }).collect();
+        s.revisions = revisions;
+        s.books = books;
+        s.cards = cards;
+        s.groups = groups;
+        s.photos = photos;
+    });
 }
 
 /// Apply AddressBook and ContactCard deltas to the books and to every card (groups included).

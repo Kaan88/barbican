@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Contact activity refreshes on mail changes and clears cached results when access is revoked or a contact changes. Related-person edits preserve untouched fields, and vCard export includes every relationship type.
+
 - Contact activity follows the account that owns the address book. Paging keeps keyboard focus and drops stale replies, calendar links check the latest occurrence, and recovering a missing related contact keeps its UUID.
 
 - Contact details show paged mail and upcoming events you can open directly. Related people link to contacts in the same address book, with a chooser for duplicate names and a Create contact action for missing people.

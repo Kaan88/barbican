@@ -12,10 +12,18 @@ const HEADERS: [&str; 4] = ["from", "to", "cc", "bcc"];
 pub const MAIL: &str = "urn:ietf:params:jmap:mail";
 
 fn available(client: &Client, cap: &str, account: &str) -> bool {
-    if account.is_empty() || !client.has(cap) { return false; }
-    let session = client.session_snapshot();
+    !client.is_rejected() && client.has(cap) && account_supports(&client.session_snapshot(), cap, account)
+}
+
+/// Account-level grants in the latest session, including a capability's legacy primary mapping
+/// when there is no account capability object. An explicit account list is authoritative.
+pub fn account_supports(session: &Value, cap: &str, account: &str) -> bool {
+    if account.is_empty() { return false; }
+    if let Some(accounts) = session["accounts"].as_object() {
+        let Some(record) = accounts.get(account) else { return false };
+        if let Some(caps) = record["accountCapabilities"].as_object() { return caps.contains_key(cap); }
+    }
     session["primaryAccounts"][cap] == account
-        || session["accounts"][account]["accountCapabilities"].get(cap).is_some()
 }
 
 pub fn addresses(addrs: &[String]) -> BTreeSet<String> {

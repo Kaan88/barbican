@@ -173,7 +173,10 @@ impl Shell {
     /// A change went through (or failed): the status, then the contacts read again (the demo's are
     /// already changed).
     fn contacts_done(&mut self, cx: &mut Cx<'_, Msg>, said: String, select: Option<String>) {
-        if let Some(p) = self.contacts.page.as_mut() { p.busy = None; }
+        if let Some(p) = self.contacts.page.as_mut() {
+            p.busy = None;
+            if let Some(id) = &select { p.evict_activity_for(id); }
+        }
         self.status = said;
         if matches!(self.session, Session::Live { .. }) { self.contacts_load(true); } else { self.contacts_refresh(); }
         if let (Some(id), Some(p)) = (select, self.contacts.page.as_mut()) { p.select(&id); }
@@ -392,7 +395,13 @@ impl Shell {
                     let res = contacts::delete_card(&c, &id);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => { sh.contacts_failed(cx, format!("Could not delete: {e}")); } }
+                        match res {
+                            Ok(()) => {
+                                if let Some(p) = sh.contacts.page.as_mut() { p.evict_activity_for(&id); }
+                                sh.contacts_done(cx, said, None);
+                            }
+                            Err(e) => sh.contacts_failed(cx, format!("Could not delete: {e}")),
+                        }
                     });
                 });
             }
@@ -932,6 +941,7 @@ impl Shell {
         let (demo_day, demo_time) = self.cal_today();
         let live = self.live();
         let Some(page) = self.contacts.page.as_mut() else { return };
+        page.maintain_cached_activity();
         if let Some((request, cursor)) = page.mail_wanted() {
             if let Some(c) = live.clone() {
                 std::thread::spawn(move || {
@@ -987,6 +997,10 @@ impl Shell {
 
     pub(super) fn contacts_calendar_changed(&mut self, accounts: Option<&HashSet<String>>) {
         if let Some(p) = self.contacts.page.as_mut() { p.invalidate_events(accounts); }
+    }
+
+    pub(super) fn contacts_activity_push(&mut self, push: Option<&crate::livesync::ActivityPush>) {
+        if let Some(p) = self.contacts.page.as_mut() { p.activity_push(push); }
     }
 
     fn contacts_open_event(&mut self, cx: &mut Cx<'_, Msg>, row: activity::EventRow) {

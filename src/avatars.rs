@@ -275,7 +275,8 @@ pub fn get(sender: &Sender, access: &Arc<Access>, contacts_loading: bool,
         };
         // A secondary login's rows don't borrow photos from the active login's book.
         let own_book = source.is_none() || active.zip(owner.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
-        let contact = (own_book && !sender.failed_dmarc).then(|| crate::contacts::sender_photo(&sender.email)).flatten();
+        let account = source.and_then(|(_, a, _)| a).or_else(|| owner.as_ref().map(|c| c.account.as_str())).unwrap_or("");
+        let contact = (own_book && !sender.failed_dmarc).then(|| crate::contacts::sender_photo(account, &sender.email)).flatten();
         let contact_missing = contact.as_ref().is_none_or(|p| {
             let key = scoped(&scope, &p.key);
             SLOTS.with(|s| matches!(s.borrow().get(&key), Some(Slot::Answer(None, end)) if *end > Instant::now()))
@@ -908,6 +909,22 @@ mod tests {
         }, "");
         assert!(got.is_none());
         assert_eq!(*started.borrow(), vec![photo.key]);
+    }
+
+    #[test]
+    fn contacts_with_the_same_sender_address_keep_photos_in_their_source_accounts() {
+        crate::contacts::set_client(None);
+        let card = |account: &str, name: &str, blob: &str| json!({
+            "_acc":account,"id":account,"name":{"full":name},
+            "emails":{"e":{"address":"sender@example.test"}},
+            "media":{"m":{"kind":"photo","blobId":blob}}
+        });
+        crate::contacts::install(vec![], vec![card("primary","Zed","primary-photo"), card("shared","Ada","shared-photo")]);
+        let primary = crate::contacts::sender_photo("primary", "sender@example.test").unwrap();
+        let shared = crate::contacts::sender_photo("shared", "SENDER@example.test").unwrap();
+        assert_eq!(primary.media["blobId"], "primary-photo");
+        assert_eq!(shared.media["blobId"], "shared-photo");
+        assert!(crate::contacts::sender_photo("other", "sender@example.test").is_none());
     }
 
     #[test]

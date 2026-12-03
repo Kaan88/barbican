@@ -208,6 +208,8 @@ pub struct Form {
 pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Map<String, Value>, String> {
     let empty = json!({});
     let o = orig.unwrap_or(&empty);
+    let before = orig.map(|c| editor_of(Some(c)));
+    let old_form = before.as_ref().map(|(form, _)| form);
     let mut out = Map::new();
     // name: the form's parts plus components it does not edit (surname2, …)
     let mut comps = vec![];
@@ -221,7 +223,7 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
     }
     let full = [&f.prefix, &f.given, &f.middle, &f.surname, &f.suffix].iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     let name_parts = |f: &Form| [&f.prefix, &f.given, &f.middle, &f.surname, &f.suffix].map(|s| s.trim().to_owned());
-    let name_unchanged = orig.is_some_and(|c| name_parts(&editor_of(Some(c)).0) == name_parts(f));
+    let name_unchanged = old_form.is_some_and(|old| name_parts(old) == name_parts(f));
     out.insert("name".into(), if name_unchanged { o["name"].clone() }
     else if comps.is_empty() && full.is_empty() { Value::Null } else {
         let mut n = o["name"].as_object().cloned().unwrap_or_default();
@@ -244,12 +246,15 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
         if m.is_empty() { Value::Null } else { Value::Object(m) }
     };
     let nn = f.nickname.trim();
-    out.insert("nicknames".into(), first_edit("nicknames", "k", (!nn.is_empty()).then(|| json!({"@type": "Nickname", "name": nn}))));
+    out.insert("nicknames".into(), if old_form.is_some_and(|old| old.nickname.trim() == nn) { o["nicknames"].clone() }
+        else { first_edit("nicknames", "k", (!nn.is_empty()).then(|| json!({"@type": "Nickname", "name": nn}))) });
     let (org, dept) = (f.org.trim(), f.dept.trim());
-    out.insert("organizations".into(), edit_organizations(o["organizations"].as_object().cloned().unwrap_or_default(), org, dept));
+    out.insert("organizations".into(), if old_form.is_some_and(|old| old.org.trim() == org && old.dept.trim() == dept) { o["organizations"].clone() }
+        else { edit_organizations(o["organizations"].as_object().cloned().unwrap_or_default(), org, dept) });
     // titles: one title and one role (Bulwark t0 / t1), others kept
     let mut titles = o["titles"].as_object().cloned().unwrap_or_default();
     for (kind, v) in [("title", f.job_title.trim()), ("role", f.role.trim())] {
+        if old_form.is_some_and(|old| if kind == "title" { old.job_title.trim() == v } else { old.role.trim() == v }) { continue; }
         let k = titles.iter().find(|(_, t)| t["kind"].as_str().unwrap_or("title") == kind).map(|(k, _)| k.clone());
         match (k, v.is_empty()) {
             (Some(k), true) => { titles.remove(&k); }
@@ -260,15 +265,34 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
     }
     out.insert("titles".into(), if titles.is_empty() { Value::Null } else { Value::Object(titles) });
     let note = f.notes.trim_end();
-    out.insert("notes".into(), first_edit("notes", "n", (!note.trim().is_empty()).then(|| json!({"@type": "Note", "note": note}))));
+    out.insert("notes".into(), if old_form.is_some_and(|old| old.notes.trim_end() == note) { o["notes"].clone() }
+        else { first_edit("notes", "n", (!note.trim().is_empty()).then(|| json!({"@type": "Note", "note": note}))) });
 
+    let original_fields: std::collections::HashMap<_, _> = before.as_ref().into_iter().flat_map(|(_, fields)| fields)
+        .filter_map(|f| Some(((f.section.as_str(), f.key.as_deref()?), f))).collect();
     let section = |name: &str, map: &str, prefix: &str, make: &dyn Fn(&Field, Map<String, Value>) -> Result<Option<Map<String, Value>>, String>| -> Result<Value, String> {
         let old = o[map].as_object().cloned().unwrap_or_default();
         let mut m = Map::new();
         for fl in fields.iter().filter(|x| x.section == name) {
+            let original = fl.key.as_deref().and_then(|k| original_fields.get(&(name, k))).copied();
+            if let Some(key) = fl.key.as_ref().filter(|k| !m.contains_key(*k)) {
+                if original == Some(fl) {
+                    if let Some(raw) = old.get(key) { m.insert(key.clone(), raw.clone()); }
+                    continue;
+                }
+            }
             let base = fl.key.as_ref().and_then(|k| old.get(k)).and_then(|e| e.as_object().cloned()).unwrap_or_default();
-            if let Some(e) = make(fl, base)? {
+            if let Some(e) = make(fl, base.clone())? {
                 let k = fl.key.clone().filter(|k| !m.contains_key(k)).unwrap_or_else(|| { let mut all = old.clone(); all.extend(m.clone()); free_key(&all, prefix) });
+                // Compare the editor's two projections before updating the stored row. This
+                // preserves flags and components the editor never represented.
+                let e = if let Some(previous) = original.and_then(|f| make(f, base.clone()).ok().flatten()) {
+                    let mut patched = base;
+                    for key in previous.keys().chain(e.keys()) {
+                        if previous.get(key) != e.get(key) { put(&mut patched, key, e.get(key).cloned().unwrap_or(Value::Null)); }
+                    }
+                    patched
+                } else { e };
                 m.insert(k, Value::Object(e));
             }
         }
@@ -368,24 +392,22 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
     Ok(out)
 }
 
-/// Use JMAP patch paths for changed relations so a concurrent edit to another entry survives.
+/// Update only changed properties and map entries. Keep the other rows out of the request,
+/// including rows the server changed while the contact editor was open.
 pub fn patch_contact(orig: &Value, card: &mut Map<String, Value>) {
-    if card.get("name") == orig.get("name") || (card.get("name").is_some_and(Value::is_null) && orig["name"].is_null()) {
-        card.remove("name");
-    }
-    let related = card.remove("relatedTo").unwrap_or(Value::Null);
-    if related == orig["relatedTo"] { return; }
-    match orig["relatedTo"].as_object() {
-        Some(old) if !old.is_empty() => {
-            let new = related.as_object();
+    for (field, value) in std::mem::take(card) {
+        if value == orig[&field] { continue; }
+        if let Some(old) = orig[&field].as_object().filter(|o| !o.is_empty() && field != "name") {
+            let new = value.as_object();
             for key in old.keys().chain(new.into_iter().flat_map(Map::keys)) {
                 let value = new.and_then(|new| new.get(key));
                 if old.get(key) == value { continue; }
                 let escaped = key.replace('~', "~0").replace('/', "~1");
-                card.insert(format!("relatedTo/{escaped}"), value.cloned().unwrap_or(Value::Null));
+                card.insert(format!("{field}/{escaped}"), value.cloned().unwrap_or(Value::Null));
             }
+        } else {
+            card.insert(field, value);
         }
-        _ => { card.insert("relatedTo".into(), related); }
     }
 }
 
@@ -675,10 +697,14 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
     let book = if id.is_none() {
         Some(crate::contacts::create_book(c, &acc, dest.as_ref().map(|(_, id)| id.as_str()))?)
     } else { None };
-    if let Some(orig) = orig { patch_contact(orig, &mut card); }
     let write = |card: &Map<String, Value>| -> Result<String, String> {
         let r = match &id {
-            Some((_, id)) => c.call(json!([["ContactCard/set", {"accountId": acc, "update": { id.clone(): card }}, "s"]]))?,
+            Some((_, id)) => {
+                let mut patch = card.clone();
+                patch_contact(orig.expect("an update has an original card"), &mut patch);
+                if patch.is_empty() { return Ok(crate::calendar::ns(&c.account_for(CAP), &acc, id)); }
+                c.call(json!([["ContactCard/set", {"accountId": acc, "update": { id.clone(): patch }}, "s"]]))?
+            }
             None => {
                 let mut cc = card.clone();
                 cc.retain(|_, v| !v.is_null());
@@ -701,7 +727,12 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
         Ok(crate::calendar::ns(&c.account_for(CAP), &acc, raw))
     };
     let res = match new_photo {
-        None => { card.insert("media".into(), if media.is_empty() { Value::Null } else { Value::Object(media) }); write(&card) }
+        None => {
+            if matches!(photo, PhotoEdit::Removed) {
+                card.insert("media".into(), if media.is_empty() { Value::Null } else { Value::Object(media) });
+            }
+            write(&card)
+        }
         Some((key, mime, bytes)) => {
             use base64::Engine;
             let uri = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
@@ -1112,6 +1143,28 @@ mod tests {
         assert!(patch.get("relatedTo").is_none());
         assert!(patch.get("relatedTo/Keep Me").is_none());
         assert_eq!(patch["relatedTo/https:~1~1example.test~1edit"]["relation"], json!({"kin":true,"sibling":true}));
+    }
+
+    #[test]
+    fn saving_a_relation_leaves_unedited_phone_and_organization_out_of_the_request() {
+        let original = json!({
+            "id":"existing","name":{"full":"Person"},
+            "phones":{"p":{"number":"+1 555 0100","features":{"voice":true,"mobile":true},"contexts":{"work":true,"private":true}}},
+            "organizations":{"o":{"name":"Example","units":[{"name":"One"},{"name":"Two"}]}},
+            "relatedTo":{"Colleague":{"relation":{"friend":true}}}
+        });
+        let (form, mut fields) = editor_of(Some(&original));
+        fields.iter_mut().find(|f| f.section == "related").unwrap().a = "Renamed".into();
+        let c = Client::fake("https://mail.example.test", "A", &[CAP], |calls| {
+            let patch = &calls[0][1]["update"]["existing"];
+            assert_eq!(patch, &json!({"relatedTo/Colleague":null,"relatedTo/Renamed":{"relation":{"friend":true}}}));
+            Ok(vec![json!(["ContactCard/set", {"accountId":"A","updated":{"existing":null}}, "s"])])
+        });
+        assert_eq!(save_contact(&c, Some(&original), &form, &fields, &PhotoEdit::Unchanged, None).unwrap(), "existing");
+        fields.iter_mut().find(|f| f.section == "phone").unwrap().a = "+1 555 0101".into();
+        let out = build_card(Some(&original), &form, &fields).unwrap();
+        assert_eq!(out["phones"]["p"]["features"], original["phones"]["p"]["features"]);
+        assert_eq!(out["phones"]["p"]["contexts"], original["phones"]["p"]["contexts"]);
     }
 
     #[test]
