@@ -669,7 +669,7 @@ fn ready_to_ack(owner: &str, kind: NoticeKind, ids: Vec<String>) {
 }
 
 /// Only an individual toast presents the notice itself. Summaries leave their members
-/// on the server until the user opens, marks read or dismisses those entries in the bell.
+/// on the server until the user opens or dismisses those entries in the bell.
 pub fn shown(mut item: QItem) {
     if item.detailed {
         if let Some((kind, id)) = item.members.pop() { ready_to_ack(&item.owner, kind, vec![id]); }
@@ -677,18 +677,18 @@ pub fn shown(mut item: QItem) {
 }
 
 #[derive(Clone, Copy)]
-pub enum Interaction { Read, Dismiss, Clear }
+pub enum Interaction { Read, MarkAll, Dismiss, Clear }
 
 pub fn interact(ids: &[String], action: Interaction, save: bool) -> std::io::Result<()> {
     let keys = center(|c| -> std::io::Result<Vec<ServerNotice>> {
         let mut next = c.clone();
         let mut keys = Vec::new();
         for id in ids {
-            if !matches!(action, Interaction::Clear) {
+            if matches!(action, Interaction::Read | Interaction::Dismiss) {
                 if let Some(key) = next.entries.iter().find(|e| &e.id == id).and_then(|e| server_notice(&e.id)) { keys.push(key); }
             }
             match action {
-                Interaction::Read => next.mark_read(id),
+                Interaction::Read | Interaction::MarkAll => next.mark_read(id),
                 Interaction::Dismiss | Interaction::Clear => next.remove(id),
             }
         }
@@ -796,6 +796,7 @@ impl Center {
         shares: &[Value], events: &[Value], now: i64, name_of: impl Fn(&Value) -> Option<String>) -> HashSet<(&'static str, String)> {
         let mut added = HashSet::new();
         let dismissed: HashSet<_> = self.dismissed.iter().map(String::as_str).collect();
+        let mut existing: HashSet<_> = self.entries.iter().map(|entry| entry.id.clone()).collect();
         for (ty, acc, kind, notes) in [
             ("ShareNotification", mail, Kind::System, shares),
             ("CalendarEventNotification", calendar, Kind::Calendar, events),
@@ -803,7 +804,7 @@ impl Center {
             for note in notes.iter().filter(|n| n["isDraft"] != true) {
                 let Some(server_id) = note["id"].as_str().filter(|id| !id.is_empty()) else { continue };
                 let id = format!("notice:{}", json!([owner, login, ty, acc, server_id]));
-                if dismissed.contains(id.as_str()) || self.entries.iter().any(|e| e.id == id) { continue; }
+                if dismissed.contains(id.as_str()) || existing.contains(&id) { continue; }
                 let single = std::slice::from_ref(note);
                 let toast = if kind == Kind::Calendar { event_toasts(single).0.pop() }
                     else { share_toasts(single, &name_of).pop() };
@@ -811,6 +812,7 @@ impl Center {
                 let time = created(note).unwrap_or(now);
                 let target = if kind == Kind::Calendar { calendar_target(login) } else { String::new() };
                 added.insert((ty, server_id.to_string()));
+                existing.insert(id.clone());
                 self.entries.push(Entry { id, time, level, title: text, body, read: false, kind, target });
             }
         }
@@ -1218,6 +1220,27 @@ mod session_tests {
         let Next::Show(toast) = toast else { panic!("no queued notice") };
         shown(toast);
         assert!(pending());
+    }
+
+    #[test]
+    fn mark_all_read_is_local_but_open_and_dismiss_can_acknowledge() {
+        let c = Client::fake("https://notice-bulk-read.example.test", "a", &[], |_| panic!("no network"));
+        let owner = c.state_key();
+        let notes = [json!({"id": "open"}), json!({"id": "dismiss"})];
+        retain_server_notices(&c, "login", &notes, &[], |_| None);
+        let ids = ["open", "dismiss"].map(|id| format!("notice:{}", json!([owner, "login", "ShareNotification", "a", id])));
+        interact(&ids, Interaction::MarkAll, true).unwrap();
+
+        let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path()).unwrap()).unwrap());
+        assert!(ids.iter().all(|id| saved.entries.iter().any(|e| &e.id == id && e.read)));
+        let pending = || ACKS.lock().unwrap().as_ref().and_then(|a| a.get(&owner))
+            .map(|a| a.ids[NoticeKind::Share as usize].clone()).unwrap_or_default();
+        assert!(pending().is_empty());
+
+        interact(&ids[..1], Interaction::Read, true).unwrap();
+        assert_eq!(pending(), HashSet::from(["open".into()]));
+        interact(&ids[1..], Interaction::Dismiss, true).unwrap();
+        assert_eq!(pending(), HashSet::from(["open".into(), "dismiss".into()]));
     }
 
     #[test]

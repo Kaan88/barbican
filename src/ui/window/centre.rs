@@ -128,7 +128,7 @@ impl Shell {
     fn centre_mark_all(&mut self) {
         let owner = self.centre_owner();
         let ids = notices::center(|c| c.visible_to(owner.as_deref()).filter(|e| !e.read).map(|e| e.id.clone()).collect::<Vec<_>>(), false);
-        self.centre_interact(&ids, notices::Interaction::Read);
+        self.centre_interact(&ids, notices::Interaction::MarkAll);
     }
 
     fn centre_interact(&mut self, ids: &[String], action: notices::Interaction) {

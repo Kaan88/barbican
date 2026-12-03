@@ -879,14 +879,30 @@ impl Client {
     /// Empty a folder (Trash / Junk): destroys every message in it.
     pub fn empty_mailbox(&self, id: &str) -> R<usize> {
         let mut n = 0;
+        let mut rounds: Option<u64> = None;
+        let mut stalled = std::collections::HashSet::new();
         loop {
-            let q = self.call(json!([["Email/query", {"accountId": self.account, "filter": {"inMailbox": id}, "limit": self.max_set()}, "q"]]))?;
-            let ids = q.first().filter(|reply| reply[0] == "Email/query").and_then(|reply| reply[1]["ids"].as_array())
-                .ok_or("The server did not return the messages in this folder.")?;
+            let q = self.call(json!([["Email/query", {"accountId": self.account, "filter": {"inMailbox": id},
+                "limit": self.max_set(), "calculateTotal": true}, "q"]]))?;
+            let result = q.first().filter(|reply| reply[0] == "Email/query").map(|reply| &reply[1]);
+            let ids = result.and_then(|r| r["ids"].as_array()).ok_or("The server did not return the messages in this folder.")?;
             if ids.is_empty() { return Ok(n); }
             let ids: Vec<String> = ids.iter().map(|id| id.as_str().map(str::to_owned)
                 .ok_or("The server returned an invalid message ID.")).collect::<Result<_, _>>()?;
-            n += self.destroy(&ids)?;
+            if ids.iter().any(|id| stalled.contains(id)) {
+                return Err("Could not empty the folder: the server still lists messages it reported as missing.".into());
+            }
+            let left = rounds.get_or_insert_with(|| {
+                // The server may cap the page below maxObjectsInSet.
+                let page = ids.len() as u64;
+                let total = result.and_then(|r| r["total"].as_u64()).unwrap_or(page);
+                total.div_ceil(page).saturating_add(1)
+            });
+            if *left == 0 { return Err("Could not empty the folder: the server kept returning more messages.".into()); }
+            *left -= 1;
+            let (gone, deleted) = self.destroy_counts(&ids)?;
+            n += gone;
+            stalled = if deleted == 0 { ids.into_iter().collect() } else { Default::default() };
         }
     }
 
@@ -1216,7 +1232,13 @@ impl Client {
     /// Destroys `ids` for good, in chunks. A chunk that fails after others went says how many
     /// did go (the caller reads the list again either way).
     pub fn destroy(&self, ids: &[String]) -> R<usize> {
+        self.destroy_counts(ids).map(|(gone, _)| gone)
+    }
+
+    /// Returns (confirmed gone, actually destroyed), counting notFound only in the first.
+    fn destroy_counts(&self, ids: &[String]) -> R<(usize, usize)> {
         let mut n = 0;
+        let mut deleted = 0;
         for chunk in ids.chunks(self.max_set()) {
             let r = match self.call(json!([["Email/set", {"accountId": self.account, "destroy": chunk}, "d"]])) {
                 Ok(r) => r,
@@ -1227,9 +1249,12 @@ impl Client {
                 .map(|reply| &reply[1]).unwrap_or(&Value::Null);
             let destroyed = result["destroyed"].as_array();
             let refused = &result["notDestroyed"];
-            let confirmed = chunk.iter().filter(|id| refused[id.as_str()]["type"] == "notFound"
-                || destroyed.is_some_and(|ids| ids.iter().any(|v| v == id.as_str()))).count();
+            let missing = chunk.iter().filter(|id| refused[id.as_str()]["type"] == "notFound").count();
+            let removed = chunk.iter().filter(|id| refused[id.as_str()]["type"] != "notFound"
+                && destroyed.is_some_and(|ids| ids.iter().any(|v| v == id.as_str()))).count();
+            let confirmed = missing + removed;
             n += confirmed;
+            deleted += removed;
             let refused: Vec<_> = refused.as_object().into_iter().flat_map(|errors| errors.values())
                 .filter(|error| error["type"] != "notFound").map(set_error).collect();
             if confirmed != chunk.len() || !refused.is_empty() {
@@ -1237,7 +1262,7 @@ impl Client {
                 return Err(format!("{n} of {} were deleted. {reason}", ids.len()));
             }
         }
-        Ok(n)
+        Ok((n, deleted))
     }
 
     // ------------------------------------------------------------------
@@ -1899,6 +1924,55 @@ fn empty_trash_tolerates_a_message_deleted_after_the_query() {
         Ok(vec![json!(["Email/set", {"destroyed": ["left"], "notDestroyed": {"gone": {"type": "notFound"}}}, "d"])])
     });
     assert_eq!(c.empty_mailbox("trash"), Ok(2));
+}
+
+#[test]
+fn empty_trash_stops_when_the_query_repeats_a_missing_message() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let c = Client::fake("https://stale-trash.example.test", "a", &[], move |request| {
+        let step = count.fetch_add(1, Ordering::Relaxed);
+        assert!(step < 3, "the stale batch must not be sent again");
+        if request[0][0] == "Email/query" {
+            Ok(vec![json!(["Email/query", {"ids": ["gone"], "total": 1}, "q"])])
+        } else {
+            Ok(vec![json!(["Email/set", {"notDestroyed": {"gone": {"type": "notFound"}}}, "d"])])
+        }
+    });
+    assert!(c.empty_mailbox("trash").unwrap_err().contains("still lists"));
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn empty_trash_allows_missing_messages_if_the_query_catches_up() {
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let c = Client::fake("https://gone-trash.example.test", "a", &[], move |request| {
+        if request[0][0] == "Email/query" {
+            let ids = if first.swap(false, std::sync::atomic::Ordering::Relaxed) { json!(["gone"]) } else { json!([]) };
+            Ok(vec![json!(["Email/query", {"ids": ids, "total": ids.as_array().unwrap().len()}, "q"])])
+        } else {
+            Ok(vec![json!(["Email/set", {"notDestroyed": {"gone": {"type": "notFound"}}}, "d"])])
+        }
+    });
+    assert_eq!(c.empty_mailbox("trash"), Ok(1));
+}
+
+#[test]
+fn empty_trash_bounds_rounds_when_new_messages_keep_appearing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let queries = AtomicUsize::new(0);
+    let c = Client::fake("https://busy-trash.example.test", "a", &[], move |request| {
+        if request[0][0] == "Email/query" {
+            let n = queries.fetch_add(1, Ordering::Relaxed);
+            assert!(n < 3, "a growing mailbox must have a bounded number of rounds");
+            assert_eq!(request[0][1]["calculateTotal"], true);
+            Ok(vec![json!(["Email/query", {"ids": [n.to_string()], "total": n + 1}, "q"])])
+        } else {
+            Ok(vec![json!(["Email/set", {"destroyed": request[0][1]["destroy"]}, "d"])])
+        }
+    });
+    assert!(c.empty_mailbox("trash").unwrap_err().contains("kept returning"));
 }
 
 // Helpers and constants
