@@ -2047,6 +2047,17 @@ pub fn action_ids(ids: &[String]) -> Vec<String> {
     LIST.with(|l| crate::thread_rows::action_ids(&l.borrow().emails, ids))
 }
 
+/// The cached members of one list row, for its hover controls.
+pub fn row_action_ids(id: &str) -> Vec<String> {
+    LIST.with(|l| {
+        let list = l.borrow();
+        if let Some((index, None)) = list.location(id) {
+            crate::thread_rows::members(&list.emails[index])
+                .filter_map(|m| m["id"].as_str().map(String::from)).collect()
+        } else { vec![id.to_string()] }
+    })
+}
+
 pub fn all_conversation_rows(ids: &[String]) -> bool {
     LIST.with(|l| {
         let l = l.borrow();
@@ -2473,6 +2484,8 @@ fn insert_rows(generation: u64, rows: &[(usize, Value)], undo: bool) -> bool {
         let mut present: HashSet<_> = l.emails.iter().flat_map(crate::thread_rows::members)
             .filter_map(|m| m["id"].as_str().map(String::from)).collect();
         for (i, m) in rows {
+            let filter = l.filter.get("filter").unwrap_or(&l.filter);
+            if undo && *i == usize::MAX && crate::thread_rows::matches(filter, m) == Some(false) { continue; }
             if m["id"].as_str().is_some_and(|id| present.contains(id)) { continue; }
             if let Some(existing) = l.emails.iter_mut().find(|row| crate::thread_rows::is_conversation(row)
                 && crate::thread_rows::key(m).is_some_and(|key| crate::thread_rows::key(row) == Some(key))) {
@@ -2606,6 +2619,16 @@ fn conversation_source_messages(c: &Client, p: &mut ApplyPlan) -> Result<Vec<(Va
     Ok(messages)
 }
 
+/// Invert a move into Trash or Junk by changing only the memberships the move changed.
+fn restore_mailbox_memberships(original: &Value, destination: &str) -> serde_json::Map<String, Value> {
+    let mut restore = serde_json::Map::new();
+    restore.insert(crate::jmap::mailbox_path(destination), Value::Null);
+    for (folder, _) in original.as_object().into_iter().flatten().filter(|(_, on)| **on == true) {
+        restore.insert(crate::jmap::mailbox_path(folder), Value::Bool(true));
+    }
+    restore
+}
+
 fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
     let action = p.action.as_str();
     let target_role = match action { "delete" => "trash", "archive" => "archive", "spam" => "junk", "notspam" => "inbox", _ => "" };
@@ -2619,6 +2642,7 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
     };
     let read_after = p.read_after;
     let replace_mailboxes = replaces_mailboxes(action);
+    let restore_memberships = matches!(action, "delete" | "spam");
     let archive = action == "archive";
     let marks: &[(&str, bool)] = match action {
         "spam" => &[("$junk", true), ("$notjunk", false)],
@@ -2636,7 +2660,11 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
             let destination = json!({target: true});
             if message["mailboxIds"] != destination {
                 changes.insert("mailboxIds".into(), destination);
-                restore.insert("mailboxIds".into(), message["mailboxIds"].clone());
+                if restore_memberships {
+                    restore = restore_mailbox_memberships(&message["mailboxIds"], target);
+                } else {
+                    restore.insert("mailboxIds".into(), message["mailboxIds"].clone());
+                }
             }
         } else if &source != target {
             let remove = crate::jmap::mailbox_path(&source);
@@ -3660,6 +3688,63 @@ mod tests {
     }
 
     fn shown_ids() -> Vec<String> { list_ids() }
+
+    #[test]
+    fn hover_rights_include_older_members_of_the_cached_row() {
+        use crate::{shared_mail, unified};
+        let login = "hover-acl@example.test";
+        let account = "hover-team";
+        let newest = unified::row_id(login, Some(account), "newest");
+        let older = unified::row_id(login, Some(account), "older");
+        let c = crate::jmap::Client::fake("https://hover-acl.example.test", "personal", &[], |_| panic!("rights should be cached"));
+        c.set_live_session(json!({"accounts": {account: {"isReadOnly": false, "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}}}));
+        shared_mail::install("personal".into(), login.into(), vec![shared_mail::Account {
+            id: account.into(), name: "Team".into(), error: None,
+            boxes: vec![
+                json!({"id": "in", "myRights": {"mayRemoveItems": true}}),
+                json!({"id": "locked", "myRights": {"mayRemoveItems": false}}),
+                json!({"id": "trash", "role": "trash", "myRights": {"mayAddItems": true}}),
+            ],
+        }]);
+        cached_list(&[&newest, "another"]);
+        LIST.with(|l| {
+            let mut l = l.borrow_mut();
+            l.emails[0]["mailboxIds"] = json!({"in": true});
+            l.emails[0]["__threadMembers"] = json!([{"id": older, "mailboxIds": {"in": true, "locked": true}}]);
+        });
+        let ids = row_action_ids(&newest);
+        assert_eq!(ids, [newest.clone(), older]);
+        assert!(shared_mail::check_selection(&c, &[newest], email, "delete", false, false, None).is_ok());
+        assert!(shared_mail::check_selection(&c, &ids, email, "delete", false, false, None).is_err());
+        assert_eq!(row_action_ids("another"), ["another"]);
+        unified::forget_boxes(&unified::source_key(login, Some(account)));
+        shared_mail::clear();
+    }
+
+    #[test]
+    fn undo_of_a_replacing_move_only_restores_original_memberships() {
+        let original = json!({"inbox": true, "old/~": true, "unrelated": false});
+        assert_eq!(Value::Object(restore_mailbox_memberships(&original, "trash")),
+            json!({"mailboxIds/trash": null, "mailboxIds/inbox": true, "mailboxIds/old~1~0": true}));
+        assert_eq!(Value::Object(restore_mailbox_memberships(&json!({"junk": true, "inbox": true}), "junk")),
+            json!({"mailboxIds/junk": true, "mailboxIds/inbox": true}), "keep a pre-existing destination membership");
+    }
+
+    #[test]
+    fn undo_keeps_an_unlisted_member_out_of_the_wrong_folder() {
+        let gen = cached_list(&["a"]);
+        LIST.with(|l| {
+            let mut list = l.borrow_mut();
+            list.emails[0]["threadId"] = json!("thread");
+            list.emails[0]["__threadMembers"] = json!([]);
+        });
+        let mut row = json!({"id": "b", "threadId": "thread", "mailboxIds": {"archive": true}});
+        assert!(!restore_rows(gen, &[(usize::MAX, row.clone())]));
+        assert!(email("b").is_none());
+        row["mailboxIds"]["mb1"] = json!(true);
+        assert!(restore_rows(gen, &[(usize::MAX, row)]));
+        assert!(email("b").is_some());
+    }
 
     #[test]
     fn rows_an_undo_put_back_survive_a_late_delta() {

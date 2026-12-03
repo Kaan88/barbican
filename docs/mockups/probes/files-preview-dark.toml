@@ -1,7 +1,9 @@
 mock = "files-preview"
 theme = "dark"
 demo = "mockups"
-steps = ["files open", "files cd fd-offsite", "files select fo-1", "files activate", "files preview state ?? image"]
+steps = ["files open", "files cd fd-offsite", "files select fo-3", "files activate", "sleep 0.6",
+         'files preview state ?? "web_started":true', "files preview close", "files activate", "sleep 0.6",
+         'files preview state ?? "web_started":true', "files preview close", "files select fo-1", "files activate", "files preview state ?? image"]
 
 [[probe]]
 id = "C4.preview-photo"

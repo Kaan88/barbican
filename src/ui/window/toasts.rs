@@ -224,13 +224,78 @@ impl Shell {
         self.toasts.hits.iter().find(|(k, _)| *k == key).and_then(|(_, rt)| rt.close)
     }
 
+    /// Space for the preview's WebView to leave above the toast stack.
+    pub(super) fn preview_toast_height(&self) -> f32 {
+        use mdshared_ui::overlay::{STACK_GAP, STACK_MAX, TOAST_H};
+        let count = self.toasts.stack.current().count().max(self.toasts.hits.len()).min(STACK_MAX);
+        if count == 0 { 0.0 } else { 36.0 + count as f32 * (TOAST_H + STACK_GAP) }
+    }
+
+    pub(super) fn preview_undo_is_latest(&self, files_undo_at: Option<Instant>) -> bool {
+        let now = Instant::now();
+        let send_live = self.undo.as_ref().is_some_and(|u| now < u.until);
+        preview_has_latest_undo(&self.undo_stack, now, send_live, self.undo_offered(), files_undo_at,
+            |seq| self.toasts.undo_next.is_some_and(|(pending, _)| pending == seq)
+                || self.toasts.undo_key(seq).is_some_and(|key| self.toasts.stack.current().any(|(k, _)| k == key)))
+    }
+
+    pub(super) fn preview_toast_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let toast_target = |t| matches!(t, Target::Undo | Target::UndoMail(_) | Target::ToastClose(_));
+        let pressed = self.pressed.filter(|&t| toast_target(t));
+        match *event {
+            Event::Press { x, y, button: Button::Left, .. } => {
+                let Some(target) = self.toast_at(x, y) else { return false };
+                self.pressed = Some(target);
+            }
+            Event::Release { x, y, button: Button::Left } if pressed.is_some() => {
+                self.pressed = None;
+                if let Some(target) = pressed.filter(|&t| Some(t) == self.toast_at(x, y)) { self.activate(cx, target); }
+            }
+            Event::PressLost { .. } if pressed.is_some() => self.pressed = None,
+            Event::PointerMove { x, y } => {
+                let target = self.toast_at(x, y);
+                if target.is_none() && !self.hover.is_some_and(toast_target) { return false; }
+                self.hover = target;
+                cx.request_redraw_all();
+                return target.is_some();
+            }
+            _ => return false,
+        }
+        cx.request_redraw_all();
+        true
+    }
+
     /// Whether anything of the toasts is on screen or on its way.
     pub(super) fn toasts_shown(&self) -> bool { !self.toasts.stack.is_empty() }
+}
+
+fn preview_has_latest_undo(stack: &crate::undo::Stack, now: Instant, send_live: bool, send_offered: bool,
+    files_undo_at: Option<Instant>, mail_offered: impl FnOnce(u64) -> bool) -> bool {
+    let Some((seq, entry)) = stack.candidates(now, send_live).into_iter().next() else { return false };
+    if files_undo_at.is_some_and(|at| stack.recorded_at(seq).is_some_and(|toast_at| at > toast_at)) { return false; }
+    match entry {
+        crate::undo::Entry::Send => send_offered,
+        crate::undo::Entry::Mail(_) => mail_offered(seq),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_preview_only_routes_undo_to_the_latest_action_with_a_toast() {
+        let now = Instant::now();
+        let mut stack = crate::undo::Stack::default();
+        stack.push(crate::undo::Entry::Send, now);
+        assert!(preview_has_latest_undo(&stack, now, true, true, None, |_| false));
+        assert!(!preview_has_latest_undo(&stack, now, true, true, Some(now + Duration::from_secs(1)), |_| false));
+        assert!(!preview_has_latest_undo(&stack, now, true, false, None, |_| false));
+        let mail = crate::undo::capture("delete", vec![(0, json!({"id": "m"}))], 1, vec![], None, false, false).unwrap();
+        let seq = stack.push(crate::undo::Entry::Mail(mail), now);
+        assert!(!preview_has_latest_undo(&stack, now, true, true, None, |_| false));
+        assert!(preview_has_latest_undo(&stack, now, true, true, None, |offered| offered == seq));
+    }
 
     #[test]
     fn a_toast_with_no_end_time_can_be_closed_and_goes_when_replaced() {

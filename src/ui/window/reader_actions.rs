@@ -68,27 +68,46 @@ pub(super) fn undo_groups(u: &crate::undo::MailUndo, loaded: &[String], inbox: O
     }).collect()
 }
 
-/// One account's part of an undone move ([`undo_groups`]): through the rows' own client
-/// ([`owner_of`]) in its lane. `phish`: only while the reported messages are still in Junk.
-/// Err: nothing was queued (why).
-pub(super) fn queue_restore(q: &crate::writeq::Queues, session: &Arc<jmap::Client>, active: &str, ids: &[String], patches: Vec<(String, Value)>, phish: bool,
-                            login: impl Fn(&str) -> Option<Arc<jmap::Client>>, done: impl FnOnce(Result<(), String>) + Send + 'static) -> Result<(), String> {
+#[derive(Clone, Copy)]
+pub(super) enum RestoreGuard { None, Phishing, InFolder(&'static str) }
+
+fn restore_in_folder(w: &jmap::Client, patches: &[(String, Value)], role: &str, shared: bool) -> Result<usize, String> {
+    if patches.is_empty() { return Ok(0); }
+    let Some(folder) = w.role_ids()?.remove(role) else { return Ok(patches.len()) };
+    let ids: Vec<_> = patches.iter().map(|(id, _)| json!(id)).collect();
+    let current = w.get_all("Email/get", &w.account, &ids, Some(&json!(["id", "mailboxIds"])))?;
+    let still_there: HashSet<_> = current.iter().filter(|m| m["mailboxIds"][&folder] == true)
+        .filter_map(|m| m["id"].as_str()).collect();
+    let eligible: Vec<_> = patches.iter().filter(|(id, _)| still_there.contains(id.as_str())).cloned().collect();
+    let sent = eligible.len();
+    if sent == 0 { return Ok(patches.len()); }
+    if shared { crate::shared_mail::check_restore(w, &eligible)?; }
+    let (updated, errors) = w.update("Email/set", &w.account, eligible)?;
+    if !errors.is_empty() { return Err(errors.join("; ")); }
+    if updated != sent { return Err("The server did not confirm the restore.".into()); }
+    Ok(patches.len() - sent)
+}
+
+/// Queue one account's restore in its own write lane. The callback reports skipped messages.
+pub(super) fn queue_restore(q: &crate::writeq::Queues, session: &Arc<jmap::Client>, active: &str, ids: &[String], patches: Vec<(String, Value)>, guard: RestoreGuard,
+                            login: impl Fn(&str) -> Option<Arc<jmap::Client>>, done: impl FnOnce(Result<usize, String>) + Send + 'static) -> Result<(), String> {
     let owner = owner_of(session, active, ids, login)?;
     let shared = ids.first().is_some_and(|id| crate::shared_mail::is_shared(id));
     crate::writeq::other(q, &owner, move |w: &jmap::Client| {
         // the client is scoped to the rows' account: its own id is theirs
         let acct = w.account.clone();
+        if let RestoreGuard::InFolder(role) = guard { return restore_in_folder(w, &patches, role, shared); }
         if shared { crate::shared_mail::check_restore(w, &patches)?; }
-        if phish {
+        if matches!(guard, RestoreGuard::Phishing) {
             let junk = w.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
-            let ids: Vec<Value> = patches.iter().map(|(id, _)| Value::from(id.clone())).collect();
+            let ids: Vec<_> = patches.iter().map(|(id, _)| json!(id)).collect();
             let current = w.get_all("Email/get", &acct, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
             if !ids.iter().all(|id| current.iter().any(|m| m["id"] == *id && m["mailboxIds"][&junk] == true && crate::phish::marked(m))) {
                 return Err("A reported message is no longer in Junk.".into());
             }
         }
         let (_, bad) = w.update("Email/set", &acct, patches)?;
-        if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
+        if bad.is_empty() { Ok(0) } else { Err(bad.join("; ")) }
     }, done);
     Ok(())
 }
@@ -199,6 +218,30 @@ mod row_source_tests {
     /// go through the row's own client, in the shared account's one write lane, in that order,
     /// and never to the account on screen (before, the action went through the active
     /// account's lane and could overtake the mark-read, or change its own message "m1").
+    #[test]
+    fn restoring_a_conversation_skips_moved_mail_and_ignores_unrelated_email_state() {
+        for role in ["trash", "junk"] {
+            let client = jmap::Client::fake("https://restore.example.test", "A", &[], move |req| {
+                match req[0][0].as_str() {
+                    Some("Mailbox/get") => Ok(vec![json!(["Mailbox/get", {"list": [{"id": "target", "role": role}]}, "m"])]),
+                    Some("Email/get") => Ok(vec![json!(["Email/get", {"state": "before-unrelated-change", "list": [
+                        {"id": "keep", "mailboxIds": {"target": true, "archive": true}},
+                        {"id": "moved", "mailboxIds": {"archive": true}}
+                    ]}, "g"])]),
+                    Some("Email/set") => {
+                        assert!(req[0][1].get("ifInState").is_none());
+                        assert_eq!(req[0][1]["update"], json!({"keep": {"mailboxIds/target": null, "mailboxIds/inbox": true}}));
+                        Ok(vec![json!(["Email/set", {"oldState": "after-unrelated-change", "updated": {"keep": null}}, "u"])])
+                    }
+                    _ => panic!("unexpected test request: {req}"),
+                }
+            });
+            let patches = ["keep", "moved", "missing"]
+                .map(|id| (id.into(), json!({"mailboxIds/target": null, "mailboxIds/inbox": true})));
+            assert_eq!(restore_in_folder(&client, &patches, role, false).unwrap(), 2);
+        }
+    }
+
     #[test]
     fn a_shared_rows_mark_read_and_next_action_share_one_lane_in_order() {
         let log: Calls = Default::default();
@@ -396,7 +439,7 @@ mod row_source_tests {
         assert_eq!(groups.len(), 1);
         for (group, patches) in groups {
             let t2 = tx.clone();
-            queue_restore(&q, &alice, "alice@barbican.test", &group, patches, false, login.clone(), move |r| { let _ = t2.send(r); }).expect("queued");
+            queue_restore(&q, &alice, "alice@barbican.test", &group, patches, RestoreGuard::None, login.clone(), move |r| { let _ = t2.send(r.map(|_| ())); }).expect("queued");
         }
         rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap().expect("undone");
         let back = bob.get_all("Email/get", &bob.account, &[json!(bid)], Some(&json!(["mailboxIds"]))).unwrap();
@@ -467,7 +510,7 @@ mod row_source_tests {
         // its mark through the server (read back as a draft opened again reads it)
         let mut d = jmap::Outgoing { from: "alice@barbican.test".into(), to: "bob@barbican.test".into(), subject: format!("Re: {tag} draft"), text: "Here.".into(), ..Default::default() };
         d.missing_attachments = Some("plan.txt: the other account did not answer".into());
-        let draft = alice.save_draft(&d, None, &[]).expect("draft saved");
+        let draft = alice.save_draft(&d, None, &Default::default()).expect("draft saved");
         let back = alice.email_body(&draft).unwrap();
         assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some("plan.txt: the other account did not answer"));
         eprintln!("PASS a draft keeps its missing-attachments mark on the server");
@@ -512,7 +555,7 @@ mod row_source_tests {
         // its Undo, as undo_move sends it
         for (group, patches) in undo_groups(&u, &["in".to_string(), "trash-A".to_string()], Some("in")) {
             let t = tx.clone();
-            queue_restore(&q, &alice, "alice@example.test", &group, patches, false, login.clone(), move |r| { let _ = t.send(r); }).expect("queued");
+            queue_restore(&q, &alice, "alice@example.test", &group, patches, RestoreGuard::None, login.clone(), move |r| { let _ = t.send(r.map(|_| ())); }).expect("queued");
         }
         // a mark
         let p = crate::ui::actions::run_resolved(&ids, "star", crate::unified::FOLDER_ID, "", &ids);

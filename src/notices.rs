@@ -55,7 +55,7 @@ pub struct Entry {
 
 /// The list behind the bell.
 #[derive(Default, Clone, Debug, PartialEq)]
-pub struct Center { pub entries: Vec<Entry>, dismissed: Vec<String>, next: u64 }
+pub struct Center { pub entries: Vec<Entry>, dismissed: Vec<String>, pending_acks: HashSet<String>, next: u64 }
 
 impl Center {
     /// Takes out the entries of mail that belongs to one of the logins `accounts` (their sender
@@ -68,6 +68,7 @@ impl Center {
             !acc.as_deref().is_some_and(|a| accounts.contains(&a))
         });
         self.dismissed.retain(|id| !notice_login(id).as_deref().is_some_and(|a| accounts.contains(&a)));
+        self.pending_acks.retain(|id| !notice_login(id).as_deref().is_some_and(|a| accounts.contains(&a)));
     }
     /// Newest first, the last [`MAX_ENTRIES`] kept.
     pub fn add(&mut self, level: Level, title: &str, body: &str, time: i64) -> String {
@@ -122,7 +123,7 @@ impl Center {
     pub fn to_json(&self) -> Value {
         let entries: Vec<_> = self.entries.iter().map(|e| json!({"id": e.id, "time": e.time, "level": e.level.name(),
             "title": e.title, "body": e.body, "read": e.read, "kind": e.kind.name(), "target": e.target})).collect();
-        json!({"entries": entries, "dismissed": self.dismissed})
+        json!({"entries": entries, "dismissed": self.dismissed, "pendingAcks": self.pending_acks})
     }
     /// What was saved; malformed entries are dropped (Bulwark isEntry).
     pub fn from_json(v: &Value) -> Center {
@@ -133,7 +134,9 @@ impl Center {
         })).collect()).unwrap_or_default();
         let dismissed = v["dismissed"].as_array().into_iter().flatten().filter_map(Value::as_str)
             .filter(|id| server_notice(id).is_some()).take(MAX_NOTIFICATIONS).map(str::to_owned).collect();
-        let mut center = Center { next: entries.len() as u64, entries, dismissed };
+        let pending_acks = v["pendingAcks"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .filter(|id| server_notice(id).is_some()).map(str::to_owned).collect();
+        let mut center = Center { next: entries.len() as u64, entries, dismissed, pending_acks };
         center.trim();
         center
     }
@@ -434,7 +437,7 @@ pub fn center<T>(f: impl FnOnce(&mut Center) -> T, save: bool) -> T {
 }
 
 fn save_center(c: &Center) -> std::io::Result<()> {
-    if c.entries.is_empty() && c.dismissed.is_empty() {
+    if c.entries.is_empty() && c.dismissed.is_empty() && c.pending_acks.is_empty() {
         return match std::fs::remove_file(path()) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -569,7 +572,6 @@ static ACKS: Mutex<Option<std::collections::HashMap<String, PendingAck>>> = Mute
 pub fn forget_session() {
     *PULLS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *ACKS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub fn begin_pull(c: &std::sync::Arc<Client>) -> Option<PullJob> {
@@ -657,35 +659,40 @@ pub fn next(ready: bool) -> Next {
 
 #[derive(Default)]
 struct PendingAck {
-    ids: [HashSet<String>; 2],
-    running: Option<std::sync::Weak<Client>>,
+    running: bool,
     retry: Option<std::time::Instant>,
-}
-
-fn ready_to_ack(owner: &str, kind: NoticeKind, ids: Vec<String>) {
-    if ids.is_empty() { return; }
-    let mut g = ACKS.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(Default::default).entry(owner.into()).or_default().ids[kind as usize].extend(ids);
 }
 
 /// Only an individual toast presents the notice itself. Summaries leave their members
 /// on the server until the user opens or dismisses those entries in the bell.
-pub fn shown(mut item: QItem) {
-    if item.detailed {
-        if let Some((kind, id)) = item.members.pop() { ready_to_ack(&item.owner, kind, vec![id]); }
-    }
+pub fn shown(mut item: QItem) -> std::io::Result<()> {
+    if !item.detailed { return Ok(()); }
+    let Some((kind, id)) = item.members.pop() else { return Ok(()) };
+    center(|c| {
+        let key = c.visible_to(Some(&item.owner)).find(|entry| server_notice(&entry.id)
+            .is_some_and(|(_, _, ty, _, server_id)| ty == kind.ty() && server_id == id))
+            .map(|entry| entry.id.clone());
+        if let Some(key) = key.filter(|key| !c.pending_acks.contains(key)) {
+            let mut next = c.clone();
+            next.pending_acks.insert(key);
+            save_center(&next)?;
+            *c = next;
+        }
+        Ok(())
+    }, false)
 }
 
 #[derive(Clone, Copy)]
 pub enum Interaction { Read, MarkAll, Dismiss, Clear }
 
 pub fn interact(ids: &[String], action: Interaction, save: bool) -> std::io::Result<()> {
-    let keys = center(|c| -> std::io::Result<Vec<ServerNotice>> {
+    center(|c| {
         let mut next = c.clone();
-        let mut keys = Vec::new();
         for id in ids {
-            if matches!(action, Interaction::Read | Interaction::Dismiss) {
-                if let Some(key) = next.entries.iter().find(|e| &e.id == id).and_then(|e| server_notice(&e.id)) { keys.push(key); }
+            if save && matches!(action, Interaction::Read | Interaction::Dismiss)
+                && server_notice(id).is_some() && next.entries.iter().any(|e| &e.id == id)
+            {
+                next.pending_acks.insert(id.clone());
             }
             match action {
                 Interaction::Read | Interaction::MarkAll => next.mark_read(id),
@@ -694,43 +701,55 @@ pub fn interact(ids: &[String], action: Interaction, save: bool) -> std::io::Res
         }
         if save { save_center(&next)?; }
         *c = next;
-        Ok(keys)
-    }, false)?;
-    if save {
-        for (owner, _, ty, _, id) in keys {
-            if let Some(kind) = NoticeKind::from_type(&ty) { ready_to_ack(&owner, kind, vec![id]); }
-        }
-    }
-    Ok(())
+        Ok(())
+    }, false)
 }
 
-/// Run the scoped acknowledgement jobs off the window thread. Refusals stay queued
-/// and retry at most twice a minute while the login is active.
+fn ack_batch(c: &Client, kind: NoticeKind, pending: &HashSet<String>) -> Vec<(String, String)> {
+    let owner = c.state_key();
+    let account = kind.account(c);
+    pending.iter().filter_map(|key| {
+        let (target, _, ty, acc, id) = server_notice(key)?;
+        (owner == target && kind.ty() == ty && account == acc).then(|| (key.clone(), id))
+    }).collect()
+}
+
+/// Run the scoped acknowledgement jobs off the window thread. Pending keys stay on disk
+/// until the server confirms the write, including while the worker is in flight.
 pub fn flush_acknowledgements(c: &std::sync::Arc<Client>) {
     let owner = c.state_key();
-    let session = std::sync::Arc::downgrade(c);
-    let ids = {
+    let batches = {
         let mut acks = ACKS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(p) = acks.as_mut().and_then(|a| a.get_mut(&owner)) else { return };
-        if p.running.is_some() || p.retry.is_some_and(|at| at > std::time::Instant::now()) || p.ids.iter().all(HashSet::is_empty) { return; }
-        p.running = Some(session.clone());
-        std::mem::take(&mut p.ids)
+        let state = acks.get_or_insert_with(Default::default).entry(owner.clone()).or_default();
+        if state.running || state.retry.is_some_and(|at| at > std::time::Instant::now()) { return; }
+        let batches = center(|history| NoticeKind::ALL.map(|kind| ack_batch(c, kind, &history.pending_acks)), false);
+        if batches.iter().all(Vec::is_empty) { return; }
+        state.running = true;
+        batches
     };
     let c = c.clone();
     std::thread::spawn(move || {
-        let failed: [Vec<String>; 2] = ids.map(|ids| ids.into_iter().collect());
-        let mut failed = failed;
-        for kind in NoticeKind::ALL {
-            let ids = &mut failed[kind as usize];
-            *ids = acknowledge(&c, kind, ids);
+        let mut retry = false;
+        let mut confirmed = Vec::new();
+        for (kind, batch) in NoticeKind::ALL.into_iter().zip(batches) {
+            let ids: Vec<_> = batch.iter().map(|(_, id)| id.clone()).collect();
+            let failed: HashSet<_> = acknowledge(&c, kind, &ids).into_iter().collect();
+            retry |= !failed.is_empty();
+            confirmed.extend(batch.into_iter().filter(|(_, id)| !failed.contains(id)).map(|(key, _)| key));
+        }
+        if !confirmed.is_empty() {
+            retry |= center(|history| {
+                let mut next = history.clone();
+                for key in confirmed { next.pending_acks.remove(&key); }
+                if save_center(&next).is_err() { return true; }
+                *history = next;
+                false
+            }, false);
         }
         let mut acks = ACKS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = acks.as_mut().and_then(|a| a.get_mut(&owner))
-            .filter(|p| p.running.as_ref().is_some_and(|running| running.ptr_eq(&session)))
-        {
-            p.running = None;
-            p.retry = failed.iter().any(|ids| !ids.is_empty()).then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
-            for (pending, ids) in p.ids.iter_mut().zip(failed) { pending.extend(ids); }
+        if let Some(state) = acks.as_mut().and_then(|a| a.get_mut(&owner)) {
+            state.running = false;
+            state.retry = retry.then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
         }
     });
 }
@@ -781,6 +800,22 @@ fn retain_durable(c: &Client, login: &str, shares: &[Value], events: &[Value], n
 #[cfg(test)]
 pub fn retain_server_notices(c: &Client, login: &str, shares: &[Value], events: &[Value], name_of: impl Fn(&Value) -> Option<String>) {
     retain_durable(c, login, shares, events, &name_of).expect("persist test fixture notice");
+}
+
+#[cfg(test)]
+pub(crate) fn reload_test_notice_history() {
+    *ACKS.lock().unwrap() = None;
+    *CENTER.lock().unwrap() = None;
+}
+
+#[cfg(test)]
+pub(crate) fn test_ack_backing_off(c: &Client) -> bool {
+    ACKS.lock().unwrap().as_ref().and_then(|acks| acks.get(&c.state_key())).is_some_and(|state| !state.running && state.retry.is_some())
+}
+
+#[cfg(test)]
+pub(crate) fn test_ack_pending(id: &str) -> bool {
+    center(|history| history.pending_acks.contains(id), false)
 }
 
 #[cfg(test)]
@@ -1177,8 +1212,9 @@ mod session_tests {
         let toast = toasts.pop().unwrap();
         assert_eq!(toast.toast.text, "80 notifications while you were away");
         assert_eq!(toast.members.len(), 80);
-        shown(toast);
-        assert!(ACKS.lock().unwrap().as_ref().is_none_or(|acks| !acks.contains_key(owner)));
+        shown(toast).unwrap();
+        assert!(center(|history| history.pending_acks.iter().all(|key|
+            server_notice(key).is_none_or(|(target, ..)| target != owner)), false));
     }
 
     #[test]
@@ -1213,12 +1249,12 @@ mod session_tests {
             let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path()).unwrap()).unwrap());
             assert!(saved.entries.contains(entry));
         }, false);
-        let pending = || ACKS.lock().unwrap().as_ref().and_then(|a| a.get(&job.owner))
-            .is_some_and(|p| p.ids[NoticeKind::Event as usize].contains("pending"));
+        let pending = || center(|history| ack_batch(&c, NoticeKind::Event, &history.pending_acks)
+            .iter().any(|(_, id)| id == "pending"), false);
         assert!(!pending());
         let toast = QUEUE.lock().unwrap().as_mut().unwrap().next(Some(&job.owner), true);
         let Next::Show(toast) = toast else { panic!("no queued notice") };
-        shown(toast);
+        shown(toast).unwrap();
         assert!(pending());
     }
 
@@ -1233,14 +1269,30 @@ mod session_tests {
 
         let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path()).unwrap()).unwrap());
         assert!(ids.iter().all(|id| saved.entries.iter().any(|e| &e.id == id && e.read)));
-        let pending = || ACKS.lock().unwrap().as_ref().and_then(|a| a.get(&owner))
-            .map(|a| a.ids[NoticeKind::Share as usize].clone()).unwrap_or_default();
+        let pending = || center(|history| ack_batch(&c, NoticeKind::Share, &history.pending_acks)
+            .into_iter().map(|(_, id)| id).collect::<HashSet<_>>(), false);
         assert!(pending().is_empty());
 
         interact(&ids[..1], Interaction::Read, true).unwrap();
         assert_eq!(pending(), HashSet::from(["open".into()]));
         interact(&ids[1..], Interaction::Dismiss, true).unwrap();
         assert_eq!(pending(), HashSet::from(["open".into(), "dismiss".into()]));
+    }
+
+    #[test]
+    fn pending_acknowledgements_survive_reload_and_keep_their_account_scope() {
+        let alice = Client::fake("https://notice-restart.example.test", "A", &[], |_| panic!("no network"));
+        let bob = Client::fake("https://notice-restart.example.test", "B", &[], |_| panic!("no network"));
+        let key = |owner, account| format!("notice:{}", json!([owner, "login", "ShareNotification", account, "same"]));
+        let mut original = Center::default();
+        let alice_key = key(alice.state_key(), "A");
+        let bob_key = key(bob.state_key(), "B");
+        original.pending_acks.extend([alice_key.clone(), bob_key.clone(), key(alice.state_key(), "former")]);
+        let saved = serde_json::to_string(&original.to_json()).unwrap();
+        let reopened = Center::from_json(&serde_json::from_str(&saved).unwrap());
+        assert_eq!(ack_batch(&alice, NoticeKind::Share, &reopened.pending_acks), [(alice_key, "same".into())]);
+        assert_eq!(ack_batch(&bob, NoticeKind::Share, &reopened.pending_acks), [(bob_key, "same".into())]);
+        assert!(ack_batch(&alice, NoticeKind::Event, &reopened.pending_acks).is_empty());
     }
 
     #[test]

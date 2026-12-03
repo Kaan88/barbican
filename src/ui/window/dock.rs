@@ -43,6 +43,7 @@ pub(super) enum DockHit { Chip(u64), Close(u64), Restore, Discard }
 #[derive(Default)]
 pub(super) struct Dock {
     pub slots: Vec<Slot>,
+    pub(super) protected_drafts: Arc<jmap::ProtectedDrafts>,
     seq: u64,
     hits: Vec<(DockHit, Rect)>,
     hover: Option<DockHit>,
@@ -154,14 +155,19 @@ impl Shell {
         true
     }
 
-    pub(super) fn draft_ids_in_use(&self) -> Vec<String> {
+    pub(super) fn protect_draft(&self, id: &str) {
+        self.dock.protected_drafts.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+    }
+
+    pub(super) fn refresh_protected_drafts(&self) {
         let active = self.composer.as_ref().and_then(|_| compose::snapshot().draft_id().map(String::from));
-        active.into_iter().chain(self.dock.slots.iter().filter_map(|s| s.state.draft_id().map(String::from))).collect()
+        let mut protected = self.dock.protected_drafts.lock().unwrap_or_else(|e| e.into_inner());
+        *protected = active.into_iter().chain(self.dock.slots.iter().filter_map(|s| s.state.draft_id().map(String::from))).collect();
     }
 
     /// Saves parked draft `id` to the server (over its earlier draft, if it has one).
     fn park_save(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
-        let protected = self.draft_ids_in_use();
+        let protected = self.dock.protected_drafts.clone();
         let offline = !matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let Some(s) = self.dock.slot(id) else { return };
         if offline { s.save = Save::Failed("Not connected".into()); s.then = Then::Stay; return cx.request_redraw_all(); }
@@ -220,6 +226,7 @@ impl Shell {
             }
             parked::Next::Stay => { if let Some(s) = self.dock.slot(id) { if s.then == Then::Resume { s.then = Then::Stay; } } }
         }
+        self.refresh_protected_drafts();
         if self.dock.switch_wait {
             if failed { self.dock.switch_wait = false; self.status = parked::switch_note(true).into(); }
             else if self.dock.unsaved() == 0 { self.dock.switch_wait = false; self.status = "Drafts saved: you can switch accounts or sign out now.".into(); }
@@ -425,6 +432,18 @@ impl Shell {
 
     /// Restore: each recovered draft becomes a parked one (a chip) and is saved to the server.
     fn recovery_restore(&mut self, cx: &mut Cx<'_, Msg>) {
+        let (ids, kept_original) = self.recover_slots();
+        for id in ids { self.park_save(cx, id); }
+        self.status = if kept_original {
+            "Recovered copies are being saved to Drafts. The original drafts were kept."
+        } else {
+            "Recovered drafts restored: they are being saved to Drafts."
+        }.into();
+        cx.request_redraw_all();
+    }
+
+    /// Protect every recovered slot before the caller can start any of their saves.
+    fn recover_slots(&mut self) -> (Vec<u64>, bool) {
         let entries = std::mem::take(&mut self.dock.recovered);
         // the open composer's own state is put aside while the slots are built, and given back
         let (cur, cur_doc) = (compose::snapshot(), crate::rte::doc());
@@ -467,13 +486,8 @@ impl Shell {
         }
         compose::restore(cur);
         crate::rte::set_doc(cur_doc);
-        for id in ids { self.park_save(cx, id); }
-        self.status = if kept_original {
-            "Recovered copies are being saved to Drafts. The original drafts were kept."
-        } else {
-            "Recovered drafts restored: they are being saved to Drafts."
-        }.into();
-        cx.request_redraw_all();
+        self.refresh_protected_drafts();
+        (ids, kept_original)
     }
 
     /// Discard: the recovered drafts are dropped for good.
@@ -491,7 +505,7 @@ impl Shell {
     fn dock_close(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
         let Some(s) = self.dock.slot(id) else { return };
         match parked::on_close(&s.save, &mut s.then) {
-            Step::Now => { self.rec_remove_slot(id); self.dock.slots.retain(|s| s.id != id); self.status = "Draft saved.".into(); }
+            Step::Now => { self.rec_remove_slot(id); self.dock.slots.retain(|s| s.id != id); self.refresh_protected_drafts(); self.status = "Draft saved.".into(); }
             Step::Later => {}
             Step::SaveFirst => self.park_save(cx, id),
         }
@@ -673,7 +687,26 @@ fn toast_bottom(h: f32, dock_top: Option<f32>, footer_top: Option<f32>, least: f
 
 #[cfg(test)]
 mod tests {
-    use super::toast_bottom;
+    use super::*;
+
+    #[test]
+    fn recovery_protects_all_drafts_before_starting_any_saves() {
+        let mut shell = Shell::new(true);
+        shell.dock.recovered = ["one", "two"].into_iter().map(|id| {
+            crate::recovery::Entry::from_outgoing(id, "test", "New message", "", 0, &jmap::Outgoing {
+                replaces_draft: Some(id.into()),
+                text: "Recovered text".into(),
+                ..Default::default()
+            })
+        }).collect();
+        let protected = shell.dock.protected_drafts.clone();
+        assert!(protected.lock().unwrap().is_empty());
+        let (ids, kept_original) = shell.recover_slots();
+        assert_eq!(ids.len(), 2);
+        assert!(!kept_original);
+        assert_eq!(*protected.lock().unwrap(), HashSet::from(["one".into(), "two".into()]));
+        assert!(shell.dock.slots.iter().all(|slot| slot.save == Save::Unsaved));
+    }
 
     /// The toasts stand on the foot of their page: it ends above Send and the dock, so no toast
     /// covers them; with neither, the window's foot.

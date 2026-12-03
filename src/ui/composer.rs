@@ -705,7 +705,7 @@ impl Composer {
         BodyReplacement { old_len: text.len(), replaced, markers }
     }
 
-    pub(super) fn track_replacement(&mut self, edit: BodyReplacement) {
+    pub(super) fn track_replacement(&mut self, edit: BodyReplacement, typed: &str) {
         let text = self.body.text();
         let start = edit.replaced.start;
         let Some(n) = text.len().checked_sub(edit.old_len - edit.replaced.len()) else {
@@ -714,7 +714,7 @@ impl Composer {
         };
         let end = start + n;
         let range = start..end;
-        if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        if text.get(range.clone()) != Some(typed) {
             self.track_quote();
             return;
         }
@@ -731,7 +731,7 @@ impl Composer {
     pub(super) fn replace_body_range(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
         let edit = self.body_replacement(range.clone());
         if !self.body.replace_range(range, text) { return false; }
-        self.track_replacement(edit);
+        self.track_replacement(edit, text);
         self.body_dirty = true;
         true
     }
@@ -2928,6 +2928,20 @@ mod tests {
         let out = sent(&mut c);
         assert!(out.html.unwrap().contains("<p>Lunch at <b>one</b>?</p><blockquote>older</blockquote>"));
         assert!(out.text.contains("Forwarded message"));
+    }
+
+    #[test]
+    fn an_edit_outside_the_predicted_selection_tracks_the_actual_quote_span() {
+        let m = reply_msg();
+        let o = compose::start(compose::ComposeKind::Forward, Some(&m), "me@example.com", &[]);
+        let mut c = Composer::new("Forward", "m1", &o);
+        let mut expected = c.quote.clone().unwrap();
+        let edit = c.body_replacement(0..0);
+        let original = c.body.text();
+        c.body.set_text(&format!("{original}\nA new paragraph"));
+        expected.track(c.body.text());
+        c.track_replacement(edit, "\nA new paragraph");
+        assert_eq!(c.quote.as_ref().unwrap().span(c.body.text()), expected.span(c.body.text()));
     }
 
     #[test]

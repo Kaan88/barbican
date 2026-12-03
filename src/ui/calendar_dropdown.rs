@@ -102,7 +102,7 @@ fn key_gate(open: bool, keyed: bool, event: &Event) -> Option<InputOutcome<usize
 
 fn finished(was_open: bool, open: bool, keyed: bool, event: &Event, out: &InputOutcome<usize>) -> bool {
     // A key can close the menu by committing even when the selection is unchanged.
-    if was_open && keyed && matches!(event, Event::Key(k) if !matches!(k.name, Some(KeyName::Escape | KeyName::Tab))) {
+    if was_open && keyed && matches!(event, Event::Key(k) if !matches!(k.name, Some(KeyName::Tab))) {
         return false;
     }
     !open && (was_open
@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_picks_keep_focus_and_mouse_picks_and_escape_release_it() {
+    fn keyboard_picks_and_first_escape_keep_focus() {
         let enter = key(KeyName::Enter, Mods::default(), false);
         let escape = key(KeyName::Escape, Mods::default(), false);
         let redraw = InputOutcome::Redraw;
@@ -191,7 +191,9 @@ mod tests {
         assert!(!finished(true, false, true, &enter, &InputOutcome::Chosen(1)));
         assert!(!finished(true, false, true, &enter, &redraw));
         assert!(finished(true, false, true, &release, &InputOutcome::Chosen(1)));
-        assert!(finished(true, false, true, &escape, &redraw));
+        assert!(!finished(true, false, true, &escape, &redraw));
+        assert_eq!(key_gate(false, true, &key(KeyName::Char('w'), Mods::default(), false)), Some(InputOutcome::Taken));
+        assert_eq!(key_gate(false, true, &enter), None, "Enter reaches the dropdown to reopen it");
         assert!(finished(false, false, true, &escape, &redraw));
         assert!(!finished(false, true, true, &enter, &redraw));
     }

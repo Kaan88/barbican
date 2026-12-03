@@ -43,6 +43,15 @@ use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
 use searching::SearchUi;
 mod reader_actions;
+
+#[cfg(test)]
+pub(crate) fn restore_in_folder_for_test(client: &Arc<jmap::Client>, role: &'static str, patches: Vec<(String, Value)>) -> Result<usize, String> {
+    let ids = patches.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+    let (tx, rx) = std::sync::mpsc::channel();
+    reader_actions::queue_restore(crate::writeq::global(), client, &client.username, &ids, patches,
+        reader_actions::RestoreGuard::InFolder(role), |_| None, move |r| { let _ = tx.send(r); })?;
+    rx.recv_timeout(Duration::from_secs(15)).map_err(|e| e.to_string())?
+}
 use super::folder_tree::{FolderTree, Key};
 use super::layout::{self, Frame, RailItem};
 use super::list::{self as mlist, Hit, MessageList};
@@ -2545,6 +2554,7 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.refresh_files_preview_undo();
         self.load_copy_children(cx);
         // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)
         self.body_after(cx);
@@ -3481,10 +3491,11 @@ impl Shell {
         let mut blocked_buttons = Vec::new();
         if let Some(i) = hover.filter(|&i| self.mlist.rows.get(i).is_some_and(|row| crate::shared_mail::is_shared(&row.id))) {
             use mlist::RowAction::*;
-            let ids = std::slice::from_ref(&self.mlist.rows[i].id);
+            let row = std::slice::from_ref(&self.mlist.rows[i].id);
+            let ids = mail::row_action_ids(&row[0]);
             let folder = self.open.as_deref().unwrap_or(mail::CONV);
             blocked_buttons.extend([Delete, Star, Read, Archive, Tag, Spam].into_iter().filter(|&part|
-                self.row_mail_action(i, part).is_some_and(|action| self.shared_action_error(ids, action, folder).is_some())));
+                self.row_mail_action(i, part).is_some_and(|action| self.resolved_shared_action_error(&ids, &mail::resolve_row_toggle(row, action), folder).is_some())));
         }
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons };
         let pointer_in = body.contains(px, py);
@@ -3956,6 +3967,10 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == files_view::FILES_CLEAR_TIMER {
+            self.files_clear_timeout(cx);
+            return;
+        }
         if name == crate::ui::composer_spell::TIMER {
             self.check_spelling();
             return;
@@ -4141,13 +4156,20 @@ impl App for Shell {
             if let Some(r) = self.focus_rect(cx, id) { focus::draw_ring(p, &pal, r, self.m.radius); }
         }
         self.sync_toasts(cx);
-        let toast_page = self.toast_page(&f, w, h);
-        if !self.files_has_preview() { self.draw_toasts(p, cx.anim(), toast_page); }
+        self.refresh_files_preview_undo();
+        let mut toast_page = self.toast_page(&f, w, h);
+        let preview = self.files_has_preview();
+        if !preview { self.draw_toasts(p, cx.anim(), toast_page); }
         self.draw_transfer(cx, p);
         // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
         // the dialogs, menus and popups (none shows while one is open)
         self.draw_tip(p, w, h);
-        self.draw_files_overlays(p, &f);
+        let toast_height = if preview { self.preview_toast_height() } else { 0.0 };
+        self.draw_files_overlays(p, &f, toast_height);
+        if preview {
+            toast_page.h -= self.files_toast_offset();
+            self.draw_toasts(p, cx.anim(), toast_page);
+        }
         self.draw_modals(cx, p);
         self.draw_folder_rename(cx, p);
         self.draw_folder_ui(cx, p);
