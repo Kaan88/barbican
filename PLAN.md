@@ -251,6 +251,15 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
 - Claude starts in the canonical directory used to locate its transcript. The bridge keeps
   64 peer slots with a 200 ms handshake deadline so 32 stalled handshakes leave room for
   the authenticated CLI.
+- Merged origin/main at 72b2947 after the fixes. Both assistant memory and shared-mail
+  Settings rows and actions are available on the merged branch.
+- The Windows suite passed 2,069 unit tests and two integration tests, with 30 ignored by
+  default. The separate loopback fixture passed on Alice and Bob. It reviewed and stored
+  the exact approved memory text, declined a filter with Bob's Sieve script unchanged,
+  refused both raw move forms and removed the test message and note.
+- The release build emitted zero warnings. The verified mdmail-ai3.exe copy passed all 12
+  light and dark chat and approval probes in the background. The mockshot report is in
+  review/img/v32-ai/round3. Claude verification used a fake CLI and an isolated home.
 
 ## Slint removal
 
