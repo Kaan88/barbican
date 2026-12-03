@@ -1819,24 +1819,24 @@ impl Shell {
                 let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
                 match m.pick_label(rest, std::time::Instant::now()) {
                     Some(Some(p)) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) }
-                    Some(None) => "ok submenu".into(),
+                    Some(None) => { cx.request_redraw_all(); "ok submenu".into() },
                     None => format!("no item {rest}"),
                 }
             }
             "menu-pick" => {
                 let Some(m) = self.menu.as_mut() else { return Some("no menu".into()) };
                 let want = rest.trim().to_lowercase();
-                let i = rest.trim().parse::<usize>().ok().or_else(|| m.items.iter().position(|it| it.label.replace('&', "").to_lowercase().starts_with(&want)));
+                let available = |i: usize| m.is_shown(i) && m.items[i].enabled;
+                let i = rest.trim().parse::<usize>().ok().filter(|&i| available(i)).or_else(|| {
+                    m.items.iter().enumerate().position(|(i, it)| available(i) && it.label.replace('&', "").to_lowercase().starts_with(&want))
+                });
                 let Some(i) = i else { return Some(format!("no item {rest}")) };
-                let r = m.row_rect(i);
-                m.pointer(r.cx(), r.cy());
-                // not laid out where the pointer went: the keyboard's way down to it
-                if m.chosen() != m.items.get(i).map(|it| it.id.clone()) {
-                    m.pointer(-1.0, -1.0);
-                    for _ in 0..=i { m.step(true); }
-                }
-                match m.chosen() {
-                    Some(p) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) }
+                m.hover = Some(i);
+                match m.activate() {
+                    Some((p, keep)) => {
+                        if keep { self.menu_keep(cx, p); } else { self.menu_chose(cx, p); }
+                        format!("ok {}", self.rx.last)
+                    }
                     None => "that item cannot be chosen".into(),
                 }
             }
