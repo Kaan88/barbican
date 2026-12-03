@@ -2011,3 +2011,21 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
   over frosted chrome key-aware (or document it). Details in the lane report.
 - Not verified: 150 % scale (one 100 % monitor here), the focused window's Mica on a real screen,
   the keyboard focus returning to a page that stays parked a few frames longer after its menu.
+
+### v32-flicker review fixes and merge of origin/main 72b2947
+
+- A page shown again while parked under a closing popup (theme change, remote content let in)
+  kept a stale still for a popup opened within the fade-out. The pages' shows are recorded when
+  they park (`Shell::page_shows`) and the linger holds only while none changed; a changed page
+  comes back at once (its fade-out is then cut, as before v32-flicker) and the next popup captures
+  it afresh. `park-restyle` in tools/flicker drives it.
+- The Files preview is primed and shown only from a draw call whose damage holds its whole slot;
+  otherwise it waits a frame (redraw of the slot asked).
+- Merged origin/main 72b2947 (v32-composer, v32-push; toolkit still f43818d): only CHANGELOG and
+  PLAN conflicted; the park code in `reading.rs` merged untouched. On the merged build: park-repeat
+  0 flashes in 12 trials (light, dark), card and reader menus 0, Files preview only WebView2's own
+  PDF toolbar and bootstrap frames. Tests 2048 passed; mockshot 80/80 on 20 screens.
+- Found, not changed (also on main): switching the theme with an HTML message open shows the page
+  in the new colours for one frame (8 ms) before its own fade from the old rendering runs (dark,
+  white, grey, then light). It is inside the page (the reader shell's `reshow`/`reveal`, the view
+  stays placed), `theme-reader` in tools/flicker.

@@ -348,6 +348,37 @@ def case_park_changed(r):
     page.close()
 
 
+def case_park_restyle(r):
+    """A page shown again while it stays parked after its menu closed (the theme changes within
+    the menu's fade-out), then a second menu at once: it must open over the page in the new theme,
+    not over the first menu's still (v32-flicker review). Each trial is its own recording."""
+    r.s("open 2")
+    time.sleep(2.5)
+    page = r.page()
+    for k in range(int(os.environ.get("FLICKER_TRIALS", "4"))):
+        theme = "dark" if k % 2 == 0 else "light"
+        def restyle():
+            page.rclick(60, 40); time.sleep(0.6)
+            r.s("key escape")
+            r.s(f"theme {theme}")
+            page.rclick(240, 140); time.sleep(0.8)
+            r.s("key escape"); time.sleep(0.7)
+        r.record(f"restyle-{k}", restyle)
+        time.sleep(1.0)
+    page.close()
+
+
+def case_theme_reader(r):
+    """The theme switched while an HTML message is open (no menu): the page shows again in the
+    new colours under the window's cross-fade."""
+    r.s("open 2")
+    time.sleep(2.5)
+    def toggle():
+        for t in ("dark", "light", "dark", "light"):
+            r.s(f"theme {t}"); time.sleep(1.0)
+    r.record("theme-reader", toggle)
+
+
 def case_card_bodymenu(r):
     r.s("open 8")
     time.sleep(2.5)
@@ -454,6 +485,8 @@ CASES = {
     "card-menu": ("mockups-html", case_card_bodymenu),
     "park-repeat": ("mockups-html", case_park_repeat),
     "park-changed": ("mockups-html", case_park_changed),
+    "park-restyle": ("mockups-html", case_park_restyle),
+    "theme-reader": ("mockups-html", case_theme_reader),
     "list": ("mockups-html", case_list),
     "overlays": ("mockups-html", case_overlays),
 }
