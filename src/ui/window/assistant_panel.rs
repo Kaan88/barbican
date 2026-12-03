@@ -28,6 +28,7 @@ enum Hit {
 struct Run {
     id: Arc<()>,
     cancel: Cancel,
+    approval_scope: Cancel,
 }
 
 pub(super) struct Panel {
@@ -50,6 +51,7 @@ struct Passage {
     subject: String,
     text: String,
     message: Option<Arc<Value>>,
+    identity: Option<MessageId>,
 }
 
 impl Default for Panel {
@@ -84,8 +86,17 @@ impl Panel {
 
     fn stop(&mut self) {
         if let Some(run) = &self.run { run.cancel.cancel(); }
+        self.deny_approvals();
+    }
+
+    fn deny_approvals(&mut self) {
+        if let Some(run) = &self.run { run.approval_scope.cancel(); }
         while let Some(i) = self.log.pending { self.log.answer(i, false); }
         self.view.pressed = None;
+    }
+
+    fn accepts_approval(&self) -> bool {
+        self.open && self.run.as_ref().is_none_or(|r| !r.cancel.is_cancelled() && !r.approval_scope.is_cancelled())
     }
 
     fn hide(&mut self) {
@@ -95,10 +106,9 @@ impl Panel {
     }
 
     fn message_changed(&mut self) {
-        self.stop();
+        self.deny_approvals();
         self.selection = None;
         self.view.invalidate_geometry();
-        self.view.cancel_draft_load();
     }
 
     pub(super) fn reset(&mut self) {
@@ -119,7 +129,7 @@ impl Panel {
 
     fn event(&mut self, event: AnswerEvent) {
         let event = match event {
-            AnswerEvent::Approval(mut card) if !self.open || self.run.as_ref().is_some_and(|r| r.cancel.is_cancelled()) => {
+            AnswerEvent::Approval(mut card) if !self.accepts_approval() => {
                 if let Some(reply) = card.reply.take() { let _ = reply.send(false); }
                 return;
             }
@@ -131,7 +141,6 @@ impl Panel {
             }
         }
         self.log.event(event, self.reply.as_ref());
-
     }
 }
 
@@ -172,6 +181,18 @@ fn visible_text(text: &str) -> String {
 }
 
 type Sources = Vec<(String, Arc<jmap::Client>)>;
+
+fn row_identity<'a>(row: &str, sources: &'a Sources) -> Option<(MessageId, &'a jmap::Client)> {
+    let (user, shared, email) = crate::unified::parse_row(row).or_else(|| Some((sources.first()?.0.as_str(), None, row)))?;
+    let (_, client) = sources.iter().find(|(name, _)| name == user)?;
+    let id = MessageId { login: Login::id_for(client), account: shared.unwrap_or(&client.account).into(), id: email.into() };
+    Some((id, client))
+}
+
+fn reader_draft_target(wanted: &MessageId, loaded: &MessageId, original: &Value, client: &jmap::Client) -> Option<ReplyTarget> {
+    if loaded != wanted { return None; }
+    ReplyTarget::verified(wanted.clone(), original, &client.scoped(&wanted.account), false)
+}
 
 struct AppMail {
     generation: u64,
@@ -264,6 +285,7 @@ struct UiHost {
     id: Arc<()>,
     cancel: Cancel,
     generation: u64,
+    approval_scope: Cancel,
     login: String,
     sources: Vec<(String, String, String)>, // opaque id, app login, primary JMAP account
     events: Arc<std::sync::Mutex<Vec<AnswerEvent>>>,
@@ -331,10 +353,22 @@ fn approval_event(description: &str, opts: tools::Approve<'_>) -> (AnswerEvent, 
 
 impl tools::Host for UiHost {
     fn approve(&self, description: &str, opts: tools::Approve<'_>, signal: &Cancel) -> bool {
-        if self.cancel.is_cancelled() || signal.is_cancelled() || !app::is_current(self.generation) { return false; }
+        if self.cancel.is_cancelled() || self.approval_scope.is_cancelled() || signal.is_cancelled() || !app::is_current(self.generation) {
+            return false;
+        }
         let (event, reply) = approval_event(description, opts);
-        if !self.emit(event) { return false; }
-        reply.is_none_or(|rx| self.wait(rx, signal).unwrap_or(false))
+        if let Some(rx) = reply {
+            return self.emit(event) && self.wait(rx, signal).unwrap_or(false);
+        }
+        // Automatic actions also cross the window queue before authorization. A reader switch
+        // already in that queue must be able to invalidate the action before it begins.
+        let signal = signal.clone();
+        self.on_window(move |sh, cx| {
+            if !sh.ai.accepts_approval() || signal.is_cancelled() { return Err(tools::STOPPED.into()); }
+            sh.ai.event(event);
+            sh.ai_redraw(cx);
+            Ok(())
+        }).is_ok()
     }
 
     fn open_message(&self, m: context::MessageRef<'_>) -> Result<(), String> {
@@ -392,20 +426,63 @@ impl tools::Host for UiHost {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Shortcut { Open, Focus, Close }
+
+fn panel_shortcut(open: bool, focused: bool) -> Shortcut {
+    match (open, focused) {
+        (false, _) => Shortcut::Open,
+        (true, false) => Shortcut::Focus,
+        (true, true) => Shortcut::Close,
+    }
+}
+
 impl Shell {
     pub(super) fn ai_matches(&self, id: &Arc<()>) -> bool {
         self.ai.run.as_ref().is_some_and(|r| Arc::ptr_eq(&r.id, id))
     }
 
     pub(super) fn ai_toggle(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.ai_visible() {
-            self.ai_hide(cx);
-        } else { self.ai_open(cx); }
+        match panel_shortcut(self.ai_visible(), self.ai_has_keyboard()) {
+            Shortcut::Open => self.ai_open(cx),
+            Shortcut::Focus => self.ai_focus_pane(cx),
+            Shortcut::Close => self.ai_hide(cx),
+        }
         cx.request_redraw_all();
     }
 
     pub(super) fn ai_hide(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai.hide();
+        self.ai_release_focus();
+        crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
+        cx.set_ime_focus(None);
+    }
+
+    pub(super) fn ai_release_focus(&mut self) {
+        if self.focus.is_focused(Fid::Assistant) {
+            if self.reader_shown() { self.focus.focus(Fid::Reader); }
+            else if self.list_shown() { self.focus.focus(Fid::List); }
+            else { self.focus.blur(); }
+        }
+    }
+
+    pub(super) fn ai_focus_pane(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.declare_focus(self.frame(cx).search.is_some());
+        self.focus.focus(Fid::Assistant);
+        self.ai.view.focus = Some(Hit::Prompt);
+        self.ai.view.reveal_pending = true;
+        if !self.background {
+            if let Some(id) = self.body.key_card.clone() {
+                if let Some(w) = self.card_page_web(&id) { w.focus(false); }
+            }
+            if let Some(w) = &self.web { w.focus(false); }
+        }
+        self.rx.web_focus = false;
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn ai_leave_keyboard(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai.view.blur();
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
         cx.set_ime_focus(None);
     }
@@ -431,17 +508,8 @@ impl Shell {
         self.ai.configure(settings);
         self.ai.open = true;
         self.ai.view.invalidate_geometry();
-        self.ai.view.focus = Some(Hit::Prompt);
-        self.ai.view.pressed = None;
         if self.ai.run.is_some() { self.ai_wake(cx); }
-        if !self.background {
-            if let Some(id) = self.body.key_card.clone() {
-                if let Some(w) = self.card_page_web(&id) { w.focus(false); }
-            }
-            if let Some(w) = &self.web { w.focus(false); }
-        }
-        self.rx.web_focus = false;
-        cx.request_redraw_all();
+        self.ai_focus_pane(cx);
     }
 
     pub(super) fn ai_enabled(&self) -> bool {
@@ -454,11 +522,14 @@ impl Shell {
         if !self.ai_visible() { self.ai_open(cx); }
         if !self.ai_visible() { return; }
         let subject = message.as_ref().and_then(|m| m["subject"].as_str()).unwrap_or("").to_owned();
+        let identity = if source == reader { self.shown_assistant_identity() }
+            else { row_identity(&source, &self.ai_sources()).map(|(id, _)| id) };
         self.ai.selection = Some(Passage {
             reader_row: reader, source_row: source, subject, message: message.map(Arc::new),
             text: text.chars().take(context::MAX_PASSAGE).collect(),
+            identity,
         });
-        self.ai.view.focus = Some(Hit::Prompt);
+        self.ai_focus_pane(cx);
         if let Some(prompt) = prompts::passage_prompt(action, &self.ai.settings) {
             let label = if action == prompts::PassageAsk::Explain { "Explain this" } else { "Translate this" };
             self.ai_send_text(cx, label.into(), prompt);
@@ -474,14 +545,14 @@ impl Shell {
         if !self.demo || !crate::automation::enabled() { return "error demo only".into(); }
         let (verb, text) = rest.split_once(' ').unwrap_or((rest, ""));
         match verb {
-            "open" => { if !self.ai_visible() { self.ai_open(cx); } }
+            "open" => { if !self.ai_visible() { self.ai_open(cx); } else { self.ai_focus_pane(cx); } }
             "send" => {
                 if !self.ai_visible() { self.ai_open(cx); }
                 self.ai.prompt.set_text(text);
                 self.ai_send(cx);
             }
             "state" => return json!({
-                "open": self.ai_visible(), "busy": self.ai.run.is_some(),
+                "open": self.ai_visible(), "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
                 "width": self.frame(cx).assistant.w,
                 "input_lines": self.ai.prompt.text().split('\n').count(),
@@ -490,6 +561,15 @@ impl Shell {
             _ => return "usage: assistant open|send TEXT|state".into(),
         }
         "ok".into()
+    }
+
+    fn shown_assistant_identity(&self) -> Option<MessageId> {
+        let (row, client) = crate::reader::open_client();
+        let client = client?;
+        if self.rx.shown_row.as_deref() != Some(row.as_str()) { return None; }
+        Some(MessageId {
+            login: Login::id_for(&client), account: client.account.clone(), id: crate::unified::real_id(&row).into(),
+        })
     }
 
     fn ai_sources(&self) -> Sources {
@@ -521,22 +601,24 @@ impl Shell {
         let subject = passage.map(|p| p.subject.clone())
             .or_else(|| self.reader.head.as_ref().map(|h| h.subject.clone())).unwrap_or_default();
         let selection = passage.map(|p| p.text.clone()).unwrap_or_default();
-        let message = passage.and_then(|p| p.message.as_ref()).or(self.rx.msg.as_ref());
-        let opened = visible.as_deref().and_then(|row| {
-            let (user, shared, real) = crate::unified::parse_row(row).or_else(|| Some((sources.first()?.0.as_str(), None, row)))?;
-            let (_, client) = sources.iter().find(|(name, _)| name == user)?;
-            let id = MessageId { login: Login::id_for(client), account: shared.unwrap_or(&client.account).into(), id: real.into() };
-            Some((id, client))
-        });
-        if let Some((id, client)) = &opened {
-            self.ai.reply = message.and_then(|m| ReplyTarget::verified(id.clone(), m, &client.scoped(&id.account), false));
+        let (loaded_id, original) = if let Some(passage) = passage {
+            (passage.identity.clone(), passage.message.as_deref())
+        } else {
+            (self.shown_assistant_identity(), self.rx.msg.as_deref())
+        };
+        let opened = visible.as_deref().and_then(|row| row_identity(row, &sources));
+        if visible.is_some() {
+            self.ai.reply = opened.as_ref().and_then(|(id, client)| {
+                reader_draft_target(id, loaded_id.as_ref()?, original?, client)
+            });
         }
         let opened = opened.map(|(id, _)| id);
         let conversation = self.ai.conversation.take();
         let id = Arc::new(());
         let cancel = Cancel::new();
         let generation = app::session_gen();
-        self.ai.run = Some(Run { id: id.clone(), cancel: cancel.clone() });
+        let approval_scope = Cancel::new();
+        self.ai.run = Some(Run { id: id.clone(), cancel: cancel.clone(), approval_scope: approval_scope.clone() });
         self.ai.prompt.set_text("");
         self.ai.prompt.close_menu();
         self.ai.selection = None;
@@ -546,7 +628,7 @@ impl Shell {
         let demo = self.demo;
         std::thread::spawn(move || {
             if demo {
-                let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, login: String::new(), sources: vec![], events: Default::default() });
+                let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope, login: String::new(), sources: vec![], events: Default::default() });
                 demo_answer(host, &text, &cancel);
                 ai_finished(id, generation, None);
                 return;
@@ -563,7 +645,7 @@ impl Shell {
             convo.settings.claude_path = settings.claude_path;
             let mail = Arc::new(AppMail::new(generation, sources));
             let routes: Vec<_> = mail.list.iter().map(|(user, c, l)| (l.id.clone(), user.clone(), c.account.clone())).collect();
-            let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation,
+            let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope,
                 login: routes[0].0.clone(), sources: routes, events: Default::default() });
             let ctx = tools::Ctx::new(&convo.settings, host.clone(), mail, cancel);
             let open = opened.as_ref().map(|message| context::OpenMessage { message: message.message(), subject: &subject });

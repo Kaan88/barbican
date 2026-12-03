@@ -92,29 +92,36 @@ pub enum Inline {
 }
 
 /// Parses an answer. Never fails: a panic falls back to the whole text as [`Block::Plain`].
-pub fn parse(md: &str) -> Vec<Block> { parse_with_prefix(md, false).0 }
+pub fn parse(md: &str) -> Vec<Block> { parse_with_prefix(md, false, false).blocks }
 
-/// The complete blocks that can be kept across appends, and the line to resume from.
-pub(crate) fn parse_committed(md: &str) -> (Vec<Block>, usize, usize) {
-    parse_with_prefix(md, true)
+pub(crate) struct LayoutParse {
+    pub blocks: Vec<Block>,
+    pub stable_lines: usize,
+    pub stable_blocks: usize,
+    pub open_fence: Option<(usize, Fence)>,
 }
 
-fn parse_with_prefix(md: &str, streaming: bool) -> (Vec<Block>, usize, usize) {
+/// A streaming renderer owns the unfinished fence once its opening line is complete.
+pub(crate) fn parse_for_layout(md: &str, streaming: bool) -> LayoutParse {
+    parse_with_prefix(md, true, streaming)
+}
+
+fn parse_with_prefix(md: &str, checkpoint: bool, defer_fence: bool) -> LayoutParse {
     let text = md.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<String> = text.split('\n').map(String::from).collect();
     let run = std::panic::catch_unwind(|| {
         // A trailing partial line can change a block. A blank before it can be
         // significant too, since a following list item can continue across it.
-        let stable_limit = if streaming {
+        let stable_limit = if checkpoint {
             lines[..lines.len() - 1].iter().rposition(|line| !line.trim().is_empty())
         } else { None };
-        let complete_lines = if streaming { lines.len() - 1 } else { 0 };
-        let mut dom = Dom { stable_limit, complete_lines, ..Default::default() };
+        let complete_lines = if checkpoint { lines.len() - 1 } else { 0 };
+        let mut dom = Dom { stable_limit, complete_lines, defer_fence, ..Default::default() };
         let root = dom.add(N::Container(Vec::new()));
         render_blocks(&mut dom, &lines, root, 0);
-        (dom.blocks(root), dom.stable_line, dom.stable_count)
+        LayoutParse { blocks: dom.blocks(root), stable_lines: dom.stable_line, stable_blocks: dom.stable_count, open_fence: dom.open_fence }
     });
-    run.unwrap_or_else(|_| (vec![Block::Plain(md.to_string())], 0, 0))
+    run.unwrap_or_else(|_| LayoutParse { blocks: vec![Block::Plain(md.to_string())], stable_lines: 0, stable_blocks: 0, open_fence: None })
 }
 
 /// The plain text of inline content (labels, alt texts, a copy of the answer).
@@ -153,6 +160,8 @@ struct Dom {
     nodes: Vec<N>,
     stable_limit: Option<usize>,
     complete_lines: usize,
+    defer_fence: bool,
+    open_fence: Option<(usize, Fence)>,
     stable_line: usize,
     stable_count: usize,
 }
@@ -250,6 +259,33 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 fn re_fence() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     re(&R, r"^ {0,3}(`{3,}|~{3,})\s*([A-Za-z0-9_+#.-]*)[^`]*$")
+}
+
+pub(crate) struct Fence {
+    pub lang: String,
+    marker: u8,
+    length: usize,
+    indent: usize,
+}
+
+impl Fence {
+    fn opening(line: &str) -> Option<Self> {
+        let captures = re_fence().captures(line)?;
+        let marker = captures.get(1)?.as_str();
+        Some(Self {
+            lang: captures.get(2).map_or("", |m| m.as_str()).to_lowercase(),
+            marker: marker.as_bytes()[0], length: marker.len(), indent: indent_of(line),
+        })
+    }
+
+    pub fn closes(&self, line: &str) -> bool {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 { return false; }
+        let markers = trimmed.bytes().take_while(|&b| b == self.marker).count();
+        markers >= self.length && trimmed[markers..].bytes().all(|b| matches!(b, b' ' | b'\t'))
+    }
+
+    pub fn body_line(&self, line: &str) -> String { dedent(line, self.indent) }
 }
 
 /// `^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$`
@@ -413,25 +449,21 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
             continue;
         }
 
-        if let Some(fence) = re_fence().captures(line) {
+        if let Some(fence) = Fence::opening(line) {
             flush_para(dom, &mut para);
             dom.checkpoint(container, i);
-            let marker = fence.get(1).unwrap().as_str();
-            let ind = indent_of(line);
-            let lang = fence.get(2).map_or("", |m| m.as_str()).to_lowercase();
-            let close = Regex::new(&format!(r"^ {{0,3}}{}{{{},}}[ \t]*$", if marker.starts_with('`') { "`" } else { "~" }, marker.len())).unwrap();
-            let mut code = Vec::new();
-            i += 1;
-            while i < lines.len() && !close.is_match(&lines[i]) {
-                code.push(dedent(&lines[i], ind));
-                i += 1;
+            let body = i + 1;
+            i = lines[body..].iter().position(|line| fence.closes(line)).map_or(lines.len(), |offset| body + offset);
+            if container == 0 && dom.defer_fence && body <= dom.complete_lines && i >= dom.complete_lines {
+                dom.open_fence = Some((body, fence));
+                break;
             }
+            let text = lines[body..i].iter().map(|line| fence.body_line(line)).collect::<Vec<_>>().join("\n");
             let closed = i < lines.len();
             i += 1;
-            let text = code.join("\n");
             // Keep an unfinished email as a preview, with no composer actions.
-            let email = lang == "email" && closed;
-            dom.leaf(container, if email { Block::Email(text) } else { Block::Code { lang, text } });
+            let email = fence.lang == "email" && closed;
+            dom.leaf(container, if email { Block::Email(text) } else { Block::Code { lang: fence.lang, text } });
             if closed { dom.commit(container, i); }
             continue;
         }
@@ -1311,7 +1343,7 @@ fn committed_prefixes_match_full_markdown_across_partial_lines() {
     let mut offset = 0;
     for (i, _) in input.char_indices().skip(1).chain(std::iter::once((input.len(), ' '))) {
         let tail = &input[offset..i];
-        let (parsed, lines, complete) = parse_committed(tail);
+        let LayoutParse { blocks: parsed, stable_lines: lines, stable_blocks: complete, .. } = parse_for_layout(tail, false);
         assert_eq!(stable.iter().chain(&parsed).cloned().collect::<Vec<_>>(), parse(&input[..i]), "prefix {i}");
         if complete > 0 {
             stable.extend(parsed.into_iter().take(complete));

@@ -97,7 +97,7 @@ pub(super) enum Shape {
     Bubble,
     Frame { radius: f32, fill: Rgb, line: Rgb },
     Control { hit: Hit, label: String, kind: button::Kind, enabled: bool },
-    Scroll { children: Vec<Item>, extent: f32, horizontal: bool },
+    Scroll { children: Vec<Item>, extent: f32, horizontal: bool, ordered_lines: bool },
 }
 
 pub(super) struct Item {
@@ -113,15 +113,26 @@ struct Prefix {
     drafts: usize,
 }
 
+struct FencePreview {
+    syntax: markdown::Fence,
+    body_start: usize,
+    next_line: usize,
+    scroll: usize,
+    complete_items: usize,
+    complete_height: f32,
+    complete_extent: f32,
+}
+
 pub(super) struct Page {
     pub items: Vec<Item>,
     pub height: f32,
     prefix: Prefix,
     answer_len: usize,
+    fence: Option<FencePreview>,
 }
 
 impl Page {
-    fn new() -> Self { Self { items: vec![], height: 0.0, prefix: Prefix::default(), answer_len: 0 } }
+    pub(super) fn new() -> Self { Self { items: vec![], height: 0.0, prefix: Prefix::default(), answer_len: 0, fence: None } }
 
     fn push(&mut self, rect: Rect, shape: Shape) {
         self.items.push(Item { rect, shape });
@@ -217,11 +228,98 @@ impl Flow<'_, '_> {
             self.text(&mut content, 8.0, top, (w - 16.0).max(1.0), lang, self.font(self.size - 2.0, self.pal.muted));
             top = content.height + 3.0;
         }
-        let mut rich = Rich::default();
-        rich.run(text, Style::default());
-        self.rich(&mut content, 8.0, top, None, rich, Font { mono: true, ..self.font(self.size - 1.0, self.pal.text) }, Alignment::Start);
-        let extent = content.items.iter().map(|i| i.rect.right() + 8.0).fold(w, f32::max);
-        self.scroller(page, x, y, w, content.height + 6.0, content, extent, true);
+        let mut extent = w;
+        for line in text.split('\n') {
+            let item = self.code_line(line, top);
+            top = item.rect.bottom();
+            extent = extent.max(item.rect.right() + 8.0);
+            content.items.push(item);
+        }
+        self.scroller(page, x, y, w, top + 6.0, content, extent, true, true);
+    }
+
+    fn code_line(&self, line: &str, y: f32) -> Item {
+        let size = self.size - 1.0;
+        let font = Font { mono: true, ..self.font(size, self.pal.text) };
+        let scale = self.p.scale;
+        let rich = Rich { text: line.to_owned(), spans: vec![] };
+        let text = rich.shape(scale, font, None, Alignment::Start, self.pal.accent);
+        let height = (text.layout.height() / scale).max(1.4 * size).ceil();
+        let width = (text.layout.full_width() / scale).ceil();
+        Item { rect: Rect::new(8.0, y, width, height), shape: Shape::Text(text) }
+    }
+
+    fn begin_fence(&self, page: &mut Page, syntax: markdown::Fence, start: usize, w: f32) {
+        let mut content = Page::new();
+        if !syntax.lang.is_empty() {
+            self.text(&mut content, 8.0, 6.0, (w - 16.0).max(1.0), &syntax.lang, self.font(self.size - 2.0, self.pal.muted));
+        }
+        let complete_items = content.items.len();
+        let complete_height = if complete_items == 0 { 6.0 } else { content.height + 3.0 };
+        let scroll = page.items.len() + 1;
+        let top = if page.items.is_empty() { 0.0 } else { page.height + 8.0 };
+        self.scroller(page, 0.0, top, w, complete_height + 6.0, content, w, true, true);
+        page.fence = Some(FencePreview { syntax, body_start: start, next_line: start, scroll, complete_items,
+            complete_height, complete_extent: w });
+    }
+
+    fn append_fence(&mut self, page: &mut Page, source: &str, streaming: bool) -> bool {
+        let Some(mut fence) = page.fence.take() else { return false; };
+        let item = &mut page.items[fence.scroll];
+        let Shape::Scroll { children, extent, .. } = &mut item.shape else { unreachable!("fence preview is a scroller"); };
+        children.truncate(fence.complete_items);
+        let w = item.rect.w;
+        let mut top = fence.complete_height;
+        let mut widest = fence.complete_extent;
+        let mut end = None;
+        loop {
+            let raw = &source[fence.next_line..];
+            let (line, advance) = next_fence_line(raw, streaming);
+            if (advance.is_some() || !streaming) && fence.syntax.closes(line) {
+                end = Some((fence.next_line, fence.next_line + advance.unwrap_or(raw.len())));
+                break;
+            }
+            // A partial delimiter might grow into a code line. It stays out of the preview
+            // until the next chunk settles it, and never exposes a draft action.
+            if fence.syntax.closes(line) { break; }
+            let body = fence.syntax.body_line(line);
+            let (restored, unsettled_tag) = restore_fence_line(source, &fence, &body, advance, streaming);
+            let item = self.code_line(&restored, top);
+            top = item.rect.bottom();
+            widest = widest.max(item.rect.right() + 8.0);
+            children.push(item);
+            let Some(advance) = advance.filter(|_| !unsettled_tag) else { break; };
+            fence.next_line += advance;
+            fence.complete_items = children.len();
+            fence.complete_height = top;
+            fence.complete_extent = widest;
+        }
+        if end.is_some() && children.len() == usize::from(!fence.syntax.lang.is_empty()) {
+            let item = self.code_line("", top);
+            top = item.rect.bottom();
+            children.push(item);
+        }
+        *extent = widest;
+        item.rect.h = top + 6.0 + if widest > w { 9.0 } else { 0.0 };
+        let rect = item.rect;
+        page.items[fence.scroll - 1].rect = rect;
+        page.height = rect.bottom();
+        let Some((closing, next)) = end else {
+            if streaming { page.fence = Some(fence); }
+            return true;
+        };
+        if fence.syntax.lang == "email" {
+            // An open email fence is a code preview. Its finished card switches to wrapped
+            // prose and gains actions, so this transition builds the draft layout once.
+            let body = visible_text(&source[fence.body_start..closing]).replace("\r\n", "\n").replace('\r', "\n");
+            let body = body.strip_suffix('\n').unwrap_or(&body);
+            let body = body.split('\n').map(|line| fence.syntax.body_line(line)).collect::<Vec<_>>().join("\n");
+            page.items.truncate(fence.scroll - 1);
+            page.height = page.prefix.height;
+            self.draft(page, rect.x, rect.y, w, &body);
+        }
+        page.prefix = Prefix { bytes: next, shapes: page.items.len(), height: page.height, drafts: self.draft_count };
+        false
     }
 
     fn table(&mut self, page: &mut Page, x: f32, y: f32, w: f32, aligns: &[Align], head: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]) {
@@ -254,14 +352,14 @@ impl Flow<'_, '_> {
             left += width;
             content.push(Rect::new(left, 0.0, 1.0, content.height), Shape::Fill(self.pal.line));
         }
-        self.scroller(page, x, y, w.min(extent), content.height, content, extent, true);
+        self.scroller(page, x, y, w.min(extent), content.height, content, extent, true, false);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scroller(&self, page: &mut Page, x: f32, y: f32, w: f32, h: f32, content: Page, extent: f32, horizontal: bool) {
+    fn scroller(&self, page: &mut Page, x: f32, y: f32, w: f32, h: f32, content: Page, extent: f32, horizontal: bool, ordered_lines: bool) {
         let r = Rect::new(x, y, w, h + if horizontal && extent > w { 9.0 } else { 0.0 });
         page.push(r, Shape::Frame { radius: 5.0, fill: self.pal.field, line: self.pal.line });
-        page.push(r, Shape::Scroll { children: content.items, extent, horizontal });
+        page.push(r, Shape::Scroll { children: content.items, extent, horizontal, ordered_lines });
     }
 
     fn draft(&mut self, page: &mut Page, x: f32, y: f32, w: f32, text: &str) {
@@ -316,7 +414,7 @@ impl Flow<'_, '_> {
             let mut content = Page::new();
             self.text(&mut content, 6.0, 5.0, w - 34.0, details, self.font(self.size - 1.0, pal.text));
             let extent = content.height + 5.0;
-            self.scroller(page, 10.0, page.height + 7.0, w - 20.0, extent.min(240.0), content, extent, false);
+            self.scroller(page, 10.0, page.height + 7.0, w - 20.0, extent.min(240.0), content, extent, false, false);
         }
         if pending {
             let kind = if card.danger { button::Kind::Destructive } else { button::Kind::Primary };
@@ -353,18 +451,64 @@ fn after_lines(text: &str, lines: usize) -> usize {
     lines.checked_sub(1).and_then(|n| breaks.nth(n)).unwrap_or(0)
 }
 
+fn next_fence_line(raw: &str, streaming: bool) -> (&str, Option<usize>) {
+    let Some(at) = raw.find(['\r', '\n']) else { return (raw, None); };
+    let bytes = raw.as_bytes();
+    let after = at + 1;
+    let end = match (bytes[at], bytes.get(after)) {
+        (b'\r', Some(b'\n')) => Some(after + 1),
+        (b'\r', None) if streaming => None, // the next chunk may supply the LF
+        _ => Some(after),
+    };
+    (&raw[..at], end)
+}
+
+/// Restoration can see whitespace on either side of the slash, including a line break.
+/// Keep an ambiguous trailing slash provisional until its tag arrives.
+fn restore_fence_line(source: &str, fence: &FencePreview, line: &str, advance: Option<usize>, streaming: bool) -> (String, bool) {
+    const ESCAPED_SLASH: &str = r"\/";
+    if !line.contains(ESCAPED_SLASH) { return (line.to_owned(), false); }
+
+    let previous_opens = line.trim_start().starts_with(ESCAPED_SLASH)
+        && source[fence.body_start..fence.next_line].trim_end().ends_with('<');
+    let before = if previous_opens { "<" } else { "" };
+    let Some(advance) = advance else {
+        let with_prefix = visible_text(&format!("{before}{line}"));
+        return (with_prefix[before.len()..].into(), false);
+    };
+    let reaches_next = line.trim_end().strip_suffix(ESCAPED_SLASH)
+        .is_some_and(|head| head.trim_end().ends_with('<') || (previous_opens && head.trim().is_empty()));
+    if !reaches_next {
+        let with_prefix = visible_text(&format!("{before}{line}"));
+        return (with_prefix[before.len()..].into(), false);
+    }
+
+    // The longest tag name is shorter than this suffix. Only the backslash occurs
+    // on the line being shaped, so the appended lookahead is discarded.
+    let after = &source[fence.next_line + advance..];
+    let sample = after.trim_start().chars().take(16).collect::<String>();
+    let restored = visible_text(&format!("{before}{line}\n{sample}"));
+    let shown = restored[before.len()..].split_once('\n').map_or(&restored[before.len()..], |(first, _)| first);
+    let unsettled = streaming && shown.trim_end().ends_with(ESCAPED_SLASH)
+        && sample.chars().count() < 16 && sample.len() == after.trim_start().len()
+        && sample.chars().all(|c| c.is_alphabetic() || c == '-');
+    (shown.into(), unsettled)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_answer(p: &mut Painter, pal: Palette, i: usize, page: &mut Page, row: &Row,
-    w: f32, size: f32, hc: bool, draft_failure: Option<(usize, DraftAction, &str)>) {
+    w: f32, size: f32, hc: bool, streaming: bool, draft_failure: Option<(usize, DraftAction, &str)>) {
     let Row::Answer { text, reply } = row else { return; };
-    if page.answer_len == text.len() { return; }
+    if page.answer_len == text.len() && (streaming || page.fence.is_none()) { return; }
+    page.answer_len = text.len();
+    let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: page.prefix.drafts, reply: reply.as_ref(), draft_failure };
+    if flow.append_fence(page, text, streaming) { return; }
     let start = page.prefix;
     page.items.truncate(start.shapes);
     page.height = start.height;
     let tail = &text[start.bytes..];
-    let (blocks, stable_lines, stable_blocks) = markdown::parse_committed(&visible_text(tail));
+    let markdown::LayoutParse { blocks, stable_lines, stable_blocks, open_fence } = markdown::parse_for_layout(&visible_text(tail), streaming);
     let stable_bytes = start.bytes + after_lines(tail, stable_lines);
-    let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: start.drafts, reply: reply.as_ref(), draft_failure };
     for (n, block) in blocks.iter().enumerate() {
         let top = if page.items.is_empty() { 0.0 } else { page.height + 8.0 };
         flow.blocks(page, 0.0, top, w, std::slice::from_ref(block));
@@ -372,7 +516,12 @@ pub(super) fn update_answer(p: &mut Painter, pal: Palette, i: usize, page: &mut 
             page.prefix = Prefix { bytes: stable_bytes, shapes: page.items.len(), height: page.height, drafts: flow.draft_count };
         }
     }
-    page.answer_len = text.len();
+    if let Some((line, syntax)) = open_fence {
+        let body_start = start.bytes + after_lines(tail, line);
+        if body_start == text.len() && text.ends_with('\r') { return; }
+        flow.begin_fence(page, syntax, body_start, w);
+        flow.append_fence(page, text, streaming);
+    }
 }
 
 pub(super) fn draft_text(text: &str, index: usize) -> Option<String> {
@@ -396,7 +545,7 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
     draft_failure: Option<(usize, DraftAction, &str)>) -> Page {
     let mut page = Page::new();
     if matches!(row, Row::Answer { .. }) {
-        update_answer(p, pal, i, &mut page, row, w, size, hc, draft_failure);
+        update_answer(p, pal, i, &mut page, row, w, size, hc, false, draft_failure);
         return page;
     }
     let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: 0, reply: None, draft_failure };
@@ -469,14 +618,15 @@ fn chunk_append_preserves_shaped_prefix_and_extends_only_the_open_block() {
     let pal = mdshared_ui::theme::LIGHT;
     let first = "Finished paragraph.\r\n\r\n~~~rust\r\nlet value =";
     let mut row = Row::Answer { text: first.into(), reply: None };
-    let mut page = row_page(&mut p, &row);
+    let mut page = Page::new();
+    update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, true, None);
     assert_eq!(page.prefix.shapes, 1);
     assert_eq!(page.prefix.bytes, "Finished paragraph.\r\n\r\n".len());
     let Shape::Text(prefix) = &mut page.items[0].shape else { panic!("plain paragraph"); };
     prefix.text = "retained shape".into();
     let Row::Answer { text, .. } = &mut row else { unreachable!() };
     text.push_str(" 42;\r\n~~~\r\n\r\nNext block.");
-    update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, None);
+    update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, true, None);
     assert!(matches!(&page.items[0].shape, Shape::Text(t) if t.text == "retained shape"));
     assert!(page.prefix.shapes > 1);
     assert_eq!(page.height, row_page(&mut p, &row).height);
@@ -484,4 +634,69 @@ fn chunk_append_preserves_shaped_prefix_and_extends_only_the_open_block() {
     fn row_page(p: &mut Painter, answer: &Row) -> Page {
         self::row(p, mdshared_ui::theme::LIGHT, 0, answer, 356.0, 13.0, false, None)
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn long_open_code_and_email_fences_retain_shaped_lines_across_chunks() {
+    let mut bitmap = mdshared_text::Bitmap::new(420, 380);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let pal = mdshared_ui::theme::LIGHT;
+    for lang in ["rust", "email"] {
+        let mut row = Row::Answer { text: format!("~~~{lang}\r\n{}Part", "stable line\r\n".repeat(100)), reply: None };
+        let mut page = Page::new();
+        update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, true, None);
+        let preview = page.fence.as_ref().unwrap();
+        assert_eq!(preview.complete_items, 101);
+        let offset = preview.next_line;
+        let Shape::Scroll { children, .. } = &mut page.items[preview.scroll].shape else { panic!("preview"); };
+        let Shape::Text(first_line) = &mut children[1].shape else { panic!("first line"); };
+        first_line.text = "retained layout".into();
+
+        append(&mut row, "ial\r");
+        update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, true, None);
+        assert_eq!(page.fence.as_ref().unwrap().next_line, offset);
+        append(&mut row, "\nAnother line\r\n~~~");
+        update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, true, None);
+        let preview = page.fence.as_ref().unwrap();
+        let Shape::Scroll { children, .. } = &page.items[preview.scroll].shape else { panic!("preview"); };
+        assert_eq!(preview.complete_items, 103);
+        assert!(matches!(&children[1].shape, Shape::Text(t) if t.text == "retained layout"));
+        assert!(matches!(&children[101].shape, Shape::Text(t) if t.text == "Partial"));
+        assert!(matches!(&children[102].shape, Shape::Text(t) if t.text == "Another line"));
+        update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, false, None);
+        assert!(page.fence.is_none());
+        if lang == "email" {
+            assert!(page.items.iter().any(|i| matches!(i.shape, Shape::Control { hit: Hit::Draft(0, 0, DraftAction::New), .. })));
+        } else {
+            let Shape::Scroll { children, .. } = &page.items[1].shape else { panic!("closed code"); };
+            assert!(matches!(&children[1].shape, Shape::Text(t) if t.text == "retained layout"));
+        }
+        assert_eq!(page.height, self::row(&mut p, pal, 0, &row, 356.0, 13.0, false, None).height);
+    }
+
+    fn append(row: &mut Row, text: &str) {
+        let Row::Answer { text: old, .. } = row else { unreachable!() };
+        old.push_str(text);
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn streamed_code_restores_an_escaped_tag_across_lines_and_chunks() {
+    let mut bitmap = mdshared_text::Bitmap::new(420, 380);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let pal = mdshared_ui::theme::LIGHT;
+    let mut page = Page::new();
+    let mut row = Row::Answer { text: "~~~text\r\n<\r\n  \\/\r\n".into(), reply: None };
+    update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, true, None);
+    assert_eq!(page.fence.as_ref().unwrap().complete_items, 2);
+    if let Row::Answer { text, .. } = &mut row { text.push_str(" attachment_backup>\r\n~~~"); }
+    update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, false, None);
+    let Shape::Scroll { children, .. } = &page.items[1].shape else { panic!("closed code"); };
+    assert!(matches!(&children[2].shape, Shape::Text(t) if t.text == "  /"));
 }

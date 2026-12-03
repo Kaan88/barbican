@@ -914,8 +914,7 @@ pub fn hide_unsubscribe() { set_step(|s| s.unsub_hidden = true); }
 /// "Ignore" on the read-receipt banner: it goes for this message.
 pub fn ignore_receipt() { set_step(|s| s.mdn = false); }
 
-/// The open message's id and client (the window takes its own: `Shell::reader_client`).
-#[cfg(test)]
+/// The shown message's row and the client that fetched it, even while another row is loading.
 pub fn open_client() -> (String, Option<Arc<Client>>) {
     ST.with(|s| (s.borrow().id.clone(), s.borrow().client.clone()))
 }

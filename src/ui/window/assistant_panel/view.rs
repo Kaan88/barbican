@@ -16,8 +16,33 @@ const EFFORT: [(&str, &str); 5] = [("", "Auto"), ("low", "Low"), ("medium", "Med
 #[derive(Clone)]
 pub(super) enum Choice { Prompt(MenuItem), Provider(String), Effort(&'static str), Heading }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
 struct Piece(usize, usize, usize);
+
+#[derive(Clone, Copy)]
+struct TextSelection {
+    anchor: (Piece, usize),
+    end: (Piece, usize),
+}
+
+impl TextSelection {
+    fn range(self, piece: Piece, len: usize) -> Option<std::ops::Range<usize>> {
+        let (first, start) = self.anchor.min(self.end);
+        let (last, end) = self.anchor.max(self.end);
+        if piece.0 != first.0 || piece.1 != first.1 || piece < first || piece > last { return None; }
+        Some((if piece == first { start.min(len) } else { 0 })..(if piece == last { end.min(len) } else { len }))
+    }
+
+    fn copy<'a>(self, mut text: impl FnMut(Piece) -> Option<&'a str>) -> String {
+        let first = self.anchor.min(self.end).0;
+        let last = self.anchor.max(self.end).0;
+        (first.2..=last.2).filter_map(|i| {
+            let piece = Piece(first.0, first.1, i);
+            let text = text(piece)?;
+            text.get(self.range(piece, text.len())?)
+        }).collect::<Vec<_>>().join("\n")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum ScrollId { Log, Item(usize, usize) }
@@ -40,6 +65,7 @@ struct Grip { offset: f32, width: Option<f32> }
 pub(super) struct View {
     pub focus: Option<Hit>,
     pub pressed: Option<Hit>,
+    pub reveal_pending: bool,
     approval_painted: HashMap<usize, Instant>,
     pub menu: Option<menu::Menu<Choice>>,
     menu_press: bool,
@@ -48,7 +74,7 @@ pub(super) struct View {
     selection_tip: Option<(String, Rect)>,
     links: Vec<(String, Rect)>,
     text: Vec<(Piece, Rect, Rect)>,
-    selected: Option<(Piece, usize, usize)>,
+    selected: Option<TextSelection>,
     selecting: bool,
     bars: Vec<Scrollbar>,
     offsets: HashMap<ScrollId, f32>,
@@ -68,6 +94,7 @@ pub(super) struct View {
 impl View {
     pub fn blur(&mut self) {
         self.focus = None;
+        self.reveal_pending = false;
         self.pressed = None;
         self.menu = None;
         self.selecting = false;
@@ -356,10 +383,12 @@ impl Paint<'_, '_> {
         }
     }
 
-    fn items(&mut self, items: &[render::Item], row: usize, region: usize, origin: (f32, f32), viewport: Rect, failed: bool) {
+    fn items(&mut self, items: &[render::Item], row: usize, region: usize, origin: (f32, f32), viewport: Rect, failed: bool, ordered_lines: bool) {
         use render::Shape::*;
-        for (i, item) in items.iter().enumerate() {
+        let first = if ordered_lines { items.partition_point(|i| origin.1 + i.rect.bottom() <= viewport.y) } else { 0 };
+        for (i, item) in items.iter().enumerate().skip(first) {
             let r = translated(item.rect, origin.0, origin.1);
+            if ordered_lines && r.y >= viewport.bottom() { break; }
             let visible = intersection(r, viewport);
             if visible.h <= 0.0 || visible.w <= 0.0 { continue; }
             match &item.shape {
@@ -383,8 +412,8 @@ impl Paint<'_, '_> {
                     let scale = self.p.scale;
                     let rect = |b: parley_panel::BoundingBox| Rect::new(r.x + b.x0 as f32 / scale, r.y + b.y0 as f32 / scale,
                         (b.x1 - b.x0) as f32 / scale, (b.y1 - b.y0) as f32 / scale);
-                    if let Some((_, a, b)) = self.view.selected.filter(|(key, _, _)| *key == piece) {
-                        for (box_, _) in selection(a.min(text.text.len()), b.min(text.text.len())).geometry(&text.layout) {
+                    if let Some(range) = self.view.selected.and_then(|s| s.range(piece, text.text.len())) {
+                        for (box_, _) in selection(range.start, range.end).geometry(&text.layout) {
                             self.p.fill(rect(box_), self.pal.selection);
                         }
                     }
@@ -419,7 +448,7 @@ impl Paint<'_, '_> {
                         if enabled { if let Some(last) = self.view.hit_rects.last_mut() { last.1 = visible; } }
                     }
                 }
-                Scroll { children, extent, horizontal } => {
+                Scroll { children, extent, horizontal, ordered_lines } => {
                     let id = ScrollId::Item(row, i);
                     let view = if *horizontal { r.w } else { r.h };
                     let offset = self.view.offsets.get(&id).copied().unwrap_or(0.0).clamp(0.0, (*extent - view).max(0.0));
@@ -427,7 +456,7 @@ impl Paint<'_, '_> {
                     let clip = intersection(area, viewport);
                     let save = self.p.clip(clip);
                     let origin = if *horizontal { (r.x - offset, r.y) } else { (r.x, r.y - offset) };
-                    self.items(children, row, i + 1, origin, clip, failed);
+                    self.items(children, row, i + 1, origin, clip, failed, *ordered_lines);
                     self.p.restore(save);
                     let save = self.p.clip(viewport);
                     self.scrollbar(r, *extent, offset, *horizontal, id);
@@ -505,11 +534,12 @@ impl Shell {
                 for (i, entry) in log.rows.iter_mut().enumerate().skip(first) {
                     let failure = paint.view.draft_failure.as_ref().filter(|(row, ..)| *row == i)
                         .map(|(_, n, action, message)| (*n, *action, message.as_str()));
-                    let page = if let Some(page) = &mut entry.page {
-                        render::update_answer(paint.p, pal, i, page, &entry.row, width, size, hc, failure);
+                    let page = if matches!(entry.row, Row::Answer { .. }) {
+                        let page = entry.page.get_or_insert_with(render::Page::new);
+                        render::update_answer(paint.p, pal, i, page, &entry.row, width, size, hc, log.streaming == Some(i), failure);
                         page
                     } else {
-                        entry.page.insert(render::row(paint.p, pal, i, &entry.row, width, size, hc, failure))
+                        entry.page.get_or_insert_with(|| render::row(paint.p, pal, i, &entry.row, width, size, hc, failure))
                     };
                     entry.top = y;
                     y += page.height + log::GAP;
@@ -519,13 +549,14 @@ impl Shell {
             let typing = busy && log.pending.is_none();
             let extent = log.end + if typing { 20.0 } else { 0.0 };
             log.resize_view(extent, body.h);
+            if std::mem::take(&mut paint.view.reveal_pending) { log.reveal_pending(body.h); }
             let first = log.rows.partition_point(|entry| entry.top + entry.page.as_ref().map_or(0.0, |p| p.height) < log.scroll);
             for (i, entry) in log.rows.iter().enumerate().skip(first) {
                 let y = body.y + entry.top - log.scroll;
                 if y >= body.bottom() { break; }
                 let failed = matches!(&entry.row, Row::Step { result, .. } if result.is_error);
                 if let Some(page) = &entry.page {
-                    paint.items(&page.items, i, 0, (body.x + 12.0, y), body, failed);
+                    paint.items(&page.items, i, 0, (body.x + 12.0, y), body, failed, false);
                     if y + page.height > body.y && matches!(&entry.row, Row::Approval { card, .. } if card.reply.is_some()) {
                         paint.view.approval_painted.entry(i).or_insert(paint.now);
                     }
@@ -584,7 +615,9 @@ impl Shell {
         None
     }
 
-    pub(in crate::ui::window) fn ai_has_keyboard(&self) -> bool { self.ai_visible() && self.ai.view.focus.is_some() }
+    pub(in crate::ui::window) fn ai_has_keyboard(&self) -> bool {
+        self.ai_visible() && self.focus.is_focused(Fid::Assistant) && self.ai.view.focus.is_some()
+    }
 
     pub(in crate::ui::window) fn ai_caret(&self) -> Option<Rect> {
         if self.ai.view.focus == Some(Hit::Prompt) { self.ai.view.caret } else { None }
@@ -706,7 +739,10 @@ impl Shell {
                 self.ai.stop();
                 self.ai.view.focus = Some(Hit::Prompt);
             }
-            Hit::Close => self.ai_toggle(cx),
+            Hit::Close => {
+                self.ai_hide(cx);
+                cx.request_redraw_all();
+            }
             Hit::Reset => self.ai.new_chat(),
             Hit::Settings => {
                 self.ai_hide(cx);
@@ -848,18 +884,32 @@ impl Shell {
     }
 
     fn ai_select(&mut self, x: f32, y: f32, clicks: u32) {
-        let old = self.ai.view.selected;
-        let existing = old.filter(|_| clicks == 0);
+        let existing = self.ai.view.selected.filter(|_| clicks == 0);
         let view = &self.ai.view;
-        let Some((piece, rect, _)) = view.text.iter().rev().find(|(piece, _, visible)| {
-            existing.map_or_else(|| visible.contains(x, y), |(key, ..)| key == *piece)
-        }).copied() else { return; };
+        let found = if let Some(selection) = existing {
+            let (anchor, _) = selection.anchor;
+            let across_lines = anchor.1.checked_sub(1).and_then(|i| {
+                self.ai.log.rows.get(anchor.0)?.page.as_ref()?.items.get(i)
+            }).is_some_and(|i| matches!(i.shape, render::Shape::Scroll { ordered_lines: true, .. }));
+            if across_lines {
+                view.text.iter().filter(|(piece, _, _)| (piece.0, piece.1) == (anchor.0, anchor.1))
+                    .min_by(|(_, _, a), (_, _, b)| {
+                        let distance = |r: &Rect| (r.y - y).max(y - r.bottom()).max(0.0);
+                        distance(a).total_cmp(&distance(b))
+                    })
+            } else {
+                view.text.iter().find(|(piece, _, _)| *piece == anchor)
+            }
+        } else {
+            view.text.iter().rev().find(|(_, _, visible)| visible.contains(x, y))
+        };
+        let Some((piece, rect, _)) = found.copied() else { return; };
         let Some(text) = self.ai_text(piece) else { return; };
         let scale = view.style.map_or(1.0, |(_, _, scale, _, _)| scale);
         let (x, y) = ((x - rect.x) * scale, (y - rect.y) * scale);
         let cursor = TextCursor::from_point(&text.layout, x, y).index();
         let (a, b) = match clicks {
-            0 => (existing.map_or(cursor, |(_, a, _)| a), cursor),
+            0 => (cursor, cursor),
             2 => {
                 let range = Selection::word_from_point(&text.layout, x, y).text_range();
                 (range.start, range.end)
@@ -868,13 +918,20 @@ impl Shell {
             _ => (cursor, cursor),
         };
         if clicks > 0 { self.ai.view.selecting = true; }
-        self.ai.view.selected = Some((piece, a, b));
+        self.ai.view.selected = Some(TextSelection {
+            anchor: existing.map_or((piece, a), |s| s.anchor), end: (piece, b),
+        });
     }
 
     fn ai_transcript_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         let Some(name) = k.name.as_ref() else { return false; };
         if *name == KeyName::Tab && !k.mods.ctrl && !k.mods.alt {
             let v = &mut self.ai.view;
+            if k.mods.shift && v.focus == Some(Hit::Prompt)
+                && self.ai.log.pending.is_some_and(|i| v.rect(Hit::Approve(i)).is_none()) {
+                v.reveal_pending = true;
+                return true;
+            }
             let guard_time = mdshared_ui::platform::double_click_time();
             let mut order = v.hit_rects.iter().map(|(h, _)| *h)
                 .filter(|h| v.approval_ready(*h, cx.now(), guard_time)).collect::<Vec<_>>();
@@ -892,10 +949,9 @@ impl Shell {
             return v.focus.is_some();
         }
         if k.mods.ctrl && matches!(name, KeyName::Char('c' | 'C')) {
-            if let Some((piece, a, b)) = self.ai.view.selected {
-                if let Some(text) = self.ai_text(piece).and_then(|text| text.text.get(a.min(b)..a.max(b))) {
-                    let _ = mail::copy_to_clipboard(text);
-                }
+            if let Some(selection) = self.ai.view.selected {
+                let text = selection.copy(|piece| Some(self.ai_text(piece)?.text.as_str()));
+                if !text.is_empty() { let _ = mail::copy_to_clipboard(&text); }
                 return true;
             }
         }
@@ -925,24 +981,27 @@ impl Shell {
         }
         if !self.ai_visible() || self.modal_open() || self.menu.is_some() || self.cal_modal()
             || self.side.dragging() || self.list.dragging() { return false; }
+        let has_keyboard = self.ai_has_keyboard();
+        if matches!(event, Event::Key(k) if k.name == Some(KeyName::F(6))) {
+            if let Event::Key(k) = event {
+                if has_keyboard { self.focus_next_pane(cx, k.mods.shift); }
+            }
+            return has_keyboard;
+        }
         if self.ai_menu_event(cx, event) { return true; }
         let f = self.frame(cx);
         if self.ai.view.input.is_none() {
-            return matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_))
+            return (has_keyboard && matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_)))
                 || matches!(event, Event::Press { x, y, .. } | Event::Release { x, y, .. } if f.assistant.contains(*x, *y));
         }
         let pointer = self.pointer;
-        let has_keyboard = self.ai.view.focus.is_some();
-        let command_focus = self.ai.view.focus == Some(Hit::Prompt);
+        let command_focus = has_keyboard && self.ai.view.focus == Some(Hit::Prompt);
         let resizing = self.ai.view.grip.is_some();
         let area = self.ai.view.input;
         let is_prompt_press = matches!(event, Event::Press { x, y, .. } if area.is_some_and(|a| a.rect.contains(*x, *y)));
-        if is_prompt_press { self.ai.view.focus = Some(Hit::Prompt); }
-        if matches!(event, Event::Key(k) if k.name == Some(KeyName::F(6))) && has_keyboard {
-            self.ai.view.blur();
-            cx.set_ime_focus(None);
-            self.ai_redraw(cx);
-            return false;
+        if is_prompt_press {
+            self.focus.focus(Fid::Assistant);
+            self.ai.view.focus = Some(Hit::Prompt);
         }
         if command_focus && !self.ai.prompt.menu_open() {
             if let Event::Key(k) = event {
@@ -1000,11 +1059,8 @@ impl Shell {
             Event::PointerMove { x, y } if f.assistant_grip.contains(x, y) => cx.set_cursor(Cursor::ResizeEw),
             Event::Key(ref k) if has_keyboard => {
                 if k.name == Some(KeyName::Escape) && !k.repeat {
-                    if self.ai.log.pending.is_some() { self.ai.view.focus = Some(Hit::Prompt); }
-                    else {
-                        self.ai.view.focus = None;
-                        cx.set_ime_focus(None);
-                    }
+                    self.ai_hide(cx);
+                    cx.request_redraw_all();
                 } else if !self.ai_transcript_key(cx, k) {
                     if self.ai.view.focus.is_none() { cx.set_ime_focus(None); }
                     self.ai_redraw(cx);
@@ -1021,6 +1077,7 @@ impl Shell {
                 } else {
                     let hit = self.ai.view.hit(x, y);
                     self.ai.view.press_hit(hit, clicks, cx.now(), mdshared_ui::platform::double_click_time());
+                    if self.ai.view.focus.is_some() { self.focus.focus(Fid::Assistant); }
                     self.ai.view.selected = None;
                     if hit.is_none() || matches!(hit, Some(Hit::Link(_))) { self.ai_select(x, y, clicks); }
                 }
@@ -1045,7 +1102,7 @@ impl Shell {
             Event::Release { x, y, button: Button::Left } if f.assistant.contains(x, y) || self.ai.view.pressed.is_some()
                 || self.ai.view.selecting || self.ai.view.bar_drag.is_some() => {
                 let at = self.ai.view.hit(x, y);
-                let selected = self.ai.view.selected.is_some_and(|(_, a, b)| a != b);
+                let selected = self.ai.view.selected.is_some_and(|s| s.anchor != s.end);
                 if let Some(hit) = self.ai.view.pressed.take().filter(|hit| Some(*hit) == at && !selected) {
                     self.ai_click(cx, hit);
                 }
@@ -1067,8 +1124,8 @@ impl Shell {
             Event::Text(_) | Event::Preedit(_) if has_keyboard => {}
             Event::Press { .. } | Event::ChildFocus(Some(_)) => {
                 if has_keyboard {
-                    self.ai.view.blur();
-                    cx.set_ime_focus(None);
+                    self.ai_leave_keyboard(cx);
+                    self.ai_release_focus();
                     self.ai_redraw(cx);
                 }
                 return false;
@@ -1090,6 +1147,13 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_joins_selected_code_lines_without_losing_line_breaks() {
+        let selection = TextSelection { anchor: (Piece(1, 2, 3), 2), end: (Piece(1, 2, 1), 4) };
+        let lines = ["language", "one two", "", "three"];
+        assert_eq!(selection.copy(|piece| lines.get(piece.2).copied()), "two\n\nth");
+    }
 
     #[test]
     fn new_approval_cannot_inherit_focus_or_a_held_press() {

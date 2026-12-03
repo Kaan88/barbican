@@ -386,7 +386,10 @@ impl Shell {
             }
             BodyCmd::Assistant(action) => {
                 let row = self.body_page_msg_id(&page);
-                let message = self.body_page_msg(&page);
+                let message = match &page {
+                    BodyPage::Reader if self.rx.shown_row.as_deref() != Some(row.as_str()) => return,
+                    _ => self.body_page_msg(&page),
+                };
                 self.ai_passage(cx, row, message, &hit.selection, *action);
             }
             BodyCmd::Search => {

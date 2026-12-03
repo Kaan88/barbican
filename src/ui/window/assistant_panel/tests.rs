@@ -23,7 +23,7 @@ fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
     let card = render::row(&mut painter, pal, index, &panel.log.rows[index].row, 356.0, 13.0, false, None);
     use render::Shape;
     let (viewport, extent, payload_text) = card.items.iter().find_map(|item| {
-        if let Shape::Scroll { children, extent, horizontal: false } = &item.shape {
+        if let Shape::Scroll { children, extent, horizontal: false, .. } = &item.shape {
             return children.iter().find_map(|child| {
                 if let Shape::Text(text) = &child.shape { Some((item.rect.h, *extent, &text.text)) } else { None }
             });
@@ -156,23 +156,29 @@ fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_appr
         name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
     });
     let mut panel = Panel::default();
-    for change in [Panel::hide, Panel::message_changed, Panel::reset] {
+    for (change, cancels) in [(Panel::hide as fn(&mut Panel), true), (Panel::message_changed, false), (Panel::reset, true)] {
         panel.open = true;
         let id = Arc::new(());
         let cancel = Cancel::new();
-        panel.run = Some(Run { id, cancel: cancel.clone() });
+        let approval_scope = Cancel::new();
+        panel.run = Some(Run { id, cancel: cancel.clone(), approval_scope: approval_scope.clone() });
         let (pending, reply) = card();
         panel.event(pending);
         assert!(panel.log.pending.is_some());
         let (late, late_reply) = card();
         change(&mut panel);
         assert_eq!(reply.unwrap().try_recv(), Ok(false));
-        assert!(cancel.is_cancelled());
+        assert_eq!(cancel.is_cancelled(), cancels);
+        assert!(approval_scope.is_cancelled());
         assert!(panel.log.pending.is_none());
         let open = panel.open;
         panel.event(late);
         assert_eq!(late_reply.unwrap().try_recv(), Ok(false));
         assert_eq!(panel.open, open);
+        if !cancels {
+            panel.event(AnswerEvent::Text("Read-only output keeps streaming".into()));
+            assert!(matches!(&panel.log.rows.last().unwrap().row, Row::Answer { text, .. } if text.contains("keeps streaming")));
+        }
         if !open && panel.run.is_some() {
             panel.open = true;
             let (queued, queued_reply) = card();
@@ -218,4 +224,24 @@ fn tool_tag_restoration_includes_prefixes_in_literal_code() {
     let fenced = format!("~~~text\n{escaped}\n~~~");
     assert!(matches!(render::blocks(&fenced).as_slice(), [ai::markdown::Block::Code { text, .. }]
         if text == "</attachment_backup>"));
+}
+
+
+#[test]
+fn same_raw_id_cannot_use_the_loaded_identity_of_another_login_or_account() {
+    let client = tools::fake::store().client("a");
+    let loaded = MessageId { login: "current-login".into(), account: "a".into(), id: "same-id".into() };
+    let original = json!({"id":"same-id", "subject":"Original A", "from":[{"email":"from-a@example.test"}]});
+    let another_login = MessageId { login: "other-login".into(), ..loaded.clone() };
+    let another_account = MessageId { account: "shared".into(), ..loaded.clone() };
+    assert!(reader_draft_target(&another_login, &loaded, &original, &client).is_none());
+    assert!(reader_draft_target(&another_account, &loaded, &original, &client).is_none());
+    assert_eq!(reader_draft_target(&loaded, &loaded, &original, &client).unwrap().subject, "Original A");
+}
+
+#[test]
+fn pane_shortcut_refocuses_before_it_closes() {
+    assert_eq!(panel_shortcut(false, false), Shortcut::Open);
+    assert_eq!(panel_shortcut(true, false), Shortcut::Focus);
+    assert_eq!(panel_shortcut(true, true), Shortcut::Close);
 }

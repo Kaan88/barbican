@@ -88,8 +88,8 @@ impl Log {
         let Some(i) = self.streaming.take() else { return; };
         if matches!(&self.rows[i].row, Row::Answer { text, .. } if text.trim().is_empty()) {
             self.rows.pop();
-            self.dirty = Some(self.dirty.map_or(i, |old| old.min(i)));
         }
+        self.mark_dirty(i);
     }
 
     pub fn toggle(&mut self, i: usize) {
@@ -117,6 +117,15 @@ impl Log {
         if max == self.max_scroll { return; }
         self.max_scroll = max;
         self.scroll = if stick { max } else { self.scroll.min(max) };
+    }
+
+    pub fn reveal_pending(&mut self, view: f32) {
+        let Some(entry) = self.pending.and_then(|i| self.rows.get(i)) else { return; };
+        let Some(page) = &entry.page else { return; };
+        let bottom = entry.top + page.height;
+        if entry.top < self.scroll || bottom > self.scroll + view {
+            self.scroll = (bottom + 4.0 - view).clamp(0.0, self.max_scroll);
+        }
     }
 
     pub fn scroll_by(&mut self, dy: f32) {
@@ -149,6 +158,24 @@ mod tests {
         log.scroll_by(-121.0);
         log.resize_view(1000.0, 300.0);
         assert_eq!(log.scroll, 379.0);
+    }
+
+    #[test]
+    fn keyboard_refocus_reveals_the_pending_card_without_answering_it() {
+        let (event, reply) = approval_event("Send", tools::Approve {
+            name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+        });
+        let mut log = Log::default();
+        log.event(event, None);
+        let mut page = super::super::render::Page::new();
+        page.height = 130.0;
+        log.rows[0].page = Some(page);
+        log.rows[0].top = 550.0;
+        log.max_scroll = 800.0;
+        log.reveal_pending(300.0);
+        assert_eq!(log.scroll, 384.0);
+        assert_eq!(log.pending, Some(0));
+        assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
     #[test]

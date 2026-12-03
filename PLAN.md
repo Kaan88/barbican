@@ -231,6 +231,16 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
 - Streaming keeps the parsed and shaped prefix of a segment. The renderer restores the same
   tag prefixes the core escapes, including inside code fences. Effort migration copies the legacy
   provider key and its origin binding before writing the v2 settings object.
+
+### Review recheck
+- Draft metadata uses the full loaded reader identity. Changing messages denies the old request’s
+  approvals while allowing its read-only output and verified drafts to finish.
+- F6 includes the assistant pane and brings pending cards into reach. Ctrl+Shift+Y refocuses an
+  open panel before it closes it. Escape closes the panel from inside.
+- Open top-level code and email fences retain complete shaped lines across chunks. Closing an
+  email fence builds its wrapped draft layout and enables its actions.
+- Effort uses the lane’s local migration through a single call site for the merge-time switch to
+  the shared update_v2_settings helper.
 - The core owns conversation history, the frozen system prompt and the once-per-message context.
   Account changes and Stop cancel pending approvals. The window uses only connected sessions,
   and the open-message tool does not automatically mark the message as read. Showing folders

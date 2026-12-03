@@ -100,8 +100,8 @@ fn demo_opened() -> &'static std::sync::Mutex<HashSet<String>> {
 pub enum Fid {
     EmptyAction,
     TransferCancel,
-    GTitle, GRail, GSide, GList, GReader, GSign,
-    Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader,
+    GTitle, GRail, GSide, GList, GReader, GAssistant, GSign,
+    Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader, Assistant,
     /// A part of the sign-in form.
     Sign(signin::Part),
     /// A part of the composer.
@@ -2242,15 +2242,7 @@ impl Shell {
         }
         let plain = k.mods == Mods::default();
         match name {
-            KeyName::F(6) => {
-                self.focus.key_used();
-                self.focus.next_group(k.mods.shift);
-                // into the page when the reader's group is reached with an HTML message (a
-                // background window gives no native focus: it would activate the window)
-                if self.focus.is_focused(Fid::Reader) && self.reader.html && !self.background {
-                    if let Some(w) = &self.web { w.focus(true); self.rx.web_focus = true; }
-                }
-            }
+            KeyName::F(6) => self.focus_next_pane(cx, k.mods.shift),
             KeyName::Tab if !k.mods.ctrl => { self.focus.key_used(); self.focus.tab(k.mods.shift); }
             // Bulwark's "/" puts the keyboard in the search field
             // undo send while the status offers it (not in a text field: there it is the text's)
@@ -2592,6 +2584,7 @@ impl Shell {
         // what is there)
         let has_search = self.frame(cx).search.is_some();
         self.declare_focus(has_search);
+        if self.focus.is_focused(Fid::Assistant) && !self.ai_has_keyboard() { self.ai_focus_pane(cx); }
         self.sx_after(cx);
         self.sync_many(cx);
         let popups = self.popups();
@@ -2986,6 +2979,22 @@ impl Shell {
 
     // ---------------- drawing ----------------
 
+    fn focus_next_pane(&mut self, cx: &mut Cx<'_, Msg>, backwards: bool) {
+        let was_assistant = self.focus.is_focused(Fid::Assistant);
+        self.focus.key_used();
+        self.focus.next_group(backwards);
+        if self.focus.is_focused(Fid::Assistant) {
+            self.ai_focus_pane(cx);
+        } else {
+            if was_assistant { self.ai_leave_keyboard(cx); }
+            // A background automation window never moves native focus.
+            if self.focus.is_focused(Fid::Reader) && self.reader.html && !self.background {
+                if let Some(w) = &self.web { w.focus(true); self.rx.web_focus = true; }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
     fn declare_focus(&mut self, has_search: bool) {
         let folded = self.folded();
         let has_folders = self.has_folders();
@@ -3021,6 +3030,7 @@ impl Shell {
         let admin = self.admin_on();
         let admin_view = self.admin_view();
         let files_side = files_side || (admin_view && !folded);
+        let assistant = self.ai_visible();
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -3046,6 +3056,7 @@ impl Shell {
         }
         if empty_action { f.add_in_group(Fid::GList, Fid::EmptyAction); }
         if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
+        if assistant { f.add_in_group(Fid::GAssistant, Fid::Assistant); }
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }

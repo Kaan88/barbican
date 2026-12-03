@@ -442,11 +442,8 @@ impl Settings {
 
     /// Saves the panel's effort choice, migrating a legacy key before creating the v2 object.
     pub(crate) fn save_effort(&mut self, effort: &str) -> Result<(), String> {
-        let mut file = read_file()?;
-        if !file.is_object() { file = json!({}); }
-        set_effort_value(&mut file, effort)?;
-        write_file(&file)?;
-        self.effort = effort.into();
+        // TODO(v32-aisettings): replace update_panel_settings with update_v2_settings at merge.
+        self.effort = update_panel_settings(|settings| settings.effort = effort.into())?.effort;
         Ok(())
     }
 
@@ -477,10 +474,18 @@ impl Settings {
     }
 }
 
-fn set_effort_value(file: &mut Value, effort: &str) -> Result<(), String> {
+fn update_panel_settings(edit: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let mut file = read_file()?;
+    if !file.is_object() { file = json!({}); }
+    let settings = edit_panel_settings(&mut file, edit)?;
+    write_file(&file)?;
+    Ok(settings)
+}
+
+fn edit_panel_settings(file: &mut Value, edit: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let mut settings = Settings::load_from(file, &crate::secrets::get);
     if !file["assistant"].is_object() {
         let legacy = read_entry(OLD_SECRET);
-        let settings = migrate(file, legacy.as_ref().map_or("", |(key, _)| key.as_str()));
         if let Some((key, stored_origin)) = legacy {
             let (slot, base) = if settings.default_provider == Kind::Anthropic {
                 (ANTHROPIC_SECRET, &settings.anthropic_base_url)
@@ -494,8 +499,9 @@ fn set_effort_value(file: &mut Value, effort: &str) -> Result<(), String> {
         }
         file["assistant"] = settings.to_value();
     }
-    file["assistant"]["effort"] = json!(effort);
-    Ok(())
+    edit(&mut settings);
+    file["assistant"]["effort"] = json!(settings.effort);
+    Ok(settings)
 }
 
 /// Whether the settings' key for `kind` may go to `base_url`, read from the keystore: refused
@@ -1181,7 +1187,11 @@ mod tests {
         clean_store();
         let mut file = json!({"provider": 1, "base": "https://gateway.example.test"});
         assert!(write_entry(OLD_SECRET, "sk-stored-effort", "https://approved.example.test"));
-        set_effort_value(&mut file, "high").unwrap();
+        write_file(&file).unwrap();
+        let mut panel = Settings::load_from(&file, &crate::secrets::get);
+        panel.save_effort("high").unwrap();
+        assert_eq!(panel.effort, "high");
+        file = read_file().unwrap();
         let settings = Settings::load_from(&file, &crate::secrets::get);
         assert_eq!(settings.default_provider, Kind::Anthropic);
         assert_eq!(settings.anthropic_key, "sk-stored-effort");
