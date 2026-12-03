@@ -37,6 +37,7 @@ pub struct Entry {
     pub subject: String,
     pub text: String,
     pub html: Option<String>,
+    pub draft_signature: Option<(usize, usize)>,
     // None means a legacy entry or malformed metadata. It cannot replace a server draft.
     pub inline: Option<Vec<(String, String, String, String, usize)>>,
     pub in_reply_to: Vec<String>,
@@ -62,6 +63,7 @@ impl Entry {
             from: o.from.clone(), from_index, from_id: String::new(), from_override: o.from_override.clone(),
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
             html: o.html.clone(),
+            draft_signature: o.draft_signature,
             inline: Some(o.inline.iter().map(|(cid, part)| {
                 (cid.clone(), part.blob_id.clone(), part.name.clone(), part.mime.clone(), part.size)
             }).collect()),
@@ -83,11 +85,16 @@ impl Entry {
     /// Rebuild the editor document and determine whether the saved server version can be replaced.
     pub fn document(&self) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
         use crate::rte::{html, model::{Doc, Kind}};
-        let fallback = || (Doc::from_text(&self.text), Vec::new(), false);
+        let plain = || {
+            let mut doc = Doc::from_text(&self.text);
+            if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
+            doc
+        };
+        let fallback = || (plain(), Vec::new(), false);
         let Some(parts) = self.inline.as_ref() else { return fallback() };
         if self.attachments.iter().any(|(blob, _, mime, _)| blob.is_empty() || mime.is_empty()) { return fallback(); }
         let Some(source) = self.html.as_deref() else {
-            return (Doc::from_text(&self.text), Vec::new(), parts.is_empty());
+            return (plain(), Vec::new(), parts.is_empty());
         };
         let cids = html::cid_references(source);
         if cids.iter().any(|id| !parts.iter().any(|(cid, ..)| cid == id)) {
@@ -102,6 +109,7 @@ impl Entry {
             cid.clone(), Attachment { blob_id: blob.clone(), name: name.clone(), mime: mime.clone(), size: *size }
         )).collect();
         let mut doc = Doc { blocks: html::import_with_quotes(&html::clean_draft_html(source)) };
+        if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
         let quoted = crate::compose::bind_inline(&mut doc, &inline);
         if inline.iter().any(|(cid, _)| !quoted.iter().any(|(q, _)| q == cid)
             && !doc.blocks.iter().any(|b| matches!(&b.kind, Kind::Image(i) if i.cid.as_ref() == Some(cid) && i.blob_id.is_some()))) {
@@ -137,6 +145,7 @@ impl Entry {
             from_override: self.from_override.clone(),
             identity_id: (!self.from_id.is_empty()).then(|| self.from_id.clone()),
             missing_attachments: self.missing.clone(),
+            draft_signature: crate::rte::html::signature_lines(&doc),
             ..Default::default()
         }
     }
@@ -149,7 +158,7 @@ impl Entry {
             "to": self.to, "cc": self.cc, "bcc": self.bcc, "subject": self.subject, "text": self.text,
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
-            "html": self.html, "inline": self.inline,
+            "html": self.html, "inline": self.inline, "draftSignature": self.draft_signature,
             "draftId": self.draft_id, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
             "classification": self.classification.map(crate::classification::Label::name),
         })
@@ -170,6 +179,7 @@ impl Entry {
             answering: v["answering"].as_str().map(String::from), forwarding: v["forwarding"].as_bool().unwrap_or(false),
             attachments: attachments.clone().unwrap_or_default(),
             html: v["html"].as_str().map(String::from),
+            draft_signature: serde_json::from_value(v["draftSignature"].clone()).ok(),
             inline: (attachments.is_some() && v.get("html").is_some_and(|html| html.is_null() || html.is_string()))
                 .then(|| serde_json::from_value(v["inline"].clone()).ok()).flatten(),
             draft_id: v["draftId"].as_str().map(String::from),

@@ -2257,6 +2257,8 @@ pub struct Outgoing {
     /// The answered message's attachments could not be copied in (`Composer::missing`): why.
     /// Kept with a saved draft only (`MISSING_HEADER`), never in what is sent.
     pub missing_attachments: Option<String>,
+    /// Signature lines in a saved draft, carried only in the draft header.
+    pub draft_signature: Option<(usize, usize)>,
 }
 
 /// One MIME part per CID, even if multiple body images refer to it.
@@ -2268,6 +2270,7 @@ pub(crate) fn unique_inline(parts: impl Iterator<Item = (String, Attachment)>) -
 /// The private header a saved draft keeps its missing-attachments mark in (`save_draft`; read
 /// back by `compose::missing_mark`). Only drafts get it: a send builds its message afresh.
 pub const MISSING_HEADER: &str = "X-Mdmail-Missing-Attachments";
+pub(crate) const SIGNATURE_HEADER: &str = "X-Mdmail-Draft-Signature";
 
 /// The Email/set create object for a message (a draft or a message to send).
 pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, draft: bool, username: &str) -> R<Value> {
@@ -2287,6 +2290,11 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
     if let Some(rt) = ident["replyTo"].as_array().filter(|a| !a.is_empty()) { email["replyTo"] = json!(rt); }
     if !o.in_reply_to.is_empty() { email["inReplyTo"] = json!(o.in_reply_to); }
     if !o.references.is_empty() { email["references"] = json!(o.references); }
+    if draft {
+        if let Some((start, end)) = o.draft_signature {
+            email[format!("header:{SIGNATURE_HEADER}:asText")] = json!(format!("{start}-{end}"));
+        }
+    }
     if o.read_receipt { email["header:Disposition-Notification-To:asAddresses"] = json!([{"email": from["email"]}]); }
     // both headers, as Bulwark: Outlook reads Importance (RFC 4021), most others X-Priority
     match o.priority { 1.. => { email["header:X-Priority:asText"] = json!("1 (Highest)"); email["header:Importance:asText"] = json!("high"); } ..=-1 => { email["header:X-Priority:asText"] = json!("5 (Lowest)"); email["header:Importance:asText"] = json!("low"); } 0 => {} }

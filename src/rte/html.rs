@@ -605,7 +605,7 @@ pub fn export(doc: &Doc) -> String {
         let b = &bl[i];
         let al = align_style(b.align);
         match &b.kind {
-            Kind::Para if is_attribution(&b.text()) && matches!(bl.get(i + 1).map(|x| &x.kind), Some(Kind::Quoted { cite: true, .. })) => {
+            Kind::Para if !b.signature && is_attribution(&b.text()) && matches!(bl.get(i + 1).map(|x| &x.kind), Some(Kind::Quoted { cite: true, .. })) => {
                 // the reply's attribution goes inside the quote's wrapper, as Gmail writes it
                 let Kind::Quoted { html, open, .. } = &bl[i + 1].kind else { unreachable!() };
                 h.push_str(&quote_wrapper(Some(&b.text()), html, *open));
@@ -721,6 +721,37 @@ pub fn to_text(doc: &Doc) -> String {
     let mut text = text_parts(doc).into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n");
     text.truncate(text.trim_end_matches('\n').len());
     text
+}
+
+/// Signature position in the draft's text projection, in zero-based lines.
+pub(crate) fn signature_lines(doc: &Doc) -> Option<(usize, usize)> {
+    if !doc.blocks.iter().any(|b| b.signature) { return None; }
+    let mut span = None::<(usize, usize)>;
+    let mut line = 0;
+    for (index, part) in text_parts(doc) {
+        let end = line + part.bytes().filter(|b| *b == b'\n').count() + 1;
+        if doc.blocks[index].signature {
+            span = Some((span.map_or(line, |(first, _)| first), end));
+        }
+        line = end;
+    }
+    span
+}
+
+pub(crate) fn restore_signature_lines(doc: &mut Doc, (start, end): (usize, usize)) {
+    if start >= end { return; }
+    let mut line = 0;
+    let mut parts = text_parts(doc).into_iter().peekable();
+    while let Some((index, text)) = parts.next() {
+        let next = line + text.bytes().filter(|b| *b == b'\n').count() + 1;
+        if line < end && next > start {
+            let to = parts.peek().map_or(doc.blocks.len(), |(i, _)| *i);
+            for block in &mut doc.blocks[index..to] {
+                if !matches!(block.kind, Kind::Quoted { .. }) { block.signature = true; }
+            }
+        }
+        line = next;
+    }
 }
 
 /// Text projected by each editable block or atomic group, indexed into the source document.

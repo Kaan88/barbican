@@ -147,6 +147,9 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
 
 - Review verification passed 2,117 unit tests and two integration tests (36 ignored). All eight light and dark background screens passed 22 probes, including park and resume after a writing result. The release build emitted zero warnings. Fetch confirmed origin/main still at b97dd9c.
 
+- Signature blocks carry their boundary through saved drafts and recovery. AI Replace keeps that boundary with or without the separator and uses the HTML signature that was inserted. Copied inline images have a separate projection at every occurrence. Rich Undo snapshots have their own byte budget and follow the text area's reachable undo and redo states. The toolkit could expose a stable undo-step ID and notify the app when it trims history.
+- Assistant Settings preserves model IDs with short local credentials or provider names and reports model IDs containing part of a long credential before saving.
+
 ## v32-ai — assistant logic
 
 ### M7 — folder and compose tools

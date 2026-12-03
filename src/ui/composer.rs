@@ -30,15 +30,35 @@ pub enum SpellAction { Replace(String), Add, Ignore, Edit(mdshared_ui::textarea:
 #[derive(Clone, Copy)]
 enum BodyChange { Edit, Separate, Undo, Redo }
 
+#[derive(Clone, Copy)]
+enum EditSize {
+    /// The actual selected byte range is known before the edit.
+    Removed(usize),
+    /// Inserted text is known (including zero for a deletion).
+    Inserted(usize),
+}
+
+impl EditSize {
+    fn bytes(self, old: usize, new: usize) -> usize {
+        match self {
+            Self::Removed(n) => n + (new + n).saturating_sub(old),
+            Self::Inserted(n) => n + (old + n).saturating_sub(new),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BodyStep { before: u64, after: u64, bytes: usize }
+
 /// Ids for the states on either side of the toolkit's undo steps. A new branch gets
 /// fresh ids even when it arrives at text already present on this branch.
 #[derive(Default)]
 struct BodyHistory {
     current: u64,
     next: u64,
-    undo: std::collections::VecDeque<Option<u64>>,
-    redo: Vec<u64>,
-    estimated_bytes: usize,
+    undo: std::collections::VecDeque<BodyStep>,
+    redo: Vec<BodyStep>,
+    undo_bytes: usize,
 }
 
 impl BodyHistory {
@@ -47,43 +67,86 @@ impl BodyHistory {
         self.next
     }
 
-    fn changed(&mut self, change: BodyChange, before: usize, after: usize, bytes: usize) {
+    fn may_evict(&self, depth: usize, incoming: usize) -> bool {
         use mdshared_ui::textarea::{MAX_UNDO_BYTES, MAX_UNDO_STEPS};
+        depth >= MAX_UNDO_STEPS || self.undo_bytes.saturating_add(incoming) > MAX_UNDO_BYTES
+    }
+
+    fn changed(&mut self, change: BodyChange, before: usize, after: usize, bytes: usize) {
         if self.undo.len() != before {
-            self.undo = std::iter::repeat_n(None, before).collect();
+            // A text area replaced outside the composing routes has unknown older steps.
+            self.undo.clear();
             self.redo.clear();
+            self.undo_bytes = 0;
+            for i in 0..before {
+                let id = self.fresh();
+                let bytes = if i == 0 { mdshared_ui::textarea::MAX_UNDO_BYTES } else { 0 };
+                self.undo.push_back(BodyStep { before: id, after: self.current, bytes });
+                self.undo_bytes += bytes;
+            }
         }
         match change {
             BodyChange::Undo => {
-                self.redo.push(self.current);
-                self.current = self.undo.pop_back().flatten().unwrap_or_else(|| self.fresh());
+                if let Some(step) = self.undo.pop_back() {
+                    self.undo_bytes -= step.bytes;
+                    self.current = step.before;
+                    self.redo.push(step);
+                }
             }
             BodyChange::Redo => {
-                self.undo.push_back(Some(self.current));
-                self.current = self.redo.pop().unwrap_or_else(|| self.fresh());
+                if let Some(step) = self.redo.pop() {
+                    self.undo_bytes += step.bytes;
+                    self.current = step.after;
+                    self.undo.push_back(step);
+                } else { self.current = self.fresh(); }
             }
             BodyChange::Edit | BodyChange::Separate => {
                 self.redo.clear();
-                self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
+                let id = self.fresh();
                 if matches!(change, BodyChange::Separate) || after > before {
-                    self.undo.push_back(Some(self.current));
-                } else if self.estimated_bytes >= MAX_UNDO_BYTES || before >= MAX_UNDO_STEPS {
-                    // An edit can join the previous step or evict an older one with the
-                    // same reported depth. Never assign a snapshot to an ambiguous step.
-                    self.undo = std::iter::repeat_n(None, after).collect();
+                    self.undo.push_back(BodyStep { before: self.current, after: id, bytes });
+                } else if let Some(step) = self.undo.back_mut() {
+                    step.after = id;
+                    step.bytes += bytes;
                 }
-                self.current = self.fresh();
+                self.undo_bytes += bytes;
+                self.current = id;
             }
         }
-        self.undo.drain(..self.undo.len().saturating_sub(after));
+        for oldest in self.undo.drain(..self.undo.len().saturating_sub(after)) {
+            self.undo_bytes -= oldest.bytes;
+        }
+    }
+
+    fn includes(&self, id: u64) -> bool {
+        self.current == id || self.undo.iter().chain(&self.redo).any(|s| s.before == id || s.after == id)
     }
 
     fn reset(&mut self) {
         self.current = self.fresh();
         self.undo.clear();
         self.redo.clear();
-        self.estimated_bytes = 0;
+        self.undo_bytes = 0;
     }
+}
+
+type RichSnapshot = (u64, crate::rte::model::Doc, Option<crate::rte::quote::QuoteView>, usize);
+
+fn snapshot_bytes(doc: &crate::rte::model::Doc, quote: Option<&crate::rte::quote::QuoteView>) -> usize {
+    use crate::rte::model::Kind;
+    std::mem::size_of::<RichSnapshot>() + std::mem::size_of_val(doc.blocks.as_slice())
+        + quote.map_or(0, crate::rte::quote::QuoteView::snapshot_bytes)
+        + doc.blocks.iter().map(|block| {
+            let kind = match &block.kind {
+                Kind::Quoted { html, text, .. } => html.len() + text.len(),
+                Kind::Image(img) => img.src.len() + img.mime.len() + img.name.len() + img.alt.len()
+                    + img.cid.as_ref().map_or(0, String::len) + img.blob_id.as_ref().map_or(0, String::len),
+                _ => 0,
+            };
+            let runs = block.runs.iter().map(|r| r.text.len() + [&r.marks.link, &r.marks.color, &r.marks.highlight]
+                .into_iter().flatten().map(String::len).sum::<usize>()).sum::<usize>();
+            kind + runs + std::mem::size_of_val(block.runs.as_slice())
+        }).sum::<usize>()
 }
 
 struct InlineImage {
@@ -119,7 +182,9 @@ fn lift_body(mut doc: crate::rte::model::Doc) -> (String, Option<crate::rte::quo
                 }
                 if !plain.contains(&marker) { break marker; }
             };
+            let signature = block.signature;
             let original = std::mem::replace(block, Block::para(&marker));
+            block.signature = signature;
             images.push(InlineImage { marker, number, block: original, thumbnail: None, occurrences: std::cell::Cell::new(1) });
             number += 1;
         }
@@ -131,7 +196,7 @@ fn lift_body(mut doc: crate::rte::model::Doc) -> (String, Option<crate::rte::quo
 fn has_draft_formatting(doc: &crate::rte::model::Doc) -> bool {
     use crate::rte::model::{Kind, Marks};
     doc.blocks.iter().any(|b| {
-        !matches!(b.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
+        b.signature || !matches!(b.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
             || b.align != Default::default()
             || b.runs.iter().any(|r| r.marks != Marks::default())
     })
@@ -272,7 +337,7 @@ pub struct Composer {
     pub(crate) writing: Option<super::composer_writing::Popup>,
     pub(crate) writing_enabled: bool,
     body_history: BodyHistory,
-    writing_edits: Vec<(u64, crate::rte::model::Doc, Option<crate::rte::quote::QuoteView>)>,
+    writing_edits: Vec<RichSnapshot>,
     rich_body_text: Option<String>,
     /// The reply's or forward's original, taken out of the body's text while it is folded (the
     /// "•••" pill under the body opens it).
@@ -662,14 +727,21 @@ impl Composer {
                 } else { None }
             })
         };
-        self.edit_body(BodyChange::Separate, |body| body.insert(edit.as_deref().unwrap_or(text)))
+        self.edit_body(BodyChange::Separate, EditSize::Removed(self.body.selection().len()), |body| body.insert(edit.as_deref().unwrap_or(text)))
     }
 
-    fn edit_body(&mut self, change: BodyChange, edit: impl FnOnce(&mut TextArea) -> bool) -> bool {
+    fn edit_body(&mut self, change: BodyChange, size: EditSize, edit: impl FnOnce(&mut TextArea) -> bool) -> bool {
         let (depth, len) = (self.body.undo_steps(), self.body.text().len());
         if !edit(&mut self.body) { return false; }
-        self.body_history.changed(change, depth, self.body.undo_steps(), len + self.body.text().len());
+        let bytes = size.bytes(len, self.body.text().len());
+        self.body_history.changed(change, depth, self.body.undo_steps(), bytes);
+        self.writing_edits.retain(|(id, ..)| self.body_history.includes(*id));
         true
+    }
+
+    fn replace_preview(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
+        let bytes = crate::rte::quote::clean(text).len();
+        self.edit_body(BodyChange::Separate, EditSize::Inserted(bytes), |body| body.replace_range(range, text))
     }
 
     pub(super) fn body_menu_action(&mut self, action: mdshared_ui::textarea::MenuAction) -> bool {
@@ -680,13 +752,14 @@ impl Composer {
             _ => BodyChange::Separate,
         };
         if matches!(action, MenuAction::Copy | MenuAction::SelectAll) { return self.body.apply_menu(action); }
-        self.edit_body(change, |body| body.apply_menu(action))
+        self.edit_body(change, EditSize::Removed(self.body.selection().len()), |body| body.apply_menu(action))
     }
 
     pub(super) fn body_event<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>, area: Area,
         focused: bool, event: &mdshared_ui::host::Event) -> mdshared_ui::textarea::Outcome {
         use mdshared_ui::{host::Event, keys::KeyName, textarea::Outcome};
-        let change = match event {
+        let mut change = match event {
+            Event::Key(key) if focused && key.name == Some(KeyName::Enter) => BodyChange::Separate,
             Event::Key(key) if focused && key.mods.ctrl && !key.mods.alt => match key.name {
                 Some(KeyName::Char('z')) if key.mods.shift => BodyChange::Redo,
                 Some(KeyName::Char('z')) => BodyChange::Undo,
@@ -696,8 +769,25 @@ impl Composer {
             },
             _ => BodyChange::Edit,
         };
+        let removed = self.body.selection().len();
+        let deleting = matches!(event, Event::Key(key) if matches!(key.name, Some(KeyName::Backspace | KeyName::Delete)));
+        let size = if deleting { EditSize::Inserted(0) } else { EditSize::Removed(removed) };
+        if focused && matches!(change, BodyChange::Edit) {
+            let incoming = match event {
+                Event::Text(text) => Some(text.len()),
+                Event::Key(_) if deleting => Some(self.body.text().len()),
+                Event::Key(key) if mdshared_ui::keys::types_text(key.mods) => key.text.as_ref().map(|t| t.len()),
+                _ => None,
+            };
+            if incoming.is_some_and(|n| removed != 0 || self.body_history.may_evict(self.body.undo_steps(), n)) {
+                // At a history limit, make the edit a known new step. Otherwise a
+                // joined edit and a new step that evicted one look identical by depth.
+                if removed == 0 { self.body.set_caret(self.body.caret().0); }
+                change = BodyChange::Separate;
+            }
+        }
         let mut outcome = Outcome::Unused;
-        self.edit_body(change, |body| {
+        self.edit_body(change, size, |body| {
             outcome = body.on_event(cx, area, focused, event);
             outcome == Outcome::Edited
         });
@@ -781,20 +871,23 @@ impl Composer {
     /// Copies the body into `compose`'s document, when it changed.
     pub fn sync_body(&mut self) {
         if !self.body_dirty { return; }
-        if let Some((_, doc, quote)) = self.writing_edits.iter().rev().find(|(id, _, _)| *id == self.body_history.current) {
+        if let Some((_, doc, quote, _)) = self.writing_edits.iter().rev().find(|(id, ..)| *id == self.body_history.current) {
             self.quote.clone_from(quote);
             crate::rte::set_doc(doc.clone());
             self.rich_body_text = Some(self.body.text().into());
             self.body_dirty = false;
             return;
         }
+        let mut signature = None;
         if let Some(old) = self.rich_body_text.take() {
             let body = self.body.text();
             let (start, end, after) = crate::rte::quote::edit_region(&old, body);
             let before = crate::rte::doc();
-            let projected = self.writing_projection(&before);
+            let projected = self.writing_projection(&before, &old);
+            signature = crate::rte::quote::signature_bytes(&projected, &old)
+                .map(|span| crate::rte::quote::shift_signature(span, (start, end, after)));
             if let Some(doc) = crate::rte::replace_projected(before, &projected, &old, start..end, &body[start..after]) {
-                let (visible, quote) = crate::rte::quote::QuoteView::lift(&self.writing_projection(&doc));
+                let (visible, quote) = crate::rte::quote::QuoteView::lift(&self.writing_projection(&doc, body));
                 if visible.trim_end_matches('\n') == body.trim_end_matches('\n') {
                     self.quote = quote;
                     if let Some(q) = &mut self.quote { q.track(body); }
@@ -812,6 +905,11 @@ impl Composer {
         };
         self.images_dirty.set(true);
         self.restore_inline_blocks(&mut doc);
+        if let Some(span) = signature.filter(|span| !span.is_empty()) {
+            let projected = self.writing_projection(&doc, self.body.text());
+            crate::rte::quote::mark_signature_bytes(&mut doc, &projected, self.body.text(), span);
+            self.rich_body_text = Some(self.body.text().into());
+        }
         crate::rte::set_doc(doc);
         if let Some(q) = self.quote.as_mut() { q.track(self.body.text()); }
         self.body_dirty = false;
@@ -885,25 +983,25 @@ impl Composer {
 
     pub(super) fn replace_body_range(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
         let edit = self.body_replacement(range.clone());
-        if !self.edit_body(BodyChange::Separate, |body| body.replace_range(range, text)) { return false; }
+        if !self.replace_preview(range, text) { return false; }
         self.track_replacement(edit, text);
         self.body_dirty = true;
         true
     }
 
-    pub(crate) fn writing_target(&self) -> super::composer_writing::Target {
+    pub(crate) fn writing_target(&mut self) -> super::composer_writing::Target {
         use crate::assistant::prompts::{ComposeDetails, ComposeDoc};
+        self.sync_body();
         let body = self.body.text();
         let (quote_at, quote_end) = self.quote.as_ref().map_or((body.len(), body.len()), |q| q.span(body));
         let before_quote = &body[..quote_at];
-        let signature = compose::signature_text(self.from_index);
-        let signature_at = before_quote.split_inclusive('\n').scan(0, |at, line| {
+        let projected = self.writing_projection(&crate::rte::doc(), body);
+        let signature_at = crate::rte::quote::signature_bytes(&projected, body).map(|span| span.start.min(quote_at))
+            .unwrap_or_else(|| before_quote.split_inclusive('\n').scan(0, |at, line| {
             let start = *at;
             *at += line.len();
             Some((start, line.trim_end_matches('\n')))
-        }).find(|(at, line)| {
-            matches!(*line, "-- " | "--") || (!signature.trim().is_empty() && before_quote[*at..].trim_end() == signature.trim_end())
-        }).map_or(quote_at, |(at, _)| at);
+        }).find(|(_, line)| matches!(*line, "-- " | "--")).map_or(quote_at, |(at, _)| at));
         let before_signature = &before_quote[..signature_at];
         let own = before_signature.trim_end();
         let mut selection = self.body.selection();
@@ -938,11 +1036,16 @@ impl Composer {
         }
     }
 
-    fn writing_projection(&self, doc: &crate::rte::model::Doc) -> crate::rte::model::Doc {
+    fn writing_projection(&self, doc: &crate::rte::model::Doc, body: &str) -> crate::rte::model::Doc {
         let mut projected = doc.clone();
+        if self.images.is_empty() { return projected; }
+        let mut occurrences = crate::rte::image_markers().find_iter(body)
+            .filter_map(|token| self.images.iter().find(|image| image.marker == token.as_str())).peekable();
         for block in &mut projected.blocks {
-            if let Some(image) = self.images.iter().find(|entry| entry.block == *block) {
-                *block = crate::rte::model::Block::para(&image.marker);
+            if occurrences.peek().is_some_and(|image| image.block.kind == block.kind) {
+                let signature = block.signature;
+                *block = crate::rte::model::Block::para(&occurrences.next().unwrap().marker);
+                block.signature = signature;
             }
         }
         projected
@@ -953,14 +1056,14 @@ impl Composer {
         if target.blocked.is_some() || self.body.text() != target.original || text.trim().is_empty() { return false; }
         self.sync_body();
         let before = crate::rte::doc();
-        let projected = self.writing_projection(&before);
+        let projected = self.writing_projection(&before, &target.original);
         let mut text = clean(text);
         // A new draft body goes above a signature already at the first visible line.
         if target.range.is_empty() && !target.original.is_empty() && !target.original.starts_with('\n') {
             text.push_str("\n\n");
         }
         let Some(doc) = crate::rte::replace_projected(before.clone(), &projected, &target.original, target.range.clone(), &text) else { return false };
-        let (new, quote) = QuoteView::lift(&self.writing_projection(&doc));
+        let (new, quote) = QuoteView::lift(&self.writing_projection(&doc, &target.original));
         if new == target.original { return true; }
         let prefix = &target.original[..target.range.start];
         let suffix = &target.original[target.range.end..];
@@ -970,12 +1073,14 @@ impl Composer {
             None => (0..target.original.len(), new.as_str()),
         };
         let old_id = self.body_history.current;
-        if !self.edit_body(BodyChange::Separate, |body| body.replace_range(range, preview)) { return false; }
-        self.writing_edits.push((old_id, before, self.quote.clone()));
-        self.writing_edits.push((self.body_history.current, doc.clone(), quote.clone()));
-        // The editor's regular undo stack changes the visible text. Preserve both rich
-        // documents so undo and redo also restore marks, images and quoted HTML.
-        if self.writing_edits.len() > 32 { self.writing_edits.drain(..2); }
+        let old_bytes = (!self.writing_edits.iter().any(|(id, ..)| *id == old_id))
+            .then(|| snapshot_bytes(&before, self.quote.as_ref()));
+        let new_bytes = snapshot_bytes(&doc, quote.as_ref());
+        let total = self.writing_edits.iter().map(|(_, _, _, bytes)| bytes).sum::<usize>();
+        if total + old_bytes.unwrap_or(0) + new_bytes > 2 * mdshared_ui::textarea::MAX_UNDO_BYTES { return false; }
+        if !self.replace_preview(range, preview) { return false; }
+        if let Some(bytes) = old_bytes { self.writing_edits.push((old_id, before, self.quote.clone(), bytes)); }
+        self.writing_edits.push((self.body_history.current, doc.clone(), quote.clone(), new_bytes));
         self.quote = quote;
         self.rich_body_text = Some(self.body.text().into());
         crate::rte::set_doc(doc);
@@ -1005,13 +1110,23 @@ impl Composer {
             for token in markers.find_iter(&text) {
                 written.push_str(&text[start..token.start()]);
                 if let Some(image) = self.images.iter().find(|image| image.marker == token.as_str()) {
-                    if !written.is_empty() { blocks.push(Block::para(&std::mem::take(&mut written))); }
-                    blocks.push(image.block.clone());
+                    if !written.is_empty() {
+                        let mut plain = Block::para(&std::mem::take(&mut written));
+                        plain.signature = block.signature;
+                        blocks.push(plain);
+                    }
+                    let mut image = image.block.clone();
+                    image.signature |= block.signature;
+                    blocks.push(image);
                 }
                 start = token.end();
             }
             written.push_str(&text[start..]);
-            if !written.is_empty() { blocks.push(Block::para(&written)); }
+            if !written.is_empty() {
+                let mut plain = Block::para(&written);
+                plain.signature = block.signature;
+                blocks.push(plain);
+            }
         }
         doc.blocks = blocks;
     }
@@ -1076,7 +1191,7 @@ impl Composer {
         if new != text {
             // one undo step over the changed part: what the user typed before stays undoable
             let (p, oe, ne) = crate::rte::quote::edit_region(&text, &new);
-            self.edit_body(BodyChange::Separate, |body| body.replace_range(p..oe, &new[p..ne]));
+            self.replace_preview(p..oe, &new[p..ne]);
             if self.body.text() != new { self.set_body_text(&new); }
         }
         self.body.set_caret(caret);
@@ -2537,13 +2652,71 @@ mod tests {
     }
 
     #[test]
+    fn inserted_signature_is_protected_even_when_html_differs_and_the_separator_is_off() {
+        use crate::assistant::prompts::{Job, build_prompt};
+        use crate::compose::{ComposeKind, ReplyFrom};
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        for separator in [false, true] {
+            crate::settings::set_pref("signatureSeparatorEnabled", json!(separator));
+            for (text, html, expected) in [
+                ("Plain signature", "", "Plain signature"),
+                ("", "<p><b>HTML signature</b></p>", "HTML signature"),
+                ("Different plain fallback", "<p><b>Rendered signature</b></p>", "Rendered signature"),
+            ] {
+                for plain in [true, false] {
+                    crate::settings::set_pref("plainTextMode", json!(plain));
+                    let o = compose::start(ComposeKind::New, None, "robin@example.test", &[]);
+                    let (sender, _) = compose::set_identities("robin@example.test", "", &[json!({
+                        "id": "identity", "email": "robin@example.test", "textSignature": text, "htmlSignature": html
+                    })], &ReplyFrom::default());
+                    assert!(compose::apply_signature(sender as i32));
+                    let mut c = Composer::new("New message", "", &o);
+                    c.from_index = sender;
+                    assert!(c.insert_body_text("Original body"));
+                    c.body_dirty = true;
+                    let target = c.writing_target();
+                    assert_eq!(target.doc.own, "Original body", "{separator} {text:?} {html:?}");
+                    let prompt = build_prompt(&target.doc, &target.details, "", &Job::Write { ask: "Reply".into() }).unwrap();
+                    assert!(!prompt.contains(expected));
+                    assert!(c.apply_writing(&target, "Revised body"));
+                    assert!(c.body.text().contains(expected));
+                    assert!(crate::rte::doc().blocks.iter().any(|b| b.signature && b.text() == expected));
+
+                    let out = compose::outgoing(&c.form());
+                    let identity = json!({"id": "identity", "email":"robin@example.test"});
+                    let mut draft = crate::jmap::build_email_object(&out, &identity, "drafts", true, "robin@example.test").unwrap();
+                    let name = crate::jmap::SIGNATURE_HEADER;
+                    let header = format!("header:{name}:asText");
+                    assert!(draft[&header].is_string());
+                    let sent = crate::jmap::build_email_object(&out, &identity, "drafts", false, "robin@example.test").unwrap();
+                    assert!(sent.get(&header).is_none());
+                    let signature = draft.as_object_mut().unwrap().remove(&header).unwrap();
+                    draft["headers"] = json!([{"name": name, "value": signature}]);
+                    draft["id"] = json!("saved");
+                    draft["textBody"] = json!([{"partId":"t", "type":"text/plain"}]);
+                    draft["htmlBody"] = if plain { draft["textBody"].clone() } else { json!([{"partId":"h", "type":"text/html"}]) };
+                    let (o, _) = compose::start_draft(&draft);
+                    let mut reopened = Composer::new("Draft", "", &o);
+                    let target = reopened.writing_target();
+                    assert_eq!(target.doc.own, "Revised body", "reopened {separator} {plain} {text:?} {html:?}");
+                    assert!(reopened.apply_writing(&target, "Reopened body"));
+                    assert!(reopened.body.text().contains(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn undo_and_redo_restore_each_step_even_when_visible_text_is_the_same() {
         use mdshared_ui::textarea::MenuAction;
         let original = crate::rte::model::Doc { blocks: crate::rte::html::import("<p><b>Echo</b> <i>echo</i></p>") };
         crate::rte::set_doc(original.clone());
         let mut c = Composer::new("Draft", "", &opening("", "", ""));
-        assert!(c.apply_writing(&c.writing_target(), "Temporary text"));
-        assert!(c.apply_writing(&c.writing_target(), "Echo echo"));
+        let first = c.writing_target();
+        assert!(c.apply_writing(&first, "Temporary text"));
+        let second = c.writing_target();
+        assert!(c.apply_writing(&second, "Echo echo"));
         let after = crate::rte::doc();
         assert_ne!(after, original);
         for action in [MenuAction::Undo, MenuAction::Undo, MenuAction::Redo, MenuAction::Redo] {
@@ -2564,6 +2737,43 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_typing_in_a_large_draft_keeps_the_rich_undo_snapshot_until_its_step_expires() {
+        use mdshared_ui::{keys::{KeyName, Mods}, textarea::{MenuAction, Outcome}};
+        let large = format!("{}<p><b>Original</b></p>", "<p>Filler for the draft buffer.</p>".repeat(7_200));
+        let before = crate::rte::model::Doc { blocks: crate::rte::html::import(&large) };
+        crate::rte::set_doc(before.clone());
+        let mut c = Composer::new("Draft", "", &opening("", "", ""));
+        let start = c.body.text().len() - "Original".len();
+        c.body.select_range(start..start + "Original".len());
+        let target = c.writing_target();
+        assert!(c.apply_writing(&target, "Edited"));
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let area = Area::new(Rect::new(0.0, 0.0, 400.0, 240.0), Face::Ui, 14.0, 1.0);
+        for _ in 0..160 {
+            assert!(c.edit_body(BodyChange::Edit, EditSize::Removed(0), |body| {
+                body.key(&mut gfx, area, &KeyName::Char('x'), Mods::default(), Some("x")) == Outcome::Edited
+            }));
+        }
+        assert!(c.body_history.undo_bytes < 200);
+        assert_eq!(c.writing_edits.len(), 2);
+        assert!(c.body_menu_action(MenuAction::Undo));
+        assert!(c.body_menu_action(MenuAction::Undo));
+        c.body_dirty = true;
+        c.sync_body();
+        assert_eq!(crate::rte::doc(), before);
+
+        let target = c.writing_target();
+        assert!(c.apply_writing(&target, "Edited again"));
+        for _ in 0..mdshared_ui::textarea::MAX_UNDO_STEPS {
+            assert!(c.insert_body_text("x"));
+        }
+        // The oldest remaining step can still undo back to the AI result.
+        assert_eq!(c.writing_edits.len(), 1);
+        assert!(c.insert_body_text("x"));
+        assert!(c.writing_edits.is_empty());
+    }
+
+    #[test]
     fn a_draft_with_an_inline_image_refuses_whole_draft_writing_but_accepts_a_passage_after_it() {
         use crate::rte::model::{Block, Doc, ImageData, Kind};
         let image = Block::new(Kind::Image(ImageData { cid: Some("writing-fixture@example.test".into()),
@@ -2581,6 +2791,40 @@ mod tests {
         assert!(c.apply_writing(&target, "Revised closing"));
         assert_eq!(crate::rte::doc().blocks[1], image);
         assert!(c.body.text().starts_with("Before\n") && c.body.text().ends_with("Revised closing"));
+    }
+
+    #[test]
+    fn replacing_text_after_a_saved_and_reopened_image_copy_keeps_both_occurrences() {
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        let draft = json!({
+            "id":"original", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p>Before</p><img src=\"cid:example@example.test\"><p>After image</p>"}},
+            "attachments":[{"cid":"example@example.test","blobId":"picture","type":"image/png","size":42}]
+        });
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new("Draft", "", &opening);
+        let marker = c.images[0].marker.clone();
+        let insert_at = c.body.text().find("After image").unwrap();
+        assert!(c.replace_body_range(insert_at..insert_at, &format!("{marker}\n")));
+        c.sync_body();
+        let saved = compose::outgoing(&c.form());
+        assert_eq!(saved.inline.len(), 1);
+        assert_eq!(saved.html.as_ref().unwrap().matches("cid:example@example.test").count(), 2);
+        let mut reopened = draft;
+        reopened["id"] = json!("saved");
+        reopened["bodyValues"]["h"]["value"] = json!(saved.html.unwrap());
+        let (opening, _) = compose::start_draft(&reopened);
+        let mut c = Composer::new("Draft", "", &opening);
+        assert_ne!(c.images[0].marker, c.images[1].marker);
+        let start = c.body.text().find("After image").unwrap();
+        c.body.select_range(start..c.body.text().len());
+        let target = c.writing_target();
+        assert!(c.apply_writing(&target, "After both images"));
+        let saved = compose::outgoing(&c.form());
+        assert_eq!(saved.inline.len(), 1);
+        assert_eq!(saved.html.as_ref().unwrap().matches("cid:example@example.test").count(), 2);
+        assert!(saved.text.ends_with("After both images"));
     }
 
     fn opening(to: &str, cc: &str, subject: &str) -> compose::Opening {

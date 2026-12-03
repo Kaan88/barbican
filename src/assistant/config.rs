@@ -488,7 +488,7 @@ impl Settings {
             settings
         };
         let redactor = settings.redactor();
-        settings.scrub_model_fields(&redactor);
+        settings.scrub_model_menu(&redactor);
         settings
     }
 
@@ -510,7 +510,7 @@ impl Settings {
             file = json!({});
         }
         let redactor = self.redactor();
-        self.scrub_model_fields(&redactor);
+        self.scrub_model_menu(&redactor);
         file["assistant"] = self.to_value();
         scrub_file_models(&mut file, &redactor);
         let slots = [
@@ -587,12 +587,22 @@ impl Settings {
         }
     }
 
-    fn scrub_model_fields(&mut self, redactor: &super::redact::Redactor) {
+    fn scrub_model_menu(&mut self, redactor: &super::redact::Redactor) {
         scrub_models(&mut self.anthropic_model_list, redactor);
         self.hidden_models.retain(|id| !redactor.contains(id));
-        if redactor.contains(&self.openai_model) { self.openai_model.clear(); }
-        if redactor.contains(&self.anthropic_model) { self.anthropic_model = DEFAULT_ANTHROPIC_MODEL.into(); }
-        if redactor.contains(&self.claude_model) { self.claude_model = DEFAULT_CLAUDE_MODEL.into(); }
+    }
+
+    fn validate_models(&self, redactor: &super::redact::Redactor) -> Result<(), String> {
+        for (label, id) in [
+            (Kind::OpenAi.label(), &self.openai_model),
+            (Kind::Anthropic.label(), &self.anthropic_model),
+            (Kind::Claude.label(), &self.claude_model),
+        ] {
+            if redactor.contains(id) {
+                return Err(format!("The {label} model ID contains part of an API key. Enter a model ID without the key and save again."));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -611,14 +621,6 @@ fn scrub_file_models(file: &mut Value, redactor: &super::redact::Redactor) {
         if let Some(hidden) = a.get_mut("hiddenModels").and_then(Value::as_array_mut) {
             hidden.retain(|id| id.as_str().is_none_or(|id| !redactor.contains(id)));
         }
-        for key in ["openaiModel", "anthropicModel", "claudeModel"] {
-            if a.get(key).and_then(Value::as_str).is_some_and(|model| redactor.contains(model)) {
-                a.remove(key);
-            }
-        }
-    }
-    if file["model"].as_str().is_some_and(|model| redactor.contains(model)) {
-        file.as_object_mut().unwrap().remove("model");
     }
 }
 
@@ -632,7 +634,14 @@ fn configured_keys() -> [String; 3] {
 
 pub(crate) fn backup_value(mut file: Value) -> Value {
     let keys = configured_keys();
-    scrub_file_models(&mut file, &super::redact::Redactor::new(keys.iter().map(String::as_str)));
+    let redactor = super::redact::Redactor::new(keys.iter().map(String::as_str));
+    scrub_file_models(&mut file, &redactor);
+    if let Some(a) = file.get_mut("assistant").and_then(Value::as_object_mut) {
+        for field in ["openaiModel", "anthropicModel", "claudeModel"] {
+            if let Some(Value::String(id)) = a.get_mut(field) { *id = redactor.text(id); }
+        }
+    }
+    if let Some(Value::String(id)) = file.get_mut("model") { *id = redactor.text(id); }
     file
 }
 
@@ -644,7 +653,10 @@ pub(crate) fn update_v2_settings(edit: impl FnOnce(&mut Settings)) -> Result<Set
     let mut settings = Settings::load_from(&file, &crate::secrets::get);
     let previous = settings.redactor();
     edit(&mut settings);
-    settings.scrub_model_fields(&previous);
+    let configured = settings.provider_redactor();
+    settings.validate_models(&previous)?;
+    settings.validate_models(&configured)?;
+    settings.scrub_model_menu(&previous);
     scrub_file_models(&mut file, &previous);
     settings.save_v2(file)?;
     Ok(settings)
@@ -690,7 +702,9 @@ pub(crate) fn write_file(v: &Value) -> Result<(), String> {
     let p = path();
     let _ = std::fs::create_dir_all(crate::config_dir());
     let tmp = p.with_extension("json.tmp");
-    let safe = backup_value(v.clone());
+    let keys = configured_keys();
+    let mut safe = v.clone();
+    scrub_file_models(&mut safe, &super::redact::Redactor::new(keys.iter().map(String::as_str)));
     std::fs::write(&tmp, safe.to_string()).and_then(|_| std::fs::rename(&tmp, &p)).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("The settings could not be saved: {e}")
@@ -1394,7 +1408,7 @@ mod tests {
             "has_more": true, "last_id": "Fixture-62819",
             "data": [
                 {"id": "claude-plain", "display_name": "Plain"},
-                {"id": "claude-Anthropic", "display_name": "Bad id"},
+                {"id": "claude-AnthropicKey", "display_name": "Bad id"},
                 {"id": "claude-other", "display_name": "Echo KeyFixture-54178"}
             ]
         });
@@ -1444,6 +1458,32 @@ mod tests {
         let (message, ok) = test_connection(&form, Kind::OpenAi, &Cancel::new());
         assert!(ok && !message.contains("Test") && message.contains("•••"), "{message}");
         assert_eq!(test_connection(&form, Kind::OpenAi, &Cancel::new()), ("401: ••• denied".into(), false));
+    }
+
+    #[test]
+    fn short_local_keys_keep_valid_model_ids_and_credential_bearing_ids_refuse_save() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        let mut form = Settings { openai_model: "ollama/llama3.2:8b".into(),
+            anthropic_model: "claude-local-provider".into(), ..Settings::default() };
+        form.set_openai_base_url("http://127.0.0.1:9950/v1");
+        form.set_key(Kind::OpenAi, "ollama");
+        form.set_key(Kind::Anthropic, "local-provider");
+        form.save().unwrap();
+        assert_eq!(Settings::load().openai_model, "ollama/llama3.2:8b");
+        assert_eq!(Settings::load().anthropic_model, "claude-local-provider");
+        assert_eq!(form.redact("ollama with a local-provider"), "ollama with a local-provider");
+        let before = read_file().unwrap();
+        let credential = "synthetic-private-57049681";
+        form.set_key(Kind::OpenAi, credential);
+        form.openai_model = format!("some-model-{credential}");
+        let err = form.save().unwrap_err();
+        assert!(err.contains("model ID contains part of an API key"));
+        assert!(!err.contains(credential));
+        assert_eq!(read_file().unwrap(), before);
+        assert!(form.openai_model.ends_with(credential));
+        assert_eq!(Settings::load().openai_key, "ollama");
+        clean_store();
     }
 
     #[test]

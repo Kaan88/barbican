@@ -793,11 +793,10 @@ impl Shell {
             if !busy && self.composer.as_ref().is_some_and(|c| !c.any_menu_open())
                 && self.composer_body_menu(cx, x, y, true) { return true; }
         }
-        if let Event::Key(key) = event {
-            if !busy && focused == Some(CPart::Body) && key.name == Some(KeyName::F(10)) && key.mods.shift {
-                let r = self.composer.as_ref().unwrap().parts_rect(CPart::Body);
-                if self.composer_body_menu(cx, r.x + 16.0, r.y + 16.0, false) { return true; }
-            }
+        if !busy && focused == Some(CPart::Body) && (matches!(event, Event::MenuKey { .. })
+            || matches!(event, Event::Key(key) if key.name == Some(KeyName::F(10)) && key.mods.shift)) {
+            let r = self.composer.as_ref().unwrap().parts_rect(CPart::Body);
+            if self.composer_body_menu(cx, r.x + 16.0, r.y + 16.0, false) { return true; }
         }
         // a pointer over the open suggestion list is the list's, not the field or body under it
         let over_sugg = match *event {

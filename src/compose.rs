@@ -537,6 +537,7 @@ pub fn apply_signature(from_index: i32) -> bool {
     if prefs.bool("signatureSeparatorEnabled", true) { sig.push(Block::para("-- ")); }
     if !rte::html::html_text(&html).trim().is_empty() { sig.extend(rte::html::import(&html)); }
     else { sig.extend(rte::html::import_text(text.trim_end())); }
+    for block in &mut sig { block.signature = true; }
     let above = prefs.str("signaturePosition", "below_quote") == "above_quote";
     rte::with(|e| {
         let blocks = &mut e.doc.blocks;
@@ -823,6 +824,14 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     let plan = draft_body(m);
     let blocks = if plan.html.trim().is_empty() { rte::html::import_text(&text_of(m)) } else { rte::html::import_with_quotes(&rte::html::clean_draft_html(&plan.html)) };
     let mut doc = Doc { blocks };
+    let header = crate::jmap::SIGNATURE_HEADER;
+    let direct = m[format!("header:{header}:asText")].as_str().map(str::to_owned);
+    let value = direct.or_else(|| crate::reader::header(m["headers"].as_array()?, header));
+    if let Some((start, end)) = value.as_deref().and_then(|v| v.trim().split_once('-')) {
+        if let (Ok(start), Ok(end)) = (start.parse(), end.parse()) {
+            rte::html::restore_signature_lines(&mut doc, (start, end));
+        }
+    }
     let quoted = bind_inline(&mut doc, &plan.inline);
     // Parts only the quoted original refers to stay in the original, with their own blobs.
     rte::set_doc(doc);
@@ -894,6 +903,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             replaces_draft: s.draft_id.clone(),
             identity_id: usize::try_from(f.from_index).ok().and_then(|i| s.identity_ids.get(i)).cloned().filter(|x| !x.is_empty()),
             missing_attachments: f.missing_attachments.clone(),
+            draft_signature: rte::html::signature_lines(&rte::doc()),
             hold_seconds: 0,
             send_at: None,
             read_receipt: f.read_receipt,
@@ -936,7 +946,7 @@ pub fn content_key(f: &Fields) -> u64 {
     (&o.from, &o.to, &o.cc, &o.bcc, &o.subject, o.html.as_ref().unwrap_or(&o.text)).hash(&mut h);
     (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
     o.attachments.iter().map(|a| (&a.name, &a.mime, a.size)).collect::<Vec<_>>().hash(&mut h);
-    (&o.keywords, o.read_receipt, o.priority, o.classification, &o.missing_attachments).hash(&mut h);
+    (&o.keywords, o.read_receipt, o.priority, o.classification, &o.missing_attachments, o.draft_signature).hash(&mut h);
     h.finish()
 }
 
