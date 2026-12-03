@@ -186,7 +186,7 @@ def run():
         record("the warning says what is hidden", bool(code["warning"]), code["warning"])
         time.sleep(0.5)
         s(f"screenshot {out / ('dialog-' + a.theme + '.png')}")
-        time.sleep(0.7)  # answers wait 600 ms after the dialog shows
+        time.sleep(max(600, u32.GetDoubleClickTime() + 150) / 1000 + 0.05)
         r = s("key enter")
         time.sleep(0.4)
         got = clip_get()

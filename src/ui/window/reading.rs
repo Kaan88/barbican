@@ -16,6 +16,7 @@ use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
 use crate::reader::{Banner, Step};
 use mdshared_ui::controls::button;
 use mdshared_ui::infobar::Severity;
+use std::time::Instant;
 
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,10 +141,10 @@ pub struct Rx {
     pub hover_pick: Option<usize>,
     /// "Open anyway?" about a risky attachment, while it is up.
     pub risky: Option<RiskyAsk>,
-    /// Copy code's preview, while it is up (`ui/code_dialog.rs`).
     /// The demo's body for the messages opened next (`reader-pref body-from FILE`, automation):
     /// a real message's body parts, so a delivered mail can be shown in the demo window.
     pub demo_body: Option<Value>,
+    /// Copy code's preview, while it is up (`ui/code_dialog.rs`).
     pub code: Option<crate::ui::code_dialog::CodeDialog>,
     /// The conversation's card pages and what its cards wait for (`window/thread_web.rs`).
     pub cards: super::thread_web::Pool,
@@ -1553,7 +1554,20 @@ impl Shell {
         let (w, h) = cx.size();
         let pal = self.col.pal;
         let hc = cx.high_contrast() || crate::a11y::A11y::load().more_contrast;
-        if let Some(d) = self.rx.code.as_mut() { d.draw(p, &pal, Rect::new(0.0, 0.0, w, h), hc); }
+        if let Some(d) = self.rx.code.as_mut() {
+            d.draw(p, &pal, Rect::new(0.0, 0.0, w, h), hc);
+            if d.first_draw.is_none() {
+                // The toolkit places children and presents synchronously after drawing. Its
+                // proxy callback runs on the event loop after that frame has returned.
+                let first_draw = Instant::now();
+                d.first_draw = Some(first_draw);
+                cx.proxy().send(Msg::Run(Box::new(move |shell, cx| {
+                    if let Some(d) = shell.rx.code.as_mut().filter(|d| d.first_draw == Some(first_draw)) {
+                        d.presented(cx.now());
+                    }
+                })));
+            }
+        }
     }
 
     // ---------------- "Open anyway?" ----------------
@@ -2206,13 +2220,10 @@ impl Shell {
             "code-preview" => {
                 let arg = rest.trim();
                 match arg {
-                    "copy" => { self.code_answer(cx, crate::ui::code_dialog::Answer::Copy); format!("ok {}", self.status) }
-                    "cancel" => { self.code_answer(cx, crate::ui::code_dialog::Answer::Cancel); "ok".into() }
+                    "copy" => self.code_command_key(cx, KeyName::Char('c'), Mods { ctrl: true, ..Mods::default() }),
+                    "cancel" => self.code_command_key(cx, KeyName::Escape, Mods::default()),
                     k if k.starts_with("key ") => match mdshared_ui::keys::parse(&k[4..]) {
-                        Some(chord) => {
-                            self.code_event(cx, &Event::Key(KeyPress { name: Some(chord.key), mods: chord.mods, text: None, repeat: false }));
-                            format!("ok open={} {}", self.rx.code.is_some(), self.status)
-                        }
+                        Some(chord) => self.code_command_key(cx, chord.key, chord.mods),
                         None => format!("unknown key {}", &k[4..]),
                     },
                     _ => {

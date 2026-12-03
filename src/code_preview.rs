@@ -9,35 +9,37 @@
 //!
 //! What is marked, per item (shown, not stripped; nothing is refused but what the clipboard
 //! can't hold or what is too long to post):
-//! - a tab: `→` up to the next tab stop of [`TAB`] columns;
+//! - a tab: `→` up to the next measured stop of [`TAB`] cells;
 //! - spaces at the end of a line: `·` each;
-//! - a run of spaces and tabs [`BLANK_RUN`] columns wide or wider (it pushes the rest of a line
-//!   out of view): one mark, `‹40 spaces›`;
-//! - [`BLANK_LINES`] or more blank lines in a row (they push the rest out of view): one row,
-//!   `‹12 blank lines›`, its gutter naming the lines;
+//! - a blank run [`BLANK_RUN`] columns wide or wider: labelled runs in order, `‹40 spaces›‹tab›`;
+//! - [`BLANK_LINES`] or more identical empty, all-space or all-tab lines: one row identifying
+//!   the whitespace and its count, with the line range in the gutter;
 //! - zero-width characters, direction controls, the soft hyphen, the no-break space and every
 //!   other space that is not U+0020, control characters (Cc) other than the tab and the line
 //!   break, the other format characters (Cf), variation selectors, fillers that draw nothing
 //!   (Hangul fillers, the Braille blank), line and paragraph separators and private-use
 //!   characters: `‹U+202E›`, counted in the dialog's warning (direction controls apart: they
 //!   change how the text reads where it is pasted);
-//! - more than [`MAX_COMBINING`] combining marks on one character (stacked marks paint over
-//!   other lines): the character, then one mark `‹5 combining marks›`, counted as hidden;
+//! - unattached combining marks, long stacks and marks that can compose or reorder under NFC:
+//!   `‹+U+0301›` (with counts for consecutive identical marks);
 //! - right-to-left letters are drawn one by one, in the order they are copied (no reordering);
 //! - a line break at the very end (pasted into a terminal it runs the line): `↵`, and said.
 //!
 //! Refused: an empty block, a NUL character (Windows' clipboard text ends at the first NUL, so
-//! what is pasted would not be what was shown) and more than [`MAX_CHARS`] characters.
+//! what is pasted would not be what was shown) and more than [`MAX_CHARS`] Unicode scalar values.
+
+use icu_normalizer::{properties::CanonicalCompositionBorrowed, ComposingNormalizerBorrowed};
+use icu_properties::{props::{DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup, NoncharacterCodePoint}, CodePointMapData, CodePointSetData};
 
 /// Tab stops in the preview, in columns.
 pub const TAB: usize = 4;
-/// A run of spaces and tabs at least this many columns wide shows as one mark.
+/// Blank runs at least this many columns wide are labelled by their runs of identical characters.
 pub const BLANK_RUN: usize = 32;
 /// At least this many blank lines in a row show as one row.
 pub const BLANK_LINES: usize = 8;
-/// The longest text previewed (characters; the page posts no more).
+/// The longest text previewed (Unicode scalar values; the page posts no more).
 pub const MAX_CHARS: usize = 131_072;
-/// More combining marks than this on one character show as one mark.
+/// More combining marks than this on one character show as code point labels.
 pub const MAX_COMBINING: usize = 2;
 /// A plain text segment is cut every so many characters (each is drawn on its own).
 const CHUNK: usize = 128;
@@ -49,6 +51,8 @@ pub enum Look {
     Text,
     /// A mark for white space (a tab, a space at a line end, a long blank run, the final line break).
     Space,
+    /// A tab arrow, ending at the next measured tab stop.
+    Tab,
     /// A mark for a character that can't be seen (`‹U+200B›`).
     Hidden,
 }
@@ -104,7 +108,7 @@ impl Preview {
     pub fn warning(&self) -> Option<String> {
         if self.hidden == 0 { return None; }
         let n = if self.hidden == 1 { "1 invisible or special character is".to_string() } else { format!("{} invisible or special characters are", group(self.hidden)) };
-        let mut s = format!("{n} shown as \u{2039}U+\u{2026}\u{203a}. They are copied too.");
+        let mut s = format!("{n} marked by code point. They are copied too.");
         if self.bidi > 0 { s.push_str(" Direction controls change how the text reads where you paste it."); }
         Some(s)
     }
@@ -130,24 +134,16 @@ pub fn invisible(c: char) -> bool {
     let u = c as u32;
     if c == '\t' || c == '\n' { return false; }
     u < 0x20 || (0x7f..=0x9f).contains(&u)
-        || matches!(u, 0xa0 | 0xad | 0x34f | 0x61c | 0x6dd | 0x70f | 0x8e2 | 0x115f | 0x1160 | 0x1680 | 0x17b4 | 0x17b5
-            | 0x180e | 0x180f | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x2800 | 0x3000 | 0x3164 | 0xfeff | 0xffa0 | 0x110bd | 0x110cd)
-        || (0x600..=0x605).contains(&u) || (0x890..=0x891).contains(&u) || (0x180b..=0x180d).contains(&u)
-        || (0x2000..=0x200f).contains(&u) || (0x202a..=0x202e).contains(&u) || (0x2060..=0x206f).contains(&u)
-        || (0xfe00..=0xfe0f).contains(&u) || (0xfff0..=0xfffb).contains(&u) || (0x13430..=0x1343f).contains(&u)
-        || (0x1bca0..=0x1bca3).contains(&u) || (0x1d173..=0x1d17a).contains(&u)
-        // tags, variation selectors supplement and the rest of plane 14: all of it
-        || (0xe0000..=0xe0fff).contains(&u) || (0xe000..=0xf8ff).contains(&u) || u >= 0xf0000
+        || (!c.is_ascii() && (CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
+            || CodePointSetData::new::<NoncharacterCodePoint>().contains(c)
+            || matches!(CodePointMapData::<GeneralCategory>::new().get(c),
+                GeneralCategory::SpaceSeparator | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
+                | GeneralCategory::Format | GeneralCategory::PrivateUse)
+            || c == '\u{2800}' || (0x13430..=0x1343f).contains(&u)))
 }
 
-/// A combining mark (the diacritics blocks, Hebrew points, Arabic harakat, Thai vowel and tone
-/// marks): drawn on the character before it.
-pub fn combining(c: char) -> bool {
-    let u = c as u32;
-    (0x300..=0x36f).contains(&u) || (0x483..=0x489).contains(&u) || (0x591..=0x5bd).contains(&u) || matches!(u, 0x5bf | 0x5c1 | 0x5c2 | 0x5c4 | 0x5c5 | 0x5c7 | 0x670 | 0xe31)
-        || (0x610..=0x61a).contains(&u) || (0x64b..=0x65f).contains(&u) || (0x6d6..=0x6dc).contains(&u) || (0x6df..=0x6e4).contains(&u)
-        || (0xe34..=0xe3a).contains(&u) || (0xe47..=0xe4e).contains(&u) || (0x1ab0..=0x1aff).contains(&u) || (0x1dc0..=0x1dff).contains(&u)
-        || (0x20d0..=0x20ff).contains(&u) || (0xfe20..=0xfe2f).contains(&u)
+fn combining(c: char) -> bool {
+    !c.is_ascii() && GeneralCategoryGroup::Mark.contains(CodePointMapData::<GeneralCategory>::new().get(c))
 }
 
 /// A right-to-left letter (Hebrew, Arabic, Syriac, Thaana, NKo, ... and their presentation
@@ -171,7 +167,17 @@ fn cells(c: char) -> usize {
 /// The mark for a hidden character.
 pub fn label(c: char) -> String { format!("\u{2039}U+{:04X}\u{203a}", c as u32) }
 
-fn blank_line(l: &str) -> bool { l.chars().all(|c| c == ' ' || c == '\t') }
+fn folded_lines(lines: &[&str]) -> Option<(usize, String)> {
+    let line = lines[0];
+    let what = match line.as_bytes().first() {
+        None => "blank lines".into(),
+        Some(b' ') if line.bytes().all(|b| b == b' ') => format!("lines of spaces, {} each", line.len()),
+        Some(b'\t') if line.bytes().all(|b| b == b'\t') => format!("lines with tabs, {} each", line.len()),
+        _ => return None,
+    };
+    let count = lines.iter().take_while(|&&next| next == line).count();
+    (count >= BLANK_LINES).then(|| (count, format!("\u{2039}{count} {what}\u{203a}")))
+}
 
 /// Builds the preview of `text` (what a Copy code button posted). Err: why there is nothing to copy.
 pub fn preview(text: String) -> Result<Preview, String> {
@@ -188,13 +194,10 @@ pub fn preview(text: String) -> Result<Preview, String> {
     let mut i = 0;
     while i < lines.len() {
         // a long stretch of blank lines: one row
-        let mut j = i;
-        while j < lines.len() && blank_line(lines[j]) { j += 1; }
-        if j - i >= BLANK_LINES {
-            let mark = format!("\u{2039}{} blank lines\u{203a}", j - i);
+        if let Some((count, mark)) = folded_lines(&lines[i..]) {
             let width = mark.chars().count();
-            rows.push(Row { first: i + 1, last: j, cols: width, segs: vec![Seg { col: 0, width, text: mark, look: Look::Space }] });
-            i = j;
+            rows.push(Row { first: i + 1, last: i + count, cols: width, segs: vec![Seg { col: 0, width, text: mark, look: Look::Space }] });
+            i += count;
             continue;
         }
         let (segs, cols, h, b) = row(lines[i]);
@@ -215,7 +218,29 @@ pub fn preview(text: String) -> Result<Preview, String> {
 
 /// Why a block too long for the preview is not copied.
 pub fn too_long() -> String {
-    format!("Not copied: this code is longer than {} characters, too long to preview. Select it and copy it yourself.", group(MAX_CHARS))
+    format!("Not copied: this code is longer than {} Unicode code points, too long to preview. Select it and copy it yourself.", group(MAX_CHARS))
+}
+
+fn push_mark(segs: &mut Vec<Seg>, col: &mut usize, text: String, look: Look) {
+    let width = text.chars().count();
+    segs.push(Seg { col: *col, width, text, look });
+    *col += width;
+}
+
+fn ambiguous_marks(base: char, marks: &[char]) -> bool {
+    let compose = CanonicalCompositionBorrowed::new();
+    let sequence: String = std::iter::once(base).chain(marks.iter().copied()).collect();
+    !ComposingNormalizerBorrowed::new_nfc().is_normalized(&sequence)
+        || marks.iter().any(|&mark| compose.compose(base, mark).is_some())
+}
+
+fn mark_combining(segs: &mut Vec<Seg>, col: &mut usize, marks: &[char]) {
+    for run in marks.chunk_by(|a, b| a == b) {
+        let u = run[0] as u32;
+        let text = if run.len() == 1 { format!("\u{2039}+U+{u:04X}\u{203a}") }
+            else { format!("\u{2039}{} \u{d7} +U+{u:04X}\u{203a}", run.len()) };
+        push_mark(segs, col, text, Look::Hidden);
+    }
 }
 
 /// One line's segments, its width in columns, and its hidden characters (direction controls among them).
@@ -232,27 +257,23 @@ fn row(line: &str) -> (Vec<Seg>, usize, usize, usize) {
         if c == ' ' || c == '\t' {
             let mut j = i;
             while j < v.len() && (v[j] == ' ' || v[j] == '\t') { j += 1; }
-            let (mut w, mut spaces, mut tabs) = (0usize, 0usize, 0usize);
+            let mut w = 0;
             for &k in &v[i..j] {
-                if k == '\t' { w += TAB - (col + w) % TAB; tabs += 1; } else { w += 1; spaces += 1; }
+                w += if k == '\t' { TAB - (col + w) % TAB } else { 1 };
             }
             if w >= BLANK_RUN && j - i >= 2 {
-                let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
-                let what = match (spaces, tabs) {
-                    (s, 0) => plural(s, "space"),
-                    (0, t) => plural(t, "tab"),
-                    (s, t) => format!("{}, {}", plural(s, "space"), plural(t, "tab")),
-                };
-                let text = format!("\u{2039}{what}\u{203a}");
-                let width = text.chars().count();
-                segs.push(Seg { col, width, text, look: Look::Space });
-                col += width;
+                for run in v[i..j].chunk_by(|a, b| a == b) {
+                    let unit = if run[0] == ' ' { "space" } else { "tab" };
+                    let text = if run.len() == 1 { format!("\u{2039}{unit}\u{203a}") }
+                        else { format!("\u{2039}{} {unit}s\u{203a}", run.len()) };
+                    push_mark(&mut segs, &mut col, text, Look::Space);
+                }
                 open = false;
             } else {
                 for (k, &ch) in v[i..j].iter().enumerate() {
                     if ch == '\t' {
                         let tw = TAB - col % TAB;
-                        segs.push(Seg { col, width: tw, text: format!("\u{2192}{}", " ".repeat(tw - 1)), look: Look::Space });
+                        segs.push(Seg { col, width: tw, text: "\u{2192}".into(), look: Look::Tab });
                         col += tw;
                         open = false;
                     } else if i + k >= trail {
@@ -267,34 +288,32 @@ fn row(line: &str) -> (Vec<Seg>, usize, usize, usize) {
             i = j;
             continue;
         }
-        if combining(c) {
-            let mut j = i;
-            while j < v.len() && combining(v[j]) { j += 1; }
-            if j - i > MAX_COMBINING {
-                hidden += j - i;
-                let text = format!("\u{2039}{} combining marks\u{203a}", j - i);
-                let width = text.chars().count();
-                segs.push(Seg { col, width, text, look: Look::Hidden });
-                col += width;
-                open = false;
-            } else if let Some(s) = segs.last_mut().filter(|s| s.look == Look::Text) {
-                // on the character before it, in its segment (a sealed one too), no column of its own
+        if invisible(c) {
+            hidden += 1;
+            if crate::attachments::is_bidi_control(c) { bidi += 1; }
+            push_mark(&mut segs, &mut col, label(c), Look::Hidden);
+            open = false;
+        } else if combining(c) {
+            let mut j = i + 1;
+            while j < v.len() && combining(v[j]) && !invisible(v[j]) { j += 1; }
+            let base = i.checked_sub(1).map(|i| v[i]);
+            let on_text = segs.last_mut().filter(|s| s.look == Look::Text).zip(base);
+            if let Some((s, _)) = on_text.filter(|(_, base)| j - i <= MAX_COMBINING && !ambiguous_marks(*base, &v[i..j])) {
                 s.text.extend(&v[i..j]);
             } else {
-                segs.push(Seg { col, width: 1, text: v[i..j].iter().collect(), look: Look::Text });
-                col += 1;
+                hidden += j - i;
+                mark_combining(&mut segs, &mut col, &v[i..j]);
                 open = false;
             }
             i = j;
             continue;
-        }
-        if invisible(c) {
+        } else if !c.is_ascii() && !ComposingNormalizerBorrowed::new_nfc().is_normalized(c.encode_utf8(&mut [0; 4])) {
             hidden += 1;
-            if crate::attachments::is_bidi_control(c) { bidi += 1; }
-            let text = label(c);
-            let width = text.chars().count();
-            segs.push(Seg { col, width, text, look: Look::Hidden });
-            col += width;
+            push_mark(&mut segs, &mut col, label(c), Look::Hidden);
+            open = false;
+        } else if !c.is_ascii() && i > 0 && CanonicalCompositionBorrowed::new().compose(v[i - 1], c).is_some() {
+            hidden += 1;
+            mark_combining(&mut segs, &mut col, &v[i..i + 1]);
             open = false;
         } else if rtl(c) {
             segs.push(Seg { col, width: 1, text: c.to_string(), look: Look::Text });
@@ -351,7 +370,7 @@ mod tests {
 
     #[test]
     fn tabs_trailing_spaces_and_the_last_line_break_show() {
-        assert_eq!(shown("a\tb\n  x  \n"), ["a\u{2192}  b", "  x\u{b7}\u{b7}\u{21b5}"]);
+        assert_eq!(shown("a\tb\n  x  \n"), ["a\u{2192}b", "  x\u{b7}\u{b7}\u{21b5}"]);
         let p = preview("one\ntwo\n".into()).unwrap();
         assert_eq!((p.lines, p.newline_end), (2, true));
         assert!(p.summary().contains("ends with a line break"));
@@ -368,7 +387,8 @@ mod tests {
         let line = format!("echo safe{}; rm -rf ~", " ".repeat(60));
         assert_eq!(shown(&line), ["echo safe\u{2039}60 spaces\u{203a}; rm -rf ~"]);
         assert_eq!(shown(&format!("x{}y", "\t".repeat(9))), ["x\u{2039}9 tabs\u{203a}y"]);
-        assert_eq!(shown(&format!("{}y", " \t".repeat(16))), ["\u{2039}16 spaces, 16 tabs\u{203a}y"]);
+        assert_eq!(shown(&format!("{}\ty", " ".repeat(32))), ["\u{2039}32 spaces\u{203a}\u{2039}tab\u{203a}y"]);
+        assert_eq!(shown(&format!("\t{}y", " ".repeat(32))), ["\u{2039}tab\u{203a}\u{2039}32 spaces\u{203a}y"]);
         // ordinary indentation stays as it is
         assert_eq!(shown("        indented"), ["        indented"]);
         let p = preview(format!("echo safe{}rm -rf ~", "\n".repeat(13))).unwrap();
@@ -378,6 +398,58 @@ mod tests {
         assert_eq!(p.rows[2].first, 14);
         // a few blank lines stay rows of their own
         assert_eq!(preview("a\n\n\nb".into()).unwrap().rows.len(), 4);
+    }
+
+    #[test]
+    fn blank_line_folds_preserve_the_character_and_count_on_every_line() {
+        let p = preview(format!("x\n{}{}{}{}{}y", "\n".repeat(8), " \n".repeat(8),
+            "  \n".repeat(8), "\t\n".repeat(8), " \t\n\t \n".repeat(4))).unwrap();
+        assert_eq!(p.rows.len(), 14);
+        assert_eq!(p.rows[1..5].iter().map(row_text).collect::<Vec<_>>(), [
+            "\u{2039}8 blank lines\u{203a}", "\u{2039}8 lines of spaces, 1 each\u{203a}",
+            "\u{2039}8 lines of spaces, 2 each\u{203a}", "\u{2039}8 lines with tabs, 1 each\u{203a}",
+        ]);
+        assert_eq!(row_text(&p.rows[5]), "\u{b7}\u{2192}");
+        assert_eq!(row_text(&p.rows[6]), "\u{2192}\u{b7}");
+    }
+
+    fn assert_invisible_run(codes: impl IntoIterator<Item = u32>) {
+        for u in codes {
+            let c = char::from_u32(u).unwrap();
+            let text = format!("a\u{035c}{c}\u{035c}z");
+            let p = preview(text.clone()).unwrap();
+            assert_eq!(p.text, text);
+            assert!(p.rows[0].segs.iter().any(|s| s.look == Look::Hidden && s.text == label(c)), "U+{u:04X}");
+        }
+    }
+
+    #[test]
+    fn grapheme_joiner_is_marked_inside_a_combining_run() { assert_invisible_run([0x034f]); }
+
+    #[test]
+    fn variation_selectors_are_marked() {
+        assert_invisible_run((0x180b..=0x180f).chain(0xfe00..=0xfe0f).chain(0xe0100..=0xe01ef));
+    }
+
+    #[test]
+    fn join_controls_and_invisible_operators_are_marked() {
+        assert_invisible_run((0x200c..=0x200d).chain(0x2060..=0x2064));
+    }
+
+    #[test]
+    fn hangul_fillers_are_marked() { assert_invisible_run([0x115f, 0x1160, 0x3164, 0xffa0]); }
+
+    #[test]
+    fn noncharacters_are_marked() { assert_invisible_run([0xfdd0, 0xffff, 0xffffe, 0x10ffff]); }
+
+    #[test]
+    fn canonically_equivalent_spellings_have_distinct_visible_marks() {
+        assert_eq!(shown("\u{e9}\ne\u{301}"), ["\u{e9}", "e\u{2039}+U+0301\u{203a}"]);
+        assert_eq!(shown("e\u{305}\u{301}"), ["e\u{2039}+U+0305\u{203a}\u{2039}+U+0301\u{203a}"]);
+        assert_eq!(shown("x\u{0315}\u{0300}"), ["x\u{2039}+U+0315\u{203a}\u{2039}+U+0300\u{203a}"]);
+        assert_eq!(shown("\u{0301}\nx\u{0301}"), ["\u{2039}+U+0301\u{203a}", "x\u{0301}"]);
+        assert_eq!(shown("\u{1100}\u{1161}\n\u{ac00}"), ["\u{1100}\u{2039}+U+1161\u{203a}", "\u{ac00}"]);
+        assert_eq!(shown("\u{212b}\n\u{c5}"), ["\u{2039}U+212B\u{203a}", "\u{c5}"]);
     }
 
     #[test]
@@ -400,10 +472,11 @@ mod tests {
 
     #[test]
     fn stacked_combining_marks_fold_and_plane_14_is_marked() {
-        let p = preview(format!("x{}y \u{e9}\u{301}z", "\u{305}".repeat(120))).unwrap();
-        assert_eq!(row_text(&p.rows[0]), "x\u{2039}120 combining marks\u{203a}y \u{e9}\u{301}z");
+        let p = preview(format!("x{}y", "\u{305}".repeat(120))).unwrap();
+        assert_eq!(row_text(&p.rows[0]), "x\u{2039}120 \u{d7} +U+0305\u{203a}y");
         assert_eq!(p.hidden, 120);
         assert_eq!(p.text.chars().filter(|c| *c == '\u{305}').count(), 120, "copied as they came");
+        assert_eq!(shown("x\u{305}\u{305}\u{306}"), ["x\u{2039}2 \u{d7} +U+0305\u{203a}\u{2039}+U+0306\u{203a}"]);
         for c in ['\u{e0000}', '\u{e0080}', '\u{e01f0}', '\u{e0fff}'] { assert!(invisible(c), "{:X}", c as u32); }
         assert!(!invisible('a') && !combining('a'));
     }
@@ -416,5 +489,12 @@ mod tests {
         assert!(preview("x".repeat(MAX_CHARS)).is_ok());
         // white space only still previews (and copies)
         assert_eq!(shown("   "), ["\u{b7}\u{b7}\u{b7}"]);
+    }
+
+    #[test]
+    fn the_limit_counts_unicode_scalars_including_supplementary_characters() {
+        let text = "\u{1f680}".repeat(MAX_CHARS);
+        assert_eq!(preview(text.clone()).unwrap().chars, MAX_CHARS);
+        assert!(preview(text + "a").unwrap_err().contains("131,072"));
     }
 }

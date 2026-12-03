@@ -11,13 +11,12 @@
 //! drawn clipped to its own box in its row's band, so nothing (stacked combining marks, a tall
 //! ligature) paints over another line or a mark.
 //!
-//! An answer is never the press that opened it: like the risky-attachment question
-//! (`actions::RISKY_GAP`), presses, Enter, Space and Ctrl+C are ignored for 600 ms after the
-//! dialog shows, the second click of a double click is ignored, and only the left button presses.
+//! Confirmation waits for the first presented frame and the system's double-click interval.
+//! Queued input and releases without a fresh press cannot confirm Copy.
 use crate::code_preview::{Look, Preview};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::Button;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::scrollarea::{self, ScrollArea};
 use mdshared_ui::theme::Palette;
@@ -66,11 +65,13 @@ pub struct Laid {
 /// The left padding of the code inside its box.
 const LEFT: f32 = 12.0;
 
-/// Measures `preview`'s segments (a mark's width is kept by its text: marks repeat). A segment is
-/// at least its column count wide (trailing spaces and tab marks keep their place).
+/// Measures the segments and places tab stops on that measured horizontal axis.
 pub fn lay(p: &mut Painter, preview: &Preview, cell: f32) -> Laid {
     let mut known: std::collections::HashMap<&str, f32> = std::collections::HashMap::new();
     let mut out = Laid::default();
+    // Segment advances are rounded to whole logical pixels. Keep the tab grid on the same
+    // axis so rounding at one stop cannot make the next (consecutive) tab almost zero wide.
+    let tab_stop = (crate::code_preview::TAB as f32 * cell).round().max(1.0);
     for r in &preview.rows {
         let (mut x, mut v) = (0.0f32, Vec::with_capacity(r.segs.len()));
         for s in &r.segs {
@@ -82,7 +83,8 @@ pub fn lay(p: &mut Painter, preview: &Preview, cell: f32) -> Laid {
                     w
                 }
             };
-            let w = m.max(s.width as f32 * cell).ceil();
+            let w = if s.look == Look::Tab { tab_stop - x.rem_euclid(tab_stop) }
+                else { m.max(s.width as f32 * cell).ceil() };
             v.push((x, w));
             x += w;
         }
@@ -91,6 +93,32 @@ pub fn lay(p: &mut Painter, preview: &Preview, cell: f32) -> Laid {
         out.segs.push(v);
     }
     out
+}
+
+fn answer_delay(double_click_ms: u32) -> Duration {
+    crate::ui::actions::RISKY_GAP.max(Duration::from_millis(u64::from(double_click_ms) + 150))
+}
+
+#[derive(Clone, Copy)]
+pub struct InputTime {
+    now: Instant,
+    /// Windows' original queue timestamp for native input, in wrapping uptime milliseconds.
+    tick: Option<u32>,
+}
+
+impl InputTime {
+    pub fn new(now: Instant, tick: Option<u32>) -> Self { Self { now, tick } }
+}
+
+struct Presented {
+    at: InputTime,
+    delay: Duration,
+}
+
+impl Presented {
+    fn queued_elapsed(&self, input: InputTime) -> Option<i32> {
+        Some(input.tick?.wrapping_sub(self.at.tick?) as i32)
+    }
 }
 
 /// The open preview.
@@ -109,8 +137,11 @@ pub struct CodeDialog {
     pub geo: Option<Geo>,
     /// The segments as measured (on the first draw).
     pub laid: Option<Laid>,
-    /// When it showed: answers wait [`crate::ui::actions::RISKY_GAP`].
-    pub opened: Instant,
+    /// Identifies the first draw awaiting its event-loop callback.
+    pub first_draw: Option<Instant>,
+    presented: Option<Presented>,
+    /// Read in the host's raw callback, before any reduced input is dispatched.
+    pub native_tick: Option<u32>,
     /// The page's show when it opened: the keyboard goes back only to that same page.
     pub show: Option<u64>,
     drag: Option<Drag>,
@@ -119,30 +150,56 @@ pub struct CodeDialog {
 impl CodeDialog {
     pub fn new(preview: Preview, back_to_page: bool, card: Option<String>) -> CodeDialog {
         CodeDialog { preview, back_to_page, card, focus: Hit::Copy, hover: None, pressed: None, scroll: ScrollArea::new(), cell: 0.0, geo: None,
-            laid: None, opened: Instant::now(), show: None, drag: None }
+            laid: None, first_draw: None, presented: None, native_tick: None, show: None, drag: None }
     }
 
-    /// Whether an answer at `now` (`clicks`: the press's click count, 1 for a key) counts: not the
-    /// second click of a double click, not within [`RISKY_GAP`](crate::ui::actions::RISKY_GAP)
-    /// of the dialog showing (the press or key that opened it, or one meant for what was there).
-    pub fn settled(&self, now: Instant, clicks: u32) -> bool {
-        clicks < 2 && now.saturating_duration_since(self.opened) >= crate::ui::actions::RISKY_GAP
+    pub fn presented(&mut self, now: Instant) {
+        #[cfg(windows)]
+        let (tick, double_click_ms) = unsafe {
+            use windows::Win32::{System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::GetDoubleClickTime};
+            (Some(GetTickCount()), GetDoubleClickTime())
+        };
+        #[cfg(not(windows))]
+        let (tick, double_click_ms) = (None, 0);
+        self.start_confirmation(InputTime::new(now, tick), double_click_ms);
+    }
+
+    fn start_confirmation(&mut self, at: InputTime, double_click_ms: u32) {
+        if self.presented.is_none() { self.presented = Some(Presented { at, delay: answer_delay(double_click_ms) }); }
+    }
+
+    pub fn fresh(&self, input: InputTime) -> bool {
+        self.presented.as_ref().is_some_and(|frame| input.now >= frame.at.now
+            && frame.queued_elapsed(input).is_none_or(|elapsed| elapsed > 0))
+    }
+
+    fn settled(&self, input: InputTime, clicks: u32) -> bool {
+        clicks == 1 && self.presented.as_ref().is_some_and(|frame| {
+            input.now.saturating_duration_since(frame.at.now) >= frame.delay
+                && frame.queued_elapsed(input).is_none_or(|elapsed| i64::from(elapsed) >= frame.delay.as_millis() as i64)
+        })
+    }
+
+    /// The same direct-copy gesture used by Ctrl+C and the automation command.
+    fn copy(&self, input: InputTime) -> Option<Answer> {
+        self.settled(input, 1).then_some(Answer::Copy)
     }
 
     /// A key. Escape cancels; Enter, Space (not held) answer the focused button (Copy at first);
     /// Ctrl+C copies; Tab moves between the buttons; the arrows, Page Up/Down, Home and End
     /// scroll the code.
-    /// Enter, Space and Ctrl+C wait as presses do (`settled`); Escape never waits.
-    pub fn key(&mut self, name: &KeyName, mods: Mods, repeat: bool, now: Instant) -> Option<Answer> {
+    /// Escape can cancel as soon as the dialog is presented.
+    pub fn key(&mut self, name: &KeyName, mods: Mods, repeat: bool, input: InputTime) -> Option<Answer> {
+        if !self.fresh(input) { return None; }
         match name {
             KeyName::Escape => return Some(Answer::Cancel),
             KeyName::Enter | KeyName::Space if !repeat && !mods.ctrl && !mods.alt => {
-                if !self.settled(now, 1) { return None; }
+                if !self.settled(input, 1) { return None; }
                 return Some(if self.focus == Hit::Copy { Answer::Copy } else { Answer::Cancel });
             }
             KeyName::Enter | KeyName::Space => {}
             KeyName::Char(c) if mods.ctrl && !mods.alt && c.eq_ignore_ascii_case(&'c') && !repeat => {
-                if self.settled(now, 1) { return Some(Answer::Copy); }
+                return self.copy(input);
             }
             KeyName::Tab => self.focus = if self.focus == Hit::Copy { Hit::Cancel } else { Hit::Copy },
             k => { self.scroll.key(k.clone(), mods); }
@@ -181,12 +238,12 @@ impl CodeDialog {
     /// A press of the left button: on a button it is held until the release (if `settled`, else
     /// it is not a press of the button at all); on a scrollbar it takes the thumb (on the track
     /// it moves the thumb there first). Other buttons do nothing.
-    pub fn press(&mut self, x: f32, y: f32, button: Button, clicks: u32, now: Instant) {
-        self.pressed = None;
-        if button != Button::Left { return; }
+    pub fn press(&mut self, x: f32, y: f32, button: Button, clicks: u32, input: InputTime) {
+        if button != Button::Left || !self.fresh(input) { return; }
+        self.lose_press();
         let Some(g) = self.geo else { return };
         if let Some(h) = hit(&g, x, y) {
-            if self.settled(now, clicks) { self.pressed = Some(h); }
+            if self.settled(input, clicks) { self.pressed = Some(h); }
             return;
         }
         let (down, across) = self.scroll.bars(g.code);
@@ -212,12 +269,17 @@ impl CodeDialog {
     }
 
     /// A release: the button it was pressed on, if it is still over it, answers.
-    pub fn release(&mut self, x: f32, y: f32, button: Button) -> Option<Answer> {
-        if button != Button::Left { return None; }
+    pub fn release(&mut self, x: f32, y: f32, button: Button, input: InputTime) -> Option<Answer> {
+        if button != Button::Left || !self.fresh(input) { return None; }
         self.drag = None;
         let p = self.pressed.take()?;
         let g = self.geo?;
         (hit(&g, x, y) == Some(p)).then_some(if p == Hit::Copy { Answer::Copy } else { Answer::Cancel })
+    }
+
+    pub fn lose_press(&mut self) {
+        self.drag = None;
+        self.pressed = None;
     }
 
     /// Draws the dialog over the window `win` (backdrop, card, text, buttons). `hc`: high or
@@ -290,10 +352,14 @@ impl CodeDialog {
                 let clip = p.clip(Rect::new(sx, band, sw, LINE_H));
                 match s.look {
                     Look::Text => { p.text(Face::Mono, FONT, sx, cy, &s.text, pal.text, f32::INFINITY); }
-                    Look::Space => {
+                    Look::Space | Look::Tab => {
                         // in high contrast a white-space mark is boxed, so a typed "→" or "·" differs
                         if hc { p.frame(Rect::new(sx, cy - 8.0, sw, 16.0), 3.0, pal.field, pal.text); }
-                        p.text(Face::Mono, FONT, sx, cy, &s.text, muted, f32::INFINITY);
+                        if s.look == Look::Tab && sw < self.cell {
+                            p.fill(Rect::new(sx, cy - 0.5, sw, 1.0), muted);
+                        } else {
+                            p.text(Face::Mono, FONT, sx, cy, &s.text, muted, f32::INFINITY);
+                        }
                     }
                     Look::Hidden => {
                         let r = Rect::new(sx, cy - 8.0, sw, 16.0);
@@ -347,10 +413,15 @@ fn hit(g: &Geo, x: f32, y: f32) -> Option<Hit> {
 mod tests {
     use super::*;
     use crate::code_preview::preview;
-    use std::time::Duration;
+    fn dialog(text: &str) -> CodeDialog {
+        let mut d = CodeDialog::new(preview(text.into()).unwrap(), false, None);
+        d.start_confirmation(InputTime::new(Instant::now(), None), 500);
+        d
+    }
 
-    fn dialog(text: &str) -> CodeDialog { CodeDialog::new(preview(text.into()).unwrap(), false, None) }
-    fn later(d: &CodeDialog) -> Instant { d.opened + Duration::from_secs(1) }
+    fn later(d: &CodeDialog) -> InputTime {
+        InputTime::new(d.presented.as_ref().unwrap().at.now + Duration::from_secs(2), None)
+    }
 
     #[test]
     fn copy_is_the_default_and_escape_cancels() {
@@ -368,17 +439,64 @@ mod tests {
     }
 
     #[test]
-    fn nothing_answers_in_the_first_600_ms_but_escape() {
+    fn the_confirmation_delay_has_a_600_ms_floor() {
         let mut d = dialog("echo hi");
         let none = Mods::default();
-        let soon = d.opened + Duration::from_millis(300);
+        assert_eq!(answer_delay(100), Duration::from_millis(600));
+        assert_eq!(answer_delay(900), Duration::from_millis(1050));
+        let soon = InputTime::new(d.presented.as_ref().unwrap().at.now + Duration::from_millis(300), None);
         assert_eq!(d.key(&KeyName::Enter, none, false, soon), None, "the Enter that opened it");
         assert_eq!(d.key(&KeyName::Char('c'), Mods { ctrl: true, ..none }, false, soon), None);
         assert_eq!(d.key(&KeyName::Escape, none, false, soon), Some(Answer::Cancel));
         d.geo = Some(Geo { cancel: Rect::new(0.0, 0.0, 50.0, 30.0), copy: Rect::new(60.0, 0.0, 50.0, 30.0), ..Geo::default() });
         d.press(70.0, 10.0, Button::Left, 1, soon);
-        assert_eq!(d.release(70.0, 10.0, Button::Left), None, "a press too soon after it showed");
-        assert_eq!(d.key(&KeyName::Enter, none, false, d.opened + Duration::from_millis(650)), Some(Answer::Copy));
+        assert_eq!(d.release(70.0, 10.0, Button::Left, soon), None, "a press too soon after it showed");
+    }
+
+    #[test]
+    fn a_slow_first_frame_discards_queued_keys_until_a_fresh_confirmation() {
+        let mut d = CodeDialog::new(preview("x".into()).unwrap(), false, None);
+        let start = Instant::now();
+        let shown = start + Duration::from_secs(4);
+        let dispatch = shown + Duration::from_secs(3);
+        let none = Mods::default();
+        assert_eq!(d.key(&KeyName::Enter, none, false, InputTime::new(shown, Some(1000))), None);
+        let frame_tick = u32::MAX - 300;
+        d.start_confirmation(InputTime::new(shown, Some(frame_tick)), 450);
+        for tick in [frame_tick - 1, frame_tick, frame_tick.wrapping_add(599)] {
+            assert_eq!(d.key(&KeyName::Enter, none, false, InputTime::new(dispatch, Some(tick))), None);
+        }
+        assert_eq!(d.key(&KeyName::Tab, none, false, InputTime::new(dispatch, Some(frame_tick - 1))), None);
+        assert_eq!(d.focus, Hit::Copy);
+        assert_eq!(d.key(&KeyName::Enter, none, false, InputTime::new(dispatch, Some(frame_tick.wrapping_add(600)))), Some(Answer::Copy));
+    }
+
+    #[test]
+    fn a_webview_double_click_or_mouse_press_started_before_presentation_cannot_copy() {
+        let mut d = CodeDialog::new(preview("x".into()).unwrap(), false, None);
+        d.geo = Some(Geo { copy: Rect::new(60.0, 0.0, 50.0, 30.0), ..Geo::default() });
+        let shown = Instant::now();
+        d.start_confirmation(InputTime::new(shown, Some(10_000)), 900);
+        let input = |tick| InputTime::new(shown + Duration::from_secs(2), Some(tick));
+        for tick in [9_990, 10_000, 10_700, 11_049] {
+            d.press(70.0, 10.0, Button::Left, 1, input(tick));
+            assert_eq!(d.release(70.0, 10.0, Button::Left, input(11_100)), None);
+        }
+        d.press(70.0, 10.0, Button::Left, 1, input(11_050));
+        assert_eq!(d.release(70.0, 10.0, Button::Left, input(11_100)), Some(Answer::Copy));
+    }
+
+    #[test]
+    fn automation_copy_uses_the_same_clock_as_ctrl_c() {
+        let mut d = CodeDialog::new(preview("x".into()).unwrap(), false, None);
+        let now = Instant::now();
+        let copy = |d: &mut CodeDialog, at| {
+            d.key(&KeyName::Char('c'), Mods { ctrl: true, ..Mods::default() }, false, InputTime::new(at, None))
+        };
+        assert_eq!(copy(&mut d, now), None);
+        d.start_confirmation(InputTime::new(now, None), 900);
+        assert_eq!(copy(&mut d, now + Duration::from_millis(1049)), None);
+        assert_eq!(copy(&mut d, now + Duration::from_millis(1050)), Some(Answer::Copy));
     }
 
     #[test]
@@ -387,19 +505,22 @@ mod tests {
         let t = later(&d);
         d.geo = Some(Geo { cancel: Rect::new(0.0, 0.0, 50.0, 30.0), copy: Rect::new(60.0, 0.0, 50.0, 30.0), ..Geo::default() });
         d.press(70.0, 10.0, Button::Left, 1, t);
-        assert_eq!(d.release(70.0, 10.0, Button::Left), Some(Answer::Copy));
+        assert_eq!(d.release(70.0, 10.0, Button::Left, t), Some(Answer::Copy));
         d.press(70.0, 10.0, Button::Left, 1, t);
-        assert_eq!(d.release(10.0, 10.0, Button::Left), None, "released on another button");
+        assert_eq!(d.release(10.0, 10.0, Button::Left, t), None, "released on another button");
         d.press(10.0, 10.0, Button::Left, 1, t);
-        assert_eq!(d.release(10.0, 10.0, Button::Left), Some(Answer::Cancel));
-        assert_eq!(d.release(70.0, 10.0, Button::Left), None, "no press, no answer");
+        assert_eq!(d.release(10.0, 10.0, Button::Left, t), Some(Answer::Cancel));
+        assert_eq!(d.release(70.0, 10.0, Button::Left, t), None, "no press, no answer");
         // the second click of a double click, and the other buttons, press nothing
         d.press(70.0, 10.0, Button::Left, 2, t);
-        assert_eq!(d.release(70.0, 10.0, Button::Left), None);
+        assert_eq!(d.release(70.0, 10.0, Button::Left, t), None);
         d.press(70.0, 10.0, Button::Right, 1, t);
-        assert_eq!(d.release(70.0, 10.0, Button::Right), None);
+        assert_eq!(d.release(70.0, 10.0, Button::Right, t), None);
         d.press(70.0, 10.0, Button::Middle, 1, t);
-        assert_eq!(d.release(70.0, 10.0, Button::Left), None);
+        assert_eq!(d.release(70.0, 10.0, Button::Left, t), None);
+        d.press(70.0, 10.0, Button::Left, 1, t);
+        d.lose_press();
+        assert_eq!(d.release(70.0, 10.0, Button::Left, t), None);
     }
 
     #[test]
@@ -448,6 +569,24 @@ mod tests {
             // the text before it is not
             assert!(!((g.code.x + LEFT + 2.0) as u32..x0 - 1).any(|x| at(&px, x, y) == pal.warn_bg));
         }
+    }
+
+    #[test]
+    fn tabs_follow_the_next_measured_stop_after_fallback_glyphs() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut d = dialog("\u{1f680}\t\tX\tY");
+        draw(&mut d, &mut gfx, false);
+        let laid = d.laid.as_ref().unwrap();
+        let stop = (crate::code_preview::TAB as f32 * d.cell).round();
+        let row = &laid.segs[0];
+        assert!((row[1].0 - 2.0 * d.cell).abs() > 1.0, "fallback glyph advances past its model width");
+        for i in [1, 2, 4] {
+            let (x, width) = row[i];
+            let next = (x / stop).floor() * stop + stop;
+            assert!((x + width - next).abs() < 0.001);
+            assert!((row[i + 1].0 - next).abs() < 0.001);
+        }
+        assert_eq!(row[2].1, stop);
     }
 
     /// A run of characters wider than their column count (emoji drawn by a fallback font) moves

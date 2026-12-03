@@ -741,7 +741,7 @@ impl Shell {
     /// Copy or Cancel in Copy code's preview: Copy writes the previewed text as it is (byte for
     /// byte, `platform::copy_exact`) and says how many lines; the page gets the keyboard back if
     /// it had it.
-    pub(super) fn code_answer(&mut self, cx: &mut Cx<'_, Msg>, answer: crate::ui::code_dialog::Answer) {
+    fn code_answer(&mut self, cx: &mut Cx<'_, Msg>, answer: crate::ui::code_dialog::Answer) {
         let Some(d) = self.rx.code.take() else { return };
         if answer == crate::ui::code_dialog::Answer::Copy {
             self.status = if crate::platform::copy_exact(&d.preview.text) { d.preview.copied() } else { "Could not copy the code.".into() };
@@ -757,14 +757,28 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    pub(super) fn code_command_key(&mut self, cx: &mut Cx<'_, Msg>, name: KeyName, mods: Mods) -> String {
+        self.code_event(cx, &Event::Key(KeyPress { name: Some(name), mods, text: None, repeat: false }));
+        format!("ok open={} {}", self.rx.code.is_some(), self.status)
+    }
+
     /// Input while Copy code's preview is up: it takes all of it.
     pub(super) fn code_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(d) = self.rx.code.as_mut() else { return false };
+        if matches!(event, Event::PressLost { button: Button::Left } | Event::Focus(false)) {
+            d.lose_press();
+            cx.request_redraw_all();
+            return matches!(event, Event::PressLost { .. });
+        }
+        if !matches!(event, Event::Key(_) | Event::PointerMove { .. } | Event::Press { .. }
+            | Event::Release { .. } | Event::Wheel { .. } | Event::Text(_)) { return false; }
+        let input = crate::ui::code_dialog::InputTime::new(cx.now(), d.native_tick.take());
+        if !d.fresh(input) { return true; }
         let answer = match event {
-            Event::Key(k) => match &k.name { Some(name) => d.key(name, k.mods, k.repeat, cx.now()), None => None },
+            Event::Key(k) => match &k.name { Some(name) => d.key(name, k.mods, k.repeat, input), None => None },
             Event::PointerMove { x, y } => { if d.pointer(*x, *y) { cx.request_redraw_all(); } return true; }
-            Event::Press { x, y, button, clicks } => { d.press(*x, *y, *button, *clicks, cx.now()); None }
-            Event::Release { x, y, button } => d.release(*x, *y, *button),
+            Event::Press { x, y, button, clicks } => { d.press(*x, *y, *button, *clicks, input); None }
+            Event::Release { x, y, button } => d.release(*x, *y, *button, input),
             Event::Wheel { dx, dy, .. } => { d.wheel(*dx, *dy); None }
             Event::Text(_) => None,
             _ => return false,

@@ -2065,6 +2065,7 @@ dependencies = [
  "hyper",
  "iana-time-zone",
  "icu_normalizer",
+ "icu_properties",
  "idna",
  "image",
  "keyring",

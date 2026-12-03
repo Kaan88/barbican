@@ -4070,6 +4070,7 @@ impl App for Shell {
     fn message(&mut self, cx: &mut Cx<'_, Msg>, m: Msg) {
         match m {
             Msg::Automation(line, reply) => {
+                if let Some(d) = self.rx.code.as_mut() { d.native_tick = None; }
                 if let Some(answer) = self.automation(cx, &line, &reply) { let _ = reply.send(answer); }
             }
             Msg::Run(f) => f(self, cx),
@@ -4080,6 +4081,11 @@ impl App for Shell {
     }
 
     fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
+        #[cfg(windows)]
+        if let Some(d) = self.rx.code.as_mut() {
+            // Stamp the original OS event before host focus reconciliation can dispatch other events.
+            d.native_tick = Some(unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessageTime() } as u32);
+        }
         if matches!(event, winit::event::WindowEvent::KeyboardInput { event, .. }
             if event.state == winit::event::ElementState::Released
                 && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter)) {

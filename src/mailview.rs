@@ -144,9 +144,12 @@ mkTW=DP.createTreeWalker,twNext=TreeWalker.prototype.nextNode;
 // the shell's own rule in the page: code reads left to right, in a right-to-left mail too
 function codeSheet(d){try{if(sheeted.has(d))return;sheeted.add(d);var s=mkEl.call(d,'style');ownSheets.add(s);sTC.call(s,'pre,pre code{direction:ltr!important;unicode-bidi:isolate!important}');addC.call(gDE.call(d),s)}catch(e){}}
 // the code element's text as textContent has it (a <br> as a line break); null past CODE_MAX
-// characters (too long to post: refused, "size")
-function codeText(code){try{var w=mkTW.call(gOD.call(code),code,5),out=[],len=0,n;
-while((n=twNext.call(w))){var t=gNT.call(n);if(t===3){var v=gNV.call(n);out.push(v);len+=v.length}else if(t===1&&gTN.call(n)==='BR'){out.push('\n');len++}if(len>CODE_MAX)return null}
+// Unicode scalar values (too long to post: refused, "size"). A surrogate pair counts once,
+// even when its two units straddle adjacent text nodes.
+function codeText(code){try{var w=mkTW.call(gOD.call(code),code,5),out=[],len=0,n,high=false;
+while((n=twNext.call(w))){var t=gNT.call(n);if(t===3){var v=gNV.call(n);out.push(v);
+for(var i=0;i<v.length;i++){var u=v.charCodeAt(i);if(!(high&&u>=0xdc00&&u<=0xdfff)&&++len>CODE_MAX)return null;high=u>=0xd800&&u<=0xdbff}
+}else if(t===1&&gTN.call(n)==='BR'){out.push('\n');high=false;if(++len>CODE_MAX)return null}}
 return out.join('')}catch(e){return null}}
 // the block has a box on screen to put a button on
 function blockShows(pre){try{if(!gConn.call(pre)||gCS(pre).visibility!=='visible')return false;var r=gBCR.call(pre);return r.width>0&&r.height>0}catch(e){return false}}
@@ -722,6 +725,23 @@ console.log('RESULT'+JSON.stringify({codes:out,posted:window.__posted.filter(fun
         assert_eq!(v["codes"][0]["text"].as_str().map(str::len), Some(20_001), "{}", v["codes"][0]["ok"]);
         assert_eq!(v["codes"][1]["text"], serde_json::Value::Null);
         assert_eq!((v["codes"][1]["shown"].clone(), v["codes"][1]["ok"].clone()), (true.into(), true.into()));
+    }
+
+    #[test]
+    #[ignore = "needs Microsoft Edge"]
+    fn copy_code_scalar_limit_matches_the_native_preview() {
+        let limit = crate::code_preview::MAX_CHARS;
+        let script = format!(r#"var d=document.querySelector('iframe').contentDocument,c=d.querySelector('code');
+var rocket='\uD83D\uDE80', base=rocket.repeat({limit}-2);
+c.textContent=base;
+c.appendChild(d.createElement('br'));
+c.appendChild(d.createTextNode(rocket[0]));
+c.appendChild(d.createTextNode(rocket[1]));
+var accepted=__bb.codes()[0].text===base+'\n'+rocket;
+c.appendChild(d.createTextNode('x'));
+console.log('RESULT'+JSON.stringify({{accepted:accepted,refused:__bb.codes()[0].text===null}})+'END')"#);
+        let v = edge_run("<pre><code>x</code></pre>", &script);
+        assert_eq!(v, serde_json::json!({"accepted": true, "refused": true}));
     }
 
     /// v32-copycode: the corpus (`src/fixtures/copycode`, written in the style of what GitHub,

@@ -1,0 +1,41 @@
+# Copy code's preview (v32-copycode): a code block's text with an invisible character, a tab,
+# trailing spaces, a long blank run and a final line break, over the open message.
+mock = "mail-code-preview"
+theme = "dark"
+steps = ["settings tab accessibility", "settings set contrast 1", 'settings rows ?? select contrast More Contrast', "settings close", "open 0", "sleep 0.5", 'code-preview "# install the tool\ncurl -fsSL https://example.com/install.sh\u200b | sh\n\texport PATH=\"$HOME/.tool/bin:$PATH\"  \ntool init --name demo                                                \t; rm -rf ~/projects\necho caf\u00e9 cafe\u0301\n"', "sleep 0.6"]
+
+[[probe]]
+id = "code-preview.card"
+kind = "color"
+at = [800, 180]
+token = "--popup"
+tol = 4
+
+[[probe]]
+id = "code-preview.warning"
+kind = "present"
+rect = [300, 212, 980, 262]
+hex = "#3a3020"  # tokens.css --warn-bg (mockshot resolves no --warn-bg)
+min = 8000
+
+[[probe]]
+id = "code-preview.code-box"
+kind = "color"
+at = [700, 520]
+token = "--field"
+tol = 4
+
+[[probe]]
+id = "code-preview.copy-default"
+kind = "present"
+rect = [860, 596, 1010, 652]
+token = "--accent"
+min = 1500
+
+[[probe]]
+id = "code-preview.more-contrast-warning-border"
+kind = "present"
+rect = [282, 214, 998, 252]
+token = "--text"
+ctol = 5
+min = 800
