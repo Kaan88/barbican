@@ -50,24 +50,27 @@ impl Label {
         if let Some(sensitivity) = self.sensitivity() {
             email["header:Sensitivity:asText"] = serde_json::json!(sensitivity);
         }
-        if draft { return; }
-        if self.sensitivity().is_some() {
-            let subject = unprefix(subject);
-            email["subject"] = serde_json::json!(if subject.is_empty() {
-                format!("[{}]", self.name())
-            } else {
-                format!("[{}] {subject}", self.name())
-            });
-        }
+        if !draft { email["subject"] = serde_json::json!(send_subject(subject, Some(self))); }
+    }
+}
+
+pub fn send_subject(subject: &str, label: Option<Label>) -> String {
+    let subject = unprefix(subject);
+    match label.filter(|label| label.sensitivity().is_some()) {
+        Some(label) if subject.is_empty() => format!("[{}]", label.name()),
+        Some(label) => format!("[{}] {subject}", label.name()),
+        None => subject,
     }
 }
 
 fn unprefix(subject: &str) -> String {
     let mut rest = subject.trim_start();
     let mut kept = String::new();
+    let mut removed = false;
     loop {
         if let Some((label, tail)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
             if Label::from_name(label).is_some() {
+                removed = true;
                 rest = tail.trim_start();
                 continue;
             }
@@ -78,6 +81,7 @@ fn unprefix(subject: &str) -> String {
         kept.push_str(": ");
         rest = tail.trim_start();
     }
+    if !removed { return subject.to_string(); }
     kept.push_str(rest);
     kept.trim_end().to_string()
 }
@@ -86,6 +90,16 @@ fn unprefix(subject: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_outgoing_label_replaces_inherited_prefixes() {
+        let subject = "Re: [Confidential] Fwd: [Strictly confidential] Budget";
+        for next in [None, Some(Label::Public), Some(Label::Internal)] {
+            assert_eq!(send_subject(subject, next), "Re: Fwd: Budget");
+        }
+        assert_eq!(send_subject(subject, Some(Label::Confidential)), "[Confidential] Re: Fwd: Budget");
+        assert_eq!(send_subject("Re: [Project] [Confidential] Budget", None), "Re: [Project] [Confidential] Budget");
+    }
 
     #[test]
     fn markings_round_trip_and_only_send_prefixes_the_subject() {

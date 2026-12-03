@@ -2321,6 +2321,7 @@ impl Shell {
         self.body_after(cx);
         // a view left: its text boxes' drags, menus and timers end
         self.text_view_check(cx);
+        self.schedule_spelling(cx);
         crate::avatars::Access::read().update();
         if !self.list_shown() { crate::avatars::clear_surface(crate::avatars::Surface::List); }
         if !self.reader_shown() { crate::avatars::clear_surface(crate::avatars::Surface::Reader); }
@@ -2463,10 +2464,10 @@ impl Shell {
                 }
                 _ => "usage: wheel X Y DX DY".into(),
             },
-            "key" => match mdshared_ui::keys::parse(rest) {
+            "key" | "key-repeat" => match mdshared_ui::keys::parse(rest) {
                 Some(chord) => {
                     let text = match &chord.key { KeyName::Char(c) => Some(c.to_string()), _ => None };
-                    self.event(cx, Event::Key(KeyPress { name: Some(chord.key), mods: chord.mods, text, repeat: false }));
+                    self.event(cx, Event::Key(KeyPress { name: Some(chord.key), mods: chord.mods, text, repeat: cmd == "key-repeat" }));
                     "ok".into()
                 }
                 None => format!("unknown key {rest}"),
@@ -3691,6 +3692,10 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == crate::ui::composer_spell::TIMER {
+            self.check_spelling();
+            return;
+        }
         // the caret's blink changes: only the boxes that show one are drawn again
         if name == super::caret::TIMER {
             for r in super::caret::rects() { cx.request_redraw(r); }
@@ -3722,7 +3727,7 @@ impl App for Shell {
                 if field.on_timer(cx, input, r, name).taken() { return self.after(cx); }
             }
             let area = k.body_area(&self.m, cx.scale());
-            if k.body.on_timer(cx, area, name).taken() { return self.after(cx); }
+            if k.body.on_timer(cx, area, name).taken() { k.spelling.invalidate(); return self.after(cx); }
         }
         // the pages' text boxes, the palette's query, the notes (`window/textboxes.rs`)
         if self.text_timer(cx, name) { return self.after(cx); }

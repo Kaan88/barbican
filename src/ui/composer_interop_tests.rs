@@ -442,7 +442,9 @@ fn reopened(kind: ComposeKind, m: &Value, user: &str) -> (Composer, String) {
     draft["htmlBody"] = json!([{"partId": "h", "type": "text/html"}]);
     draft["textBody"] = json!([{"partId": "t", "type": "text/plain"}]);
     draft["bodyValues"] = json!({"h": {"value": html.clone()}, "t": {"value": crate::rte::to_text()}});
-    draft["attachments"] = json!([]);
+    draft["attachments"] = json!(crate::rte::html::image_cids(&html).iter().map(|cid| json!({
+        "cid": cid, "blobId": "fixture-inline-image", "type": "image/png", "name": "logo.png", "size": 3,
+    })).collect::<Vec<_>>());
     draft["keywords"] = json!({"$draft": true});
     assert!(compose::composer_draft(&draft), "the composer opens its own draft: {html}");
     let (o2, _) = compose::start_draft(&draft);

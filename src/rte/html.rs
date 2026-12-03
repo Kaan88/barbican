@@ -854,6 +854,42 @@ const QUOTE_OPEN: &str = "<blockquote class=\"gmail_quote\" type=\"cite\"";
 /// Whether `h` holds the quote the composer writes (the composer opens such a draft).
 pub fn is_own_quote(h: &str) -> bool { h.contains(QUOTE_OPEN) || h.contains(OLD_QUOTE_STYLE) || h.contains(&fwd_open()) }
 
+/// Accept only structures the plain composer can round-trip. Check source attributes as
+/// well as the imported document, since the importer ignores some styles and tags.
+pub fn plain_image_draft(html: &str) -> bool {
+    tokenize(html).into_iter().all(|token| match token {
+        Tok::Text(_) => true,
+        Tok::Close(name) => matches!(name.as_str(), "p" | "div" | "br" | "img" | "html" | "body"),
+        Tok::Open { name, attrs, .. } => match name.as_str() {
+            "html" | "body" | "br" => attrs.is_empty(),
+            "p" | "div" => attrs.iter().all(|(key, value)| key == "style" && (
+                value.is_empty() || value == "margin:4px 0;"
+                || (name == "div" && value == "font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5")
+            )),
+            "img" => attr(&attrs, "src").is_some_and(|src| src.starts_with("cid:"))
+                && attrs.iter().all(|(key, value)| match key.as_str() {
+                    "src" | "alt" => true,
+                    "width" => value.parse::<u32>().is_ok(),
+                    "style" => value == "max-width:100%;height:auto"
+                        || value.split_once("px;").is_some_and(|(width, tail)| {
+                            width.strip_prefix("width:").is_some_and(|n| n.parse::<u32>().is_ok())
+                                && tail == "max-width:100%;height:auto"
+                        }),
+                    _ => false,
+                }),
+            _ => false,
+        },
+    })
+}
+
+pub fn image_cids(html: &str) -> Vec<String> {
+    tokenize(html).into_iter().filter_map(|token| {
+        let Tok::Open { name, attrs, .. } = token else { return None };
+        if name != "img" { return None; }
+        Some(attr(&attrs, "src")?.strip_prefix("cid:")?.to_string())
+    }).collect()
+}
+
 /// Whether `t` is a reply's attribution line: "On <date>, <who> wrote:".
 pub fn is_attribution(t: &str) -> bool {
     let t = t.trim();
@@ -1122,7 +1158,7 @@ mod quote_tests {
 }
 // ---------------------------------------------------------------- HTML source view
 
-const WRAP_OPEN: &str = "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\">";
+pub(crate) const WRAP_OPEN: &str = "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\">";
 
 /// Index of the first quoted block (reply/forward original): the source view edits what comes before it.
 pub fn editable_end(doc: &Doc) -> usize {
@@ -1229,7 +1265,7 @@ mod source_tests {
     fn source_edit_keeps_inline_image_data() {
         let img = ImageData {
             src: "cid:img1@x".into(), cid: Some("img1@x".into()), blob_id: Some("B123".into()),
-            mime: "image/png".into(), name: "shot.png".into(), width: 100, height: 50,
+            mime: "image/png".into(), name: "shot.png".into(), size: 3, width: 100, height: 50,
             bytes: Some(Arc::new(vec![1, 2, 3])), alt: String::new(),
         };
         let mut d = Doc { blocks: vec![Block::para("Hi"), Block::new(Kind::Image(img)), Block::para("")] };

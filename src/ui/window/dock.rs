@@ -259,6 +259,7 @@ impl Shell {
         // a file still uploading for it follows it to its new generation
         self.dock.renames.push((k.gen, crate::autosave::gen()));
         k.gen = crate::autosave::gen();
+        k.spelling.rearm();
         k.busy = None;
         k.body_dirty = true;
         k.sync_body();
@@ -415,12 +416,16 @@ impl Shell {
         // the open composer's own state is put aside while the slots are built, and given back
         let (cur, cur_doc) = (compose::snapshot(), crate::rte::doc());
         let mut ids = vec![];
+        let mut kept_original = false;
         for e in entries {
+            let (doc, quoted_inline, complete) = e.document();
+            kept_original |= !complete && e.draft_id.is_some();
             compose::set_recovered(compose::Recovered {
                 in_reply_to: e.in_reply_to.clone(), references: e.references.clone(), answering: e.answering.clone(),
-                forwarding: e.forwarding, attachments: e.attachments(), draft_id: e.draft_id.clone(),
+                forwarding: e.forwarding, attachments: e.attachments(),
+                draft_id: e.draft_id.clone().filter(|_| complete), quoted_inline,
             });
-            crate::rte::set_doc(crate::rte::model::Doc::from_text(&e.text));
+            crate::rte::set_doc(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
             let mut comp = Composer::new(&e.title, &e.of, &o);
             comp.recovery = e.id.clone();
@@ -441,13 +446,18 @@ impl Shell {
             let key = compose::content_key(&comp.saved_form());
             self.dock.seq += 1;
             let id = self.dock.seq;
-            self.dock.slots.push(Slot { id, comp, state: compose::snapshot(), doc: crate::rte::doc(), key, out: e.to_outgoing(), save: Save::Unsaved, then: Then::Stay, reply: None });
+            let out = e.to_outgoing();
+            self.dock.slots.push(Slot { id, comp, state: compose::snapshot(), doc: crate::rte::doc(), key, out, save: Save::Unsaved, then: Then::Stay, reply: None });
             ids.push(id);
         }
         compose::restore(cur);
         crate::rte::set_doc(cur_doc);
         for id in ids { self.park_save(cx, id); }
-        self.status = "Recovered drafts restored: they are being saved to Drafts.".into();
+        self.status = if kept_original {
+            "Recovered copies are being saved to Drafts. The original drafts were kept."
+        } else {
+            "Recovered drafts restored: they are being saved to Drafts."
+        }.into();
         cx.request_redraw_all();
     }
 

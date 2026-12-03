@@ -1,0 +1,231 @@
+//! The composer's spelling snapshot. Only the worker talks to the dictionary.
+use mdshared_ui::{gfx::{Painter, Rect, Rgb}, textarea::{Area, TextArea}};
+use std::{ops::Range, sync::{Arc, Condvar, Mutex, OnceLock}};
+
+pub const TIMER: &str = "mdmail.compose.spelling";
+pub const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(180);
+
+type Revision = (u64, u64);
+
+#[derive(Default, Clone)]
+pub struct Checked {
+    pub text: Arc<str>,
+    pub issues: Arc<[Range<usize>]>,
+    pub revision: Revision,
+}
+
+#[derive(Default)]
+pub struct Spelling {
+    pub wanted: Checked,
+    pub checked: Checked,
+    view: Option<(Rect, f32, f32)>,
+    marks: Vec<Mark>,
+}
+
+struct Mark {
+    issue: usize,
+    rect: Rect,
+    underline: Rect,
+    path: Vec<(f32, f32)>,
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+type Queue = (Mutex<Option<Job>>, Condvar);
+
+/// At most one waiting check. New input replaces a queued check from the same window.
+pub fn submit(job: impl FnOnce() + Send + 'static) {
+    static QUEUE: OnceLock<Arc<Queue>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let queue: Arc<Queue> = Arc::default();
+        let worker = queue.clone();
+        std::thread::spawn(move || loop {
+            let mut slot = worker.0.lock().unwrap_or_else(|e| e.into_inner());
+            while slot.is_none() { slot = worker.1.wait(slot).unwrap_or_else(|e| e.into_inner()); }
+            let job = slot.take().unwrap();
+            drop(slot);
+            job();
+        });
+        queue
+    });
+    *queue.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(job));
+    queue.1.notify_one();
+}
+
+impl Spelling {
+    pub fn want(&mut self, text: &str) -> bool {
+        let revision = crate::rte::spell::revision();
+        if self.wanted.revision == revision && self.wanted.text.as_ref() == text { return false; }
+        self.wanted = Checked { text: Arc::from(text), issues: Arc::default(), revision };
+        self.invalidate();
+        true
+    }
+
+    pub fn accept(&mut self, result: Checked) -> bool {
+        if !self.matches(&result) { return false; }
+        self.checked = result;
+        self.invalidate();
+        true
+    }
+
+    pub fn matches(&self, result: &Checked) -> bool {
+        self.wanted.revision == result.revision && Arc::ptr_eq(&self.wanted.text, &result.text)
+    }
+
+    pub fn rearm(&mut self) { self.wanted = Checked::default(); }
+
+    pub fn invalidate(&mut self) { self.view = None; self.marks.clear(); }
+
+    pub fn issues(&self) -> &[Range<usize>] {
+        if self.matches(&self.checked) { &self.checked.issues } else { &[] }
+    }
+
+    pub fn at(&self, x: f32, y: f32) -> Option<Range<usize>> {
+        let hit = self.marks.iter().find(|m| m.rect.contains(x, y))?;
+        self.issues().get(hit.issue).cloned()
+    }
+
+    pub fn draw(&mut self, p: &mut Painter, body: &mut TextArea, area: Area, ink: Rgb) {
+        if body.preedit().is_some() { self.invalidate(); return; }
+        let view = (area.rect, area.size, p.scale);
+        let clip = p.clip(area.rect);
+        if self.view != Some(view) {
+            self.marks.clear();
+            let issues = if self.matches(&self.checked) { self.checked.issues.as_ref() } else { &[] };
+            collect(p, body, area, issues, 0, &mut self.marks);
+            self.view = Some(view);
+        }
+        for mark in &self.marks {
+            let (left, top, right, bottom) = p.dev_rect(mark.underline);
+            if left < clip.2 && top < clip.3 && right > clip.0 && bottom > clip.1 {
+                p.polygon(&mark.path, ink);
+            }
+        }
+        p.restore(clip);
+    }
+}
+
+/// Reject off-screen groups before asking the toolkit for individual word rectangles.
+fn collect(p: &mut Painter, body: &mut TextArea, area: Area, issues: &[Range<usize>], first: usize, out: &mut Vec<Mark>) {
+    let Some((lo, hi)) = issues.first().zip(issues.last()) else { return };
+    let rects = body.range_rects(p.gfx, area, lo.start..hi.end);
+    if !rects.iter().any(|r| r.bottom() > area.rect.y && r.y < area.rect.bottom()) { return; }
+    if issues.len() > 1 {
+        let mid = issues.len() / 2;
+        collect(p, body, area, &issues[..mid], first, out);
+        collect(p, body, area, &issues[mid..], first + mid, out);
+        return;
+    }
+    for rect in rects {
+        if rect.bottom() <= area.rect.y || rect.y >= area.rect.bottom() { continue; }
+        let px = p.px();
+        let left = rect.x.max(area.rect.x);
+        let right = rect.right().min(area.rect.right());
+        if right <= left { continue; }
+        let y = super::caret::text_caret(rect, area.size, p.scale).bottom();
+        let steps = ((right - left) / (2.0 * px)).ceil().max(1.0) as usize;
+        let point = |i: usize| (left + (right - left) * i as f32 / steps as f32, y + (i % 2) as f32 * 1.5 * px);
+        let mut path: Vec<_> = (0..=steps).map(point).collect();
+        path.extend((0..=steps).rev().map(|i| { let (x, y) = point(i); (x, y + px) }));
+        let underline = Rect::new(left, y, right - left, 3.0 * px);
+        out.push(Mark { issue: first, rect, underline, path });
+    }
+}
+
+const CONTEXT: usize = 256;
+const CHUNK: usize = 2048;
+
+/// Use whitespace near the edit, and a paragraph edge if it is closer. Very long
+/// paragraphs are rechecked only locally. Previous ranges outside that region survive.
+fn context_start(text: &str, at: usize) -> usize {
+    let floor = text.floor_char_boundary(at.saturating_sub(CONTEXT));
+    let head = &text[floor..at];
+    if let Some(i) = head.rfind('\n') { return floor + i + 1; }
+    if floor == 0 { return 0; }
+    head.find(char::is_whitespace).map(|i| floor + i)
+        .or_else(|| text[..floor].rfind(char::is_whitespace)).unwrap_or(0)
+}
+
+fn context_end(text: &str, at: usize) -> usize {
+    let ceiling = text.ceil_char_boundary((at + CONTEXT).min(text.len()));
+    let tail = &text[at..ceiling];
+    if let Some(i) = tail.find('\n') { return at + i; }
+    if ceiling == text.len() { return ceiling; }
+    tail.rfind(char::is_whitespace).map(|i| at + i)
+        .or_else(|| text[ceiling..].find(char::is_whitespace).map(|i| ceiling + i)).unwrap_or(text.len())
+}
+
+fn check_region(text: &str, check: &mut impl FnMut(&str) -> Vec<(usize, usize)>) -> Vec<Range<usize>> {
+    let mut result = Vec::new();
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let mut rest = line;
+        let mut start = offset;
+        while !rest.is_empty() {
+            let cut = if rest.len() <= CHUNK { rest.len() } else {
+                let limit = rest.floor_char_boundary(CHUNK);
+                rest[..limit].rfind(char::is_whitespace).filter(|i| *i > 0).unwrap_or_else(|| {
+                    rest[limit..].find(char::is_whitespace).map_or(rest.len(), |i| limit + i)
+                })
+            };
+            if cut <= CHUNK {
+                result.extend(check(&rest[..cut]).into_iter().map(|(a,b)| start + a..start + b));
+            }
+            let next = rest[cut..].trim_start_matches(char::is_whitespace);
+            start += rest.len() - next.len();
+            rest = next;
+        }
+        offset += line.len() + 1;
+    }
+    result
+}
+
+fn update(before: &Checked, next: &mut Checked, mut check: impl FnMut(&str) -> Vec<(usize, usize)>) {
+    let text = next.text.as_ref();
+    if before.revision != next.revision || before.text.is_empty() {
+        next.issues = check_region(text, &mut check).into();
+        return;
+    }
+    if before.text == next.text {
+        next.issues = before.issues.clone();
+        return;
+    }
+    let (start, old_end, new_end) = crate::rte::quote::edit_region(&before.text, text);
+    let from = context_start(text, start);
+    let to = context_end(text, new_end);
+    let old_to = old_end + (to - new_end);
+    let left = before.issues.partition_point(|r| r.end <= from);
+    let right = before.issues.partition_point(|r| r.start < old_to);
+    let mut issues = before.issues[..left].to_vec();
+    issues.extend(check_region(&text[from..to], &mut check).into_iter().map(|r| from + r.start..from + r.end));
+    issues.extend(before.issues[right..].iter().map(|r| {
+        (r.start - old_to + to)..(r.end - old_to + to)
+    }));
+    next.issues = issues.into();
+}
+
+pub fn check(before: &Checked, mut next: Checked) -> Checked {
+    if crate::settings::bool_pref("spellCheck", true) { update(before, &mut next, crate::rte::spell::misspelled); }
+    next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_paragraph_edit_rechecks_only_surrounding_words() {
+        let original = "mispelled correctly ".repeat(6_000);
+        let mut old = Checked { text: Arc::from(original.as_str()), ..Default::default() };
+        let checker = |s: &str| s.match_indices("mispelled").map(|(i, word)| (i, i + word.len())).collect();
+        update(&Checked::default(), &mut old, checker);
+        let at = 3_000 * "mispelled correctly ".len();
+        let mut changed = original.clone();
+        changed.replace_range(at..at + "mispelled".len(), "misspelled");
+        let mut new = Checked { text: Arc::from(changed.as_str()), ..Default::default() };
+        let mut checked = 0;
+        update(&old, &mut new, |s| { checked += s.len(); checker(s) });
+        assert!(checked < 600, "checked {checked} bytes of a long paragraph");
+        assert_eq!(new.issues.len(), 5_999);
+        assert!(new.issues.iter().all(|r| &new.text[r.clone()] == "mispelled"));
+    }
+}

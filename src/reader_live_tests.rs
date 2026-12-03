@@ -63,6 +63,31 @@ fn live_composer_parity() {
         inline: vec![(cid.clone(), Attachment { blob_id: blob, name: "probe.png".into(), mime: "image/png".into(), size })],
         priority: 1, classification: Some(Label::Confidential), ..Default::default()
     };
+    // Import a Bulwark-compatible draft as MIME so its HTML and SIO-Label do not come from mdmail.
+    let rich_cid = format!("rich-{cid}");
+    let rich_html = format!("<div><strong>Formatted</strong> <a href=\"https://example.test\">link</a><ul><li>List item</li></ul><img src=\"cid:{rich_cid}\" alt=\"Signature logo\"></div>");
+    let logo = base64::engine::general_purpose::STANDARD.encode(&png);
+    let mime = format!("From: Alice <alice@barbican.test>\r\nTo: Bob <bob@barbican.test>\r\n\
+        Subject: [Confidential] {tag} rich draft\r\nSIO-Label: marking=\"CONFIDENTIAL\"; fgcolor=#000000; bgcolor=#d97706\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=fixture\r\n\r\n\
+        --fixture\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{rich_html}\r\n\
+        --fixture\r\nContent-Type: image/png\r\nContent-ID: <{rich_cid}>\r\nContent-Disposition: inline; filename=logo.png\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\n{logo}\r\n--fixture--\r\n");
+    let roles = alice.role_ids().unwrap();
+    let mailbox = &roles["drafts"];
+    let blob = alice.upload(mime.into_bytes(), "message/rfc822").unwrap().0;
+    let response = alice.call(json!([["Email/import", {"accountId": alice.account, "emails": {
+        "rich": {"blobId": blob, "mailboxIds": {mailbox: true}, "keywords": {"$draft": true}}
+    }}, "fixture"]])).unwrap();
+    let rich = response[0][1]["created"]["rich"]["id"].as_str().unwrap();
+    let (message, _) = crate::msgload::fetch_for_open(&alice, rich, false).unwrap();
+    assert!(!compose::composer_draft(&message), "rich drafts stay in the reader");
+    assert_eq!(Label::from_draft(&message), Some(Label::Confidential));
+    let after = alice.email_full(rich, false).unwrap();
+    let html_body = after["htmlBody"][0]["partId"].as_str().unwrap();
+    assert!(after["bodyValues"][html_body]["value"].as_str().unwrap().contains(&rich_html));
+    eprintln!("PASS imported Bulwark-format CID draft stays on the reader path and keeps the server HTML and label.");
+
     let draft = alice.save_draft(&outgoing, None).expect("store test draft");
     let message = alice.email_full(&draft, false).unwrap();
     assert!(compose::composer_draft(&message));
@@ -81,6 +106,41 @@ fn live_composer_parity() {
     edited.from = "alice@barbican.test".into();
     assert!(edited.html.as_deref().unwrap().contains(&cid));
     assert_eq!(alice.download(&edited.inline[0].1.blob_id, "probe.png", "image/png").unwrap(), png);
+    // Recover after hard termination of a child using the editor and the production recovery store.
+    let temp = std::env::temp_dir().join(format!("mdmail-{tag}"));
+    std::fs::create_dir(&temp).unwrap();
+    cleanup.extra.push(Box::new(move || {
+        let _ = std::fs::remove_file(temp.join("message.json"));
+        let _ = std::fs::remove_file(temp.join("drafts.json"));
+        let _ = std::fs::remove_dir(temp);
+    }));
+    let temp = std::env::temp_dir().join(format!("mdmail-{tag}"));
+    std::fs::write(temp.join("message.json"), message.to_string()).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "reader::live_tests::recovery_crash_child"])
+        .env("MDMAIL_INLINE_RECOVERY_CHILD", &temp)
+        .stdout(std::process::Stdio::null()).spawn().unwrap();
+    let journal = temp.join("drafts.json");
+    for _ in 0..100 {
+        if journal.exists() || child.try_wait().unwrap().is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    assert!(!child.wait().unwrap().success());
+    let restored = crate::recovery::read_at(&journal).pop().unwrap().to_outgoing();
+    assert_eq!(restored.replaces_draft.as_deref(), Some(draft.as_str()));
+    assert!(restored.text.contains("Restored edit"));
+    let restored_id = alice.save_draft(&restored, restored.replaces_draft.as_deref()).unwrap();
+    let recovered = alice.email_full(&restored_id, false).unwrap();
+    let part = recovered["attachments"].as_array().unwrap().iter()
+        .find(|a| a["cid"].as_str().is_some_and(|c| c.trim_matches(['<', '>']) == cid)).unwrap();
+    assert_eq!(alice.download(part["blobId"].as_str().unwrap(), "probe.png", "image/png").unwrap(), png);
+    let mut invalid = restored.clone();
+    invalid.inline[0].1.blob_id = "invalid-blob-id".into();
+    assert!(alice.save_draft(&invalid, Some(&restored_id)).is_err());
+    assert!(matching(&alice, &tag).iter().any(|m| m["id"] == restored_id));
+    edited.replaces_draft = Some(restored_id);
+    eprintln!("PASS terminated editor child, restored CID draft with identical image bytes; failed replacement left it intact.");
     alice.send_message(&edited).expect("send the tagged test message");
     let mut received = None;
     for _ in 0..40 {
@@ -94,6 +154,9 @@ fn live_composer_parity() {
     assert_eq!(received["subject"], format!("[Confidential] {tag} inline"));
     assert_eq!(compose::draft_priority(&received), 1);
     assert_eq!(Label::from_draft(&received), Some(Label::Confidential));
+    let headers = received["headers"].as_array().unwrap();
+    assert_eq!(crate::reader::header(headers, "SIO-Label").as_deref(), Some("marking=\"CONFIDENTIAL\"; fgcolor=#000000; bgcolor=#d97706"));
+    assert_eq!(crate::reader::header(headers, "Sensitivity").as_deref(), Some("Company-Confidential"));
     let part = received["attachments"].as_array().unwrap().iter()
         .find(|a| a["cid"].as_str().is_some_and(|c| c.trim_matches(['<', '>']) == cid)).expect("received CID");
     assert_eq!(bob.download(part["blobId"].as_str().unwrap(), "probe.png", "image/png").unwrap(), png);
@@ -132,6 +195,71 @@ fn live_composer_parity() {
     drop(cleanup);
     assert!(matching(&alice, &tag).is_empty() && matching(&bob, &tag).is_empty());
     assert!(crate::templates::list(&alice).unwrap().iter().all(|t| t["name"] != tag));
+}
+
+#[test]
+#[ignore = "launched and terminated by live_composer_parity"]
+fn recovery_crash_child() {
+    let Some(dir) = std::env::var_os("MDMAIL_INLINE_RECOVERY_CHILD").map(std::path::PathBuf::from) else { return };
+    let message: Value = serde_json::from_slice(&std::fs::read(dir.join("message.json")).unwrap()).unwrap();
+    assert!(crate::compose::composer_draft(&message));
+    let (opening, _) = crate::compose::start_draft(&message);
+    let mut editor = crate::ui::composer::Composer::new("Draft", "", &opening);
+    editor.body.set_caret(0);
+    assert!(editor.insert_body_text("Restored edit\n"));
+    editor.body_dirty = true;
+    editor.sync_body();
+    let mut outgoing = crate::compose::outgoing(&editor.form());
+    outgoing.from = "alice@barbican.test".into();
+    let entry = crate::recovery::Entry::from_outgoing("crash", "alice@barbican.test", "Draft", "", 0, &outgoing);
+    crate::recovery::put_at(&dir.join("drafts.json"), entry);
+    std::thread::sleep(std::time::Duration::from_secs(15));
+}
+
+#[test]
+#[ignore = "waits past the delivery time on the loopback fixture"]
+fn live_composer_cancelled_schedule() {
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let tag = format!("v32cancel{}", chrono::Utc::now().timestamp_millis());
+    let cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
+    let send_at = chrono::Utc::now() + chrono::Duration::minutes(3);
+    let mut message = jmap::Outgoing {
+        from: "alice@barbican.test".into(), to: "bob@barbican.test".into(),
+        subject: format!("{tag} cancel"), text: "Loopback cancelled schedule test".into(),
+        send_at: Some(send_at.timestamp_millis()), ..Default::default()
+    };
+    let id = alice.send_message(&message).unwrap().unwrap();
+    assert!(alice.cancel_submission(&id).unwrap().is_some());
+    eprintln!("Cancelled the tagged submission. Waiting past its release.");
+    let limit = i64::try_from(alice.max_delayed_send()).unwrap();
+    assert!(limit > 60);
+    let now = chrono::Utc::now();
+    message.send_at = Some((now + chrono::Duration::seconds(limit + 60)).timestamp_millis());
+    assert!(alice.send_message(&message).unwrap_err().contains("later than the server allows"));
+    message.send_at = Some((now + chrono::Duration::seconds(limit - 60)).timestamp_millis());
+    let limit_id = match alice.send_message(&message) {
+        Ok(id) => id.unwrap(),
+        Err(error) => {
+            assert!(error.contains("later than the server allows"), "{error}");
+            let effective = i64::try_from(alice.max_delayed_send()).unwrap();
+            assert!(effective < limit, "the SMTP limit must come from the server's response");
+            eprintln!("Advertised limit: {limit}s, enforced by Stalwart: {effective}s.");
+            let now = chrono::Utc::now();
+            message.send_at = Some((now + chrono::Duration::seconds(effective + 60)).timestamp_millis());
+            assert!(alice.send_message(&message).unwrap_err().contains("later than the server allows"));
+            message.send_at = Some((now + chrono::Duration::seconds(effective - 60)).timestamp_millis());
+            alice.send_message(&message).unwrap().unwrap()
+        }
+    };
+    assert!(alice.cancel_submission(&limit_id).unwrap().is_some());
+    eprintln!("Schedule boundary passed. No tagged messages will be left pending.");
+    while chrono::Utc::now() < send_at + chrono::Duration::seconds(12) {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(matching(&bob, &tag).is_empty(), "the cancelled mail was delivered");
+    drop(cleanup);
+    assert!(matching(&alice, &tag).is_empty());
 }
 
 #[test]

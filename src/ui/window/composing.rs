@@ -280,6 +280,7 @@ impl Shell {
     /// its recipients, subject, text, attachments, threading and sender; it is what the server
     /// has, so it counts as saved until edited.
     pub(super) fn compose_draft(&mut self, cx: &mut Cx<'_, Msg>, m: &serde_json::Value) {
+        if !compose::composer_draft(m) { return; }
         // already parked: it comes back from its slot (one composer per draft)
         if let Some(id) = m["id"].as_str().and_then(|d| self.parked_with_draft(d)) { return self.resume(cx, id); }
         if self.composer.as_ref().is_some_and(|_| compose::snapshot().draft_id() == m["id"].as_str()) { return cx.request_redraw_all(); }
@@ -485,7 +486,7 @@ impl Shell {
         let enabled = settings::bool_pref("recipientMentionsEnabled", true);
         let allow_add = settings::str_pref("mentionAddsRecipientTo", "to") != "off";
         let contacts: Vec<_> = if enabled && allow_add && compose::mention_query(k.body.text(), k.body.caret().0).is_some() {
-            self.comp.rcpt.iter().flat_map(|s| s.contacts.iter())
+            self.comp.rcpt.iter().flat_map(|s| s.contacts.iter().chain(&s.recent))
                 .chain(self.comp.mention_directory.iter().flatten()).cloned().collect()
         } else { Vec::new() };
         k.mention_refresh(enabled, &contacts);
@@ -595,6 +596,29 @@ impl Shell {
 
     /// Every event while a composer is open, before the list and the reader. True when it was
     /// the composer's.
+    pub(super) fn schedule_spelling(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.view != RailItem::Mail { return; }
+        let Some(composer) = self.composer.as_mut() else { return };
+        if composer.spelling.want(composer.body.text()) {
+            use crate::ui::composer_spell::{DEBOUNCE, TIMER};
+            cx.timer_at(TIMER, cx.now() + DEBOUNCE);
+            cx.request_redraw_all();
+        }
+    }
+
+    pub(super) fn check_spelling(&self) {
+        let Some(c) = self.composer.as_ref() else { return };
+        let (gen, old, wanted) = (c.gen, c.spelling.checked.clone(), c.spelling.wanted.clone());
+        crate::ui::composer_spell::submit(move || {
+            let checked = crate::ui::composer_spell::check(&old, wanted);
+            post::hop(move |sh, cx| {
+                if let Some(c) = sh.composer.as_mut().filter(|c| c.gen == gen) {
+                    if c.spelling.accept(checked) { cx.request_redraw_all(); }
+                }
+            });
+        });
+    }
+
     pub(super) fn composer_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.composer.is_none() { return false; }
         let fr = self.frame(cx);
@@ -602,6 +626,11 @@ impl Shell {
         {
             let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
             let k = self.composer.as_mut().unwrap();
+            if matches!(event, Event::Key(_) | Event::Text(_) | Event::Press { button: Button::Left, .. }
+                | Event::Release { button: Button::Left, .. } | Event::Wheel { .. })
+                || matches!(event, Event::PointerMove { .. }) && k.body.is_dragging() {
+                k.spelling.invalidate();
+            }
             let on_bin = match *event {
                 Event::Press { x, y, .. } | Event::Release { x, y, .. } => k.part_at(x, y) == Some(CPart::Discard),
                 Event::Key(ref kp) => focused == Some(CPart::Discard) && matches!(kp.name, Some(KeyName::Enter | KeyName::Space)),
@@ -677,7 +706,12 @@ impl Shell {
                 Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } => k.quote_pill() && k.parts_rect(CPart::Quote).contains(x, y),
                 _ => false,
             };
-            if !on_pill { match k.body.on_event(cx, area, focused == Some(CPart::Body), event) {
+            let body_edit = if focused == Some(CPart::Body) && k.marker_text_input(event) {
+                AreaOutcome::Edited
+            } else if !on_pill {
+                k.body.on_event(cx, area, focused == Some(CPart::Body), event)
+            } else { AreaOutcome::Unused };
+            match body_edit {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                 AreaOutcome::Edited => {
                     k.body_dirty = true; k.track_quote(); k.note.clear(); k.discard_armed = None;
@@ -694,7 +728,7 @@ impl Shell {
                 }
                 o if o.taken() => return true,
                 _ => {}
-            } }
+            }
         }
         match *event {
             Event::PointerMove { x, y } if content.contains(x, y) => {
@@ -1080,7 +1114,7 @@ impl Shell {
                 k.dialog = None;
                 let content = crate::tplflow::render(&template, &values, true);
                 let fields = crate::tplflow::applied(&template, &content, k.input(Fld::Subject).trim().is_empty());
-                k.body_dirty |= k.body.insert(&content.body);
+                k.body_dirty |= k.insert_body_text(&content.body);
                 k.track_quote();
                 k.mention = None;
                 k.note.clear();
@@ -1153,6 +1187,14 @@ impl Shell {
         let mut items: Vec<MarkedItem<Pick>> = crate::rte::spell::suggestions(&word).into_iter()
             .take(6).map(|s| item(SpellAction::Replace(s.clone()), &s)).collect();
         items.extend([item(SpellAction::Add, "Add to dictionary"), item(SpellAction::Ignore, "Ignore")]);
+        if let Some(c) = self.composer.as_ref() {
+            items.extend(c.body.context_menu().into_iter().enumerate().map(|(i, row)| {
+                let mut item = Item::new(Pick::Spelling(range.clone(), word.clone(), SpellAction::Edit(row.id)), row.label)
+                    .enabled(row.enabled);
+                item.separator_before = i == 0 || row.separator_before;
+                item.into()
+            }));
+        }
         let mut m = Menu::new_marked(items, x, y, false).min_width(180.0);
         m.set_high_contrast(cx.high_contrast());
         self.menu = Some(m.into());
@@ -1173,6 +1215,15 @@ impl Shell {
             }
             SpellAction::Add => crate::rte::spell::add(word),
             SpellAction::Ignore => crate::rte::spell::ignore(word),
+            SpellAction::Edit(action) => {
+                use mdshared_ui::textarea::MenuAction;
+                let changed = c.body.apply_menu(action);
+                if changed && !matches!(action, MenuAction::Copy | MenuAction::SelectAll) {
+                    c.body_dirty = true;
+                    c.track_quote();
+                    c.note.clear();
+                }
+            }
         }
         cx.request_redraw_all();
     }
@@ -1814,7 +1865,7 @@ impl Shell {
                 if f == "body" {
                     // typed at the caret as keys do (`\s` a space, `\n` a new line: the channel
                     // trims), the greeting or sign-off suggestion made again
-                    if k.body.insert(&text.replace("\\s", " ").replace("\\n", "\n")) { k.body_dirty = true; k.track_quote(); }
+                    if k.insert_body_text(&text.replace("\\s", " ").replace("\\n", "\n")) { k.body_dirty = true; k.track_quote(); }
                     self.focus.focus(Fid::Comp(CPart::Body));
                     self.refresh_composer_mentions();
                     self.ghost_refresh();
@@ -1884,6 +1935,7 @@ impl Shell {
                 cx.request_redraw_all();
                 "ok".into()
             }
+            "schedule-focus" if self.demo => { self.focus.focus(Fid::Comp(CPart::Schedule)); "ok".into() }
             "schedule-dialog" => { self.composer_act(cx, CPart::Schedule); "ok".into() }
             "templates" => { self.composer_act(cx, CPart::Templates); "ok".into() }
             "proofread" => {

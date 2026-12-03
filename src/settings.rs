@@ -858,6 +858,7 @@ impl Settings {
         if kept.is_empty() { return Err("No setting in this file could be used.".into()); }
         self.prefs.extend(kept);
         self.save();
+        crate::rte::spell::reload();
         Ok(dropped)
     }
 
@@ -872,6 +873,9 @@ impl Settings {
         }
         // the custom accent's row only shows once "Custom colour" is chosen
         out.insert(ACCENT_CUSTOM_KEY.to_string(), "text".to_string());
+        if let Some(prefs) = self.schema["preferences"].as_object() {
+            out.extend(prefs.iter().filter_map(|(key, kind)| Some((key.clone(), kind.as_str()?.into()))));
+        }
         let acc = Account { email: String::new(), server: String::new(), auth: String::new() };
         let empty = Settings { schema: self.schema.clone(), prefs: Default::default() };
         for (id, ..) in empty.tab_list() {
@@ -917,6 +921,13 @@ impl Settings {
                 Some("toggle") => v.is_boolean(),
                 Some("select") => (v.is_string() || v.is_number()) && self.select_allows(&k, &v),
                 Some("text" | "password") => v.is_string() || v.is_number(),
+                Some("spellingDictionary") => v.as_object().is_some_and(|langs|
+                    langs.len() <= 100 && langs.iter().all(|(lang, words)|
+                        !lang.is_empty() && lang.len() <= 40 && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                        && words.as_object().is_some_and(|words| words.len() <= 20_000 && words.iter().all(|(word, added)|
+                            !word.is_empty() && word.len() <= 256 && !word.chars().any(|c| c.is_whitespace() || c.is_control()) && added == &Value::Bool(true)
+                        ))
+                    )),
                 Some("textarea") => v.is_string() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some(_) => false,
             };
@@ -1586,6 +1597,12 @@ mod tests {
         for k in ["emailKeywords", "pinnedFolders", "sharedCalendarColors", "birthdayCalendarColor"] { assert_eq!(back["settings"][k], state[k], "{k}"); }
         assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"theme": "dark", "pinnedFolders": "m1"}})).unwrap(), 1);
         assert_eq!(s.prefs["pinnedFolders"], json!(["m1"]));
+
+        let dict = json!({"en-US": {"mdmailword": true}, "tr-TR": {"sözcük": true}});
+        assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"spellingDictionary": dict}})).unwrap(), 0);
+        assert_eq!(Settings::load().export()["settings"]["spellingDictionary"], dict);
+        assert!(s.import(&json!({"app": "mdmail", "settings": {"spellingDictionary": {"en-US": {"invalid": false}}}})).is_err());
+        assert_eq!(s.export()["settings"]["spellingDictionary"], dict);
 
         // An older export's plugin keys are dropped; the rest of the file is imported.
         s.import(&json!({"theme": "light", "enabledPlugins": ["spam-score"], "pluginBindings": {"spam-score": "C:/p/a.dll|abc"},

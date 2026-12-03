@@ -29,6 +29,8 @@ pub struct Client {
     /// The server's clock as its last answer's HTTP Date said (unix seconds) and when that was
     /// here, shared with `scoped` clients (`server_now`).
     clock: Arc<std::sync::Mutex<Option<(i64, std::time::Instant)>>>,
+    // The SMTP submission policy can enforce a smaller limit than JMAP advertises.
+    hold_limit: Arc<std::sync::atomic::AtomicU64>,
     /// Tests: answers the method calls instead of the server (see [`Client::fake`]).
     #[cfg(test)]
     fake: Option<Arc<FakeServer>>,
@@ -279,6 +281,7 @@ impl Client {
             live: std::sync::RwLock::new(s.clone()), session: s,
             roles: std::sync::Mutex::new(None),
             clock: Default::default(),
+            hold_limit: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             #[cfg(test)]
             fake: None,
         })
@@ -298,6 +301,7 @@ impl Client {
             // the role map is per account
             roles: std::sync::Mutex::new(None),
             clock: self.clock.clone(),
+            hold_limit: self.hold_limit.clone(),
             #[cfg(test)]
             fake: self.fake.clone(),
         }
@@ -318,6 +322,7 @@ impl Client {
             live: std::sync::RwLock::new(s.clone()), session: s,
             roles: std::sync::Mutex::new(None),
             clock: Default::default(),
+            hold_limit: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             fake: Some(Arc::new(answer)),
         }
     }
@@ -1151,6 +1156,7 @@ impl Client {
     /// futureRelease limit (7 days by default), as Bulwark notes.
     pub fn max_delayed_send(&self) -> u64 {
         delayed_send_limit(&self.account_cap("urn:ietf:params:jmap:submission"), self.is_stalwart())
+            .min(self.hold_limit.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub fn supports_delayed_send(&self) -> bool {
@@ -1429,10 +1435,13 @@ impl Client {
         let roles = self.role_ids()?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
         let email = self.build_email(o, &ident, drafts, true)?;
-        let mut args = json!({"accountId": self.account, "create": {"d": email}});
-        if let Some(old) = replace { args["destroy"] = json!([old]); }
+        let args = json!({"accountId": self.account, "create": {"d": email}});
         let r = self.call(json!([["Email/set", args, "e"]]))?;
-        created_id(&r[0][1], "d")
+        let id = created_id(&r[0][1], "d")?;
+        // Email/set may partially succeed. Keep the older draft until every new MIME
+        // part has been accepted. A failed cleanup leaves both copies available.
+        if let Some(old) = replace.filter(|old| *old != id) { let _ = self.destroy(&[old.to_string()]); }
+        Ok(id)
     }
 
     /// Send: create in Drafts, submit (with HOLDFOR for delayed/undo send), then move to Sent.
@@ -1451,7 +1460,7 @@ impl Client {
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?.clone();
         let sent = roles.get("sent").ok_or("No Sent folder.")?.clone();
         let mut email = self.build_email(o, &ident, &drafts, true)?;
-        if let Some(label) = o.classification { label.write(&mut email, &o.subject, false); }
+        email["subject"] = json!(crate::classification::send_subject(&o.subject, o.classification));
         let sub_acc = self.account_for("urn:ietf:params:jmap:submission");
         let rcpts: Vec<String> = parse_addresses(&format!("{},{},{}", o.to, o.cc, o.bcc)).iter().filter_map(|a| a["email"].as_str().map(String::from)).collect();
         // HOLDFOR: a scheduled time (Schedule send), else the undo-send delay (RFC 4865 FUTURERELEASE)
@@ -1475,7 +1484,7 @@ impl Client {
             "keywords/$draft": null
         }});
         let mut calls = vec![
-            json!(["Email/set", {"accountId": self.account, "create": {"d": email}, "destroy": o.replaces_draft.iter().collect::<Vec<_>>()}, "e"]),
+            json!(["Email/set", {"accountId": self.account, "create": {"d": email}}, "e"]),
             json!(["EmailSubmission/set", {
                 "accountId": sub_acc,
                 "create": {"s": submission("#d", &mail_from)},
@@ -1488,6 +1497,11 @@ impl Client {
         }
         let r = self.call(Value::Array(calls))?;
         let draft_copy = created_id(&r[0][1], "d")?;
+        let failure = &r[1][1]["notCreated"]["s"];
+        if let Some(limit) = rejected_hold_limit(failure) {
+            self.hold_limit.fetch_min(limit, std::sync::atomic::Ordering::Relaxed);
+            return Err(hold_limit_error(limit));
+        }
         let sid = match created_id(&r[1][1], "s") {
             Ok(sid) => sid,
             // a server that only takes the identity's own address as MAIL FROM (RFC 8621
@@ -1503,6 +1517,7 @@ impl Client {
             }
             Err(e) => return Err(e),
         };
+        if let Some(old) = o.replaces_draft.as_ref().filter(|old| **old != draft_copy) { let _ = self.destroy(std::slice::from_ref(old)); }
         Ok(hold.is_some_and(|h| h > 0).then_some(sid))
     }
 
@@ -1773,7 +1788,7 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
         "mailboxIds": { mailbox: true },
         "keywords": kw,
         "from": [from.clone()],
-        "to": addrs(&o.to), "subject": o.subject,
+        "to": addrs(&o.to), "subject": if draft { o.subject.clone() } else { crate::classification::send_subject(&o.subject, o.classification) },
     });
     if !o.cc.trim().is_empty() { email["cc"] = json!(addrs(&o.cc)); }
     if !o.bcc.trim().is_empty() { email["bcc"] = json!(addrs(&o.bcc)); }
@@ -1937,7 +1952,18 @@ pub fn method_error(err: &Value) -> String {
     }
 }
 
+fn rejected_hold_limit(err: &Value) -> Option<u64> {
+    if err["type"] != "forbiddenMailFrom" { return None; }
+    let (_, limit) = err["description"].as_str()?.split_once("Requested hold time exceeds maximum of ")?;
+    limit.strip_suffix(" seconds.")?.parse().ok()
+}
+
+fn hold_limit_error(seconds: u64) -> String {
+    format!("The selected time is later than the server allows ({seconds} seconds ahead).")
+}
+
 pub fn set_error(err: &Value) -> String {
+    if let Some(limit) = rejected_hold_limit(err) { return hold_limit_error(limit); }
     let t = err["type"].as_str().unwrap_or("error");
     let d = err["description"].as_str().unwrap_or("");
     let props = err["properties"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();

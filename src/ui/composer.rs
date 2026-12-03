@@ -10,7 +10,7 @@
 //! U6b: To, Cc and Bcc are recipient chips with suggestions (`chips`, `recipients`: the committed
 //! list is a comma list, the field holds what is still typed), a find bar over the body (Ctrl+F)
 //! and a schedule arrow beside Send. The text area edits plain text. Inline images in
-//! reopened drafts use numbered markers and a preview strip, with their MIME parts kept
+//! reopened drafts use atomic image markers and a preview strip, with their MIME parts kept
 //! for the next save or send.
 
 use super::icons;
@@ -25,10 +25,11 @@ use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum SpellAction { Replace(String), Add, Ignore }
+pub enum SpellAction { Replace(String), Add, Ignore, Edit(mdshared_ui::textarea::MenuAction) }
 
 struct InlineImage {
     marker: String,
+    number: usize,
     block: crate::rte::model::Block,
     thumbnail: Option<crate::ui_types::Raster>,
 }
@@ -40,13 +41,19 @@ fn lift_body(mut doc: crate::rte::model::Doc) -> (String, Option<crate::rte::quo
     let mut number = 1;
     for block in &mut doc.blocks {
         if matches!(&block.kind, Kind::Image(i) if i.cid.is_some() && i.blob_id.is_some()) {
-            let marker = loop {
-                let marker = format!("[Inline image {number}]");
+            let (marker, ordinal) = loop {
+                // A single grapheme. Variation selectors give identical-looking symbols
+                // stable identities without exposing editable digits in the body.
+                let ordinal = number;
+                let mut marker = String::from("▧");
+                for digit in format!("{number:x}").chars() {
+                    marker.push(char::from_u32(0xfe00 + digit.to_digit(16).unwrap()).unwrap());
+                }
                 number += 1;
-                if !plain.contains(&marker) { break marker; }
+                if !plain.contains(&marker) { break (marker, ordinal); }
             };
             let original = std::mem::replace(block, Block::para(&marker));
-            images.push(InlineImage { marker, block: original, thumbnail: None });
+            images.push(InlineImage { marker, number: ordinal, block: original, thumbnail: None });
         }
     }
     let (text, quote) = crate::rte::quote::QuoteView::lift(&doc);
@@ -250,10 +257,7 @@ pub struct Composer {
     /// High contrast in the last frame (for what `draw_menus` draws).
     high_contrast: bool,
     parts: Vec<(Part, Rect)>,
-    spell_text: String,
-    spell_revision: u64,
-    spell_issues: Vec<std::ops::Range<usize>>,
-    spell_hits: Vec<(usize, Rect)>,
+    pub(super) spelling: super::composer_spell::Spelling,
     pub proofreading: bool,
     images: Vec<InlineImage>,
     image_page: usize,
@@ -347,10 +351,7 @@ impl Composer {
             dialog: None,
             high_contrast: false,
             parts: Vec::new(),
-            spell_text: String::new(),
-            spell_revision: 0,
-            spell_issues: Vec::new(),
-            spell_hits: Vec::new(),
+            spelling: super::composer_spell::Spelling::default(),
             proofreading: false,
             images,
             image_page: 0,
@@ -526,68 +527,71 @@ impl Composer {
         }
     }
 
-    fn update_spelling(&mut self) {
-        let revision = crate::rte::spell::revision();
-        let text = self.body.text();
-        if self.spell_revision == revision && self.spell_text == text { return; }
-        self.spell_revision = revision;
-        self.spell_text.clear();
-        self.spell_text.push_str(text);
-        self.spell_issues.clear();
-        let mut start = 0;
-        for paragraph in text.split('\n') {
-            self.spell_issues.extend(crate::rte::spell::misspelled(paragraph)
-                .into_iter().map(|(a, b)| start + a..start + b));
-            start += paragraph.len() + 1;
-        }
-    }
-
     pub fn spelling_at(&self, x: f32, y: f32) -> Option<(std::ops::Range<usize>, String)> {
         if !self.body_rect.contains(x, y) || self.body.preedit().is_some()
-            || self.spell_text != self.body.text() || self.spell_revision != crate::rte::spell::revision() {
-            return None;
-        }
-        let (i, _) = self.spell_hits.iter().find(|(_, r)| r.contains(x, y))?;
-        let range = self.spell_issues[*i].clone();
-        Some((range.clone(), self.spell_text[range].to_string()))
+            || self.spelling.checked.text.as_ref() != self.body.text() { return None; }
+        let range = self.spelling.at(x, y)?;
+        Some((range.clone(), self.body.text()[range].to_string()))
     }
 
     pub fn spelling_step(&mut self, forward: bool) {
-        self.update_spelling();
+        if self.spelling.checked.text.as_ref() != self.body.text() { return; }
         let selection = self.body.selection();
+        let issues = self.spelling.issues();
         let issue = if forward {
-            self.spell_issues.iter().find(|r| r.start >= selection.end).or(self.spell_issues.first())
+            issues.iter().find(|r| r.start >= selection.end).or(issues.first())
         } else {
-            self.spell_issues.iter().rfind(|r| r.end <= selection.start).or(self.spell_issues.last())
+            issues.iter().rfind(|r| r.end <= selection.start).or(issues.last())
         };
-        if let Some(range) = issue { self.body.select_range(range.clone()); }
+        if let Some(range) = issue {
+            self.body.select_range(range.clone());
+            self.spelling.invalidate();
+        }
     }
 
-    fn draw_spelling(&mut self, p: &mut Painter, area: Area, ink: Rgb) {
-        self.update_spelling();
-        self.spell_hits.clear();
-        if self.body.preedit().is_some() { return; }
-        let px = p.px();
-        let clip = p.clip(area.rect);
-        for (i, range) in self.spell_issues.iter().enumerate() {
-            for rect in self.body.range_rects(p.gfx, area, range.clone()) {
-                self.spell_hits.push((i, rect));
-                let bottom = super::caret::text_caret(rect, area.size, p.scale).bottom();
-                let left = rect.x.max(area.rect.x);
-                let columns = ((rect.right().min(area.rect.right()) - left) / px).max(0.0) as usize;
-                for col in 0..columns {
-                    let dy = (col % 4).abs_diff(2) as f32 * px;
-                    p.fill(Rect::new(left + col as f32 * px, bottom + dy, px, px), ink);
-                }
-            }
-        }
-        p.restore(clip);
+    /// At an image boundary, printable input starts its own paragraph. The text area's
+    /// grapheme navigation and undo handle the image token itself as one character.
+    pub fn insert_body_text(&mut self, text: &str) -> bool {
+        let edit = if self.body.has_selection() { None } else {
+            let at = self.body.caret().0;
+            self.images.iter().find_map(|image| {
+                if self.body.text()[..at].ends_with(&image.marker) && !text.starts_with('\n') {
+                    Some(format!("\n{text}"))
+                } else if self.body.text()[at..].starts_with(&image.marker) && !text.ends_with('\n') {
+                    Some(format!("{text}\n"))
+                } else { None }
+            })
+        };
+        self.body.insert(edit.as_deref().unwrap_or(text))
+    }
+
+    pub fn marker_text_input(&mut self, event: &mdshared_ui::host::Event) -> bool {
+        use mdshared_ui::host::Event;
+        if self.images.is_empty() || self.body.has_selection() { return false; }
+        let at = self.body.caret().0;
+        if !self.images.iter().any(|i| self.body.text()[..at].ends_with(&i.marker)
+            || self.body.text()[at..].starts_with(&i.marker)) { return false; }
+        let text = match event {
+            Event::Text(text) => Some(text.as_str()),
+            Event::Key(key) if mdshared_ui::keys::types_text(key.mods) => key.text.as_deref(),
+            _ => None,
+        };
+        let Some(text) = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) else { return false };
+        self.body.set_preedit(None);
+        self.insert_body_text(text)
     }
 
     /// The fields `compose` checks, saves and sends: plain text, the text area has no rich text,
     /// except a reply or forward with its original, which goes out as text and HTML (the original
     /// as it was, as a blockquote) unless "Plain text only" is on.
     pub fn form(&self) -> Fields {
+        let inline_images = self.visible_images().next().is_some();
+        let plain = if crate::settings::bool_pref("plainTextMode", false) {
+            !compose::reopened() || !(inline_images
+                || compose::quote_has_inline_images(self.quote.as_ref().map(|q| q.origin.html.as_str())))
+        } else {
+            !inline_images && self.quote.is_none()
+        };
         Fields {
             to: self.recip[0].clone(),
             cc: self.recip[1].clone(),
@@ -595,9 +599,7 @@ impl Composer {
             subject: self.input(Fld::Subject).to_string(),
             typed: [self.input(Fld::To).to_string(), self.input(Fld::Cc).to_string(), self.input(Fld::Bcc).to_string()],
             from_index: self.from_index as i32,
-            // "Plain text only" (the setting) sends text for everything, the quote as "> " lines
-            plain: self.visible_images().next().is_none()
-                && (self.quote.is_none() || crate::settings::bool_pref("plainTextMode", false)),
+            plain,
             from_custom: self.from_override.is_some(),
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
@@ -641,19 +643,44 @@ impl Composer {
     }
 
     fn visible_images(&self) -> impl Iterator<Item = &InlineImage> {
-        self.images.iter().filter(|image| self.body.text().lines().any(|line| line == image.marker))
+        self.images.iter().filter(|image| self.body.text().contains(&image.marker))
     }
 
     fn restore_inline_blocks(&self, doc: &mut crate::rte::model::Doc) {
-        use crate::rte::model::Kind;
-        if self.images.is_empty() { return; }
+        use crate::rte::model::{Block, Kind};
+        let markers = crate::rte::image_markers();
         let mut kept = std::collections::HashSet::new();
-        for block in &mut doc.blocks {
-            if block.kind != Kind::Para { continue; }
-            if let Some(image) = self.images.iter().find(|image| image.marker == block.text()) {
-                if kept.insert(image.marker.as_str()) { *block = image.block.clone(); }
+        let mut blocks = Vec::with_capacity(doc.blocks.len());
+        for mut block in std::mem::take(&mut doc.blocks) {
+            if let Kind::Quoted { html, text, .. } = &mut block.kind {
+                *html = crate::rte::strip_image_markers(html).into_owned();
+                *text = crate::rte::strip_image_markers(text).into_owned();
             }
+            if block.kind != Kind::Para {
+                blocks.push(block);
+                continue;
+            }
+            let text = block.text();
+            if !markers.is_match(&text) {
+                blocks.push(block);
+                continue;
+            }
+            let mut written = String::new();
+            let mut start = 0;
+            for token in markers.find_iter(&text) {
+                written.push_str(&text[start..token.start()]);
+                if let Some(image) = self.images.iter().find(|image| image.marker == token.as_str()) {
+                    if kept.insert(image.marker.as_str()) {
+                        if !written.is_empty() { blocks.push(Block::para(&std::mem::take(&mut written))); }
+                        blocks.push(image.block.clone());
+                    }
+                }
+                start = token.end();
+            }
+            written.push_str(&text[start..]);
+            if !written.is_empty() { blocks.push(Block::para(&written)); }
         }
+        doc.blocks = blocks;
     }
 
     pub fn inline_previews(&self) -> Vec<(String, String, String)> {
@@ -774,7 +801,7 @@ impl Composer {
     }
 
     pub fn any_menu_open(&self) -> bool {
-        self.body.menu_open() || self.fields.iter().any(|(_, i)| i.menu_open())
+        self.mention.is_some() || self.sugg.is_some() || self.body.menu_open() || self.fields.iter().any(|(_, i)| i.menu_open())
             || self.over.as_ref().is_some_and(|o| o.iter().any(|(_, i)| i.menu_open()))
             || self.find.as_ref().is_some_and(|f| f.1.menu_open())
     }
@@ -1724,8 +1751,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     // a reply's "•••" pill has a strip of its own under the text (the body never reaches into it)
     let proof_h = if c.proofreading && body_h >= 50.0 { 32.0 } else { 0.0 };
     if proof_h > 0.0 {
-        c.update_spelling();
-        let n = c.spell_issues.len();
+        let n = c.spelling.issues().len();
         let label = match n {
             0 if !crate::settings::bool_pref("spellCheck", true) => "Spelling underlines are off".into(),
             0 => "No spelling issues".into(),
@@ -1753,7 +1779,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     // v29-caret's text-height caret; the line it stands in places the suggestion
     let lined = super::caret::draw_area_lined(p, &mut c.body, body_area, &colors, focused, super::caret::on(look.caret_on && focused, inner));
     let caret = lined.map(|l| l.1);
-    c.draw_spelling(p, body_area, pal.danger);
+    c.spelling.draw(p, &mut c.body, body_area, pal.danger);
     // the suggested greeting or sign-off after the caret, in the placeholder's ink (a moved caret
     // or another edit has made it stale: it goes)
     // the body without the keyboard drops it too (it is not shown, and Tab is not its)
@@ -1813,8 +1839,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             } else {
                 p.icon(icons::IMAGE, 16.0, preview.cx(), preview.cy(), pal.muted);
             }
-            let label = image.marker.trim_matches(['[', ']']);
-            p.text(Face::Ui, m.text, preview.right() + 10.0, preview.cy(), label, pal.text, 140.0);
+            let label = format!("Inline image {}", image.number);
+            p.text(Face::Ui, m.text, preview.right() + 10.0, preview.cy(), &label, pal.text, 140.0);
         }
         if image_count > 1 {
             for (i, (part, glyph)) in [(Part::ImagePrev, icons::UP), (Part::ImageNext, icons::DOWN)].into_iter().enumerate() {
@@ -2087,22 +2113,59 @@ mod tests {
         let message = serde_json::json!({
             "id": "draft", "subject": "Picture", "htmlBody": [{"partId":"h", "type":"text/html"}],
             "bodyValues": {"h":{"value":"<p>First</p><img src=\"cid:test@example.test\"><p>Last</p>"}},
-            "attachments": [{"blobId":"image-blob", "type":"image/png", "cid":"test@example.test"}],
+            "attachments": [{"blobId":"image-blob", "type":"image/png", "cid":"test@example.test", "size":321}],
             "headers":[{"name":"Importance","value":" high "}]
         });
         assert!(compose::composer_draft(&message));
         assert_eq!(compose::draft_priority(&message), 1);
+        for rich in ["<p><strong>Bold</strong></p>", "<p><a href='https://example.test'>Link</a></p>",
+            "<p style='color:red'>Style</p>", "<ul><li>List</li></ul>", "<table><tr><td>Cell</td></tr></table>",
+            "<h1>Heading</h1>", "<blockquote><h2>Quote</h2></blockquote>"] {
+            let mut outside = message.clone();
+            outside["bodyValues"]["h"]["value"] = serde_json::json!(format!("{rich}<img src=\"cid:test@example.test\">"));
+            assert!(!compose::composer_draft(&outside), "{rich}");
+        }
         let (opening, _) = compose::start_draft(&message);
         let mut c = Composer::new("Draft", "", &opening);
-        assert!(c.body.text().contains("[Inline image 1]"));
+        assert!(c.body.text().contains('▧'));
         c.body.set_caret(0);
         assert!(c.body.insert("Edited\n"));
         c.body_dirty = true;
         c.sync_body();
         let sent = compose::outgoing(&c.form());
         assert_eq!(sent.inline[0].1.blob_id, "image-blob");
+        assert_eq!(sent.inline[0].1.size, 321);
         let html = sent.html.unwrap();
+
         assert!(html.contains("Edited") && html.contains("cid:test@example.test") && html.contains("Last"));
+
+        let marker = c.images[0].marker.clone();
+        let at = c.body.text().find(&marker).unwrap();
+        c.body.set_caret(at + marker.len());
+        assert!(c.insert_body_text("After"));
+        assert!(c.body.text().contains(&format!("{marker}\nAfter")));
+        c.body.set_caret(at + marker.len());
+        assert!(c.body.apply_menu(mdshared_ui::textarea::MenuAction::Undo));
+        assert!(c.body.text().contains(&marker));
+        c.body.set_caret(at + marker.len());
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let area = Area::new(Rect::new(0.0, 0.0, 400.0, 240.0), Face::Ui, 14.0, 1.0);
+        c.body.set_caret(at + 3);
+        assert!([at, at + marker.len()].contains(&c.body.caret().0));
+        c.body.set_caret(at + marker.len());
+        assert_eq!(c.body.key(&mut gfx, area, &mdshared_ui::keys::KeyName::Backspace, Default::default(), None), mdshared_ui::textarea::Outcome::Edited);
+        c.body_dirty = true;
+        c.sync_body();
+        assert!(compose::outgoing(&c.form()).inline.is_empty());
+        assert!(c.body.apply_menu(mdshared_ui::textarea::MenuAction::Undo));
+        assert!(c.body.text().contains(&marker));
+        assert!(c.body.insert(&format!("\n{marker}\n[Inline image 42]")));
+        c.body_dirty = true;
+        c.sync_body();
+        let saved = compose::outgoing(&c.form());
+        assert_eq!(saved.inline.len(), 1);
+        assert!(!saved.text.contains("Inline image") && !saved.text.contains(&marker));
+        assert!(!saved.html.unwrap().contains("Inline image"));
     }
 
     #[test]
