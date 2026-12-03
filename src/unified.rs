@@ -150,6 +150,14 @@ pub fn cached_client(user: &str) -> Option<Arc<Client>> {
     POOL.lock().unwrap().as_ref().and_then(|p| p.get(user).cloned())
 }
 
+/// Already-signed-in sessions for the assistant. This never connects a remembered login.
+pub(crate) fn connected_clients() -> Vec<(String, Arc<Client>)> {
+    let mut clients: Vec<_> = POOL.lock().unwrap().as_ref().into_iter().flatten()
+        .filter(|(_, c)| !c.is_rejected()).map(|(user, c)| (user.clone(), c.clone())).collect();
+    clients.sort_by(|a, b| a.0.cmp(&b.0));
+    clients
+}
+
 /// Client for a remembered user, connecting it (blocking) if needed.
 pub fn client(user: &str) -> Option<Arc<Client>> {
     if let Some(c) = cached_client(user) {

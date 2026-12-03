@@ -19,6 +19,10 @@ const LIST_KEYS: [&str; 12] = [
 impl Shell {
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
     pub(super) fn open_settings(&mut self) {
+        // A later chat uses the settings the user is about to edit, even if a
+        // navigation tool hid the dialog with a conversation still in memory.
+        self.ai.reset();
+        self.ai.open = false;
         let (store, account) = match &self.session {
             Session::Live { client, .. } => (!crate::automation::enabled(), settings::Account::from_client(Some(client))),
             Session::Demo { account } => (false, settings::Account {

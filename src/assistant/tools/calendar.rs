@@ -170,7 +170,7 @@ fn item(t: &Target, e: &Value, calendar: &Value, occurrence: Option<&recur::Occu
 fn in_calendar(e: &Value, c: &Value) -> bool { e["calendarIds"][str_arg(c, "id")] == true }
 
 fn items(t: &Target, ctx: &Ctx) -> Result<Vec<Value>, String> {
-    records::rows(t, ctx, "CalendarEvent/query", GET, json!({"timeZone": crate::agent::local_tz()}))
+    records::rows(t, ctx, "CalendarEvent/query", GET, json!({"timeZone": crate::platform::local_tz()}))
 }
 
 fn local_midnight(d: NaiveDate) -> NaiveDateTime { d.and_hms_opt(0, 0, 0).unwrap() }

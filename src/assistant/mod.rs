@@ -17,9 +17,10 @@
 //! * [`openai`]: the OpenAI-compatible Chat Completions client (3.3).
 //! * [`prompts`]: the system prompt, the "Now:" line, the quick actions and the writing help's
 //!   prompts (2.0, 2.3 to 2.6, 2.13 to 2.19).
-//! * [`tools`]: the tool registry, the runner and the mail tools (5.1 to 5.5).
+//! * [`tools`]: the 43 tools and their shared risk and approval runner (5).
+//! * [`claude`] and [`bridge`]: Claude Code and its token-authenticated stdio MCP bridge (3.5).
+//! * [`conversation`]: the frozen chat state and events consumed by the window.
 //!
-//! Not wired into the app yet (milestone M12 swaps it in for `ai.rs` / `agent.rs`).
 #![allow(dead_code)]
 
 pub mod agent;
@@ -29,6 +30,7 @@ pub mod claude;
 mod claude_process;
 pub mod config;
 pub mod context;
+pub mod conversation;
 pub mod error;
 pub mod history;
 pub(crate) mod http;

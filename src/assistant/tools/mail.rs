@@ -535,6 +535,15 @@ pub fn gone(r: MessageRef<'_>) -> String {
     format!("No message {} in account {}. Use search_mail or list_messages to find it again.", r.id, r.account)
 }
 
+pub(super) fn open_context(ctx: &Ctx, id: &MessageId) -> Result<String, String> {
+    let target = resolve(&*ctx.mail, id.message())?;
+    let raw = target.send(ctx, false, || target.client.email_body(&id.id))?;
+    let boxes = target.send(ctx, false, || target.client.mailboxes())?;
+    let path = raw["mailboxIds"].as_object().into_iter().flat_map(|m| m.keys())
+        .find_map(|key| context::mailbox_path(&boxes, key));
+    Ok(context::message_for_model(&raw, id.message(), path.as_deref()))
+}
+
 pub(super) fn target_of(mail: &dyn Mail, login: &str, account: &str) -> Result<Target, String> {
     let l = mail.logins().into_iter().find(|l| l.id == login && accounts_of(&l.client).iter().any(|a| a == account))
         .ok_or_else(|| LOGGED_OUT.to_string())?;

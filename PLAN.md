@@ -133,7 +133,9 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   - `test result: ok. 1268 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 15.32s`
   - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.75s`
 
-## v32-ai — M7 folder and compose tools
+## v32-ai — assistant logic
+
+### M7 — folder and compose tools
 
 - Folder actions resolve and pin the account and mailbox before approval. Deleting a folder
   always asks, includes the approved subfolders and protects system folders.
@@ -189,6 +191,26 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   One stale pre-M11 test discovered the installed CLI and sent its literal test prompts `s`
   and `p` without context or tools. It was replaced and unit-test discovery is now disabled.
   After that fix the full suite passed 1,988 unit tests and two integration tests, 11 ignored.
+
+### M12 — assistant in the current shell
+
+- The toolkit shell at the lane base had no chat surface or on_ai_reader callback. Its reader
+  menu and Ctrl+Shift+Y now open a small chat dialog using the existing controls. It streams
+  answers, uses the shared approval gate with Stop and Skip, and opens email drafts for review.
+  The full docked panel, writing help and provider setup screens are M13–M15.
+- The core owns conversation history, the frozen system prompt and the once-per-message context.
+  Account changes and Stop cancel pending approvals. The window uses only connected sessions,
+  and the open-message tool does not automatically mark the message as read. Showing folders
+  and opening a composer require the matching account to be active.
+- Removed the dead legacy reader prompts, agent loop and on-disk chat writer. Owner decisions
+  for review: omit the extra thread/vacation/filter/settings and remember tools, leave any
+  existing memory notes on disk without sending them, and keep new mdmail chat history in memory.
+  The existing show/hide preference stays in Settings.
+- Local Stalwart accepted and round-tripped a disposable folder, unsent draft, contact, group,
+  event and completed task in Alice's fixture. All six were removed. No live submission was made.
+- Final Windows tests passed 1,986 unit tests and two integration tests, with 11 ignored.
+  The release build emitted zero warnings. The chat and approval dialog passed all 12 light/dark
+  mockshot probes, including Close, Skip and Stop, while the demo stayed in the background.
 
 ## Slint removal
 

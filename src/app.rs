@@ -1,12 +1,12 @@
 //! The account session and the work that used to sit in the window's callbacks, without a window:
 //! signing in (form and single sign-on), restoring a remembered session, signing out, the push
-//! stream, new-mail notifications, the assistant's chat turns and the settings page rows.
+//! stream, new-mail notifications, and the settings page rows.
 //!
 //! Each operation returns what a view needs to show (a status line, rows, a client); the new UI
 //! (docs/UI-TOOLKIT-EVAL.md, U2-U4) calls these and draws the result. The session generation
 //! (`SESSION_GEN`) makes work started for one session drop its result once another sign-in or a
 //! sign-out has happened.
-use crate::{admin, agent, ai, bodycache, config_dir, folders, gsearch, jmap, livesync, mail, notices, notify, oauth, platform, reminders, restore, secrets, security, server_settings, settings, settings_sync, signout, trustbook, unified, Shared};
+use crate::{admin, ai, bodycache, folders, gsearch, jmap, livesync, mail, notices, notify, oauth, platform, reminders, restore, secrets, security, server_settings, settings, settings_sync, signout, trustbook, unified, Shared};
 use jmap::auth_rejected;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,8 +32,6 @@ pub static SIGN_OUT_ONLY: Mutex<Option<String>> = Mutex::new(None);
 /// The stored session a start-up restore could not use for lack of a network: "Try again" runs it again.
 static RESTORE_PENDING: Mutex<Option<Value>> = Mutex::new(None);
 
-/// The account name the assistant's chat file is kept under (empty while signed out).
-static CHAT_USER: Mutex<String> = Mutex::new(String::new());
 /// The user name as typed on the login form (the key of the account switcher's list).
 static LOGIN_USER: Mutex<String> = Mutex::new(String::new());
 
@@ -132,7 +130,6 @@ pub fn begin_session(st: &Shared, c: jmap::Client, server: &str, user: &str, rem
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     let _ = std::fs::write(&p, format!("{server}\n{user}\n"));
     if let Some(v) = remember.filter(|_| is_current(gen)) { remember_session(&c, v, server, &user, origin); }
-    *CHAT_USER.lock().unwrap() = c.username.clone();
     *LOGIN_USER.lock().unwrap() = user.clone();
     is_current(gen).then(|| Session { name: c.username.clone(), client: c, user, host: restore::server_host(server) })
 }
@@ -321,7 +318,6 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Op
     }
     crate::avatars::signed_out();
     // a chat answer still coming must not write the account's file again
-    CHAT_USER.lock().unwrap().clear();
     bodycache::with(|b| b.clear());
     crate::listcache::with(|l| l.clear());
     crate::smart_compose::forget_session();
@@ -504,129 +500,10 @@ pub fn check_new_mail(c: Arc<jmap::Client>) {
     });
 }
 
-// ---------------- the assistant's chat ----------------
-
-/// The quick prompts offered under the chat box.
-pub const QUICK: [&str; 6] = ["Catch me up", "Summarize this email", "Summarize this conversation", "To-dos and dates", "Reply ideas", "Triage my inbox"];
-
-/// The chips under the chat box: the quick prompts, then the user's saved prompts.
-pub fn prompt_chips(c: &ai::Config) -> Vec<String> {
-    let mut v: Vec<String> = QUICK.iter().map(|s| s.to_string()).collect();
-    v.extend(c.saved_prompts().into_iter().map(|(n, _)| n));
-    v
-}
-
-/// What is sent for a chat line: a saved prompt's text, a quick prompt's full wording (also as a
-/// `/command` prefix), else the line itself.
-pub fn expand_prompt(text: &str, c: &ai::Config, calendar: bool) -> String {
-    let key = text.trim_start_matches('/').trim();
-    let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-    if let Some((_, t)) = c.saved_prompts().into_iter().find(|(n, _)| norm(n) == norm(key)) { return t; }
-    let q = QUICK.iter().find(|n| norm(n) == norm(key) || (text.starts_with('/') && norm(n).starts_with(&norm(key)) && !key.is_empty()));
-    match q.copied() {
-        Some("Catch me up") => format!("Catch me up. Look at my unread inbox mail from the last 3 days{}. Then give me a short, prioritized briefing: what needs a reply or action first (with deadlines), what is FYI, and what can be ignored.",
-            if calendar { " and my calendar for the next 3 days" } else { "" }),
-        Some("Summarize this email") => "Summarize the email I have open in 3 to 5 bullet points.".into(),
-        Some("Summarize this conversation") => "Read the whole conversation of the email I have open and summarize it: who said what, decisions made, and open questions.".into(),
-        Some("To-dos and dates") => "List the action items, deadlines and dates in the email I have open.".into(),
-        Some("Reply ideas") => "Suggest three short, distinct replies to the email I have open, numbered 1 to 3.".into(),
-        Some("Triage my inbox") => "Look through my latest 50 inbox messages. Group them into: needs a reply, FYI, and newsletters or notifications. Then offer to archive the newsletters and notifications.".into(),
-        _ => text.to_string(),
-    }
-}
-
-/// One line of the chat as shown: `role` is user, assistant, tool or error.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ChatLine {
-    pub role: String,
-    pub text: String,
-}
-
-/// The chat as shown for a history: the user's lines, the assistant's answers and one line per
-/// tool it used.
-pub fn display_chat(h: &[agent::Msg]) -> Vec<ChatLine> {
-    let line = |role: &str, text: String| ChatLine { role: role.into(), text };
-    let mut v = vec![];
-    for m in h {
-        match m {
-            agent::Msg::User(t) => v.push(line("user", t.clone())),
-            agent::Msg::Assistant { text, calls } => {
-                if !text.trim().is_empty() { v.push(line("assistant", text.trim().to_string())); }
-                for c in calls { v.push(line("tool", format!("{} {}", agent::icon(&c.name), agent::label(&c.name, &c.args)))); }
-            }
-            agent::Msg::Results(_) => {}
-        }
-    }
-    v
-}
-
-/// The chat file's name for an account (signing out removes it).
+/// Legacy chat file name, retained for the sign-out cleanup.
 pub fn chat_file(user: &str) -> String {
     let safe: String = user.chars().map(|c| if c.is_alphanumeric() || c == '.' || c == '@' || c == '-' { c } else { '_' }).collect();
     if safe.is_empty() { "chat.json".to_string() } else { format!("chat-{safe}.json") }
-}
-
-/// The assistant's chat history is kept per account (chat-<account>.json).
-fn chat_path() -> std::path::PathBuf {
-    config_dir().join(chat_file(&CHAT_USER.lock().unwrap()))
-}
-
-/// The signed-in account's saved chat.
-pub fn load_chat() -> Vec<agent::Msg> {
-    std::fs::read_to_string(chat_path()).ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .map(|v| agent::from_json(&v)).unwrap_or_default()
-}
-
-/// "New chat": the saved chat goes.
-pub fn clear_chat() { let _ = std::fs::remove_file(chat_path()); }
-
-/// The history kept after a turn: at most the last 80 messages, never starting with an answer or
-/// tool results whose question was cut off.
-pub fn trim_history(mut h: Vec<agent::Msg>) -> Vec<agent::Msg> {
-    let keep = h.len().saturating_sub(80);
-    let mut h = h.split_off(keep);
-    while matches!(h.first(), Some(agent::Msg::Results(_)) | Some(agent::Msg::Assistant { .. })) { h.remove(0); }
-    h
-}
-
-/// What the assistant is told about the reader for a chat turn (UI thread): the open message
-/// (`open_mail`, its list id; empty: none) only when it is the signed-in account's own, neither
-/// a shared account's nor another login's unified row (the agent's tools act on this session's
-/// account), by its server id; and the reader's subject.
-pub fn chat_ctx(open_mail: &str, subject: &str) -> agent::Ctx {
-    chat_ctx_for(open_mail, subject, &crate::unified::active_user())
-}
-
-fn chat_ctx_for(open_mail: &str, subject: &str, active: &str) -> agent::Ctx {
-    agent::Ctx {
-        open_message: Some(open_mail).filter(|s| !s.is_empty())
-            .filter(|s| crate::mail::shared_account(s).is_none() && crate::mail::owner(s).is_none_or(|o| o == active))
-            .map(|s| crate::unified::real_id(s).to_string()),
-        open_subject: subject.to_string(),
-    }
-}
-
-/// One chat turn (blocking): `prompt` (already [`expand_prompt`]ed) is added to `history`, the
-/// agent runs with `host` (progress, confirmations, Stop), and the history is saved for the
-/// account unless the session changed meanwhile (the answer belongs to an account that is gone).
-/// Returns the answer to show, or the error.
-pub fn chat_turn(conf: &ai::Config, c: &jmap::Client, history: &Mutex<Vec<agent::Msg>>, prompt: String, ctx: &agent::Ctx, host: &dyn agent::Host) -> Result<String, String> {
-    let gen = session_gen();
-    history.lock().unwrap().push(agent::Msg::User(prompt));
-    let mut h = history.lock().unwrap().clone();
-    let res = agent::run(conf, c, &mut h, ctx, host);
-    if let Err(e) = &res {
-        // keep history consistent: drop a dangling tool-call turn
-        while matches!(h.last(), Some(agent::Msg::Assistant { calls, .. }) if !calls.is_empty()) { h.pop(); }
-        h.push(agent::Msg::Assistant { text: format!("(error: {e})"), calls: vec![] });
-    }
-    let h = trim_history(h);
-    if is_current(gen) {
-        let _ = std::fs::write(chat_path(), agent::to_json(&h).to_string());
-        *history.lock().unwrap() = h;
-    }
-    res.map(|t| if t.is_empty() { "Done.".into() } else { t })
 }
 
 // ---------------- settings ----------------
@@ -733,16 +610,6 @@ mod tests {
         assert_eq!(initials("--"), "?");
     }
 
-    #[test]
-    fn the_assistant_sees_only_the_own_accounts_open_message() {
-        let row = |u: &str, sh: Option<&str>| crate::unified::row_id(u, sh, "m1");
-        assert_eq!(chat_ctx_for("m1", "Hi", "me").open_message.as_deref(), Some("m1"));
-        assert_eq!(chat_ctx_for(&row("me", None), "Hi", "me").open_message.as_deref(), Some("m1"));
-        assert_eq!(chat_ctx_for(&row("other", None), "Hi", "me").open_message, None);
-        assert_eq!(chat_ctx_for(&row("me", Some("acc2")), "Hi", "me").open_message, None);
-        assert_eq!(chat_ctx_for("", "Hi", "me").open_message, None);
-        assert_eq!(chat_ctx_for("m1", "Hi", "me").open_subject, "Hi");
-    }
 
     #[test]
     fn an_ended_session_of_another_account_does_not_sign_out() {
@@ -752,14 +619,4 @@ mod tests {
         assert!(!KEEP_SAVED_SIGN_IN.load(Ordering::SeqCst));
     }
 
-    #[test]
-    fn history_never_starts_mid_turn() {
-        let mut h = vec![agent::Msg::User("q0".into())];
-        for i in 0..85 { h.push(agent::Msg::Assistant { text: format!("a{i}"), calls: vec![] }); }
-        h.push(agent::Msg::User("q1".into()));
-        h.push(agent::Msg::Assistant { text: "a".into(), calls: vec![] });
-        let t = trim_history(h);
-        assert!(matches!(t.first(), Some(agent::Msg::User(q)) if q == "q1"), "the cut-off answers go");
-        assert_eq!(t.len(), 2);
-    }
 }

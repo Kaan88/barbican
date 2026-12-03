@@ -26,8 +26,10 @@ fn redirect_policy(idempotent: bool) -> reqwest::redirect::Policy {
 /// A client for one request (no total timeout: the stream has its own idle limit). `idempotent`:
 /// the requests it sends have no body (a GET), so any same-origin redirect may be followed.
 pub(crate) fn client(idempotent: bool) -> Result<reqwest::Client, ProviderError> {
-    reqwest::Client::builder()
-        .redirect(redirect_policy(idempotent))
+    let builder = reqwest::Client::builder().redirect(redirect_policy(idempotent));
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder
         .build()
         .map_err(|e| ProviderError::new(format!("Could not start the request: {e}")))
 }
@@ -58,7 +60,18 @@ pub(crate) fn secret_header(value: &str) -> Result<reqwest::header::HeaderValue,
 
 /// Sends the request, giving up as soon as Stop is pressed.
 pub(crate) async fn send(req: reqwest::RequestBuilder, cancel: &Cancel) -> Result<reqwest::Response, ProviderError> {
-    until_cancelled(req.send(), cancel).await?.map_err(|e| ProviderError::from_reqwest(&e))
+    #[cfg(test)]
+    let request = {
+        let (client, request) = req.build_split();
+        let request = request.map_err(|e| ProviderError::from_reqwest(&e))?;
+        let local = request.url().host_str().and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
+        if !local { return Err(ProviderError::new("Provider tests require a loopback address.")); }
+        client.execute(request)
+    };
+    #[cfg(not(test))]
+    let request = req.send();
+    until_cancelled(request, cancel).await?.map_err(|e| ProviderError::from_reqwest(&e))
 }
 
 /// `response.statusText`: the server's own reason phrase when it sent one (hyper keeps only a

@@ -218,7 +218,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "calendar" => "Views, working days, invitations and tasks, and your calendars.",
         "contacts" => "The contact list, import and export, and your address books.",
         "files" => "How files show, and how messages saved as files are named.",
-        "ai" => "The assistant's service, instructions, prompts and memory.",
+        "ai" => "The assistant's service, instructions and prompts.",
         "backup" => "Settings sync, backup, fixing problems, updates and the version.",
         _ => "",
     }

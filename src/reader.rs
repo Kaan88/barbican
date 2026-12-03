@@ -1393,7 +1393,7 @@ mod tests {
         let bob = Arc::new(Client::connect(url, "bob@barbican.test", "bob-pw-1234", "").expect("bob signs in"));
         let tag = format!("v31cnt-{}", chrono::Utc::now().timestamp_millis());
         let subject = format!("Counter probe {tag}");
-        let tz = crate::agent::local_tz();
+        let tz = crate::platform::local_tz();
         let cal = crate::calendar::fetch_all(&alice).unwrap();
         let target = cal.cals.iter().find(|x| x["isDefault"] == true).or(cal.cals.first()).and_then(|x| x["id"].as_str()).unwrap().to_string();
         let acc = alice.account_for(crate::calendar::CAL);

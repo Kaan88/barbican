@@ -548,7 +548,7 @@ pub fn check_message(enabled: bool, subject: &str, text: &str, html: Option<&str
 // ---------------------------------------------------------------------------------------------
 
 /// The user's time zone (the system's), UTC when unknown.
-pub fn user_tz() -> Tz { crate::agent::local_tz().parse().unwrap_or(chrono_tz::UTC) }
+pub fn user_tz() -> Tz { crate::platform::local_tz().parse().unwrap_or(chrono_tz::UTC) }
 
 /// The first moment of `day` in `tz`: midnight, or, where the clocks go forward at midnight
 /// (America/Santiago, America/Havana...), the first time of the day that exists.

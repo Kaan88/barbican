@@ -545,7 +545,7 @@ pub fn shifted_end(prev_start: NaiveDateTime, prev_end: NaiveDateTime, new_start
 
 /// The time range on the local clock when the form's zone differs from the user's.
 pub fn your_time(s: NaiveDateTime, e: NaiveDateTime, all_day: bool, tz: &str) -> String {
-    let local = crate::agent::local_tz();
+    let local = crate::platform::local_tz();
     if all_day || tz.is_empty() || tz == local { return String::new(); }
     let (ls, le) = (recurrence::zone_to_local(s, Some(tz)), recurrence::zone_to_local(e, Some(tz)));
     let fmt = crate::cal_fmt::DateFmt::current();
@@ -663,7 +663,7 @@ pub fn quick_event(title: &str, start: NaiveDateTime, end: NaiveDateTime, all_da
     let mut ev = json!({"@type": "Event", "uid": calendar::new_uid(), "title": title.trim(), "start": fmt_local(start),
         "duration": if all_day { "P1D".to_string() } else { duration_string((end - start).num_seconds()) }, "showWithoutTime": all_day,
         "status": "confirmed", "freeBusyStatus": if all_day { "free" } else { "busy" }, "privacy": "public", "useDefaultAlerts": true});
-    if !all_day { ev["timeZone"] = json!(crate::agent::local_tz()); }
+    if !all_day { ev["timeZone"] = json!(crate::platform::local_tz()); }
     ev
 }
 

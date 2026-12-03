@@ -429,7 +429,7 @@ impl Shell {
     fn cal_open_new(&mut self, start: NaiveDateTime, end: NaiveDateTime, all_day: bool) -> Result<(), String> {
         if !self.cal.cals.iter().any(|c| cal_editor::writable(c, self.cal.subs.contains(&c["id"].as_str().unwrap_or("").to_string()))) { return Err("There is no calendar to add an event to.".into()); }
         let own: Vec<Value> = self.cal.cals.iter().filter(|c| !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
-        let mut ed = Editor::new_event(start, end, all_day, &own, self.cal_me(), crate::agent::local_tz(), None);
+        let mut ed = Editor::new_event(start, end, all_day, &own, self.cal_me(), crate::platform::local_tz(), None);
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
         self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
@@ -1363,7 +1363,7 @@ mod tests {
 
         // G-102: an edge drag's resize, saved as the editor saves
         let acc = alice.account_for(calendar::CAL);
-        let tz = crate::agent::local_tz();
+        let tz = crate::platform::local_tz();
         let id = cal_editor::create(&alice, &acc, json!({"@type": "Event", "uid": format!("{tag}resize"), "title": "Resize probe", "start": "2030-06-11T10:00:00", "duration": "PT1H",
             "timeZone": tz, "calendarIds": {calendar::server_ref(&alice, &target).1: true}}), false).expect("event");
         let l = calendar::fetch_all(&alice).unwrap();

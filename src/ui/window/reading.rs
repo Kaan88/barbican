@@ -46,6 +46,7 @@ pub enum Pick {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Compose(Kind),
+    Assistant,
     Mail(String),
     Move,
     CopyAccount,
@@ -962,6 +963,9 @@ impl Shell {
             items.push(Item::new(d(Cmd::Thread(true)), "E&xpand all").hint(";").sep());
             items.push(Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"));
         }
+        if !self.demo && !crate::ai::Config::load_local().hidden {
+            items.push(Item::new(d(Cmd::Assistant), "AI assistant").hint("Ctrl+Shift+Y").sep());
+        }
         let copies = self.copy_rows(&ids);
         let copy_row = items.len();
         if !copies.is_empty() {
@@ -1094,6 +1098,7 @@ impl Shell {
                 self.run_search(cx, true);
             }
             Cmd::Mail(a) => self.act(cx, ids, &a),
+            Cmd::Assistant => self.ai_toggle(cx),
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
             Cmd::CopyAccount => self.copy_account_menu(cx, ids),
             Cmd::CopyFolders(place) => self.copy_folder_menu(cx, ids, place),

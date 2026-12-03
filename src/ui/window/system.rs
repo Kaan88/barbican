@@ -68,6 +68,7 @@ impl Shell {
 
     /// The window's close button (and the system's close): to the tray, or quit.
     pub(super) fn close_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.ai.open { self.ai_toggle(cx); }
         self.save_layout(cx);
         let setting = self.desk.close_override.unwrap_or_else(|| desktop::Prefs::load().close_to_tray);
         if !desk::hides_on_close(setting, self.desk.available()) { return self.quit(cx); }

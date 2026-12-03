@@ -1,0 +1,37 @@
+# The M12 interim chat and its approval use the standard mdmail dialog.
+mock = "mail-assistant-approval"
+theme = "light"
+demo = "mockups"
+steps = [
+  "open 0", "sleep 0.5", "assistant open", "assistant state ?? \"open\":true",
+  "assistant send Create a tag for the project review.", "sleep 0.3", "assistant state ?? \"approval\":true",
+  "click 746 459", "sleep 0.3", "assistant state ?? \"busy\":false",
+  "assistant send Create a tag for the project review.", "sleep 0.3", "assistant state ?? \"approval\":true",
+  "click 405 459", "sleep 0.3", "assistant state ?? \"approval\":false",
+  "assistant send Create a tag for the project review.", "sleep 0.3", "assistant state ?? \"approval\":true"
+]
+
+[[probe]]
+id = "assistant.card"
+pkg = "M12"
+kind = "color"
+at = [650, 390]
+token = "--popup"
+tol = 4
+
+[[probe]]
+id = "assistant.footer"
+pkg = "M12"
+kind = "color"
+at = [653, 483]
+token = "--dialog-footer-fill"
+tol = 4
+
+[[probe]]
+id = "assistant.action"
+pkg = "M12"
+kind = "present"
+rect = [800, 431, 921, 484]
+token = "--accent"
+ctol = 4
+min = 1200

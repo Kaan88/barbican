@@ -1,0 +1,110 @@
+//! A conversation's frozen prompt and history. Shared by the interim and full assistant panels.
+use super::agent::{self, Sink};
+use super::config::{Provider, Settings};
+use super::context::{self, OpenMessage, SentContext};
+use super::history::Entry;
+use super::tools::{self, Ctx, Outcome};
+use super::{ProviderError, ToolCall};
+use std::sync::mpsc::Sender;
+
+pub struct Approval {
+    pub description: String,
+    pub details: Option<String>,
+    pub confirm_label: String,
+    pub danger: bool,
+    /// Informational Automatic-mode cards have no reply.
+    pub reply: Option<Sender<bool>>,
+}
+
+pub enum AnswerEvent {
+    Text(String),
+    TurnStart,
+    Step { call: ToolCall, result: Outcome },
+    Approval(Approval),
+    Error(String),
+    Done,
+}
+
+pub struct Conversation {
+    pub settings: Settings,
+    system: String,
+    sent: SentContext,
+    history: Vec<Entry>,
+}
+
+impl Conversation {
+    pub fn new(settings: Settings, identity: &str) -> Self {
+        let system = super::prompts::system_prompt(&settings, identity);
+        Self { settings, system, sent: SentContext::default(), history: vec![] }
+    }
+
+    pub fn send(&mut self, provider: &Provider, ctx: &Ctx, text: &str,
+        open: Option<OpenMessage<'_>>, selection: &str, mut emit: impl FnMut(AnswerEvent)) -> Result<(), ProviderError> {
+        let result = self.send_inner(provider, ctx, text, open, selection, &mut emit);
+        if let Err(e) = &result {
+            emit(AnswerEvent::Error(if e.is_aborted() { "Stopped.".into() }
+                else { super::friendly_error(e, provider.label, &provider.model, &provider.base_url) }));
+        }
+        emit(AnswerEvent::Done);
+        result
+    }
+
+    fn send_inner(&mut self, provider: &Provider, ctx: &Ctx, text: &str,
+        open: Option<OpenMessage<'_>>, selection: &str, emit: &mut dyn FnMut(AnswerEvent)) -> Result<(), ProviderError> {
+        if ctx.signal.is_cancelled() { return Err(ProviderError::aborted()); }
+        // Commit sentContext alongside the user history; a canceled context read
+        // cannot prevent a later turn from sending the actual message.
+        let mut sent = self.sent.clone();
+        let turn = context::build_user_turn(&mut sent, &super::prompts::now_line(), open, selection, text,
+            |message| tools::load_open_message(ctx, message)).map_err(|e| {
+                if ctx.signal.is_cancelled() { ProviderError::aborted() } else { ProviderError::new(e) }
+            })?;
+        if ctx.signal.is_cancelled() { return Err(ProviderError::aborted()); }
+        self.sent = sent;
+        self.history.push(Entry::User { text: turn });
+        struct Events<'a>(&'a mut dyn FnMut(AnswerEvent));
+        impl Sink for Events<'_> {
+            fn turn_start(&mut self) { (self.0)(AnswerEvent::TurnStart); }
+            fn text(&mut self, chunk: &str) { (self.0)(AnswerEvent::Text(chunk.into())); }
+            fn step(&mut self, call: &ToolCall, result: &Outcome) {
+                (self.0)(AnswerEvent::Step { call: call.clone(), result: result.clone() });
+            }
+        }
+        agent::run(provider, &self.system, &mut self.history, ctx, &mut Events(emit))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::{config::{Kind, Actions}, context::MessageRef, fake::{FakeServer, Reply}, tools::fake as jmap, Cancel};
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    #[test]
+    fn the_panel_conversation_keeps_prompt_and_sends_open_message_once() {
+        fn reply() -> Reply {
+            Reply::stream(200, vec![b"data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n".to_vec()])
+        }
+        let server = FakeServer::start(vec![reply(), reply()]);
+        let settings = Settings { actions: Actions::Off, ..Settings::default() };
+        let provider = Provider { id: "openai".into(), title: None, kind: Kind::OpenAi,
+            label: "Test".into(), model: "test-model".into(), base_url: format!("{}/v1", server.base) };
+        let store = jmap::store();
+        let ctx = Ctx::new(&settings, Arc::new(jmap::TestHost::new(false)), Arc::new(jmap::mail(&store, vec![])), Cancel::new());
+        let mut convo = Conversation::new(settings, "Reader");
+        let shown = OpenMessage { message: MessageRef { login: "l1", account: "a", id: "M1" }, subject: "Lunch" };
+        let mut seen = 0;
+        for question in ["Summarize", "And when is it?"] {
+            convo.send(&provider, &ctx, question, Some(shown), "", |event| {
+                if matches!(event, AnswerEvent::Done) { seen += 1; }
+            }).unwrap();
+        }
+        assert_eq!(seen, 2);
+        assert_eq!(store.calls("Email/get").len(), 1);
+        let data: Vec<Value> = server.requests().iter().map(|r| serde_json::from_str(&r.body).unwrap()).collect();
+        assert_eq!(data[0]["messages"][0]["content"], data[1]["messages"][0]["content"]);
+        let last = data[1]["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert!(last.contains("The open message is still") && !last.contains("lunch on Thursday?"));
+    }
+}

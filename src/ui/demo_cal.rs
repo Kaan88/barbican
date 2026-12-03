@@ -25,7 +25,7 @@ fn cal(id: &str, name: &str, color: &str, shown: bool, default: bool, sub: bool,
 /// The account's calendars and events, `today` being the day the data is built around.
 pub fn data(account: usize, today: NaiveDate) -> Option<Data> {
     if account == 2 { return None; }
-    let tz = crate::agent::local_tz();
+    let tz = crate::platform::local_tz();
     let shift = shift_for(today);
     let day = |m: u32, d: u32| NaiveDate::from_ymd_opt(2026, m, d).unwrap() + Duration::days(shift);
     let mut n = 0u32;

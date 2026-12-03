@@ -503,6 +503,18 @@ pub fn find(name: &str) -> Option<&'static Tool> {
     all().iter().find(|t| t.name == name)
 }
 
+/// Read the visible message for an explicit chat turn, using the same stop and login
+/// boundaries as the tools. Merely opening a message never calls this.
+pub fn load_open_message(ctx: &Ctx, m: crate::assistant::context::MessageRef<'_>) -> Result<String, String> {
+    let id = mail::MessageId { id: m.id.into(), login: m.login.into(), account: m.account.into() };
+    match wait_for_work(ctx, Some(3000), move |ctx| mail::open_context(ctx, &id))? {
+        Wait::Done(result, _) => result,
+        Wait::TimedOut { .. } => Err("The open message did not load within 3 seconds.".into()),
+        Wait::Stopped { .. } => Err(STOPPED.into()),
+        Wait::Died => Err("The open message could not be loaded.".into()),
+    }
+}
+
 /// `toolsFor(settings)`: the tool definitions the model is offered. The lookups need "look things
 /// up" or actions; the actions need actions.
 pub fn tools_for(s: &Settings) -> Vec<ToolDef> {

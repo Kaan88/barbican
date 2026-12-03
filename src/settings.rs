@@ -1109,17 +1109,14 @@ impl Settings {
                 out.push(row("section", "", "AI service", "Nothing goes to the AI service until you ask the assistant something."));
                 out.push(select("ai.provider", "Service", "", &["OpenAI-compatible (OpenAI, Ollama, LM Studio, vLLM)", "Anthropic"], cfg.provider));
                 out.push(text("text", "ai.base", "API address", "Ends in /v1.", &cfg.base));
-                out.push(text("password", "ai.key", "API key", &format!("Kept in {}. Ollama needs any non-empty key.", crate::platform::keystore_name()), &cfg.key));
+                out.push(text("password", "ai.key", "API key", &format!("Kept in {}. Leave it empty for services such as Ollama that accept requests without a key.", crate::platform::keystore_name()), &cfg.key));
                 out.push(text("text", "ai.model", "Model", "Leave empty to use the default model.", &cfg.model));
-                out.push(toggle("ai.visible", "Show the assistant next to messages", "The assistant panel and the quick actions above an open message.", !cfg.hidden));
-                out.push(select("ai.actions", "Actions", "Let the assistant archive, move and mark messages, add events and contacts, and open replies for you. Ask me first shows each action for your OK; Automatic does it right away. Sending always asks.", &["Off", "Ask me first", "Automatic"], cfg.actions));
+                out.push(toggle("ai.visible", "Show the AI assistant", "Open it from the message menu or with Ctrl+Shift+Y.", !cfg.hidden));
+                out.push(select("ai.actions", "Actions", "Ask me first shows each change for your approval. Automatic applies most changes right away. Sending and deleting always ask.", &["Off", "Ask me first", "Automatic"], cfg.actions));
                 out.push(row("section", "", "Standing instructions", "Added to every request, so the assistant knows how you like things done."));
                 out.push(text("textarea", "ai.instructions", "Your instructions", "For example: I am a teacher; keep my emails short and warm.", &cfg.instructions));
-                out.push(row("section", "", "Saved prompts", "One per line as  Name: what to ask.  They show as chips and as /name in the chat."));
+                out.push(row("section", "", "Saved prompts", "One per line as Name: what to ask. Enter /name in the assistant to use one."));
                 out.push(text("textarea", "ai.prompts", "Prompts", "", &cfg.prompts));
-                out.push(row("section", "", "Memory", "Short notes the assistant keeps about your preferences."));
-                out.push(toggle("ai.memory", "Remember notes", "", cfg.memory_on));
-                out.push(text("textarea", "ai.memoryText", "Remembered notes", "Edit or clear them.", &Config::memory()));
                 out.push(row("section", "", "Translation", ""));
                 out.push(text("text", "ai.lang", "Translate into", "", &cfg.lang));
             }
@@ -1301,8 +1298,6 @@ impl Settings {
             "ai.actions" => cfg.actions = value.as_i64().unwrap_or(1) as i32,
             "ai.instructions" => cfg.instructions = value.as_str().unwrap_or("").into(),
             "ai.prompts" => cfg.prompts = value.as_str().unwrap_or("").into(),
-            "ai.memory" => cfg.memory_on = value.as_bool().unwrap_or(true),
-            "ai.memoryText" => { Config::set_memory(value.as_str().unwrap_or("")); return; }
             "admin.key" => { crate::admin::set_key(value.as_str().unwrap_or("")); return; }
             "ai.lang" => cfg.lang = value.as_str().unwrap_or("").into(),
             "spam.showClean" => { Config::save_show_clean_spam(value.as_bool().unwrap_or(false)); return; }
@@ -1363,6 +1358,7 @@ impl Settings {
             }
         }
         cfg.save();
+        cfg.save_shared_assistant_setting(key);
     }
 
     /// Bulwark hoverActions (default delete, star, markRead, archive).
