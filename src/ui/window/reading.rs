@@ -297,9 +297,9 @@ impl Shell {
 
     /// After the frame: the view goes in its slot (shown, parked under a popup, or hidden).
     pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame) {
-        // parked after its popup closed (`web_before_draw`): the next frame brings the pages back
-        // once nothing fades over them any more
-        if self.rx.covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw(f.reader); }
+        // parked after its popup closed (`web_before_draw`): the next frame brings the pages (the
+        // reader's, the cards', the Files preview's) back once nothing fades over them any more
+        if self.rx.covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
         let shown = self.reader_shown() && self.view == RailItem::Mail;
         self.place_card_webs(cx, shown);

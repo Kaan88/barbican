@@ -6,10 +6,6 @@ use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
 use mdshared_ui::controls::button;
 use mdshared_ui::gfx::Wrap;
 
-/// The background WebView2's PDF viewer draws around and before the pages (measured in
-/// tools/flicker's captures of WebView2 on Windows 11: #333333).
-const PDF_VIEWER_BG: [u8; 3] = [0x33, 0x33, 0x33];
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control { Close, Previous, Next, Download, Details, Fit, ZoomIn, ZoomOut, Rotate, Image(usize) }
 
@@ -109,10 +105,10 @@ impl FilePreview {
                 self.text_draw_us = start.elapsed().as_micros();
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
-            Some(shown @ (Shown::Pdf(_) | Shown::Doc { .. })) if self.use_web => {
-                // until WebView2 draws: a PDF in its viewer's own grey, a page in white (a white
-                // placeholder before the viewer's grey and then the white page flashed, v32-flicker)
-                p.fill(body, if matches!(shown, Shown::Pdf(_)) { PDF_VIEWER_BG } else { [255, 255, 255] });
+            Some(Shown::Pdf(_) | Shown::Doc { .. }) if self.use_web => {
+                // white until WebView2 draws, for a PDF too: WebView2's first frame of a PDF is a
+                // light one, which a grey placeholder showed as a flash (v32-flicker captures)
+                p.fill(body, [255, 255, 255]);
                 if let Some(still) = self.still.as_ref().or(self.covered_still.as_ref()) { p.image(still.as_raw(), still.width(), still.height(), body, 0.0, 1.0); }
             }
             Some(Shown::Doc { body: html, head, .. }) => {
@@ -374,7 +370,8 @@ impl Shell {
     }
 
     fn files_preview_covered(&self) -> bool {
-        !self.status.is_empty() || self.files_can_undo() || self.popups().any()
+        // `rx.covered` also holds while a popup that closed still fades out (`web_before_draw`)
+        !self.status.is_empty() || self.files_can_undo() || self.popups().any() || self.rx.covered
     }
 
     pub(in crate::ui::window) fn files_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -393,6 +390,14 @@ impl Shell {
                 preview.covered_still = shot.and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)).map(Arc::new);
             }
         }
+    }
+
+    /// Whether the Files preview's page was live (WebView2's, shown) in the last frame and its
+    /// slot meets `r`: a fade from the last frame's pixels there would start from the placeholder
+    /// under the page, not from the page (v32-flicker).
+    pub(in crate::ui::window) fn live_files_page_meets(&self, r: Rect) -> bool {
+        self.view == RailItem::Files && self.files.preview_web_place == Place::Shown
+            && self.files.preview.as_ref().is_some_and(|p| p.slot.x < r.right() && r.x < p.slot.right() && p.slot.y < r.bottom() && r.y < p.slot.bottom())
     }
 
     pub(in crate::ui::window) fn files_place_preview(&mut self, cx: &mut Cx<'_, Msg>, bmp: &mdshared_text::Bitmap) {

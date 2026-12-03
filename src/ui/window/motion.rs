@@ -519,12 +519,13 @@ impl Shell {
         self.reader_shown() && self.view == RailItem::Mail && self.live_card_page_meets(r)
     }
 
-    /// Whether `r` meets the open message's page while it was live in the last frame (see
-    /// [`Self::over_card_page`]).
+    /// Whether `r` meets the open message's page, or the Files preview's, while it was live in
+    /// the last frame (see [`Self::over_card_page`]).
     fn over_live_page(&self, r: Rect) -> bool {
         self.reader.html && self.reader_shown() && self.view == RailItem::Mail
             && self.rx.place == Some(crate::ui::webview::Place::Shown)
             && self.reader.web_slot().is_some_and(|wr| meets(r, wr))
+            || self.live_files_page_meets(r)
     }
 
     /// A popup's fade (in or out) is running (`web_before_draw` keeps the pages parked under it).
