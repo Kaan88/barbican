@@ -2,7 +2,8 @@
 mock = "mail-command-palette"
 theme = "dark"
 demo = "mockups"
-steps = ["head off", "open 0", "sleep 1", "palette", "type go to cal", "sleep 0.6"]
+steps = ["head off", "settings open", "settings tab reading", "settings set disableThreading off",
+         "settings close", "open 0", "sleep 1", "palette", "type go to cal", "sleep 0.6"]
 
 # the card: 640 wide, centred, its top edge at 84
 [[probe]]

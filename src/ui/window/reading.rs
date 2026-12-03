@@ -131,6 +131,8 @@ pub struct Rx {
     pub web_focus: bool,
     /// The messages the open mail menu acts on.
     pub menu_for: Vec<String>,
+    pub menu_expand: bool,
+    pub open_auto_read: Vec<String>,
     pub pressed_row: Option<String>,
     pub reader_fixture: bool,
     pub place: Option<Place>,
@@ -353,7 +355,11 @@ impl Shell {
                 self.compose_draft(cx, &m);
                 return cx.request_redraw_all();
             }
-            Ok((m, thread, prepared)) => self.show_body(cx, id, m, thread, prepared, client, may_send_receipt),
+            Ok((m, thread, prepared)) => {
+                let (shown, _) = self.conv_visible(id, &thread);
+                self.rx.open_auto_read = mail::unread_open_ids(id, shown.iter().chain(std::iter::once(m.as_ref())));
+                self.show_body(cx, id, m, thread, prepared, client, may_send_receipt);
+            }
             Err(_) => self.reader_closed(),
         }
         self.mark_when_shown(cx, id, plan);
@@ -431,12 +437,14 @@ impl Shell {
     /// The conversation of `id` among the loaded rows (the demo; the server path fetches it).
     pub(super) fn listed_thread(&self, id: &str) -> Vec<Value> {
         let Some(t) = mail::email(id).and_then(|m| m["threadId"].as_str().map(String::from)) else { return Vec::new() };
-        let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str()).collect();
+        let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str())
+            .flat_map(|m| crate::thread_rows::members(&m).cloned().collect::<Vec<_>>()).collect();
         // the mockups' own six-message conversation (demo only)
         if demo::mockups() { v.extend(crate::ui::demo_mock::thread_extra(&t, self.demo_now)); }
         // the demo's replies sent into it, less what was deleted from a card
         v.extend(self.demo_out.thread.iter().filter(|m| m["threadId"] == t.as_str()).cloned());
-        v.retain(|m| !m["id"].as_str().is_some_and(|i| self.demo_out.gone.contains(i)));
+        let mut seen = HashSet::new();
+        v.retain(|m| m["id"].as_str().is_some_and(|i| !self.demo_out.gone.contains(i) && seen.insert(i.to_string())));
         v
     }
 
@@ -513,7 +521,7 @@ impl Shell {
                     crate::trustbook::trust_sender(done, c, from, on);
                 }
             }
-            ("spam", a) => { let a = a.to_string(); self.act(cx, vec![id.clone()], &a); }
+            ("spam", a) => { let a = a.to_string(); self.act(cx, vec![id.clone()], &a, false); }
             ("unsub", "start") => self.unsub_start(&id),
             ("unsub", "cancel") => step(Banner::Unsubscribe, Step::Idle),
             ("unsub", "dismiss") => crate::reader::hide_unsubscribe(),
@@ -554,7 +562,7 @@ impl Shell {
                     crate::invite::apply_proposal(c, &ev, sender.as_deref(), &mine, &zone).map(|_| ())
                 });
             }
-            ("phish", "confirm") => self.ask_phishing(cx, vec![id.clone()]),
+            ("phish", "confirm") => self.ask_phishing(cx, vec![id.clone()], false),
             ("phish", _) => step(Banner::Phishing, Step::Idle),
             ("source", "copy") => { self.status = if crate::platform::copy_text(&crate::reader::source_text()) { "Source copied.".into() } else { "Could not copy source.".into() }; }
             ("source", "save") => self.save_eml(cx),
@@ -676,33 +684,89 @@ impl Shell {
 
     /// Runs a mail action on `ids`: locally at once (list, counts, reader), then on the server.
     /// True once it was done locally (false: refused, the status says why, or asked first).
-    pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str) -> bool {
-        self.act_with_confirm(cx, ids, action, false)
+    pub(super) fn act(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, expand: bool) -> bool {
+        self.act_with_confirm(cx, ids, action, false, expand)
     }
 
-    pub(super) fn act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool) -> bool {
+    /// Resolve capped rows on a worker before freezing the action or its confirmation.
+    pub(super) fn with_complete_rows(&mut self, cx: &mut Cx<'_, Msg>, ids: &[String],
+        resume: impl FnOnce(&mut Shell, &mut Cx<'_, Msg>) + Send + 'static) -> bool {
+        let partial = mail::partial_conversations(ids);
+        if partial.is_empty() { return false; }
+        let generation = mail::list_generation();
+        let list_filter = mail::list_filter();
+        let mut jobs = Vec::new();
+        for row in partial {
+            let id = row["id"].as_str().unwrap_or("").to_string();
+            let Some(c) = self.row_client(&id) else {
+                self.status = "That conversation's account is no longer connected.".into();
+                cx.request_redraw_all();
+                return true;
+            };
+            let thread = row["threadId"].as_str().unwrap_or("").to_string();
+            let filter = row.get("__conversationFilter").cloned().unwrap_or_else(|| list_filter.clone());
+            jobs.push((id, thread, filter, c));
+        }
+        self.status = "Checking conversation members…".into();
+        cx.request_redraw_all();
+        std::thread::spawn(move || {
+            let result = jobs.into_iter().map(|(id, thread, filter, c)| {
+                let mut rows = c.complete_conversation(&filter, &thread)?;
+                let real = crate::unified::real_id(&id);
+                if !rows.iter().any(|row| row["id"] == real) {
+                    return Err("The conversation changed. Check the selection and try again.".to_string());
+                }
+                rows.retain(|row| row["id"] != real);
+                if let Some((login, shared, _)) = crate::unified::parse_row(&id) {
+                    let source = crate::unified::source_key(login, shared);
+                    for row in &mut rows {
+                        crate::unified::tag_row(row, login, shared, &source);
+                        if let Some(box_id) = crate::thread_rows::filter_mailbox(&filter) { row["__viewMailbox"] = json!(box_id); }
+                    }
+                }
+                Ok((id, rows))
+            }).collect::<Result<Vec<_>, String>>();
+            post::hop(move |sh, cx| {
+                if mail::list_generation() != generation { return; }
+                let error = match result {
+                    Ok(rows) => {
+                        if mail::complete_conversations(generation, rows) { return resume(sh, cx); }
+                        "The conversation changed. Check the selection and try again.".to_string()
+                    }
+                    Err(error) => error,
+                };
+                sh.status = error;
+                cx.request_redraw_all();
+            });
+        });
+        true
+    }
+
+    pub(super) fn act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool, expand: bool) -> bool {
         let folder = self.open.clone().unwrap_or_default();
-        self.act_in(cx, ids, action, &folder, confirmed)
+        self.act_in(cx, ids, action, &folder, confirmed, expand)
     }
 
     pub(super) fn shared_action_error(&self, ids: &[String], action: &str, folder: &str) -> Option<&'static str> {
+        self.resolved_shared_action_error(ids, &mail::resolve_toggle(ids, action), folder)
+    }
+
+    pub(super) fn resolved_shared_action_error(&self, ids: &[String], action: &str, folder: &str) -> Option<&'static str> {
         if !matches!(self.session, Session::Live { .. }) || !ids.iter().any(|id| crate::shared_mail::is_shared(id)) { return None; }
-        let target = super::reader_actions::move_target(action).map(|(_, folder)| folder);
+        let target = super::reader_actions::move_target(action).map(|(_, folder)| folder)
+            .or_else(|| action.strip_prefix("move:").map(str::to_owned));
         let groups = mail::role_groups(folder, ids);
-        let action = mail::resolve_toggle(ids, action);
         let trash_read = settings::str_pref("deleteAction", "trash") == "trash-and-read";
-        for (role, group) in actions::group_actions(groups, &action) {
+        for (role, group) in actions::group_actions(groups, action) {
             let permanent = action == "delete" && mail::delete_destroys(&role);
             for (_, source) in super::reader_actions::by_source(&group) {
                 if !crate::shared_mail::is_shared(&source[0]) { continue; }
                 let Ok(client) = self.write_client(&source) else { continue }; // write_plan reports disconnected logins
-                for id in &source {
-                    let m = mail::email(id).or_else(|| mail::conv_message(id));
-                    let opened = self.reader.guard.is_open(id).then(|| self.rx.msg.as_deref()).flatten();
-                    if let Err(error) = crate::shared_mail::check_message(&client, id, m.as_ref().or(opened),
-                        &action, permanent, !permanent && trash_read, target.as_deref())
-                    { return Some(error); }
-                }
+                let message = |id: &str| mail::email(id).or_else(|| mail::conv_message(id))
+                    .or_else(|| self.reader.guard.is_open(id).then(|| self.rx.msg.as_deref().cloned()).flatten());
+                if let Err(error) = crate::shared_mail::check_selection(&client, &source, message,
+                    action, permanent, !permanent && trash_read, target.as_deref())
+                { return Some(error); }
             }
         }
         None
@@ -724,9 +788,23 @@ impl Shell {
     /// [`Self::act`] from `folder`'s role: a conversation card's acts from `mail::CONV` (each
     /// message from its own mailbox, never from the folder the conversation was opened in).
     /// Returns true once the action was applied locally, rather than waiting for a confirmation.
-    pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool) -> bool {
+    pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool, expand: bool) -> bool {
         if ids.is_empty() { return false; }
-        if let Some(error) = self.shared_action_error(&ids, action, folder) {
+        let from_rows = expand && !confirmed;
+        if from_rows {
+            let (selection, command, view) = (ids.clone(), action.to_string(), folder.to_string());
+            if self.with_complete_rows(cx, &ids, move |sh, cx| {
+                sh.act_in(cx, selection, &command, &view, false, true);
+            }) {
+                return false;
+            }
+        }
+        let conversations = (from_rows && mail::all_conversation_rows(&ids)).then_some(ids.len());
+        let expanded = conversations.is_some() || (confirmed && expand);
+        let action = if from_rows { mail::resolve_row_toggle(&ids, action) }
+            else if confirmed { action.to_string() } else { mail::resolve_toggle(&ids, action) };
+        let ids = if from_rows { mail::action_ids(&ids) } else { ids };
+        if let Some(error) = self.resolved_shared_action_error(&ids, &action, folder) {
             self.status = error.into();
             cx.request_redraw_all();
             return false;
@@ -735,8 +813,8 @@ impl Shell {
         // account's write lane (`write_client`; a unified row's bare id is some other message in
         // any other account). A login that is not connected here, or a move to a folder of
         // another account: refused before anything changes, never sent.
-        let asked = action.to_string();
-        let action = match self.write_plan(&ids, action) {
+        let asked = action.clone();
+        let action = match self.write_plan(&ids, &action) {
             Ok(a) => a,
             Err(why) => {
                 self.status = why;
@@ -757,14 +835,12 @@ impl Shell {
             .flat_map(|(_, ids)| ids.iter().cloned()).collect();
         if !confirmed && (!permanent.is_empty() || mail::ordinary_action_asks(action, ids.len())) {
             // the action as asked: the answer comes back through here and is checked again
-            self.ask_open(super::folder_menu::Ask::Mail { ids, action: asked, generation: mail::list_generation(), card: folder == mail::CONV, permanent });
+            self.ask_open(super::folder_menu::Ask::Mail { ids, action: asked, generation: mail::list_generation(), card: folder == mail::CONV, permanent, conversations });
             cx.request_redraw_all();
             return false;
         }
         if groups.len() > 1 {
             // star / read flip once, from the whole selection, for every group alike
-            let resolved = mail::resolve_toggle(&ids, action);
-            let action = resolved.as_str();
             // one question for the whole selection, then every group unasked; the next message
             // to open is worked out from the whole selection
             let groups = actions::group_actions(groups, action);
@@ -775,13 +851,15 @@ impl Shell {
             let mut planned: Vec<(actions::Planned, Vec<String>)> = Vec::new();
             let mut undo: Option<crate::undo::MailUndo> = None;
             for (_, g) in groups {
-                let mut p = actions::run_resolved(&g, action, &folder, &open, &ids);
+                let mut p = actions::run_resolved_rows(&g, action, &folder, &open, &ids, expanded);
+                if expanded && !self.demo { if let Some(u) = p.undo.as_mut() { u.pending = g.clone(); } }
                 if let Some(u) = p.undo.take() { match undo.as_mut() { Some(all) => all.merge(u), None => undo = Some(u) } }
                 planned.push((p, g));
             }
             if let Some(u) = undo.as_mut() {
                 let keep = u.ids();
-                u.rows = before.into_iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| keep.iter().any(|k| k == i))).collect();
+                let selected: HashSet<_> = keep.iter().map(String::as_str).collect();
+                u.rows = before.into_iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| selected.contains(i))).collect();
                 u.generation = generation;
                 // the toast counts the whole selection, not the first group
                 u.text = actions::undo_text(&u.action, &keep, keep.len());
@@ -792,7 +870,8 @@ impl Shell {
             cx.request_redraw_all();
             return true;
         }
-        let mut p = actions::run_confirmed(&ids, action, &folder, &open, &ids);
+        let mut p = actions::run_resolved_rows(&ids, action, &folder, &open, &ids, expanded);
+        if expanded && !self.demo { if let Some(u) = p.undo.as_mut() { u.pending = ids.clone(); } }
         self.status.clear();
         let seq = self.record_undo(p.undo.take());
         self.applied(cx, p, &ids, &open, seq);
@@ -818,11 +897,32 @@ impl Shell {
         // change was made), in that account's lane after its earlier writes: quick toggles reach
         // the server as they were made, and a mark-read on opening goes first
         let (c, deltas, revert, group) = (session.clone(), p.deltas.clone(), p.revert.clone(), ids.to_vec());
+        let count_changes = p.count_changes;
         let queued = super::reader_actions::queue_mail(crate::writeq::global(), &session, &user, ids, p.plan, super::reader_actions::pool_login, move |plan, res| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 match res {
-                    Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
+                    Ok(()) => {
+                        if let Some(seq) = seq { sh.undo_stack.completed(seq, &group, &plan.restore_patches); }
+                        if plan.failures.is_empty() {
+                            mail::settle(&revert, true);
+                            sh.writes_ok();
+                            sh.reload_folders();
+                            sh.sync_list();
+                        } else {
+                            let failures: HashSet<_> = plan.failures.iter().map(|(id, _)| id.as_str()).collect();
+                            let failed: Vec<_> = group.iter().filter(|id| failures.contains(crate::unified::real_id(id))).cloned().collect();
+                            let changes: Vec<_> = count_changes.iter().filter(|(id, _)| failures.contains(crate::unified::real_id(id))).flat_map(|(_, changes)| changes.iter().cloned()).collect();
+                            if let Some(seq) = seq { sh.undo_failed_group(seq, &failed, &changes); }
+                            actions::undo_counts(&changes);
+                            mail::settle_partial(&revert, &failed);
+                            sh.rows_put_back();
+                            sh.reload_folders();
+                            sh.reload_list();
+                            let reasons = plan.failures.iter().take(3).map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n");
+                            sh.status = format!("{} of {} messages could not be changed. {reasons}", failed.len(), group.len());
+                        }
+                    }
                     Err(e) => {
                         if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
                         sh.write_failed(cx, &deltas, &revert, &e);
@@ -904,7 +1004,7 @@ impl Shell {
             Tool::More => { let r = self.reader.tool_rect(Tool::More).unwrap_or_default(); self.more_menu(cx, (r.right(), r.bottom())); }
             t => match actions::tool_action(t, flagged, unread, junk) {
                 Some(Do::Compose(k)) => self.compose(cx, k, false),
-                Some(Do::Mail(a)) => { let ids = self.targets(false); self.act(cx, ids, &a); }
+                Some(Do::Mail(a)) => { let ids = self.targets(false); self.act(cx, ids, &a, false); }
                 None => {}
             },
         }
@@ -938,7 +1038,7 @@ impl Shell {
         }
         match actions::key_do(&text) {
             Some(Do::Compose(k)) => self.compose(cx, k, from_list),
-            Some(Do::Mail(a)) => { let ids = self.targets(from_list); self.act(cx, ids, &a); }
+            Some(Do::Mail(a)) => { let ids = self.targets(from_list); self.act(cx, ids, &a, from_list); }
             None => return false,
         }
         true
@@ -969,6 +1069,7 @@ impl Shell {
         let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(width);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
+        self.rx.menu_expand = false;
         self.menu = Some(m.into());
         cx.request_redraw_all();
     }
@@ -978,6 +1079,7 @@ impl Shell {
         let ids = self.targets(from_list);
         let Some(nodes) = self.message_menu_items(&ids, from_list) else { return };
         self.rx.menu_for = ids;
+        self.rx.menu_expand = from_list;
         self.menu = Some(WinMenu::tree(nodes, at, 240.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
@@ -987,8 +1089,8 @@ impl Shell {
     pub(super) fn message_menu_items(&self, ids: &[String], from_list: bool) -> Option<Vec<MarkedNode<Pick>>> {
         // the menu's own message: the list's copy, or the open message only when it is that one
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref())?;
-        let flagged = first["keywords"]["$flagged"].as_bool() == Some(true);
-        let unread = first["keywords"]["$seen"].as_bool() != Some(true);
+        let flagged = if from_list { crate::thread_rows::any_keyword(&first, "$flagged") } else { first["keywords"]["$flagged"] == true };
+        let unread = if from_list { crate::thread_rows::unread(&first) } else { first["keywords"]["$seen"] != true };
         let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), ids) == "junk";
         let one = ids.len() == 1;
         let d = |c: Cmd| Pick::Do(c);
@@ -1008,7 +1110,8 @@ impl Shell {
         items.push(Item::new(d(Cmd::Mail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).hint("S").enabled(enabled("star")).into());
         // Pin is a mark like the others: offered wherever the row's own account can be written
         if one && self.can_write_row(&ids[0]) {
-            let (key, label) = if first["keywords"]["$pinned"] == true { ("unpin", "Unpin") } else { ("pin", "Pin") };
+            let pinned = if from_list { crate::thread_rows::any_keyword(&first, "$pinned") } else { first["keywords"]["$pinned"] == true };
+            let (key, label) = if pinned { ("unpin", "Unpin") } else { ("pin", "Pin") };
             items.push(Item::new(d(Cmd::Mail(key.into())), label).icon(mdshared_ui::glyph::PIN).enabled(enabled(key)).into());
         }
         items.push(Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).enabled(enabled("move")).sep().into());
@@ -1031,7 +1134,7 @@ impl Shell {
         if !copies.is_empty() {
             items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
         }
-        let tags = if enabled("tag") { self.tag_rows(ids) } else { vec![] };
+        let tags = if enabled("tag") { self.tag_rows(ids, from_list) } else { vec![] };
         Some(items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == tag_row { tags.iter().cloned().map(MarkedNode::new).collect() }
                 else if i == copy_row { copies.clone() } else { vec![] };
@@ -1093,7 +1196,7 @@ impl Shell {
             items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep());
         }
         // Tag opens the tags beside it (a cascade under the button, at its right edge)
-        let tags = if enabled("tag") { self.tag_rows(&ids) } else { vec![] };
+        let tags = if enabled("tag") { self.tag_rows(&ids, false) } else { vec![] };
         let nodes: Vec<MarkedNode<Pick>> = items.into_iter().enumerate().map(|(i, it)| {
             let kids: Vec<MarkedNode<Pick>> = if i == 1 { tags.iter().cloned().map(MarkedNode::new).collect() }
                 else if i == copy_row { copies.clone() } else { vec![] };
@@ -1102,6 +1205,7 @@ impl Shell {
         }).collect();
         // the menu hangs from the button, kept on screen (right-aligned at the window's edge)
         self.rx.menu_for = ids;
+        self.rx.menu_expand = false;
         let anchor = self.reader.tool_rect(Tool::More).unwrap_or(Rect::new(at.0 - 1.0, at.1 - 1.0, 1.0, 1.0));
         self.menu = Some(WinMenu::tree_right(nodes, anchor, 220.0, cx.high_contrast()));
         cx.request_redraw_all();
@@ -1134,7 +1238,7 @@ impl Shell {
             self.status = error.into();
             return cx.request_redraw_all();
         }
-        let items = self.tag_rows(&ids);
+        let items = self.tag_rows(&ids, from_list);
         if items.len() <= 2 { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
         // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
         let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
@@ -1142,6 +1246,7 @@ impl Shell {
             .with_filter("Tag as…").with_filter_undo();
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
+        self.rx.menu_expand = from_list;
         self.menu = Some(m.into());
         cx.request_redraw_all();
     }
@@ -1149,11 +1254,11 @@ impl Shell {
     /// The tag flyout's rows: a tick row and colour dot per tag, checked where the first
     /// message has the tag. A tick keeps the menu open. Then Create tag and Manage
     /// tags. The tag button's menu and the message menu's Tag submenu alike.
-    pub(super) fn tag_rows(&self, ids: &[String]) -> Vec<MarkedItem<Pick>> {
+    pub(super) fn tag_rows(&self, ids: &[String], from_list: bool) -> Vec<MarkedItem<Pick>> {
         // the list's copy, or the open message when it is that one (not in the list's copy)
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref());
         let mut items: Vec<MarkedItem<Pick>> = crate::tags::defs().into_iter().map(|t| {
-            let on = first.as_ref().is_some_and(|m| m["keywords"][format!("$label:{}", t.id).as_str()].as_bool() == Some(true));
+            let on = menu_has_tag(first.as_ref(), &t.id, from_list);
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
             Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
         }).collect();
@@ -1172,7 +1277,7 @@ impl Shell {
         }
         if let (Pick::Do(Cmd::Mail(act)), Some(on)) = (&a, ticked) {
             if let Some((_, tag)) = act.split_once(':') {
-                self.act(cx, ids.clone(), &format!("{}:{tag}", if on { "tag" } else { "untag" }));
+                self.act(cx, ids.clone(), &format!("{}:{tag}", if on { "tag" } else { "untag" }), self.rx.menu_expand);
             }
         }
         self.rx.menu_for = ids;
@@ -1186,16 +1291,18 @@ impl Shell {
     pub(super) fn sync_tag_rows(&mut self) {
         let first = menu_message(&self.rx.menu_for, |i| mail::email(i), self.rx.msg.as_deref());
         let Some(m) = self.menu.as_mut() else { return };
-        m.each_level(|lv| tick_tag_rows(lv, &|tag: &str| has_tag(first.as_ref(), tag)));
+        let from_list = self.rx.menu_expand;
+        m.each_level(|lv| tick_tag_rows(lv, &|tag: &str| menu_has_tag(first.as_ref(), tag, from_list)));
     }
 
     /// A mail command chosen from a menu.
     pub(super) fn mail_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: Cmd) {
         let ids = std::mem::take(&mut self.rx.menu_for);
+        let expand = self.rx.menu_expand;
         // the messages the menu was opened for, as far as they are still here (the open message
         // counts): a row that went while the menu was up is not replaced by the selection
         let open = self.rx.msg.as_ref().and_then(|m| m["id"].as_str().map(String::from));
-        let live = still_here(&ids, |i| mail::email(i).is_some() || open.as_deref() == Some(i));
+        let live = still_here(&ids, |i| mail::has_email(i) || open.as_deref() == Some(i));
         let reader_id = ids.first().map(String::as_str).unwrap_or_default();
         match c {
             Cmd::Compose(k) => match live {
@@ -1206,17 +1313,17 @@ impl Shell {
                 self.search.field_mut().set_text(&format!("from:{}", &a["find-from:".len()..]));
                 self.run_search(cx, true);
             }
-            Cmd::Mail(a) => { self.act(cx, ids, &a); }
+            Cmd::Mail(a) => { if let Some(ids) = live { self.act(cx, ids, &a, expand); } }
             Cmd::Assistant => self.ai_toggle(cx),
-            Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids); }
+            Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids, expand); }
             Cmd::CopyAccount | Cmd::CopyFolders(_) => {}
-            Cmd::CopyTo(dest) => self.copy_messages(cx, ids, dest),
+            Cmd::CopyTo(dest) => self.ask_copy_messages(cx, ids, dest, expand),
             Cmd::ManageTags => {
                 self.open_settings();
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
             }
-            Cmd::Tag => { if let Some(l) = live { let p = self.pointer; let fl = self.reader.guard.current() != l.first().map(String::as_str); self.tag_menu_ids(cx, l, fl, p); } }
-            Cmd::Phish => self.ask_phishing(cx, ids),
+            Cmd::Tag => { if let Some(l) = live { let p = self.pointer; self.tag_menu_ids(cx, l, expand, p); } }
+            Cmd::Phish => self.ask_phishing(cx, ids, expand),
             Cmd::Source if self.reader.guard.is_open(reader_id) && self.close_reader_source(cx) => {}
             Cmd::Source => self.reader_source(cx, reader_id),
             Cmd::ForwardAttachment => self.forward_attachment(cx, reader_id),
@@ -1247,10 +1354,10 @@ impl Shell {
 
     pub(super) fn open_picker(&mut self, cx: &mut Cx<'_, Msg>, from_list: bool) {
         let ids = self.targets(from_list);
-        self.open_picker_for(cx, ids);
+        self.open_picker_for(cx, ids, from_list);
     }
 
-    pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
+    pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
         if ids.is_empty() { return; }
         if let Some(error) = self.shared_action_error(&ids, "move", self.open.as_deref().unwrap_or(mail::CONV)) {
             self.status = error.into();
@@ -1269,7 +1376,7 @@ impl Shell {
                 .map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))).collect(), self.open.clone().unwrap_or_default())
         } else {
             if let Err(why) = self.write_client(&ids) { self.status = why; return cx.request_redraw_all(); }
-            let Some(list) = crate::unified::row_boxes(&ids[0]) else { return self.picker_after_folders(cx, ids) };
+            let Some(list) = crate::unified::row_boxes(&ids[0]) else { return self.picker_after_folders(cx, ids, expand) };
             let shared = crate::shared_mail::is_shared(&ids[0]);
             let rows = mail::source_folder_rows(&list).into_iter()
                 .filter(|(id, ..)| !shared || list.iter().any(|b| b["id"] == id.as_str() && crate::shared_mail::may_add(b)))
@@ -1282,13 +1389,14 @@ impl Shell {
         self.fm.moving_folder = None;
         let mut p = Picker::new(&rows, &current, ids);
         p.source = source;
+        p.expand = expand;
         self.rx.picker = Some(p);
         cx.request_redraw_all();
     }
 
     /// Another account's folders were not read in this run: they are read through the rows' own
     /// client, then the picker opens with them.
-    fn picker_after_folders(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
+    fn picker_after_folders(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
         let (Ok(c), Some(key), Session::Live { client, .. }) = (self.write_client(&ids), crate::unified::row_source_key(&ids[0]), &self.session) else { return };
         let session = client.clone();
         self.status = "Reading that account's folders\u{2026}".into();
@@ -1298,7 +1406,7 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&session) { return; }
                 match res {
-                    Ok(list) => { crate::unified::remember_boxes(&key, list); sh.status.clear(); sh.open_picker_for(cx, ids); }
+                    Ok(list) => { crate::unified::remember_boxes(&key, list); sh.status.clear(); sh.open_picker_for(cx, ids, expand); }
                     Err(e) => { sh.status = format!("Could not read that account's folders: {e}"); cx.request_redraw_all(); }
                 }
             });
@@ -1316,7 +1424,7 @@ impl Shell {
             return cx.request_redraw_all();
         }
         // a folder of the account the picker was built for (`act_in` checks it is the rows')
-        if let Some(to) = p.chosen().cloned() { let a = super::reader_actions::move_in(&p.source, &to); self.act(cx, p.ids, &a); }
+        if let Some(to) = p.chosen().cloned() { let a = super::reader_actions::move_in(&p.source, &to); self.act(cx, p.ids, &a, p.expand); }
         cx.request_redraw_all();
     }
 
@@ -1784,7 +1892,7 @@ impl Shell {
                     sh.status = format!("Saved {}", shown);
                     if let Some(a) = crate::dlnames::post_export().filter(|_| same) {
                         sh.rx.last.push_str(&format!(" then {a}"));
-                        sh.act(cx, vec![id], a);
+                        sh.act(cx, vec![id], a, false);
                     }
                 }
                 Err(e) => { sh.rx.last = format!("save failed: {e}"); sh.status = format!("The message could not be saved as a file: {e}"); }
@@ -1947,12 +2055,12 @@ impl Shell {
                 cx.request_redraw_all();
                 "ok".into()
             }
-            "act" => {
+            "act" | "act-row" => {
                 let action = args.next().unwrap_or("");
                 let ids: Vec<String> = args.map(String::from).collect();
-                let ids = if ids.is_empty() { self.targets(false) } else { ids };
+                let ids = if ids.is_empty() { self.targets(cmd == "act-row") } else { ids };
                 if action.is_empty() || ids.is_empty() { return Some("usage: act ACTION [ID..] (the open message by default)".into()); }
-                self.act(cx, ids, action);
+                self.act(cx, ids, action, cmd == "act-row");
                 format!("ok {}", self.rx.last)
             }
             "tool" | "reader-tool" if matches!(rest, "reply" | "reply-all") => {
@@ -2028,14 +2136,14 @@ impl Shell {
                     Some((_, _, raw)) => super::reader_actions::move_in(&super::reader_actions::write_source(to), raw),
                     None => format!("move:{to}"),
                 };
-                self.act(cx, ids, &action);
+                self.act(cx, ids, &action, false);
                 format!("ok {}", self.rx.last)
             }
             "tag" => {
                 let id = rest.trim();
                 let ids = self.targets(false);
                 let on = ids.first().and_then(|i| mail::email(i)).is_some_and(|m| m["keywords"][format!("$label:{id}").as_str()].as_bool() == Some(true));
-                self.act(cx, ids, &format!("{}:{id}", if on { "untag" } else { "tag" }));
+                self.act(cx, ids, &format!("{}:{id}", if on { "untag" } else { "tag" }), false);
                 format!("ok {}", self.rx.last)
             }
             "tag-menu" => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.tag_menu(cx, false, (r.x, r.bottom())); "ok".into() }
@@ -2122,6 +2230,14 @@ fn tag_of(id: &Pick) -> Option<String> {
 
 /// Whether the message `m` has tag `tag` (its `$label:` keyword).
 fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| m["keywords"][format!("$label:{tag}").as_str()].as_bool() == Some(true)) }
+
+fn menu_has_tag(message: Option<&Value>, tag: &str, from_list: bool) -> bool {
+    if from_list {
+        message.is_some_and(|m| crate::thread_rows::any_keyword(m, &format!("$label:{tag}")))
+    } else {
+        has_tag(message, tag)
+    }
+}
 
 /// Brings the tag rows of `lv` to what the messages have (`has(tag)`): the tick, and the id the
 /// next press runs.

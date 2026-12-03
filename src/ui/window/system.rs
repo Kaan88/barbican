@@ -858,7 +858,7 @@ impl Shell {
         let n: usize = words.peek().and_then(|w| w.parse().ok()).unwrap_or(1);
         let dnd = rest.split_whitespace().any(|w| w == "dnd");
         let inbox = demo::inbox(account);
-        let batch: Vec<notify::NewMail> = demo::page(account, &inbox, 0, 60, self.demo_now).emails.iter()
+        let batch: Vec<notify::NewMail> = demo::page(account, &inbox, 0, 60, self.demo_now, false).emails.iter()
             .filter(|m| m["keywords"]["$seen"] != true).take(n.clamp(1, 10))
             .map(|m| notify::NewMail { id: m["id"].as_str().unwrap_or("").into(), mailbox: inbox.clone(), sender: mail::sender(m),
                 subject: m["subject"].as_str().unwrap_or("").into(), preview: m["preview"].as_str().unwrap_or("").into() })

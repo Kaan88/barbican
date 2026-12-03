@@ -76,6 +76,7 @@ fn the_date_region_orders_dates() {
 
 #[test]
 fn a_changed_date_region_persists_and_applies() {
+    let _prefs = settings::CacheScope::new();
     let mut s = Settings::with_prefs(Map::new());
     let mut cfg = crate::ai::Config::default();
     s.set("dateLocale", json!("en-US"), &mut cfg);

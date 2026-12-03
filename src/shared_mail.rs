@@ -136,16 +136,20 @@ fn message_rights(
     Ok(())
 }
 
-pub fn check_message(c: &Client, row: &str, m: Option<&Value>, action: &str, permanent: bool, read_after: bool, target: Option<&str>)
+pub fn check_selection(c: &Client, rows: &[String], message: impl Fn(&str) -> Option<Value>,
+    action: &str, permanent: bool, read_after: bool, target: Option<&str>)
     -> Result<(), &'static str>
 {
+    let Some(row) = rows.first() else { return Ok(()) };
     let Some((_, account, _)) = folder_ref(row) else { return Ok(()) };
     let rights = source_rights(action, permanent, read_after);
     if rights.is_empty() { return Ok(()); }
     account_writable(c, account)?;
-    let m = m.ok_or("The shared message is unavailable.")?;
     let boxes = unified::row_boxes(row).ok_or("The shared message’s folders are unavailable.")?;
-    message_rights(m, rights, |id| boxes.iter().find(|b| b["id"] == id).cloned())?;
+    for id in rows {
+        let m = message(id).ok_or("The shared message is unavailable.")?;
+        message_rights(&m, rights, |id| boxes.iter().find(|b| b["id"] == id).cloned())?;
+    }
     let target = if let Some(id) = target {
         Some(id.to_string())
     } else {
@@ -203,9 +207,10 @@ pub fn check_restore(c: &Client, patches: &[(String, Value)]) -> Result<(), Stri
     let boxes = c.mailboxes()?;
     let ids: Vec<Value> = patches.iter().map(|(id, _)| json!(id)).collect();
     let messages = c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "mailboxIds"])))?;
+    let messages: HashMap<_, _> = messages.iter().filter_map(|m| Some((m["id"].as_str()?, m))).collect();
     let folder = |id: &str| boxes.iter().find(|b| b["id"] == id).cloned();
     for (id, patch) in patches {
-        let current = messages.iter().find(|m| m["id"] == id.as_str()).ok_or("The shared message is unavailable.")?;
+        let current = messages.get(id.as_str()).ok_or("The shared message is unavailable.")?;
         message_rights(current, &["mayRemoveItems"], folder)?;
         if let Some(keywords) = patch.as_object() {
             for key in keywords.keys().filter(|k| k.starts_with("keywords/")) {
@@ -213,9 +218,13 @@ pub fn check_restore(c: &Client, patches: &[(String, Value)]) -> Result<(), Stri
                 message_rights(current, &[right], folder)?;
             }
         }
-        if !patch["mailboxIds"].as_object().into_iter().flatten().all(|(id, member)|
-            *member != true || current["mailboxIds"][id] == true || folder(id).is_some_and(|b| may_add(&b)))
-        {
+        let full = patch["mailboxIds"].as_object().into_iter().flatten()
+            .filter(|(id, member)| **member == true && current["mailboxIds"][*id] != true)
+            .map(|(id, _)| id.clone());
+        let sparse = patch.as_object().into_iter().flatten().filter(|(_, member)| **member == true)
+            .filter_map(|(key, _)| key.strip_prefix("mailboxIds/"))
+            .map(|id| id.replace("~1", "/").replace("~0", "~"));
+        if !full.chain(sparse).all(|id| folder(&id).is_some_and(|b| may_add(&b))) {
             return Err("You don’t have permission to restore mail to its original shared folders.".into());
         }
     }
@@ -405,6 +414,32 @@ mod tests {
     fn scope(c: &Client, read_only: bool) {
         c.set_live_session(json!({"accounts": {"team": {"isReadOnly": read_only,
             "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}}}));
+    }
+
+    fn check_message(c: &Client, row: &str, m: Option<&Value>, action: &str, permanent: bool, read_after: bool, target: Option<&str>)
+        -> Result<(), &'static str>
+    {
+        check_selection(c, &[row.into()], |_| m.cloned(), action, permanent, read_after, target)
+    }
+
+    #[test]
+    fn undo_move_checks_sparse_mailbox_additions_before_the_first_write() {
+        let c = Client::fake("https://acl.example.test", "team", &[], |calls| match calls[0][0].as_str().unwrap() {
+            "Email/get" => Ok(vec![json!(["Email/get", {"list": [{"id": "m", "mailboxIds": {"target": true}}]}, "0"])]),
+            "Mailbox/get" => Ok(vec![json!(["Mailbox/get", {"list": [
+                {"id": "target", "myRights": {"mayRemoveItems": true}},
+                {"id": "locked/~", "myRights": {"mayAddItems": false}},
+                {"id": "writable/~", "myRights": {"mayAddItems": true}}
+            ]}, "0"])]),
+            method => panic!("Unexpected request {method}"),
+        });
+        scope(&c, false);
+        let locked = crate::jmap::mailbox_path("locked/~");
+        let writable = crate::jmap::mailbox_path("writable/~");
+        assert!(check_restore(&c, &[("m".into(), json!({&locked: true, "mailboxIds/target": null}))])
+            .unwrap_err().contains("restore mail"));
+        assert!(check_restore(&c, &[("m".into(), json!({"mailboxIds/target": true}))]).is_err());
+        assert!(check_restore(&c, &[("m".into(), json!({writable: true, locked: null, "mailboxIds/target": null}))]).is_ok());
     }
 
     #[test]

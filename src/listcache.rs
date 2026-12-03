@@ -34,13 +34,15 @@ pub struct ListCache {
 }
 
 /// The cache key of a first page.
-pub fn key(account: &str, filter: &Value, unread_first: Option<usize>) -> String {
-    format!("{account}\u{1}{filter}\u{1}{}", unread_first.map_or(String::new(), |n| n.to_string()))
+pub fn key(account: &str, filter: &Value, unread_first: Option<usize>, collapse: bool) -> String {
+    format!("{account}\u{1}{filter}\u{1}{}\u{1}{collapse}", unread_first.map_or(String::new(), |n| n.to_string()))
 }
 
 /// Rough size of a page of rows in memory (headers, preview, keywords).
 pub fn weight(p: &ListPage) -> usize {
-    crate::bodycache::thread_weight(&p.emails) + p.threads.len() * 64 + 256
+    crate::bodycache::thread_weight(&p.emails)
+        + p.emails.iter().map(|m| crate::bodycache::thread_weight(crate::thread_rows::siblings(m))).sum::<usize>()
+        + p.threads.len() * 64 + 256
 }
 
 impl ListCache {
@@ -176,8 +178,9 @@ mod tests {
     #[test]
     fn keys_tell_filters_and_accounts_apart() {
         let f = json!({"inMailbox": "inbox"});
-        assert_ne!(key("a", &f, None), key("b", &f, None));
-        assert_ne!(key("a", &f, None), key("a", &f, Some(5)));
-        assert_ne!(key("a", &f, None), key("a", &json!({"inMailbox": "x"}), None));
+        assert_ne!(key("a", &f, None, true), key("b", &f, None, true));
+        assert_ne!(key("a", &f, None, true), key("a", &f, Some(5), true));
+        assert_ne!(key("a", &f, None, true), key("a", &json!({"inMailbox": "x"}), None, true));
+        assert_ne!(key("a", &f, None, true), key("a", &f, None, false));
     }
 }

@@ -110,6 +110,7 @@ impl Shell {
     /// every account before anything changes, as an action is). The reason; None: it can go.
     fn undo_refused(&self, u: &MailUndo) -> Option<String> {
         if !matches!(self.session, Session::Live { .. }) { return None; }
+        if !u.pending.is_empty() { return Some("The conversation change is still being confirmed.".into()); }
         undo_refusal(u, |g| {
             let client = self.write_client(g)?;
             if g.first().is_some_and(|id| crate::shared_mail::is_shared(id)) {
@@ -119,7 +120,7 @@ impl Shell {
         }).or_else(|| {
             if undo::moves(&u.action) { return None; }
             undo::keyword_undo(u).into_iter().find_map(|(action, ids)| {
-                self.shared_action_error(&ids, &action, self.open.as_deref().unwrap_or(mail::CONV)).map(str::to_string)
+                self.resolved_shared_action_error(&ids, &action, self.open.as_deref().unwrap_or(mail::CONV)).map(str::to_string)
             })
         })
     }
@@ -166,8 +167,7 @@ impl Shell {
     /// account on screen. True when every account's part was sent.
     fn undo_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo) -> bool {
         let phish = u.action == "phish";
-        let listed: Vec<_> = u.rows.iter().filter(|(index, _)| *index != usize::MAX).cloned().collect();
-        if mail::restore_rows(u.generation, &listed) {
+        if mail::restore_rows(u.generation, &u.rows) {
             self.mlist.rebuild(mail::list_rows());
             // the rows came back above what the list kept in view: the first of them shows
             if let Some(r) = u.ids().first().and_then(|id| self.mlist.index_of(id)) { self.mlist.reveal(r); }

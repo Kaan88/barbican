@@ -111,6 +111,7 @@ pub fn fetch(c: &jmap::Client, id: &str, shared: Option<&String>, want_thread: b
             crate::tnef::expand_message(c, &mut m);
             // a group inbox message: replies must not mark the login's own message of that id
             if let Some(a) = shared { m["__jmap"] = json!(a); }
+            if unified::parse_row(id).is_some() { m["__rowId"] = json!(id); }
             // the body is prepared (joined once, sanitised) here, off the UI thread, and cached
             // with it, so reopening the message skips the sanitisation
             let prepared = std::sync::Arc::new(crate::prepare_message_body(&m));

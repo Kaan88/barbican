@@ -2,7 +2,7 @@
 # B3 Move flyout at (880, 84), 300 wide (F/mail-move).
 mock = "mail-move"
 theme = "light"
-steps = ["open 0", "sleep 1.5", "tool move", "sleep 0.5"]
+steps = ["settings open", "settings tab reading", "settings set disableThreading off", "settings close", "open 0", "sleep 1.5", "tool move", "sleep 0.5"]
 
 [[probe]]
 id = "B3.flyout-left"

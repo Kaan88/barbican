@@ -13,7 +13,9 @@ use std::sync::Arc;
 #[derive(Default)]
 struct ListState {
     filter: Value,
+    collapse: bool,
     emails: Vec<Value>,
+    by_id: RefCell<Option<HashMap<String, (usize, Option<usize>)>>>,
     threads: HashMap<String, usize>,
     total: usize,
     checked: HashSet<String>,
@@ -35,6 +37,8 @@ struct ListState {
     extra: HashSet<String>,
     /// Local actions (`revert_for`) made on this list so far.
     actions: u64,
+    // A page or delta started before a local removal must not put that message back.
+    removals: u64,
     /// A cached first page is shown: (its row count, `actions` then); its refresh checks both.
     cached: Option<(usize, u64)>,
     /// This list's first page may be kept by the preload (a folder's, never a search's).
@@ -44,6 +48,29 @@ struct ListState {
     /// Rows an undo put back and keeps listed, released once a sync begun after `.1` (the
     /// `syncs` count when the undo's write was answered) lands ([`release_kept_after`]).
     release: Vec<(String, u64)>,
+}
+
+impl ListState {
+    fn emails_mut(&mut self) -> &mut Vec<Value> {
+        *self.by_id.get_mut() = None;
+        &mut self.emails
+    }
+
+    fn location(&self, id: &str) -> Option<(usize, Option<usize>)> {
+        self.by_id.borrow_mut().get_or_insert_with(|| {
+            self.emails.iter().enumerate().flat_map(|(i, row)| {
+                crate::thread_rows::members(row).enumerate().filter_map(move |(j, m)| {
+                    Some((m["id"].as_str()?.to_string(), (i, j.checked_sub(1))))
+                })
+            }).collect()
+        }).get(id).copied()
+    }
+
+    fn message(&self, id: &str) -> Option<&Value> {
+        let (i, member) = self.location(id)?;
+        let row = self.emails.get(i)?;
+        member.map_or(Some(row), |j| crate::thread_rows::siblings(row).get(j))
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -655,6 +682,8 @@ pub fn avatar_sender(m: &Value, junk_folder: bool) -> crate::avatars::Sender {
 /// One row of the message list.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mail {
+    /// The stable identity of a collapsed row when a new reply replaces its message.
+    pub conversation: Option<String>,
     pub initials: String,
     pub color: Color,
     pub sender: String,
@@ -669,6 +698,7 @@ pub struct Mail {
     pub flagged: bool,
     pub pinned: bool,
     pub answered: bool,
+    pub forwarded: bool,
     pub draft: bool,
     pub checked: bool,
     pub tags: Vec<Color>,
@@ -688,10 +718,17 @@ pub struct Mail {
     pub avatar_sender: crate::avatars::Sender,
 }
 
+impl Mail {
+    pub fn list_key(&self) -> String {
+        self.conversation.as_ref().map_or_else(|| self.id.clone(), |id| format!("\u{1d}{id}"))
+    }
+}
+
 /// Everything a row needs that is shared across the list, read once per build.
 struct RowCtx {
     lp: ListPrefs,
     junk: bool,
+    recipients: bool,
     tdefs: Vec<crate::tags::TagDef>,
     unified: bool,
     mark: &'static str,
@@ -701,10 +738,12 @@ impl RowCtx {
     fn new(p: &crate::settings::Settings, st: &ListState) -> RowCtx {
         let lp = list_prefs_from(p);
         let junk = filter_in_junk(&st.filter);
+        let recipients = crate::thread_rows::filter_mailbox(&st.filter)
+            .is_some_and(|id| matches!(mailbox_role(id).as_str(), "sent" | "drafts"));
         let tdefs = crate::tags::parse(p.prefs.get("emailKeywords"));
         let unified = st.filter["unified"] == true;
         let mark = if unified { account_mark(p) } else { "none" };
-        RowCtx { lp, junk, tdefs, unified, mark }
+        RowCtx { lp, junk, recipients, tdefs, unified, mark }
     }
 }
 
@@ -739,10 +778,16 @@ fn prune_previews<'a>(keep: impl Iterator<Item = &'a str>) {
 /// One row's data from one message. `t` is the parsed received time (computed once for the header), `header` the group
 /// header, `checked` the selection state.
 fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str, checked: bool, ctx: &RowCtx) -> Mail {
-    let s = sender(m);
+    let s = crate::thread_rows::participants(m, ctx.recipients).unwrap_or_else(|| sender(m));
     let kw = &m["keywords"];
     let id = m["id"].as_str().unwrap_or("").to_string();
-    let tag_ids: Vec<&str> = kw.as_object().map(|o| o.keys().filter_map(|k| k.strip_prefix("$label:")).collect()).unwrap_or_default();
+    let tag_ids: std::collections::BTreeSet<&str> = crate::thread_rows::members(m)
+        .flat_map(|m| m["keywords"].as_object().into_iter().flat_map(|o| o.iter()))
+        .filter_map(|(k, on)| {
+            if crate::thread_rows::is_conversation(m) {
+                (*on == true).then(|| k.strip_prefix("$label:").or_else(|| k.strip_prefix("$color:"))).flatten()
+            } else { k.strip_prefix("$label:") }
+        }).collect();
     let tags: Vec<Color> = tag_ids.iter().map(|k| tag_color(&ctx.tdefs, k)).collect();
     let tag_names: Vec<String> = tag_ids.iter().map(|k| tag_name(&ctx.tdefs, k)).collect();
     // the row's tint (below) still follows the first tag when the chips are hidden
@@ -767,19 +812,21 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     // a search hit: the server's highlighted subject and preview (SearchSnippet/get)
     let hl = crate::search_ui::styled(&id, subject, &preview_clean);
     Mail {
-        initials: crate::app::initials(&s),
-        color: tint(&s),
+        conversation: crate::thread_rows::is_conversation(m).then(|| crate::thread_rows::key(m).map(String::from)).flatten(),
+        initials: crate::app::initials(&sender(m)),
+        color: tint(&sender(m)),
         sender: s,
         subject: subject.into(),
         preview: preview_clean,
         time: t.as_ref().map(|t| time_label_with(t, &ctx.lp)).unwrap_or_default(),
-        unread: kw["$seen"].as_bool() != Some(true),
-        attach: m["hasAttachment"].as_bool().unwrap_or(false),
+        unread: crate::thread_rows::unread(m),
+        attach: crate::thread_rows::members(m).any(|m| m["hasAttachment"] == true),
         header: header.into(),
         threads: st.threads.get(m["__tkey"].as_str().or(m["threadId"].as_str()).unwrap_or("")).copied().unwrap_or(1) as i32,
-        flagged: kw["$flagged"].as_bool() == Some(true),
-        pinned: kw["$pinned"] == true,
-        answered: kw["$answered"].as_bool() == Some(true),
+        flagged: crate::thread_rows::any_keyword(m, "$flagged"),
+        pinned: crate::thread_rows::any_keyword(m, "$pinned"),
+        answered: crate::thread_rows::any_keyword(m, "$answered"),
+        forwarded: crate::thread_rows::any_keyword(m, "$forwarded"),
         draft: kw["$draft"].as_bool() == Some(true),
         checked,
         tags,
@@ -801,15 +848,34 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
 /// `p`: the settings, read once for the whole list.
 fn build_rows(st: &ListState, p: &crate::settings::Settings) -> Vec<Mail> {
     let ctx = RowCtx::new(p, st);
+    if st.collapse {
+        return render_rows(st, displayed_emails(st, ctx.lp.per_page).into_iter(), 0, String::new(), &ctx);
+    }
     build_rows_from(st, 0, String::new(), &ctx)
 }
 
+/// Preserve server order for anchors while navigation follows the visible pins.
+fn displayed_emails(st: &ListState, per_page: usize) -> Vec<&Value> {
+    let mut ordered: Vec<_> = st.emails.iter().collect();
+    if st.collapse {
+        let (unread, rest) = ordered.split_at_mut(st.section.min(st.emails.len()));
+        for group in std::iter::once(unread).chain(rest.chunks_mut(per_page)) {
+            group.sort_by_key(|m| !crate::thread_rows::any_keyword(m, "$pinned"));
+        }
+    }
+    ordered
+}
+
 /// Rows for `st.emails[start..]`, with `last` the date group of the row just before `start`.
-fn build_rows_from(st: &ListState, start: usize, mut last: String, ctx: &RowCtx) -> Vec<Mail> {
-    st.emails[start..].iter().enumerate().map(|(j, m)| {
+fn build_rows_from(st: &ListState, start: usize, last: String, ctx: &RowCtx) -> Vec<Mail> {
+    render_rows(st, st.emails[start..].iter(), start, last, ctx)
+}
+
+fn render_rows<'a>(st: &ListState, messages: impl Iterator<Item = &'a Value>, start: usize, mut last: String, ctx: &RowCtx) -> Vec<Mail> {
+    messages.enumerate().map(|(j, m)| {
         let i = start + j;
         let t = parse_time(&m["receivedAt"]);
-        let g = if m["keywords"]["$pinned"] == true { "Pinned".into() } else { t.as_ref().map(group_label).unwrap_or_default() };
+        let g = if crate::thread_rows::any_keyword(m, "$pinned") { "Pinned".into() } else { t.as_ref().map(group_label).unwrap_or_default() };
         let header = if st.unread_first.is_some() {
             // Bulwark unread-first Inbox: the unread section, then everything else
             if i == 0 && st.section > 0 { "Unread".to_string() } else if i == st.section { "Everything else".to_string() } else { String::new() }
@@ -825,7 +891,7 @@ fn header_at(st: &ListState, i: usize, ctx: &RowCtx) -> String {
     }
     if !ctx.lp.group_by_date { return String::new(); }
     let g = |idx: usize| st.emails.get(idx).map(|m| {
-        if m["keywords"]["$pinned"] == true { "Pinned".into() } else { parse_time(&m["receivedAt"]).as_ref().map(group_label).unwrap_or_default() }
+        if crate::thread_rows::any_keyword(m, "$pinned") { "Pinned".into() } else { parse_time(&m["receivedAt"]).as_ref().map(group_label).unwrap_or_default() }
     }).unwrap_or_default();
     let cur = g(i);
     let prev = if i > 0 { g(i - 1) } else { String::new() };
@@ -949,6 +1015,7 @@ pub fn keep_listed(id: &str) { LIST.with(|l| { l.borrow_mut().kept.insert(id.to_
 /// A sync's delta applied with the kept extras stepped out (its indexes are the query's), then
 /// put back where they were.
 fn apply_delta_keeping(st: &mut ListState, d: &crate::jmap::ListDelta) {
+    *st.by_id.get_mut() = None;
     let before = st.emails.clone();
     if !st.extra.is_empty() {
         let extra = std::mem::take(&mut st.extra);
@@ -962,12 +1029,37 @@ fn apply_delta_keeping(st: &mut ListState, d: &crate::jmap::ListDelta) {
 /// After the rows were replaced (`before`: the rows until then): kept messages the new rows
 /// lack go back where they were, as `fresh` has them if it does (their new keywords).
 fn restore_kept(st: &mut ListState, before: Vec<Value>, fresh: &[Value]) {
+    *st.by_id.get_mut() = None;
     if st.kept.is_empty() { return; }
     st.extra.clear();
     for (i, m) in before.into_iter().enumerate() {
         let Some(id) = m["id"].as_str().map(String::from) else { continue };
-        if !st.kept.contains(&id) || st.emails.iter().any(|e| e["id"] == id.as_str()) { continue; }
-        let m = fresh.iter().find(|e| e["id"] == id.as_str()).cloned().unwrap_or(m);
+        if !st.kept.contains(&id) { continue; }
+        if let Some(existing) = st.emails.iter().find(|e| e["id"] == id.as_str()
+            || (crate::thread_rows::is_conversation(&m) && crate::thread_rows::key(&m).is_some_and(|key| crate::thread_rows::key(e) == Some(key)))) {
+            if let Some(new_id) = existing["id"].as_str() {
+                if new_id != id { st.kept.remove(&id); st.kept.insert(new_id.to_string()); }
+            }
+            continue;
+        }
+        let mut m = m;
+        if let Some(f) = fresh.iter().find(|e| e["id"] == id.as_str()) {
+            if crate::thread_rows::is_conversation(&m) && !crate::thread_rows::is_conversation(f) {
+                let members = m["__threadMembers"].clone();
+                let mut fresh = f.clone();
+                fresh["__threadMembers"] = members;
+                crate::thread_rows::transfer_view(&mut m, &mut fresh);
+                m = fresh;
+            } else { m = f.clone(); }
+        }
+        if let Some(members) = m.get_mut("__threadMembers").and_then(Value::as_array_mut) {
+            for member in members {
+                if let Some(f) = fresh.iter().find(|f| f["id"] == member["id"]) {
+                    member["keywords"] = f["keywords"].clone();
+                    member["mailboxIds"] = f["mailboxIds"].clone();
+                }
+            }
+        }
         let at = i.min(st.emails.len());
         st.emails.insert(at, m);
         st.extra.insert(id);
@@ -993,7 +1085,7 @@ pub fn append_rows(rows: &mut Vec<Mail>, start: usize) -> bool {
 
 pub type Page = Result<crate::jmap::ListPage, String>;
 
-fn is_virtual(filter: &Value) -> bool { filter["scheduled"] == true || filter["unified"] == true || filter["__sharedAccount"].is_string() }
+pub fn is_virtual(filter: &Value) -> bool { filter["scheduled"] == true || filter["unified"] == true || filter["__sharedAccount"].is_string() }
 
 fn plain((emails, total, threads): (Vec<Value>, usize, HashMap<String, usize>)) -> crate::jmap::ListPage {
     crate::jmap::ListPage { emails, total, threads, ..Default::default() }
@@ -1030,28 +1122,90 @@ fn fetch_unread_first(c: &Client, filter: &Value, size: usize, n: usize) -> Resu
 
 /// First `n` messages of a list filter (scheduled and unified are virtual). For the unified
 /// list `loaded` holds the rows already shown, so a reload asks each source for as many.
-pub fn fetch_list(c: &Client, filter: Value, n: usize, loaded: &[Value], unread_first: Option<usize>) -> Result<(crate::jmap::ListPage, usize), String> {
+pub fn fetch_list(c: &Client, filter: Value, n: usize, loaded: &[Value], unread_first: Option<usize>, collapse: bool) -> Result<(crate::jmap::ListPage, usize), String> {
     match unread_first {
+        Some(size) if collapse => fetch_unread_conversations(c, &filter, size, n),
         Some(size) => fetch_unread_first(c, &filter, size, n),
-        None => fetch(c, filter, n, loaded).map(|p| (p, 0)),
+        None => fetch(c, filter, n, loaded, collapse).map(|p| (p, 0)),
     }
 }
 
-fn fetch(c: &Client, filter: Value, n: usize, loaded: &[Value]) -> Page {
+fn fetch_unread_conversations(c: &Client, filter: &Value, size: usize, n: usize) -> Result<(crate::jmap::ListPage, usize), String> {
+    let unread = c.list_page(and(filter, json!({"notKeyword": "$seen"})), 0, None, size, true)?;
+    let mut rest = c.list_page(filter.clone(), 0, None, n.saturating_add(size), true)?;
+    let selected: HashMap<_, _> = unread.emails.iter().filter_map(|row| Some((crate::thread_rows::key(row)?, row))).collect();
+    // The section is chosen by unread mail, while its representative and action
+    // scope still come from the full folder (including read replies).
+    let mut section = Vec::new();
+    let mut others = Vec::new();
+    for mut row in rest.emails.drain(..) {
+        if let Some(unread_row) = crate::thread_rows::key(&row).and_then(|key| selected.get(key)) {
+            // A very old unread reply can be outside the hydration window. Keep
+            // one unread witness so the section row still displays as unread.
+            if !crate::thread_rows::unread(&row) {
+                let mut witness = (*unread_row).clone();
+                if let Some(o) = witness.as_object_mut() {
+                    o.remove("__threadMembers");
+                    o.remove("__threadPartial");
+                    o.remove("__threadMe");
+                }
+                if let Some(siblings) = row["__threadMembers"].as_array_mut() {
+                    if siblings.len() == crate::thread_rows::HYDRATION_LIMIT - 1 {
+                        if let Some((oldest, _)) = siblings.iter().enumerate().min_by_key(|(_, m)| crate::thread_rows::timestamp(m)) {
+                            siblings.swap_remove(oldest);
+                        }
+                    }
+                    siblings.push(witness);
+                }
+            }
+            row["__unreadSection"] = json!(true);
+            section.push(row);
+        } else { others.push(row); }
+    }
+    // An unread message can be older than the loaded prefix. Retrieve the
+    // latest row for any missing section thread from its hydrated membership.
+    let found: HashSet<_> = section.iter().filter_map(crate::thread_rows::key).map(String::from).collect();
+    let mut missing: Vec<Value> = unread.emails.into_iter()
+        .filter(|m| crate::thread_rows::key(m).is_some_and(|key| !found.contains(key)))
+        .collect();
+    if !missing.is_empty() {
+        let tids: Vec<_> = missing.iter().map(|m| m["threadId"].clone()).collect();
+        let threads = c.get_all("Thread/get", &c.account, &tids, None)?;
+        c.fill_conversations(&c.account, filter, &mut missing, &threads, rest.query_state.as_deref())?;
+        for mut row in missing {
+            crate::thread_rows::put_newest_first(&mut row);
+            c.annotate_sender(&mut row, false);
+            row["__unreadSection"] = json!(true);
+            section.push(row);
+        }
+    }
+    section.sort_by_key(|m| std::cmp::Reverse(crate::thread_rows::timestamp(m)));
+    let section_len = section.len();
+    section.extend(others.into_iter().take(n));
+    rest.emails = section;
+    rest.threads.extend(unread.threads);
+    rest.can_calculate_changes = false;
+    Ok((rest, section_len))
+}
+
+fn fetch(c: &Client, filter: Value, n: usize, loaded: &[Value], collapse: bool) -> Page {
     if filter["scheduled"] == true {
         c.scheduled().map(|e| { let n = e.len(); plain((e, n, HashMap::new())) })
     } else if filter["unified"] == true {
         let limits = crate::unified::positions(loaded).into_iter().map(|(k, v)| (k, v.max(page_size()))).collect();
-        crate::unified::fetch(unified_text(&filter), &HashMap::new(), &limits, page_size(), filter["allMail"] == true).map(plain)
-    } else { scoped_list_page(c, filter, 0, None, n) }
+        crate::unified::fetch(unified_text(&filter), &HashMap::new(), &limits, page_size(), collapse, filter["allMail"] == true).map(plain)
+    } else { scoped_list_page(c, filter, 0, None, n, collapse) }
 }
 
-fn scoped_list_page(c: &Client, filter: Value, position: usize, anchor: Option<&str>, limit: usize) -> Page {
-    let Some(account) = filter["__sharedAccount"].as_str() else { return c.list_page(filter, position, anchor, limit); };
+fn scoped_list_page(c: &Client, filter: Value, position: usize, anchor: Option<&str>, limit: usize, collapse: bool) -> Page {
+    let Some(account) = filter["__sharedAccount"].as_str() else { return c.list_page(filter, position, anchor, limit, collapse); };
     let login = filter["__sharedLogin"].as_str().ok_or("The shared mailbox has no login.")?;
+    if collapse {
+        return crate::unified::fetch_shared(c, login, account, &filter["filter"], position, limit, true).map(plain);
+    }
     if !c.account_has("urn:ietf:params:jmap:mail", account) { return Err("This mailbox is no longer shared.".into()); }
     let scoped = c.scoped(account);
-    let mut page = scoped.list_page(filter["filter"].clone(), position, anchor.map(crate::unified::real_id), limit)?;
+    let mut page = scoped.list_page(filter["filter"].clone(), position, anchor.map(crate::unified::real_id), limit, false)?;
     let source = crate::unified::source_key(login, Some(account));
     for row in &mut page.emails { crate::unified::tag_row(row, login, Some(account), &source); }
     page.threads = page.threads.into_iter().map(|(id, n)| (crate::unified::row_id(login, Some(account), &id), n)).collect();
@@ -1082,7 +1236,7 @@ fn shared_folder_reads_use_its_account_and_keep_bare_ids_on_the_wire() {
     let login = "member@example.test";
     let key = crate::unified::row_id(login, Some("shared"), "box");
     let anchor = crate::unified::row_id(login, Some("shared"), "same");
-    let page = scoped_list_page(&fake, folder_filter(&key, None), 1, Some(&anchor), 20).unwrap();
+    let page = scoped_list_page(&fake, folder_filter(&key, None), 1, Some(&anchor), 20, false).unwrap();
     assert_eq!(page.emails[0]["id"], crate::unified::row_id(login, Some("shared"), "next"));
     assert_eq!(page.threads.get(&crate::unified::row_id(login, Some("shared"), "thread")), Some(&2));
     assert!(count_deltas(&page.emails, "read", None, false, false).is_empty());
@@ -1163,8 +1317,8 @@ pub fn acting_role(folder: &str, ids: &[String]) -> String {
 /// The role a message acts from: "trash" or "junk" only when that is the one mailbox it is in,
 /// else the first other role among its mailboxes ("" for a folder of the user's own).
 pub fn message_role(id: &str) -> String {
-    let Some(m) = email(id).or_else(|| conv_message(id)) else { return String::new() };
-    roles_role(&message_roles(id, &m))
+    LIST.with(|l| l.borrow().message(id).map(|m| roles_role(&message_roles(id, m))))
+        .or_else(|| conv_message(id).map(|m| roles_role(&message_roles(id, &m)))).unwrap_or_default()
 }
 
 /// The roles of the folders message `m` (list row `id`) is in, read in its own account: the
@@ -1176,6 +1330,30 @@ pub fn message_roles(id: &str, m: &Value) -> Vec<String> {
     }
     m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, member)| **member == true)
         .map(|(id, _)| mailbox_role(id)).collect()).unwrap_or_default()
+}
+
+/// The conversation cards and automatic read marks share this visibility rule.
+pub fn conversation_visibility(open: &str, thread: &[Value], show_away: bool) -> (Vec<Value>, usize, usize) {
+    if show_away { return (thread.to_vec(), 0, 0); }
+    let (mut trash, mut junk) = (0, 0);
+    let shown = thread.iter().filter(|m| {
+        let real = crate::unified::real_id(open);
+        if m["id"] == real || m["id"] == open { return true; }
+        let id = crate::unified::same_source(open, crate::unified::real_id(m["id"].as_str().unwrap_or("")));
+        let roles = message_roles(&id, m);
+        let away = !roles.is_empty() && roles.iter().all(|r| r == "trash" || r == "junk");
+        if away { if roles.iter().any(|r| r == "junk") { junk += 1; } else { trash += 1; } }
+        !away
+    }).cloned().collect();
+    (shown, trash, junk)
+}
+
+pub fn unread_open_ids<'a>(open: &str, messages: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    messages.into_iter().filter(|m| m["keywords"]["$seen"] != true)
+        .filter_map(|m| m["id"].as_str().map(crate::unified::real_id))
+        .filter(|id| seen.insert(*id))
+        .map(|id| crate::unified::same_source(open, id)).collect()
 }
 
 /// Whether list row `id` is a message of another account than the one on screen: a unified row of
@@ -1352,6 +1530,13 @@ pub fn folder_filter(folder: &str, text: Option<&str>) -> Value {
 /// Whether the shown list is the unified one.
 pub fn showing_unified() -> bool { LIST.with(|l| l.borrow().filter["unified"] == true) }
 
+pub fn showing_aggregate_mail() -> bool {
+    LIST.with(|l| {
+        let l = l.borrow();
+        l.filter["unified"] == true || l.filter["__sharedAccount"].is_string()
+    })
+}
+
 /// Forget the open list and invalidate every page still in flight: a new list, as at sign-out
 /// (which also empties the model itself) or when the unified folder is turned off. The generation
 /// bump is what a load-more, a sync or a reload started before now checks.
@@ -1369,16 +1554,22 @@ pub fn forget_list() {
 }
 
 /// A first page to load (see [`start_list`]).
-pub struct ListLoad { pub generation: u64, pub filter: Value, pub page: usize, pub unread_first: Option<usize> }
+pub struct ListLoad { pub generation: u64, pub filter: Value, pub page: usize, pub unread_first: Option<usize>, pub collapse: bool }
+
+pub fn collapse_threads(filter: &Value) -> bool {
+    filter["scheduled"] != true && !crate::settings::bool_pref("disableThreading", false)
+}
 
 /// Start loading the first page of a list (folder, tag or search filter): the state takes the new
 /// filter now, and a page of the list before is dropped when it lands. UI thread; then
 /// [`fetch_list`] on a worker and [`list_loaded`].
 pub fn start_list(filter: Value) -> ListLoad {
+    let collapse = collapse_threads(&filter);
     let (generation, unread_first) = LIST.with(|l| {
         let mut l = l.borrow_mut();
         l.generation += 1;
         l.filter = filter.clone();
+        l.collapse = collapse;
         l.checked.clear();
         l.kept.clear();
         l.extra.clear();
@@ -1393,7 +1584,7 @@ pub fn start_list(filter: Value) -> ListLoad {
         (l.generation, l.unread_first)
     });
     crate::search_ui::clear_snippets();
-    ListLoad { generation, filter, page: page_size(), unread_first }
+    ListLoad { generation, filter, page: page_size(), unread_first, collapse }
 }
 
 /// The first page landed (UI thread). None: another list was started meanwhile. Some(Ok(ids)):
@@ -1405,10 +1596,10 @@ pub fn list_loaded(c: &Client, generation: u64, res: Result<(crate::jmap::ListPa
         l.loading = false;
         Some(match res {
             Ok((p, section)) => {
-                l.sync = states_of(c, &p); l.emails = p.emails; l.total = p.total; l.threads = p.threads; l.section = section;
+                l.sync = states_of(c, &p); *l.emails_mut() = p.emails; l.total = p.total; l.threads = p.threads; l.section = section;
                 Ok(l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
             }
-            Err(e) => { l.emails.clear(); l.total = 0; l.section = 0; l.sync = None; Err(e) }
+            Err(e) => { l.emails_mut().clear(); l.total = 0; l.section = 0; l.sync = None; Err(e) }
         })
     })
 }
@@ -1422,7 +1613,7 @@ pub fn list_landed_local(generation: u64, page: crate::jmap::ListPage) -> Option
         if l.generation != generation { return None; }
         l.loading = false;
         l.sync = None;
-        l.emails = page.emails;
+        *l.emails_mut() = page.emails;
         l.total = page.total;
         l.threads = page.threads;
         l.section = 0;
@@ -1445,7 +1636,7 @@ pub fn first_page_snapshot() -> Option<(Value, Option<usize>, crate::jmap::ListP
         if l.loading || l.uncacheable || l.emails.is_empty() || !l.filter["text"].is_null() || l.filter["unified"] == true { return None; }
         let n = page_size().max(l.section);
         let emails: Vec<Value> = l.emails.iter().take(n).cloned().collect();
-        let threads = emails.iter().filter_map(|m| m["threadId"].as_str()).filter_map(|t| l.threads.get(t).map(|n| (t.to_string(), *n))).collect();
+        let threads = emails.iter().filter_map(crate::thread_rows::key).filter_map(|t| l.threads.get(t).map(|n| (t.to_string(), *n))).collect();
         let s = l.sync.as_ref();
         let page = crate::jmap::ListPage {
             total: l.total, threads, emails,
@@ -1474,6 +1665,8 @@ pub fn list_refreshed(c: &Client, generation: u64, res: Result<(crate::jmap::Lis
 /// The unread-first section size of the open list (None: not an unread-first list). UI thread.
 pub fn list_unread_first() -> Option<usize> { LIST.with(|l| l.borrow().unread_first) }
 
+pub fn list_collapsed() -> bool { LIST.with(|l| l.borrow().collapse) }
+
 /// A cached first page was just shown (`list_loaded`): its refresh may replace it only while
 /// no more rows were paged in and no local action ran since.
 /// The list just started is not one to keep in the preload cache (a search). UI thread.
@@ -1490,13 +1683,28 @@ pub fn list_ids() -> Vec<String> {
     LIST.with(|l| l.borrow().emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
 }
 
+/// Keep a checked conversation checked when a new reply becomes its list representative.
+fn retain_selection(st: &mut ListState, before: &[Value]) {
+    let old: HashSet<_> = before.iter()
+        .filter(|m| m["id"].as_str().is_some_and(|id| st.checked.contains(id)))
+        .filter_map(crate::thread_rows::key).collect();
+    st.checked = st.emails.iter().filter_map(|m| {
+        let id = m["id"].as_str()?;
+        (st.checked.contains(id) || (st.collapse && crate::thread_rows::key(m).is_some_and(|k| old.contains(k))))
+            .then(|| id.to_string())
+    }).collect();
+}
+
 /// The next page to load (see [`start_more`]).
 pub struct MoreLoad {
     generation: u64,
+    removals: u64,
     filter: Value,
     pos: usize,
     anchor: Option<String>,
     unified: Option<HashMap<String, usize>>,
+    collapse: bool,
+    unread_first: Option<usize>,
 }
 
 impl MoreLoad {
@@ -1512,24 +1720,29 @@ pub fn start_more() -> Option<MoreLoad> {
         l.loading = true;
         let unified = (l.filter["unified"] == true).then(|| crate::unified::positions(&l.emails));
         // unread-first: the next page continues the read list after the unread section
-        let (filter, pos, anchor) = if l.unread_first.is_some() {
+        let (filter, pos, anchor) = if l.collapse && l.unread_first.is_some() {
+            (l.filter.clone(), server_len(&l).saturating_sub(l.section), None)
+        } else if l.unread_first.is_some() {
             (and(&l.filter, json!({"hasKeyword": "$seen"})), l.emails.len().saturating_sub(l.section), None)
         } else {
             // the anchor is the last row the query returned (a kept extra is not in it)
             let anchor = l.emails.iter().rev().filter_map(|m| m["id"].as_str()).find(|i| !l.extra.contains(*i)).map(String::from);
             (l.filter.clone(), server_len(&l), anchor)
         };
-        Some(MoreLoad { generation: l.generation, filter, pos, anchor, unified })
+        Some(MoreLoad { generation: l.generation, removals: l.removals, filter, pos, anchor, unified, collapse: l.collapse, unread_first: l.unread_first })
     })
 }
 
 /// Fetch the next page (blocking: a worker thread).
 pub fn fetch_more(c: &Client, m: &MoreLoad) -> Page {
+    if let Some(size) = m.unread_first.filter(|_| m.collapse) {
+        return fetch_unread_conversations(c, &m.filter, size, m.pos + page_size()).map(|(p, _)| p);
+    }
     match &m.unified {
         // unified: each source continues after its own loaded rows (Bulwark positionsByAccount)
-        Some(pos) => crate::unified::fetch(unified_text(&m.filter), pos, &HashMap::new(), page_size(), m.filter["allMail"] == true).map(plain),
+        Some(pos) => crate::unified::fetch(unified_text(&m.filter), pos, &HashMap::new(), page_size(), m.collapse, m.filter["allMail"] == true).map(plain),
         // anchored after the last loaded message (RFC 8620 §5.5), so new mail cannot shift the page
-        None => scoped_list_page(c, m.filter.clone(), m.pos, m.anchor.as_deref(), page_size()),
+        None => scoped_list_page(c, m.filter.clone(), m.pos, m.anchor.as_deref(), page_size(), m.collapse),
     }
 }
 
@@ -1550,23 +1763,40 @@ pub fn more_loaded(m: &MoreLoad, res: Page) -> (MoreLanded, Vec<String>) {
         let mut l = l.borrow_mut();
         if l.generation != m.generation { return (MoreLanded::Dropped, vec![]); }
         l.loading = false;
+        if l.removals != m.removals { return (MoreLanded::Dropped, vec![]); }
         let Ok(p) = res else { return (MoreLanded::Rebuild, vec![]) };
+        *l.by_id.get_mut() = None;
         // a page of another list state: the rows no longer form one snapshot, so the next sync
         // re-queries in full
         if l.sync.as_ref().map(|s| Some(&s.query)) != Some(p.query_state.as_ref()) { l.sync = None; }
         let before = l.emails.len();
-        let landed = if l.filter["unified"] == true {
+        let replaced = m.collapse && (m.unified.is_some() || m.unread_first.is_some() || m.filter["__sharedAccount"].is_string());
+        let landed = if replaced {
+            let fresh = p.emails;
+            let before = std::mem::replace(&mut l.emails, fresh.clone());
+            l.section = fresh.iter().take_while(|row| row["__unreadSection"] == true).count();
+            retain_selection(&mut l, &before);
+            restore_kept(&mut l, before, &fresh);
+            MoreLanded::Rebuild
+        } else if l.filter["unified"] == true {
             // merge cursor: rows from every source, re-ordered by time
             l.emails.extend(p.emails);
             crate::unified::merge_sorted(&mut l.emails);
             MoreLanded::Rebuild
         } else {
-            let have: HashSet<String> = l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-            l.emails.extend(p.emails.into_iter().filter(|m| !have.contains(m["id"].as_str().unwrap_or(""))));
+            let identity = |m: &Value| {
+                let id = m["id"].as_str().unwrap_or("");
+                if m.get("__threadMembers").is_some() {
+                    return crate::thread_rows::key(m).map_or_else(|| id.to_string(), |key| format!("\u{1d}{key}"));
+                }
+                id.to_string()
+            };
+            let mut have: HashSet<_> = l.emails.iter().map(identity).collect();
+            l.emails.extend(p.emails.into_iter().filter(|m| have.insert(identity(m))));
             // the page appended after the loaded rows: build only those
-            MoreLanded::Append(before)
+            if m.collapse { MoreLanded::Rebuild } else { MoreLanded::Append(before) }
         };
-        l.total = if l.unread_first.is_some() { p.total + l.section } else { p.total };
+        l.total = if l.unread_first.is_some() && !m.collapse { p.total + l.section } else { p.total };
         l.threads.extend(p.threads);
         let ids = l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
         (landed, ids)
@@ -1583,7 +1813,7 @@ pub enum SyncStart {
     Delta(SyncJob),
 }
 
-pub struct SyncJob { filter: Value, states: SyncStates, generation: u64, seq: u64 }
+pub struct SyncJob { filter: Value, states: SyncStates, generation: u64, seq: u64, removals: u64, collapse: bool, loaded: Vec<Value> }
 
 /// Bring the loaded list up to date (after push or an action): only what changed
 /// (Email/queryChanges, Email/changes, Thread/changes) when the states allow it, else a reload.
@@ -1597,7 +1827,8 @@ pub fn start_sync(c: &Client) -> SyncStart {
             Some(s) if s.account == c.state_key() && !is_virtual(&l.filter) => {
                 l.syncing = true;
                 l.syncs += 1;
-                SyncStart::Delta(SyncJob { filter: l.filter.clone(), states: s, generation: l.generation, seq: l.syncs })
+                let loaded = if l.collapse { l.emails.iter().filter(|m| !m["id"].as_str().is_some_and(|id| l.extra.contains(id))).cloned().collect() } else { vec![] };
+                SyncStart::Delta(SyncJob { filter: l.filter.clone(), states: s, generation: l.generation, seq: l.syncs, removals: l.removals, collapse: l.collapse, loaded })
             }
             _ => SyncStart::Full,
         }
@@ -1606,7 +1837,7 @@ pub fn start_sync(c: &Client) -> SyncStart {
 
 /// What changed in the list (blocking: a worker thread).
 pub fn fetch_delta(c: &Client, j: &SyncJob) -> Result<Option<crate::jmap::ListDelta>, String> {
-    c.list_delta(&j.filter, &j.states.query, &j.states.email, &j.states.thread)
+    c.list_delta(&j.filter, &j.states.query, &j.states.email, &j.states.thread, j.collapse, &j.loaded)
 }
 
 /// A delta landed (UI thread): the rows are rebuilt by the caller; returns (reload in full, sync again).
@@ -1617,6 +1848,7 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
         l.syncing = false;
         let again = std::mem::take(&mut l.sync_again);
         if l.generation != j.generation { return (false, again); }
+        if l.removals != j.removals { return (false, again); }
         // the list was reloaded or paged meanwhile: start over from its new states
         if l.sync.as_ref() != Some(&s) { return (false, true); }
         match res {
@@ -1626,8 +1858,7 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
                 apply_delta_keeping(st, &d);
                 // cached bodies take the new keywords; what left the list or a changed thread is re-read
                 crate::bodycache::with(|b| b.on_sync(&c.state_key(), d.emails.iter(), &d.removed, &d.destroyed_threads));
-                let ids: HashSet<String> = st.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-                st.checked.retain(|i| ids.contains(i));
+                retain_selection(st, &j.loaded);
                 st.sync = Some(SyncStates { account: s.account.clone(), query: d.query_state, email: d.email_state, thread: d.thread_state });
                 release_due(st, j.seq);
                 (false, again)
@@ -1638,7 +1869,7 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
 }
 
 /// A reload of what is loaded (see [`start_reload`]).
-pub struct ReloadJob { pub filter: Value, pub n: usize, generation: u64, pub loaded: Vec<Value>, pub unread_first: Option<usize>, seq: u64 }
+pub struct ReloadJob { pub filter: Value, pub n: usize, generation: u64, pub loaded: Vec<Value>, pub unread_first: Option<usize>, pub collapse: bool, seq: u64, removals: u64 }
 
 /// Re-fetch what is loaded, keeping the scroll depth: None when nothing is loaded. UI thread;
 /// then [`fetch_list`] with the job's fields on a worker and [`reload_landed`].
@@ -1649,7 +1880,7 @@ pub fn start_reload() -> Option<ReloadJob> {
         let loaded = if l.filter["unified"] == true { l.emails.clone() } else { vec![] };
         let n = l.emails.len().saturating_sub(l.section).max(PAGE);
         l.syncs += 1;
-        Some(ReloadJob { filter: l.filter.clone(), n, generation: l.generation, loaded, unread_first: l.unread_first, seq: l.syncs })
+        Some(ReloadJob { filter: l.filter.clone(), n, generation: l.generation, loaded, unread_first: l.unread_first, collapse: l.collapse, seq: l.syncs, removals: l.removals })
     })
 }
 
@@ -1657,16 +1888,15 @@ pub fn start_reload() -> Option<ReloadJob> {
 pub fn reload_landed(c: &Client, j: &ReloadJob, res: Result<(crate::jmap::ListPage, usize), String>) {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
-        if l.generation != j.generation { return; }
+        if l.generation != j.generation || l.removals != j.removals { return; }
         if let Ok((p, section)) = res {
             l.cached = None;
-            let ids: HashSet<String> = p.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-            l.checked.retain(|i| ids.contains(i));
             l.sync = states_of(c, &p);
             let fresh = p.emails.clone();
-            let before = std::mem::replace(&mut l.emails, p.emails);
+            let before = std::mem::replace(l.emails_mut(), p.emails);
             l.total = p.total; l.threads = p.threads; l.section = section;
             let st = &mut *l;
+            retain_selection(st, &before);
             restore_kept(st, before, &fresh);
             release_due(st, j.seq);
         }
@@ -1676,9 +1906,10 @@ pub fn reload_landed(c: &Client, j: &ReloadJob, res: Result<(crate::jmap::ListPa
 /// Rows an undo put back are no longer kept: they stay only where the server's own answer lists
 /// them (an undo whose write failed; a row only kept now leaves the list at once). UI thread.
 pub fn unkeep(ids: &[String]) {
+    let selected: HashSet<_> = ids.iter().collect();
     LIST.with(|l| {
         let st = &mut *l.borrow_mut();
-        st.release.retain(|(i, _)| !ids.contains(i));
+        st.release.retain(|(i, _)| !selected.contains(i));
         unkeep_in(st, ids);
     });
 }
@@ -1703,7 +1934,8 @@ pub fn kept_among(ids: &[String]) -> Vec<String> {
 /// next sync ([`release_kept_after`]), except those the list kept listed before the action
 /// (`kept_before`): they stay kept for the rest of the list's life, as they were.
 pub fn undo_written(ids: &[String], kept_before: &[String]) {
-    let release: Vec<String> = ids.iter().filter(|i| !kept_before.contains(*i)).cloned().collect();
+    let kept: HashSet<_> = kept_before.iter().collect();
+    let release: Vec<String> = ids.iter().filter(|i| !kept.contains(*i)).cloned().collect();
     release_kept_after(&release);
 }
 
@@ -1720,7 +1952,7 @@ fn unkeep_in(st: &mut ListState, ids: &[String]) {
     for id in ids {
         st.kept.remove(id);
         // listed only because it was kept (the server's list no longer has it): it goes
-        if st.extra.remove(id) { st.emails.retain(|m| m["id"] != id.as_str()); }
+        if st.extra.remove(id) { st.emails_mut().retain(|m| m["id"] != id.as_str()); }
     }
 }
 
@@ -1757,31 +1989,97 @@ pub fn real_ids(ids: &[String]) -> Vec<String> {
 
 /// The message after `cur` in the list that is not among `ids` (else the one before it).
 pub fn next_after(cur: &str, ids: &[String]) -> Option<String> {
+    if cur.is_empty() { return None; }
     LIST.with(|l| {
         let l = l.borrow();
-        let pos = l.emails.iter().position(|m| m["id"] == cur)?;
-        let keep = |m: &&Value| !ids.iter().any(|i| m["id"] == i.as_str());
-        l.emails[pos + 1..].iter().find(keep).or_else(|| l.emails[..pos].iter().rev().find(keep))
-            .and_then(|m| m["id"].as_str().map(String::from))
+        let rows = displayed_emails(&l, page_size());
+        let pos = rows.iter().position(|m| m["id"] == cur)?;
+        let excluded: HashSet<_> = ids.iter().map(String::as_str).collect();
+        rows[pos + 1..].iter().chain(rows[..pos].iter().rev()).filter_map(|m| m["id"].as_str())
+            .find(|id| !excluded.contains(id)).map(String::from)
     })
 }
 
 pub fn email(id: &str) -> Option<Value> {
-    LIST.with(|l| l.borrow().emails.iter().find(|m| m["id"] == id).cloned())
+    LIST.with(|l| l.borrow().message(id).cloned())
+}
+
+pub fn has_email(id: &str) -> bool {
+    LIST.with(|l| l.borrow().location(id).is_some())
+}
+
+/// The count update needs only mailbox membership and whether a message was seen.
+pub fn messages_for_counts(ids: &[String]) -> Vec<Value> {
+    LIST.with(|l| {
+        let l = l.borrow();
+        ids.iter().filter_map(|id| {
+            let m = l.message(id)?;
+            Some(json!({"id": id, "mailboxIds": m["mailboxIds"], "keywords": {"$seen": m["keywords"]["$seen"]}}))
+        }).collect()
+    })
+}
+
+pub fn partial_conversations(ids: &[String]) -> Vec<Value> {
+    LIST.with(|l| {
+        let l = l.borrow();
+        ids.iter().filter_map(|id| l.message(id).filter(|m| m["__threadPartial"] == true).cloned()).collect()
+    })
+}
+
+pub fn complete_conversations(generation: u64, completed: Vec<(String, Vec<Value>)>) -> bool {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.generation != generation || completed.iter().any(|(id, _)| !l.emails.iter().any(|m| m["id"] == id.as_str())) {
+            return false;
+        }
+        *l.by_id.get_mut() = None;
+        for (id, members) in completed {
+            let row = l.emails.iter_mut().find(|m| m["id"] == id).unwrap();
+            let me = row["__threadMe"].as_str().unwrap_or("").to_string();
+            crate::thread_rows::attach(row, members, &me);
+            row.as_object_mut().unwrap().remove("__threadPartial");
+        }
+        true
+    })
+}
+
+pub fn action_ids(ids: &[String]) -> Vec<String> {
+    LIST.with(|l| crate::thread_rows::action_ids(&l.borrow().emails, ids))
+}
+
+pub fn all_conversation_rows(ids: &[String]) -> bool {
+    LIST.with(|l| {
+        let l = l.borrow();
+        l.collapse && ids.iter().all(|id| l.message(id).is_some_and(crate::thread_rows::is_conversation))
+    })
+}
+
+fn cache_account(id: &str) -> Option<String> {
+    match crate::unified::parse_row(id) {
+        Some((login, shared, _)) => crate::unified::cached_client(login).map(|c| c.key_for(shared.unwrap_or(&c.account))),
+        None => Some(folder_scope()),
+    }
 }
 
 /// Update a message locally (optimistic UI). The reader's cached copies (bodies, conversation
 /// rows, the open message) take the change too.
 pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
+    let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
     LIST.with(|l| {
-        for m in l.borrow_mut().emails.iter_mut() {
-            if ids.iter().any(|i| m["id"] == i.as_str()) { f(m); }
+        let mut l = l.borrow_mut();
+        for id in &selected {
+            let Some((row, member)) = l.location(id) else { continue; };
+            let m = &mut l.emails[row];
+            if let Some(member) = member { f(&mut m["__threadMembers"][member]); }
+            else { f(m); }
         }
     });
-    crate::bodycache::with(|b| b.patch_local(ids, |i| crate::unified::real_id(i).to_string(), &f));
+    crate::bodycache::with(|b| b.patch_local(ids, cache_account, |i| crate::unified::real_id(i).to_string(), &f));
     crate::CUR_MSG.with(|x| {
         if let Some((m, _)) = x.borrow_mut().as_mut() {
-            if ids.iter().any(|i| m["id"] == i.as_str() || m["id"] == crate::unified::real_id(i)) { f(Arc::make_mut(m)); }
+            if let Some(id) = m["__rowId"].as_str().or_else(|| m["id"].as_str()) {
+                if selected.contains(id) { f(Arc::make_mut(m)); }
+            }
         }
     });
 }
@@ -1789,19 +2087,52 @@ pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
 /// Drop messages from the list (moved or deleted): the unread-first section, the total and the
 /// selection follow.
 pub fn remove_local(ids: &[String]) {
-    crate::bodycache::with(|b| b.remove_local(ids, |i| crate::unified::real_id(i).to_string()));
+    let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
+    crate::bodycache::with(|b| b.remove_local(ids, cache_account, |i| crate::unified::real_id(i).to_string()));
     LIST.with(|l| {
         let mut l = l.borrow_mut();
+        l.removals += 1;
+        l.cached = None;
         let before = l.emails.len();
-        // rows leaving the unread-first section shrink it
-        let in_section = l.emails.iter().take(l.section).filter(|m| ids.iter().any(|i| m["id"] == i.as_str())).count();
-        l.section -= in_section;
-        l.emails.retain(|m| !ids.iter().any(|i| m["id"] == i.as_str()));
+        let mut seen = 0;
+        let mut section = l.section;
+        let old_section = section;
+        let mut promoted = Vec::new();
+        l.emails_mut().retain_mut(|m| {
+            seen += 1;
+            let removes = |m: &Value| m["id"].as_str().is_some_and(|id| selected.contains(id));
+            let rep_removed = removes(m);
+            if let Some(others) = m.get_mut("__threadMembers").and_then(Value::as_array_mut) {
+                others.retain(|m| !removes(m));
+                if rep_removed {
+                    let Some((i, _)) = others.iter().enumerate().max_by_key(|(_, m)| crate::thread_rows::timestamp(m)) else {
+                        if seen <= old_section { section -= 1; }
+                        return false;
+                    };
+                    let mut next = others.remove(i);
+                    let remaining = std::mem::take(others);
+                    crate::thread_rows::transfer_view(m, &mut next);
+                    next["__threadMembers"] = Value::Array(remaining);
+                    promoted.push((m["id"].as_str().unwrap_or("").to_string(), next["id"].as_str().unwrap_or("").to_string()));
+                    *m = next;
+                }
+                true
+            } else {
+                if rep_removed && seen <= old_section { section -= 1; }
+                !rep_removed
+            }
+        });
+        l.section = section;
+        for (old, new) in promoted {
+            if l.checked.remove(&old) { l.checked.insert(new.clone()); }
+            if l.kept.remove(&old) { l.kept.insert(new.clone()); }
+            if l.extra.remove(&old) { l.extra.insert(new); }
+        }
         let mut removed = before - l.emails.len();
         for i in ids {
             l.kept.remove(i);
             // a kept extra was never in the total
-            if l.extra.remove(i) { removed -= 1; }
+            if l.extra.remove(i) { removed = removed.saturating_sub(1); }
         }
         l.total = l.total.saturating_sub(removed);
         for i in ids { l.checked.remove(i); }
@@ -1819,7 +2150,7 @@ pub fn sort_demo_pins() {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
         let section = l.section.min(l.emails.len());
-        let (unread, rest) = l.emails.split_at_mut(section);
+        let (unread, rest) = l.emails_mut().split_at_mut(section);
         for group in [unread, rest] {
             group.sort_by(|a, b| (a["keywords"]["$pinned"] != true).cmp(&(b["keywords"]["$pinned"] != true))
                 .then_with(|| b["receivedAt"].as_str().cmp(&a["receivedAt"].as_str())));
@@ -1936,9 +2267,22 @@ pub fn resolve_toggle(ids: &[String], action: &str) -> String {
     }
 }
 
+pub fn resolve_row_toggle(ids: &[String], action: &str) -> String {
+    let first = ids.first().and_then(|i| email(i));
+    match action {
+        "star" if first.as_ref().is_some_and(|m| crate::thread_rows::any_keyword(m, "$flagged")) => "unstar".into(),
+        "read" if first.as_ref().is_some_and(|m| !crate::thread_rows::unread(m)) => "unread".into(),
+        a => forced(a).unwrap_or(a).to_string(),
+    }
+}
+
 /// An action applied locally, to be sent to the server ([`apply_remote`]).
 pub struct ApplyPlan {
     pub action: String,
+    pub expanded: bool,
+    pub move_scope: Vec<(String, String)>,
+    pub failures: Vec<(String, String)>,
+    pub restore_patches: HashMap<String, Value>,
     /// The server's ids of the messages.
     pub ids: Vec<String>,
     /// The shared/group account the rows came from (unified inbox), if any.
@@ -1983,12 +2327,13 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
         "unread" => patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$seen"); } }),
         a if a.starts_with("tag:") => { let k = format!("$label:{}", &a[4..]); patch_local(ids, |m| m["keywords"][k.as_str()] = json!(true)) }
         a if a.starts_with("untag:") => { let k = format!("$label:{}", &a[6..]); patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove(&k); } }) }
+        "archive" if current_role == "archive" && archive_mode == "single" => {}
         "delete" | "archive" | "spam" | "notspam" => { remove_local(ids); removed = true; }
         a if a.starts_with("move:") || a.starts_with("moveto:") => { remove_local(ids); removed = true; }
         _ => {}
     }
     let (mut close_reader, mut open_next) = (false, None);
-    if ["delete", "archive", "spam", "notspam"].contains(&action) || action.starts_with("move:") || action.starts_with("moveto:") {
+    if removed {
         if ids.iter().any(|i| i == open) {
             // returnToListAfterAction off: open the next message (Bulwark), else go back to the list
             if !crate::settings::bool_pref("returnToListAfterAction", true) { open_next = next_snapshot; }
@@ -1996,7 +2341,8 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
         }
     }
     let read_after = action == "delete" && !permanent && crate::settings::str_pref("deleteAction", "trash") == "trash-and-read";
-    ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, read_after, received, archive_mode, removed, close_reader, open_next }
+    ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, read_after, received, archive_mode, removed, close_reader, open_next,
+        expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new() }
 }
 
 /// The keyword (and the value it is set to) a mark or tag action changes.
@@ -2039,7 +2385,7 @@ pub struct Revert {
     /// (list id, keyword, value the action set).
     keys: Vec<(String, String, bool)>,
     /// Rows a move or delete took out: (index, message), for the list of `generation`.
-    rows: Vec<(usize, Value)>,
+    rows: Arc<Vec<(usize, Value)>>,
     generation: u64,
 }
 
@@ -2050,16 +2396,18 @@ pub fn revert_for(ids: &[String], action: &str) -> Revert {
     if let Some((kw, on)) = action_keyword(action) {
         UNCONFIRMED.with(|u| {
             let mut u = u.borrow_mut();
-            for id in ids {
-                let Some(m) = email(id) else { continue };
-                let now = m["keywords"][kw.as_str()] == true;
-                u.entry((id.clone(), kw.clone())).or_insert((now, 0)).1 += 1;
-                r.keys.push((id.clone(), kw.clone(), on));
-            }
+            LIST.with(|l| {
+                let state = l.borrow();
+                for id in ids {
+                    let Some(m) = state.message(id) else { continue };
+                    let now = m["keywords"][kw.as_str()] == true;
+                    u.entry((id.clone(), kw.clone())).or_insert((now, 0)).1 += 1;
+                    r.keys.push((id.clone(), kw.clone(), on));
+                }
+            });
         });
     } else if removes_rows(action) {
-        r.rows = LIST.with(|l| l.borrow().emails.iter().enumerate()
-            .filter(|(_, m)| ids.iter().any(|i| m["id"] == i.as_str())).map(|(i, m)| (i, m.clone())).collect());
+        r.rows = Arc::new(listed_rows(ids));
     }
     r
 }
@@ -2067,6 +2415,19 @@ pub fn revert_for(ids: &[String], action: &str) -> Revert {
 /// The server answered `r`'s write (UI thread, in the order the writes were made). After a
 /// failure the rows go back: a mark or tag to the value the server has (unless a later write on
 /// it still waits), a moved or deleted row into the list where it was. True: the list changed.
+pub fn settle_partial(r: &Revert, failed: &[String]) {
+    let failed: HashSet<_> = failed.iter().collect();
+    let mut good = r.clone();
+    good.keys.retain(|(id, _, _)| !failed.contains(id));
+    settle(&good, true);
+    let mut missed = r.clone();
+    missed.keys.retain(|(id, _, _)| failed.contains(id));
+    // A failed move may have left the view before our write. The server refresh
+    // decides which rows to show. A refused keyword reverts only that message.
+    missed.rows = Arc::default();
+    settle(&missed, false);
+}
+
 pub fn settle(r: &Revert, ok: bool) -> bool {
     let mut changed = false;
     for (id, kw, on) in &r.keys {
@@ -2082,7 +2443,7 @@ pub fn settle(r: &Revert, ok: bool) -> bool {
             (!ok).then_some(base)
         });
         if let Some(base) = back {
-            if email(id).is_none() {
+            if !has_email(id) {
                 ABSENT.with(|a| a.borrow_mut().entry(id.clone()).or_default().push((kw.clone(), base)));
             }
             patch_local(std::slice::from_ref(id), |m| set_keyword_value(m, kw, base));
@@ -2091,7 +2452,7 @@ pub fn settle(r: &Revert, ok: bool) -> bool {
     }
     if ok && !r.rows.is_empty() {
         // moved for good: nothing of them comes back
-        ABSENT.with(|a| { let mut a = a.borrow_mut(); for (_, m) in &r.rows { if let Some(id) = m["id"].as_str() { a.remove(id); } } });
+        ABSENT.with(|a| { let mut a = a.borrow_mut(); for (_, m) in r.rows.iter() { if let Some(id) = m["id"].as_str() { a.remove(id); } } });
     }
     if !ok && !r.rows.is_empty() {
         changed |= insert_rows(r.generation, &r.rows, false);
@@ -2109,10 +2470,27 @@ fn insert_rows(generation: u64, rows: &[(usize, Value)], undo: bool) -> bool {
         if l.generation != generation { return false; }
         if undo { l.actions += 1; }
         let mut changed = false;
+        let mut present: HashSet<_> = l.emails.iter().flat_map(crate::thread_rows::members)
+            .filter_map(|m| m["id"].as_str().map(String::from)).collect();
         for (i, m) in rows {
-            if l.emails.iter().any(|x| x["id"] == m["id"]) { continue; }
+            if m["id"].as_str().is_some_and(|id| present.contains(id)) { continue; }
+            if let Some(existing) = l.emails.iter_mut().find(|row| crate::thread_rows::is_conversation(row)
+                && crate::thread_rows::key(m).is_some_and(|key| crate::thread_rows::key(row) == Some(key))) {
+                let mut members: Vec<_> = crate::thread_rows::members(existing).cloned().collect();
+                members.extend(crate::thread_rows::members(m)
+                    .filter(|m| m["id"].as_str().is_some_and(|id| present.insert(id.to_string()))).cloned());
+                members.sort_by_key(crate::thread_rows::timestamp);
+                let mut latest = members.pop().unwrap();
+                for member in &mut members { member.as_object_mut().unwrap().remove("__threadMembers"); }
+                crate::thread_rows::transfer_view(existing, &mut latest);
+                latest["__threadMembers"] = Value::Array(members);
+                *existing = latest;
+                changed = true;
+                continue;
+            }
+            if *i == usize::MAX { continue; }
             let at = (*i).min(l.emails.len());
-            if at < l.section { l.section += 1; }
+            if at < l.section || (l.unread_first.is_some() && m["__unreadSection"] == true) { l.section += 1; }
             let mut m = m.clone();
             // marks or tags that failed while the row was out: the server's values
             if let Some(back) = m["id"].as_str().and_then(|id| ABSENT.with(|a| a.borrow_mut().remove(id))) {
@@ -2121,10 +2499,12 @@ fn insert_rows(generation: u64, rows: &[(usize, Value)], undo: bool) -> bool {
             // an undo's rows stay listed through a sync that was begun before the undo's own
             // write (it still has them in the other folder); the next one lists them for real
             if undo { if let Some(id) = m["id"].as_str() { l.kept.insert(id.to_string()); } }
+            present.extend(crate::thread_rows::members(&m).filter_map(|m| m["id"].as_str().map(String::from)));
             l.emails.insert(at, m);
             l.total += 1;
             changed = true;
         }
+        if changed { *l.by_id.get_mut() = None; }
         changed
     })
 }
@@ -2140,12 +2520,152 @@ pub fn list_generation() -> u64 { LIST.with(|l| l.borrow().generation) }
 /// Where each of `ids` sits in the list now, with its message as listed: (index, message),
 /// ascending. The rows an action is about to move away (what an undo puts back).
 pub fn listed_rows(ids: &[String]) -> Vec<(usize, Value)> {
-    LIST.with(|l| l.borrow().emails.iter().enumerate()
-        .filter(|(_, m)| ids.iter().any(|i| m["id"] == i.as_str())).map(|(i, m)| (i, m.clone())).collect())
+    let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
+    let has = |m: &Value| m["id"].as_str().is_some_and(|id| selected.contains(id));
+    LIST.with(|l| {
+        let l = l.borrow();
+        let mut rows = Vec::new();
+        for (i, row) in l.emails.iter().enumerate() {
+            if has(row) {
+                let mut row = row.clone();
+                if let Some(others) = row.get_mut("__threadMembers").and_then(Value::as_array_mut) { others.retain(has); }
+                rows.push((i, row));
+            }
+        }
+        rows.extend(l.emails.iter().flat_map(crate::thread_rows::siblings).filter(|m| has(m)).map(|m| (usize::MAX, m.clone())));
+        rows
+    })
 }
 
 /// Send an applied action to the server (blocking: a worker thread). After a failure the
 /// optimistic change is undone by reloading the list; after success a sync follows.
+pub fn conversation_move_scope(ids: &[String]) -> Vec<(String, String)> {
+    let filter = list_filter();
+    let filter = filter.get("filter").unwrap_or(&filter);
+    let active = mailboxes();
+    let mut source_cache = HashMap::new();
+    LIST.with(|l| {
+        let list = l.borrow();
+        ids.iter().filter_map(|id| {
+            let (row, _) = list.location(id)?;
+            let m = list.message(id)?;
+            let scope = m["__viewMailbox"].as_str().or(list.emails[row]["__viewMailbox"].as_str())
+                .or_else(|| crate::thread_rows::filter_mailbox(filter));
+            let scope = match scope {
+                Some(scope) => scope.to_string(),
+                None => {
+                    let source_boxes = if foreign(id) {
+                        let (owner, shared, _) = crate::unified::parse_row(id)?;
+                        source_cache.entry((owner, shared)).or_insert_with(|| crate::unified::row_boxes(id).unwrap_or_default())
+                    } else { &active };
+                    source_boxes.iter().filter_map(|folder| folder["id"].as_str()).find(|folder| {
+                        m["mailboxIds"][*folder] == true && crate::thread_rows::allows_mailbox(filter, folder)
+                    })?.to_string()
+                }
+            };
+            Some((crate::unified::real_id(id).to_string(), scope))
+        }).collect()
+    })
+}
+
+pub fn replaces_mailboxes(action: &str) -> bool { matches!(action, "delete" | "spam" | "notspam") }
+
+pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
+    if !p.expanded { return apply_remote(c, p); }
+    if let Some((keyword, on)) = action_keyword(&p.action) {
+        let path = crate::jmap::keyword_path(&keyword);
+        let updates: Vec<_> = p.ids.iter().map(|id| (id.clone(), json!({path.clone(): if on { json!(true) } else { Value::Null }}))).collect();
+        p.failures = c.email_set_report(&updates, &[]);
+    } else if p.permanent {
+        let messages = conversation_source_messages(c, p)?;
+        let ids = messages.into_iter().filter_map(|(m, _)| m["id"].as_str().map(String::from)).collect::<Vec<_>>();
+        p.failures.extend(c.email_set_report(&[], &ids));
+    } else if crate::undo::moves(&p.action) || p.action.starts_with("moveto:") {
+        scoped_move(c, p)?;
+    } else { return apply_remote(c, p); }
+    Ok(())
+}
+
+fn conversation_source_messages(c: &Client, p: &mut ApplyPlan) -> Result<Vec<(Value, String)>, String> {
+    let ids: Vec<_> = p.ids.iter().cloned().map(Value::from).collect();
+    let fresh = c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
+    let mut by_id: HashMap<_, _> = fresh.into_iter().filter_map(|m| Some((m["id"].as_str()?.to_string(), m))).collect();
+    let sources: HashMap<_, _> = p.move_scope.iter().map(|(id, src)| (id.as_str(), src)).collect();
+    let mut messages = Vec::new();
+    for id in &p.ids {
+        let Some(message) = by_id.remove(id) else {
+            p.failures.push((id.clone(), "The message no longer exists.".into()));
+            continue;
+        };
+        let Some(source) = sources.get(id.as_str()).filter(|source| message["mailboxIds"][source.as_str()] == true) else {
+            p.failures.push((id.clone(), "The message has left its original folder.".into()));
+            continue;
+        };
+        messages.push((message, (*source).clone()));
+    }
+    Ok(messages)
+}
+
+fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
+    let action = p.action.as_str();
+    let target_role = match action { "delete" => "trash", "archive" => "archive", "spam" => "junk", "notspam" => "inbox", _ => "" };
+    let targets: HashMap<_, _> = if action == "archive" && !p.received.is_empty() {
+        archive_targets(c, &p.received, &p.archive_mode)?.into_iter().flat_map(|(folder, ids)| ids.into_iter().map(move |id| (id, folder.clone()))).collect()
+    } else {
+        let target = if let Some(folder) = action.strip_prefix("move:") { folder.to_string() }
+            else if let Some(spec) = action.strip_prefix("moveto:") { crate::unified::resolve_moveto(c, &c.account, spec)? }
+            else { c.move_destination(target_role)? };
+        p.ids.iter().map(|id| (id.clone(), target.clone())).collect()
+    };
+    let read_after = p.read_after;
+    let replace_mailboxes = replaces_mailboxes(action);
+    let archive = action == "archive";
+    let marks: &[(&str, bool)] = match action {
+        "spam" => &[("$junk", true), ("$notjunk", false)],
+        "notspam" => &[("$notjunk", true), ("$junk", false)],
+        _ if read_after => &[("$seen", true)],
+        _ => &[],
+    };
+    let mut updates = Vec::new();
+    for (message, source) in conversation_source_messages(c, p)? {
+        let Some(id) = message["id"].as_str() else { continue; };
+        let Some(target) = targets.get(id) else { continue; };
+        let mut changes = serde_json::Map::new();
+        let mut restore = serde_json::Map::new();
+        if replace_mailboxes {
+            let destination = json!({target: true});
+            if message["mailboxIds"] != destination {
+                changes.insert("mailboxIds".into(), destination);
+                restore.insert("mailboxIds".into(), message["mailboxIds"].clone());
+            }
+        } else if &source != target {
+            let remove = crate::jmap::mailbox_path(&source);
+            let add = crate::jmap::mailbox_path(target);
+            changes.insert(remove.clone(), Value::Null);
+            changes.insert(add.clone(), json!(true));
+            restore.insert(remove, json!(true));
+            if message["mailboxIds"][target.as_str()] != true { restore.insert(add, Value::Null); }
+        }
+        for &(keyword, on) in marks {
+            let path = crate::jmap::keyword_path(keyword);
+            changes.insert(path.clone(), if on { json!(true) } else { Value::Null });
+            restore.insert(path, if message["keywords"][keyword] == true { json!(true) } else { Value::Null });
+        }
+        if !changes.is_empty() {
+            updates.push((id.to_string(), Value::Object(changes)));
+            p.restore_patches.insert(id.to_string(), Value::Object(restore));
+        } else if archive {
+            p.restore_patches.insert(id.to_string(), json!({}));
+        } else {
+            p.failures.push((id.to_string(), "The message is already in the destination folder.".into()));
+        }
+    }
+    p.failures.extend(c.email_set_report(&updates, &[]));
+    let failures: HashSet<_> = p.failures.iter().map(|(id, _)| id.as_str()).collect();
+    p.restore_patches.retain(|id, _| !failures.contains(id.as_str()));
+    Ok(())
+}
+
 pub fn apply_remote(c: &Client, p: &ApplyPlan) -> Result<(), String> {
     let ids = &p.ids;
     let check = |r: (usize, Vec<String>)| if r.1.is_empty() { Ok(()) } else { Err(r.1.join("; ")) };
@@ -2208,7 +2728,8 @@ fn shared_trash_and_read_is_one_write_and_a_permanent_plan_only_destroys() {
         }
     });
     let mut plan = ApplyPlan { action: "delete".into(), ids: vec!["soft".into()], shared: Some("shared".into()),
-        permanent: false, read_after: true, received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None };
+        permanent: false, read_after: true, received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None,
+        expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new() };
     assert_eq!(apply_remote(&c, &plan), Ok(()));
     plan.ids = vec!["hard".into()];
     plan.permanent = true;
@@ -2218,6 +2739,14 @@ fn shared_trash_and_read_is_one_write_and_a_permanent_plan_only_destroys() {
 
 /// Archive into year / month folders under the Archive folder, creating them as needed.
 fn archive_dated(c: &Client, received: &[(String, String)], mode: &str) -> Result<(), String> {
+    for (target, ids) in archive_targets(c, received, mode)? {
+        let (_, bad) = c.move_to(&ids, &target)?;
+        if !bad.is_empty() { return Err(bad.join("; ")); }
+    }
+    Ok(())
+}
+
+fn archive_targets(c: &Client, received: &[(String, String)], mode: &str) -> Result<Vec<(String, Vec<String>)>, String> {
     let mut boxes = c.mailboxes()?;
     let archive = boxes.iter().find(|m| m["role"] == "archive").and_then(|m| m["id"].as_str().map(String::from))
         .ok_or("There is no Archive folder.")?;
@@ -2238,11 +2767,7 @@ fn archive_dated(c: &Client, received: &[(String, String)], mode: &str) -> Resul
         }
         match groups.iter_mut().find(|g| g.0 == parent) { Some(g) => g.1.push(id.clone()), None => groups.push((parent, vec![id.clone()])) }
     }
-    for (target, ids) in groups {
-        let (_, bad) = c.move_to(&ids, &target)?;
-        if !bad.is_empty() { return Err(bad.join("; ")); }
-    }
-    Ok(())
+    Ok(groups)
 }
 
 /// How an action on `msgs` (their `mailboxIds` and `$seen` as they are before it) changes the
@@ -2335,13 +2860,23 @@ pub fn action_target(action: &str) -> Option<String> {
 /// Mark the row as read locally (the reader opened it).
 pub fn mark_read_local(rows: &mut [Mail], id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"]["$seen"] = json!(true));
-    if let Some(m) = rows.iter_mut().find(|m| m.id == id) { m.unread = false; }
+    refresh_conversation_unread(rows, id);
 }
 
 /// Undoes [`mark_read_local`] (the server did not take the mark).
 pub fn mark_unread_local(rows: &mut [Mail], id: &str) {
     patch_local(&[id.to_string()], |m| m["keywords"]["$seen"] = json!(false));
-    if let Some(m) = rows.iter_mut().find(|m| m.id == id) { m.unread = true; }
+    refresh_conversation_unread(rows, id);
+}
+
+fn refresh_conversation_unread(rows: &mut [Mail], id: &str) {
+    LIST.with(|l| {
+        let l = l.borrow();
+        let Some(message) = l.emails.iter().find(|m| crate::thread_rows::members(m).any(|e| e["id"] == id)) else { return; };
+        if let Some(row) = rows.iter_mut().find(|r| message["id"] == r.id) {
+            row.unread = crate::thread_rows::unread(message);
+        }
+    });
 }
 
 /// Previews often pad with invisible characters (zero-width, soft hyphen, combining grapheme
@@ -2932,6 +3467,91 @@ mod tests {
         check_paths("unified-tint", unified, &settings(&[("tintListRowsByAccount", json!("tint"))]));
     }
 
+    #[test]
+    fn card_delete_promotes_a_sibling_without_shrinking_the_unread_section() {
+        let mut first = rich("top", "Alice", "2026-12-03T10:02:00Z", false, false, None);
+        first["threadId"] = json!("same");
+        let mut sibling = rich("sibling", "Bob", "2026-12-03T10:01:00Z", false, false, None);
+        sibling["threadId"] = json!("same");
+        first["__unreadSection"] = json!(true);
+        first["__threadPartial"] = json!(true);
+        first["__conversationFilter"] = json!({"inMailbox": "inbox"});
+        first["__viewMailbox"] = json!("inbox");
+        crate::thread_rows::attach(&mut first, vec![sibling], "alice@example.test");
+        let mut state = list_state(vec![first, rich("read", "Carol", "2026-12-03T10:00:00Z", true, false, None)]);
+        state.total = 2;
+        state.section = 1;
+        state.checked.insert("top".into());
+        LIST.with(|l| *l.borrow_mut() = state);
+        let snapshot = listed_rows(&["top".into()]);
+        assert!(has_email("top"));
+        remove_local(&["top".into()]);
+        LIST.with(|l| {
+            let state = l.borrow();
+            assert_eq!((state.section, state.total), (1, 2));
+            assert_eq!(state.emails[0]["id"], "sibling");
+            assert_eq!(state.emails[0]["__unreadSection"], true);
+            assert_eq!(state.emails[0]["__threadPartial"], true);
+            assert_eq!(state.emails[0]["__threadMe"], "alice@example.test");
+            assert_eq!(state.emails[0]["__conversationFilter"], json!({"inMailbox": "inbox"}));
+            assert_eq!(state.emails[0]["__viewMailbox"], "inbox");
+            assert!(state.checked.contains("sibling"));
+        });
+        assert!(!has_email("top"));
+        assert!(has_email("sibling"));
+        assert!(restore_rows(list_generation(), &snapshot));
+        assert!(has_email("top") && has_email("sibling"));
+        assert_eq!(partial_conversations(&["top".into()])[0]["__conversationFilter"], json!({"inMailbox": "inbox"}));
+        assert_eq!(partial_conversations(&["top".into()])[0]["__threadPartial"], true);
+        remove_local(&["top".into()]);
+        remove_local(&["sibling".into()]);
+        LIST.with(|l| assert_eq!((l.borrow().section, l.borrow().total), (0, 1)));
+    }
+
+    #[test]
+    fn navigation_uses_the_pin_order_the_list_displays() {
+        let first = json!({"id": "newest"});
+        let pinned = json!({"id": "pinned", "keywords": {"$pinned": true}});
+        let mut state = list_state(vec![first, pinned, json!({"id": "oldest"})]);
+        state.collapse = true;
+        LIST.with(|l| *l.borrow_mut() = state);
+        assert_eq!(next_after("pinned", &[]).as_deref(), Some("newest"));
+    }
+
+    #[test]
+    fn kept_conversations_retain_members_when_delta_only_has_raw_messages() {
+        let mut first = json!({"id": "top", "threadId": "t", "keywords": {}});
+        let sibling = json!({"id": "sibling", "threadId": "t", "keywords": {}});
+        crate::thread_rows::attach(&mut first, vec![sibling], "");
+        let mut state = list_state(vec![first]);
+        state.kept.insert("top".into());
+        let delta = crate::jmap::ListDelta {
+            removed: vec!["top".into()],
+            emails: HashMap::from([
+                ("top".into(), json!({"id": "top", "threadId": "t", "keywords": {"$seen": true}})),
+                ("sibling".into(), json!({"id": "sibling", "threadId": "t", "keywords": {"$seen": true}})),
+            ]),
+            ..Default::default()
+        };
+        apply_delta_keeping(&mut state, &delta);
+        assert!(state.extra.contains("top"));
+        assert_eq!(crate::thread_rows::members(&state.emails[0]).count(), 2);
+        assert!(!crate::thread_rows::unread(&state.emails[0]));
+    }
+
+    #[test]
+    fn marking_the_last_unread_unified_card_clears_the_conversation_badge() {
+        let mut first = rich("alice|top", "Alice", "2026-12-03T10:01:00Z", true, false, None);
+        let sibling = rich("alice|sibling", "Bob", "2026-12-03T10:00:00Z", false, false, None);
+        crate::thread_rows::attach(&mut first, vec![sibling], "");
+        let state = list_state(vec![first]);
+        let mut rows = build_rows(&state, &prefs());
+        assert!(rows.iter().find(|row| row.id == "alice|top").unwrap().unread);
+        LIST.with(|l| *l.borrow_mut() = state);
+        mark_read_local(&mut rows, "alice|sibling");
+        assert!(!rows.iter().find(|row| row.id == "alice|top").unwrap().unread);
+    }
+
     /// Settings > Message list > Show tags in the list, and General > Date format region.
     #[test]
     fn the_tag_chips_and_the_date_region_follow_their_settings() {
@@ -3152,7 +3772,7 @@ mod tests {
         let g = cached_list(&["a", "b", "c"]);
         let states = SyncStates { account: c.state_key(), query: "q1".into(), email: "e1".into(), thread: "t1".into() };
         LIST.with(|l| l.borrow_mut().sync = Some(states.clone()));
-        let job = SyncJob { filter: json!({"inMailbox": "mb1"}), states, generation: g, seq: 0 };
+        let job = SyncJob { filter: json!({"inMailbox": "mb1"}), states, generation: g, seq: 0, removals: 0, collapse: false, loaded: vec![] };
         let delta = crate::jmap::ListDelta { query_state: "q2".into(), email_state: "e2".into(), thread_state: "t2".into(), ..Default::default() };
         sync_landed(&c, job, Ok(Some(delta)));
         assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
@@ -3162,7 +3782,7 @@ mod tests {
     fn a_refresh_loses_to_a_reload() {
         let c = test_client();
         let g = cached_list(&["a", "b", "c"]);
-        let job = ReloadJob { filter: json!({"inMailbox": "mb1"}), n: 3, generation: g, loaded: vec![], unread_first: None, seq: 0 };
+        let job = ReloadJob { filter: json!({"inMailbox": "mb1"}), n: 3, generation: g, loaded: vec![], unread_first: None, collapse: false, seq: 0, removals: 0 };
         reload_landed(&c, &job, Ok((lpage(&["a", "b", "c", "d"]), 0)));
         assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
     }
@@ -3173,9 +3793,32 @@ mod tests {
         let g = cached_list(&["a", "b", "c"]);
         let m = start_more().expect("a next page");
         let (landed, _) = more_loaded(&m, Ok(lpage(&["d", "e"])));
-        assert!(matches!(landed, MoreLanded::Append(_)));
+        assert_eq!(landed, if m.collapse { MoreLanded::Rebuild } else { MoreLanded::Append(3) });
         assert!(!list_refreshed(&c, g, Ok((lpage(&["x", "y"]), 0))));
         assert_eq!(shown_ids().len(), 5);
+    }
+
+    #[test]
+    fn a_delta_started_before_a_card_delete_cannot_restore_that_card() {
+        let client = test_client();
+        let generation = cached_list(&["top"]);
+        let states = SyncStates { account: client.state_key(), query: "q".into(), email: "e".into(), thread: "t".into() };
+        LIST.with(|l| {
+            let mut state = l.borrow_mut();
+            state.sync = Some(states.clone());
+            crate::thread_rows::attach(&mut state.emails[0], vec![json!({"id": "sibling"})], "");
+        });
+        let SyncStart::Delta(job) = start_sync(&client) else { panic!("expected a delta"); };
+        remove_local(&["sibling".into()]);
+        let delta = crate::jmap::ListDelta {
+            emails: HashMap::from([("top".into(), job.loaded[0].clone())]),
+            query_state: "new-query".into(),
+            ..Default::default()
+        };
+        assert_eq!(sync_landed(&client, job, Ok(Some(delta))), (false, false));
+        assert_eq!(list_generation(), generation);
+        assert!(email("sibling").is_none());
+        LIST.with(|l| assert_eq!(l.borrow().sync.as_ref(), Some(&states)));
     }
 
     #[test]

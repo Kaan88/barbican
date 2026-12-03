@@ -433,7 +433,7 @@ fn all_mail_scope(boxes: &[Value], configured: Option<Vec<String>>) -> Option<Va
 }
 
 /// One page of a source's inbox (optionally narrowed by a text search).
-fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, all_mail: bool) -> Result<SourcePage, String> {
+fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, collapse: bool, all_mail: bool) -> Result<SourcePage, String> {
     let boxes = mailboxes_of(&src.client, &src.account)?;
     let inbox = inbox_of(&boxes);
     let unread = inbox.and_then(|i| i["unreadEmails"].as_i64()).unwrap_or(0);
@@ -452,33 +452,100 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, 
     } else {
         let inbox_id = inbox.and_then(|m| m["id"].as_str()).ok_or_else(|| format!("{}: no inbox", src.user))?;
         match text {
-            Some(t) => json!({"operator": "AND", "conditions": [{"inMailbox": inbox_id}, {"text": t}]}),
+            Some(t) => {
+                let mut conditions = crate::gsearch::mail_conditions(&crate::gsearch::parse(t));
+                conditions.insert(0, json!({"inMailbox": inbox_id}));
+                json!({"operator": "AND", "conditions": conditions})
+            }
             None => json!({"inMailbox": inbox_id}),
         }
     };
-    let r = src.client.call(json!([
-        ["Email/query", {"accountId": src.account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
+    let (emails, total, threads) = source_list(&src.client, &src.user, src.shared.then_some(src.account.as_str()), boxes, &filter, position, limit, collapse)?;
+    Ok((emails, total, threads, unread))
+}
+
+pub fn fetch_shared(c: &Client, login: &str, account: &str, filter: &Value, position: usize, limit: usize, collapse: bool) -> Result<Page, String> {
+    if login != login_of(c) || !c.account_has("urn:ietf:params:jmap:mail", account) {
+        return Err("This mailbox is no longer shared with the active login.".into());
+    }
+    let boxes = mailboxes_of(c, account)?;
+    source_list(c, login, Some(account), boxes, filter, position, limit, collapse)
+}
+
+fn source_list(c: &Client, login: &str, shared: Option<&str>, boxes: Vec<Value>, filter: &Value, position: usize, limit: usize, collapse: bool) -> Result<Page, String> {
+    let account = shared.unwrap_or(&c.account);
+    let (mut emails, total, threads) = if collapse {
+        // Re-read the source's loaded prefix on paging. A raw offset by displayed
+        // row count would split long threads and repeat them on the next page.
+        source_conversations(c, account, filter, position + limit)?
+    } else {
+        let r = c.call(json!([
+        ["Email/query", {"accountId": account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
             "position": position, "limit": limit, "calculateTotal": true}, "0"],
-        ["Email/get", {"accountId": src.account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
+        ["Email/get", {"accountId": account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
             "properties": crate::jmap::email_list_properties()}, "1"],
-        ["Thread/get", {"accountId": src.account, "#ids": {"resultOf": "1", "name": "Email/get", "path": "/list/*/threadId"}}, "2"]
+        ["Thread/get", {"accountId": account, "#ids": {"resultOf": "1", "name": "Email/get", "path": "/list/*/threadId"}}, "2"]
     ]))?;
-    let total = r[0][1]["total"].as_u64().unwrap_or(0) as usize;
-    let mut emails = r[1][1]["list"].as_array().cloned().unwrap_or_default();
-    let shared = src.shared.then_some(src.account.as_str());
-    let threads = r[2][1]["list"].as_array().map(|l| l.iter().filter_map(|t| {
-        Some((row_id(&src.user, shared, t["id"].as_str()?), t["emailIds"].as_array()?.len()))
-    }).collect()).unwrap_or_default();
-    let key = src.key();
-    let host = crate::avatars::host_of(&src.client.base);
+        (r[1][1]["list"].as_array().cloned().unwrap_or_default(),
+            r[0][1]["total"].as_u64().unwrap_or(0) as usize,
+            r[2][1]["list"].as_array().cloned().unwrap_or_default())
+    };
+    let threads = threads.iter().filter_map(|t| {
+        Some((row_id(login, shared, t["id"].as_str()?), t["emailIds"].as_array()?.len()))
+    }).collect();
+    let key = source_key(login, shared);
+    let host = crate::avatars::host_of(&c.base);
     for m in &mut emails {
         let roles = roles_in(&boxes, m);
         crate::auth::prepare_sender_row(m, &host, &roles, false);
-        tag_row(m, &src.user, shared, &key);
+        tag_row(m, login, shared, &key);
+        if collapse { m["__conversationFilter"] = filter.clone(); }
+        let mailbox = crate::thread_rows::filter_mailbox(filter);
+        if let Some(id) = mailbox { m["__viewMailbox"] = json!(id); }
+        if let Some(others) = m["__threadMembers"].as_array_mut() {
+            for other in others {
+                tag_row(other, login, shared, &key);
+                if let Some(id) = mailbox { other["__viewMailbox"] = json!(id); }
+            }
+        }
     }
     // the rows' folders are this account's: their roles and move targets are read from here
     remember_boxes(&key, boxes);
-    Ok((emails, total, threads, unread))
+    if collapse { merge_sorted(&mut emails); }
+    Ok((emails, total, threads))
+}
+
+/// Read enough messages for a page of conversations. Grouping is local to this
+/// JMAP account. The count query needs no Email/get and supplies the exact total.
+fn source_conversations(c: &Client, account: &str, filter: &Value, limit: usize) -> Result<(Vec<Value>, usize, Vec<Value>), String> {
+    let r = c.call(json!([["Email/query", {"accountId": account, "filter": filter,
+        "collapseThreads": true, "limit": 0, "calculateTotal": true}, "count"]]))?;
+    let total = r[0][1]["total"].as_u64().ok_or("The server did not return a conversation count.")? as usize;
+    let mut rows = vec![];
+    let mut seen = HashSet::new();
+    let mut pos = 0;
+    while rows.len() < total.min(limit) {
+        let r = c.call(json!([
+            ["Email/query", {"accountId": account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
+                "position": pos, "limit": limit.min(c.max_get()).max(1)}, "0"],
+            ["Email/get", {"accountId": account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
+                "properties": crate::jmap::email_list_properties()}, "1"]
+        ]))?;
+        let ids = r[0][1]["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if ids.is_empty() { break; }
+        pos += ids.len();
+        let mut page = r[1][1]["list"].as_array().cloned().unwrap_or_default();
+        // Group in the query's chronological order so an older pinned reply
+        // cannot take the lead.
+        let order: HashMap<_, _> = ids.iter().enumerate().filter_map(|(i, v)| Some((v.as_str()?, i))).collect();
+        page.sort_by_key(|m| order.get(m["id"].as_str().unwrap_or("")).copied().unwrap_or(usize::MAX));
+        rows.extend(page.into_iter().filter(|m| crate::thread_rows::key(m).is_none_or(|t| seen.insert(t.to_string())))
+            .take(total.min(limit) - rows.len()));
+    }
+    let tids: Vec<_> = seen.into_iter().map(Value::from).collect();
+    let threads = c.get_all("Thread/get", account, &tids, None)?;
+    c.fill_conversations(account, filter, &mut rows, &threads, r[0][1]["queryState"].as_str())?;
+    Ok((rows, total, threads))
 }
 
 /// Give a fetched message its unified row id (the server id stays in `__id`) and source.
@@ -501,7 +568,7 @@ fn ts(m: &Value) -> i64 {
 pub fn merge_sorted(list: &mut Vec<Value>) {
     let mut seen = HashSet::new();
     list.retain(|m| seen.insert((m["__src"].as_str().unwrap_or("").to_string(), m["id"].as_str().unwrap_or("").to_string())));
-    list.sort_by_key(|m| (m["keywords"]["$pinned"] != true, std::cmp::Reverse(ts(m))));
+    list.sort_by_key(|m| (!crate::thread_rows::any_keyword(m, "$pinned"), std::cmp::Reverse(ts(m))));
 }
 
 /// Per-source counts of loaded rows: the position of each source's next page.
@@ -517,14 +584,14 @@ pub type Page = (Vec<Value>, usize, HashMap<String, usize>);
 
 /// One merged page: each source from `pos[key]` (0 when absent), `limit[key]` messages
 /// (`default_limit` when absent). Returns (emails, summed total, thread sizes).
-pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, all_mail: bool) -> Result<Page, String> {
+pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, all_mail: bool) -> Result<Page, String> {
     let srcs = sources();
     if srcs.is_empty() { return Err("No account is connected.".into()); }
     let handles: Vec<_> = srcs.into_iter().map(|s| {
         let p = pos.get(&s.key()).copied().unwrap_or(0);
         let l = limit.get(&s.key()).copied().unwrap_or(default_limit).max(1);
         let text = text.clone();
-        std::thread::spawn(move || (s.key(), source_page(&s, text.as_deref(), p, l, all_mail)))
+        std::thread::spawn(move || (s.key(), source_page(&s, text.as_deref(), p, l, collapse, all_mail)))
     }).collect();
     let (mut all, mut total, mut threads, mut errs) = (vec![], 0, HashMap::new(), vec![]);
     let mut counts = HashMap::new();
@@ -591,7 +658,7 @@ pub fn watch(user: &str, on_change: Notify) {
         let n2 = on_change.clone();
         // every event is seen (a ping every 30 s), so a stopped watcher closes its connection
         // within half a minute
-        let res = c.watch(&["Email", "Mailbox"], &mut |ev| {
+        let res = c.watch(&["Email", "Thread", "Mailbox"], &mut |ev| {
             if !live() { return false; }
             if let crate::jmap::PushEvent::State(v) = &ev {
                 // its folders changed: the copy and move pickers load them again
@@ -677,6 +744,49 @@ pub fn shared_apply(c: &Client, account: &str, ids: &[String], action: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_folder_groups_locally_and_stamps_every_action_member() {
+        let row = |id: &str, day: usize| json!({"id": id, "threadId": "thread",
+            "mailboxIds": {"box": true}, "receivedAt": format!("2026-12-{day:02}T10:00:00Z")});
+        let mut c = Client::fake("https://mail.example.test", "own", &[], move |calls| {
+            Ok(calls.as_array().unwrap().iter().map(|call| {
+                let args = &call[1];
+                assert_eq!(args["accountId"], "shared");
+                let result = match call[0].as_str().unwrap() {
+                    "Mailbox/get" => json!({"list": [{"id": "box", "role": "inbox"}]}),
+                    "Email/query" if args["limit"] == 0 => {
+                        assert_eq!(args["collapseThreads"], true);
+                        json!({"ids": [], "total": 1})
+                    }
+                    "Email/query" => {
+                        assert!(args.get("collapseThreads").is_none());
+                        assert_eq!(args["filter"], json!({"inMailbox": "box"}));
+                        json!({"ids": ["new", "old"]})
+                    }
+                    "Email/get" if args.get("#ids").is_some() => json!({"list": [row("old", 1), row("new", 2)]}),
+                    "Email/get" => {
+                        assert_eq!(args["ids"], json!(["old"]));
+                        json!({"list": [row("old", 1)]})
+                    }
+                    "Thread/get" => json!({"list": [{"id": "thread", "emailIds": ["old", "new"]}]}),
+                    other => panic!("Unexpected call {other}"),
+                };
+                json!([call[0], result, call[2]])
+            }).collect())
+        });
+        c.session["accounts"]["shared"]["accountCapabilities"]["urn:ietf:params:jmap:mail"] = json!({});
+        c.set_live_session(c.session.clone());
+        let login = c.username.clone();
+        let (rows, total, counts) = fetch_shared(&c, &login, "shared", &json!({"inMailbox":"box"}), 0, 50, true).unwrap();
+        let rep = row_id(&login, Some("shared"), "new");
+        let old = row_id(&login, Some("shared"), "old");
+        assert_eq!(total, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], rep);
+        assert_eq!(counts[&row_id(&login, Some("shared"), "thread")], 2);
+        assert_eq!(crate::thread_rows::action_ids(&rows, std::slice::from_ref(&rep)), [rep.clone(), old]);
+    }
 
     #[test]
     fn a_rejected_login_waits_for_a_new_sign_in_and_is_announced_once() {

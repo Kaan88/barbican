@@ -66,8 +66,9 @@ pub enum Ask {
     OpenLink(String),
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
-    Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<String> },
-    Phish { ids: Vec<String>, address: String, omitted: String },
+    Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<String>, conversations: Option<usize> },
+    Phish { ids: Vec<String>, address: String, omitted: String, conversations: Option<usize> },
+    CopyConversation { ids: Vec<String>, dest: crate::copymsg::Dest, generation: u64, conversations: usize },
     BlockSender { id: String, sender: String, rule: Value },
     ReplaceContact { name: String, address: String },
     /// Turning Trash or Junk retention on for one account (its `state_key`, shown as `label`):
@@ -587,11 +588,17 @@ impl Shell {
                 "Only messages saved in this file will be moved.".into(),
                 if *action == "archive" { "Archive" } else { "Move to Trash" },
             ),
-            Ask::Mail { ids, action, permanent, .. } => {
-                let what = if ids.len() == 1 { "this message".into() } else { format!("{} messages", ids.len()) };
+            Ask::Mail { ids, action, permanent, conversations, .. } => {
+                let what = match conversations {
+                    Some(1) => "this conversation".into(),
+                    Some(n) => format!("{n} conversations"),
+                    None if ids.len() == 1 => "this message".into(),
+                    None => format!("{} messages", ids.len()),
+                };
                 if !permanent.is_empty() && permanent.len() != ids.len() {
-                    (format!("Delete {} for good and move {} to Trash?", permanent.len(), ids.len() - permanent.len()),
-                        "Messages deleted for good cannot be restored.".into(), "Delete messages")
+                    (format!("Delete {what}?"),
+                        format!("Messages deleted for good cannot be restored. {} will be deleted for good and {} moved to Trash.",
+                            permanent.len(), ids.len() - permanent.len()), "Delete messages")
                 } else if !permanent.is_empty() {
                     (format!("Delete {what} for good?"), "This cannot be undone.".into(), "Delete for good")
                 } else if action == "archive" {
@@ -600,9 +607,13 @@ impl Shell {
                     (format!("Move {what} to Trash?"), "You can restore messages from Trash.".into(), "Delete")
                 }
             }
-            Ask::Phish { ids, address, omitted } => ("Report phishing?".into(),
+            Ask::Phish { ids, address, omitted, conversations } => (
+                conversations.map_or_else(|| "Report phishing?".into(), |n| format!("Report phishing in {}?", conversation_count(n))),
                 format!("{}\nUndo cannot recall reports already sent. {omitted}",
                     crate::phishflow::confirm_text(address, ids.len())), "Report phishing"),
+            Ask::CopyConversation { ids, conversations, .. } => (
+                format!("Copy {}?", conversation_count(*conversations)),
+                format!("{} messages will be copied to the selected folder.", ids.len()), "Copy"),
             Ask::BlockSender { sender, .. } => (format!("Block {sender}?"),
                 "Future messages from this sender will go to Junk.".into(), "Block sender"),
             Ask::ReplaceContact { .. } => ("Discard the contact you are editing?".into(),
@@ -662,11 +673,15 @@ impl Shell {
             Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
             Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),
             Ask::Phish { ids, address, .. } => self.report_phishing(cx, ids, &address),
+            Ask::CopyConversation { ids, dest, generation, .. } => {
+                if generation == mail::list_generation() { self.copy_messages(cx, ids, dest); }
+                else { self.status = "The list changed. Check the selection and try again.".into(); }
+            }
             Ask::BlockSender { id, rule, .. } => self.save_reader_rule(cx, &id, rule),
             Ask::ReplaceContact { name, address } => self.open_sender_contact(&name, &address),
-            Ask::Mail { ids, action, generation, card, permanent } => {
+            Ask::Mail { ids, action, generation, card, permanent, conversations } => {
                 let ids = (generation == mail::list_generation())
-                    .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::email(id).is_some() })).flatten();
+                    .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::has_email(id) })).flatten();
                 let folder = if card { mail::CONV } else { self.open.as_deref().unwrap_or_default() };
                 let ids = ids.filter(|ids| {
                     let now: HashSet<_> = mail::role_groups(folder, ids).into_iter()
@@ -676,7 +691,7 @@ impl Shell {
                 });
                 match ids {
                     Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
-                    Some(ids) => { self.act_with_confirm(cx, ids, &action, true); }
+                    Some(ids) => { self.act_with_confirm(cx, ids, &action, true, conversations.is_some()); }
                     None => self.status = "The list changed. Check the selection and try again.".into(),
                 }
             }
@@ -955,7 +970,7 @@ impl Shell {
         }
         let msgs: Vec<Value> = ids.iter().filter_map(|i| mail::email(i)).collect();
         match mdnd::mail_drop_action(&target, &msgs) {
-            Some((action, ids)) => { self.act(cx, ids, &action); }
+            Some((action, ids)) => { self.act(cx, ids, &action, true); }
             None => {
                 if let MailDrop::Folder(f) = &target { self.status = format!("Already in {}", self.tree.label(&Key::Folder(f.clone()))); }
             }
@@ -1060,7 +1075,9 @@ impl Shell {
                 let body = self.list_body(&f);
                 let rows: Vec<Value> = self.mlist.visible_rows().into_iter().filter_map(|r| {
                     let rect = self.mlist.row_rect(body, r)?;
-                    Some(json!({"r": r, "id": self.mlist.rows.get(r).map(|m| m.id.clone()), "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h}))
+                    let row = self.mlist.rows.get(r)?;
+                    Some(json!({"r": r, "id": row.id, "sender": row.sender, "threads": row.threads,
+                        "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h}))
                 }).collect();
                 Value::Array(rows).to_string()
             }
@@ -1099,9 +1116,14 @@ impl Shell {
             },
             _ => json!({"dragging": self.fm.drag.is_dragging() || self.fm.reorder.is_dragging(), "target": format!("{:?}", self.fm.drag.target()),
                 "folder_drop": self.fm.reorder.target().map(|t| json!({"id": t.id, "zone": t.zone})), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
-                "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus))}).to_string(),
+                "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus)),
+                "ask_title": self.fm.ask.as_ref().map(|a| self.ask_words(a).0)}).to_string(),
         }
     }
+}
+
+fn conversation_count(n: usize) -> String {
+    if n == 1 { "this conversation".into() } else { format!("{n} conversations") }
 }
 
 fn pinned_ids(boxes: &[Value]) -> HashSet<String> {
