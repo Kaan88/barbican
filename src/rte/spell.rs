@@ -1,9 +1,9 @@
 //! Spell checking with the Windows spell checker (ISpellChecker, the engine Edge and
-//! WebView2 use), in the writing language from settings. Results are cached per text,
-//! so only changed paragraphs are checked again while typing.
+//! WebView2 use) or with Hunspell on Linux, in the writing language from settings.
+//! The composer's spelling worker keeps results outside the edit in its cached snapshot.
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}};
 
 /// Language tag for the `writingLanguage` setting ("auto" = the Windows user locale).
 pub fn language_tag(pref: &str, user_locale: &str) -> String {
@@ -140,62 +140,91 @@ mod sys {
 }
 
 struct State {
-    /// (enabled, language tag) from settings, re-read every few seconds.
-    config: Option<(Instant, bool, String)>,
+    config: Option<(bool, String, String)>,
+    revision: u64,
     checker: Option<(String, Option<sys::Checker>)>,
-    cache: HashMap<String, Vec<(usize, usize)>>,
 }
 
 thread_local! {
-    static ST: RefCell<State> = RefCell::new(State { config: None, checker: None, cache: HashMap::new() });
+    static ST: RefCell<State> = const { RefCell::new(State { config: None, revision: 0, checker: None }) };
 }
+
+static IGNORED: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static DICTIONARY_CHANGE: AtomicU64 = AtomicU64::new(0);
 
 fn config(st: &mut State) -> (bool, String) {
-    let fresh = st.config.as_ref().is_some_and(|(t, _, _)| t.elapsed() < Duration::from_secs(3));
-    if !fresh {
-        let p = crate::settings::Settings::load();
-        let on = p.bool("spellCheck", true);
-        let tag = language_tag(&p.str("writingLanguage", "auto"), &sys::user_locale());
-        st.config = Some((Instant::now(), on, tag));
+    let on = crate::settings::bool_pref("spellCheck", true);
+    let language = crate::settings::str_pref("writingLanguage", "auto");
+    if st.config.as_ref().is_none_or(|(enabled, pref, _)| *enabled != on || *pref != language) {
+        let tag = language_tag(&language, &sys::user_locale());
+        st.config = Some((on, language, tag));
+        st.revision = st.revision.wrapping_add(1);
     }
-    let (_, on, tag) = st.config.clone().unwrap();
-    (on, tag)
+    (on, st.config.as_ref().unwrap().2.clone())
 }
 
-fn with_checker<R>(f: impl FnOnce(&sys::Checker, &mut HashMap<String, Vec<(usize, usize)>>) -> R) -> Option<R> {
+fn with_checker<R>(f: impl FnOnce(&sys::Checker) -> R) -> Option<R> {
     ST.with(|s| {
         let mut st = s.borrow_mut();
         let (on, tag) = config(&mut st);
         if !on { return None; }
         if st.checker.as_ref().is_none_or(|(t, _)| *t != tag) {
-            st.cache.clear();
             st.checker = Some((tag.clone(), sys::create(&tag)));
         }
-        let State { checker, cache, .. } = &mut *st;
-        let c = checker.as_ref()?.1.as_ref()?;
-        Some(f(c, cache))
+        let c = st.checker.as_ref()?.1.as_ref()?;
+        Some(f(c))
     })
 }
 
 /// Settings changed: re-read them on the next check.
-pub fn reload() { ST.with(|s| s.borrow_mut().config = None); }
+pub fn reload() { DICTIONARY_CHANGE.fetch_add(1, Ordering::Relaxed); }
+
+pub fn revision() -> (u64, u64) {
+    ST.with(|s| {
+        let mut st = s.borrow_mut();
+        config(&mut st);
+        (st.revision, DICTIONARY_CHANGE.load(Ordering::Relaxed))
+    })
+}
 
 /// Misspelled words of a paragraph as byte ranges (empty when spell checking is off).
 pub fn misspelled(text: &str) -> Vec<(usize, usize)> {
     if text.trim().is_empty() { return vec![]; }
-    with_checker(|c, cache| {
-        if let Some(r) = cache.get(text) { return r.clone(); }
-        let r: Vec<(usize, usize)> = utf16_to_bytes(text, &c.check(text)).into_iter()
-            .filter(|&(s, e)| !skip_word(token(text, s, e))).collect();
-        if cache.len() > 2000 { cache.clear(); }
-        cache.insert(text.to_string(), r.clone());
-        r
-    }).unwrap_or_default()
+    let hits = with_checker(|c| utf16_to_bytes(text, &c.check(text))).unwrap_or_default();
+    if hits.is_empty() { return hits; }
+    let prefs = crate::settings::snapshot();
+    ST.with(|s| {
+        let st = s.borrow();
+        let Some((_, _, lang)) = st.config.as_ref() else { return Vec::new() };
+        let added = prefs.get("spellingDictionary").and_then(|v| v.get(lang));
+        let ignored = IGNORED.lock().unwrap_or_else(|e| e.into_inner());
+        hits.into_iter().filter(|&(a, b)| {
+            if a >= b || skip_word(token(text, a, b)) { return false; }
+            let word = text[a..b].to_lowercase();
+            !ignored.contains(&(lang.clone(), word.clone()))
+                && added.and_then(|v| v.get(&word)).is_none()
+        }).collect()
+    })
 }
 
-pub fn suggestions(word: &str) -> Vec<String> { with_checker(|c, _| c.suggest(word)).unwrap_or_default() }
-pub fn add(word: &str) { with_checker(|c, cache| { c.add(word); cache.clear(); }); }
-pub fn ignore(word: &str) { with_checker(|c, cache| { c.ignore(word); cache.clear(); }); }
+pub fn suggestions(word: &str) -> Vec<String> { with_checker(|c| c.suggest(word)).unwrap_or_default() }
+/// Use the mdmail profile's dictionary so an edit does not change other applications.
+pub fn add(word: &str) {
+    let (_, lang) = ST.with(|s| config(&mut s.borrow_mut()));
+    crate::settings::update_pref("spellingDictionary", |old| {
+        let mut dict = old.filter(|v| v.is_object()).cloned().unwrap_or_else(|| serde_json::json!({}));
+        if !dict[&lang].is_object() { dict[&lang] = serde_json::json!({}); }
+        dict[&lang][word.to_lowercase()] = serde_json::Value::Bool(true);
+        dict
+    });
+    reload();
+}
+
+pub fn ignore(word: &str) {
+    let (_, lang) = ST.with(|s| config(&mut s.borrow_mut()));
+    IGNORED.lock().unwrap_or_else(|e| e.into_inner()).insert((lang, word.to_lowercase()));
+    reload();
+}
 
 #[cfg(test)]
 mod tests {
