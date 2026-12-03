@@ -494,6 +494,7 @@ impl Page {
                 rows.push(row("button", "memory.delete-legacy".into(), "Old notes from before account memory", "", "Delete old notes"));
             }
         }
+        if id == "appearance" { rows.extend(crate::shared_mail::settings_rows(s)); }
         without_store_rows(rows, self.store)
     }
 

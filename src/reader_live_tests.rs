@@ -8,9 +8,13 @@ const URL: &str = "http://127.0.0.1:18090";
 fn connect(user: &str, password_var: &str) -> Client {
     let password = std::env::var(password_var).expect("set the loopback test account's password");
     let mut c = Client::connect(URL, user, &password, "").expect("loopback sign-in");
-    // The fixture advertises the loopback listener by its hostname. Connect only by IPv4.
+    // Redirect only the fixture's known localhost aliases to its test listener. After a
+    // restart Stalwart may advertise the default HTTPS session URLs until setup settles.
     for key in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
-        if let Some(path) = c.session[key].as_str().and_then(|url| url.strip_prefix("http://localhost:18090/")) {
+        let path = c.session[key].as_str().and_then(|url| {
+            url.strip_prefix("http://localhost:18090/").or_else(|| url.strip_prefix("https://localhost/"))
+        });
+        if let Some(path) = path {
             c.session[key] = json!(format!("{URL}/{path}"));
         }
     }
@@ -18,8 +22,207 @@ fn connect(user: &str, password_var: &str) -> Client {
     c
 }
 
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_shared_mailbox() {
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let tag = format!("v32push{}", chrono::Utc::now().timestamp_millis());
+    let folder = bob.create_mailbox(&tag, None).expect("create temporary mailbox as Bob");
+    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
+    let find_notices = || crate::notices::list_shares(&alice).unwrap_or_default().into_iter()
+        .filter(|n| n["objectId"] == folder.as_str() && n["objectAccountId"] == bob.account.as_str())
+        .filter_map(|n| n["id"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+    cleanup.extra.push(Box::new(|| {
+        let ids: Vec<_> = matching(&bob, &tag).iter()
+            .filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
+        if !ids.is_empty() { let _ = bob.destroy(&ids); }
+        let _ = bob.delete_mailbox(&folder);
+        for calls in crate::notices::destroy_calls("ShareNotification", &alice.account, &find_notices(), alice.max_set()) {
+            let _ = alice.request(calls);
+        }
+    }));
+
+    let mime = format!("From: bob@barbican.test\r\nTo: alice@barbican.test\r\nSubject: {tag}\r\n\r\nShared mailbox test.\r\n");
+    let blob = bob.upload(mime.into_bytes(), "message/rfc822").expect("upload fixture without sending").0;
+    let import = bob.call(json!([["Email/import", {"accountId": bob.account, "emails": {
+        "probe": {"blobId": blob, "mailboxIds": {&folder: true}, "keywords": {}}
+    }}, "fixture"]])).expect("import fixture");
+    let id = import[0][1]["created"]["probe"]["id"].as_str().expect("fixture id");
+    let share_path = format!("shareWith/{}", alice.account);
+    let grant = |rights| {
+        let result = bob.request(json!([["Mailbox/set", {"accountId": bob.account, "update": {
+            &folder: {&share_path: rights}
+        }}, "share"]])).expect("set sharing on the temporary mailbox");
+        assert!(result[0][1]["updated"].get(&folder).is_some(), "ACL update: {:?}", result[0][1]["notUpdated"]);
+    };
+    grant(json!({"mayReadItems": true, "maySetSeen": true, "maySetKeywords": true}));
+    let shared = crate::shared_mail::fetch(&alice, true).expect("rediscover shares through Alice");
+    assert!(shared.iter().any(|a| a.id == bob.account && a.boxes.iter().any(|b| b["id"] == folder.as_str())));
+    let user = "alice@barbican.test";
+    let row_folder = crate::unified::row_id(user, Some(&bob.account), &folder);
+    let (page, _) = crate::mail::fetch_list(&alice, crate::mail::folder_filter(&row_folder, None), 25, &[], None).unwrap();
+    let row = crate::unified::row_id(user, Some(&bob.account), id);
+    assert_eq!(page.emails[0]["id"], row);
+    let scoped = alice.scoped(&bob.account);
+    let (message, _) = crate::msgload::fetch_for_open(&scoped, &row, false).unwrap();
+    assert_eq!(message["subject"], tag);
+    let plan = crate::mail::ApplyPlan {
+        action: "star".into(), ids: vec![id.into()], shared: Some(bob.account.clone()), permanent: false, read_after: false,
+        removed: false, archive_mode: String::new(), received: vec![], close_reader: false, open_next: None,
+    };
+    crate::mail::apply_remote(&alice, &plan).expect("star using Alice's shared permissions");
+    assert_eq!(bob.email_body(id).unwrap()["keywords"]["$flagged"], true);
+    assert!(matching(&alice, &tag).is_empty());
+    eprintln!("PASS shared folder discovery, list, reader and star route through the grantor's account");
+    let shares: Vec<_> = crate::notices::list_shares(&alice).unwrap().into_iter()
+        .filter(|n| n["objectId"] == folder.as_str() && n["objectAccountId"] == bob.account.as_str()).collect();
+    assert_eq!(shares.len(), 1);
+    crate::notices::retain_server_notices(&alice, user, &shares, &[], |_| Some(tag.clone()));
+    let entry = crate::notices::center(|c| c.entries.iter().find(|e| e.title.contains(&tag)).cloned(), false)
+        .expect("new share is in the centre");
+    crate::notices::center(|c| c.mark_read(&entry.id), true);
+    crate::notices::retain_server_notices(&alice, user, &shares, &[], |_| Some(tag.clone()));
+    assert!(crate::notices::center(|c| c.entries.iter().find(|e| e.id == entry.id).is_some_and(|e| e.read), false));
+    crate::notices::acknowledge_test_notice(&alice, &entry.id).expect("acknowledge the test share on the server");
+    assert!(crate::shared_mail::fetch(&alice, true).unwrap().iter().any(|a| a.id == bob.account
+        && a.boxes.iter().any(|b| b["id"] == folder.as_str())), "acknowledging a notice leaves the ACL in place");
+    crate::notices::center(|c| c.remove(&entry.id), true);
+    assert!(find_notices().is_empty());
+    eprintln!("PASS live share notice is retained, marked read and acknowledged on dismissal");
+    grant(Value::Null);
+    let after = crate::shared_mail::fetch(&alice, true).expect("rediscover after revoke");
+    assert!(!after.iter().any(|a| a.id == bob.account && a.boxes.iter().any(|b| b["id"] == folder.as_str())));
+    drop(cleanup);
+    assert!(matching(&bob, &tag).is_empty());
+    assert!(!bob.mailboxes().unwrap().iter().any(|b| b["id"] == folder.as_str()));
+    assert!(find_notices().is_empty());
+    eprintln!("PASS removed the grant, fixture message, folder and its notices");
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_event_notice() {
+    let user = "alice@barbican.test";
+    let alice = connect(user, "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let acc = alice.account_for(crate::calendar::CAL);
+    let tag = format!("v32push{}", chrono::Utc::now().timestamp_millis());
+    let create = alice.call(json!([["Calendar/set", {"accountId": acc, "create": {"x": {"name": tag}}}, "0"]])).unwrap();
+    let calendar = create[0][1]["created"]["x"]["id"].as_str().expect("created test calendar").to_owned();
+    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
+    cleanup.extra.push(Box::new(|| {
+        let _ = alice.call(json!([["Calendar/set", {"accountId": acc, "destroy": [&calendar]}, "0"]]));
+        let shares: Vec<_> = crate::notices::list_shares(&bob).unwrap_or_default().into_iter()
+            .filter(|n| n["objectType"] == "Calendar" && n["objectId"] == calendar && n["objectAccountId"] == acc)
+            .filter_map(|n| n["id"].as_str().map(str::to_owned)).collect();
+        for calls in crate::notices::destroy_calls("ShareNotification", &bob.account, &shares, bob.max_set()) { let _ = bob.request(calls); }
+    }));
+    let grant = alice.call(json!([["Calendar/set", {"accountId": acc, "update": {
+        &calendar: {"shareWith": {&bob.account: {"mayReadItems": true, "mayWriteAll": true}}}
+    }}, "0"]])).unwrap();
+    assert!(grant[0][1]["updated"].get(&calendar).is_some(), "share temporary calendar: {:?}", grant[0][1]["notUpdated"]);
+    let create = bob.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false,
+        "create": {"x": {"@type": "Event", "title": tag, "start": "2027-01-10T10:00:00",
+        "timeZone": "Etc/UTC", "duration": "PT1H", "calendarIds": {&calendar: true}}}}, "0"]])).unwrap();
+    let event = create[0][1]["created"]["x"]["id"].as_str()
+        .unwrap_or_else(|| panic!("create shared event: {:?}", create[0][1]["notCreated"])).to_owned();
+    let (a, b, account, cleanup_event) = (&alice, &bob, &acc, event.clone());
+    cleanup.extra.push(Box::new(move || {
+        let _ = b.call(json!([["CalendarEvent/set", {"accountId": account, "sendSchedulingMessages": false, "destroy": [&cleanup_event]}, "0"]]));
+        let ids: Vec<_> = crate::notices::list_events(a).unwrap_or_default().into_iter()
+            .filter(|n| n["calendarEventId"] == cleanup_event).filter_map(|n| n["id"].as_str().map(str::to_owned)).collect();
+        for calls in crate::notices::destroy_calls("CalendarEventNotification", account, &ids, a.max_set()) { let _ = a.request(calls); }
+    }));
+    let notes: Vec<_> = crate::notices::list_events(&alice).unwrap().into_iter()
+        .filter(|n| n["calendarEventId"] == event && n["isDraft"] != true).collect();
+    assert!(!notes.is_empty(), "Bob's write on the shared calendar produces a notice for Alice");
+    crate::notices::retain_server_notices(&alice, user, &[], &notes, |_| None);
+    let entry = crate::notices::center(|c| c.entries.iter().find(|e| e.title.contains(&tag)).cloned(), false).unwrap();
+    assert_eq!(entry.kind, crate::notices::Kind::Calendar);
+    assert!(!entry.read);
+    crate::notices::center(|c| c.mark_read(&entry.id), true);
+    crate::notices::acknowledge_test_notice(&alice, &entry.id).expect("acknowledge only the created test notice");
+    crate::notices::center(|c| c.remove(&entry.id), true);
+    assert!(!crate::notices::list_events(&alice).unwrap().iter().any(|n| n["calendarEventId"] == event));
+    drop(cleanup);
+    assert!(!crate::calendar::fetch_all(&alice).unwrap().cals.iter().any(|x| x["name"] == tag));
+    assert!(!crate::notices::list_shares(&bob).unwrap().iter().any(|n| n["objectType"] == "Calendar" && n["objectId"] == calendar && n["objectAccountId"] == acc));
+    eprintln!("PASS retained, read and dismissed a live event notice generated without sending mail, then restored both accounts");
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart Alice test account"]
+fn live_pim_push() {
+    fn alice() -> Client {
+        connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD")
+    }
+    let c = alice();
+    let tag = format!("v32push{}", chrono::Utc::now().timestamp_millis());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = alice();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = cancel.clone();
+    std::thread::spawn(move || {
+        let result = watcher.watch(&["AddressBook", "FileNode", "Identity", "Calendar", "CalendarEvent"], &mut |event| {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+            tx.send(Ok(event)).is_ok()
+        });
+        if let Err(error) = result { let _ = tx.send(Err(error)); }
+    });
+    let mut cleanup = Cleanup { alice: &c, bob: &c, tag: &tag, extra: vec![] };
+    cleanup.extra.push(Box::new(move || cancel.store(true, std::sync::atomic::Ordering::Relaxed)));
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("open push").expect("push response"), jmap::PushEvent::Open);
+    let book_acc = c.account_for("urn:ietf:params:jmap:contacts");
+    let file_acc = c.account_for("urn:ietf:params:jmap:filenode");
+    let cal_acc = c.account_for(crate::calendar::CAL);
+    let id_acc = crate::identities::account(&c);
+    let create = |ty: &str, acc: &str, v: Value| {
+        let res = c.call(json!([[format!("{ty}/set"), {"accountId": acc, "create": {"probe": v}}, "0"]])).unwrap();
+        res[0][1]["created"]["probe"]["id"].as_str()
+            .unwrap_or_else(|| panic!("{ty} fixture refused: {:?}", res[0][1]["notCreated"])).to_owned()
+    };
+    let destroy = |ty: &'static str, acc: String, id: String| {
+        let client = &c;
+        Box::new(move || {
+            let _ = client.call(json!([[format!("{ty}/set"), {"accountId": acc, "destroy": [id]}, "0"]]));
+        })
+    };
+    let book = create("AddressBook", &book_acc, json!({"name": tag}));
+    cleanup.extra.push(destroy("AddressBook", book_acc, book.clone()));
+    let file = crate::files::create_in(&c, true, &file_acc, None, &tag, None).expect("create test Files folder");
+    cleanup.extra.push(destroy("FileNode", file_acc, file.clone()));
+    let identity = create("Identity", &id_acc, json!({"name": tag, "email": "alice@barbican.test"}));
+    cleanup.extra.push(destroy("Identity", id_acc, identity.clone()));
+    let calendar = create("Calendar", &cal_acc, json!({"name": tag, "isVisible": true, "isSubscribed": true}));
+    cleanup.extra.push(destroy("Calendar", cal_acc.clone(), calendar.clone()));
+    let event = create("CalendarEvent", &cal_acc, json!({"@type": "Event", "title": tag,
+        "start": "2027-01-10T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H", "calendarIds": {&calendar: true}}));
+    cleanup.extra.push(destroy("CalendarEvent", cal_acc, event.clone()));
+
+    let mut types = std::collections::HashSet::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !["AddressBook", "FileNode", "Identity", "Calendar", "CalendarEvent"].iter().all(|t| types.contains(*t)) {
+        let ev = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_else(|e| panic!("Waited for PIM push types, got {types:?}: {e}")).expect("read push");
+        if let jmap::PushEvent::State(state) = ev { types.extend(crate::livesync::pushed_types(&state, &c.account)); }
+    }
+    let refresh = crate::ui::timers::refresh_for(types.iter().map(String::as_str));
+    assert!(refresh.contacts && refresh.files && refresh.identities && refresh.calendar);
+    // The UI loads these same collections after receiving the coalesced signal.
+    let has_book = || crate::contacts::fetch(&c).unwrap().unwrap().books.iter().any(|b| b["id"] == book);
+    let has_file = || crate::files::fetch_nodes(&c).unwrap().nodes.iter().any(|n| n["name"] == tag);
+    let has_identity = || crate::livesync::load_identities(&c).unwrap().0.iter().any(|i| i["id"] == identity);
+    let has_calendar = || crate::calendar::fetch_all(&c).unwrap().cals.iter().any(|b| b["id"] == calendar);
+    assert!(has_book() && has_file() && has_identity() && has_calendar());
+    eprintln!("PASS loopback EventSource reported calendar, event, address book, file and identity changes");
+    drop(cleanup);
+    assert!(!has_book() && !has_file() && !has_identity() && !has_calendar());
+    eprintln!("PASS removed the temporary PIM fixtures");
+}
+
 fn matching(c: &Client, tag: &str) -> Vec<Value> {
-    let ids = c.query_all("Email/query", &c.account, json!({"subject": tag})).expect("query tagged mail");
+    let ids = c.query_all("Email/query", &c.account, json!({"filter": {"subject": tag}})).expect("query tagged mail");
     c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "subject", "keywords", "mailboxIds", "blobId"])))
         .expect("read tagged mail").into_iter().filter(|m| m["subject"].as_str().is_some_and(|s| s.contains(tag))).collect()
 }
@@ -39,6 +242,491 @@ impl Drop for Cleanup<'_> {
             if !ids.is_empty() { eprintln!("Cleaned {} tagged messages", client.destroy(&ids).expect("delete only test mail")); }
         }
     }
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_composer_merged_cid_and_missing() {
+    use crate::{compose, ui::composer::Composer};
+
+    // Teardown receives only IDs returned when creating a fixture, or a delivery
+    // authenticated against the ID and payload of this test's own submission.
+    #[derive(Default)]
+    struct Created<'a> {
+        mail: Vec<(&'a Client, String)>,
+        submission: Option<(&'a Client, String)>,
+    }
+    impl Created<'_> {
+        fn clean(&mut self) -> bool {
+            let mut ok = true;
+            if let Some((client, id)) = self.submission.take() {
+                let account = client.account_for("urn:ietf:params:jmap:submission");
+                let r = client.call(json!([["EmailSubmission/set", {"accountId": account, "destroy": [id]}, "cleanup"]]));
+                ok &= r.is_ok_and(|r| r[0][1]["destroyed"].as_array().is_some_and(|l| l.contains(&json!(id))));
+            }
+            for (client, id) in self.mail.drain(..).rev() {
+                ok &= client.destroy(&[id]).is_ok();
+            }
+            ok
+        }
+    }
+    impl Drop for Created<'_> {
+        fn drop(&mut self) { if !self.clean() { eprintln!("Could not clean every tracked fixture ID"); } }
+    }
+
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let account_mail = |client: &Client| client.query_all("Email/query", &client.account, json!({})).unwrap();
+    let (alice_before, bob_before) = (account_mail(&alice), account_mail(&bob));
+    let mut created = Created::default();
+    let tag = format!("v34composer{}", chrono::Utc::now().timestamp_millis());
+    let cid = format!("{tag}@barbican.test");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([60, 100, 155, 255]))
+        .write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let logo = base64::engine::general_purpose::STANDARD.encode(png.get_ref());
+    let mime = format!("From: Bob <bob@barbican.test>\r\nTo: Alice <alice@barbican.test>\r\n\
+        Subject: {tag} original\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=logo\r\n\r\n\
+        --logo\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello Alice <img src=\"cid:{cid}\"></p>\r\n\
+        --logo\r\nContent-Type: image/png\r\nContent-ID: <{cid}>\r\nContent-Disposition: inline; filename=logo.png\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\n{logo}\r\n--logo--\r\n");
+    let inbox = bob.role_ids().unwrap().remove("inbox").unwrap();
+    let blob = bob.upload(mime.into_bytes(), "message/rfc822").unwrap().0;
+    let response = bob.call(json!([["Email/import", {"accountId": bob.account, "emails": {
+        "source": {"blobId": blob, "mailboxIds": {inbox: true}}
+    }}, "source"]])).unwrap();
+    let source = response[0][1]["created"]["source"]["id"].as_str().unwrap();
+    created.mail.push((&bob, source.into()));
+    let (original, _) = crate::msgload::fetch_for_open(&bob, source, false).unwrap();
+    let opened = compose::start(compose::ComposeKind::Reply, Some(&original), "alice@barbican.test", &[]);
+    compose::not_answering();
+    let (attachments, inline) = compose::take_carried();
+    assert!(attachments.is_empty() && inline.len() == 1);
+    let inline = inline.into_iter().map(|(cid, mut part)| {
+        let metadata = json!({"blobId": part.blob_id, "name": part.name, "type": part.mime});
+        part.blob_id = crate::reader::carry_blob(&bob, &alice, &alice.account, &metadata).unwrap();
+        (cid, part)
+    }).collect();
+    compose::put_carried(attachments, inline);
+    let mut composer = Composer::new("Reply", source, &opened);
+    composer.missing = Some("1".into());
+    assert!(composer.insert_body_text(&format!("Reply payload {tag}")));
+    composer.body_dirty = true;
+    composer.track_quote();
+    composer.sync_body();
+    let mut outgoing = compose::outgoing(&composer.saved_form());
+    outgoing.from = "alice@barbican.test".into();
+    let saved = alice.save_draft(&outgoing, None, &[]).unwrap();
+    created.mail.push((&alice, saved.clone()));
+
+    let (saved_message, _) = crate::msgload::fetch_for_open(&alice, &saved, false).unwrap();
+    assert!(compose::composer_draft(&saved_message));
+    let opened = compose::start_draft(&saved_message).0;
+    let mut composer = Composer::new("Draft", "", &opened);
+    composer.missing = compose::missing_mark(&saved_message);
+    assert_eq!(composer.missing.as_deref(), Some("1"));
+    let mut outgoing = compose::outgoing(&composer.saved_form());
+    let entry = crate::recovery::Entry::from_outgoing("local", "fixture", "Draft", "", 0, &outgoing);
+    assert_eq!(entry.to_outgoing().missing_attachments.as_deref(), Some("1"));
+    assert_eq!(outgoing.inline.len(), 1);
+    assert_eq!(outgoing.inline[0].0, cid);
+    assert_eq!(outgoing.replaces_draft.as_deref(), Some(saved.as_str()));
+    eprintln!("PASS a cross-account CID reply reopened in Composer and retained the draft-only mark in recovery");
+
+    // Explicitly confirm the missing-attachments warning for this fixture.
+    outgoing.missing_attachments = None;
+    outgoing.from = "alice@barbican.test".into();
+    outgoing.hold_seconds = 3;
+    let sub = alice.send_message(&outgoing).unwrap().expect("fixture needs delayed send capability");
+    created.submission = Some((&alice, sub.clone()));
+    let account = alice.account_for("urn:ietf:params:jmap:submission");
+    let response = alice.call(json!([["EmailSubmission/get", {"accountId": account,
+        "ids": [sub], "properties": ["emailId"]}, "submission"]])).unwrap();
+    let sent_id = response[0][1]["list"][0]["emailId"].as_str().unwrap();
+    created.mail.push((&alice, sent_id.into()));
+    let sent = alice.email_full(sent_id, false).unwrap();
+    let message_id = sent["messageId"].as_array().filter(|ids| !ids.is_empty()).expect("outgoing Message-ID");
+    let mut delivered = None;
+    for _ in 0..90 {
+        let candidates = bob.query_all("Email/query", &bob.account, json!({"filter": {"subject": tag}})).unwrap();
+        for id in candidates.iter().filter_map(Value::as_str) {
+            let m = bob.email_full(id, false).unwrap();
+            if m["messageId"].as_array() == Some(message_id) && m["subject"] == outgoing.subject
+                && crate::body_text(&m).1.contains(&format!("Reply payload {tag}")) {
+                assert!(!bob_before.contains(&json!(id)));
+                created.mail.push((&bob, id.into()));
+                delivered = Some(m);
+                break;
+            }
+        }
+        if delivered.is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    let delivered = delivered.expect("Bob received the message from this exact submission");
+    assert!(compose::missing_mark(&delivered).is_none());
+    let part = delivered["attachments"].as_array().unwrap().iter().find(|p| p["cid"] == cid).unwrap();
+    assert_eq!(part["type"], "image/png");
+    let bytes = bob.download(part["blobId"].as_str().unwrap(), "logo.png", "image/png").unwrap();
+    assert_eq!(&bytes, png.get_ref());
+    eprintln!("PASS Bob received the original CID and PNG bytes without the private draft header");
+    let tracked = created.mail.clone();
+    assert!(created.clean());
+    let (alice_after, bob_after) = (account_mail(&alice), account_mail(&bob));
+    assert!(tracked.iter().all(|(client, id)| {
+        let after = if client.username == alice.username { &alice_after } else { &bob_after };
+        !after.contains(&json!(id))
+    }));
+    assert!(alice_before.iter().all(|id| alice_after.contains(id)));
+    assert!(bob_before.iter().all(|id| bob_after.contains(id)));
+    eprintln!("PASS teardown retained all {} Alice and {} Bob pre-existing messages", alice_before.len(), bob_before.len());
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_composer_recheck() {
+    use crate::{compose, ui::composer::Composer};
+    use crate::jmap::Outgoing;
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let tag = format!("v33composer{}", chrono::Utc::now().timestamp_millis());
+    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
+    let mut outgoing = Outgoing {
+        from: "alice@barbican.test".into(), to: "bob@barbican.test".into(),
+        subject: format!("{tag} rejected"), text: tag.clone(), ..Default::default()
+    };
+    let draft = alice.save_draft(&outgoing, None, &[]).unwrap();
+    let drafts = alice.role_ids().unwrap().remove("drafts").unwrap();
+    let draft_ids = || alice.query_all("Email/query", &alice.account, json!({"filter": {"inMailbox": drafts}})).unwrap();
+    let before = draft_ids();
+    outgoing.replaces_draft = Some(draft.clone());
+    outgoing.send_at = Some((chrono::Utc::now() + chrono::Duration::days(8)).timestamp_millis());
+    assert!(alice.max_delayed_send() > 8 * 86400, "fixture must let the attempt reach SMTP");
+    let error = alice.send_message(&outgoing).unwrap_err();
+    assert!(error.contains("later than the server allows"), "{error}");
+    assert_eq!(alice.max_delayed_send(), 7 * 86400, "the rejection came from SMTP");
+    let after = draft_ids();
+    assert_eq!(before.len(), after.len(), "failed sends must not add a draft");
+    assert_eq!(matching(&alice, &tag).iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), [&draft]);
+    eprintln!("PASS eight-day rejection left {} drafts and kept the original", after.len());
+
+    // Send the exact subject, using the unique test tag in the body for cleanup.
+    let body_tag = format!("{tag}subject");
+    for account in [&alice, &bob] {
+        let tagged = body_tag.clone();
+        cleanup.extra.push(Box::new(move || {
+            let ids = account.query_all("Email/query", &account.account, json!({"filter": {"body": tagged}})).unwrap()
+                .into_iter().filter_map(|id| {
+                    let id = id.as_str()?;
+                    let mail = account.email_full(id, false).ok()?;
+                    (mail["subject"] == "[Internal] x" && crate::body_text(&mail).1.trim() == tagged)
+                        .then(|| id.to_string())
+                }).collect::<Vec<_>>();
+            if !ids.is_empty() { assert_eq!(account.destroy(&ids).unwrap(), ids.len()); }
+        }));
+    }
+    alice.send_message(&Outgoing {
+        subject: "[Internal] x".into(), text: body_tag.clone(), send_at: None, replaces_draft: None,
+        ..outgoing.clone()
+    }).unwrap();
+    let receive = |client: &Client, filter: Value| {
+        for _ in 0..80 {
+            let ids = client.query_all("Email/query", &client.account, json!({"filter": filter})).unwrap();
+            if let Some(id) = ids.first().and_then(Value::as_str) { return client.email_full(id, false).unwrap(); }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        panic!("loopback delivery did not arrive");
+    };
+    let received = receive(&bob, json!({"body": body_tag}));
+    assert_eq!(received["subject"], "[Internal] x");
+    assert!(crate::classification::Label::from_draft(&received).is_none());
+    eprintln!("PASS unlabeled delivery kept [Internal] x exactly");
+
+    // Outlook-style raw MIME with a generic content type and an unhelpful extension.
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([51, 110, 166, 255]))
+        .write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let logo = base64::engine::general_purpose::STANDARD.encode(&png);
+    let cid = format!("{tag}@barbican.test");
+    let bg = format!("background-{cid}");
+    let raw = format!("From: Bob <bob@barbican.test>\r\nTo: Alice <alice@barbican.test>\r\n\
+        Subject: {tag} Outlook\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=fixture\r\n\r\n\
+        --fixture\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+        <table background=\"cid:{bg}\"><tr><td style=\"background-image:url(cid:{bg})\">See [Inline image 2] in my last mail.\r\n\
+        <img src=\"cid:{cid}\"></td></tr></table>\r\n\
+        --fixture\r\nContent-Type: application/octet-stream\r\nContent-ID: <{cid}>\r\n\
+        Content-Disposition: inline; filename=logo.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n{logo}\r\n\
+        --fixture\r\nContent-Type: application/octet-stream\r\nContent-ID: <{bg}>\r\n\
+        Content-Disposition: inline; filename=background.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n{logo}\r\n--fixture--\r\n");
+    let inbox = alice.role_ids().unwrap().remove("inbox").unwrap();
+    let blob = alice.upload(raw.into_bytes(), "message/rfc822").unwrap().0;
+    let response = alice.call(json!([["Email/import", {"accountId": alice.account, "emails": {
+        "outlook": {"blobId": blob, "mailboxIds": {inbox: true}, "keywords": {}}
+    }}, "fixture"]])).unwrap();
+    let msg_id = response[0][1]["created"]["outlook"]["id"].as_str().unwrap();
+    let (original, _) = crate::msgload::fetch_for_open(&alice, msg_id, false).unwrap();
+    assert_eq!(original["__cidImageMime"][&cid], "image/png");
+    let opened = compose::start(compose::ComposeKind::Reply, Some(&original), "alice@barbican.test", &[]);
+    let mut compose_box = Composer::new("Reply", msg_id, &opened);
+    assert!(compose_box.insert_body_text("I can still read [Inline image 2]."));
+    compose_box.body_dirty = true;
+    compose_box.track_quote();
+    compose_box.sync_body();
+    let mut reply = compose::outgoing(&compose_box.form());
+    reply.from = "alice@barbican.test".into();
+    reply.subject = format!("{tag} reply");
+    assert_eq!(reply.inline.len(), 2, "the background and img are both CID parts");
+    let saved = alice.save_draft(&reply, None, &[]).unwrap();
+    let (message, _) = crate::msgload::fetch_for_open(&alice, &saved, false).unwrap();
+    assert_eq!(message["__cidImageMime"][&cid], "image/png");
+    assert!(compose::composer_draft(&message), "own quoted draft should reopen in composer");
+    let (opened, _) = compose::start_draft(&message);
+    let mut compose_box = Composer::new("Draft", "", &opened);
+    assert!(compose_box.insert_body_text("Reopened. "));
+    compose_box.body_dirty = true;
+    compose_box.track_quote();
+    compose_box.sync_body();
+    let mut edited = compose::outgoing(&compose_box.form());
+    edited.from = "alice@barbican.test".into();
+    alice.send_message(&edited).unwrap();
+    let received = receive(&bob, json!({"subject": format!("{tag} reply")}));
+    let (html, text) = crate::body_text(&received);
+    assert!(html.contains("I can still read [Inline image 2].") && html.contains("See [Inline image 2] in my last mail."));
+    assert!(text.contains("[Inline image 2]"));
+    assert!(html.contains(&format!("background=\"cid:{bg}\"")) && html.contains(&format!("url(cid:{bg})")));
+    for id in [cid, bg] {
+        let att = received["attachments"].as_array().unwrap().iter().find(|a| a["cid"] == id).unwrap();
+        assert_eq!(att["type"], "application/octet-stream");
+        assert_eq!(bob.download(att["blobId"].as_str().unwrap(), "logo.bin", "application/octet-stream").unwrap(), png);
+    }
+    eprintln!("PASS reopened own reply with octet-stream img and background and delivered both Content-IDs byte-for-byte");
+    drop(cleanup);
+    assert!(matching(&alice, &tag).is_empty() && matching(&bob, &tag).is_empty());
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_composer_parity() {
+    use crate::{classification::Label, compose, tplflow, ui::composer::Composer};
+    use crate::jmap::{Attachment, Outgoing};
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let tag = format!("v32composer{}", chrono::Utc::now().timestamp_millis());
+    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
+    let raster = image::RgbaImage::from_pixel(3, 2, image::Rgba([51, 110, 166, 255]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    raster.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let (blob, size) = alice.upload(png.clone(), "image/png").unwrap();
+    let cid = format!("{tag}@barbican.test");
+    let outgoing = Outgoing {
+        from: "alice@barbican.test".into(), to: "bob@barbican.test".into(), subject: format!("{tag} inline"),
+        text: "First\nLast".into(),
+        html: Some(format!("<p>First</p><img src=\"cid:{cid}\"><p>Last</p>")),
+        inline: vec![(cid.clone(), Attachment { blob_id: blob, name: "probe.png".into(), mime: "image/png".into(), size })],
+        priority: 1, classification: Some(Label::Confidential), ..Default::default()
+    };
+    // Import a Bulwark-compatible draft as MIME so its HTML and SIO-Label do not come from mdmail.
+    let rich_cid = format!("rich-{cid}");
+    let rich_html = format!("<div><strong>Formatted</strong> <a href=\"https://example.test\">link</a><ul><li>List item</li></ul><img src=\"cid:{rich_cid}\" alt=\"Signature logo\"></div>");
+    let logo = base64::engine::general_purpose::STANDARD.encode(&png);
+    let mime = format!("From: Alice <alice@barbican.test>\r\nTo: Bob <bob@barbican.test>\r\n\
+        Subject: [Confidential] {tag} rich draft\r\nSIO-Label: marking=\"CONFIDENTIAL\"; fgcolor=#000000; bgcolor=#d97706\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=fixture\r\n\r\n\
+        --fixture\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{rich_html}\r\n\
+        --fixture\r\nContent-Type: image/png\r\nContent-ID: <{rich_cid}>\r\nContent-Disposition: inline; filename=logo.png\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\n{logo}\r\n--fixture--\r\n");
+    let roles = alice.role_ids().unwrap();
+    let mailbox = &roles["drafts"];
+    let blob = alice.upload(mime.into_bytes(), "message/rfc822").unwrap().0;
+    let response = alice.call(json!([["Email/import", {"accountId": alice.account, "emails": {
+        "rich": {"blobId": blob, "mailboxIds": {mailbox: true}, "keywords": {"$draft": true}}
+    }}, "fixture"]])).unwrap();
+    let rich = response[0][1]["created"]["rich"]["id"].as_str().unwrap();
+    let (message, _) = crate::msgload::fetch_for_open(&alice, rich, false).unwrap();
+    assert!(!compose::composer_draft(&message), "rich drafts stay in the reader");
+    assert_eq!(Label::from_draft(&message), Some(Label::Confidential));
+    let after = alice.email_full(rich, false).unwrap();
+    let html_body = after["htmlBody"][0]["partId"].as_str().unwrap();
+    assert!(after["bodyValues"][html_body]["value"].as_str().unwrap().contains(&rich_html));
+    eprintln!("PASS imported Bulwark-format CID draft stays on the reader path and keeps the server HTML and label.");
+
+    let draft = alice.save_draft(&outgoing, None, &[]).expect("store test draft");
+    let message = alice.email_full(&draft, false).unwrap();
+    assert!(compose::composer_draft(&message));
+    assert_eq!(compose::draft_priority(&message), 1);
+    assert_eq!(Label::from_draft(&message), Some(Label::Confidential));
+    let (opening, previews) = compose::start_draft(&message);
+    assert_eq!(previews[0].0, cid);
+    let mut composer = Composer::new("Draft", "", &opening);
+    composer.priority = compose::draft_priority(&message);
+    composer.classification = Label::from_draft(&message);
+    composer.body.set_caret(0);
+    assert!(composer.body.insert("Edited\n"));
+    composer.body_dirty = true;
+    composer.sync_body();
+    let mut edited = compose::outgoing(&composer.form());
+    edited.from = "alice@barbican.test".into();
+    assert!(edited.html.as_deref().unwrap().contains(&cid));
+    assert_eq!(alice.download(&edited.inline[0].1.blob_id, "probe.png", "image/png").unwrap(), png);
+    // Recover after hard termination of a child using the editor and the production recovery store.
+    let temp = std::env::temp_dir().join(format!("mdmail-{tag}"));
+    std::fs::create_dir(&temp).unwrap();
+    cleanup.extra.push(Box::new(move || {
+        let _ = std::fs::remove_file(temp.join("message.json"));
+        let _ = std::fs::remove_file(temp.join("drafts.json"));
+        let _ = std::fs::remove_dir(temp);
+    }));
+    let temp = std::env::temp_dir().join(format!("mdmail-{tag}"));
+    std::fs::write(temp.join("message.json"), message.to_string()).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "reader::live_tests::recovery_crash_child"])
+        .env("MDMAIL_INLINE_RECOVERY_CHILD", &temp)
+        .stdout(std::process::Stdio::null()).spawn().unwrap();
+    let journal = temp.join("drafts.json");
+    for _ in 0..100 {
+        if journal.exists() || child.try_wait().unwrap().is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    assert!(!child.wait().unwrap().success());
+    let restored = crate::recovery::read_at(&journal).pop().unwrap().to_outgoing();
+    assert_eq!(restored.replaces_draft.as_deref(), Some(draft.as_str()));
+    assert!(restored.text.contains("Restored edit"));
+    let restored_id = alice.save_draft(&restored, restored.replaces_draft.as_deref(), &[]).unwrap();
+    let recovered = alice.email_full(&restored_id, false).unwrap();
+    let part = recovered["attachments"].as_array().unwrap().iter()
+        .find(|a| a["cid"].as_str().is_some_and(|c| c.trim_matches(['<', '>']) == cid)).unwrap();
+    assert_eq!(alice.download(part["blobId"].as_str().unwrap(), "probe.png", "image/png").unwrap(), png);
+    let mut invalid = restored.clone();
+    invalid.inline[0].0 = "new-missing-image@barbican.test".into();
+    invalid.inline[0].1.blob_id = "invalid-blob-id".into();
+    invalid.html = invalid.html.map(|html| html.replace(&cid, &invalid.inline[0].0));
+    invalid.replaces_draft = Some(restored_id.clone());
+    assert!(alice.save_draft(&invalid, Some(&restored_id), &[]).is_err());
+    assert!(matching(&alice, &tag).iter().any(|m| m["id"] == restored_id));
+    edited.replaces_draft = Some(restored_id);
+    edited.hold_seconds = 5;
+    eprintln!("PASS terminated editor child, restored CID draft with identical image bytes; failed replacement left it intact.");
+    alice.send_message(&edited).expect("send the tagged test message");
+    let mut received = None;
+    for _ in 0..40 {
+        if let Some(id) = matching(&bob, &tag).first().and_then(|m| m["id"].as_str()).map(String::from) {
+            received = Some(bob.email_full(&id, false).unwrap());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let received = received.expect("bob's test mail");
+    assert_eq!(received["subject"], format!("[Confidential] {tag} inline"));
+    assert_eq!(compose::draft_priority(&received), 1);
+    assert_eq!(Label::from_draft(&received), Some(Label::Confidential));
+    let headers = received["headers"].as_array().unwrap();
+    assert_eq!(crate::reader::header(headers, "SIO-Label").as_deref(), Some("marking=\"CONFIDENTIAL\"; fgcolor=#000000; bgcolor=#d97706"));
+    assert_eq!(crate::reader::header(headers, "Sensitivity").as_deref(), Some("Company-Confidential"));
+    let part = received["attachments"].as_array().unwrap().iter()
+        .find(|a| a["cid"].as_str().is_some_and(|c| c.trim_matches(['<', '>']) == cid)).expect("received CID");
+    assert_eq!(bob.download(part["blobId"].as_str().unwrap(), "probe.png", "image/png").unwrap(), png);
+    assert!(crate::body_text(&received).0.contains("Edited"));
+
+    let send_at = chrono::Local::now() + chrono::Duration::minutes(32);
+    let (date, time) = (send_at.format("%Y-%m-%d").to_string(), send_at.format("%H:%M").to_string());
+    let chosen = crate::schedule::chosen(None, &date, &time, alice.max_delayed_send(), chrono::Local::now())
+        .expect("validate a custom schedule time");
+    let held = Outgoing {
+        from: "alice@barbican.test".into(), to: "bob@barbican.test".into(),
+        subject: format!("{tag} held"), text: "Scheduled".into(), send_at: Some(chosen.timestamp_millis()),
+        ..Default::default()
+    };
+    let submission = alice.send_message(&held).expect("hold the tagged test message").expect("submission id");
+    let cancelled = alice.cancel_submission(&submission).expect("cancel the tagged submission");
+    assert!(cancelled.is_some());
+
+    let roles = alice.role_ids().unwrap();
+    let inbox = roles["inbox"].clone();
+    let mut fields = crate::templates::Fields { name: tag.clone(), subject: "Hello {{name}}".into(), body: "Hi {{name}}".into(), ..Default::default() };
+    tplflow::save_fields(&alice, &fields, false).expect("save template");
+    let template = crate::templates::list(&alice).unwrap().into_iter().find(|t| t["name"] == tag).expect("read template");
+    let key = format!("metadata/org.bulwarkmail.template.{}", template["id"].as_str().unwrap());
+    let account = &alice;
+    cleanup.extra.push(Box::new(move || {
+        let (_, failed) = account.update("Mailbox/set", &account.account, vec![(inbox.clone(), json!({key.clone(): null}))]).unwrap();
+        assert!(failed.is_empty(), "cleanup test template");
+    }));
+    let (names, mut values) = tplflow::fill_values(&template, "Alice");
+    assert_eq!(names, ["name"]);
+    values.insert("name".into(), "Bob".into());
+    fields.body = tplflow::render(&template, &values, true).body;
+    assert_eq!(fields.body, "Hi Bob");
+    let _ = crate::contacts_x::load_directory(&alice).expect("directory lookup");
+    drop(cleanup);
+    assert!(matching(&alice, &tag).is_empty() && matching(&bob, &tag).is_empty());
+    assert!(crate::templates::list(&alice).unwrap().iter().all(|t| t["name"] != tag));
+}
+
+#[test]
+#[ignore = "launched and terminated by live_composer_parity"]
+fn recovery_crash_child() {
+    let Some(dir) = std::env::var_os("MDMAIL_INLINE_RECOVERY_CHILD").map(std::path::PathBuf::from) else { return };
+    let message: Value = serde_json::from_slice(&std::fs::read(dir.join("message.json")).unwrap()).unwrap();
+    assert!(crate::compose::composer_draft(&message));
+    let (opening, _) = crate::compose::start_draft(&message);
+    let mut editor = crate::ui::composer::Composer::new("Draft", "", &opening);
+    editor.body.set_caret(0);
+    assert!(editor.insert_body_text("Restored edit\n"));
+    editor.body_dirty = true;
+    editor.sync_body();
+    let mut outgoing = crate::compose::outgoing(&editor.form());
+    outgoing.from = "alice@barbican.test".into();
+    let entry = crate::recovery::Entry::from_outgoing("crash", "alice@barbican.test", "Draft", "", 0, &outgoing);
+    crate::recovery::put_at(&dir.join("drafts.json"), entry);
+    std::thread::sleep(std::time::Duration::from_secs(15));
+}
+
+#[test]
+#[ignore = "waits past the delivery time on the loopback fixture"]
+fn live_composer_cancelled_schedule() {
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let tag = format!("v32cancel{}", chrono::Utc::now().timestamp_millis());
+    let cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
+    let send_at = chrono::Utc::now() + chrono::Duration::minutes(3);
+    let mut message = jmap::Outgoing {
+        from: "alice@barbican.test".into(), to: "bob@barbican.test".into(),
+        subject: format!("{tag} cancel"), text: "Loopback cancelled schedule test".into(),
+        send_at: Some(send_at.timestamp_millis()), ..Default::default()
+    };
+    let id = alice.send_message(&message).unwrap().unwrap();
+    assert!(alice.cancel_submission(&id).unwrap().is_some());
+    eprintln!("Cancelled the tagged submission. Waiting past its release.");
+    let limit = i64::try_from(alice.max_delayed_send()).unwrap();
+    assert!(limit > 60);
+    let now = chrono::Utc::now();
+    message.send_at = Some((now + chrono::Duration::seconds(limit + 60)).timestamp_millis());
+    assert!(alice.send_message(&message).unwrap_err().contains("later than the server allows"));
+    message.send_at = Some((now + chrono::Duration::seconds(limit - 60)).timestamp_millis());
+    let limit_id = match alice.send_message(&message) {
+        Ok(id) => id.unwrap(),
+        Err(error) => {
+            assert!(error.contains("later than the server allows"), "{error}");
+            let effective = i64::try_from(alice.max_delayed_send()).unwrap();
+            assert!(effective < limit, "the SMTP limit must come from the server's response");
+            eprintln!("Advertised limit: {limit}s, enforced by Stalwart: {effective}s.");
+            let now = chrono::Utc::now();
+            message.send_at = Some((now + chrono::Duration::seconds(effective + 60)).timestamp_millis());
+            assert!(alice.send_message(&message).unwrap_err().contains("later than the server allows"));
+            message.send_at = Some((now + chrono::Duration::seconds(effective - 60)).timestamp_millis());
+            alice.send_message(&message).unwrap().unwrap()
+        }
+    };
+    assert!(alice.cancel_submission(&limit_id).unwrap().is_some());
+    eprintln!("Schedule boundary passed. No tagged messages will be left pending.");
+    while chrono::Utc::now() < send_at + chrono::Duration::seconds(12) {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    assert!(matching(&bob, &tag).is_empty(), "the cancelled mail was delivered");
+    drop(cleanup);
+    assert!(matching(&alice, &tag).is_empty());
 }
 
 #[test]
@@ -79,7 +767,7 @@ fn live_reader_parity() {
     crate::compose::reset();
     assert_eq!(carried.iter().map(|a| (a.name.as_str(), a.blob_id.as_str())).collect::<Vec<_>>(), [("winmail.dat", winmail_blob.as_str())]);
     let fwd = jmap::Outgoing { subject: format!("Fwd: {tag} calendar"), attachments: carried, ..Default::default() };
-    let fwd_draft = alice.save_draft(&fwd, None).expect("save the forward as a draft");
+    let fwd_draft = alice.save_draft(&fwd, None, &[]).expect("save the forward as a draft");
     let fwd_saved = alice.email_body(&fwd_draft).unwrap();
     assert_eq!(fwd_saved["attachments"][0]["name"], "winmail.dat");
     assert_eq!(alice.download(fwd_saved["attachments"][0]["blobId"].as_str().unwrap(), "winmail.dat", "application/ms-tnef").unwrap(), crate::tnef::demo_bytes());
@@ -98,7 +786,7 @@ fn live_reader_parity() {
     let outgoing = jmap::Outgoing { subject: format!("Fwd: {tag}"), attachments: vec![jmap::Attachment {
         name: crate::dlnames::forward_name(&body), blob_id: blob.to_string(), size: raw.len(), mime: "message/rfc822".into(),
     }], ..Default::default() };
-    let draft = alice.save_draft(&outgoing, None).expect("save forwarded attachment without sending");
+    let draft = alice.save_draft(&outgoing, None, &[]).expect("save forwarded attachment without sending");
     let saved = alice.email_body(&draft).unwrap();
     assert_eq!(saved["attachments"][0]["type"], "message/rfc822");
     eprintln!("PASS source preserves MIME bytes; forwarding saves a real message/rfc822 attachment");

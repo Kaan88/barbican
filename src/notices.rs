@@ -3,16 +3,14 @@
 //! * ShareNotification (RFC 9670 §3): someone shared a collection with the user, changed their
 //!   access or took it away. CalendarEventNotification (draft-ietf-jmap-calendars §7): another
 //!   participant invited the user, changed or cancelled an event. Both are pulled at sign-in (the
-//!   push stream's open) and on their push, shown as toasts and then destroyed on the server
-//!   ("acknowledged"), as Bulwark does (lib/pending-notification-store.ts:44-93,
+//!   push stream's open) and on their push. Bulwark shows toasts and acknowledges them (lib/pending-notification-store.ts:44-93,
 //!   components/layout/share-notification-toaster.tsx:91-144,
 //!   components/layout/calendar-event-notification-toaster.tsx:17-58,
 //!   stores/email-store.ts:7566-7579, lib/jmap/client.ts:8085-8133 and 8441-8471).
 //! * The centre behind the bell in the rail (components/notifications/notification-center.tsx,
 //!   stores/notification-center-store.ts): the last 50 warnings and errors, newest first, kept on
-//!   this device until the last account signs out; an entry is unread until "Mark all read",
-//!   "Clear" empties the list. Bulwark records error and warning toasts there
-//!   (stores/toast-store.ts:57-63): of ours, a revoked share and a cancelled event.
+//!   this device until the last account signs out. The notice is acknowledged after the
+//!   centre stores it and the toast runs. Reading and dismissing the history are local.
 use crate::jmap::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -20,6 +18,7 @@ use std::sync::Mutex;
 
 /// Bulwark MAX_ENTRIES (stores/notification-center-store.ts:10).
 pub const MAX_ENTRIES: usize = 50;
+const MAX_SERVER_ENTRIES_PER_LOGIN: usize = 500;
 pub const FILE: &str = "notification-center.json";
 const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
 
@@ -55,8 +54,8 @@ pub struct Entry {
 }
 
 /// The list behind the bell.
-#[derive(Default, Debug, PartialEq)]
-pub struct Center { pub entries: Vec<Entry>, next: u64 }
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Center { pub entries: Vec<Entry>, dismissed: Vec<String>, next: u64 }
 
 impl Center {
     /// Takes out the entries of mail that belongs to one of the logins `accounts` (their sender
@@ -64,9 +63,11 @@ impl Center {
     pub fn drop_accounts(&mut self, accounts: &[&str]) {
         self.entries.retain(|e| {
             let acc = crate::notify::parse_mail_context(&e.target).and_then(|r| r.account)
-                .or_else(|| e.target.strip_prefix("calendar:").filter(|a| !a.is_empty()).map(String::from));
+                .or_else(|| e.target.strip_prefix("calendar:").filter(|a| !a.is_empty()).map(String::from))
+                .or_else(|| notice_login(&e.id));
             !acc.as_deref().is_some_and(|a| accounts.contains(&a))
         });
+        self.dismissed.retain(|id| !notice_login(id).as_deref().is_some_and(|a| accounts.contains(&a)));
     }
     /// Newest first, the last [`MAX_ENTRIES`] kept.
     pub fn add(&mut self, level: Level, title: &str, body: &str, time: i64) -> String {
@@ -77,30 +78,64 @@ impl Center {
         self.next += 1;
         let id = format!("{time:x}-{}", self.next);
         self.entries.insert(0, Entry { id: id.clone(), time, level, title: title.into(), body: body.into(), read: false, kind, target: target.into() });
-        self.entries.truncate(MAX_ENTRIES);
+        self.trim();
         id
     }
     /// Unread entries of a kind (`None`: all).
     pub fn unread_of(&self, kind: Option<Kind>) -> usize { self.entries.iter().filter(|e| !e.read && kind.is_none_or(|k| e.kind == k)).count() }
     /// Removes one entry.
-    pub fn remove(&mut self, id: &str) { self.entries.retain(|e| e.id != id); }
+    pub fn remove(&mut self, id: &str) {
+        if self.entries.iter().any(|e| e.id == id) { self.remember_dismissed(id); }
+        self.entries.retain(|e| e.id != id);
+    }
+
+    fn remember_dismissed(&mut self, id: &str) {
+        if server_notice(id).is_none() || self.dismissed.iter().any(|old| old == id) { return; }
+        self.dismissed.push(id.into());
+        // Keep receipts for notices the user explicitly dismissed before acknowledgement.
+        if self.dismissed.len() > MAX_NOTIFICATIONS { self.dismissed.remove(0); }
+    }
+
+    fn trim(&mut self) {
+        let mut local = 0;
+        let mut server = std::collections::HashMap::new();
+        self.entries.retain(|entry| {
+            let (count, limit) = if let Some((owner, ..)) = server_notice(&entry.id) {
+                (server.entry(owner).or_insert(0), MAX_SERVER_ENTRIES_PER_LOGIN)
+            } else { (&mut local, MAX_ENTRIES) };
+            *count += 1;
+            *count <= limit
+        });
+    }
+
+    pub fn visible_to<'a>(&'a self, owner: Option<&'a str>) -> impl Iterator<Item = &'a Entry> + 'a {
+        self.entries.iter().filter(move |e| server_notice(&e.id).is_none_or(|key| Some(key.0.as_str()) == owner))
+    }
     /// An entry read (the centre marks it when it is opened or its mark is pressed).
     pub fn mark_read(&mut self, id: &str) { for e in self.entries.iter_mut().filter(|e| e.id == id) { e.read = true; } }
     pub fn mark_all_read(&mut self) { for e in &mut self.entries { e.read = true; } }
-    pub fn clear(&mut self) { self.entries.clear(); }
+    pub fn clear(&mut self) {
+        for entry in std::mem::take(&mut self.entries) { self.remember_dismissed(&entry.id); }
+    }
     pub fn unread(&self) -> usize { self.entries.iter().filter(|e| !e.read).count() }
 
     pub fn to_json(&self) -> Value {
-        Value::Array(self.entries.iter().map(|e| json!({"id": e.id, "time": e.time, "level": e.level.name(), "title": e.title, "body": e.body, "read": e.read, "kind": e.kind.name(), "target": e.target})).collect())
+        let entries: Vec<_> = self.entries.iter().map(|e| json!({"id": e.id, "time": e.time, "level": e.level.name(),
+            "title": e.title, "body": e.body, "read": e.read, "kind": e.kind.name(), "target": e.target})).collect();
+        json!({"entries": entries, "dismissed": self.dismissed})
     }
     /// What was saved; malformed entries are dropped (Bulwark isEntry).
     pub fn from_json(v: &Value) -> Center {
-        let entries: Vec<Entry> = v.as_array().map(|a| a.iter().filter_map(|e| Some(Entry {
+        let entries: Vec<Entry> = v.as_array().or_else(|| v["entries"].as_array()).map(|a| a.iter().filter_map(|e| Some(Entry {
             id: e["id"].as_str()?.into(), time: e["time"].as_i64()?, level: Level::parse(e["level"].as_str()?)?,
             title: e["title"].as_str()?.into(), body: e["body"].as_str()?.into(), read: e["read"].as_bool()?,
             kind: Kind::parse(e["kind"].as_str().unwrap_or("")), target: e["target"].as_str().unwrap_or("").into(),
-        })).take(MAX_ENTRIES).collect()).unwrap_or_default();
-        Center { next: entries.len() as u64, entries }
+        })).collect()).unwrap_or_default();
+        let dismissed = v["dismissed"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .filter(|id| server_notice(id).is_some()).take(MAX_NOTIFICATIONS).map(str::to_owned).collect();
+        let mut center = Center { next: entries.len() as u64, entries, dismissed };
+        center.trim();
+        center
     }
 }
 
@@ -174,11 +209,6 @@ pub fn list_events(c: &Client) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-/// Acknowledge shown notifications; a failure only means they show again later (Bulwark logs it).
-pub fn acknowledge(c: &Client, ty: &str, account: &str, ids: &[String]) {
-    for calls in destroy_calls(ty, account, ids, c.max_set()) { let _ = c.request(calls); }
-}
-
 // ---------------- what is shown ----------------
 
 fn who(n: &Value) -> String {
@@ -240,8 +270,7 @@ pub fn share_toasts(notes: &[Value], name_of: impl Fn(&Value) -> Option<String>)
 /// More notifications at once than this come as one summary (MAX_SEPARATE_TOASTS).
 pub const MAX_SEPARATE: usize = 3;
 
-/// The toasts of event notifications, and the drafts: the user's own unsent changes, never
-/// announced but acknowledged as Bulwark does (calendar-event-notification-toaster.tsx:30-50).
+/// The toasts of event notifications, and the IDs of private drafts omitted from them.
 pub fn event_toasts(notes: &[Value]) -> (Vec<Toast>, Vec<String>) {
     let drafts: Vec<String> = notes.iter().filter(|n| n["isDraft"] == true).map(id_of).collect();
     let announced: Vec<&Value> = notes.iter().filter(|n| n["isDraft"] != true).collect();
@@ -288,9 +317,34 @@ pub fn stored_name(n: &Value, l: &Lists) -> Option<String> {
     found.and_then(|x| x["name"].as_str().filter(|s| !s.is_empty()).map(String::from))
 }
 
+/// Look up unnamed grants by object and account, including shares that just arrived and
+/// whose collection is not loaded in the shell yet.
+pub fn lookup_share_names(c: &Client, notes: &[Value]) -> std::collections::HashMap<String, String> {
+    let mut groups: std::collections::HashMap<(&str, &str), Vec<(&str, &str)>> = Default::default();
+    for note in notes {
+        if note["name"].as_str().is_some_and(|name| !name.is_empty()) || share_kind(note) == "revoked" { continue; }
+        let Some(((ty, account), (id, key))) = note["objectType"].as_str().zip(note["objectAccountId"].as_str())
+            .zip(note["objectId"].as_str().zip(note["id"].as_str())) else { continue };
+        if !matches!(ty, "Mailbox" | "Calendar" | "AddressBook" | "FileNode") { continue; }
+        groups.entry((ty, account)).or_default().push((id, key));
+    }
+    let mut names = std::collections::HashMap::new();
+    for ((ty, account), entries) in groups {
+        let ids: HashSet<_> = entries.iter().map(|(id, _)| *id).collect();
+        let Ok(found) = c.get_all(&format!("{ty}/get"), account, &ids.into_iter().map(Value::from).collect::<Vec<_>>(),
+            Some(&json!(["id", "name"]))) else { continue };
+        for (id, key) in entries {
+            if let Some(name) = found.iter().find(|v| v["id"] == id).and_then(|v| v["name"].as_str()).filter(|n| !n.is_empty()) {
+                names.insert(key.to_string(), name.to_string());
+            }
+        }
+    }
+    names
+}
+
 /// Ids already shown for a login: a fetch racing an acknowledge must not show them again
 /// (pending-notification-store.ts:47-49).
-#[derive(Default, Debug)]
+#[derive(Default, Clone, Debug)]
 pub struct Seen { owner: String, ids: HashSet<String> }
 
 impl Seen {
@@ -317,12 +371,33 @@ impl Flights {
 /// A pull's result is used only for the session it was made for.
 pub fn accept(owner: &str, current: Option<&str>) -> bool { current == Some(owner) }
 
-/// A toast to show (`None`: only acknowledge, the drafts), and what to destroy once it was shown.
+/// A toast waiting for the status line of the login it belongs to.
 #[derive(Clone, Debug, PartialEq)]
-pub struct QItem { pub owner: String, pub toast: Option<Toast>, pub ack: (&'static str, String, Vec<String>) }
+pub struct QItem {
+    pub owner: String,
+    members: Vec<(NoticeKind, String)>,
+    away: bool,
+    detailed: bool,
+    pub toast: Toast,
+}
 
-/// The notifications' own toast queue: other toasts cannot drop it, an item is shown only when
-/// the window can show it, and it is acknowledged only once it was shown.
+impl QItem {
+    fn keep_visible(&mut self, visible: impl Fn(&(NoticeKind, String)) -> bool) -> bool {
+        let before = self.members.len();
+        self.members.retain(visible);
+        if self.members.is_empty() { return false; }
+        if self.away || self.members.len() != before {
+            let n = self.members.len();
+            let noun = if n == 1 { "notification" } else { "notifications" };
+            self.toast.text = if self.away { format!("{n} {noun} while you were away") } else { format!("{n} new {noun}") };
+            self.toast.body.clear();
+            self.detailed = false;
+        }
+        true
+    }
+}
+
+/// The notifications' toast queue waits for the window, separately from the centre's history.
 #[derive(Default, Debug)]
 pub struct Queue { items: std::collections::VecDeque<QItem> }
 
@@ -332,14 +407,11 @@ pub enum Next { Idle, Wait, Show(QItem) }
 impl Queue {
     pub fn push(&mut self, item: QItem) { self.items.push_back(item); }
     pub fn clear(&mut self) { self.items.clear(); }
-    /// The next step: items of another login than `current` go (a switch or sign-out); a toast
-    /// waits until the window is `ready` (shown, not minimised, its toast line free); an
-    /// acknowledgement alone goes at once.
+    /// Only the active login’s toasts can show. A switch parks other logins’ toasts.
     pub fn next(&mut self, current: Option<&str>, ready: bool) -> Next {
-        self.items.retain(|i| current == Some(i.owner.as_str()));
-        let Some(front) = self.items.front() else { return Next::Idle };
-        if front.toast.is_some() && !ready { return Next::Wait; }
-        Next::Show(self.items.pop_front().expect("front"))
+        let Some(i) = self.items.iter().position(|item| current == Some(item.owner.as_str())) else { return Next::Idle };
+        if !ready { return Next::Wait; }
+        Next::Show(self.items.remove(i).expect("queued toast"))
     }
 }
 
@@ -356,9 +428,19 @@ pub fn center<T>(f: impl FnOnce(&mut Center) -> T, save: bool) -> T {
     let c = g.get_or_insert_with(|| std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).map(|v| Center::from_json(&v)).unwrap_or_default());
     let out = f(c);
     if save {
-        let _ = if c.entries.is_empty() { std::fs::remove_file(path()) } else { std::fs::write(path(), c.to_json().to_string()) };
+        let _ = save_center(c);
     }
     out
+}
+
+fn save_center(c: &Center) -> std::io::Result<()> {
+    if c.entries.is_empty() && c.dismissed.is_empty() {
+        return match std::fs::remove_file(path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    crate::settings::write_text(&path(), &c.to_json().to_string())
 }
 
 /// Add an entry to the centre (warnings and errors, as Bulwark's toasts do).
@@ -394,84 +476,353 @@ pub fn forget() {
 
 // ---------------- the session's pulls and toast queue ----------------
 
-/// Shown ids of share and of event notifications.
-static SEEN: Mutex<Option<(Seen, Seen)>> = Mutex::new(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NoticeKind { Share, Event }
+
+impl NoticeKind {
+    const ALL: [Self; 2] = [Self::Share, Self::Event];
+    fn ty(self) -> &'static str { match self { Self::Share => "ShareNotification", Self::Event => "CalendarEventNotification" } }
+    fn from_type(ty: &str) -> Option<Self> { Self::ALL.into_iter().find(|kind| kind.ty() == ty) }
+    fn account(self, c: &Client) -> String {
+        match self { Self::Share => c.account.clone(), Self::Event => c.account_for(crate::calendar::CAL) }
+    }
+    fn supported(self, c: &Client) -> bool {
+        c.has(match self { Self::Share => PRINCIPALS, Self::Event => crate::calendar::CAL })
+    }
+    fn properties(self) -> Option<Value> { (self == Self::Event).then(|| json!(EVENT_PROPERTIES)) }
+}
+
+#[derive(Default, Clone)]
+struct Cursor { state: Option<String>, after: Option<i64> }
+
+fn page_calls(kind: NoticeKind, account: &str, position: usize, limit: usize, after: Option<i64>) -> Value {
+    let query = format!("{}/query", kind.ty());
+    let mut args = json!({"accountId": account, "sort": [{"property": "created", "isAscending": true}],
+        "position": position, "limit": limit});
+    if let Some(at) = after.and_then(chrono::DateTime::from_timestamp_millis) {
+        args["filter"] = json!({"after": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)});
+    }
+    let mut get = json!({"accountId": account, "#ids": {"resultOf": "0", "name": query, "path": "/ids"}});
+    if let Some(props) = kind.properties() { get["properties"] = props; }
+    json!([[query, args, "0"], [format!("{}/get", kind.ty()), get, "1"]])
+}
+
+struct Batch { next: Cursor, notes: Vec<Value> }
+
+fn fetch_notices(c: &Client, kind: NoticeKind, cursor: &Cursor, now: i64) -> Result<Batch, String> {
+    let ty = kind.ty();
+    let account = kind.account(c);
+    // Whole-second filters overlap two seconds so changes arriving while the request runs
+    // can appear in the next pull even on servers with second-resolution created times.
+    let after = Some(now.saturating_sub(2_000));
+    if let Some(state) = &cursor.state {
+        if let Some(delta) = crate::livesync::delta(c, ty, &account, state, kind.properties().as_ref())? {
+            return Ok(Batch { next: Cursor { state: Some(delta.state), after }, notes: delta.fetched });
+        }
+    }
+    let state = crate::livesync::state_of(c, ty, &account);
+    let get = format!("{ty}/get");
+    let limit = c.max_get();
+    let mut notes = Vec::new();
+    for position in (0..MAX_NOTIFICATIONS).step_by(limit) {
+        let r = c.request(page_calls(kind, &account, position, limit, cursor.after))?;
+        let (page, n) = listed(&r, &get)?;
+        notes.extend(page);
+        if n < limit { break; }
+    }
+    Ok(Batch { next: Cursor { state, after }, notes })
+}
+
+#[derive(Default)]
+struct PullState {
+    session: std::sync::Weak<Client>,
+    first: i64,
+    cursors: [Cursor; 2],
+    seen: [Seen; 2],
+}
+
+impl PullState {
+    fn begin(&mut self, c: &std::sync::Arc<Client>, now: i64) -> bool {
+        let session = std::sync::Arc::downgrade(c);
+        if self.session.ptr_eq(&session) { return false; }
+        self.session = session;
+        self.first = now;
+        true
+    }
+}
+
+pub struct PullJob { pub owner: String, now: i64, cursors: [Cursor; 2] }
+
+pub struct Pulled { batches: [Option<Batch>; 2] }
+
+impl Pulled {
+    pub fn shares(&self) -> &[Value] { self.batches[0].as_ref().map_or(&[], |b| b.notes.as_slice()) }
+}
+
+static PULLS: Mutex<Option<std::collections::HashMap<String, PullState>>> = Mutex::new(None);
 static FLIGHTS: Mutex<Option<Flights>> = Mutex::new(None);
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+static ACKS: Mutex<Option<std::collections::HashMap<String, PendingAck>>> = Mutex::new(None);
 
-/// The session ended: nothing of it is still shown, acknowledged or waited for.
+/// A session ending clears its cursors and pending toasts. A worker always ends its own
+/// flight, even if a replacement session has already requested another pull.
 pub fn forget_session() {
-    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PULLS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ACKS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Start a pull for login `owner` (a push, a sign-in): false when one runs already (it pulls once
-/// more when it ends, see [`pulled`]).
-pub fn begin_pull(owner: &str) -> bool {
-    FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).begin(owner)
+pub fn begin_pull(c: &std::sync::Arc<Client>) -> Option<PullJob> {
+    let owner = c.state_key();
+    if !FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).begin(&owner) { return None; }
+    let now = c.server_now().map(|t| t.saturating_mul(1_000)).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    let mut pulls = PULLS.lock().unwrap_or_else(|e| e.into_inner());
+    let state = pulls.get_or_insert_with(Default::default).entry(owner.clone()).or_default();
+    state.begin(c, now);
+    Some(PullJob { owner, now, cursors: state.cursors.clone() })
 }
 
-/// Read both notification kinds the server offers (blocking).
-pub fn pull(c: &Client) -> (Vec<Value>, Vec<Value>) {
-    let shares = if c.has(PRINCIPALS) { list_shares(c).unwrap_or_default() } else { vec![] };
-    let events = if c.has(crate::calendar::CAL) { list_events(c).unwrap_or_default() } else { vec![] };
-    (shares, events)
+pub fn finish_pull(owner: &str) -> bool {
+    FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).end(owner)
 }
 
-/// A pull of `owner` ended: what it found that was not shown yet (`None` when the session
-/// changed meanwhile), and whether to pull once more (a push came while it ran).
-pub fn pulled(owner: &str, shares: Vec<Value>, events: Vec<Value>) -> (Option<(Vec<Value>, Vec<Value>)>, bool) {
-    let again = FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).end(owner);
-    if !accept(owner, crate::livesync::current_key().as_deref()) { return (None, again); }
-    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let s = g.get_or_insert_with(Default::default);
-    (Some((s.0.fresh(owner, shares), s.1.fresh(owner, events))), again)
+pub fn pull(c: &Client, job: &PullJob) -> Pulled {
+    let batches = NoticeKind::ALL.map(|kind| {
+        if !kind.supported(c) { return None; }
+        fetch_notices(c, kind, &job.cursors[kind as usize], job.now).ok()
+    });
+    Pulled { batches }
 }
 
-fn enqueue(items: Vec<QItem>) {
+fn created(n: &Value) -> Option<i64> {
+    n["created"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|t| t.timestamp_millis())
+}
+
+fn toast_arrivals(owner: &str, shares: Vec<Value>, events: Vec<Value>, new: &HashSet<(&'static str, String)>, first: i64,
+    name_of: &impl Fn(&Value) -> Option<String>) -> Vec<QItem>
+{
+    let mut away = QItem { owner: owner.into(), members: vec![], away: true, detailed: false,
+        toast: Toast { level: Level::Info, text: String::new(), body: String::new(), ids: vec![] } };
+    let mut out = vec![];
+    for (kind, notes) in [(NoticeKind::Share, shares), (NoticeKind::Event, events)] {
+        let arrivals: Vec<_> = notes.into_iter().filter(|n| new.contains(&(kind.ty(), id_of(n)))).filter(|n| {
+            if created(n).is_some_and(|t| t >= first) { return true; }
+            away.members.push((kind, id_of(n)));
+            false
+        }).collect();
+        let toasts = match kind { NoticeKind::Share => share_toasts(&arrivals, name_of), NoticeKind::Event => event_toasts(&arrivals).0 };
+        out.extend(toasts.into_iter().map(|toast| QItem { owner: owner.into(), away: false, detailed: toast.ids.len() == 1,
+            members: toast.ids.iter().map(|id| (kind, id.clone())).collect(), toast }));
+    }
+    if away.keep_visible(|_| true) { out.insert(0, away); }
+    out
+}
+
+/// Keep arrivals on disk before allowing a toast or a server acknowledgement. The
+/// state advances only after the history is durable.
+pub fn store_pulled(c: &Client, login: &str, pulled: Pulled, quiet: bool, name_of: impl Fn(&Value) -> Option<String>) -> std::io::Result<()> {
+    let owner = c.state_key();
+    let mut pulls = PULLS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = pulls.as_mut().and_then(|p| p.get_mut(&owner)) else { return Ok(()) };
+    let mut seen = state.seen.clone();
+    let cursors = pulled.batches.each_ref().map(|batch| batch.as_ref().map(|b| b.next.clone()));
+    let [shares, events] = pulled.batches.map(|batch| batch.map(|b| b.notes));
+    let shares = seen[0].fresh(&owner, shares.unwrap_or_default());
+    let events = seen[1].fresh(&owner, events.unwrap_or_default());
+    let new = if shares.is_empty() && events.is_empty() { HashSet::new() }
+        else { retain_durable(c, login, &shares, &events, &name_of)? };
+    state.seen = seen;
+    for (i, cursor) in cursors.into_iter().enumerate() {
+        if let Some(cursor) = cursor { state.cursors[i] = cursor; }
+    }
+    if !quiet { enqueue(toast_arrivals(&owner, shares, events, &new, state.first, &name_of)); }
+    Ok(())
+}
+
+fn enqueue(items: impl IntoIterator<Item = QItem>) {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     for i in items { q.push(i); }
 }
 
-/// Queue the toasts of new event notifications of `owner` (account `acc`); drafts are only
-/// acknowledged. The events on screen should be read again (livesync).
-pub fn queue_events(owner: &str, acc: &str, events: &[Value]) {
-    if events.is_empty() { return; }
-    let (toasts, drafts) = event_toasts(events);
-    let mut items: Vec<QItem> = toasts.into_iter().map(|t| QItem { owner: owner.into(), ack: ("CalendarEventNotification", acc.into(), t.ids.clone()), toast: Some(t) }).collect();
-    if !drafts.is_empty() { items.push(QItem { owner: owner.into(), toast: None, ack: ("CalendarEventNotification", acc.into(), drafts) }); }
-    enqueue(items);
-}
-
-/// Queue the toasts of new share notifications of `owner` (account `acc`), named by `name_of`:
-/// the name a list had before its refresh, else the one it has now (Bulwark
-/// share-notification-toaster.tsx:109 and 117-119; the UI refreshes the lists first, waiting at
-/// most [`LIST_WAIT`]).
-pub fn queue_shares(owner: &str, acc: &str, notes: &[Value], name_of: impl Fn(&Value) -> Option<String>) {
-    if !crate::livesync::is_current(owner) { return; }
-    enqueue(share_toasts(notes, name_of).into_iter().map(|t| QItem { owner: owner.into(), ack: ("ShareNotification", acc.into(), t.ids.clone()), toast: Some(t) }).collect());
-}
-
-/// How long share toasts wait for a list that does not load (the load failed).
-pub const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// The queue's next step: `ready` when the window can show a toast (shown, not minimised, its
-/// toast line free). Show the item's toast (if any) for the accessibility toast time (at least
-/// 3 s), then call [`shown`] and ask again; `Wait`: ask again in a second.
 pub fn next(ready: bool) -> Next {
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Queue::default).next(crate::livesync::current_key().as_deref(), ready)
+    let owner = crate::livesync::current_key();
+    let visible: HashSet<_> = center(|c| c.visible_to(owner.as_deref()).filter(|e| !e.read).filter_map(|e| server_notice(&e.id))
+        .filter_map(|(_, _, ty, _, id)| Some((NoticeKind::from_type(&ty)?, id))).collect(), false);
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let q = queue.get_or_insert_with(Queue::default);
+    q.items.retain_mut(|item| Some(item.owner.as_str()) != owner.as_deref() || item.keep_visible(|member| visible.contains(member)));
+    q.next(owner.as_deref(), ready)
 }
 
-/// An item's toast is on screen: a warning stays in the centre, and what it showed is
-/// acknowledged on the server (run the returned job off the UI thread). Only for the session it
-/// belongs to.
-pub fn shown(item: QItem) -> Option<impl FnOnce() + Send> {
-    if let Some(t) = &item.toast { if t.level != Level::Info { record(t.level, &t.text, &t.body); } }
-    let c = crate::livesync::current().filter(|c| c.state_key() == item.owner)?;
-    let (ty, acc, ids) = item.ack;
-    (!ids.is_empty()).then(move || move || acknowledge(&c, ty, &acc, &ids))
+#[derive(Default)]
+struct PendingAck {
+    ids: [HashSet<String>; 2],
+    running: Option<std::sync::Weak<Client>>,
+    retry: Option<std::time::Instant>,
+}
+
+fn ready_to_ack(owner: &str, kind: NoticeKind, ids: Vec<String>) {
+    if ids.is_empty() { return; }
+    let mut g = ACKS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Default::default).entry(owner.into()).or_default().ids[kind as usize].extend(ids);
+}
+
+/// Only an individual toast presents the notice itself. Summaries leave their members
+/// on the server until the user opens or dismisses those entries in the bell.
+pub fn shown(mut item: QItem) {
+    if item.detailed {
+        if let Some((kind, id)) = item.members.pop() { ready_to_ack(&item.owner, kind, vec![id]); }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Interaction { Read, MarkAll, Dismiss, Clear }
+
+pub fn interact(ids: &[String], action: Interaction, save: bool) -> std::io::Result<()> {
+    let keys = center(|c| -> std::io::Result<Vec<ServerNotice>> {
+        let mut next = c.clone();
+        let mut keys = Vec::new();
+        for id in ids {
+            if matches!(action, Interaction::Read | Interaction::Dismiss) {
+                if let Some(key) = next.entries.iter().find(|e| &e.id == id).and_then(|e| server_notice(&e.id)) { keys.push(key); }
+            }
+            match action {
+                Interaction::Read | Interaction::MarkAll => next.mark_read(id),
+                Interaction::Dismiss | Interaction::Clear => next.remove(id),
+            }
+        }
+        if save { save_center(&next)?; }
+        *c = next;
+        Ok(keys)
+    }, false)?;
+    if save {
+        for (owner, _, ty, _, id) in keys {
+            if let Some(kind) = NoticeKind::from_type(&ty) { ready_to_ack(&owner, kind, vec![id]); }
+        }
+    }
+    Ok(())
+}
+
+/// Run the scoped acknowledgement jobs off the window thread. Refusals stay queued
+/// and retry at most twice a minute while the login is active.
+pub fn flush_acknowledgements(c: &std::sync::Arc<Client>) {
+    let owner = c.state_key();
+    let session = std::sync::Arc::downgrade(c);
+    let ids = {
+        let mut acks = ACKS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = acks.as_mut().and_then(|a| a.get_mut(&owner)) else { return };
+        if p.running.is_some() || p.retry.is_some_and(|at| at > std::time::Instant::now()) || p.ids.iter().all(HashSet::is_empty) { return; }
+        p.running = Some(session.clone());
+        std::mem::take(&mut p.ids)
+    };
+    let c = c.clone();
+    std::thread::spawn(move || {
+        let failed: [Vec<String>; 2] = ids.map(|ids| ids.into_iter().collect());
+        let mut failed = failed;
+        for kind in NoticeKind::ALL {
+            let ids = &mut failed[kind as usize];
+            *ids = acknowledge(&c, kind, ids);
+        }
+        let mut acks = ACKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = acks.as_mut().and_then(|a| a.get_mut(&owner))
+            .filter(|p| p.running.as_ref().is_some_and(|running| running.ptr_eq(&session)))
+        {
+            p.running = None;
+            p.retry = failed.iter().any(|ids| !ids.is_empty()).then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
+            for (pending, ids) in p.ids.iter_mut().zip(failed) { pending.extend(ids); }
+        }
+    });
+}
+
+/// Destroy only notification records. In particular ShareNotification/set never
+/// touches a mailbox/collection ACL or changes who has access to the object.
+fn acknowledge(c: &Client, kind: NoticeKind, ids: &[String]) -> Vec<String> {
+    let method = format!("{}/set", kind.ty());
+    let account = kind.account(c);
+    let mut failed = Vec::new();
+    for batch in ids.chunks(c.max_set()) {
+        let calls = json!([[&method, {"accountId": &account, "destroy": batch}, "0"]]);
+        let confirmed = c.request(calls).ok().and_then(|r| r.into_iter().find(|x| x[0] == method.as_str()));
+        failed.extend(batch.iter().filter(|id| {
+            confirmed.as_ref().is_none_or(|r| !r[1]["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|v| v == id.as_str()))
+                && r[1]["notDestroyed"][id.as_str()]["type"] != "notFound")
+        }).cloned());
+    }
+    failed
+}
+
+/// A server notice's durable key. Each login and JMAP account has its own ID space.
+type ServerNotice = (String, String, String, String, String);
+
+fn server_notice(id: &str) -> Option<ServerNotice> {
+    let key: ServerNotice = serde_json::from_str(id.strip_prefix("notice:")?).ok()?;
+    matches!(key.2.as_str(), "ShareNotification" | "CalendarEventNotification").then_some(key)
+}
+
+pub fn notice_login(id: &str) -> Option<String> { server_notice(id).map(|(_, login, _, _, _)| login) }
+
+/// Add exactly one entry per server object and keep existing local read or dismiss state.
+fn retain_durable(c: &Client, login: &str, shares: &[Value], events: &[Value], name_of: &impl Fn(&Value) -> Option<String>)
+    -> std::io::Result<HashSet<(&'static str, String)>>
+{
+    let owner = c.state_key();
+    let calendar_account = c.account_for(crate::calendar::CAL);
+    let now = chrono::Utc::now().timestamp_millis();
+    center(|centre| {
+        let mut next = centre.clone();
+        let added = next.retain_server_notices(&owner, login, &c.account, &calendar_account, shares, events, now, name_of);
+        save_center(&next)?;
+        *centre = next;
+        Ok(added)
+    }, false)
+}
+
+#[cfg(test)]
+pub fn retain_server_notices(c: &Client, login: &str, shares: &[Value], events: &[Value], name_of: impl Fn(&Value) -> Option<String>) {
+    retain_durable(c, login, shares, events, &name_of).expect("persist test fixture notice");
+}
+
+#[cfg(test)]
+pub fn acknowledge_test_notice(c: &Client, id: &str) -> Result<(), &'static str> {
+    let (owner, _, ty, account, id) = server_notice(id).ok_or("invalid notice")?;
+    let kind = if ty == "ShareNotification" { NoticeKind::Share } else { NoticeKind::Event };
+    if c.state_key() != owner || kind.account(c) != account { return Err("wrong notice owner"); }
+    if acknowledge(c, kind, &[id]).is_empty() { Ok(()) } else { Err("not acknowledged") }
+}
+
+impl Center {
+    fn retain_server_notices(&mut self, owner: &str, login: &str, mail: &str, calendar: &str,
+        shares: &[Value], events: &[Value], now: i64, name_of: impl Fn(&Value) -> Option<String>) -> HashSet<(&'static str, String)> {
+        let mut added = HashSet::new();
+        let dismissed: HashSet<_> = self.dismissed.iter().map(String::as_str).collect();
+        let mut existing: HashSet<_> = self.entries.iter().map(|entry| entry.id.clone()).collect();
+        for (ty, acc, kind, notes) in [
+            ("ShareNotification", mail, Kind::System, shares),
+            ("CalendarEventNotification", calendar, Kind::Calendar, events),
+        ] {
+            for note in notes.iter().filter(|n| n["isDraft"] != true) {
+                let Some(server_id) = note["id"].as_str().filter(|id| !id.is_empty()) else { continue };
+                let id = format!("notice:{}", json!([owner, login, ty, acc, server_id]));
+                if dismissed.contains(id.as_str()) || existing.contains(&id) { continue; }
+                let single = std::slice::from_ref(note);
+                let toast = if kind == Kind::Calendar { event_toasts(single).0.pop() }
+                    else { share_toasts(single, &name_of).pop() };
+                let Some(Toast { level, text, body, .. }) = toast else { continue };
+                let time = created(note).unwrap_or(now);
+                let target = if kind == Kind::Calendar { calendar_target(login) } else { String::new() };
+                added.insert((ty, server_id.to_string()));
+                existing.insert(id.clone());
+                self.entries.push(Entry { id, time, level, title: text, body, read: false, kind, target });
+            }
+        }
+        self.entries.sort_by_key(|e| std::cmp::Reverse(e.time));
+        self.trim();
+        let visible: HashSet<_> = self.entries.iter().filter_map(|e| server_notice(&e.id))
+            .filter(|(key, _, _, _, _)| key == owner).map(|(_, _, ty, _, id)| (ty, id)).collect();
+        added.retain(|(ty, id)| visible.contains(&(ty.to_string(), id.clone())));
+        added
+    }
 }
 
 #[cfg(test)]
@@ -493,6 +844,31 @@ mod tests {
         c.drop_accounts(&["a@x.test"]);
         let titles: Vec<&str> = c.entries.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, vec!["Standup B", "Server", "Bob"]);
+    }
+
+    #[test]
+    fn server_notices_keep_read_state_and_types_across_pulls() {
+        let share = json!({"id": "same", "name": "Studio", "objectType": "Mailbox", "newRights": {"mayReadItems": true}});
+        let event = json!({"id": "same", "type": "created", "event": {"title": "Planning"}});
+        let draft = json!({"id": "draft", "isDraft": true});
+        let mut centre = Center::default();
+        let events = [event, draft];
+        let put = |c: &mut Center, login: &str| c.retain_server_notices(
+            login, login, "m", "cal", std::slice::from_ref(&share), &events, 123, |_| None);
+        assert_eq!(put(&mut centre, "first").len(), 2);
+        assert_eq!(centre.unread(), 2);
+        assert!(centre.entries.iter().any(|e| e.kind == Kind::System && e.title.contains("Studio")));
+        let calendar = centre.entries.iter().find(|e| e.kind == Kind::Calendar).unwrap().id.clone();
+        centre.mark_read(&calendar);
+        let mut restored = Center::from_json(&centre.to_json());
+        assert!(put(&mut restored, "first").is_empty());
+        assert_eq!(restored.unread(), 1);
+        put(&mut restored, "second");
+        assert_eq!(restored.entries.len(), 4);
+        restored.drop_accounts(&["first"]);
+        assert_eq!(restored.entries.len(), 2);
+        assert_eq!(restored.unread(), 2);
+        assert!(server_notice(r#"notice:["first","first","Email","m","same"]"#).is_none());
     }
 
     #[test]
@@ -538,28 +914,24 @@ mod tests {
         assert!(f.begin("ann"));
     }
 
-    fn item(owner: &str, text: Option<&str>, ids: &[&str]) -> QItem {
-        QItem { owner: owner.into(), toast: text.map(|t| Toast { level: Level::Info, text: t.into(), body: String::new(), ids: ids.iter().map(|s| s.to_string()).collect() }),
-            ack: ("ShareNotification", "A".into(), ids.iter().map(|s| s.to_string()).collect()) }
+    fn item(owner: &str, text: &str) -> QItem {
+        QItem { owner: owner.into(), members: vec![], away: false, detailed: false,
+            toast: Toast { level: Level::Info, text: text.into(), body: String::new(), ids: vec![] } }
     }
 
     #[test]
-    fn the_queue_hands_out_acknowledgements_only_with_a_shown_toast() {
+    fn the_queue_waits_for_the_status_line_and_parks_other_sessions() {
         let mut q = Queue::default();
-        q.push(item("ann", Some("one"), &["n1"]));
-        q.push(item("ann", None, &["d1"]));
-        q.push(item("ann", Some("two"), &["n2"]));
-        // not shown (minimised, the toast line busy): nothing is handed out, nothing lost
+        q.push(item("ann", "one"));
+        q.push(item("ann", "two"));
         assert_eq!(q.next(Some("ann"), false), Next::Wait);
-        assert_eq!(q.next(Some("ann"), true), Next::Show(item("ann", Some("one"), &["n1"])));
-        // the drafts' acknowledgement needs no toast line
-        assert_eq!(q.next(Some("ann"), false), Next::Show(item("ann", None, &["d1"])));
-        // a switch: ann's rest goes unshown and unacknowledged (it comes back with ann's next pull)
-        q.push(item("bob", Some("b"), &["m1"]));
-        assert_eq!(q.next(Some("bob"), true), Next::Show(item("bob", Some("b"), &["m1"])));
+        assert_eq!(q.next(Some("ann"), true), Next::Show(item("ann", "one")));
+        q.push(item("bob", "b"));
+        assert_eq!(q.next(Some("bob"), true), Next::Show(item("bob", "b")));
         assert_eq!(q.next(Some("bob"), true), Next::Idle);
-        q.push(item("bob", Some("c"), &["m2"]));
+        q.push(item("bob", "c"));
         assert_eq!(q.next(None, true), Next::Idle, "signed out");
+        assert_eq!(q.next(Some("ann"), true), Next::Show(item("ann", "two")), "switching back resumes pending toasts");
     }
 
     #[test]
@@ -591,7 +963,7 @@ mod tests {
         c.mark_all_read();
         let back = Center::from_json(&c.to_json());
         assert_eq!(back.entries, c.entries);
-        let mixed = json!([{"id": "x", "time": 1, "level": "bogus", "title": "t", "body": "", "read": false}, {"id": "y"}, c.to_json()[0].clone()]);
+        let mixed = json!([{"id": "x", "time": 1, "level": "bogus", "title": "t", "body": "", "read": false}, {"id": "y"}, c.to_json()["entries"][0].clone()]);
         assert_eq!(Center::from_json(&mixed).entries.len(), 1);
         // an id after a reload does not repeat a kept one
         let mut back = back;
@@ -710,14 +1082,174 @@ mod session_tests {
     use super::*;
 
     #[test]
-    fn a_pull_without_the_session_shows_nothing_and_forgetting_clears_the_queue() {
-        assert!(begin_pull("x"));
-        assert!(!begin_pull("x"), "a second pull joins the running one");
-        let (fresh, again) = pulled("x", vec![json!({"id": "n1"})], vec![]);
-        assert!(fresh.is_none(), "no session: not shown");
-        assert!(again, "one more pull was asked for");
-        enqueue(vec![QItem { owner: "x".into(), toast: None, ack: ("ShareNotification", "a".into(), vec!["n1".into()]) }]);
-        forget_session();
-        assert!(QUEUE.lock().unwrap().is_none());
+    fn a_switched_away_pull_releases_its_slot_even_if_the_same_login_returns() {
+        let active = std::sync::Arc::new(Client::fake("https://pull-switch.example.test", "A", &[], |_| panic!("no network")));
+        let other = std::sync::Arc::new(Client::fake("https://pull-switch.example.test", "B", &[], |_| panic!("no network")));
+        let first = begin_pull(&active).unwrap();
+        let second = begin_pull(&other).unwrap();
+        // A returns before its old worker. The callback must finish A before guarding the result.
+        assert!(begin_pull(&active).is_none());
+        assert!(finish_pull(&first.owner));
+        assert!(begin_pull(&active).is_some());
+        assert!(begin_pull(&other).is_none(), "finishing A left B's slot alone");
+        assert!(finish_pull(&second.owner));
+        assert!(!finish_pull(&first.owner));
+    }
+
+    #[test]
+    fn a_reopened_login_keeps_its_cursor_but_starts_a_new_toast_cutoff() {
+        let first = std::sync::Arc::new(Client::fake("https://cutoff.example.test", "A", &[], |_| panic!("no network")));
+        let replacement = std::sync::Arc::new(Client::fake("https://cutoff.example.test", "A", &[], |_| panic!("no network")));
+        let mut state = PullState::default();
+        assert!(state.begin(&first, 1000));
+        state.cursors[0].state = Some("s1".into());
+        assert!(!state.begin(&first, 2000));
+        assert_eq!(state.first, 1000);
+        assert!(state.begin(&replacement, 3000));
+        assert_eq!(state.first, 3000);
+        assert_eq!(state.cursors[0].state.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn incremental_pulls_use_changes_then_only_a_bounded_created_query() {
+        let reads = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = reads.clone();
+        let c = Client::fake("https://pull-delta.example.test", "A", &[], move |req| {
+            log.lock().unwrap().push(req.clone());
+            let response = match req[0][0].as_str().unwrap() {
+                "ShareNotification/changes" if req[0][1]["sinceState"] == "s0" =>
+                    vec![json!(["ShareNotification/changes", {"oldState": "s0", "newState": "s1", "hasMoreChanges": false,
+                        "created": ["new"], "updated": [], "destroyed": []}, "c"])],
+                "ShareNotification/changes" => vec![json!(["error", {"type": "cannotCalculateChanges"}, "c"])],
+                "ShareNotification/get" => vec![json!(["ShareNotification/get", {"state": "s2", "list": [{"id": "new"}]}, "g"])],
+                "ShareNotification/query" => vec![json!(["ShareNotification/query", {"ids": []}, "0"]),
+                    json!(["ShareNotification/get", {"list": []}, "1"])],
+                method => panic!("Unexpected method {method}"),
+            };
+            Ok(response)
+        });
+        let first = fetch_notices(&c, NoticeKind::Share, &Cursor { state: Some("s0".into()), after: Some(4_000) }, 6_000).unwrap();
+        assert_eq!(first.notes[0]["id"], "new");
+        assert_eq!(reads.lock().unwrap().len(), 2);
+        fetch_notices(&c, NoticeKind::Share, &first.next, 8_000).unwrap();
+        let calls = reads.lock().unwrap();
+        assert_eq!(calls.last().unwrap()[0][1]["filter"], json!({"after": "1970-01-01T00:00:04Z"}));
+    }
+
+    #[test]
+    fn old_draft_retained_and_dismissed_notices_do_not_toast_again() {
+        let notes = [
+            json!({"id": "old", "created": "1970-01-01T00:00:01Z"}),
+            json!({"id": "new", "created": "1970-01-01T00:00:06Z", "type": "created", "event": {"title": "New"}}),
+            json!({"id": "draft", "created": "1970-01-01T00:00:06Z", "isDraft": true}),
+        ];
+        let mut c = Center::default();
+        let new = c.retain_server_notices("owner", "login", "M", "C", &[], &notes, 5000, |_| None);
+        let toasts = toast_arrivals("owner", vec![], notes.to_vec(), &new, 5000, &|_| None);
+        assert_eq!(toasts[0].toast.text, "1 notification while you were away");
+        assert!(!toasts[0].detailed);
+        assert_eq!(toasts[1].toast.ids, ["new"]);
+        assert_eq!(c.visible_to(Some("owner")).count(), 2);
+        assert_eq!(c.visible_to(Some("other")).count(), 0);
+        c.clear();
+        let mut restarted = Center::from_json(&c.to_json());
+        let new = restarted.retain_server_notices("owner", "login", "M", "C", &[], &notes, 5000, |_| None);
+        assert!(new.is_empty());
+        assert!(restarted.entries.is_empty());
+        let toasts = toast_arrivals("owner", vec![], notes.to_vec(), &new, 5000, &|_| None);
+        assert!(toasts.is_empty());
+    }
+
+    #[test]
+    fn eighty_away_notices_survive_the_local_cap_and_are_not_acknowledged_by_the_summary() {
+        let owner = "eighty-away";
+        let old = |id: usize| json!({"id": id.to_string(), "created": "1970-01-01T00:00:01Z"});
+        let shares: Vec<_> = (0..40).map(old).collect();
+        let events: Vec<_> = (40..80).map(old).collect();
+        let mut c = Center::default();
+        for n in 0..MAX_ENTRIES { c.add(Level::Info, "New mail", "", 6000 + n as i64); }
+        let added = c.retain_server_notices(owner, "login", "M", "C", &shares, &events, 5000, |_| None);
+        let saved = Center::from_json(&c.to_json());
+        assert_eq!(saved.entries.len(), 80 + MAX_ENTRIES);
+        assert!(saved.dismissed.is_empty());
+        let mut toasts = toast_arrivals(owner, shares, events, &added, 5000, &|_| None);
+        assert_eq!(toasts.len(), 1);
+        let toast = toasts.pop().unwrap();
+        assert_eq!(toast.toast.text, "80 notifications while you were away");
+        assert_eq!(toast.members.len(), 80);
+        shown(toast);
+        assert!(ACKS.lock().unwrap().as_ref().is_none_or(|acks| !acks.contains_key(owner)));
+    }
+
+    #[test]
+    fn overflow_stays_unacknowledged_and_dismissed_members_never_toast() {
+        let owner = "capped";
+        let mut c = Center::default();
+        let events: Vec<_> = (0..MAX_SERVER_ENTRIES_PER_LOGIN + 1)
+            .map(|n| json!({"id": n.to_string(), "created": "1970-01-01T00:00:01Z"})).collect();
+        let added = c.retain_server_notices(owner, "login", "M", "C", &[], &events, 5000, |_| None);
+        assert_eq!(added.len(), MAX_SERVER_ENTRIES_PER_LOGIN);
+        assert!(c.dismissed.is_empty());
+        let mut toast = toast_arrivals(owner, vec![], events, &added, 5000, &|_| None).pop().unwrap();
+        let removed = c.entries.last().unwrap().id.clone();
+        c.remove(&removed);
+        let (_, _, _, _, server_id) = server_notice(&removed).unwrap();
+        assert!(toast.keep_visible(|(_, id)| id != &server_id));
+        assert_eq!(toast.members.len(), MAX_SERVER_ENTRIES_PER_LOGIN - 1);
+        assert!(!toast.keep_visible(|_| false));
+    }
+
+    #[test]
+    fn fresh_notice_is_saved_while_its_acknowledgement_waits_for_the_toast() {
+        let c = std::sync::Arc::new(Client::fake("https://notice-order.example.test", "A", &[], |_| panic!("no network")));
+        c.set_server_now(Some(5));
+        let job = begin_pull(&c).unwrap();
+        let note = json!({"id": "pending", "created": "1970-01-01T00:00:06Z", "type": "created", "event": {"title": "Meeting"}});
+        let batches = [None, Some(Batch { next: Cursor::default(), notes: vec![note] })];
+        store_pulled(&c, "login", Pulled { batches }, false, |_| None).unwrap();
+        finish_pull(&job.owner);
+        center(|centre| {
+            let entry = centre.visible_to(Some(&job.owner)).find(|e| server_notice(&e.id).is_some_and(|key| key.0 == job.owner)).unwrap();
+            let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path()).unwrap()).unwrap());
+            assert!(saved.entries.contains(entry));
+        }, false);
+        let pending = || ACKS.lock().unwrap().as_ref().and_then(|a| a.get(&job.owner))
+            .is_some_and(|p| p.ids[NoticeKind::Event as usize].contains("pending"));
+        assert!(!pending());
+        let toast = QUEUE.lock().unwrap().as_mut().unwrap().next(Some(&job.owner), true);
+        let Next::Show(toast) = toast else { panic!("no queued notice") };
+        shown(toast);
+        assert!(pending());
+    }
+
+    #[test]
+    fn mark_all_read_is_local_but_open_and_dismiss_can_acknowledge() {
+        let c = Client::fake("https://notice-bulk-read.example.test", "a", &[], |_| panic!("no network"));
+        let owner = c.state_key();
+        let notes = [json!({"id": "open"}), json!({"id": "dismiss"})];
+        retain_server_notices(&c, "login", &notes, &[], |_| None);
+        let ids = ["open", "dismiss"].map(|id| format!("notice:{}", json!([owner, "login", "ShareNotification", "a", id])));
+        interact(&ids, Interaction::MarkAll, true).unwrap();
+
+        let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path()).unwrap()).unwrap());
+        assert!(ids.iter().all(|id| saved.entries.iter().any(|e| &e.id == id && e.read)));
+        let pending = || ACKS.lock().unwrap().as_ref().and_then(|a| a.get(&owner))
+            .map(|a| a.ids[NoticeKind::Share as usize].clone()).unwrap_or_default();
+        assert!(pending().is_empty());
+
+        interact(&ids[..1], Interaction::Read, true).unwrap();
+        assert_eq!(pending(), HashSet::from(["open".into()]));
+        interact(&ids[1..], Interaction::Dismiss, true).unwrap();
+        assert_eq!(pending(), HashSet::from(["open".into(), "dismiss".into()]));
+    }
+
+    #[test]
+    fn acknowledgement_only_addresses_the_notification_and_retries_refusals() {
+        let c = Client::fake("https://notice-ack.example.test", "A", &[], |calls| {
+            assert_eq!(calls, &json!([["ShareNotification/set", {"accountId": "A", "destroy": ["ok", "gone", "no"]}, "0"]]));
+            Ok(vec![json!(["ShareNotification/set", {"destroyed": ["ok"], "notDestroyed": {
+                "gone": {"type": "notFound"}, "no": {"type": "forbidden"}}}, "0"])])
+        });
+        assert_eq!(acknowledge(&c, NoticeKind::Share, &["ok".into(), "gone".into(), "no".into()]), ["no"]);
     }
 }

@@ -36,6 +36,9 @@ pub struct Entry {
     pub bcc: String,
     pub subject: String,
     pub text: String,
+    pub html: Option<String>,
+    // None means a legacy entry or malformed metadata. It cannot replace a server draft.
+    pub inline: Option<Vec<(String, String, String, String, usize)>>,
     pub in_reply_to: Vec<String>,
     pub references: Vec<String>,
     pub answering: Option<String>,
@@ -44,6 +47,7 @@ pub struct Entry {
     pub attachments: Vec<(String, String, String, usize)>,
     pub draft_id: Option<String>,
     pub priority: i8,
+    pub classification: Option<crate::classification::Label>,
     /// When it was written (Unix ms).
     pub at: i64,
     /// The answered message's attachments could not be copied in (`Composer::missing`): why.
@@ -57,32 +61,82 @@ impl Entry {
             id: id.into(), account: account.into(), title: title.into(), of: of.into(),
             from: o.from.clone(), from_index, from_id: String::new(), from_override: o.from_override.clone(),
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
+            html: o.html.clone(),
+            inline: Some(o.inline.iter().map(|(cid, part)| {
+                (cid.clone(), part.blob_id.clone(), part.name.clone(), part.mime.clone(), part.size)
+            }).collect()),
             in_reply_to: o.in_reply_to.clone(), references: o.references.clone(), answering: o.answering.clone(), forwarding: o.forwarding,
             attachments: o.attachments.iter().map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size)).collect(),
-            draft_id: o.replaces_draft.clone(), priority: o.priority,
+            draft_id: o.replaces_draft.clone(), priority: o.priority, classification: o.classification,
             at: chrono::Utc::now().timestamp_millis(),
-            missing: None,
+            missing: o.missing_attachments.clone(),
         }
     }
 
     /// The same entry naming identity `id`.
     pub fn with_from_id(mut self, id: &str) -> Entry { self.from_id = id.to_string(); self }
 
-    pub fn with_missing(mut self, why: Option<String>) -> Entry { self.missing = why; self }
-
     pub fn attachments(&self) -> Vec<Attachment> {
         self.attachments.iter().map(|(b, n, m, s)| Attachment { blob_id: b.clone(), name: n.clone(), mime: m.clone(), size: *s }).collect()
     }
 
-    /// What a save of the recovered draft sends (plain text: the composer has no rich editor).
+    /// Rebuild the editor document and determine whether the saved server version can be replaced.
+    pub fn document(&self) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
+        use crate::rte::{html, model::{Doc, Kind}};
+        let fallback = || (Doc::from_text(&self.text), Vec::new(), false);
+        let Some(parts) = self.inline.as_ref() else { return fallback() };
+        if self.attachments.iter().any(|(blob, _, mime, _)| blob.is_empty() || mime.is_empty()) { return fallback(); }
+        let Some(source) = self.html.as_deref() else {
+            return (Doc::from_text(&self.text), Vec::new(), parts.is_empty());
+        };
+        let cids = html::cid_references(source);
+        if cids.iter().any(|id| !parts.iter().any(|(cid, ..)| cid == id)) {
+            return fallback();
+        }
+        let mut ids = std::collections::HashSet::new();
+        if parts.iter().any(|(cid, blob, _, mime, _)| {
+            cid.is_empty() || blob.is_empty() || mime.is_empty()
+                || !cids.contains(cid) || !ids.insert(cid)
+        }) { return fallback(); }
+        let inline: Vec<_> = parts.iter().map(|(cid, blob, name, mime, size)| (
+            cid.clone(), Attachment { blob_id: blob.clone(), name: name.clone(), mime: mime.clone(), size: *size }
+        )).collect();
+        let mut doc = Doc { blocks: html::import_with_quotes(&html::clean_draft_html(source)) };
+        let quoted = crate::compose::bind_inline(&mut doc, &inline);
+        if inline.iter().any(|(cid, _)| !quoted.iter().any(|(q, _)| q == cid)
+            && !doc.blocks.iter().any(|b| matches!(&b.kind, Kind::Image(i) if i.cid.as_ref() == Some(cid) && i.blob_id.is_some()))) {
+            return fallback();
+        }
+        (doc, quoted, true)
+    }
+
+    /// What a save of a recovered draft sends.
     pub fn to_outgoing(&self) -> Outgoing {
+        let (mut doc, quoted, complete) = self.document();
+        for block in &mut doc.blocks {
+            if block.kind == crate::rte::model::Kind::Para {
+                for run in &mut block.runs {
+                    if let std::borrow::Cow::Owned(text) = crate::rte::strip_image_markers(&run.text) {
+                        run.text = text;
+                    }
+                }
+            }
+        }
+        let images = doc.blocks.iter().filter_map(|b| {
+            let crate::rte::model::Kind::Image(i) = &b.kind else { return None };
+            Some((i.cid.clone()?, Attachment { blob_id: i.blob_id.clone()?, name: i.name.clone(), mime: i.mime.clone(), size: i.size }))
+        });
+        let inline = crate::jmap::unique_inline(images.chain(quoted));
         Outgoing {
+            html: self.html.as_ref().filter(|_| complete).map(|_| crate::rte::html::export(&doc)),
+            inline,
             from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
-            subject: self.subject.clone(), text: self.text.clone(), attachments: self.attachments(),
+            subject: self.subject.clone(), text: crate::rte::strip_image_markers(&self.text).into_owned(), attachments: self.attachments(),
             in_reply_to: self.in_reply_to.clone(), references: self.references.clone(), answering: self.answering.clone(),
-            forwarding: self.forwarding, replaces_draft: self.draft_id.clone(), priority: self.priority,
+            forwarding: self.forwarding, replaces_draft: self.draft_id.clone().filter(|_| complete), priority: self.priority, classification: self.classification,
             from_override: self.from_override.clone(),
             identity_id: (!self.from_id.is_empty()).then(|| self.from_id.clone()),
+            missing_attachments: self.missing.clone(),
             ..Default::default()
         }
     }
@@ -95,7 +149,9 @@ impl Entry {
             "to": self.to, "cc": self.cc, "bcc": self.bcc, "subject": self.subject, "text": self.text,
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
+            "html": self.html, "inline": self.inline,
             "draftId": self.draft_id, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
+            "classification": self.classification.map(crate::classification::Label::name),
         })
     }
 
@@ -103,6 +159,7 @@ impl Entry {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let list = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         let id = v["id"].as_str()?.to_string();
+        let attachments = serde_json::from_value(v["attachments"].clone()).ok();
         Some(Entry {
             id, account: s("account"), title: s("title"), of: s("of"), from: s("from"),
             from_index: v["fromIndex"].as_u64().unwrap_or(0) as usize,
@@ -111,12 +168,13 @@ impl Entry {
             to: s("to"), cc: s("cc"), bcc: s("bcc"), subject: s("subject"), text: s("text"),
             in_reply_to: list("inReplyTo"), references: list("references"),
             answering: v["answering"].as_str().map(String::from), forwarding: v["forwarding"].as_bool().unwrap_or(false),
-            attachments: v["attachments"].as_array().map(|a| a.iter().filter_map(|x| {
-                let x = x.as_array()?;
-                Some((x.first()?.as_str()?.to_string(), x.get(1)?.as_str()?.to_string(), x.get(2)?.as_str()?.to_string(), x.get(3)?.as_u64()? as usize))
-            }).collect()).unwrap_or_default(),
+            attachments: attachments.clone().unwrap_or_default(),
+            html: v["html"].as_str().map(String::from),
+            inline: (attachments.is_some() && v.get("html").is_some_and(|html| html.is_null() || html.is_string()))
+                .then(|| serde_json::from_value(v["inline"].clone()).ok()).flatten(),
             draft_id: v["draftId"].as_str().map(String::from),
             priority: v["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8,
+            classification: v["classification"].as_str().and_then(crate::classification::Label::from_name),
             at: v["at"].as_i64().unwrap_or(0),
             missing: v["missingAttachments"].as_str().map(String::from),
         })
@@ -132,7 +190,7 @@ pub fn new_id() -> String {
 /// The store of the current profile.
 fn path() -> PathBuf { crate::config_dir().join("recovery").join("drafts.json") }
 
-fn read_at(p: &Path) -> Vec<Entry> {
+pub(crate) fn read_at(p: &Path) -> Vec<Entry> {
     let Ok(text) = std::fs::read_to_string(p) else { return vec![] };
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return vec![] };
     v["drafts"].as_array().map(|a| a.iter().filter_map(Entry::from_json).collect()).unwrap_or_default()
@@ -149,7 +207,7 @@ fn write_at(p: &Path, all: &[Entry]) {
     let _ = crate::settings::write_file(p, &m);
 }
 
-fn put_at(p: &Path, e: Entry) {
+pub(crate) fn put_at(p: &Path, e: Entry) {
     let mut all = read_at(p);
     match all.iter_mut().find(|x| x.id == e.id) { Some(x) => *x = e, None => all.push(e) }
     write_at(p, &all);
@@ -202,6 +260,27 @@ mod tests {
     }
 
     #[test]
+    fn image_recovery_keeps_the_blocks_and_checks_every_part_before_replacing() {
+        let mut out = sample("img", "a").to_outgoing();
+        out.html = Some("<p>Edited</p><img src=\"cid:logo@example.test\">".into());
+        out.inline = vec![("logo@example.test".into(), Attachment {
+            blob_id: "image-blob".into(), name: "logo.png".into(), mime: "image/png".into(), size: 123,
+        })];
+        let entry = Entry::from_outgoing("img", "a", "Draft", "", 0, &out);
+        let path = tmp("image");
+        put_at(&path, entry.clone());
+        let out = read_at(&path).remove(0).to_outgoing();
+        assert_eq!(out.replaces_draft.as_deref(), Some("d7"));
+        assert_eq!(out.inline[0].1.size, 123);
+        assert!(out.html.unwrap().contains("cid:logo@example.test"));
+        let mut bad = entry.to_json();
+        bad["inline"][0][1] = json!("");
+        assert!(Entry::from_json(&bad).unwrap().to_outgoing().replaces_draft.is_none());
+        bad.as_object_mut().unwrap().remove("inline");
+        assert!(Entry::from_json(&bad).unwrap().to_outgoing().replaces_draft.is_none());
+    }
+
+    #[test]
     fn an_entry_survives_the_file_and_comes_back_as_the_same_outgoing() {
         let p = tmp("round");
         let e = sample("one", "robin@example.com");
@@ -222,9 +301,12 @@ mod tests {
     #[test]
     fn a_missing_attachments_mark_survives_recovery() {
         let p = tmp("missing");
-        let e = sample("one", "robin@example.com").with_missing(Some("plan.pdf: no answer".into()));
+        let mut e = sample("one", "robin@example.com");
+        e.missing = Some("plan.pdf: no answer".into());
         put_at(&p, e.clone());
-        assert_eq!(read_at(&p)[0].missing.as_deref(), Some("plan.pdf: no answer"));
+        let restored = &read_at(&p)[0];
+        assert_eq!(restored.missing.as_deref(), Some("plan.pdf: no answer"));
+        assert_eq!(restored.to_outgoing().missing_attachments.as_deref(), restored.missing.as_deref());
         let p2 = tmp("missing-old");
         put_at(&p2, sample("two", "a@x"));
         assert_eq!(read_at(&p2)[0].missing, None);

@@ -46,7 +46,9 @@ pub fn decode_entities(s: &str) -> String {
     out
 }
 
-fn tokenize(h: &str) -> Vec<Tok> {
+fn tokenize(h: &str) -> Vec<Tok> { tokenize_with_raw_tags(h, false) }
+
+fn tokenize_with_raw_tags(h: &str, preserve_raw_tags: bool) -> Vec<Tok> {
     let mut out = vec![];
     let b = h.as_bytes();
     let mut i = 0;
@@ -95,7 +97,7 @@ fn tokenize(h: &str) -> Vec<Tok> {
                     Some(e) => { i += e; i = h[i..].find('>').map(|x| i + x + 1).unwrap_or(b.len()); }
                     None => i = b.len(),
                 }
-                continue;
+                if !preserve_raw_tags { continue; }
             }
             out.push(Tok::Open { name, attrs, self_close });
         } else {
@@ -851,8 +853,96 @@ const OLD_QUOTE_STYLE: &str = "margin:0 0 0 .8ex;border-left:2px solid #d4d4d8;p
 /// Mail write, the class what Gmail trims by).
 const QUOTE_OPEN: &str = "<blockquote class=\"gmail_quote\" type=\"cite\"";
 
-/// Whether `h` holds the quote the composer writes (the composer opens such a draft).
-pub fn is_own_quote(h: &str) -> bool { h.contains(QUOTE_OPEN) || h.contains(OLD_QUOTE_STYLE) || h.contains(&fwd_open()) }
+const QUOTE_CONTAINER: &str = "<div class=\"gmail_quote gmail_quote_container\">";
+const QUOTE_ATTR: &str = "<div dir=\"ltr\" class=\"gmail_attr\">";
+
+/// Accept the composer's own quote format if the authored content around it is plain.
+pub fn plain_quote_draft(html: &str) -> bool {
+    let Some(body) = html.strip_prefix(WRAP_OPEN).and_then(|h| h.strip_suffix("</div>")) else { return false };
+    let start = fwd_open();
+    let end = fwd_close();
+    if let Some((head, quoted)) = body.split_once(&start) {
+        return quoted.rsplit_once(&end).is_some_and(|(_, tail)| plain_image_draft(head) && plain_image_draft(tail));
+    }
+    let legacy = format!("<blockquote type=\"cite\" style=\"{OLD_QUOTE_STYLE}\">");
+    if let Some((head, quote)) = body.split_once(&legacy) {
+        return quote_end(&quote.to_ascii_lowercase(), 0)
+            .is_some_and(|(_, after)| plain_image_draft(head) && plain_image_draft(&quote[after..]));
+    }
+    let Some((head, rest)) = body.split_once(QUOTE_CONTAINER) else { return false };
+    let opening = format!("{QUOTE_OPEN} style=\"{QUOTE_STYLE}\">");
+    let Some((attr, quote)) = rest.split_once(&opening) else { return false };
+    // The attribution in an mdmail draft is escaped text followed by a line break.
+    if !attr.is_empty() && !attr.strip_prefix(QUOTE_ATTR).and_then(|a| a.strip_suffix("<br></div>"))
+        .is_some_and(|a| !a.contains('<')) { return false; }
+    let Some((_, after)) = quote_end(&quote.to_ascii_lowercase(), 0) else { return false };
+    quote[after..].strip_prefix("</div>").is_some_and(|tail| plain_image_draft(head) && plain_image_draft(tail))
+}
+
+/// Accept only structures the plain composer can round-trip. Check source attributes as
+/// well as the imported document, since the importer ignores some styles and tags.
+pub fn plain_image_draft(html: &str) -> bool {
+    tokenize_with_raw_tags(html, true).into_iter().all(|token| match token {
+        Tok::Text(_) => true,
+        Tok::Close(name) => matches!(name.as_str(), "p" | "div" | "br" | "img" | "html" | "body"),
+        Tok::Open { name, attrs, .. } => match name.as_str() {
+            "html" | "body" | "br" => attrs.is_empty(),
+            "p" | "div" => attrs.iter().all(|(key, value)| key == "style" && (
+                value.is_empty() || value == "margin:4px 0;"
+                || (name == "div" && value == "font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5")
+            )),
+            "img" => attr(&attrs, "src").is_some_and(|src| src.starts_with("cid:"))
+                && attrs.iter().all(|(key, value)| match key.as_str() {
+                    "src" | "alt" => true,
+                    "width" => value.parse::<u32>().is_ok(),
+                    "style" => value == "max-width:100%;height:auto"
+                        || value.split_once("px;").is_some_and(|(width, tail)| {
+                            width.strip_prefix("width:").is_some_and(|n| n.parse::<u32>().is_ok())
+                                && tail == "max-width:100%;height:auto"
+                        }),
+                    _ => false,
+                }),
+            _ => false,
+        },
+    })
+}
+
+fn cid_pattern() -> &'static regex::Regex {
+    static CID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\bcid:([^\s"'<>();,]+)"#).unwrap()
+    });
+    &CID
+}
+
+/// A local MIME reference. The quote sanitizer accepts only IDs that can be
+/// emitted in either an HTML attribute or a quoted CSS URL.
+pub fn cid_url(url: &str) -> Option<&str> {
+    let prefix = url.get(..4)?;
+    let id = &url[4..];
+    (prefix.eq_ignore_ascii_case("cid:") && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"@_+.-%!=~".contains(&b))).then_some(id)
+}
+
+/// MIME references anywhere in the HTML, including background attributes
+/// and CSS URLs. The editor's import gate separately checks img sources.
+pub fn cid_references(html: &str) -> Vec<String> {
+    let decoded = decode_entities(html);
+    cid_pattern().captures_iter(&decoded).map(|m| m[1].to_string()).collect()
+}
+
+pub fn replace_cid(html: &str, cid: &str, replacement: &str) -> String {
+    cid_pattern().replace_all(html, |m: &regex::Captures<'_>| {
+        if m[1] == *cid { replacement.to_string() } else { m[0].to_string() }
+    }).into_owned()
+}
+
+pub fn image_cids(html: &str) -> Vec<String> {
+    tokenize(html).into_iter().filter_map(|token| {
+        let Tok::Open { name, attrs, .. } = token else { return None };
+        if name != "img" { return None; }
+        Some(attr(&attrs, "src")?.strip_prefix("cid:")?.to_string())
+    }).collect()
+}
 
 /// Whether `t` is a reply's attribution line: "On <date>, <who> wrote:".
 pub fn is_attribution(t: &str) -> bool {
@@ -867,8 +957,8 @@ pub fn is_attribution(t: &str) -> bool {
 fn quote_wrapper(attr: Option<&str>, inner: &str, open: bool) -> String {
     let mut s = String::new();
     if open { s.push_str(&open_mark()); }
-    s.push_str("<div class=\"gmail_quote gmail_quote_container\">");
-    if let Some(a) = attr { s.push_str(&format!("<div dir=\"ltr\" class=\"gmail_attr\">{}<br></div>", esc(a.trim()))); }
+    s.push_str(QUOTE_CONTAINER);
+    if let Some(a) = attr { s.push_str(&format!("{QUOTE_ATTR}{}<br></div>", esc(a.trim()))); }
     s.push_str(&format!("{QUOTE_OPEN} style=\"{QUOTE_STYLE}\">{inner}</blockquote></div>"));
     s
 }
@@ -1065,22 +1155,7 @@ pub fn import_with_quotes(h: &str) -> Vec<Block> {
     };
     let Some(gt) = lower[a..].find('>') else { return import(h) };
     let inner_start = a + gt + 1;
-    // matching close tag: one pass over the open and close tags after the start
-    let mut depth = 1usize;
-    let mut end = None;
-    let (mut opens, mut closes) = (lower[inner_start..].match_indices("<blockquote").peekable(), lower[inner_start..].match_indices("</blockquote").peekable());
-    loop {
-        let take_open = match (opens.peek(), closes.peek()) {
-            (Some((o, _)), Some((c, _))) => o < c,
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if take_open { opens.next(); depth += 1; }
-        else if let Some((c, _)) = closes.next() { depth -= 1; if depth == 0 { end = Some(inner_start + c); break; } }
-        else { break; }
-    }
-    let Some(end) = end else { return import(h) };
-    let after = lower[end..].find('>').map(|e| end + e + 1).unwrap_or(lower.len());
+    let Some((end, after)) = quote_end(&lower, inner_start) else { return import(h) };
     // the wrapper div and its attribution, when the quote came from the composer
     let (head, attr) = match lower[..a].rfind("<div class=\"gmail_quote") {
         Some(w) if lower[w..a].contains("gmail_attr") && !lower[w..a].contains("<blockquote") => (&h[..w], Some(html_text(&h[w..a]))),
@@ -1097,6 +1172,31 @@ pub fn import_with_quotes(h: &str) -> Vec<Block> {
     let tail = import(&h[after..]);
     if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
     blocks
+}
+
+/// Find the matching blockquote close and the byte following it in one pass.
+fn quote_end(lower: &str, inner_start: usize) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let (mut opens, mut closes) = (lower[inner_start..].match_indices("<blockquote").peekable(),
+        lower[inner_start..].match_indices("</blockquote").peekable());
+    loop {
+        let take_open = match (opens.peek(), closes.peek()) {
+            (Some((open, _)), Some((close, _))) => open < close,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if take_open {
+            opens.next();
+            depth += 1;
+        } else {
+            let (close, _) = closes.next()?;
+            depth -= 1;
+            if depth == 0 {
+                let end = inner_start + close;
+                return Some((end, end + lower[end..].find('>')? + 1));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1122,7 +1222,7 @@ mod quote_tests {
 }
 // ---------------------------------------------------------------- HTML source view
 
-const WRAP_OPEN: &str = "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\">";
+pub(crate) const WRAP_OPEN: &str = "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\">";
 
 /// Index of the first quoted block (reply/forward original): the source view edits what comes before it.
 pub fn editable_end(doc: &Doc) -> usize {
@@ -1229,7 +1329,7 @@ mod source_tests {
     fn source_edit_keeps_inline_image_data() {
         let img = ImageData {
             src: "cid:img1@x".into(), cid: Some("img1@x".into()), blob_id: Some("B123".into()),
-            mime: "image/png".into(), name: "shot.png".into(), width: 100, height: 50,
+            mime: "image/png".into(), name: "shot.png".into(), size: 3, width: 100, height: 50,
             bytes: Some(Arc::new(vec![1, 2, 3])), alt: String::new(),
         };
         let mut d = Doc { blocks: vec![Block::para("Hi"), Block::new(Kind::Image(img)), Block::para("")] };

@@ -41,6 +41,7 @@ mod feed_guard;
 mod recurrence;
 mod reminders;
 mod compose;
+mod classification;
 mod contacts;
 mod contacts_x;
 mod filters_x;
@@ -67,6 +68,7 @@ mod rte;
 mod mail;
 mod undo;
 mod unified;
+mod shared_mail;
 mod oauth;
 mod profile;
 mod redirect;
@@ -802,23 +804,30 @@ pub fn human_size(n: u64) -> String {
 fn inline_cid_images(c: &jmap::Client, m: &mut Value) {
     use base64::Engine;
     let parts: Vec<Value> = m["attachments"].as_array().cloned().unwrap_or_default().into_iter()
-        .filter(|a| a["cid"].is_string() && a["type"].as_str().is_some_and(|t| t.starts_with("image/"))).collect();
+        .filter(|a| a["cid"].is_string() && a["type"].as_str().is_some_and(|t| t.starts_with("image/")
+            || t.eq_ignore_ascii_case("application/octet-stream"))).collect();
     if parts.is_empty() { return; }
     let Some(html_parts) = m["htmlBody"].as_array().cloned() else { return };
     for hp in html_parts {
         let Some(pid) = hp["partId"].as_str() else { continue };
         let Some(mut html) = m["bodyValues"][pid]["value"].as_str().map(String::from) else { continue };
-        if !html.contains("cid:") { continue; }
+        let refs = rte::html::cid_references(&html);
+        if refs.is_empty() { continue; }
         // keep the cid: original: a reply/forward quotes it and sends the parts inline again
         m["__cidBodyValues"][pid] = json!(html.clone());
         for p in &parts {
             let cid = p["cid"].as_str().unwrap_or("").trim_matches(['<', '>']);
-            if !html.contains(&format!("cid:{cid}")) { continue; }
+            if !refs.iter().any(|r| r == cid) { continue; }
             let (blob, mime) = (p["blobId"].as_str().unwrap_or(""), p["type"].as_str().unwrap_or("image/png"));
             if p["size"].as_u64().unwrap_or(0) > 5_000_000 { continue; }
             if let Ok(bytes) = c.download(blob, p["name"].as_str().unwrap_or("image"), mime) {
+                let mime = if mime.eq_ignore_ascii_case("application/octet-stream") {
+                    let Some(sniffed) = compose::raster_mime(&bytes) else { continue };
+                    m["__cidImageMime"][cid] = json!(sniffed);
+                    sniffed
+                } else { mime };
                 let uri = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
-                html = html.replace(&format!("cid:{cid}"), &uri);
+                html = rte::html::replace_cid(&html, cid, &uri);
             }
         }
         m["bodyValues"][pid]["value"] = json!(html);
@@ -855,11 +864,10 @@ fn body_html(m: &Value) -> String {
 /// inboxes (Bulwark searchUnifiedEmails); the Scheduled view lists held sends.
 pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -> Value {
     match (mailbox, text) {
-        (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
+        (Some(m), t) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, t.as_deref()),
         (m, Some(t)) => search_filter(m.as_deref(), &t, &settings::str_pref("searchDefaultScope", "all")),
         (Some(m), None) if m == "__scheduled" => json!({"scheduled": true}),
         (Some(m), None) if m == mail::STARRED => mail::folder_filter(&m, None),
-        (Some(m), None) if m == unified::FOLDER_ID => json!({"unified": true}),
         (Some(m), None) => json!({"inMailbox": m}),
         _ => json!({}),
     }
@@ -869,7 +877,7 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
 /// default scope is (that one is for new searches); All inboxes keeps its merged inboxes.
 pub(crate) fn folder_search_filter(mailbox: Option<String>, text: Option<String>) -> Value {
     match (mailbox, text) {
-        (Some(m), Some(t)) if m == unified::FOLDER_ID => mail::folder_filter(&m, Some(&t)),
+        (Some(m), Some(t)) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, Some(&t)),
         (m, Some(t)) => search_filter(m.as_deref(), &t, "folder"),
         (m, None) => folder_filter_for(m, None),
     }

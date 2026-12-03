@@ -736,35 +736,62 @@ impl Shell {
     pub(super) fn pull_notices(&self) {
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
-        let owner = c.state_key();
-        if !notices::begin_pull(&owner) { return; }
+        let Some(job) = notices::begin_pull(&c) else { return };
+        let old_shares = crate::shared_mail::names();
+        let old_mailboxes = mail::mailboxes();
+        let old_books = crate::contacts::books();
+        let old_calendars = self.cal.cals.clone();
         std::thread::spawn(move || {
-            let (shares, events) = notices::pull(&c);
-            post::hop(move |sh, _| {
-                let (found, again) = notices::pulled(&owner, shares, events);
-                if !sh.is_live(&c) { return; }
-                if let Some((shares, events)) = found {
-                    notices::queue_events(&owner, &c.account_for(crate::calendar::CAL), &events);
+            let pulled = notices::pull(&c, &job);
+            let names = notices::lookup_share_names(&c, pulled.shares());
+            post::hop(move |sh, cx| {
+                let again = notices::finish_pull(&job.owner);
+                if !sh.is_live(&c) {
+                    if again && matches!(&sh.session, Session::Live { client, .. } if client.state_key() == job.owner) {
+                        sh.pull_notices();
+                    }
+                    return;
+                }
+                {
+                    let login = crate::unified::login_of(&c);
                     let boxes = mail::mailboxes();
-                    let mail_account = mail::mailboxes_account();
-                    // the calendar and book lists are not loaded yet (U8): their texts go without names
-                    let lists = notices::Lists { mailboxes: &boxes, mail_account: &mail_account, calendars: &[], books: &[], book_account: "" };
-                    notices::queue_shares(&owner, &c.account, &shares, |n| notices::stored_name(n, &lists));
+                    let books = crate::contacts::books();
+                    let book_account = c.account_for("urn:ietf:params:jmap:contacts");
+                    let lists = notices::Lists { mailboxes: &boxes, mail_account: &c.account,
+                        calendars: &sh.cal.cals, books: &books, book_account: &book_account };
+                    let old_lists = notices::Lists { mailboxes: &old_mailboxes, mail_account: &c.account,
+                        calendars: &old_calendars, books: &old_books, book_account: &book_account };
+                    let current_shares = crate::shared_mail::names();
+                    let name_of = |n: &Value| {
+                        names.get(n["id"].as_str().unwrap_or("")).cloned()
+                            .or_else(|| notices::stored_name(n, &old_lists)).or_else(|| notices::stored_name(n, &lists)).or_else(|| {
+                            if n["objectType"] != "Mailbox" { return None; }
+                            let account = n["objectAccountId"].as_str()?;
+                            let id = n["objectId"].as_str()?;
+                            current_shares.iter().chain(&old_shares).filter(|a| a.id == account)
+                                .flat_map(|a| &a.boxes).find(|b| b["id"] == id)
+                                .and_then(|b| b["name"].as_str().map(str::to_owned))
+                        })
+                    };
+                    if let Err(error) = notices::store_pulled(&c, &login, pulled, settings::bool_pref("doNotDisturb", false), name_of) {
+                        sh.status = format!("Could not save notifications: {error}");
+                    }
+                    notices::flush_acknowledgements(&c);
+                    cx.request_redraw_all();
                 }
                 if again { sh.pull_notices(); }
             });
         });
     }
 
-    /// Once a second: the notice shown long enough is acknowledged, the next one goes on the
-    /// status line when the window shows and the line is free.
+    /// Once a second: clear the expired status and show the next toast when the line is free.
     pub(super) fn notices_tick(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Session::Live { client, .. } = &self.session { notices::flush_acknowledgements(client); }
         if let Some((_, text, since)) = &self.desk.notice {
             if since.elapsed() < NOTICE_SHOWS { return; }
-            if self.status == *text { self.status.clear(); cx.request_redraw_all(); }
-            if let Some((item, ..)) = self.desk.notice.take() {
-                if let Some(job) = notices::shown(item) { std::thread::spawn(job); }
-            }
+            let shown = self.status == *text;
+            if shown { self.status.clear(); cx.request_redraw_all(); }
+            if let Some((item, _, _)) = self.desk.notice.take().filter(|_| shown) { notices::shown(item); }
         }
         // the line is free when it is empty, or has said the same thing for a while
         if self.desk.status_seen.as_ref().is_none_or(|(s, _)| *s != self.status) {
@@ -772,12 +799,10 @@ impl Shell {
         }
         let free = self.status.is_empty() || self.desk.status_seen.as_ref().is_some_and(|(_, t)| t.elapsed() >= 2 * NOTICE_SHOWS);
         let ready = free && !self.desk.hidden && !cx.hidden() && cx.window().is_minimized() != Some(true);
-        let notices::Next::Show(item) = notices::next(ready) else { return };
-        let Some(t) = &item.toast else {
-            // nothing to read (a draft): only acknowledged
-            if let Some(job) = notices::shown(item) { std::thread::spawn(job); }
-            return;
-        };
+        let quiet = settings::bool_pref("doNotDisturb", false);
+        let notices::Next::Show(item) = notices::next(ready || quiet) else { return };
+        if quiet { return; }
+        let t = &item.toast;
         let text = if t.body.is_empty() { t.text.clone() } else { format!("{}: {}", t.text, t.body) };
         self.status = text.clone();
         self.desk.notice = Some((item, text, Instant::now()));
