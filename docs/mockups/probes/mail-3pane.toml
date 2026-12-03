@@ -7,7 +7,7 @@ theme = "dark"
 demo = "mockups"
 # The mock shows the single-message reader. The conversation reader has its own probe.
 steps = ["head off", "settings open", "settings tab reading", "settings set disableThreading off",
-         "settings close", "open 0", "sleep 1.5", "quote", "sleep 0.5"]
+         "settings close", "open 0", "sleep 1.5", 'reader ?? "conv":null', "quote", "sleep 0.5"]
 
 # no 1px frame round the body: no long vertical --line run in x 738-746, started anywhere in y 520-600 (below the banners, above the attachments); the mock's quote rail (kit .quoted, 3 px --line, x 742-744) is 38 long, a frame runs the body's height
 [[probe]]

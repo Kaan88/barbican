@@ -1316,7 +1316,7 @@ impl Shell {
                 if self.rx.reader_fixture {
                     if let Some(m) = m.as_mut() { crate::tnef::demo_message(m); }
                 }
-                let thread = self.listed_thread(id);
+                let thread = if crate::msgload::threading(&settings::snapshot()) { self.listed_thread(id) } else { vec![] };
                 let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
                 // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
                 let lat = preload::demo_latency();
