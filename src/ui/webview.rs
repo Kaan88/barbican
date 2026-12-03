@@ -67,9 +67,13 @@ pub fn parse_wheel(spec: &str) -> Option<f32> {
     spec.parse::<f32>().ok().filter(|d| d.is_finite()).map(|d| d.clamp(-5000.0, 5000.0))
 }
 
+const FILES_TAG: u32 = 1 << 31;
+pub fn file_tag(seq: u64) -> u32 { FILES_TAG | (seq as u32 & !FILES_TAG) }
+
 /// What the view tells the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WebEvent {
+    FileNavigationFailed(String),
     /// The shell page loaded: the navigation lock holds from now on.
     Shell,
     /// The message frame of show `n` is laid out (reveal it).
@@ -178,9 +182,23 @@ pub fn accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(KeyName
     Some((name, mods))
 }
 
+/// File previews own horizontal navigation even when WebView2 has the keyboard.
+pub fn file_accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(KeyName, Mods)> {
+    if !ctrl && !shift && !alt {
+        match vk {
+            0x25 => return Some((KeyName::Left, Mods::default())),
+            0x27 => return Some((KeyName::Right, Mods::default())),
+            _ => {}
+        }
+    }
+    accel_key(vk, ctrl, shift, alt)
+}
+
 /// How the view is placed in a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place { Shown, Parked, Hidden }
+
+impl Default for Place { fn default() -> Self { Self::Hidden } }
 
 /// Where the view goes: hidden with nothing to show, parked (alive, off the window) when its slot
 /// is too small, scrolled out or covered by a popup, else shown.
@@ -207,7 +225,7 @@ pub use imp::MailWeb;
 
 #[cfg(windows)]
 mod imp {
-    use super::WebEvent;
+    use super::{FILES_TAG, WebEvent};
     use crate::ui::{post, Msg};
     use mdshared_ui::child_window::{CaptureSource, DeviceBounds, Id as ChildId, SetBounds, Visibility};
     use mdshared_ui::gfx::Rect;
@@ -215,30 +233,43 @@ mod imp {
     use std::cell::Cell;
     use std::num::NonZeroIsize;
     use std::rc::{Rc, Weak};
+    use std::sync::{Arc, Mutex};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetForegroundWindow, IsChild, SetWindowPos,
+        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    };
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2Settings2, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
     };
-    use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationStartingEventHandler};
+    use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, WebResourceRequestedEventHandler};
     use windows::core::{Interface, PWSTR};
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
     use winit::raw_window_handle::{RawWindowHandle, Win32WindowHandle};
     use wry::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
-    use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewExtWindows};
+    use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
     /// What view `tag` said goes to the window: the reader's own view is 0, a conversation card's
     /// page has its own number (`window/thread_web.rs`).
     fn send_from(tag: u32, ev: WebEvent) {
-        if tag == 0 { post::hop(move |sh, cx| sh.web_event(cx, ev)); } else { post::hop(move |sh, cx| sh.card_web_event(cx, tag, ev)); }
+        match tag {
+            0 => post::hop(move |sh, cx| sh.web_event(cx, ev)),
+            tag if tag & FILES_TAG != 0 => post::hop(move |sh, cx| sh.files_web_event(cx, tag, ev)),
+            _ => post::hop(move |sh, cx| sh.card_web_event(cx, tag, ev)),
+        };
     }
 
-    fn send(ev: WebEvent) { send_from(0, ev); }
 
     /// The host's bounds and visibility, passed on to wry so the WebView2 controller follows its
     /// container (the example's adapter).
-    struct WryBounds { webview: Weak<WebView> }
+    struct WryBounds {
+        webview: Weak<WebView>,
+        file: bool,
+        visible: Cell<bool>,
+    }
 
     impl SetBounds for WryBounds {
         fn set_device_bounds(&self, b: DeviceBounds) -> bool {
@@ -248,8 +279,73 @@ mod imp {
         }
 
         fn set_visible(&self, shown: bool) {
-            if let Some(w) = self.webview.upgrade() { let _ = w.set_visible(shown); }
+            let Some(w) = self.webview.upgrade() else { return };
+            if !self.file { let _ = w.set_visible(shown); return; }
+            let hwnd = HWND(w.hwnd().0 as _);
+            let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+                | if shown { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+            // wry's set_visible uses SW_SHOW, which can activate the containing window.
+            // Only the host's applied placement reaches this adapter.
+            unsafe {
+                if SetWindowPos(hwnd, None, 0, 0, 0, 0, flags).is_ok()
+                    && w.controller().SetIsVisible(shown).is_ok() {
+                    self.visible.set(shown);
+                }
+            }
         }
+    }
+
+    const FILE_ORIGIN: &str = "https://mdmail-file.localhost";
+
+    #[derive(Clone)]
+    enum FileSurface { Empty, Document, Pdf(Arc<Vec<u8>>) }
+
+    struct FileContent {
+        generation: u64,
+        surface: FileSurface,
+        url: String,
+    }
+
+    impl Default for FileContent {
+        fn default() -> Self { Self { generation: 0, surface: FileSurface::Empty, url: String::new() } }
+    }
+
+    type FileView = Mutex<FileContent>;
+
+    impl FileContent {
+        fn tag(&self) -> u32 { super::file_tag(self.generation) }
+        fn document(&self) -> bool { matches!(self.surface, FileSurface::Document) }
+    }
+
+    fn content(file: &FileView) -> std::sync::MutexGuard<'_, FileContent> {
+        file.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn file_response(file: &FileView, request: wry::http::Request<Vec<u8>>) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+        use std::borrow::Cow;
+        use wry::http::{Method, Response};
+        // wry rewrites the Windows URL back to the custom scheme before calling the handler.
+        let response = {
+            let file = content(file);
+            let path = file.url.strip_prefix(FILE_ORIGIN).unwrap_or("");
+            (request.method() == Method::GET && !path.is_empty() && request.uri().path() == path)
+                .then(|| file.surface.clone())
+        };
+        if let Some(response) = response {
+            match response {
+                FileSurface::Document => return Response::builder().status(200)
+                    .header("Content-Type", "text/html; charset=utf-8").header("Cache-Control", "no-store")
+                    .body(Cow::Owned(crate::mailview::shell_html().into_bytes())).unwrap(),
+                FileSurface::Pdf(bytes) => return Response::builder().status(200)
+                    .header("Content-Type", "application/pdf").header("Content-Disposition", "inline")
+                    .header("Content-Length", bytes.len()).header("X-Content-Type-Options", "nosniff")
+                    .header("Cache-Control", "no-store")
+                    .header("Content-Security-Policy", "default-src 'none'; script-src 'none'; form-action 'none'; base-uri 'none'")
+                    .body(Cow::Owned(bytes.as_ref().clone())).unwrap(),
+                FileSurface::Empty => {}
+            }
+        }
+        Response::builder().status(404).body(Cow::Borrowed(&[] as &[u8])).unwrap()
     }
 
     pub struct MailWeb {
@@ -266,6 +362,7 @@ mod imp {
         tag: u32,
         /// A card page's links are off (its message was reported as phishing).
         links_off: Rc<Cell<bool>>,
+        file: Option<Arc<FileView>>,
     }
 
     /// The page's restrictions: frames stay in their srcdoc, no downloads, no default context menu.
@@ -301,6 +398,91 @@ mod imp {
         Ok(())
     }
 
+    fn lock_file(view: &WebView, file: &Arc<FileView>, ready: Rc<Cell<bool>>) -> windows::core::Result<()> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Settings3, ICoreWebView2Settings7, ICoreWebView2_18,
+            COREWEBVIEW2_PDF_TOOLBAR_ITEMS_FULL_SCREEN, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS,
+            COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE,
+            COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS, COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        };
+        use webview2_com::LaunchingExternalUriSchemeEventHandler;
+        use windows::core::{w, BOOL};
+        // SAFETY: the view is owned by this UI thread and it retains the COM handlers.
+        unsafe {
+            let core = view.webview();
+            let settings = core.Settings()?;
+            settings.SetIsScriptEnabled(false)?;
+            settings.SetIsWebMessageEnabled(false)?;
+            settings.cast::<ICoreWebView2Settings3>()?.SetAreBrowserAcceleratorKeysEnabled(false)?;
+            settings.cast::<ICoreWebView2Settings7>()?.SetHiddenPdfToolbarItems(
+                COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE
+                | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_FULL_SCREEN
+                | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS)?;
+            let mut token = 0;
+            let external = LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args { args.SetCancel(true)?; }
+                Ok(())
+            }));
+            core.cast::<ICoreWebView2_18>()?.add_LaunchingExternalUriScheme(&external, &mut token)?;
+            let environment = view.environment();
+            let resource_file = file.clone();
+            let resources = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                args.Request()?.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                let file = content(&resource_file);
+                let internal = uri == file.url;
+                let web_resource = uri.starts_with("http://") || uri.starts_with("https://");
+                let allowed = internal || web_resource && file.document() && ready.get();
+                drop(file);
+                if !allowed {
+                    let response = environment.CreateWebResourceResponse(None, 403, w!("Forbidden"), w!("Content-Length: 0"))?;
+                    args.SetResponse(&response)?;
+                }
+                Ok(())
+            }));
+            for filter in [w!("http://*"), w!("https://*"), w!("file://*")] {
+                core.AddWebResourceRequestedFilter(filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+            }
+            core.add_WebResourceRequested(&resources, &mut token)?;
+            let pending = Rc::new(Cell::new(None));
+            let started = pending.clone();
+            let nav_file = file.clone();
+            let nav = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let file = content(&nav_file);
+                if take_pwstr(uri) == file.url {
+                    let mut id = 0;
+                    args.NavigationId(&mut id)?;
+                    started.set(Some((id, file.tag())));
+                }
+                Ok(())
+            }));
+            core.add_NavigationStarting(&nav, &mut token)?;
+            let complete = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut id = 0;
+                let mut ok = BOOL(0);
+                args.NavigationId(&mut id)?;
+                args.IsSuccess(&mut ok)?;
+                if let Some((_, tag)) = pending.get().filter(|(nav, _)| *nav == id) {
+                    pending.set(None);
+                    if !ok.as_bool() {
+                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                        args.WebErrorStatus(&mut status)?;
+                        send_from(tag, WebEvent::FileNavigationFailed(format!("Preview navigation failed (WebView2 status {})", status.0)));
+                    }
+                }
+                Ok(())
+            }));
+            core.add_NavigationCompleted(&complete, &mut token)?;
+        }
+        Ok(())
+    }
+
     fn held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
         // SAFETY: a read of the calling thread's keyboard state.
         (unsafe { GetKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
@@ -314,19 +496,37 @@ mod imp {
         /// `tag` (never 0) and its height its own (`WebEvent::Height`).
         pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> { Self::create_with(cx, tag.max(1)) }
 
+        pub fn create_file(cx: &mut Cx<'_, Msg>) -> Result<MailWeb, String> {
+            Self::create_with(cx, FILES_TAG)
+        }
+
         fn create_with(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> {
             let locked = Rc::new(Cell::new(false));
             let links_off = Rc::new(Cell::new(false));
             let card_off = links_off.clone();
             let lock = locked.clone();
+            let file = (tag == FILES_TAG).then(|| Arc::new(FileView::default()));
+            let ipc_file = file.clone();
+            let nav_file = file.clone();
+            let popup_file = file.clone();
+            let popup_ready = locked.clone();
+            let key_file = file.clone();
             let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
-            let view = WebViewBuilder::new_with_web_context(&mut ctx)
-                .with_html(crate::mailview::shell_html())
+            let builder = WebViewBuilder::new_with_web_context(&mut ctx);
+            let builder = if let Some(content) = file.clone() {
+                builder.with_https_scheme(true).with_custom_protocol("mdmail-file".into(), move |_, req| file_response(&content, req))
+            } else { builder.with_html(crate::mailview::shell_html()) };
+            let view = builder
                 .with_visible(false)
                 .with_focused(false)
                 .with_devtools(false)
                 .with_bounds(wry::Rect { position: LogicalPosition::new(-4000.0, -4000.0).into(), size: LogicalSize::new(100.0, 100.0).into() })
                 .with_ipc_handler(move |req: wry::http::Request<String>| {
+                    let tag = if let Some(file) = &ipc_file {
+                        let file = content(file);
+                        if !file.document() || req.uri().to_string() != file.url { return; }
+                        file.tag()
+                    } else { tag };
                     let b = req.body().as_str();
                     let ev = if b == "shell" { Some(WebEvent::Shell) }
                         else if let Some(n) = b.strip_prefix("ready:") { n.parse().ok().map(WebEvent::Ready) }
@@ -347,21 +547,27 @@ mod imp {
                 })
                 .with_navigation_handler(move |url| {
                     // a card's page has its own message's switch (reported as phishing), not the open one's
+                    if let Some(file) = &nav_file {
+                        return url == "about:blank" || url == content(file).url;
+                    }
                     let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
                     let (allow, link) = super::navigation(&url, lock.get(), off);
-                    if let Some(u) = link { send(WebEvent::Link(u)); }
+                    if let Some(u) = link { send_from(if tag & FILES_TAG != 0 { tag } else { 0 }, WebEvent::Link(u)); }
                     allow
                 })
-                .with_new_window_req_handler(|url, _| {
+                .with_new_window_req_handler(move |url, _| {
                     // never a window of ours: the window applies the click-time policy
-                    send(WebEvent::Link(url));
+                    if let Some(file) = &popup_file {
+                        let file = content(file);
+                        if file.document() && popup_ready.get() { send_from(file.tag(), WebEvent::Link(url)); }
+                    } else { send_from(0, WebEvent::Link(url)); }
                     NewWindowResponse::Deny
                 })
                 .build_as_child(cx.window())
                 .map_err(|e| e.to_string())?;
             let view = Rc::new(view);
             // the window's shortcuts while the page has the keyboard
-            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(|_c: Option<ICoreWebView2Controller>, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {
+            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_c: Option<ICoreWebView2Controller>, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
                 let mut vk = 0u32;
@@ -371,11 +577,12 @@ mod imp {
                     args.VirtualKey(&mut vk)?;
                 }
                 if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN { return Ok(()); }
-                if let Some((name, mods)) = super::accel_key(vk, held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU)) {
+                let map = if key_file.is_some() { super::file_accel_key } else { super::accel_key };
+                if let Some((name, mods)) = map(vk, held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU)) {
                     let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                     // SAFETY: as above.
                     unsafe { args.PhysicalKeyStatus(&mut status)?; args.SetHandled(true)?; }
-                    send(WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
+                    send_from(key_file.as_ref().map_or(0, |file| content(file).tag()), WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
                 }
                 Ok(())
             }));
@@ -385,11 +592,48 @@ mod imp {
             // SAFETY: the controller lives as long as the view; the handler is a COM object it keeps.
             unsafe { view.controller().add_AcceleratorKeyPressed(&handler, &mut token) }.map_err(refused)?;
             lock_down(&view).map_err(refused)?;
-            let adapter = Rc::new(WryBounds { webview: Rc::downgrade(&view) });
+            if let Some(file) = &file { lock_file(&view, file, locked.clone()).map_err(refused)?; }
+            let adapter = Rc::new(WryBounds { webview: Rc::downgrade(&view), file: file.is_some(), visible: Cell::new(false) });
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
             let id = cx.register_child_with_bounds(raw, adapter.clone()).map_err(|e| format!("{e:?}"))?;
-            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, locked, pending: Vec::new(), seq: 0, previews: 0, tag, links_off })
+            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, locked, pending: Vec::new(), seq: 0, previews: 0, tag, links_off, file })
+        }
+
+        pub fn file_visible(&self) -> bool { self._adapter.visible.get() }
+
+        pub fn show_file(&mut self, generation: u64, html: Option<&str>, pdf: Option<Vec<u8>>) -> Result<(), String> {
+            let Some(file) = &self.file else { return Err("Missing Files view.".into()) };
+            let document = html.is_some();
+            if !self.file_visible() { return Err("The Files view has not been shown.".into()); }
+            // SAFETY: COM calls stay on the UI thread that owns the WebView.
+            unsafe {
+                let settings = self.view.webview().Settings().map_err(|e| e.to_string())?;
+                settings.SetIsScriptEnabled(document).map_err(|e| e.to_string())?;
+                settings.SetIsWebMessageEnabled(document).map_err(|e| e.to_string())?;
+            }
+            let suffix = if document { "html" } else { "pdf" };
+            let url = format!("{FILE_ORIGIN}/preview-{generation}.{suffix}");
+            let surface = if document { FileSurface::Document } else {
+                FileSurface::Pdf(Arc::new(pdf.ok_or("There is no PDF data.")?))
+            };
+            *content(file) = FileContent { generation, surface, url: url.clone() };
+            self.pending.clear();
+            self.locked.set(false);
+            self.view.load_url(&url).map_err(|e| e.to_string())?;
+            if let Some(html) = html { self.show(html, false, crate::mailview::FILE_BG); }
+            Ok(())
+        }
+
+        pub fn clear_file(&mut self) {
+            let Some(file) = &self.file else { return };
+            if matches!(content(file).surface, FileSurface::Empty) { return; }
+            self.focus(false);
+            *content(file) = FileContent::default();
+            self.pending.clear();
+            self.locked.set(false);
+            unsafe { let _ = self.view.webview().Stop(); }
+            let _ = self.view.load_url("about:blank");
         }
 
         fn run(&mut self, js: String) {
@@ -481,7 +725,7 @@ mod imp {
         /// Asks WebView2 for its own picture; it comes back as `WebEvent::Preview(n, png)`.
         pub fn preview(&mut self) -> Result<u64, String> {
             self.previews += 1;
-            let (n, tag) = (self.previews, self.tag);
+            let (n, tag) = (self.previews, self.file.as_ref().map_or(self.tag, |f| content(f).tag()));
             let wv = self.view.webview();
             // SAFETY: COM calls on the thread that made the view; the stream frees its memory
             // when released, and WebView2 keeps the handler and stream until it answers.
@@ -498,10 +742,24 @@ mod imp {
 
         /// The keyboard into the page (F6, a click), or back to the window.
         pub fn focus(&self, into: bool) {
+            if self.file.is_some() {
+                let hwnd = HWND(self.view.hwnd().0 as _);
+                // SetFocus on an inactive app can activate it. Only hand an existing Files
+                // child focus back to mdmail when mdmail is already the foreground window.
+                let safe = unsafe {
+                    let active = GetForegroundWindow() == GetAncestor(hwnd, GA_ROOT);
+                    let current = GetFocus();
+                    active && (into || current == hwnd || IsChild(hwnd, current).as_bool())
+                };
+                if !safe || crate::automation::enabled() { return; }
+            }
             let _ = if into { self.view.focus() } else { self.view.focus_parent() };
         }
 
-        pub fn forget(self, cx: &mut Cx<'_, Msg>) { cx.unregister_child(self.id); }
+        pub fn forget(self, cx: &mut Cx<'_, Msg>) {
+            if self.file.is_some() { self.focus(false); }
+            cx.unregister_child(self.id);
+        }
     }
 
     fn read_stream(stream: &IStream) -> windows::core::Result<Vec<u8>> {
@@ -529,6 +787,10 @@ pub struct MailWeb;
 impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
+    pub fn create_file(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
+    pub fn clear_file(&mut self) {}
+    pub fn file_visible(&self) -> bool { false }
+    pub fn show_file(&mut self, _generation: u64, _html: Option<&str>, _pdf: Option<Vec<u8>>) -> Result<(), String> { Err("no HTML view".into()) }
     pub fn shell_loaded(&mut self) {}
     pub fn conv(&mut self, _on: bool) {}
     pub fn set_links_off(&self, _on: bool) {}

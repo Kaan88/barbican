@@ -56,7 +56,7 @@ pub enum FCmd {
 pub enum Ask {
     Empty(String), Delete(String), TagDelete(String),
     Contact(String), Group(String),
-    File(String),
+    Files(Vec<(String, bool)>),
     Draft(u64),
     Recovered(Vec<String>),
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64 },
@@ -522,9 +522,19 @@ impl Shell {
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
             }
             Ask::Group(id) => (format!("Delete group “{}”?", crate::contacts::group_name(id)), "The contacts in the group are kept.".into(), "Delete"),
-            Ask::File(id) => {
-                let name = crate::files::node(id).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_default();
-                (format!("Move “{name}” to Trash?"), "You can restore it from Trash.".into(), "Move to Trash")
+            Ask::Files(items) => {
+                let permanent = items.iter().filter(|(_, permanent)| *permanent).count();
+                let what = if items.len() == 1 {
+                    let name = crate::files::node(&items[0].0).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_default();
+                    format!("“{name}”")
+                } else { format!("{} items", items.len()) };
+                if permanent == 0 {
+                    (format!("Move {what} to Trash?"), "You can restore these items from Trash.".into(), "Move to Trash")
+                } else if permanent == items.len() {
+                    (format!("Delete {what} for good?"), "This cannot be undone.".into(), "Delete for good")
+                } else {
+                    (format!("Delete {what}?"), format!("{permanent} will be deleted for good. The rest will move to Trash."), "Delete")
+                }
             }
             Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
             Ask::Recovered(ids) => (
@@ -607,7 +617,7 @@ impl Shell {
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
             Ask::Group(id) => self.contacts_delete_group(cx, id),
-            Ask::File(id) => self.files_delete(cx, &id, false),
+            Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::SettingsDelete { key, epoch, .. } => self.settings_delete(cx, &key, epoch),
