@@ -148,7 +148,7 @@ pub struct Folder {
     pub quiet: bool,
 }
 
-fn role_icon(role: &str) -> &'static str {
+pub(crate) fn role_icon(role: &str) -> &'static str {
     match role {
         "inbox" => "\u{E715}", "drafts" => "\u{E70B}", "sent" => "\u{E724}", "archive" => "\u{E7B8}",
         "junk" => "\u{E8F8}", "trash" => "\u{E74D}", _ => "\u{E8B7}",
@@ -186,7 +186,7 @@ fn role_color(role: &str) -> Color {
     }))
 }
 
-fn count_text(role: &str, unread: i64, total: i64) -> String {
+pub(crate) fn count_text(role: &str, unread: i64, total: i64) -> String {
     if unread > 0 && total > unread && role != "inbox" && role != "" { format!("{unread} / {total}") }
     else if unread > 0 { unread.to_string() }
     else if total > 0 && matches!(role, "drafts" | "sent" | "junk" | "") { total.to_string() }
@@ -274,6 +274,10 @@ pub fn folder_rows() -> Vec<Folder> {
                 unread: unread as i32, total: 0, color: if colorful { rgb(0xc8234a) } else { rgb(0xa3a3a3) },
                 count: if unread > 0 { unread.to_string() } else { String::new() }, chevron: 0, muted: false, pinned: false, quiet: false,
             });
+        }
+        if crate::unified::enabled() && prefs.bool(crate::shared_mail::ALL_VIEW, false) {
+            out.push(Folder { id: crate::shared_mail::ALL_MAIL.into(), name: "All mail".into(),
+                icon: "\u{E715}".into(), ..Folder::default() });
         }
         let look = Look { modes: &modes, icons: &icons, pins: &pins, mutes: &mutes, account, scope };
         walk("", 0, &children, &b.collapsed, &mut out, colorful, totals, &look);
@@ -395,6 +399,9 @@ pub fn mailbox_list() -> Vec<Value> { BOXES.with(|b| b.borrow().list.clone()) }
 pub fn list_filter() -> Value { LIST.with(|l| l.borrow().filter.clone()) }
 
 pub fn mailbox_role(id: &str) -> String {
+    if crate::shared_mail::is_shared(id) {
+        return crate::shared_mail::folder(id).and_then(|f| f["role"].as_str().map(String::from)).unwrap_or_default();
+    }
     BOXES.with(|b| b.borrow().list.iter().find(|m| m["id"] == id).and_then(|m| m["role"].as_str()).unwrap_or("").to_string())
 }
 
@@ -616,6 +623,9 @@ fn account_mark(p: &crate::settings::Settings) -> &'static str {
 
 /// Whether a list filter shows the Junk folder (no sender pictures there by default).
 fn filter_in_junk(filter: &Value) -> bool {
+    if let (Some(account), Some(login), Some(id)) = (filter["__sharedAccount"].as_str(),
+        filter["__sharedLogin"].as_str(), filter["filter"]["inMailbox"].as_str())
+    { return mailbox_role(&crate::unified::row_id(login, Some(account), id)) == "junk"; }
     filter["inMailbox"].as_str().is_some_and(|id| mailbox_role(id) == "junk")
 }
 
@@ -625,9 +635,7 @@ pub fn from_addresses(m: &Value) -> Vec<String> {
 }
 
 pub fn in_junk(m: &Value) -> bool {
-    m["keywords"]["$junk"] == true || m["mailboxIds"].as_object().is_some_and(|ids| {
-        ids.iter().any(|(id, present)| *present == true && mailbox_role(id) == "junk")
-    })
+    m["keywords"]["$junk"] == true || message_roles(m["id"].as_str().unwrap_or(""), m).iter().any(|role| role == "junk")
 }
 
 /// Metadata only. No list rebuild, preload or message load starts a picture download.
@@ -985,7 +993,7 @@ pub fn append_rows(rows: &mut Vec<Mail>, start: usize) -> bool {
 
 pub type Page = Result<crate::jmap::ListPage, String>;
 
-fn is_virtual(filter: &Value) -> bool { filter["scheduled"] == true || filter["unified"] == true }
+fn is_virtual(filter: &Value) -> bool { filter["scheduled"] == true || filter["unified"] == true || filter["__sharedAccount"].is_string() }
 
 fn plain((emails, total, threads): (Vec<Value>, usize, HashMap<String, usize>)) -> crate::jmap::ListPage {
     crate::jmap::ListPage { emails, total, threads, ..Default::default() }
@@ -1034,8 +1042,50 @@ fn fetch(c: &Client, filter: Value, n: usize, loaded: &[Value]) -> Page {
         c.scheduled().map(|e| { let n = e.len(); plain((e, n, HashMap::new())) })
     } else if filter["unified"] == true {
         let limits = crate::unified::positions(loaded).into_iter().map(|(k, v)| (k, v.max(page_size()))).collect();
-        crate::unified::fetch(unified_text(&filter), &HashMap::new(), &limits, page_size()).map(plain)
-    } else { c.list_page(filter, 0, None, n) }
+        crate::unified::fetch(unified_text(&filter), &HashMap::new(), &limits, page_size(), filter["allMail"] == true).map(plain)
+    } else { scoped_list_page(c, filter, 0, None, n) }
+}
+
+fn scoped_list_page(c: &Client, filter: Value, position: usize, anchor: Option<&str>, limit: usize) -> Page {
+    let Some(account) = filter["__sharedAccount"].as_str() else { return c.list_page(filter, position, anchor, limit); };
+    let login = filter["__sharedLogin"].as_str().ok_or("The shared mailbox has no login.")?;
+    if !c.account_has("urn:ietf:params:jmap:mail", account) { return Err("This mailbox is no longer shared.".into()); }
+    let scoped = c.scoped(account);
+    let mut page = scoped.list_page(filter["filter"].clone(), position, anchor.map(crate::unified::real_id), limit)?;
+    let source = crate::unified::source_key(login, Some(account));
+    for row in &mut page.emails { crate::unified::tag_row(row, login, Some(account), &source); }
+    page.threads = page.threads.into_iter().map(|(id, n)| (crate::unified::row_id(login, Some(account), &id), n)).collect();
+    Ok(page)
+}
+
+#[cfg(test)]
+#[test]
+fn shared_folder_reads_use_its_account_and_keep_bare_ids_on_the_wire() {
+    let fake = Client::fake("https://mail.example.test", "own", &[], |calls| {
+        Ok(calls.as_array().unwrap().iter().map(|call| {
+            assert_eq!(call[1]["accountId"], "shared");
+            let args = match call[0].as_str().unwrap() {
+                "Email/query" => {
+                    assert_eq!(call[1]["filter"], json!({"inMailbox": "box"}));
+                    assert_eq!(call[1]["anchor"], "same");
+                    json!({"total": 2, "ids": ["next"]})
+                }
+                "Email/get" => json!({"list": [{"id": "next", "threadId": "thread", "mailboxIds": {"box": true}}]}),
+                "Thread/get" => json!({"list": [{"id": "thread", "emailIds": ["same", "next"]}]}),
+                "Mailbox/get" => json!({"list": []}),
+                other => panic!("Unexpected call {other}"),
+            };
+            json!([call[0], args, call[2]])
+        }).collect())
+    });
+    fake.set_live_session(json!({"accounts": {"shared": {"accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}}}));
+    let login = "member@example.test";
+    let key = crate::unified::row_id(login, Some("shared"), "box");
+    let anchor = crate::unified::row_id(login, Some("shared"), "same");
+    let page = scoped_list_page(&fake, folder_filter(&key, None), 1, Some(&anchor), 20).unwrap();
+    assert_eq!(page.emails[0]["id"], crate::unified::row_id(login, Some("shared"), "next"));
+    assert_eq!(page.threads.get(&crate::unified::row_id(login, Some("shared"), "thread")), Some(&2));
+    assert!(count_deltas(&page.emails, "read", None, false, false).is_empty());
 }
 
 fn unified_text(filter: &Value) -> Option<String> {
@@ -1044,6 +1094,30 @@ fn unified_text(filter: &Value) -> Option<String> {
 
 /// The sidebar's Starred view (not a mailbox: the flagged mail of every folder).
 pub const STARRED: &str = "__starred";
+
+#[cfg(test)]
+#[test]
+fn shared_junk_lookup_does_not_use_a_same_named_primary_id() {
+    use crate::shared_mail::{self, Account};
+    use crate::unified::row_id;
+    let login = "member@example.test";
+    install_mailboxes("own", "scope", vec![json!({"id": "same", "role": "junk"}), json!({"id": "other", "role": "inbox"})]);
+    shared_mail::install("scope".into(), login.into(), vec![Account {
+        id: "shared".into(), name: "Team".into(), error: None,
+        boxes: vec![json!({"id": "same", "role": "inbox"}), json!({"id": "other", "role": "junk"}),
+            json!({"id": "bin", "role": "trash"})],
+    }]);
+    let m = |folder: &str| json!({"id": row_id(login, Some("shared"), "m"), "mailboxIds": {folder: true}});
+    assert!(!in_junk(&m("same")));
+    assert!(in_junk(&m("other")));
+    assert!(in_junk(&json!({"id": "m", "mailboxIds": {"same": true}})));
+    let in_trash = m("bin");
+    let key = in_trash["id"].as_str().unwrap().to_string();
+    set_conv_messages(vec![in_trash]);
+    assert_eq!(role_groups(CONV, std::slice::from_ref(&key)), vec![("trash".into(), vec![key.clone()])]);
+    set_conv_messages(vec![]);
+    shared_mail::clear();
+}
 
 /// Starred: flagged mail of every folder but Trash and Spam (as the global search,
 /// `gsearch::global_mail_filter`).
@@ -1100,7 +1174,8 @@ pub fn message_roles(id: &str, m: &Value) -> Vec<String> {
     if foreign(id) {
         return crate::unified::row_boxes(id).map(|b| crate::unified::roles_in(&b, m)).unwrap_or_default();
     }
-    m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mailbox_role(k)).collect()).unwrap_or_default()
+    m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, member)| **member == true)
+        .map(|(id, _)| mailbox_role(id)).collect()).unwrap_or_default()
 }
 
 /// Whether list row `id` is a message of another account than the one on screen: a unified row of
@@ -1252,7 +1327,18 @@ mod role_tests {
 /// The list filter for a folder (virtual folders included), optionally searched.
 pub fn folder_filter(folder: &str, text: Option<&str>) -> Value {
     let text = text.map(str::trim).filter(|t| !t.is_empty());
+    if let Some((login, account, id)) = crate::shared_mail::folder_ref(folder) {
+        let filter = match text {
+            Some(t) => crate::gsearch::mailbox_search_filter(t, Some(id), |role| {
+                crate::shared_mail::destinations(account).into_iter().find(|f| mailbox_role(&f.id) == role)
+                    .map(|f| crate::unified::real_id(&f.id).to_string())
+            }),
+            None => json!({"inMailbox": id}),
+        };
+        return json!({"__sharedAccount": account, "__sharedLogin": login, "filter": filter});
+    }
     match (folder, text) {
+        (crate::shared_mail::ALL_MAIL, t) => json!({"unified": true, "allMail": true, "text": t}),
         (crate::unified::FOLDER_ID, t) => json!({"unified": true, "text": t}),
         ("__scheduled", _) => json!({"scheduled": true}),
         (STARRED, None) => starred_filter(),
@@ -1441,9 +1527,9 @@ pub fn start_more() -> Option<MoreLoad> {
 pub fn fetch_more(c: &Client, m: &MoreLoad) -> Page {
     match &m.unified {
         // unified: each source continues after its own loaded rows (Bulwark positionsByAccount)
-        Some(pos) => crate::unified::fetch(unified_text(&m.filter), pos, &HashMap::new(), page_size()).map(plain),
+        Some(pos) => crate::unified::fetch(unified_text(&m.filter), pos, &HashMap::new(), page_size(), m.filter["allMail"] == true).map(plain),
         // anchored after the last loaded message (RFC 8620 §5.5), so new mail cannot shift the page
-        None => c.list_page(m.filter.clone(), m.pos, m.anchor.as_deref(), page_size()),
+        None => scoped_list_page(c, m.filter.clone(), m.pos, m.anchor.as_deref(), page_size()),
     }
 }
 
@@ -1859,6 +1945,8 @@ pub struct ApplyPlan {
     pub shared: Option<String>,
     /// Delete for good (in Trash; in Junk with permanentlyDeleteJunk).
     pub permanent: bool,
+    /// Move a delete to Trash and mark it read in the same shared write.
+    pub read_after: bool,
     /// (id, receivedAt) for archiving into year / month folders.
     pub received: Vec<(String, String)>,
     pub archive_mode: String,
@@ -1907,7 +1995,8 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
             close_reader = true;
         }
     }
-    ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, received, archive_mode, removed, close_reader, open_next }
+    let read_after = action == "delete" && !permanent && crate::settings::str_pref("deleteAction", "trash") == "trash-and-read";
+    ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, read_after, received, archive_mode, removed, close_reader, open_next }
 }
 
 /// The keyword (and the value it is set to) a mark or tag action changes.
@@ -2061,26 +2150,17 @@ pub fn apply_remote(c: &Client, p: &ApplyPlan) -> Result<(), String> {
     let ids = &p.ids;
     let check = |r: (usize, Vec<String>)| if r.1.is_empty() { Ok(()) } else { Err(r.1.join("; ")) };
     if let Some(acct) = &p.shared {
-        // a delete for good (from Trash, or deleteAction permanent) destroys there too, and
-        // "move to Trash and mark read" marks there too
-        let action = match (p.action.as_str(), crate::settings::str_pref("deleteAction", "trash").as_str()) {
-            ("delete", _) if p.permanent => "destroy",
-            ("delete", "permanent") => "destroy",
-            ("delete", "trash-and-read") => "trash-read",
-            (a, _) => a,
+        let action = match p.action.as_str() {
+            "delete" if p.permanent => "destroy",
+            "delete" if p.read_after => "trash-read",
+            action => action,
         };
         return crate::unified::shared_apply(c, acct, ids, action);
     }
     match p.action.as_str() {
         "delete" if p.permanent => c.destroy(ids).map(|_| ()),
-        "delete" => {
-            // Bulwark's deleteAction: trash | trash-read | permanent
-            match crate::settings::str_pref("deleteAction", "trash").as_str() {
-                "permanent" => c.destroy(ids).map(|_| ()),
-                "trash-and-read" => { check(c.set_keyword(ids, "$seen", true)?)?; check(c.move_to_role(ids, "trash")?) }
-                _ => check(c.move_to_role(ids, "trash")?),
-            }
-        }
+        "delete" if p.read_after => { check(c.set_keyword(ids, "$seen", true)?)?; check(c.move_to_role(ids, "trash")?) }
+        "delete" => check(c.move_to_role(ids, "trash")?),
         "archive" if !p.received.is_empty() => archive_dated(c, &p.received, &p.archive_mode),
         "archive" => check(c.move_to_role(ids, "archive")?),
         "spam" => c.mark_spam(ids, true),
@@ -2109,6 +2189,31 @@ pub fn archive_path(received: &str, mode: &str) -> Vec<String> {
         "month" => vec![t.year().to_string(), format!("{:02}", t.month())],
         _ => vec![],
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_trash_and_read_is_one_write_and_a_permanent_plan_only_destroys() {
+    let c = Client::fake("https://shared-delete.example.test", "own", &[], |calls| {
+        let args = &calls[0][1];
+        assert_eq!(args["accountId"], "shared");
+        match calls[0][0].as_str().unwrap() {
+            "Mailbox/get" => Ok(vec![json!(["Mailbox/get", {"list": [{"id": "trash", "role": "trash"}]}, "0"])]),
+            "Email/set" if args["destroy"] == json!(["hard"]) => Ok(vec![json!(["Email/set", {"destroyed": ["hard"]}, "d"])]),
+            "Email/set" => {
+                assert_eq!(args["update"], json!({"soft": {"mailboxIds": {"trash": true}, "keywords/$seen": true}}));
+                Ok(vec![json!(["Email/set", {"updated": {"soft": null}}, "s"])])
+            }
+            other => panic!("Unexpected method {other}"),
+        }
+    });
+    let mut plan = ApplyPlan { action: "delete".into(), ids: vec!["soft".into()], shared: Some("shared".into()),
+        permanent: false, read_after: true, received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None };
+    assert_eq!(apply_remote(&c, &plan), Ok(()));
+    plan.ids = vec!["hard".into()];
+    plan.permanent = true;
+    plan.read_after = false;
+    assert_eq!(apply_remote(&c, &plan), Ok(()));
 }
 
 /// Archive into year / month folders under the Archive folder, creating them as needed.
@@ -2154,6 +2259,8 @@ pub fn count_deltas(msgs: &[Value], action: &str, target: Option<&str>, permanen
     };
     let moving = matches!(action, "delete" | "archive" | "spam" | "notspam") || action.starts_with("move:");
     for m in msgs {
+        // Shared mailbox ids may collide with the active login's folders. Their counts are refreshed by push.
+        if m["__jmap"].is_string() || m["id"].as_str().is_some_and(crate::shared_mail::is_shared) { continue; }
         let unseen = m["keywords"]["$seen"].as_bool() != Some(true);
         let boxes: Vec<String> = m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
         match action {

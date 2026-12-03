@@ -13,12 +13,12 @@ use crate::ui::contacts_page::{self as cp, Act, MenuItem, Page};
 pub(super) struct ContactsUi {
     pub page: Option<Page>,
     loaded: bool,
-    loading: bool,
+    pub(super) loading: bool,
     /// The server has no contacts: the view says so.
     none: bool,
     error: Option<String>,
     /// A reload was asked while one ran.
-    again: bool,
+    pub(super) again: bool,
 }
 
 impl ContactsUi {
@@ -115,6 +115,8 @@ impl Shell {
                 else if again || !self.contacts.loaded {
                     self.contacts.loading = true;
                     let c = client.clone();
+                    let view = crate::livesync::View::Contacts;
+                    let gen = crate::livesync::begin_load(view);
                     std::thread::spawn(move || {
                         let res = contacts::fetch(&c);
                         post::hop(move |sh, cx| {
@@ -122,16 +124,23 @@ impl Shell {
                             sh.contacts.loading = false;
                             match res {
                                 Some(Ok(f)) => {
+                                    if crate::livesync::loaded(view, &c.state_key(), &f.states, f.complete(), gen) {
+                                        sh.pim_reconnect_pending.insert(view);
+                                    }
                                     contacts::set_client(Some(c.clone()));
                                     contacts::install(f.books, f.cards);
                                     sh.contacts.loaded = true;
                                     sh.contacts.error = None;
                                 }
-                                Some(Err(e)) => sh.contacts.error = Some(e),
+                                Some(Err(e)) => {
+                                    crate::livesync::load_failed(view, &c.state_key(), gen);
+                                    sh.contacts.error = Some(e);
+                                }
                                 None => sh.contacts.none = true,
                             }
                             sh.contacts_refresh();
                             if std::mem::take(&mut sh.contacts.again) { sh.contacts_load(true); }
+                            sh.retry_pim_after_load(cx, view);
                             cx.request_redraw_all();
                         });
                     });
@@ -139,6 +148,11 @@ impl Shell {
             }
             _ => {}
         }
+        self.contacts_refresh();
+    }
+
+    pub(super) fn apply_contacts_push(&mut self, ds: &[crate::livesync::Applied]) {
+        contacts::apply_live(ds);
         self.contacts_refresh();
     }
 

@@ -1,0 +1,30 @@
+mock = "shell-notification-centre"
+theme = "dark"
+demo = "mockups"
+steps = ["head off", "open 0", "sleep 0.8", "centre", "sleep 0.6", "shell ?? centre", "hover 431 482"]
+
+[[probe]]
+id = "notices.card-left"
+pkg = "V32"
+kind = "edge"
+axis = "x"
+line = 400
+from = 40
+to = 100
+token = "--popup-line"
+ctol = 3
+expect = 60
+tol = 3
+
+[[probe]]
+id = "notices.card-bottom"
+pkg = "V32"
+kind = "edge"
+axis = "y"
+line = 300
+from = 760
+to = 799
+token = "--popup-line"
+ctol = 3
+expect = 786
+tol = 3

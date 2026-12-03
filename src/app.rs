@@ -363,9 +363,27 @@ pub fn session_ended(st: &Shared, srv: &server_settings::Shared, account: &str, 
 
 // ---------------- push and notifications ----------------
 
+/// A stream opening checks all supported sources. Each view can use its own saved
+/// state to catch up without transferring the collection again.
+fn reconnect_types(c: &jmap::Client) -> std::collections::HashSet<String> {
+    livesync::push_types(c, true).into_iter().chain(["SharedMailbox", "SharedEmail", "Reconnect"])
+        .map(String::from).collect()
+}
+
+#[test]
+fn every_reconnect_checks_mail_and_supported_pim_types() {
+    let c = jmap::Client::fake("https://reconnect.example.test", "a",
+        &[crate::calendar::CAL, "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:submission",
+          "urn:ietf:params:jmap:principals", crate::files::CAP], |_| unreachable!());
+    let types = reconnect_types(&c);
+    for ty in ["Reconnect", "Mailbox", "SharedMailbox", "Identity", "ShareNotification",
+        "CalendarEventNotification", "AddressBook", "CalendarEvent", "FileNode"] {
+        assert!(types.contains(ty), "{ty}");
+    }
+}
+
 /// Live updates: listen to the JMAP event stream and hand `on_change` the data types a
-/// StateChange names (all wanted types each time the stream opens: changes made while it was
-/// down are never pushed). The stream is re-opened with exponential backoff (2 s .. 5 min, with
+/// StateChange names. The stream is re-opened with exponential backoff (2 s .. 5 min, with
 /// jitter) after it drops or goes silent. A rejected sign-in is final: `on_rejected` runs once
 /// (tell the user to sign in again) and the watcher ends. A new session ends it too.
 pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::HashSet<String>) + Send + 'static, on_rejected: impl FnOnce() + Send + 'static) {
@@ -383,7 +401,7 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
                 if !live() { return false; }
                 if ev == jmap::PushEvent::Open { opened = true; }
                 let types: std::collections::HashSet<String> = match ev {
-                    jmap::PushEvent::Open => types_wanted.iter().map(|t| t.to_string()).collect(),
+                    jmap::PushEvent::Open => reconnect_types(&c),
                     jmap::PushEvent::State(v) => livesync::pushed_types(&v, &c.account),
                     _ => Default::default(),
                 };

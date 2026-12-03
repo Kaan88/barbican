@@ -297,11 +297,15 @@ pub(crate) fn int_pref(key: &str, default: i64) -> i64 { get_int(&current(), key
 /// Write the prefs file whole or not at all: a temporary file in the same folder, renamed over it
 /// (a crash or a full disk mid-write leaves the old file, never half of one).
 pub(crate) fn write_file(p: &std::path::Path, prefs: &Map<String, Value>) -> std::io::Result<()> {
+    let text = serde_json::to_string(prefs).map_err(std::io::Error::other)?;
+    write_text(p, &text)
+}
+
+pub(crate) fn write_text(p: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = p.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
     std::fs::create_dir_all(dir)?;
-    let text = serde_json::to_string(prefs).map_err(std::io::Error::other)?;
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "prefs.json".into());
     // a name of its own per write: tests write the shared file from several threads
     let tmp = dir.join(format!("{name}.{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
@@ -411,7 +415,7 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         "calendarDayEndHour" => (13..=24).map(|h| (json!(h), ["13:00","14:00","15:00","16:00","17:00","18:00","19:00","20:00","21:00","22:00","23:00","24:00"][(h - 13) as usize])).collect(),
         // Bulwark ReadReceiptResponse (privacy-settings.tsx)
         "readReceiptResponse" => vec![(json!("ask"), "Ask each time"), (json!("always"), "Always send"), (json!("never"), "Never send")],
-        "writingLanguage" => vec![(json!("auto"), "Detect automatically"), (json!("en"), "English"), (json!("de"), "German"), (json!("fr"), "French"), (json!("es"), "Spanish"), (json!("tr"), "Turkish")],
+        "writingLanguage" => vec![(json!("auto"), "Use system language"), (json!("en"), "English"), (json!("de"), "German"), (json!("fr"), "French"), (json!("es"), "Spanish"), (json!("tr"), "Turkish")],
         // Bulwark NOTIFICATION_SOUNDS (lib/notification-sound.ts) with its English labels
         // (locales/en: notification_settings.sounds.*); notify::Tone plays them
         crate::notify::TONE_KEY => crate::notify::Tone::ALL.iter().map(|t| (json!(t.id()), t.label())).collect(),
@@ -432,7 +436,7 @@ const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6,
 /// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
 /// nothing is worse than none). Each has the reason. A test keeps every other row with a key
 /// read by some code (`every_shown_row_is_read_somewhere`).
-pub const NOT_APPLICABLE: [(&str, &str); 21] = [
+pub const NOT_APPLICABLE: [(&str, &str); 19] = [
     ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
     ("proInterface", "an experimental Bulwark layout"),
     ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
@@ -447,8 +451,6 @@ pub const NOT_APPLICABLE: [(&str, &str); 21] = [
     ("messageListOrderScope", "the list order presets are not offered, so there is no scope to choose"),
     ("sidebarAccountSwitcher", "the same switch as 'Show account header in sidebar' (sidebarAccountHead)"),
     ("showRailAccountList", "the rail shows the active account; others switch from its menu"),
-    ("showSharedMailAccounts", "shared mailboxes are not listed in the sidebar yet"),
-    ("compactSharedMailboxes", "shared mailboxes are not listed in the sidebar yet"),
     // v28-settings: rows that showed a choice and changed nothing
     ("interfaceLayout", "nothing moves with it here; its one effect, Bulwark's unread-first Inbox, is the Inbox type row"),
     ("visualAlerts", "no visual alert is built (no flashing title, no reminder that stays)"),
@@ -603,7 +605,7 @@ type Group = (&'static str, &'static str, &'static [&'static str]);
 const APPEARANCE: [Group; 6] = [
     ("Theme", "", &["theme"]),
     ("Text & layout", "", &["fontSize", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
-    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
+    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead", "showSharedMailAccounts", "compactSharedMailboxes"]),
     ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
     ("Shape", "How round the corners are and how much popup menus lift off the page.", &["cornerRadius", "menuShadow"]),
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "includeGroupInUnified", "tintListRowsByAccount"]),
@@ -865,6 +867,7 @@ impl Settings {
         if kept.is_empty() { return Err("No setting in this file could be used.".into()); }
         self.prefs.extend(kept);
         self.save();
+        crate::rte::spell::reload();
         Ok(dropped)
     }
 
@@ -879,6 +882,9 @@ impl Settings {
         }
         // the custom accent's row only shows once "Custom colour" is chosen
         out.insert(ACCENT_CUSTOM_KEY.to_string(), "text".to_string());
+        if let Some(prefs) = self.schema["preferences"].as_object() {
+            out.extend(prefs.iter().filter_map(|(key, kind)| Some((key.clone(), kind.as_str()?.into()))));
+        }
         let acc = Account::default();
         let empty = Settings { schema: self.schema.clone(), prefs: Default::default() };
         for (id, ..) in empty.tab_list() {
@@ -919,12 +925,16 @@ impl Settings {
                 _ if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
                 _ if k == "sharedCalendarColors" => v.is_object(),
                 _ if k == "birthdayCalendarColor" => v.is_string(),
-                _ if k == "nestedTags" => v.is_boolean(),
+                _ if k == "nestedTags" || k == crate::shared_mail::ALL_VIEW => v.is_boolean(),
+                _ if matches!(k.as_str(), crate::shared_mail::HIDDEN | crate::shared_mail::ORDER | crate::shared_mail::ALL_FOLDERS) => crate::shared_mail::valid_pref(&v),
                 _ if k == "subAddressDelimiter" => v.as_str().is_some_and(crate::identities::valid_delimiter),
                 None => k == "explicitSettings" && v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some("toggle") => v.is_boolean(),
                 Some("select") => (v.is_string() || v.is_number()) && self.select_allows(&k, &v),
                 Some("text" | "password") => v.is_string() || v.is_number(),
+                Some("spellingDictionary") => v.as_object().is_some_and(|languages| languages.values().all(|words|
+                    words.as_object().is_some_and(|words| words.values().all(|added| added == &Value::Bool(true)))
+                )),
                 Some("textarea") => v.is_string() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some(_) => false,
             };
@@ -1624,6 +1634,12 @@ mod tests {
         for k in ["emailKeywords", "pinnedFolders", "sharedCalendarColors", "birthdayCalendarColor"] { assert_eq!(back["settings"][k], state[k], "{k}"); }
         assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"theme": "dark", "pinnedFolders": "m1"}})).unwrap(), 1);
         assert_eq!(s.prefs["pinnedFolders"], json!(["m1"]));
+
+        let dict = json!({"en-US": {"mdmailword": true}, "tr-TR": {"sözcük": true}});
+        assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"spellingDictionary": dict}})).unwrap(), 0);
+        assert_eq!(Settings::load().export()["settings"]["spellingDictionary"], dict);
+        assert!(s.import(&json!({"app": "mdmail", "settings": {"spellingDictionary": {"en-US": {"invalid": false}}}})).is_err());
+        assert_eq!(s.export()["settings"]["spellingDictionary"], dict);
 
         // An older export's plugin keys are dropped; the rest of the file is imported.
         s.import(&json!({"theme": "light", "enabledPlugins": ["spam-score"], "pluginBindings": {"spam-score": "C:/p/a.dll|abc"},

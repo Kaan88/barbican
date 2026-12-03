@@ -26,6 +26,7 @@ struct State {
     sig_done: bool,
     /// Inline (cid) parts of the quoted original of a reply/forward, sent again when the quote keeps them.
     quoted_inline: Vec<(String, Attachment)>,
+    reopened: bool,
     /// Bulwark's sub-address tag: From goes out as `user{delimiter}tag@domain` of the identity.
     sub_tag: String,
 }
@@ -43,6 +44,7 @@ pub struct Fields {
     pub read_receipt: bool,
     /// Importance (G-077): 1 high, -1 low, 0 normal (no header).
     pub priority: i8,
+    pub classification: Option<crate::classification::Label>,
     /// Bulwark "Edit sender…": From typed as a name and an address.
     pub from_custom: bool,
     pub from_name: String,
@@ -194,9 +196,10 @@ fn cid_html(m: &Value) -> String {
 
 /// The cid parts of `m` that `html` references (Bulwark collectInlineImageCids).
 fn inline_parts(m: &Value, html: &str) -> Vec<(String, Attachment)> {
+    let cids = rte::html::cid_references(html);
     m["attachments"].as_array().map(|a| a.iter().filter_map(|a| {
         let cid = a["cid"].as_str()?.trim_matches(['<', '>']).to_string();
-        html.contains(&format!("cid:{cid}")).then(|| (cid, Attachment {
+        cids.contains(&cid).then(|| (cid, Attachment {
             blob_id: a["blobId"].as_str().unwrap_or("").into(), name: a["name"].as_str().unwrap_or("image").into(),
             mime: a["type"].as_str().unwrap_or("application/octet-stream").into(), size: a["size"].as_u64().unwrap_or(0) as usize,
         }))
@@ -724,7 +727,30 @@ pub fn is_plain_draft(m: &Value) -> bool {
 /// from a reply (its quote is the blockquote `rte::html::export` writes: the composer takes it
 /// out of the text, and the text it shows is the rest).
 pub fn composer_draft(m: &Value) -> bool {
-    is_plain_draft(m) || rte::html::is_own_quote(&cid_html(m))
+    if crate::reader::displayed_truncated(m) { return false; }
+    if is_plain_draft(m) { return true; }
+    let html = cid_html(m);
+    let cids = rte::html::image_cids(&html);
+    let parts = inline_parts(m, &html);
+    if cids.iter().any(|cid| !parts.iter().any(|(id, a)| id == cid && !a.blob_id.is_empty()
+        && (a.mime.starts_with("image/") || (a.mime.eq_ignore_ascii_case("application/octet-stream")
+            && (m["__cidImageMime"][cid].is_string() || raster_filename(&a.name)))))) {
+        return false;
+    }
+    let blocks = rte::html::import_with_quotes(&rte::html::clean_draft_html(&html));
+    let plain = |b: &Block| b.kind == Kind::Para && b.align == rte::model::Align::Left
+        && b.runs.iter().all(|run| run.marks.is_plain());
+    // Historical mdmail reply drafts keep their original quote island intact. The exact
+    // exporter wrapper and plain text around it are required, including when the quote has CIDs.
+    if rte::html::plain_quote_draft(&html)
+        && blocks.iter().any(|b| matches!(b.kind, Kind::Quoted { .. }))
+        && blocks.iter().all(|b| plain(b) || matches!(b.kind, Kind::Quoted { .. })) {
+        return true;
+    }
+    if parts.is_empty() || !rte::html::plain_image_draft(&html) { return false; }
+    blocks.iter().all(|b| plain(b) || matches!(&b.kind, Kind::Image(i)
+        if i.cid.as_ref().is_some_and(|cid| parts.iter().any(|(id, _)| id == cid))))
+        && cids.iter().all(|cid| blocks.iter().any(|b| matches!(&b.kind, Kind::Image(i) if i.cid.as_ref() == Some(cid))))
 }
 
 fn draft_body(m: &Value) -> DraftBody {
@@ -735,7 +761,7 @@ fn draft_body(m: &Value) -> DraftBody {
     let html = if html.trim().is_empty() && !plain_only { crate::body_text(m).0 } else { html };
     let inline = inline_parts(m, &html);
     let attachments = m["attachments"].as_array().map(|all| all.iter().filter(|a| {
-        !a["cid"].as_str().is_some_and(|c| html.contains(&format!("cid:{}", c.trim_matches(['<', '>']))))
+        !a["cid"].as_str().is_some_and(|c| inline.iter().any(|(id, _)| id == c.trim_matches(['<', '>'])))
     }).map(|a| Attachment {
         blob_id: a["blobId"].as_str().unwrap_or("").into(), name: a["name"].as_str().unwrap_or("attachment").into(),
         mime: a["type"].as_str().unwrap_or("application/octet-stream").into(), size: a["size"].as_u64().unwrap_or(0) as usize,
@@ -749,14 +775,32 @@ fn draft_body(m: &Value) -> DraftBody {
 fn quoted_inline_of(doc: &Doc, inline: &[(String, Attachment)]) -> Vec<(String, Attachment)> {
     let is_image = |cid: &str| doc.blocks.iter().any(|b| matches!(&b.kind, Kind::Image(i) if i.cid.as_deref() == Some(cid)));
     inline.iter().filter(|(cid, _)| !is_image(cid) && doc.blocks.iter().any(|b| matches!(&b.kind,
-        Kind::Quoted { html, .. } if html.contains(&format!("cid:{cid}"))))).cloned().collect()
+        Kind::Quoted { html, .. } if rte::html::cid_references(html).contains(cid)))).cloned().collect()
 }
 
 /// The inline images a message goes out with: those of the editor that have an uploaded blob, then
 /// the kept inline parts of a quoted original. Images still uploading have no blob and are left out.
 fn outgoing_inline(images: Vec<(String, Option<String>, String, String, usize)>, quoted: &[(String, Attachment)]) -> Vec<(String, Attachment)> {
-    images.into_iter().filter_map(|(cid, blob, mime, name, size)| Some((cid, Attachment { blob_id: blob?, name, mime, size })))
-        .chain(quoted.iter().cloned()).collect()
+    let uploaded = images.into_iter().filter_map(|(cid, blob, mime, name, size)|
+        Some((cid, Attachment { blob_id: blob?, name, mime, size })));
+    crate::jmap::unique_inline(uploaded.chain(quoted.iter().cloned()))
+}
+
+/// Importance takes precedence when a producer sets both headers (Outlook and mdmail).
+pub fn draft_priority(m: &Value) -> i8 {
+    let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    match crate::reader::header(headers, "Importance").as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("high") => return 1,
+        Some("low") => return -1,
+        Some("normal") => return 0,
+        _ => {}
+    }
+    let p = crate::reader::header(headers, "X-Priority");
+    match p.as_deref().map(str::trim).and_then(|v| v.as_bytes().first()) {
+        Some(b'1' | b'2') => 1,
+        Some(b'4' | b'5') => -1,
+        _ => 0,
+    }
 }
 
 /// Re-open a saved draft for editing: resets the composer and puts the draft into it. Returns the
@@ -778,26 +822,51 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     };
     let plan = draft_body(m);
     let blocks = if plan.html.trim().is_empty() { rte::html::import_text(&text_of(m)) } else { rte::html::import_with_quotes(&rte::html::clean_draft_html(&plan.html)) };
-    let doc = Doc { blocks };
-    // parts only the quoted original refers to are not editor images: keep them for the next save
-    let quoted = quoted_inline_of(&doc, &plan.inline);
+    let mut doc = Doc { blocks };
+    let quoted = bind_inline(&mut doc, &plan.inline);
+    // Parts only the quoted original refers to stay in the original, with their own blobs.
     rte::set_doc(doc);
     // inline images stay in the body under their own cid (Bulwark email-composer.tsx:1245 keeps the
     // cid parts of a re-opened draft, cid and all); the bytes are fetched for display
     let mut fetch = vec![];
     for (cid, a) in plan.inline.into_iter().filter(|(c, _)| !quoted.iter().any(|(q, _)| q == c)) {
-        rte::set_image_info(&cid, &a.blob_id, &a.mime, &a.name);
         fetch.push((cid, a));
     }
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.attachments = plan.attachments;
         s.quoted_inline = quoted;
+        s.reopened = true;
         s.draft_id = m["id"].as_str().map(String::from);
         s.in_reply_to = m["inReplyTo"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         s.references = m["references"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     });
     (o, fetch)
+}
+
+/// The composer opened a saved or recovered draft.
+pub fn reopened() -> bool { ST.with(|s| s.borrow().reopened) }
+
+pub fn quote_has_inline_images(quote: Option<&str>) -> bool {
+    let Some(html) = quote else { return false };
+    ST.with(|s| {
+        let s = s.borrow();
+        !s.quoted_inline.is_empty()
+            && rte::html::cid_references(html).iter().any(|cid| s.quoted_inline.iter().any(|(id, _)| id == cid))
+    })
+}
+
+/// Bind the image blocks in an imported draft or recovery entry to its stored MIME parts.
+pub fn bind_inline(doc: &mut Doc, inline: &[(String, Attachment)]) -> Vec<(String, Attachment)> {
+    for block in &mut doc.blocks {
+        let Kind::Image(image) = &mut block.kind else { continue };
+        let Some((_, part)) = inline.iter().find(|(cid, _)| image.cid.as_ref() == Some(cid)) else { continue };
+        image.blob_id = Some(part.blob_id.clone());
+        image.mime = part.mime.clone();
+        image.name = part.name.clone();
+        image.size = part.size;
+    }
+    quoted_inline_of(doc, inline)
 }
 
 /// The message the composer would send (or save) now.
@@ -829,6 +898,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             send_at: None,
             read_receipt: f.read_receipt,
             priority: f.priority.clamp(-1, 1),
+            classification: f.classification,
             // the composer's tag menu lists the sidebar's tags, in that order
             keywords: f.tag_ids.iter().zip(&f.tag_on).filter(|(_, on)| **on).map(|(id, _)| format!("$label:{id}")).collect(),
             from_override: (f.from_custom && f.from_email.contains('@'))
@@ -849,7 +919,7 @@ pub fn cheap_key(f: &Fields) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     rte::with(|e| e.version).hash(&mut h);
     (&f.to, &f.cc, &f.bcc, &f.subject).hash(&mut h);
-    (f.from_index, f.plain, f.read_receipt, f.priority).hash(&mut h);
+    (f.from_index, f.plain, f.read_receipt, f.priority, f.classification).hash(&mut h);
     (f.from_custom, &f.from_name, &f.from_email).hash(&mut h);
     ST.with(|s| s.borrow().sub_tag.clone()).hash(&mut h);
     f.tag_on.hash(&mut h);
@@ -866,8 +936,7 @@ pub fn content_key(f: &Fields) -> u64 {
     (&o.from, &o.to, &o.cc, &o.bcc, &o.subject, o.html.as_ref().unwrap_or(&o.text)).hash(&mut h);
     (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
     o.attachments.iter().map(|a| (&a.name, &a.mime, a.size)).collect::<Vec<_>>().hash(&mut h);
-    (&o.keywords, o.read_receipt, o.priority).hash(&mut h);
-    o.missing_attachments.hash(&mut h);
+    (&o.keywords, o.read_receipt, o.priority, o.classification, &o.missing_attachments).hash(&mut h);
     h.finish()
 }
 
@@ -935,6 +1004,20 @@ pub fn rename_attachment(i: usize, name: &str) {
 
 pub fn remove_attachment(i: usize) {
     ST.with(|s| { let mut s = s.borrow_mut(); if i < s.attachments.len() { s.attachments.remove(i); } });
+}
+
+fn raster_filename(name: &str) -> bool {
+    matches!(mime_for(name), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+}
+
+pub fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
+    match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Png => Some("image/png"),
+        image::ImageFormat::Jpeg => Some("image/jpeg"),
+        image::ImageFormat::Gif => Some("image/gif"),
+        image::ImageFormat::WebP => Some("image/webp"),
+        _ => None,
+    }
 }
 
 pub fn mime_for(name: &str) -> &'static str {
@@ -1250,6 +1333,30 @@ pub fn take_draft_id() -> Option<String> { ST.with(|s| s.borrow_mut().draft_id.t
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_plain_equivalent_cid_drafts_enter_the_plain_composer() {
+        let mut message = serde_json::json!({
+            "htmlBody": [{"partId":"h","type":"text/html"}],
+            "attachments": [{"cid":"logo@example.test","blobId":"b1","type":"image/png"}]
+        });
+        let logo = "<img src=\"cid:logo@example.test\" alt=\"Logo\">";
+        for (body, allowed) in [
+            (format!("<p>Welcome</p><p>{logo}</p>"), true),
+            (format!("<p><strong>Welcome</strong></p><p>{logo}</p>"), false),
+            (format!("<p style=\"padding-left:24px\">Welcome</p>{logo}"), false),
+            (format!("<p><a href=\"https://example.test\">Welcome</a></p>{logo}"), false),
+            (format!("<table><tr><td>Welcome {logo}</td></tr></table>"), false),
+            (format!("<h2>Welcome</h2><ul><li>One</li></ul>{logo}"), false),
+            (format!("<blockquote type=\"cite\">Welcome</blockquote>{logo}"), false),
+        ] {
+            message["bodyValues"]["h"]["value"] = serde_json::json!(body);
+            assert_eq!(composer_draft(&message), allowed, "{body}");
+        }
+        message["bodyValues"]["h"]["value"] = serde_json::json!(logo);
+        message["attachments"] = serde_json::json!([]);
+        assert!(!composer_draft(&message), "the missing image cannot round-trip");
+    }
+
     #[test]
     fn a_plain_text_draft_keeps_its_lines() {
         let m = serde_json::json!({
@@ -1855,6 +1962,7 @@ pub struct Recovered {
     pub forwarding: bool,
     pub attachments: Vec<Attachment>,
     pub draft_id: Option<String>,
+    pub quoted_inline: Vec<(String, Attachment)>,
 }
 
 /// Sets `compose`'s state to a recovered draft's (the open composer's, if any, must be put
@@ -1872,6 +1980,8 @@ pub fn set_recovered(r: Recovered) {
         s.forwarding = r.forwarding;
         s.attachments = r.attachments;
         s.draft_id = r.draft_id;
+        s.quoted_inline = r.quoted_inline;
+        s.reopened = true;
         // the text already holds its signature
         s.sig_done = true;
     });
@@ -2224,7 +2334,7 @@ mod parked_state_tests {
         set_identities("nobody@login.test", "", &ids, &ReplyFrom::default());
         reset();
         assert_eq!(ST.with(|s| s.borrow().identity_ids.len()), 3, "reset keeps the ids with the list");
-        set_recovered(Recovered { in_reply_to: vec![], references: vec![], answering: None, forwarding: false, attachments: vec![], draft_id: None });
+        set_recovered(Recovered { in_reply_to: vec![], references: vec![], answering: None, forwarding: false, attachments: vec![], draft_id: None, quoted_inline: vec![] });
         let i = identity_by("c", "alice@x.test").unwrap();
         assert_eq!(identity_id_at(i), "c");
         assert_eq!(from_list()[i], "Alice Sales <alice@x.test>");
@@ -2291,7 +2401,7 @@ mod parked_state_tests {
         ST.with(|s| s.borrow_mut().identities = vec!["Robin <robin@example.com>".into()]);
         set_recovered(Recovered {
             in_reply_to: vec!["<m1@x>".into()], references: vec!["<m0@x>".into(), "<m1@x>".into()], answering: Some("e1".into()),
-            forwarding: false, attachments: vec![Attachment { blob_id: "b9".into(), ..Default::default() }], draft_id: Some("d3".into()),
+            forwarding: false, attachments: vec![Attachment { blob_id: "b9".into(), ..Default::default() }], draft_id: Some("d3".into()), quoted_inline: vec![],
         });
         let o = outgoing(&Fields::default());
         assert_eq!(o.in_reply_to, vec!["<m1@x>".to_string()]);
