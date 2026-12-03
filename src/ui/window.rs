@@ -246,7 +246,8 @@ pub struct Shell {
     popup_watch: popup::Watch,
     timers: Timers,
     push_types: HashSet<String>,
-    pim_full_catch_up: std::collections::HashMap<crate::livesync::View, Instant>,
+    pim_full_catch_up: std::collections::HashMap<crate::livesync::View, std::time::Instant>,
+    pim_reconnect_pending: HashSet<crate::livesync::View>,
     shared_mail: shared_mail_view::SharedMailView,
     sender_identities_loading: bool,
     sender_identities_again: bool,
@@ -447,6 +448,7 @@ impl Shell {
             timers: Timers::new(),
             push_types: HashSet::new(),
             pim_full_catch_up: Default::default(),
+            pim_reconnect_pending: HashSet::new(),
             shared_mail: Default::default(),
             sender_identities_loading: false,
             sender_identities_again: false,
@@ -940,6 +942,7 @@ impl Shell {
         });
         self.session = Session::Live { client: client.clone(), user: s.user.clone() };
         self.pim_full_catch_up.clear();
+        self.pim_reconnect_pending.clear();
         self.shared_refresh(false);
         self.load_sender_identities();
         self.contacts_load(false);
@@ -1557,11 +1560,18 @@ impl Shell {
         match view {
             Calendar if !self.cal.loaded && !self.cal.loading => return,
             Files if !self.files.loaded && !self.files.loading => return,
-            Calendar if self.cal.loading => { self.cal.again = true; return; }
-            Contacts if self.contacts.loading => { self.contacts.again = true; return; }
-            Files if self.files.loading => { self.files.again = true; return; }
             Identities if self.sender_identities_loading => { self.sender_identities_again = true; return; }
             _ => {}
+        }
+        let loading = match view {
+            Calendar => self.cal.loading,
+            Contacts => self.contacts.loading,
+            Files => self.files.loading,
+            Identities => false,
+        };
+        if loading {
+            self.pim_reconnect_pending.insert(view);
+            return;
         }
         if sync::owner(view) != owner {
             if self.allow_full_pim_catch_up(view, cx.now()) { self.full_pim_catch_up(cx, view); }
@@ -1594,7 +1604,11 @@ impl Shell {
         });
     }
 
-    fn allow_full_pim_catch_up(&mut self, view: crate::livesync::View, now: Instant) -> bool {
+    fn retry_pim_after_load(&mut self, cx: &mut Cx<'_, Msg>, view: crate::livesync::View) {
+        if self.pim_reconnect_pending.remove(&view) { self.catch_up_pim(cx, view); }
+    }
+
+    fn allow_full_pim_catch_up(&mut self, view: crate::livesync::View, now: std::time::Instant) -> bool {
         if view == crate::livesync::View::Identities { return true; }
         if self.pim_full_catch_up.get(&view).is_some_and(|last| now.saturating_duration_since(*last) < Duration::from_secs(15 * 60)) {
             return false;

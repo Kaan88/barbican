@@ -476,7 +476,7 @@ pub fn forget() {
 
 // ---------------- the session's pulls and toast queue ----------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NoticeKind { Share, Event }
 
 impl NoticeKind {

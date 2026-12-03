@@ -285,7 +285,9 @@ impl Shell {
                             sh.cal.loading = false;
                             match res {
                                 Ok(l) => {
-                                    crate::livesync::loaded(view, &c.state_key(), &l.states, l.complete, gen);
+                                    if crate::livesync::loaded(view, &c.state_key(), &l.states, l.complete, gen) {
+                                        sh.pim_reconnect_pending.insert(view);
+                                    }
                                     sh.cal.cals = l.cals;
                                     sh.cal.events = l.events;
                                     sh.cal.subs = subs;
@@ -304,6 +306,7 @@ impl Shell {
                             if std::mem::take(&mut sh.cal.again) { sh.cal_load(true); }
                             // the feeds whose interval has passed are read again (Bulwark on opening the calendar)
                             else { sh.cal_feeds(None); }
+                            sh.retry_pim_after_load(cx, view);
                             cx.request_redraw_all();
                         });
                     });

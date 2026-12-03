@@ -215,7 +215,9 @@ impl Shell {
                             sh.files.loading = false;
                             match res {
                                 Ok(l) => {
-                                    crate::livesync::loaded(view, &c.state_key(), &l.states, l.complete, gen);
+                                    if crate::livesync::loaded(view, &c.state_key(), &l.states, l.complete, gen) {
+                                        sh.pim_reconnect_pending.insert(view);
+                                    }
                                     files::store(l);
                                     sh.files.loaded = true;
                                     sh.files.error = None;
@@ -233,6 +235,7 @@ impl Shell {
                             });
                             sh.files_refresh();
                             if std::mem::take(&mut sh.files.again) { sh.files_load(true); }
+                            sh.retry_pim_after_load(cx, view);
                             cx.request_redraw_all();
                         });
                     });

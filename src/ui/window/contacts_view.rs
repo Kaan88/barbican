@@ -124,7 +124,9 @@ impl Shell {
                             sh.contacts.loading = false;
                             match res {
                                 Some(Ok(f)) => {
-                                    crate::livesync::loaded(view, &c.state_key(), &f.states, f.complete(), gen);
+                                    if crate::livesync::loaded(view, &c.state_key(), &f.states, f.complete(), gen) {
+                                        sh.pim_reconnect_pending.insert(view);
+                                    }
                                     contacts::set_client(Some(c.clone()));
                                     contacts::install(f.books, f.cards);
                                     sh.contacts.loaded = true;
@@ -138,6 +140,7 @@ impl Shell {
                             }
                             sh.contacts_refresh();
                             if std::mem::take(&mut sh.contacts.again) { sh.contacts_load(true); }
+                            sh.retry_pim_after_load(cx, view);
                             cx.request_redraw_all();
                         });
                     });
