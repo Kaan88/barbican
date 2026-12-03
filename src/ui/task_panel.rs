@@ -12,7 +12,10 @@ use chrono::{Datelike, NaiveDate};
 use mdshared_ui::controls::checkbox::{self, State};
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::ChoiceLook;
-use mdshared_ui::datepicker::{self, CalendarHit, Date, DatePicker, Labels, Outcome, Time};
+use super::calendar_dropdown::{self, Drop};
+use mdshared_ui::dropdown::InputOutcome;
+use mdshared_ui::host::{Cx, Event};
+use mdshared_ui::datepicker::{self, CalendarHit, Date, DatePicker, Labels, Outcome, Time, TimeList};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::segments;
@@ -24,6 +27,8 @@ use serde_json::{Map, Value};
 
 const ROW: f32 = 32.0;
 const LABEL_W: f32 = 76.0;
+const TIME_W_24H: f32 = 76.0;
+const TIME_W_12H: f32 = 96.0;
 const NOTES_H: f32 = 84.0;
 const REPEATS: [&str; 5] = ["Never", "Daily", "Weekly", "Monthly", "Yearly"];
 
@@ -43,13 +48,10 @@ pub enum TAct {
 enum PFoc { None, Title, Due, DueTime, Step, Notes }
 
 #[derive(Clone, Debug, PartialEq)]
-enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Step(usize), StepRemove(usize), AddStep, StepField, Notes, Choice(usize) }
+enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Step(usize), StepRemove(usize), AddStep, StepField, Notes }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Drop { List, Repeat }
-
-#[derive(Clone, Debug)]
-struct Pop { kind: Drop, anchor: Rect, items: Vec<String>, sel: usize }
+enum DropKind { List, Repeat }
 
 pub struct TaskPanel {
     pub id: String,
@@ -75,7 +77,7 @@ pub struct TaskPanel {
     alert: i32,
     progress: i32,
     focus: PFoc,
-    drop: Option<Pop>,
+    drop: Option<Drop<DropKind>>,
     hits: Vec<(PHit, Rect)>,
     hover: Option<PHit>,
     pressed: Option<PHit>,
@@ -96,7 +98,10 @@ impl TaskPanel {
     /// The panel of a task; `lists` are the lists it may move to (id, name, colour).
     pub fn new(t: &TaskItem, lists: Vec<(String, String, Rgb)>, today: NaiveDate, first_dow: u32) -> TaskPanel {
         let f = &t.form;
-        let mut due = DatePicker::new(NaiveDate::parse_from_str(&f.due_date, "%Y-%m-%d").ok().map(date_of));
+        let h12 = crate::settings::h12();
+        let mut due = DatePicker::new(NaiveDate::parse_from_str(&f.due_date, "%Y-%m-%d").ok().map(date_of))
+            .with_time_list(TimeList::new().with_step(15).with_twelve_hour(h12))
+            .with_time_cell_width(if h12 { TIME_W_12H } else { TIME_W_24H });
         if f.has_time {
             let tm = chrono::NaiveTime::parse_from_str(&f.due_time, "%H:%M").ok();
             if let Some(tm) = tm { due.set_time(Time::new(chrono::Timelike::hour(&tm) as u8, chrono::Timelike::minute(&tm) as u8)); }
@@ -104,7 +109,7 @@ impl TaskPanel {
         let mut title = FramedField::new().with_undo().with_placeholder("Task title").with_face(Face::Semibold);
         title.set_escape_clears(false);
         title.field_mut().set_text(&f.title);
-        let mut notes = TextArea::new().tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.task-notes");
+        let mut notes = crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.task-notes");
         notes.set_text(&f.notes);
         let mut step_field = FramedField::new().with_undo().with_placeholder("Add a step");
         step_field.set_escape_clears(true);
@@ -124,7 +129,7 @@ impl TaskPanel {
     pub fn scroll_pos(&self) -> f32 { self.scroll }
     pub fn set_scroll(&mut self, s: f32) { self.scroll = s; }
     /// The panel has the keyboard or a popup open: keys are its.
-    pub fn captures(&self) -> bool { self.focus != PFoc::None || self.drop.is_some() || self.due.is_open() }
+    pub fn captures(&self) -> bool { self.focus != PFoc::None || self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() }
     /// A press is held on one of its buttons.
     pub fn pressing(&self) -> bool { self.pressed.is_some() || self.due.is_open() }
     /// Something else was pressed: popups close, text in the fields is written.
@@ -142,7 +147,7 @@ impl TaskPanel {
     pub fn wants_text(&self) -> bool { matches!(self.focus, PFoc::Title | PFoc::Step | PFoc::Notes | PFoc::Due | PFoc::DueTime) }
     pub fn notes_focused(&self) -> bool { self.focus == PFoc::Notes }
     /// A list or the calendar is open over the notes.
-    pub fn overlay_open(&self) -> bool { self.drop.is_some() || self.due.is_open() }
+    pub fn overlay_open(&self) -> bool { self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() }
     pub fn focus_notes(&mut self) { self.focus = PFoc::Notes; self.drop = None; }
     pub fn has_focus(&self) -> bool { self.focus != PFoc::None }
 
@@ -202,7 +207,8 @@ impl TaskPanel {
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         self.ptr = (x, y);
         let h = self.hit_at(x, y);
-        let changed = h != self.hover || self.due.is_open();
+        let listed = self.due.time_list_pointer(x, y);
+        let changed = h != self.hover || self.due.is_open() || listed;
         self.hover = h;
         changed
     }
@@ -210,28 +216,21 @@ impl TaskPanel {
     fn hit_at(&self, x: f32, y: f32) -> Option<PHit> {
         let h = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
         match h {
-            Some(PHit::Close | PHit::Delete | PHit::Choice(_)) => h,
+            Some(PHit::Close | PHit::Delete) => h,
             Some(_) if !self.body.contains(x, y) => None,
             h => h,
         }
     }
 
-    pub fn contains(&self, x: f32, y: f32) -> bool { self.rect.contains(x, y) || self.due.is_open() || self.drop.is_some() }
+    pub fn contains(&self, x: f32, y: f32) -> bool { self.rect.contains(x, y) || self.due.is_open() || self.drop.as_ref().is_some_and(Drop::is_open) }
 
     pub fn press(&mut self, x: f32, y: f32) -> TAct {
         self.ptr = (x, y);
-        if let Some(d) = self.drop.clone() {
-            let h = self.hit_at(x, y);
-            self.drop = None;
-            if let Some(PHit::Choice(i)) = h { self.choose(d.kind, i); return self.flush_idle(); }
-            return TAct::Redraw;
-        }
         let today = date_of(self.today);
         let labels = self.labels();
         if self.due.is_open() {
-            let before = self.due.date();
             let o = self.due.press(self.due_r, self.rect, x, y, today, &labels);
-            if o != Outcome::ClosedOutside { let _ = before; return if o == Outcome::Changed { self.flush_idle() } else { TAct::Redraw }; }
+            if o != Outcome::ClosedOutside { return if o == Outcome::Changed { self.flush_idle() } else { TAct::Redraw }; }
         }
         let h = self.hit_at(x, y);
         self.pressed = h.clone();
@@ -246,9 +245,7 @@ impl TaskPanel {
         if new_focus != was && was == PFoc::Step && self.step_field.text().trim().is_empty() { self.adding = false; }
         self.focus = new_focus;
         if let Some(PHit::Due) = h {
-            let before = self.due.date();
             let o = self.due.press(self.due_r, self.rect, x, y, today, &labels);
-            let _ = before;
             if o == Outcome::Changed { return self.flush_idle(); }
         }
         // leaving a text field writes what was typed
@@ -275,8 +272,6 @@ impl TaskPanel {
                 }
             }
             PHit::Prio(i) => { let level = [3, 2, 1][i.min(2)]; self.priority = if self.priority == level { 0 } else { level }; }
-            PHit::List => self.open_drop(Drop::List),
-            PHit::Repeat => self.open_drop(Drop::Repeat),
             PHit::Step(i) => self.toggle_step(i),
             PHit::StepRemove(i) => self.remove_step(i),
             PHit::AddStep => { self.adding = true; self.focus = PFoc::Step; return TAct::Redraw; }
@@ -286,6 +281,9 @@ impl TaskPanel {
     }
 
     pub fn wheel(&mut self, dy: f32) -> bool {
+        if self.due.time_list_open() {
+            return self.due.time_list_wheel(self.ptr.0, self.ptr.1, dy);
+        }
         let max = (self.content_h - self.body.h).max(0.0);
         let s = (self.scroll + dy).clamp(0.0, max);
         let changed = s != self.scroll;
@@ -300,23 +298,47 @@ impl TaskPanel {
         l
     }
 
-    fn open_drop(&mut self, kind: Drop) {
-        let anchor = self.hits.iter().find(|(h, _)| matches!((kind, h), (Drop::List, PHit::List) | (Drop::Repeat, PHit::Repeat))).map(|(_, r)| *r).unwrap_or_default();
-        let (items, sel) = match kind {
-            Drop::List => (self.lists.iter().map(|l| l.1.clone()).collect(), self.lists.iter().position(|l| l.0 == self.list).unwrap_or(0)),
-            Drop::Repeat => {
-                let mut v: Vec<String> = REPEATS.iter().map(|s| s.to_string()).collect();
-                if self.repeat == 5 { v.push(format!("Custom: {}", self.repeat_text)); }
-                (v, self.repeat as usize)
-            }
-        };
-        self.drop = Some(Pop { kind, anchor, items, sel });
+    fn drop_kind(hit: &PHit) -> Option<DropKind> {
+        match hit { PHit::List => Some(DropKind::List), PHit::Repeat => Some(DropKind::Repeat), _ => None }
     }
 
-    fn choose(&mut self, kind: Drop, i: usize) {
-        match kind {
-            Drop::List => { if let Some(l) = self.lists.get(i) { self.list = l.0.clone(); } }
-            Drop::Repeat => { if i < 5 { self.repeat = i as i32; } }
+    pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> Option<TAct> {
+        if self.due.is_open() { return None; }
+        if self.drop.as_ref().is_some_and(|d| calendar_dropdown::leaves(d, event)) {
+            self.drop = None;
+            cx.request_redraw_all();
+        }
+        if self.drop.is_none() {
+            let (x, y) = calendar_dropdown::press_point(event)?;
+            let kind = Self::drop_kind(&self.hit_at(x, y)?)?;
+            let anchor = self.hits.iter().find(|(hit, _)| Self::drop_kind(hit) == Some(kind))?.1;
+            let (items, selected) = match kind {
+                DropKind::List => (self.lists.iter().map(|l| (l.1.clone(), Some(l.2))).collect(), self.lists.iter().position(|l| l.0 == self.list).unwrap_or(0)),
+                DropKind::Repeat => {
+                    let mut items: Vec<_> = REPEATS.iter().map(|s| (s.to_string(), None)).collect();
+                    if self.repeat == 5 { items.push((format!("Custom: {}", self.repeat_text), None)); }
+                    (items, self.repeat as usize)
+                }
+            };
+            self.drop = Some(Drop::new(kind, anchor, items, selected));
+        }
+        let (kind, out) = Drop::route(&mut self.drop, cx, keyed, event)?;
+        match out {
+            InputOutcome::Focus => {
+                self.pressed = None;
+                self.commit_step_text();
+                self.focus = PFoc::None;
+                Some(self.flush_idle())
+            }
+            InputOutcome::Chosen(i) => {
+                match kind {
+                    DropKind::List => { if let Some(list) = self.lists.get(i) { self.list.clone_from(&list.0); } }
+                    DropKind::Repeat => { if i < REPEATS.len() { self.repeat = i as i32; } }
+                }
+                Some(self.flush_idle())
+            }
+            _ if out.taken() => Some(TAct::Redraw),
+            _ => None,
         }
     }
 
@@ -326,16 +348,6 @@ impl TaskPanel {
     }
 
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> TAct {
-        if let Some(d) = self.drop.as_mut() {
-            match name {
-                KeyName::Escape => { self.drop = None; }
-                KeyName::Down => d.sel = (d.sel + 1).min(d.items.len().saturating_sub(1)),
-                KeyName::Up => d.sel = d.sel.saturating_sub(1),
-                KeyName::Enter => { let (k, i) = (d.kind, d.sel); self.drop = None; self.choose(k, i); return self.flush_idle(); }
-                _ => {}
-            }
-            return TAct::Redraw;
-        }
         let labels = self.labels();
         let td = date_of(self.today);
         let (r, area) = (self.due_r, self.rect);
@@ -351,7 +363,7 @@ impl TaskPanel {
                 _ => { let _ = self.step_field.key_pass(name, mods, typed); }
             },
             PFoc::Due => { let o = self.due.key(name, mods, r, area, td, &labels); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
-            PFoc::DueTime => { let o = self.due.time_key(name, mods); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
+            PFoc::DueTime => { let o = self.due.time_key_in(name, mods, r); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
             PFoc::Notes => { if *name == KeyName::Escape { self.focus = PFoc::None; return match self.flush() { TAct::None => TAct::Redraw, a => a }; } }
             PFoc::None => { if *name == KeyName::Escape { return TAct::Close; } return TAct::None; }
         }
@@ -361,12 +373,14 @@ impl TaskPanel {
     // ---------------- drawing ----------------
 
     fn dropdown(&mut self, p: &mut Painter, pal: &Palette, r: Rect, label: &str, hit: PHit, dot: Option<Rgb>) {
-        let hot = self.hover.as_ref() == Some(&hit);
-        p.frame(r, 6.0, if hot { pal.hover } else { pal.field }, mix(pal.line, pal.text, 0.3));
-        let mut x = r.x + 10.0;
-        if let Some(c) = dot { p.rbox(Rect::new(x, r.cy() - 3.5, 7.0, 7.0), 1.5, c); x += 14.0; }
-        p.text(Face::Ui, 13.0, x, r.cy(), label, pal.text, r.right() - x - 26.0);
-        p.icon(icons::DOWN, 12.0, r.right() - 14.0, r.cy(), pal.muted);
+        let active = self.drop.as_mut().filter(|d| Some(d.kind) == Self::drop_kind(&hit));
+        let focused = active.is_some();
+        let mut hot = self.hover.as_ref() == Some(&hit);
+        if let Some(active) = active {
+            active.set_anchor(r);
+            hot |= active.is_open();
+        }
+        calendar_dropdown::draw_field(p, pal, r, label, dot, hot, focused);
         self.hits.push((hit, r));
     }
 
@@ -409,8 +423,11 @@ impl TaskPanel {
         // due
         p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Due", pal.muted, LABEL_W);
         let cx = x0 + LABEL_W;
-        let w = if self.due.time().is_some() { 140.0 } else { 150.0 };
-        self.due_r = Rect::new(cx, y, w + if self.due.time().is_some() { datepicker::TIME_GAP + datepicker::TIME_W } else { 0.0 }, ROW);
+        let timed = self.due.time().is_some();
+        // The 12-hour time uses the space after "Due" to keep the same date width as 24-hour time.
+        let extra = if timed { self.due.time_cell_width().unwrap_or(TIME_W_24H) - TIME_W_24H } else { 0.0 };
+        let w = if timed { iw - LABEL_W + extra } else { (iw - LABEL_W).min(150.0) };
+        self.due_r = Rect::new(cx - extra, y, w, ROW);
         datepicker::draw(p, pal, self.due_r, &mut self.due, &labels, datepicker::Look { date_focused: self.focus == PFoc::Due && focused, time_focused: self.focus == PFoc::DueTime && focused, ring: true, ..Default::default() });
         self.hits.push((PHit::Due, self.due_r));
         y += ROW + 4.0;
@@ -482,7 +499,7 @@ impl TaskPanel {
         self.notes_rect = Rect::new(nr.x + 8.0, nr.y + 4.0, nr.w - 12.0, nr.h - 8.0);
         let colors = AreaColors::from_palette(pal);
         let on = self.focus == PFoc::Notes && focused;
-        super::caret::draw_area(p, &mut self.notes, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), &colors, on, super::caret::on(on, super::caret::clip(nr, self.body)));
+        self.notes.draw(p, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), &colors, on, super::caret::on(on, super::caret::clip(nr, self.body)));
         self.notes.draw_bars(p, pal, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), false);
         self.hits.push((PHit::Notes, nr));
         y += NOTES_H + 16.0;
@@ -495,21 +512,8 @@ impl TaskPanel {
             let hov = self.due.calendar_layout().zip(self.due.calendar()).and_then(|(l, c)| l.hit(c, if labels.first_weekday < 7 { labels.first_weekday } else { 0 }, self.ptr.0, self.ptr.1));
             datepicker::draw_popup(p, pal, &self.due, &labels, td, hov.filter(|h| matches!(h, CalendarHit::Day(_) | CalendarHit::Previous | CalendarHit::Next)), false);
         }
-        if let Some(d) = self.drop.clone() {
-            let w = d.anchor.w.max(d.items.iter().map(|s| p.measure(Face::Ui, 13.0, s)).fold(0.0f32, f32::max) + 32.0);
-            let h = d.items.len() as f32 * 30.0 + 8.0;
-            let mut pr = Rect::new(d.anchor.x, d.anchor.bottom() + 2.0, w, h);
-            if pr.bottom() > r.bottom() - 8.0 { pr.y = (d.anchor.y - h - 2.0).max(r.y + 8.0); }
-            crate::ui::elevation::mid(p, pr, 8.0, pal.dark);
-            p.frame(pr, 8.0, pal.popup, pal.popup_line);
-            for (i, label) in d.items.iter().enumerate() {
-                let row = Rect::new(pr.x + 4.0, pr.y + 4.0 + i as f32 * 30.0, pr.w - 8.0, 30.0);
-                if self.hover == Some(PHit::Choice(i)) || (i == d.sel && self.hover.is_none()) { p.rbox(row, 5.0, pal.hover); }
-                if i == d.sel { p.rbox(Rect::new(row.x, row.y + 6.0, 3.0, row.h - 12.0), 1.5, pal.accent); }
-                p.text(Face::Ui, 13.0, row.x + 12.0, row.cy(), label, pal.text, row.w - 20.0);
-                self.hits.push((PHit::Choice(i), row));
-            }
-        }
+        datepicker::draw_time_list(p, pal, &mut self.due, self.rect);
+        if let Some(d) = self.drop.as_mut() { d.draw_menu(p, pal, r); }
     }
 }
 
@@ -522,7 +526,7 @@ impl textin::Fields for TaskPanel {
 
     fn text_at(&self, x: f32, y: f32) -> Option<TextKey> {
         // an open list or calendar takes the press first
-        if self.drop.is_some() || self.due.is_open() { return None; }
+        if self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() { return None; }
         match self.hit_at(x, y) {
             Some(PHit::Title) => Some(TextKey::Title),
             Some(PHit::StepField) => Some(TextKey::Step),

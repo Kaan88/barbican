@@ -11,7 +11,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit { Prompt, Send, Stop, Close, Reset, Settings, Skip, Approve, Draft(usize) }
 
-enum Row { User(String), Answer(String), Step(String), Error(String), Draft { text: String, reply: Option<Arc<Value>> } }
+enum Row { User(String), Answer(String), Step(String), Error(String), Draft { text: String, reply: Option<(String, Arc<Value>)> } }
 
 struct Run {
     id: Arc<()>,
@@ -29,7 +29,7 @@ pub(super) struct Panel {
     detail: Option<Approval>,
     run: Option<Run>,
     conversation: Option<Conversation>,
-    reply: Option<Arc<Value>>,
+    reply: Option<(String, Arc<Value>)>,
     append: bool,
     settings_link: bool,
     scroll: f32,
@@ -381,7 +381,7 @@ impl Shell {
                 && mail::owner(row).is_none_or(|owner| sources.first().is_some_and(|(user, _)| owner == *user));
             self.rx.msg.as_ref()
                 .filter(|m| own && m["id"] == crate::unified::real_id(row))
-                .cloned()
+                .map(|m| (row.to_owned(), m.clone()))
         });
         let conversation = self.ai.conversation.take();
         let id = Arc::new(());
@@ -625,7 +625,7 @@ impl Shell {
                     let body = text.clone();
                     let reply = reply.clone();
                     self.ai.open = false;
-                    self.assistant_draft_card(cx, &body, reply.as_deref());
+                    self.assistant_draft_card(cx, &body, reply.as_ref().map(|(row, message)| (row.as_str(), message.as_ref())));
                 }
             }
             _ => {}

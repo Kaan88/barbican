@@ -106,7 +106,7 @@ pub fn undone_text(back: usize) -> String {
 fn rows_of(ids: &[String]) -> Vec<(String, Option<Value>, Vec<String>)> {
     ids.iter().map(|id| {
         let m = mail::email(id);
-        let roles = m.as_ref().and_then(|m| m["mailboxIds"].as_object()).map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+        let roles = m.as_ref().map(|m| mail::message_roles(id, m)).unwrap_or_default();
         (id.clone(), m, roles)
     }).collect()
 }

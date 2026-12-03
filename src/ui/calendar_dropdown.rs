@@ -1,0 +1,145 @@
+//! The calendar forms' dropdown fields. The surrounding form owns the chosen value and layout.
+use mdshared_ui::dropdown::{self, Dropdown, InputOutcome, Look};
+use mdshared_ui::gfx::{Painter, Rect, Rgb};
+use mdshared_ui::host::{Button, Cx, Event};
+use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::theme::Palette;
+
+pub(super) struct Drop<K> {
+    pub kind: K,
+    anchor: Rect,
+    widget: Dropdown<usize>,
+}
+
+impl<K> Drop<K> {
+    pub fn new(kind: K, anchor: Rect, items: Vec<(String, Option<Rgb>)>, selected: usize) -> Self {
+        let (labels, dots): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        let widget = Dropdown::new(labels.into_iter().enumerate(), selected).with_dots(dots);
+        Self { kind, anchor, widget }
+    }
+
+    pub fn is_open(&self) -> bool { self.widget.is_open() }
+
+    pub fn set_anchor(&mut self, anchor: Rect) {
+        self.anchor = anchor;
+        self.widget.set_field(anchor);
+    }
+
+    /// The toolkit may change a closed dropdown's selection while navigating it. These fields
+    /// require a visible list before a key can choose, since choosing can save or remove data.
+    pub fn route<M: 'static>(
+        active: &mut Option<Self>, cx: &mut Cx<'_, M>, keyed: bool, event: &Event,
+    ) -> Option<(K, InputOutcome<usize>)>
+    where K: Clone {
+        let drop = active.as_mut()?;
+        let was_open = drop.is_open();
+        let outcome = match key_gate(was_open, keyed, event) {
+            Some(outcome) => outcome,
+            None => drop.widget.input_event(cx, drop.anchor, keyed, event),
+        };
+        let kind = drop.kind.clone();
+        if finished(was_open, drop.is_open(), keyed, event) {
+            *active = None;
+            cx.request_redraw_all();
+        } else if let Some(menu) = drop.widget.menu_mut() {
+            menu.set_high_contrast(cx.high_contrast());
+        }
+        Some((kind, outcome))
+    }
+
+    pub fn draw_menu(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
+        if let Some(menu) = self.widget.menu_mut() { menu.set_look(super::elevation::menu_look()); }
+        dropdown::draw_dropdown_menu(p, pal, &mut self.widget, area);
+    }
+}
+
+fn opens_on(key: &KeyName, mods: Mods) -> bool {
+    if mods.ctrl || mods.control || mods.shift { return false; }
+    if mods.alt {
+        return matches!(key, KeyName::Up | KeyName::Down);
+    }
+    matches!(key, KeyName::Enter | KeyName::Space | KeyName::F(4))
+}
+
+/// None means the toolkit may handle the event. Taken keeps a closed dropdown's editing keys
+/// away from previously focused text fields.
+fn key_gate(open: bool, keyed: bool, event: &Event) -> Option<InputOutcome<usize>> {
+    if open || !keyed { return None; }
+    match event {
+        Event::Key(k) if k.name.as_ref().is_some_and(|name| opens_on(name, k.mods)) => {
+            k.repeat.then_some(InputOutcome::Taken)
+        }
+        Event::Key(_) | Event::Text(_) | Event::Preedit(_) => Some(InputOutcome::Taken),
+        _ => None,
+    }
+}
+
+fn finished(was_open: bool, open: bool, keyed: bool, event: &Event) -> bool {
+    !open && (was_open || keyed && matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)))
+}
+
+pub(super) fn press_point(event: &Event) -> Option<(f32, f32)> {
+    match event {
+        Event::Press { x, y, button: Button::Left, .. } => Some((*x, *y)),
+        _ => None,
+    }
+}
+
+/// A different press or Tab when closed leaves the field. A press while open goes to the menu.
+pub(super) fn leaves<K>(drop: &Drop<K>, event: &Event) -> bool {
+    match event {
+        Event::Focus(false) => true,
+        Event::Press { x, y, .. } => !drop.is_open() && !drop.anchor.contains(*x, *y),
+        Event::Key(k) => !drop.is_open() && k.name == Some(KeyName::Tab),
+        _ => false,
+    }
+}
+
+pub(super) fn draw_field(p: &mut Painter, pal: &Palette, r: Rect, label: &str, dot: Option<Rgb>, hovered: bool, focused: bool) {
+    let widget = Dropdown::new([((), label)], 0).with_dots([dot]);
+    dropdown::draw_dropdown(p, pal, r, &widget, Look { hovered, focused, ..Default::default() });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdshared_ui::host::KeyPress;
+
+    fn key(name: KeyName, mods: Mods, repeat: bool) -> Event {
+        Event::Key(KeyPress { name: Some(name), mods, text: None, repeat })
+    }
+
+    #[test]
+    fn closed_dropdowns_take_navigation_and_typing_without_giving_them_to_the_toolkit() {
+        for name in [KeyName::Up, KeyName::Down, KeyName::Left, KeyName::Right, KeyName::Home,
+                     KeyName::End, KeyName::Char('y'), KeyName::Backspace] {
+            for repeat in [false, true] {
+                let event = key(name.clone(), Mods::default(), repeat);
+                assert_eq!(key_gate(false, true, &event), Some(InputOutcome::Taken), "{name:?}");
+                assert_eq!(key_gate(true, true, &event), None, "{name:?}");
+            }
+        }
+        assert_eq!(key_gate(false, true, &Event::Text("y".into())), Some(InputOutcome::Taken));
+    }
+
+    #[test]
+    fn only_fresh_open_keys_reach_a_closed_dropdown() {
+        let plain = Mods::default();
+        let alt = Mods { alt: true, ..plain };
+        for (name, mods) in [(KeyName::Enter, plain), (KeyName::Space, plain),
+                             (KeyName::F(4), plain), (KeyName::Up, alt), (KeyName::Down, alt)] {
+            assert_eq!(key_gate(false, true, &key(name.clone(), mods, false)), None);
+            assert_eq!(key_gate(false, true, &key(name, mods, true)), Some(InputOutcome::Taken));
+        }
+    }
+
+    #[test]
+    fn a_choice_or_cancel_releases_dropdown_focus_even_when_the_value_stays_the_same() {
+        let enter = key(KeyName::Enter, Mods::default(), false);
+        let escape = key(KeyName::Escape, Mods::default(), false);
+        assert!(finished(true, false, true, &enter));
+        assert!(finished(true, false, true, &escape));
+        assert!(finished(false, false, true, &escape));
+        assert!(!finished(false, true, true, &enter));
+    }
+}

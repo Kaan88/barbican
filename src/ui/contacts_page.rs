@@ -22,7 +22,8 @@ use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::link;
+use mdshared_ui::controls::icon_button::IconButton;
+use mdshared_ui::propgrid::{self, PropGrid};
 use mdshared_ui::pane;
 use mdshared_ui::picture::Picture;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
@@ -33,7 +34,7 @@ use serde_json::Value;
 pub const LIST_W: f32 = 320.0;
 const PANE_HEAD: f32 = 44.0;
 const ROW_H: f32 = 48.0;
-const ROW_PITCH: f32 = 50.0;
+const ROW_GAP: f32 = 2.0;
 const HEAD_H: f32 = 26.0;
 const CARD_HEAD: f32 = 38.0;
 const LINE_H: f32 = 22.0;
@@ -44,7 +45,7 @@ pub const MERGE: &str = "M3 3.5l5 5v5M13 3.5l-5 5";
 pub const GLOBE: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM2 8h12M8 2c2 1.8 2.8 3.8 2.8 6S10 12.2 8 14c-2-1.8-2.8-3.8-2.8-6S6 3.8 8 2z";
 pub const CAKE: &str = "M3 13.5h10v-4H3zM3 9.5c1.3 0 1.3-1.2 2.6-1.2s1.3 1.2 2.7 1.2 1.3-1.2 2.6-1.2 1.3 1.2 2.1 1.2M8 8V5M8 2.8v.7";
 pub const PIN: &str = "M8 14s4.5-4 4.5-7.5a4.5 4.5 0 1 0-9 0C3.5 10 8 14 8 14zM6.5 6.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z";
-pub const COPY: &str = "M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1zM3 10.5v-7a1 1 0 0 1 1-1h7";
+const COPY_SMALL: &str = "M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1zM3 10.5v-7a1 1 0 0 1 1-1h7";
 
 /// A name as the avatar letters (the first letters of the first two words).
 pub fn initials_of(name: &str) -> String {
@@ -215,6 +216,7 @@ pub struct Page {
     hits: Vec<(Hit, Rect)>,
     side_scroll: f32,
     list_scroll: f32,
+    list_row_h: f32,
     detail_scroll: f32,
     side_area: Rect,
     list_area: Rect,
@@ -239,7 +241,7 @@ impl Page {
             search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
-            hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, detail_scroll: 0.0,
+            hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
         }
@@ -405,7 +407,7 @@ impl Page {
     fn ent_y(&self, k: usize) -> (f32, f32) {
         let mut y = 0.0;
         for (i, e) in self.ents.iter().enumerate() {
-            let h = match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => ROW_PITCH };
+            let h = match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => self.list_row_h + ROW_GAP };
             if i == k { return (y, h); }
             y += h;
         }
@@ -893,6 +895,7 @@ impl Page {
         p.fill(r, pal.page);
         let list = Rect::new(r.x, r.y, LIST_W.min(r.w * 0.45), r.h);
         let detail = Rect::new(list.right(), r.y, (r.w - list.w).max(0.0), r.h);
+        self.list_row_h = (ROW_H * m.data_row_scale).max(32.0);
         self.draw_list(p, cols, list, m, focused_main);
         p.fill(Rect::new(list.right() - 1.0, list.y, 1.0, list.h), pal.line);
         self.detail_area = detail;
@@ -983,14 +986,14 @@ impl Page {
         let area = Rect::new(r.x, head.bottom(), r.w, (r.h - PANE_HEAD).max(0.0));
         self.list_area = area;
         if self.loading {
-            if let Some(phase) = self.skel { skeleton::contact_rows(p, cols, area, HEAD_H, ROW_H, ROW_PITCH, phase); }
+            if let Some(phase) = self.skel { skeleton::contact_rows(p, cols, area, HEAD_H, self.list_row_h, self.list_row_h + ROW_GAP, phase); }
             return;
         }
         if let Some(n) = self.note.clone().or_else(|| self.rows.is_empty().then(|| if self.search.text().is_empty() { "No contacts here yet.".to_string() } else { "No contact matches the search.".to_string() })) {
             p.text_center(Face::Ui, m.text, Rect::new(area.x, area.y + 20.0, area.w, 40.0), &n, pal.muted);
             return;
         }
-        let total: f32 = self.ents.iter().map(|e| match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => ROW_PITCH }).sum();
+        let total: f32 = self.ents.iter().map(|e| match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => self.list_row_h + ROW_GAP }).sum();
         self.list_scroll = self.list_scroll.clamp(0.0, (total - area.h).max(0.0));
         let clip = p.clip(area);
         let mut y = area.y - self.list_scroll;
@@ -1001,8 +1004,8 @@ impl Page {
                     y += HEAD_H;
                 }
                 Ent::Row(i) => {
-                    let b = Rect::new(area.x + 6.0, y, area.w - 12.0, ROW_H);
-                    y += ROW_PITCH;
+                    let b = Rect::new(area.x + 6.0, y, area.w - 12.0, self.list_row_h);
+                    y += self.list_row_h + ROW_GAP;
                     if b.bottom() < area.y || b.y > area.bottom() { continue; }
                     let row = &self.rows[i];
                     let selected = self.sel.as_deref() == Some(row.id.as_str()) && self.group.is_none();
@@ -1014,10 +1017,10 @@ impl Page {
                     let av = Rect::new(b.x + 10.0, b.cy() - 16.0, 32.0, 32.0);
                     mlist::draw_tile(p, cols, av, &row.name, &row.initials);
                     let tx = av.right() + 10.0;
-                    p.text(Face::Ui, m.text, tx, b.cy() - 9.0, &row.name, pal.text, b.right() - tx - 8.0);
+                    p.text(Face::Ui, m.text, tx, b.cy() - 9.0 * m.text_scale.max(1.0), &row.name, pal.text, b.right() - tx - 8.0);
                     let fav = self.favs.contains(&row.id);
                     let tw = b.right() - tx - if fav { 28.0 } else { 8.0 };
-                    p.text(Face::Ui, m.text_small, tx, b.cy() + 9.0, &row.email, pal.muted, tw);
+                    p.text(Face::Ui, m.text_small, tx, b.cy() + 9.0 * m.text_scale.max(1.0), &row.email, pal.muted, tw);
                     if fav { p.icon(icons::STAR, 13.0, b.right() - 18.0, b.cy(), pal.accent); }
                     self.hits.push((Hit::ListRow(i), b));
                 }
@@ -1190,10 +1193,11 @@ impl Page {
             for (k, (subject, when)) in rows.iter().enumerate() {
                 let ry = r.y + CARD_HEAD + k as f32 * 36.0;
                 p.fill(Rect::new(r.x, ry, r.w, 1.0), pal.line);
-                p.icon(icons::MAIL, 14.0, r.x + 21.0, ry + 18.0, pal.muted);
-                let ww = p.measure(Face::Ui, small, when);
-                p.text(Face::Ui, text, r.x + 38.0, ry + 18.0, subject, pal.text, r.w - 38.0 - ww - 28.0);
-                p.text_right(Face::Ui, small, r.right() - 14.0, ry + 18.0, when, pal.muted);
+                let mut grid = PropGrid::new().with_columns(18.0, 6.0).with_overflow(propgrid::Overflow::Ellipsis);
+                let row = grid.row("", subject);
+                let grid = grid.with_lead_icon(row, icons::MAIL).with_note(row, when);
+                let layout = propgrid::measure(p, &pal, &grid, r.x + 14.0, ry + 9.0, r.w - 28.0);
+                Self::draw_contact_grid(p, &pal, &grid, &layout, row, small, None, false);
             }
             y += h + 12.0;
         }
@@ -1208,6 +1212,37 @@ impl Page {
 
     /// A card's own height.
     fn card_h(d: &Detail, idx: &[usize]) -> f32 { CARD_HEAD + Self::line_hs(d, idx).iter().sum::<f32>() }
+
+    // PropGrid owns the value, link and placement. Contact labels and notes use the small
+    // text token, and lead and copy glyphs use the original contact card sizes.
+    fn draw_contact_grid(
+        p: &mut Painter, pal: &Palette, grid: &PropGrid, layout: &propgrid::Layout, entry: usize,
+        small: f32, label: Option<&str>, copy_hovered: bool,
+    ) {
+        let Some(place) = layout.place(entry) else { return };
+        let parts = grid.parts(layout, entry);
+        let left = parts.lead.map_or(place.row.x, |r| r.right());
+        let right = parts.note.or(parts.button).map_or(place.row.right(), |r| r.x);
+        let clip = p.clip(Rect::new(left, place.row.y - 6.0, (right - left).max(0.0), place.row.h + 12.0));
+        propgrid::draw(p, pal, grid, layout, false);
+        p.restore(clip);
+        if let (Some(icon), Some(lead)) = (grid.lead_icon(entry), parts.lead) {
+            p.icon(icon, 14.0, place.row.x + 7.0, lead.cy(), pal.muted);
+        }
+        if let Some(label) = label {
+            let r = place.label;
+            p.text(Face::Ui, small, r.x, r.cy(), label, pal.muted, r.w + 8.0);
+        }
+        if let Some(note) = parts.note {
+            let text = p.elide(Face::Ui, small, grid.note(entry), note.w);
+            let width = p.measure(Face::Ui, small, &text).min(note.w);
+            p.text(Face::Ui, small, note.right() - width, note.cy(), &text, pal.muted, note.w);
+        }
+        if let Some(button) = parts.button {
+            if copy_hovered { p.rbox(button.inset(-3.0), 5.0, pal.hover); }
+            p.icon(COPY_SMALL, 12.0, button.cx(), button.cy(), pal.muted);
+        }
+    }
 
     /// One card; `r.h` is the height to fill (the grid row's), at least its own.
     fn draw_card(&mut self, p: &mut Painter, cols: &Colours, r: Rect, title: &str, idx: &[usize], d: &Detail, m: &Metrics) -> f32 {
@@ -1225,35 +1260,36 @@ impl Page {
             let l = &d.lines[i];
             let rr = Rect::new(box_.x, y, box_.w, hs[k]);
             p.fill(Rect::new(rr.x, rr.y, rr.w, 1.0), pal.line);
-            let icon = match l.section.as_str() { "DATES" => Some(CAKE), "WEB" => Some(GLOBE), "ADDRESS" => None, _ => None };
-            let mut tx = rr.x + 14.0;
-            let ink = if l.tint == "rose" { pal.accent } else { pal.text };
-            if let Some(ic) = icon { p.icon(ic, 14.0, tx + 7.0, rr.y + 17.0, pal.muted); tx += 22.0; }
-            else {
-                p.text(Face::Ui, small, tx, rr.y + 17.0, &l.label, pal.muted, label_w + 10.0);
-                tx += label_w + 14.0;
-            }
-            let clickable = l.act == "mail" || l.act == "url";
+            let mut palette = pal;
+            if l.tint == "rose" { palette.text = pal.accent; }
+            let icon = match l.section.as_str() { "DATES" => Some(CAKE), "WEB" => Some(GLOBE), _ => None };
+            let lead_w = if icon.is_some() { 18.0 } else { label_w };
+            let clickable = matches!(l.act.as_str(), "mail" | "url");
+            let mut grid = PropGrid::new().with_columns(lead_w, if icon.is_some() { 4.0 } else { 14.0 });
+            if l.value.lines().count() <= 1 || clickable { grid = grid.with_overflow(propgrid::Overflow::Ellipsis); }
+            let label = icon.is_none().then_some(l.label.as_str());
+            let entry = if clickable { grid.link_row("", &l.value) } else { grid.row("", &l.value) };
+            if let Some(icon) = icon { grid.set_lead_icon(entry, Some(icon)); }
+            if l.section == "DATES" { grid.set_note(entry, &l.label); }
             let copy = matches!(l.act.as_str(), "mail" | "tel");
-            let vw = rr.right() - tx - if copy { 38.0 } else { 14.0 };
-            if clickable {
-                // an address or a site: the toolkit's link (the accent, underlined under the
-                // pointer, deeper while pressed: the mockups' `.link`), one line
-                let look = link::Look { hovered: self.hover == Some(Hit::WriteLine(i)), pressed: self.pressed == Some(Hit::WriteLine(i)), ..Default::default() };
-                link::draw_link(p, &pal, Rect::new(tx, rr.y + 17.0 - link::LINK_H / 2.0, vw.max(0.0), link::LINK_H), l.value.lines().next().unwrap_or(""), look);
-            } else {
-                for (j, line) in l.value.lines().enumerate() {
-                    p.text(Face::Ui, m.text, tx, rr.y + 17.0 + j as f32 * LINE_H, line, ink, vw);
+            if copy { grid.set_button(entry, Some(IconButton::new(COPY_SMALL, "Copy"))); }
+            let line_h = propgrid::line_height(p);
+            let right_pad = if copy { 11.0 } else { 14.0 };
+            let layout = propgrid::measure(p, &palette, &grid, rr.x + 14.0, rr.y + 17.0 - line_h / 2.0, rr.w - 14.0 - right_pad);
+            let parts = grid.parts(&layout, entry);
+            if let Some(place) = layout.place(entry).filter(|_| clickable) {
+                self.hits.push((Hit::WriteLine(i), place.value));
+                if self.hover == Some(Hit::WriteLine(i)) { grid.hover(&layout, place.value.cx(), place.value.cy()); }
+                if self.pressed == Some(Hit::WriteLine(i)) {
+                    grid.press(&layout, &[], place.value.cx(), place.value.cy(), Mods::default(), 1);
                 }
             }
-            if l.section == "DATES" && !l.label.is_empty() { p.text_right(Face::Ui, small, rr.right() - 14.0, rr.y + 17.0, &l.label, pal.muted); }
-            if clickable { self.hits.push((Hit::WriteLine(i), Rect::new(tx, rr.y + 4.0, vw, 26.0))); }
-            if copy {
-                let cb = Rect::new(rr.right() - 34.0, rr.y + 4.0, 26.0, 26.0);
-                if self.hover == Some(Hit::CopyLine(i)) { p.rbox(cb, 5.0, pal.hover); }
-                p.icon(COPY, 12.0, cb.cx(), cb.cy(), pal.muted);
-                self.hits.push((Hit::CopyLine(i), cb));
+            if let Some(button) = parts.button {
+                self.hits.push((Hit::CopyLine(i), button.inset(-3.0)));
             }
+            let clip = p.clip(rr);
+            Self::draw_contact_grid(p, &palette, &grid, &layout, entry, small, label, self.hover == Some(Hit::CopyLine(i)));
+            p.restore(clip);
             y += hs[k];
         }
         total

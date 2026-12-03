@@ -24,6 +24,16 @@ fn hwnd_of(window: &winit::window::Window) -> Option<isize> {
 fn now_ms() -> i64 { chrono::Utc::now().timestamp_millis() }
 
 impl Shell {
+    /// The window can't be activated (`platform::win::no_activate`): a background run only.
+    pub(super) fn no_activate(&self, cx: &mut Cx<'_, Msg>) {
+        #[cfg(windows)]
+        if let Some(h) = hwnd_of(cx.window()) { crate::platform::win::no_activate(h); }
+        #[cfg(not(windows))]
+        let _ = cx;
+    }
+}
+
+impl Shell {
     /// From `App::start`: the notification handler, the installer's quit signal and the tray.
     pub(super) fn start_desktop(&mut self) {
         notify::set_handler(|a| { post::hop(move |sh, cx| sh.toast_activated(cx, a)); });
@@ -228,7 +238,7 @@ impl Shell {
     /// test's background window never does, and when Windows keeps the foreground from it its
     /// taskbar button flashes) and the link's composer opens, or waits for the session.
     pub(super) fn mailto_arrived(&mut self, cx: &mut Cx<'_, Msg>, url: String) {
-        self.desk.note(format!("mailto {url}"));
+        if crate::mailto::parse(&url).is_some() { self.desk.note(format!("mailto {url}")); }
         self.show_main(cx);
         #[cfg(windows)]
         if !self.background {
@@ -243,13 +253,31 @@ impl Shell {
     pub(super) fn mailto_pending(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(url) = self.mailto.clone() else { return };
         if !self.has_folders() {
-            if self.signed_out() { self.status = "Sign in to write the message the mail link asked for.".into(); }
+            if self.signed_out() { self.status = "Sign in to open the link.".into(); }
             return cx.request_redraw_all();
         }
         self.mailto = None;
-        let m = crate::mailto::parse(&url).unwrap_or_default();
-        self.view = RailItem::Mail;
-        self.compose_new(cx, &m.to.join(", "), &m.cc.join(", "), &m.bcc.join(", "), &m.subject, &m.body);
+        self.choose_protocol(cx, url);
+    }
+
+    pub(super) fn choose_protocol(&mut self, cx: &mut Cx<'_, Msg>, url: String) {
+        if crate::protocol_links::ask_before_open() {
+            self.ask_open(super::folder_menu::Ask::OpenLink(url));
+        } else {
+            self.open_protocol(cx, &url);
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn open_protocol(&mut self, cx: &mut Cx<'_, Msg>, url: &str) {
+        if !self.has_folders() { return; }
+        if let Some(m) = crate::mailto::parse(url) {
+            self.compose_new(cx, &m.to.join(", "), &m.cc.join(", "), &m.bcc.join(", "), &m.subject, &m.body);
+        } else if let Some(feed) = crate::protocol_links::feed(url) {
+            self.open_calendar_link(Some(&feed), None);
+        } else if let Some(path) = crate::protocol_links::calendar_file(url) {
+            self.open_calendar_link(None, Some(path));
+        }
     }
 
     pub(super) fn badge_timer(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -627,7 +655,9 @@ impl Shell {
             self.note_centre(notices::Kind::Calendar, notices::Level::Info, title, &reminders::when_label(d, now), &target);
             if let Some(n) = desk::reminder_note(d, owner, dnd, sound, tone, now) { notify::show(hide(n)); }
         }
-        if !dnd && !self.background { cx.window().request_user_attention(Some(winit::window::UserAttentionType::Informational)); }
+        if prefs.bool(notify::DEVICE_KEY, true) && !dnd && !self.background {
+            cx.window().request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
         cx.request_redraw_all();
     }
 
