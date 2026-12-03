@@ -1943,14 +1943,8 @@ impl Shell {
     fn menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) {
         let Some(name) = k.name.clone() else { return };
         // a held key chooses nothing twice: Enter, Space (a tick row that keeps the menu open
-        // would flip on every repeat), a digit (its tag) or an access letter
+        // would flip on every repeat) or an access letter
         if held_menu_key(&name, k.repeat) { return; }
-        // the tag flyout's number hints: 1 to 9 toggle that tag (the innermost open level)
-        if let KeyName::Char(c) = &name {
-            if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
-                if self.tag_toggle_at(cx, d as usize - 1) { return; }
-            }
-        }
         let Some(m) = self.menu.as_mut() else { return };
         match m.key_typed(&name, k.mods, k.text.as_deref(), k.repeat) {
             winmenu::KeyOut::Chose(a, true) => self.menu_keep(cx, a),

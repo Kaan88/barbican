@@ -293,6 +293,7 @@ pub struct Page {
     pub tabs: Vec<SettingTab>,
     pub tab: usize,
     pub form: Form,
+    form_tab: Option<usize>,
     /// The page's rows, by the form's id.
     pub rows: Vec<SettingRow>,
     /// The keystore may be read and written (a live session outside the automation).
@@ -341,7 +342,7 @@ impl Page {
     pub fn new(store: bool, account: settings::Account) -> Page {
         let s = Settings::load();
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
@@ -417,16 +418,31 @@ impl Page {
         let s = Settings::load();
         let id = self.tab_id().to_string();
         let rows = self.rows_of(&s, &id, &self.config());
-        self.rows = filter_rows(rows, &self.query, &self.title_of(&id));
-        let rows: Vec<Row> = self.rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
         self.title = s.title(&id);
-        if self.form.rows().is_empty() {
-            self.form = Form::new("", rows).inline(COLUMN_W).style(form_style(None));
+        self.set_form_rows(filter_rows(rows, &self.query, &self.title_of(&id)));
+        self.decorate();
+    }
+
+    fn set_form_rows(&mut self, rows: Vec<SettingRow>) {
+        let same_page = self.form_tab == Some(self.tab);
+        // The toolkit remembers text history by row id. Our ids are positions in this page,
+        // so a server refresh can also move a different setting into an existing id.
+        let ids_changed = self.rows.iter().zip(&rows).any(|(old, new)| {
+            old.key != new.key || old.kind != new.kind
+                || (old.key.is_empty() && old.label != new.label)
+        });
+        let controls = rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
+        if !same_page || self.form.rows().is_empty() {
+            self.form = Form::new("", controls).inline(COLUMN_W).style(form_style(None));
+            self.form.set_high_contrast(self.hc);
             self.form.set_undo(true);
         } else {
-            self.form.set_rows(rows);
+            if ids_changed { self.form.set_undo(false); }
+            self.form.set_rows(controls);
+            if ids_changed { self.form.set_undo(true); }
         }
-        self.decorate();
+        self.form_tab = Some(self.tab);
+        self.rows = rows;
     }
 
     /// Page `id`'s rows: each part with what the server has for it, or a note without a server;
@@ -1202,6 +1218,31 @@ mod tests {
         assert_eq!(p.pending.as_ref().map(|t| t.text.as_str()), Some("abuse desk example"));
         // no menu off the text boxes
         assert!(p.edit_menu(Some((row.x + 4.0, y))).is_none());
+    }
+
+    #[test]
+    fn matching_text_and_form_id_cannot_move_undo_to_a_different_setting() {
+        let acc = settings::Account { email: String::new(), server: String::new(), auth: String::new() };
+        let mut page = Page::new(false, acc);
+        let row = |key: &str, text: &str| SettingRow {
+            key: key.into(), kind: "text".into(), label: "Address".into(), text: text.into(), ..Default::default()
+        };
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        for tab_change in [true, false] {
+            page.set_form_rows(vec![row("first", "")]);
+            assert!(page.form.focus_row(0));
+            page.key(&KeyName::Char('x'), Mods::default(), Some("x"));
+            let before = page.edit_menu(None).expect("a text field's menu");
+            assert!(before.iter().any(|item| item.id == mdshared_ui::textarea::MenuAction::Undo && item.enabled));
+            page.pending = None;
+            if tab_change { page.tab += 1; }
+            page.set_form_rows(vec![row("second", "x")]);
+            assert!(page.form.focus_row(0));
+            let after = page.edit_menu(None).expect("the new text field's menu");
+            assert!(after.iter().any(|item| item.id == mdshared_ui::textarea::MenuAction::Undo && !item.enabled));
+            page.key(&KeyName::Char('z'), ctrl, None);
+            assert!(page.pending.is_none());
+        }
     }
 
     #[test]

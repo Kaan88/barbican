@@ -215,7 +215,10 @@ impl Dlg {
     }
 
     /// Field `k` takes the keyboard (a press on it).
-    pub fn focus_text(&mut self, k: u8) { if let Dialog::Subscribe(s) = &mut self.d { s.focus = k; } }
+    pub fn focus_text(&mut self, k: u8) {
+        self.drop = None;
+        if let Dialog::Subscribe(s) = &mut self.d { s.focus = k; }
+    }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         let h = self.hit(x, y);
@@ -266,16 +269,19 @@ impl Dlg {
             };
             self.drop = Some(Drop::new(kind.clone(), *anchor, items, selected));
         }
-        let d = self.drop.as_mut().unwrap();
-        let out = d.event(cx, keyed, event);
+        let Some((kind, out)) = Drop::route(&mut self.drop, cx, keyed, event) else { return false };
+        if out == InputOutcome::Focus {
+            self.pressed = None;
+            if let Dialog::Subscribe(s) = &mut self.d { s.focus = 2; }
+        }
         if let InputOutcome::Chosen(i) = out {
-            match (&mut self.d, &d.kind) {
+            match (&mut self.d, kind) {
                 (Dialog::Import(d), DHit::Target) => d.target = i,
                 (Dialog::Subscribe(s), DHit::Interval) => s.interval = i,
                 _ => {}
             }
         }
-        out.taken() || (keyed && matches!(event, Event::Text(_) | Event::Preedit(_)))
+        out.taken()
     }
 
     fn submit(&mut self) -> DAct {

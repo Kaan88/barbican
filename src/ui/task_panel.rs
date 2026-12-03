@@ -322,11 +322,10 @@ impl TaskPanel {
             };
             self.drop = Some(Drop::new(kind, anchor, items, selected));
         }
-        let d = self.drop.as_mut()?;
-        let kind = d.kind;
-        let out = d.event(cx, keyed, event);
+        let (kind, out) = Drop::route(&mut self.drop, cx, keyed, event)?;
         match out {
             InputOutcome::Focus => {
+                self.pressed = None;
                 self.commit_step_text();
                 self.focus = PFoc::None;
                 Some(self.flush_idle())
@@ -338,7 +337,7 @@ impl TaskPanel {
                 }
                 Some(self.flush_idle())
             }
-            _ if out.taken() || (keyed && matches!(event, Event::Text(_) | Event::Preedit(_))) => Some(TAct::Redraw),
+            _ if out.taken() => Some(TAct::Redraw),
             _ => None,
         }
     }

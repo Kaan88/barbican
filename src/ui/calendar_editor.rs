@@ -86,21 +86,21 @@ pub enum EdAct {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Foc { Title, StartDate, StartTime, EndDate, EndTime, Location, Guests, Notes }
+enum Foc { None, Title, StartDate, StartTime, EndDate, EndTime, Location, Guests, Notes }
 
 #[derive(Clone, Debug, PartialEq)]
 enum EHit {
     Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, Location, Guests, Notes, Send,
     Delete, FreeBusy, Cancel, Save, Backdrop, Sugg(usize),
     // the custom repeat dialog
-    CN, CUnit, CDay(usize), CMonth, CEnds, CUntil, CCount, CCancel, CDone,
+    CustBackdrop, CustCard, CN, CUnit, CDay(usize), CMonth, CEnds, CUntil, CCount, CCancel, CDone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DropKind { Calendar, Repeat, Reminder(Option<usize>), FreeBusy, CUnit, CMonth, CEnds }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CFoc { N, Count, Until }
+enum CFoc { None, N, Count, Until }
 
 /// The custom repeat dialog's fields (what `Rule` holds, as the person sets it).
 struct Cust {
@@ -548,6 +548,7 @@ impl Editor {
     // ---------------- the custom repeat dialog ----------------
 
     fn open_cust(&mut self) {
+        self.focus = Foc::None;
         let start = self.start_dt();
         self.cust = Some(Box::new(Cust::new(self.custom.as_ref(), start)));
         self.drop = None;
@@ -612,8 +613,14 @@ impl Editor {
             KeyName::Enter => { if c.focus == CFoc::Until { c.until.key(name, mods, ur, area, date_of(today), &labels); } else { self.close_cust(true); } return Act::Redraw; }
             KeyName::Tab => {
                 let order: Vec<CFoc> = [Some(CFoc::N), (c.ends == 2).then_some(CFoc::Count), (c.ends == 1).then_some(CFoc::Until)].into_iter().flatten().collect();
-                let at = order.iter().position(|f| *f == c.focus).unwrap_or(0);
-                c.focus = order[if mods.shift { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
+                let at = order.iter().position(|f| *f == c.focus);
+                let next = match (at, mods.shift) {
+                    (Some(i), true) => (i + order.len() - 1) % order.len(),
+                    (Some(i), false) => (i + 1) % order.len(),
+                    (None, true) => order.len() - 1,
+                    (None, false) => 0,
+                };
+                c.focus = order[next];
                 return Act::Redraw;
             }
             _ => {}
@@ -623,6 +630,7 @@ impl Editor {
             CFoc::N => { if digits { let _ = c.n.key_pass(name, mods, typed); } }
             CFoc::Count => { if digits { let _ = c.count.key_pass(name, mods, typed); } }
             CFoc::Until => { c.until.key(name, mods, ur, area, date_of(today), &labels); }
+            CFoc::None => {}
         }
         Act::Redraw
     }
@@ -636,6 +644,8 @@ impl Editor {
         let body_h = 24.0 + 24.0 + rows as f32 * (ROW + GAP) + 8.0;
         let c0 = overlay::dialog_card(CUST_W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
         let card = Rect::new(c0.x + win.x, win.y + (win.h - c0.h) * 0.5, c0.w, c0.h);
+        self.hits.push((EHit::CustBackdrop, win));
+        self.hits.push((EHit::CustCard, card));
         let foot = crate::ui::elevation::dialog_card(p, pal, card);
         let x0 = card.x + overlay::DIALOG_PAD;
         let mut y = card.y + overlay::DIALOG_PAD;
@@ -883,6 +893,13 @@ impl Editor {
         Drop::new(kind, anchor, options, sel)
     }
 
+    fn dropdown_at(&self, x: f32, y: f32) -> Option<(DropKind, Rect)> {
+        let (hit, anchor) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
+        let kind = Self::drop_kind(hit)?;
+        let custom = matches!(kind, DropKind::CUnit | DropKind::CMonth | DropKind::CEnds);
+        (self.cust.is_some() == custom).then_some((kind, *anchor))
+    }
+
     pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> bool {
         if self.busy || self.start.is_open() || self.end.is_open() || self.cust.as_ref().is_some_and(|c| c.until.is_open()) {
             return false;
@@ -893,14 +910,16 @@ impl Editor {
         }
         if self.drop.is_none() {
             let Some((x, y)) = calendar_dropdown::press_point(event) else { return false };
-            let Some((hit, anchor)) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)) else { return false };
-            let Some(kind) = Self::drop_kind(hit) else { return false };
-            self.drop = Some(self.dropdown_for(kind, *anchor));
+            let Some((kind, anchor)) = self.dropdown_at(x, y) else { return false };
+            self.drop = Some(self.dropdown_for(kind, anchor));
             self.sug.clear();
         }
-        let d = self.drop.as_mut().unwrap();
-        let kind = d.kind;
-        let out = d.event(cx, keyed, event);
+        let Some((kind, out)) = Drop::route(&mut self.drop, cx, keyed, event) else { return false };
+        if out == InputOutcome::Focus {
+            self.pressed = None;
+            if let Some(cust) = self.cust.as_mut() { cust.focus = CFoc::None; }
+            else { self.focus = Foc::None; }
+        }
         if let InputOutcome::Chosen(i) = out {
             if kind == DropKind::Reminder(None) {
                 if let Some(preset) = i.checked_sub(1) { self.choose(kind, preset); }
@@ -909,7 +928,7 @@ impl Editor {
                 self.choose(kind, i);
             }
         }
-        out.taken() || (keyed && matches!(event, Event::Text(_) | Event::Preedit(_)))
+        out.taken()
     }
 
     fn choose(&mut self, kind: DropKind, i: usize) {
@@ -919,7 +938,7 @@ impl Editor {
             }
             DropKind::Repeat => { if i < 5 { self.repeat = i as i32; self.custom = None; } else { self.open_cust(); } }
             DropKind::CUnit => { if let Some(c) = self.cust.as_mut() { c.unit = i.min(3); if i == 1 && !c.days.iter().any(|d| *d) { c.days[c.start.weekday().num_days_from_monday() as usize] = true; } } }
-            DropKind::CEnds => { if let Some(c) = self.cust.as_mut() { c.ends = i.min(2); c.focus = match c.ends { 2 => CFoc::Count, 1 => CFoc::Until, _ => CFoc::N }; } }
+            DropKind::CEnds => { if let Some(c) = self.cust.as_mut() { c.ends = i.min(2); } }
             DropKind::CMonth => { if let Some(c) = self.cust.as_mut() { c.nth = i == 1; } }
             DropKind::FreeBusy => self.freebusy = i as i32,
             DropKind::Reminder(None) => {
@@ -975,6 +994,8 @@ impl Editor {
         if *name == KeyName::Enter && mods.ctrl { return self.finish(EdAct::Save); }
         if *name == KeyName::Tab { self.tab(mods.shift); return Act::Redraw; }
         match self.focus {
+            Foc::None if *name == KeyName::Enter => return self.finish(EdAct::Save),
+            Foc::None => {}
             Foc::StartDate => { let b = self.start.date(); let o = self.start.key(name, mods, self.start_r, self.area, td, &labels); if o == Outcome::Changed { self.after_start(b); } }
             // Enter, Space or Alt+Down open the time list (typing and the arrows as before)
             Foc::StartTime => { let before = self.start_dt(); let o = self.start.time_key_in(name, mods, self.start_r); if o == Outcome::Changed { self.after_start_time(before); } }
@@ -1011,8 +1032,14 @@ impl Editor {
     fn tab(&mut self, back: bool) {
         if self.focus == Foc::Guests && !self.guest_tf.text().trim().is_empty() { self.add_guest(); }
         let s = self.stops();
-        let at = s.iter().position(|f| *f == self.focus).unwrap_or(0);
-        self.focus = s[if back { (at + s.len() - 1) % s.len() } else { (at + 1) % s.len() }];
+        let at = s.iter().position(|f| *f == self.focus);
+        let next = match (at, back) {
+            (Some(i), true) => (i + s.len() - 1) % s.len(),
+            (Some(i), false) => (i + 1) % s.len(),
+            (None, true) => s.len() - 1,
+            (None, false) => 0,
+        };
+        self.focus = s[next];
         self.guest_tf.focus_text();
         self.refresh_suggestions();
     }
@@ -1268,7 +1295,7 @@ impl textin::Fields for Editor {
         // while it saves, nothing edits (a menu's Paste included)
         if self.busy { return None; }
         if let Some(c) = self.cust.as_ref() {
-            return match c.focus { CFoc::N => Some(TextKey::N), CFoc::Count => Some(TextKey::Count), CFoc::Until => None };
+            return match c.focus { CFoc::N => Some(TextKey::N), CFoc::Count => Some(TextKey::Count), CFoc::None | CFoc::Until => None };
         }
         match self.focus {
             Foc::Title => Some(TextKey::Title),
@@ -1356,6 +1383,49 @@ mod tests {
         let o = s.input.press(f.field_mut(), gfx, area, (x, y), mods, at);
         s.input.release(f.field_mut(), gfx, area, (x, y), at);
         (o, f.field().caret(), f.field().selected_text().to_string())
+    }
+
+    #[test]
+    fn the_custom_repeat_dialog_owns_the_card_and_backdrop() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        drawn(&mut e, &mut gfx);
+        let editor = e.hit_rect(&EHit::Cal);
+        assert_eq!(e.dropdown_at(editor.cx(), editor.cy()).map(|d| d.0), Some(DropKind::Calendar));
+        e.open_cust();
+        assert!(e.dropdown_at(editor.cx(), editor.cy()).is_none(), "one frame behind the new dialog");
+        drawn(&mut e, &mut gfx);
+        let unit = e.hit_rect(&EHit::CUnit);
+        let card = e.hit_rect(&EHit::CustCard);
+        let backdrop = e.hit_rect(&EHit::CustBackdrop);
+        assert!(backdrop.contains(editor.cx(), editor.cy()));
+        assert!(card.contains(unit.cx(), unit.cy()));
+        assert_eq!(e.dropdown_at(unit.cx(), unit.cy()).map(|d| d.0), Some(DropKind::CUnit));
+        assert!(e.dropdown_at(editor.cx(), editor.cy()).is_none());
+        assert!(e.dropdown_at(card.x + 3.0, card.y + 3.0).is_none());
+        e.press(editor.cx(), editor.cy(), 1);
+        e.release(editor.cx(), editor.cy());
+        assert!(e.custom_rule().is_some());
+        assert!(e.drop.is_none());
+    }
+
+    #[test]
+    fn enter_from_the_dropdowns_default_focus_uses_save_or_done() {
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        let today = e.today;
+        e.title.field_mut().set_text("Meeting");
+        e.focus = Foc::None;
+        e.key(&KeyName::Backspace, Mods::default(), None, today);
+        assert_eq!(e.title.text(), "Meeting");
+        e.key(&KeyName::Enter, Mods::default(), None, today);
+        assert!(matches!(e.take_act(), EdAct::Save));
+        e.open_cust();
+        let cust = e.cust.as_mut().unwrap();
+        cust.focus = CFoc::None;
+        cust.unit = 0;
+        e.key(&KeyName::Enter, Mods::default(), None, today);
+        assert!(e.custom_rule().is_none());
+        assert_eq!(e.repeat, 1);
     }
 
     #[test]

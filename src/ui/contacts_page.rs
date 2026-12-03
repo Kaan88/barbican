@@ -45,6 +45,7 @@ pub const MERGE: &str = "M3 3.5l5 5v5M13 3.5l-5 5";
 pub const GLOBE: &str = "M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM2 8h12M8 2c2 1.8 2.8 3.8 2.8 6S10 12.2 8 14c-2-1.8-2.8-3.8-2.8-6S6 3.8 8 2z";
 pub const CAKE: &str = "M3 13.5h10v-4H3zM3 9.5c1.3 0 1.3-1.2 2.6-1.2s1.3 1.2 2.7 1.2 1.3-1.2 2.6-1.2 1.3 1.2 2.1 1.2M8 8V5M8 2.8v.7";
 pub const PIN: &str = "M8 14s4.5-4 4.5-7.5a4.5 4.5 0 1 0-9 0C3.5 10 8 14 8 14zM6.5 6.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z";
+const COPY_SMALL: &str = "M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1zM3 10.5v-7a1 1 0 0 1 1-1h7";
 
 /// A name as the avatar letters (the first letters of the first two words).
 pub fn initials_of(name: &str) -> String {
@@ -1194,7 +1195,7 @@ impl Page {
                 let row = grid.row("", subject);
                 let grid = grid.with_lead_icon(row, icons::MAIL).with_note(row, when);
                 let layout = propgrid::measure(p, &pal, &grid, r.x + 14.0, ry + 9.0, r.w - 28.0);
-                propgrid::draw(p, &pal, &grid, &layout, false);
+                Self::draw_contact_grid(p, &pal, &grid, &layout, row, small, None, false);
             }
             y += h + 12.0;
         }
@@ -1209,6 +1210,33 @@ impl Page {
 
     /// A card's own height.
     fn card_h(d: &Detail, idx: &[usize]) -> f32 { CARD_HEAD + Self::line_hs(d, idx).iter().sum::<f32>() }
+
+    // PropGrid owns the value, link and placement. Contact labels and notes use the small
+    // text token, and the copy button uses the contact card's smaller muted glyph.
+    fn draw_contact_grid(
+        p: &mut Painter, pal: &Palette, grid: &PropGrid, layout: &propgrid::Layout, entry: usize,
+        small: f32, label: Option<&str>, copy_hovered: bool,
+    ) {
+        let Some(place) = layout.place(entry) else { return };
+        let parts = grid.parts(layout, entry);
+        let right = parts.note.or(parts.button).map_or(place.row.right(), |r| r.x);
+        let clip = p.clip(Rect::new(place.row.x, place.row.y - 6.0, (right - place.row.x).max(0.0), place.row.h + 12.0));
+        propgrid::draw(p, pal, grid, layout, false);
+        p.restore(clip);
+        if let Some(label) = label {
+            let r = place.label;
+            p.text(Face::Ui, small, r.x, r.cy(), label, pal.muted, r.w + 8.0);
+        }
+        if let Some(note) = parts.note {
+            let text = p.elide(Face::Ui, small, grid.note(entry), note.w);
+            let width = p.measure(Face::Ui, small, &text).min(note.w);
+            p.text(Face::Ui, small, note.right() - width, note.cy(), &text, pal.muted, note.w);
+        }
+        if let Some(button) = parts.button {
+            if copy_hovered { p.rbox(button.inset(1.0), 5.0, pal.hover); }
+            p.icon(COPY_SMALL, 12.0, button.cx(), button.cy(), pal.muted);
+        }
+    }
 
     /// One card; `r.h` is the height to fill (the grid row's), at least its own.
     fn draw_card(&mut self, p: &mut Painter, cols: &Colours, r: Rect, title: &str, idx: &[usize], d: &Detail, m: &Metrics) -> f32 {
@@ -1233,15 +1261,15 @@ impl Page {
             let clickable = matches!(l.act.as_str(), "mail" | "url");
             let mut grid = PropGrid::new().with_columns(lead_w, if icon.is_some() { 4.0 } else { 14.0 });
             if l.value.lines().count() <= 1 || clickable { grid = grid.with_overflow(propgrid::Overflow::Ellipsis); }
-            let label = if icon.is_some() { "" } else { &l.label };
-            let entry = if clickable { grid.link_row(label, &l.value) } else { grid.row(label, &l.value) };
+            let label = icon.is_none().then_some(l.label.as_str());
+            let entry = if clickable { grid.link_row("", &l.value) } else { grid.row("", &l.value) };
             if let Some(icon) = icon { grid.set_lead_icon(entry, Some(icon)); }
             if l.section == "DATES" { grid.set_note(entry, &l.label); }
-            if matches!(l.act.as_str(), "mail" | "tel") {
-                grid.set_button(entry, Some(IconButton::new(mdshared_ui::glyph::COPY, "Copy")));
-            }
+            let copy = matches!(l.act.as_str(), "mail" | "tel");
+            if copy { grid.set_button(entry, Some(IconButton::new(COPY_SMALL, "Copy"))); }
             let line_h = propgrid::line_height(p);
-            let layout = propgrid::measure(p, &palette, &grid, rr.x + 14.0, rr.y + 17.0 - line_h / 2.0, rr.w - 28.0);
+            let right_pad = if copy { 7.0 } else { 14.0 };
+            let layout = propgrid::measure(p, &palette, &grid, rr.x + 14.0, rr.y + 17.0 - line_h / 2.0, rr.w - 14.0 - right_pad);
             let parts = grid.parts(&layout, entry);
             if let Some(place) = layout.place(entry).filter(|_| clickable) {
                 self.hits.push((Hit::WriteLine(i), place.value));
@@ -1252,13 +1280,9 @@ impl Page {
             }
             if let Some(button) = parts.button {
                 self.hits.push((Hit::CopyLine(i), button));
-                if self.hover == Some(Hit::CopyLine(i)) { grid.hover(&layout, button.cx(), button.cy()); }
-                if self.pressed == Some(Hit::CopyLine(i)) {
-                    grid.press(&layout, &[], button.cx(), button.cy(), Mods::default(), 1);
-                }
             }
             let clip = p.clip(rr);
-            propgrid::draw(p, &palette, &grid, &layout, false);
+            Self::draw_contact_grid(p, &palette, &grid, &layout, entry, small, label, self.hover == Some(Hit::CopyLine(i)));
             p.restore(clip);
             y += hs[k];
         }
