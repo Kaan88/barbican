@@ -266,6 +266,36 @@ pub fn cancel_area<M: 'static>(cx: &mut Cx<'_, M>, ta: &mut mdshared_ui::textare
 mod tests {
     use super::*;
 
+    /// Every one-line field the app makes undoes and redoes (Ctrl+Z, Ctrl+Y): a `FramedField::new()`
+    /// or `TextField::new()` in the sources turns undo on in the same statement (`with_undo()`,
+    /// `set_undo(true)`, within its next two lines), unless the line says `// no undo:` with why.
+    /// Secret fields record nothing anyway (the toolkit's rule), so they need no exception.
+    #[test]
+    fn every_one_line_field_has_undo() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() { walk(&p, out); } else if p.extension().is_some_and(|x| x == "rs") { out.push(p); }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut missing = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                let code = l.split("//").next().unwrap_or("");
+                if !(code.contains("FramedField::new()") || code.contains("TextField::new()")) || l.contains("// no undo:") { continue; }
+                let near = lines[i..(i + 3).min(lines.len())].join(" ");
+                if !(near.contains("with_undo()") || near.contains("set_undo(true)")) {
+                    missing.push(format!("{}:{}", f.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap_or(&f).display(), i + 1));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "one-line fields without undo: {missing:?}");
+    }
+
     #[test]
     fn a_timer_name_made_at_run_time_is_kept_once() {
         let a = timer_name("mdmail.field.test.1");

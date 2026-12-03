@@ -10,7 +10,7 @@ use crate::jmap::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 
 const CAP: &str = "urn:ietf:params:jmap:filenode";
 
@@ -157,7 +157,7 @@ pub fn plan_zip(nodes: &[Value], keys: &[String]) -> ZipPlan {
         let Some(blob) = n["blobId"].as_str().filter(|b| !b.is_empty()) else { return };
         let size = n["size"].as_u64().unwrap_or(0);
         plan.files.push(ZipFile { path, acc: acc_of(n), blob: blob.into(), name: n["name"].as_str().unwrap_or("file").into(), mime: mime(n), size, modified: n["modified"].as_str().map(String::from) });
-        plan.total_bytes += size;
+        plan.total_bytes = plan.total_bytes.saturating_add(size);
     }
     let by_key: HashMap<&str, &Value> = nodes.iter().filter_map(|n| n["_key"].as_str().map(|k| (k, n))).collect();
     for k in keys {
@@ -186,6 +186,27 @@ fn local_time(iso: Option<&str>) -> chrono::NaiveDateTime {
         .unwrap_or_else(|| chrono::Local::now().naive_local())
 }
 
+struct ProgressWriter<'a> {
+    inner: &'a mut dyn std::io::Write,
+    bytes: u64,
+    total: u64,
+    path: &'a str,
+    notify: &'a mut dyn FnMut(f32, &str),
+}
+
+impl std::io::Write for ProgressWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(data)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        if self.total > 0 {
+            (self.notify)((self.bytes as f32 / self.total as f32).min(0.99), self.path);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
+
 /// Write the plan's zip into `out`: empty folders first, then each file as `fetch` streams it
 /// (Bulwark buildZip, files-zip.ts:86-115). `progress(fraction, current path)`.
 pub fn write_zip<W: std::io::Write>(plan: &ZipPlan, out: W, cancel: &AtomicBool,
@@ -197,8 +218,12 @@ pub fn write_zip<W: std::io::Write>(plan: &ZipPlan, out: W, cancel: &AtomicBool,
     for f in &plan.files {
         if cancel.load(Ordering::Relaxed) { return Err(crate::zip::CANCELLED.into()); }
         progress(if plan.total_bytes > 0 { done as f32 / plan.total_bytes as f32 } else { 0.0 }, &f.path);
-        z.add_file(&f.path, local_time(f.modified.as_deref()), Some(cancel), &mut |w| fetch(f, w).map(|_| ()))?;
-        done += f.size;
+        z.add_file(&f.path, local_time(f.modified.as_deref()), Some(cancel), &mut |w| {
+            let mut stream = ProgressWriter { inner: w, bytes: done, total: plan.total_bytes, path: &f.path, notify: progress };
+            fetch(f, &mut stream)?;
+            done = stream.bytes;
+            Ok(())
+        })?;
     }
     if cancel.load(Ordering::Relaxed) { return Err(crate::zip::CANCELLED.into()); }
     progress(1.0, "");
@@ -298,6 +323,20 @@ pub fn replace_args(acc: &str, id: &str, blob: &str) -> Value {
     json!({"accountId": acc, "update": { id: {"blobId": blob, "modified": null} }})
 }
 
+fn replace_reviewed_blob(c: &Client, acc: &str, id: &str, blob: &str, reviewed: &Value) -> Result<(), String> {
+    let r = c.call(json!([["FileNode/get", {"accountId": acc, "ids": [id],
+        "properties": ["id", "name", "parentId", "blobId", "modified"]}, "check"]]))?;
+    if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+    let current = &r[0][1]["list"][0];
+    if ["id", "name", "parentId", "blobId", "modified"].iter().any(|p| current[*p] != reviewed[*p]) {
+        return Err("The existing file changed. Review it again before replacing it.".into());
+    }
+    let state = r[0][1]["state"].as_str().ok_or("The server did not return the current file state.")?;
+    let mut args = replace_args(acc, id, blob);
+    args["ifInState"] = json!(state);
+    crate::files::node_set(c, acc, args)
+}
+
 pub fn replace_blob(c: &Client, acc: &str, id: &str, blob: &str) -> Result<(), String> {
     let r = c.call(json!([["FileNode/set", replace_args(acc, id, blob), "r"]]))?;
     if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
@@ -361,6 +400,7 @@ pub struct UploadTarget {
     pub parent: Option<String>,
     pub existing: Vec<(String, bool, String)>,
     pub taken: HashSet<String>,
+    replacement_versions: HashMap<String, Value>,
     /// What is in the account already, for a folder merged into another (Replace).
     pub ix: ChildIndex,
 }
@@ -373,7 +413,9 @@ pub fn upload_target(job: &Job, cwd: &str, choices: &HashMap<String, Choice>) ->
         Job::Folder(root) if choices.get(&file_name(root, "Folder")) == Some(&Choice::Replace) => crate::files::with_nodes(|n| child_index(n, &acc)),
         _ => ChildIndex::new(),
     };
-    Ok(UploadTarget { draft: crate::files::draft18(), acc, parent, existing: existing_entries(&kids), taken: taken_names(&kids), ix })
+    let replacement_versions = kids.iter().filter(|n| !is_dir(n) && n["name"].as_str().is_some_and(|name| choices.get(name) == Some(&Choice::Replace)))
+        .map(|n| (raw_id(n), n.clone())).collect();
+    Ok(UploadTarget { draft: crate::files::draft18(), acc, parent, existing: existing_entries(&kids), taken: taken_names(&kids), replacement_versions, ix })
 }
 
 /// Nothing is uploaded or created in the Trash view (Bulwark).
@@ -402,10 +444,15 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
         match job {
             Job::Files(files) => {
                 let names: Vec<String> = files.iter().map(|f| file_name(f, "file")).collect();
+                let mut replaced = HashSet::new();
                 for ((f, name), step) in files.iter().zip(&names).zip(plan_file_uploads(&names, existing, taken, choices)) {
                     let r = match step {
                         Step::Skip => { skipped += 1; continue; }
-                        Step::Replace(id) => put(f, name).and_then(|blob| replace_blob(c, acc, &id, &blob)),
+                        Step::Replace(id) if replaced.insert(id.clone()) => put(f, name).and_then(|blob| {
+                            let reviewed = t.replacement_versions.get(&id).ok_or("The existing file must be reviewed before replacing it.")?;
+                            replace_reviewed_blob(c, acc, &id, &blob, reviewed)
+                        }),
+                        Step::Replace(_) => { skipped += 1; continue; }
                         Step::Create(new) => put(f, name).and_then(|blob| crate::files::create_in(c, draft, acc, parent.as_deref(), &new, Some((&blob, crate::compose::mime_for(name)))).map(|_| ())),
                     };
                     match r { Ok(()) => done += 1, Err(e) => failed.push(format!("{name}: {e}")) }
@@ -455,8 +502,13 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
 /// A part file beside `target` that is not there yet: "<target>.part", then "<target>.1.part"…
 /// An existing file of that name is never truncated or removed.
 pub fn create_part(target: &std::path::Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    create_named_part(target, "")
+}
+
+fn create_named_part(target: &std::path::Path, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     for i in 0..1000 {
         let mut p = target.as_os_str().to_owned();
+        p.push(suffix);
         if i == 0 { p.push(".part"); } else { p.push(format!(".{i}.part")); }
         let p = PathBuf::from(p);
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
@@ -472,51 +524,84 @@ pub fn create_part(target: &std::path::Path) -> std::io::Result<(PathBuf, std::f
 pub struct PartGuard { pub part: PathBuf, pub keep: bool }
 impl Drop for PartGuard { fn drop(&mut self) { if !self.keep { let _ = std::fs::remove_file(&self.part); } } }
 
+/// The Files window and worker share the exact part path created by this job. There is no scan
+/// of the download directory. The lock orders an exit against creating or publishing the part.
+#[derive(Default)]
+pub struct ZipJob {
+    cancel: AtomicBool,
+    part: Mutex<Option<PathBuf>>,
+}
+
+impl ZipJob {
+    pub fn cancel(&self) { self.cancel.store(true, Ordering::Relaxed); }
+    pub fn cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
+
+    pub fn abandon(&self) {
+        self.cancel();
+        self.remove_part();
+    }
+
+    fn remove_part(&self) {
+        let mut part = self.part.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(path) = part.as_ref() {
+            // The worker's File is opened with delete sharing on Windows. If removal fails
+            // while it is open, the worker's guard tries again after closing it.
+            match std::fs::remove_file(path) {
+                Ok(()) => *part = None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => *part = None,
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+struct ZipPart<'a>(&'a ZipJob);
+impl Drop for ZipPart<'_> { fn drop(&mut self) { self.0.remove_part(); } }
+
 /// Write the plan's zip to `target`: into a part file beside it first, moved over it only once
 /// complete, so a cancel or a failure never leaves half a zip nor destroys a file the user
 /// chose to replace.
-pub fn save_zip(plan: &ZipPlan, target: &std::path::Path, cancel: &AtomicBool,
+pub fn save_zip(plan: &ZipPlan, target: &std::path::Path, job: &ZipJob,
     fetch: &mut dyn FnMut(&ZipFile, &mut dyn std::io::Write) -> Result<u64, String>,
     progress: &mut dyn FnMut(f32, &str)) -> Result<(), String> {
-    let (part, file) = create_part(target).map_err(|e| format!("Could not create the file: {e}"))?;
-    let mut guard = PartGuard { part, keep: false };
-    let out = write_zip(plan, std::io::BufWriter::with_capacity(1 << 20, file), cancel, fetch, progress)?;
+    let file = {
+        let mut registered = job.part.lock().unwrap_or_else(|e| e.into_inner());
+        if job.cancelled() { return Err(crate::zip::CANCELLED.into()); }
+        let (part, file) = create_named_part(target, ".mdmail-zip").map_err(|e| format!("Could not create the file: {e}"))?;
+        *registered = Some(part);
+        file
+    };
+    let _guard = ZipPart(job);
+    let out = write_zip(plan, std::io::BufWriter::with_capacity(1 << 20, file), &job.cancel, fetch, progress)?;
     let file = out.into_inner().map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
-    std::fs::rename(&guard.part, target).map_err(|e| format!("Could not write the file: {e}"))?;
-    guard.keep = true;
+    let mut registered = job.part.lock().unwrap_or_else(|e| e.into_inner());
+    if job.cancelled() { return Err(crate::zip::CANCELLED.into()); }
+    let part = registered.as_ref().ok_or(crate::zip::CANCELLED)?;
+    std::fs::rename(part, target).map_err(|e| format!("Could not write the file: {e}"))?;
+    *registered = None;
     Ok(())
 }
 
 /// Download a plan as one zip at `target`, streamed from the server as it is written (Bulwark
 /// downloadZip); blocking. The message to show, and whether it is an error.
-pub fn download_zip(c: &Client, plan: &ZipPlan, target: &std::path::Path, zip_name: &str, cancel: &AtomicBool, progress: &mut dyn FnMut(f32, &str)) -> (String, bool) {
+pub fn download_zip(c: &Client, plan: &ZipPlan, target: &std::path::Path, zip_name: &str, job: &ZipJob, progress: &mut dyn FnMut(f32, &str)) -> (String, bool) {
     let mut fetch = |f: &ZipFile, out: &mut dyn std::io::Write| c.download_to(&f.acc, &f.blob, &f.name, &f.mime, out);
-    match save_zip(plan, target, cancel, &mut fetch, progress) {
+    match save_zip(plan, target, job, &mut fetch, progress) {
         Ok(()) => (format!("Saved {zip_name}"), false),
-        Err(_) if cancel.load(Ordering::SeqCst) => ("Download cancelled".into(), false),
+        Err(_) if job.cancelled() => ("Download cancelled".into(), false),
         Err(e) => (format!("Couldn't download {zip_name}: {e}"), true),
     }
 }
 
-/// "Download as zip" for nodes, or for everything in the folder on screen (`keys` empty): the
-/// plan and the zip's name, or why there is nothing to download.
-pub fn zip_of(keys: &[String]) -> Result<(ZipPlan, String), String> {
-    let (keys, names, folder) = if keys.is_empty() {
-        let kids = crate::files::children(&crate::files::cwd());
-        let folder = crate::files::crumbs().last().map(|c| c.1.clone()).unwrap_or_default();
-        (kids.iter().map(key).collect::<Vec<_>>(), kids.iter().map(|n| n["name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>(), folder)
-    } else {
-        let names = crate::files::with_nodes(|nodes| {
-            let want: HashSet<&str> = keys.iter().map(String::as_str).collect();
-            nodes.iter().filter(|n| n["_key"].as_str().is_some_and(|k| want.contains(k))).map(|n| n["name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()
-        });
-        (keys.to_vec(), names, String::new())
-    };
+/// The selection's ZIP plan and filename, with the current folder name for a multi-selection.
+pub fn zip_of(keys: &[String], folder: &str) -> Result<(ZipPlan, String), String> {
+    let names: Vec<_> = keys.iter().filter_map(|id| crate::files::node(id))
+        .filter_map(|node| node["name"].as_str().map(str::to_owned)).collect();
     if names.is_empty() { return Err("There is nothing to download.".into()); }
-    let name = zip_name(&names, &folder);
-    let plan = crate::files::with_nodes(|n| plan_zip(n, &keys));
+    let name = zip_name(&names, folder);
+    let plan = crate::files::with_nodes(|n| plan_zip(n, keys));
     if let Some(p) = plan_problem(&plan) { return Err(format!("Couldn't download {name}: {p}")); }
     Ok((plan, name))
 }
@@ -782,25 +867,40 @@ mod tests {
         let dir = scratch("save");
         let target = dir.join("Docs.zip");
         // someone else's file where the part file would go: kept as it is
-        std::fs::write(dir.join("Docs.zip.part"), b"not ours").unwrap();
+        let foreign = dir.join("Docs.zip.mdmail-zip.part");
+        std::fs::write(&foreign, b"not ours").unwrap();
         let nodes = vec![n("a", None, "a.txt", false, 3)];
         let plan = plan_zip(&nodes, &["a".into()]);
         let data: HashMap<String, Vec<u8>> = [("b-a".to_string(), b"abc".to_vec())].into();
-        save_zip(&plan, &target, &AtomicBool::new(false), &mut chunked(&data), &mut |_, _| {}).unwrap();
+        save_zip(&plan, &target, &ZipJob::default(), &mut chunked(&data), &mut |_, _| {}).unwrap();
         let files = unzipped(&std::fs::read(&target).unwrap());
         assert_eq!(files[0].1, b"abc");
-        assert_eq!(std::fs::read(dir.join("Docs.zip.part")).unwrap(), b"not ours");
-        assert!(!dir.join("Docs.zip.1.part").exists(), "our part file became the zip");
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
+        let owned = dir.join("Docs.zip.mdmail-zip.1.part");
+        assert!(!owned.exists(), "our part file became the zip");
         // a failure half way: the old zip stays, no part file of ours is left
         let mut failing = |_: &ZipFile, w: &mut dyn std::io::Write| { w.write_all(b"partial").map_err(|e| e.to_string())?; Err("Download failed (500)".to_string()) };
-        let r = save_zip(&plan, &target, &AtomicBool::new(false), &mut failing, &mut |_, _| {});
+        let r = save_zip(&plan, &target, &ZipJob::default(), &mut failing, &mut |_, _| {});
         assert_eq!(r.err().as_deref(), Some("Download failed (500)"));
         assert_eq!(unzipped(&std::fs::read(&target).unwrap())[0].1, b"abc");
-        assert!(!dir.join("Docs.zip.1.part").exists());
+        assert!(!owned.exists());
         // a cancel before it starts leaves nothing either
-        let r = save_zip(&plan, &dir.join("New.zip"), &AtomicBool::new(true), &mut chunked(&data), &mut |_, _| {});
+        let job = ZipJob::default();
+        job.cancel();
+        let r = save_zip(&plan, &dir.join("New.zip"), &job, &mut chunked(&data), &mut |_, _| {});
         assert!(r.is_err());
-        assert!(!dir.join("New.zip").exists() && !dir.join("New.zip.part").exists());
+        assert!(!dir.join("New.zip").exists() && !dir.join("New.zip.mdmail-zip.part").exists());
+        let job = ZipJob::default();
+        let mut exiting = |_: &ZipFile, w: &mut dyn std::io::Write| {
+            assert!(owned.exists());
+            job.abandon();
+            w.write_all(b"abc").map_err(|e| e.to_string())?;
+            Ok(3)
+        };
+        assert!(save_zip(&plan, &target, &job, &mut exiting, &mut |_, _| {}).is_err());
+        assert!(!owned.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
+        assert_eq!(unzipped(&std::fs::read(&target).unwrap())[0].1, b"abc");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

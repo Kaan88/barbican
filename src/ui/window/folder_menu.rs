@@ -56,11 +56,12 @@ pub enum FCmd {
 pub enum Ask {
     Empty(String), Delete(String), TagDelete(String),
     Contact(String), Group(String),
-    File(String),
+    Files(Vec<(String, bool)>),
     Draft(u64),
     Recovered(Vec<String>),
-    SettingsDelete { key: String, title: String, body: &'static str, epoch: u64 },
+    SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
     SettingsReset,
+    OpenLink(String),
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
     Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<String> },
@@ -522,9 +523,19 @@ impl Shell {
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
             }
             Ask::Group(id) => (format!("Delete group “{}”?", crate::contacts::group_name(id)), "The contacts in the group are kept.".into(), "Delete"),
-            Ask::File(id) => {
-                let name = crate::files::node(id).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_default();
-                (format!("Move “{name}” to Trash?"), "You can restore it from Trash.".into(), "Move to Trash")
+            Ask::Files(items) => {
+                let permanent = items.iter().filter(|(_, permanent)| *permanent).count();
+                let what = if items.len() == 1 {
+                    let name = crate::files::node(&items[0].0).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_default();
+                    format!("“{name}”")
+                } else { format!("{} items", items.len()) };
+                if permanent == 0 {
+                    (format!("Move {what} to Trash?"), "You can restore these items from Trash.".into(), "Move to Trash")
+                } else if permanent == items.len() {
+                    (format!("Delete {what} for good?"), "This cannot be undone.".into(), "Delete for good")
+                } else {
+                    (format!("Delete {what}?"), format!("{permanent} will be deleted for good. The rest will move to Trash."), "Delete")
+                }
             }
             Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
             Ask::Recovered(ids) => (
@@ -534,6 +545,14 @@ impl Shell {
             Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
+            Ask::OpenLink(url) => {
+                let body = if let Some(mail) = crate::mailto::parse(url) {
+                    mail.to.first().map_or_else(|| "Open a new draft in the current account.".into(), |to| format!("Open a new draft addressed to {to}."))
+                } else if let Some(file) = crate::protocol_links::calendar_file(url) {
+                    format!("Review events in {} before importing.", file.file_name().unwrap_or_default().to_string_lossy())
+                } else { "Review a calendar subscription in the current account.".into() };
+                ("Open this link?".into(), body, "Open")
+            }
             Ask::FolderRole { label, .. } => ("Change folder role?".into(), label.clone(), "Change role"),
             Ask::AfterFolderExport { ids, action, .. } => (
                 if *action == "archive" { format!("Archive {} exported messages?", ids.len()) }
@@ -607,11 +626,12 @@ impl Shell {
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
             Ask::Group(id) => self.contacts_delete_group(cx, id),
-            Ask::File(id) => self.files_delete(cx, &id, false),
+            Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
-            Ask::SettingsDelete { key, epoch, .. } => self.settings_delete(cx, &key, epoch),
+            Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
             Ask::SettingsReset => self.settings_reset(cx),
+            Ask::OpenLink(url) => self.open_protocol(cx, &url),
             Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
             Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),
             Ask::Phish { ids, address, .. } => self.report_phishing(cx, ids, &address),

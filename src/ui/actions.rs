@@ -33,6 +33,14 @@ pub enum Do {
 pub enum Kind { Reply, ReplyAll, Forward }
 
 impl Kind {
+    pub fn primary_reply() -> Kind {
+        if crate::settings::str_pref("defaultReplyMode", "reply") == "replyAll" { Kind::ReplyAll } else { Kind::Reply }
+    }
+
+    pub fn alternate_reply() -> Kind {
+        if Self::primary_reply() == Kind::Reply { Kind::ReplyAll } else { Kind::Reply }
+    }
+
     pub fn compose(self) -> ComposeKind {
         match self { Kind::Reply => ComposeKind::Reply, Kind::ReplyAll => ComposeKind::ReplyAll, Kind::Forward => ComposeKind::Forward }
     }
