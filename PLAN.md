@@ -133,6 +133,16 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   - `test result: ok. 1268 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 15.32s`
   - `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.75s`
 
+## v32-ai — M7 folder and compose tools
+
+- Folder actions resolve and pin the account and mailbox before approval. Deleting a folder
+  always asks, includes the approved subfolders and protects system folders.
+- The composer tools share mdmail's quote, recipient and attachment preparation. Send approval
+  shows the resolved sender, To, Cc, Bcc (including identity Bcc) and text. Save writes only a
+  draft. Send creates the draft and submits it together, then marks the original when applicable.
+- Fake JMAP covers folder writes, read marking, default reply recipients, identity selection,
+  draft and submission payloads, and refusal to write when the user skips or actions are off.
+
 ## Slint removal
 
 Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable

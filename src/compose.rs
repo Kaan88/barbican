@@ -399,7 +399,7 @@ fn catch_all_identity(emails: &[String], received: &[String]) -> Option<(usize, 
 /// on forwards) a catch-all address on a user's domain (replyIdentityMatch "domain"), which
 /// also rewrites From to that address; then Delivered-To; else None (the default identity).
 /// The second value is the From override as (name, email).
-fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, match_mode: &str) -> Option<(usize, Option<(String, String)>)> {
+pub(crate) fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, match_mode: &str) -> Option<(usize, Option<(String, String)>)> {
     let emails: Vec<String> = ids.iter().map(|i| i["email"].as_str().unwrap_or("").trim().to_lowercase()).collect();
     if let Some((name, email)) = &r.draft_from {
         // a draft keeps its sender: the identity with that name and address (two identities may

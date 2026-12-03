@@ -1967,7 +1967,7 @@ pub fn set_error(err: &Value) -> String {
     }
 }
 
-fn created_id(resp: &Value, key: &str) -> R<String> {
+pub(crate) fn created_id(resp: &Value, key: &str) -> R<String> {
     if let Some(id) = resp["created"][key]["id"].as_str() { return Ok(id.to_string()); }
     match resp["notCreated"].get(key) {
         Some(err) => Err(set_error(err)),

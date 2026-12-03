@@ -14,9 +14,13 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod mail;
+mod folders;
+mod writing;
 
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(test)]
+mod m7_tests;
 
 /// `Stopped by the user.`: what a call left after Stop got back (2.0).
 pub const STOPPED: &str = "Stopped by the user.";
@@ -474,7 +478,12 @@ pub fn obj(properties: Value, required: &[&str]) -> Value {
 /// The tools in the order the model gets them: 5.4's reading tools, then 5.5's.
 pub fn all() -> &'static [Tool] {
     static R: std::sync::OnceLock<Vec<Tool>> = std::sync::OnceLock::new();
-    R.get_or_init(mail::tools)
+    R.get_or_init(|| {
+        let mut tools = mail::tools();
+        tools.extend(folders::tools());
+        tools.extend(writing::tools());
+        tools
+    })
 }
 
 pub fn find(name: &str) -> Option<&'static Tool> {
@@ -510,6 +519,9 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
         return Ok(Outcome::error(cap(&format!("Unknown tool {}.", call.name), MAX_RESULT)));
     };
     let args = if call.args.is_null() { Value::Object(Map::new()) } else { call.args.clone() };
+    if !args.is_object() {
+        return Ok(Outcome::error(INVALID_JSON));
+    }
     run_registered(tool, args, ctx)
 }
 
@@ -737,7 +749,7 @@ mod tests {
 
     #[test]
     fn the_registry_has_the_m6_tools_and_their_risks() {
-        let names: Vec<&str> = all().iter().map(|t| t.name).collect();
+        let names: Vec<&str> = mail::tools().iter().map(|t| t.name).collect();
         assert_eq!(
             names,
             [
