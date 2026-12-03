@@ -201,8 +201,21 @@ impl WinMenu {
     /// Every open level in `look` (the window's menu look and shadow), in high contrast or not,
     /// placed inside `area` and drawn.
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, look: Look, high_contrast: bool) {
+        self.place(p, area, look, high_contrast);
         match self {
-            WinMenu::Flat(m) => { m.set_look(look); m.draw_in(p, pal, area); }
+            WinMenu::Flat(m) => m.draw_in(p, pal, area),
+            WinMenu::Tree(c, _) => c.draw_in(p, pal, area),
+        }
+    }
+
+    /// Every open level in `look`, placed inside `area` as [`Self::draw`] places it, without
+    /// drawing: [`Self::bounds`] is then where the menu is drawn. The window's motion reads the
+    /// bounds before the frame draws (the fade-in of a menu that just opened is of its own
+    /// rectangle; unplaced, it was an empty one at the window's corner and the menu came in at
+    /// once, v32-flicker).
+    pub fn place(&mut self, p: &mut Painter, area: Rect, look: Look, high_contrast: bool) {
+        match self {
+            WinMenu::Flat(m) => { m.set_look(look); m.place_in(p, area); }
             WinMenu::Tree(c, refit) => {
                 if let Some(r) = refit.take() {
                     c.place_in(p, area);
@@ -222,7 +235,7 @@ impl WinMenu {
                 for k in 0..c.depth() {
                     if let Some(m) = c.menu_mut(k) { m.set_look(look); m.set_high_contrast(high_contrast); }
                 }
-                c.draw_in(p, pal, area);
+                c.place_in(p, area);
             }
         }
     }

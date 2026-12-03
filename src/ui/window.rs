@@ -2385,6 +2385,8 @@ impl Shell {
         let (cmd, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
         let rest = rest.trim();
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
+        if super::framerec::recording() { super::framerec::event(&format!("cmd {}", line.trim())); }
+        if cmd == "rec" { return Some(super::framerec::command(rest)); }
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
         if cmd == "files" { return Some(self.files_command(cx, rest)); }
@@ -2987,7 +2989,8 @@ impl Shell {
             self.draw_folder_drop(p, &row.id, b, row.depth);
             if lit > 0.0 {
                 mdshared_ui::dnd::draw_lit(p, &pal, b, lit);
-                p.rbox_a(Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0));
+                // its accent mark fades over the frosted pane without a step at the end (`fx::fade_fill`)
+                super::fx::fade_fill(p, Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0), |_| {});
             }
             let x = b.x + row.depth as f32 * m.indent;
             // the top-level system folders (Inbox, Starred, Drafts...) have no chevron gutter, as
@@ -3411,6 +3414,7 @@ impl App for Shell {
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
+        if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
         // a key, typed text or a press: the caret is solid from here and blinks again later
@@ -3826,6 +3830,8 @@ impl App for Shell {
         super::caret::begin(cx.now(), half, typing, Rect::new(0.0, 0.0, w, h));
         let f = self.frame(cx);
         let pal = self.col.pal;
+        // an open menu stands where this frame draws it before the motion reads its bounds
+        if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
         // what changed since the last frame is saved to blend from, before this one draws
         self.motion_begin(cx, p, &f);
         self.settings_motion_begin(cx, p, &f);
@@ -3929,7 +3935,11 @@ impl App for Shell {
         }
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
-        self.files_place_preview(cx);
+        self.files_place_preview(cx, p.bmp);
+        // the frame recorder (`rec start`, automation only): the bitmap as this call leaves it
+        if super::framerec::recording() {
+            super::framerec::frame(cx.now(), [damage.x, damage.y, damage.w, damage.h], p.bmp.width, p.bmp.height, &p.bmp.pixels);
+        }
     }
 }
 

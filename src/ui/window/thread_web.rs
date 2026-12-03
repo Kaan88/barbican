@@ -1079,11 +1079,22 @@ impl Shell {
         if now_covered && !was_covered {
             for w in &self.rx.cards.webs {
                 if w.place != Some(Place::Shown) { continue; }
-                if let (Some(img), Some(b)) = (w.web.capture(cx), w.owner.as_ref().and_then(|o| self.reader.cards.get_mut(o))) { b.still = Some(img); }
+                if let (Some(img), Some(b)) = (w.web.capture(cx), w.owner.as_ref().and_then(|o| self.reader.cards.get_mut(o))) {
+                    // the window's own pixels under the page, before the host parks it (`MailWeb::prime`)
+                    w.web.prime(&img);
+                    b.still = Some(img);
+                }
             }
             self.reader.card_stills = true;
         }
         if !now_covered && was_covered && self.rx.cards.shots.is_empty() { self.reader.card_stills = false; }
+    }
+
+    /// Whether a card page that was shown (live, not parked) in the last frame has its slot in `r`.
+    pub(super) fn live_card_page_meets(&self, r: Rect) -> bool {
+        self.rx.cards.webs.iter().filter(|w| w.place == Some(Place::Shown)).filter_map(|w| w.owner.as_ref())
+            .filter_map(|o| self.reader.card_slots.iter().find(|s| &s.id == o))
+            .any(|s| s.slot.x < r.right() && r.x < s.slot.right() && s.slot.y < r.bottom() && r.y < s.slot.bottom())
     }
 
     /// A screenshot while card pages are on screen: each is asked for its own picture first.

@@ -6,6 +6,10 @@ use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
 use mdshared_ui::controls::button;
 use mdshared_ui::gfx::Wrap;
 
+/// The background WebView2's PDF viewer draws around and before the pages (measured in
+/// tools/flicker's captures of WebView2 on Windows 11: #333333).
+const PDF_VIEWER_BG: [u8; 3] = [0x33, 0x33, 0x33];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control { Close, Previous, Next, Download, Details, Fit, ZoomIn, ZoomOut, Rotate, Image(usize) }
 
@@ -105,8 +109,10 @@ impl FilePreview {
                 self.text_draw_us = start.elapsed().as_micros();
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
-            Some(Shown::Pdf(_) | Shown::Doc { .. }) if self.use_web => {
-                p.fill(body, [255, 255, 255]);
+            Some(shown @ (Shown::Pdf(_) | Shown::Doc { .. })) if self.use_web => {
+                // until WebView2 draws: a PDF in its viewer's own grey, a page in white (a white
+                // placeholder before the viewer's grey and then the white page flashed, v32-flicker)
+                p.fill(body, if matches!(shown, Shown::Pdf(_)) { PDF_VIEWER_BG } else { [255, 255, 255] });
                 if let Some(still) = self.still.as_ref().or(self.covered_still.as_ref()) { p.image(still.as_raw(), still.width(), still.height(), body, 0.0, 1.0); }
             }
             Some(Shown::Doc { body: html, head, .. }) => {
@@ -380,18 +386,24 @@ impl Shell {
         if let Some(preview) = self.files.preview.as_mut() {
             if !covered { preview.covered_still = None; }
             else if self.files.preview_web_place == Place::Shown && !preview.start_web && preview.covered_still.is_none() {
-                preview.covered_still = self.files.preview_web.as_ref().and_then(|w| w.capture(cx))
-                    .and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)).map(Arc::new);
+                let web = self.files.preview_web.as_ref();
+                let shot = web.and_then(|w| w.capture(cx));
+                // the window's own pixels under the preview, before the host parks it (`MailWeb::prime`)
+                if let (Some(w), Some(i)) = (web, shot.as_ref()) { w.prime(i); }
+                preview.covered_still = shot.and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)).map(Arc::new);
             }
         }
     }
 
-    pub(in crate::ui::window) fn files_place_preview(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(in crate::ui::window) fn files_place_preview(&mut self, cx: &mut Cx<'_, Msg>, bmp: &mdshared_text::Bitmap) {
         let covered = self.files_preview_covered();
         if let Some(web) = &self.files.preview_web {
             let slot = self.files.preview.as_ref().map_or(Rect::default(), |p| p.slot);
             let use_web = self.files.preview.as_ref().is_some_and(|p| p.use_web);
             let place = webview::placement(slot, use_web, covered);
+            // coming on screen: this frame's pixels under it first (`MailWeb::prime_show`), or the
+            // Files list behind shows through the preview until WebView2 has drawn (v32-flicker)
+            if place == Place::Shown && self.files.preview_web_place != Place::Shown { web.prime_show(slot, cx.scale(), bmp); }
             if place != Place::Shown && self.files.preview_web_place == Place::Shown {
                 web.focus(false);
             }
