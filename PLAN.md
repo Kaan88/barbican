@@ -1696,3 +1696,18 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - Retests: see the report of round 4 (in-app: a popup over the focused search box keeps typed text, the Menu key and Ctrl+Z from it; a drag at fractional coordinates; the Tag submenu by Menu key, menu-pick and digit; held Menu key opens nothing; the event editor's time list picks 09:45 and moves the end; undo in the search box after the popup closes). Unit tests added: a caret move ends a typing step; a time list closes when its time changes or goes; the hidden password.
 - Merge origin/main 3239f22 (v31-reader): main's row "..." menu is a cascade like the other message menus; main's list_menu_key focus set kept.
 - Checks: cargo test 1971 + 1 passed; release build 0 warnings; privacy-check clean; mockshot mail-*, cal-*, settings-* (light and dark): 145/145 screens pass, no flakes.
+
+## v31-pin2: toolkit Q1–Q8 (2026-12-03)
+
+- Pin Cargo.toml and Cargo.lock from 0ac7189 to f43818dfb6c31b84beef3e31d90246824a0c1ca3.
+- Q1: task due dates use a 15-minute time list. The 24-hour time cell is 76 px, and the 12-hour cell is 96 px. The 12-hour row uses more space after the Due label so the date keeps its width. The stored time stays in 24-hour form.
+- Q2: the toolkit places the left rail and folded-strip shortcuts to the right of their controls, including edge handling.
+- Q3/Q8: shared FieldInput instances opt into Undo and Redo menu rows. Settings text rows and the palette enable their toolkit history. The Move filter uses a TextField and FieldInput, and the Tag flyout and message-menu Tag submenu use toolkit filters with undo. The Move confirmation and folder outline remain in the picker. The search edit menu sits above search suggestions.
+- Q4: the composer and notes use the toolkit's 1.15em, text-bottom caret. The composer's suggestion uses the caret's x coordinate and the toolkit line box's y coordinate. The composer caret comparison crops are pixel-identical in both themes.
+- Q5: contact property cards and Recent mail use PropGrid for links, icons, notes and copy buttons. Recent mail uses mdmail's existing envelope icon.
+- Q6: the 11 event editor, task editor, import and subscription dropdown types use toolkit drawing and host input. Calendar and task-list choices show toolkit colour dots. The calendar and tag context menus keep their existing dot rows.
+- Q7: Copy to account opens a folder level in the same cascade. The lazy request is tied to that cascade, so a late result can fill a closed level and cannot fill a replacement menu. Context menus slide to fit, reader More aligns right, and cascade children inherit high contrast.
+- Q9: sign-in keeps its existing undo configuration. The toolkit omits Undo/Redo in secret fields and forgets prior history when a field becomes secret.
+- Toolkit asks: add an envelope glyph as glyph::MAIL, and support an unselected Dropdown or activation of its current option for reminder and custom-repeat action lists.
+- Verification: full cargo test passed (1,970 unit tests and the version-resource test, 11 ignored). Release build had zero warnings. Privacy check passed. Mockshot passed 105 mail, 22 calendar, 20 settings and 8 contacts screens in light and dark. Background automation also selected 12:45 with the keyboard, changed an event's calendar, filtered tags and undid the query, and chose a folder in the three-level Copy cascade. No foreground activation was observed. No live server test was run.
+- Review images: ../review/img/v31-pin2/.
