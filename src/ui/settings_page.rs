@@ -890,10 +890,15 @@ impl Page {
         self.row_rect_of(id)
     }
 
-    pub fn repeats_activation(&self) -> bool {
-        self.lines.is_some() || self.dropdown_open() || self.form.focus_id().and_then(|id| self.rows.get(id as usize)).is_some_and(|r| {
-            matches!(r.kind.as_str(), "button" | "toggle" | "select" | "rule" | "identity" | "textarea")
-        })
+    pub fn repeats_activation(&self, key: &KeyName) -> bool {
+        let kind = self.form.focus_id().and_then(|id| self.rows.get(id as usize)).map(|row| row.kind.as_str());
+        match key {
+            KeyName::Enter | KeyName::Space => self.lines.is_some() || self.dropdown_open()
+                || matches!(kind, Some("button" | "toggle" | "select" | "rule" | "identity" | "textarea")),
+            KeyName::Left | KeyName::Right | KeyName::Home | KeyName::End => self.lines.is_none() && !self.dropdown_open()
+                && matches!(kind, Some("toggle" | "select" | "rule")),
+            _ => false,
+        }
     }
 
     /// The overflow menu of address row `i` (where its button was drawn).
@@ -1423,5 +1428,21 @@ b@x.org
         assert!(notes[preview].on);
         // every row of the two pages has a form row
         for (i, r) in notes.iter().enumerate() { assert!(form_row(i as u32, r).is_some(), "{}", r.key); }
+    }
+
+    #[test]
+    fn held_setting_control_keys_leave_navigation_available() {
+        let _settings = crate::settings::CacheScope::new();
+        let mut page = Page::new(false, settings::Account::default());
+        for (tab, key) in [("notifications", crate::notify::DEVICE_KEY), ("composing", "defaultReplyMode")] {
+            assert!(page.open_id(tab));
+            let row = page.rows.iter().position(|r| r.key == key).unwrap() as u32;
+            assert!(page.form.focus_row(row));
+            assert!(page.repeats_activation(&KeyName::Space));
+            assert!(page.repeats_activation(&KeyName::Enter));
+            assert!(page.repeats_activation(&KeyName::Right));
+            assert!(!page.repeats_activation(&KeyName::Down));
+            assert!(!page.repeats_activation(&KeyName::Tab));
+        }
     }
 }

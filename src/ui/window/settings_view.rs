@@ -613,7 +613,7 @@ impl Shell {
                 // F6 and the window's own shortcuts are not the page's
                 if matches!(name, KeyName::F(_)) { return false; }
                 if name == KeyName::Escape && !self.status.is_empty() { self.status.clear(); cx.request_redraw_all(); return true; }
-                if k.repeat && matches!(name, KeyName::Enter | KeyName::Space) && page.repeats_activation() { return true; }
+                if k.repeat && page.repeats_activation(&name) { return true; }
                 page.key(&name, k.mods, k.text.as_deref())
             }
             Event::Text(ref t) if self.focus.focused() == Some(Fid::Settings) => {
@@ -751,9 +751,11 @@ impl Shell {
                 self.settings_act(cx, b);
                 format!("ok {}", self.status)
             }
-            // more N: the overflow menu of address row N
+            // More accepts the address row number or its key, like press.
             "more" => {
-                let Some(i) = arg.parse::<usize>().ok() else { return "usage: settings more N".into() };
+                let Some(i) = arg.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
+                    return "usage: settings more N|KEY".into();
+                };
                 let a = page.open_identity_menu(i);
                 if a == Act::None { return "error no overflow menu on that row".into(); }
                 self.settings_act(cx, a);

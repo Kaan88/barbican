@@ -47,7 +47,7 @@ pub struct PublicKey {
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Encryption {
-    /// "Disabled", "Aes128" or "Aes256" (the `@type` of `encryptionAtRest`).
+    /// The `@type` of `encryptionAtRest`: Disabled, Enabled, or a legacy AES algorithm.
     pub kind: String,
     pub public_key: Option<String>,
     pub encrypt_on_append: bool,
@@ -136,19 +136,17 @@ pub fn destroy_calls(account: &str, method: &str, id: &str) -> Value {
     json!([[method, {"accountId": account, "destroy": [id]}, "0"]])
 }
 
-pub fn create_public_key_calls(account: &str, description: &str, key: &str, emails: &[String], expires_at: Option<&str>) -> Value {
-    let mut body = json!({"description": description, "key": key,
-        "emailAddresses": ip_map(emails).unwrap_or_else(|| json!({}))});
-    if let Some(e) = expires_at.filter(|e| !e.is_empty()) { body["expiresAt"] = json!(e); }
-    json!([["x:PublicKey/set", {"accountId": account, "create": {"new1": body}}, "0"]])
+pub fn create_public_key_calls(account: &str, description: &str, key: &str) -> Value {
+    // Stalwart extracts the email addresses and expiry from the key.
+    json!([["x:PublicKey/set", {"accountId": account, "create": {"new1": {"description": description, "key": key}}}, "0"]])
 }
 
-/// Turn encryption at rest on (`kind` "Aes128" / "Aes256", with a key) or off ("Disabled").
+/// Turn encryption at rest on with a key (server default or a legacy AES algorithm), or off.
 pub fn update_encryption_calls(account: &str, kind: &str, public_key: Option<&str>, on_append: bool, spam_training: bool) -> Result<Value, String> {
     let payload = if kind == "Disabled" {
         json!({"@type": "Disabled"})
     } else {
-        if !matches!(kind, "Aes128" | "Aes256") { return Err("Pick an encryption algorithm.".into()); }
+        if !matches!(kind, "Enabled" | "Aes128" | "Aes256") { return Err("Pick an encryption algorithm.".into()); }
         let key = public_key.filter(|k| !k.is_empty()).ok_or("A public key is required to turn encryption on.")?;
         json!({"@type": kind, "publicKey": key, "encryptOnAppend": on_append, "allowSpamTraining": spam_training})
     };
@@ -480,7 +478,7 @@ fn credential_desc(c: &Credential) -> String {
     parts.join(" · ")
 }
 
-pub const ALGOS: [(&str, &str); 2] = [("Aes256", "AES-256"), ("Aes128", "AES-128")];
+pub const ALGOS: [(&str, &str); 3] = [("Enabled", "Server default"), ("Aes256", "AES-256"), ("Aes128", "AES-128")];
 
 fn credential_rows(out: &mut Vec<SettingRow>, st: &State, kind: Kind) {
     let (p, list, desc, exp, ips, title, blurb, none, new_label, hint) = match kind {
@@ -579,7 +577,7 @@ fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
     }
     if st.enc_pick.is_some() {
         out.push(row("section", "", "Turn on encryption with this key", "", "", false));
-        let mut r = row("select", "server.sec.enc.algo", "Encryption algorithm", "", "", false);
+        let mut r = row("select", "server.sec.enc.algo", "Encryption algorithm", "The server default also works on servers that choose the algorithm themselves.", "", false);
         r.options = ALGOS.iter().map(|a| s(a.1)).collect::<Vec<_>>();
         r.index = st.enc_algo;
         out.push(r);
@@ -642,6 +640,21 @@ fn now_unix() -> u64 {
 fn send(c: &Client, calls: Value) -> Result<Vec<Value>, String> {
     let cap = management_capability(&c.session, &c.account).ok_or("This server has no account security settings.")?;
     c.request_using(&using(cap), calls)
+}
+
+fn enable_encryption(c: &Client, kind: &str, key: &str, append: bool, spam: bool) -> Result<(), String> {
+    const METHOD: &str = "x:AccountSettings/set";
+    const FAILURE: &str = "Failed to update encryption settings";
+    let request = |kind| send(c, update_encryption_calls(&c.account, kind, Some(key), append, spam)?);
+    let response = request(kind)?;
+    let error = &result_of(&response, METHOD)?["notUpdated"]["singleton"];
+    if error["type"] == "invalidProperties" && error["description"].as_str().is_some_and(|s| s.contains("invalid '@type'")) {
+        // The write was explicitly refused. Older servers need an AES variant; newer ones
+        // choose it on the server. Preserve an explicit user's algorithm choice.
+        if kind == "Enabled" { return check_singleton_set(&request("Aes256")?, METHOD, FAILURE); }
+        return Err("This server chooses the algorithm. Select Server default and try again.".into());
+    }
+    check_singleton_set(&response, METHOD, FAILURE)
 }
 
 /// Server work of the page: one job at a time (a second press while one runs is refused, so a
@@ -715,7 +728,7 @@ pub fn classify_session(header_pass: &str, typed_current: &str, otp_on: bool) ->
 /// The message when the key was in use: encryption is already off, the key is still there.
 pub fn key_not_deleted(err: &str) -> String { format!("Encryption was turned off, but the key was not deleted: {err}") }
 
-const ENCRYPT_WARNING: &str = "Mail stored encrypted can only be read with your private key, and mdmail cannot show encrypted messages. Without the key the mail is lost. Press the button again to turn encryption on.";
+const ENCRYPT_WARNING: &str = "mdmail can show headers the server leaves readable, but it cannot decrypt message content. Keep your private key to read that mail in a compatible app. Press the button again to turn encryption on.";
 
 /// A button on the page (`what` is the key after `server.sec.`). Validation problems are written to
 /// the page's status line right away; the job does the server work on a background thread.
@@ -869,7 +882,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
             if !confirmed { arm(st); return noop(); }
             let (d, key) = (st.pk_desc.trim().to_string(), st.pk_key.trim().to_string());
             run(st, move |c| {
-                let r = send(c, create_public_key_calls(&c.account, &d, &key, &[], None))?;
+                let r = send(c, create_public_key_calls(&c.account, &d, &key))?;
                 check_created_public_key(&r)?;
                 Ok(Box::new(|s: &mut State| { s.pk_desc.clear(); s.pk_key.clear(); s.status = "Public key added.".into(); }) as Update)
             })
@@ -897,8 +910,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
             let kind = ALGOS[st.enc_algo.clamp(0, ALGOS.len() as i32 - 1) as usize].0;
             let (a, sp) = (st.enc_append, st.enc_spam);
             run(st, move |c| {
-                let calls = update_encryption_calls(&c.account, kind, Some(&key), a, sp)?;
-                check_singleton_set(&send(c, calls)?, "x:AccountSettings/set", "Failed to update encryption settings")?;
+                enable_encryption(c, kind, &key, a, sp)?;
                 Ok(Box::new(|s: &mut State| { s.enc_pick = None; s.status = "Encryption at rest is on.".into(); }) as Update)
             })
         }
@@ -1042,13 +1054,14 @@ mod tests {
     fn encryption_requests() {
         let on = update_encryption_calls("a1", "Aes256", Some("k1"), true, false).unwrap();
         assert_eq!(on[0][1]["update"]["singleton"]["encryptionAtRest"], json!({"@type": "Aes256", "publicKey": "k1", "encryptOnAppend": true, "allowSpamTraining": false}));
+        let default = update_encryption_calls("a1", "Enabled", Some("k1"), false, false).unwrap();
+        assert_eq!(default[0][1]["update"]["singleton"]["encryptionAtRest"]["@type"], "Enabled");
         let off = update_encryption_calls("a1", "Disabled", Some("k1"), true, true).unwrap();
         assert_eq!(off[0][1]["update"]["singleton"]["encryptionAtRest"], json!({"@type": "Disabled"}));
         assert!(update_encryption_calls("a1", "Aes128", None, false, false).is_err());
         assert!(update_encryption_calls("a1", "Rot13", Some("k"), false, false).is_err());
-        let k = create_public_key_calls("a1", "Mine", "-----BEGIN PGP", &["ann@example.test".into()], None);
-        assert_eq!(k[0][1]["create"]["new1"]["emailAddresses"], json!({"ann@example.test": true}));
-        assert_eq!(create_public_key_calls("a1", "M", "k", &[], None)[0][1]["create"]["new1"]["emailAddresses"], json!({}));
+        let k = create_public_key_calls("a1", "Mine", "public key");
+        assert_eq!(k[0][1]["create"]["new1"], json!({"description": "Mine", "key": "public key"}));
     }
 
     #[test]
@@ -1318,7 +1331,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(button_at(&mut st, "enc.enable", t0).is_some());
         assert!(!st.busy);
-        assert!(st.status.contains("private key") && st.status.contains("cannot show encrypted messages"));
+        assert!(st.status.contains("private key") && st.status.contains("cannot decrypt message content"));
         let r = rows(&st).unwrap();
         assert_eq!(r.iter().find(|x| x.key == "server.sec.enc.enable").unwrap().text.as_str(), "Click again to turn on");
         assert!(button_at(&mut st, "enc.enable", t0 + std::time::Duration::from_millis(700)).is_some());

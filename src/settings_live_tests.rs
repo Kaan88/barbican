@@ -92,6 +92,12 @@ fn email_state(c: &jmap::Client) -> Value {
     call(c, "Email/get", json!({"accountId":c.account,"ids":[]}))["state"].clone()
 }
 
+fn flagged(c: &jmap::Client, ids: &[&str]) -> Vec<bool> {
+    let r = call(c, "Email/get", json!({"accountId":c.account,"ids":ids,"properties":["id","keywords"]}));
+    let messages = r["list"].as_array().expect("test messages");
+    ids.iter().map(|id| messages.iter().find(|m| m["id"] == *id).expect("imported test message")["keywords"]["$flagged"] == true).collect()
+}
+
 #[test]
 #[ignore = "uses the disposable loopback Alice/Bob accounts on port 18091"]
 fn settings_live_review() {
@@ -129,7 +135,7 @@ fn settings_live_review() {
     let delete = srv::confirmed_rule_delete("server.rule.delete:r2", &shared, expected).unwrap();
     assert!(delete(&alice, &shared).unwrap_err().contains("changed"));
     assert!(srv::save_raw_script(&alice, "stop;", &current).unwrap_err().contains("changed"));
-    assert!(srv::read_filter_script(&alice).unwrap().text.contains("Added by the other client"));
+    assert_eq!(srv::read_filter_script(&alice).unwrap().text, changed);
     eprintln!("PASS 4 Stalwart refused stale ifInState and mdmail refused stale save, reorder and delete");
 
     let shared = cache(&alice);
@@ -199,30 +205,35 @@ fn settings_live_review() {
 
     let one = import(&alice, "fixture retroactive mark 1");
     let two = import(&alice, "fixture retroactive mark 2");
+    let other = import(&alice, "unmatched message for the Inbox test");
     let r = rule("retro", "Retroactive", subject("fixture retroactive mark"), json!([{"type":"star"}]));
     let before = email_state(&alice);
     let (steps, state) = filters_x::scan_inbox(&alice, &r).unwrap();
     assert_eq!(email_state(&alice), before);
     assert_eq!(filters_x::plan_count(&steps), 2);
     assert!(matches!(filters_x::apply_plan(&alice, state, &steps), filters_x::Applied::Done(2)));
-    let got = matching(&alice, "inbox", "fixture retroactive mark");
-    assert!(got.iter().all(|m| (m["id"] == one || m["id"] == two) && m["keywords"]["$flagged"] == true));
-    import(&alice, "fixture retroactive mark 3");
+    assert_eq!(flagged(&alice, &[&one, &two, &other]), [true, true, false]);
+    let three = import(&alice, "fixture retroactive mark 3");
     let (steps, state) = filters_x::scan_inbox(&alice, &r).unwrap();
     import(&alice, "change inbox during review");
-    assert!(matches!(filters_x::apply_plan(&alice, state, &steps), filters_x::Applied::Stale(0)));
-    assert_ne!(matching(&alice, "inbox", "fixture retroactive mark 3")[0]["keywords"]["$flagged"], true);
+    let after_change = email_state(&alice);
+    let applied = filters_x::apply_plan(&alice, state, &steps);
+    assert!(matches!(applied, filters_x::Applied::Stale(0)));
+    assert!(filters_x::applied_text(&applied, filters_x::plan_count(&steps)).starts_with("Your mail changed"));
+    assert_eq!(email_state(&alice), after_change);
+    assert_eq!(flagged(&alice, &[&three]), [false]);
     eprintln!("PASS 7 preview was read-only, exactly two matches changed, and a stale plan applied nothing");
 
     verify_conditions_and_actions(&alice, &bob, &ext);
-    verify_security(&alice, &bob);
-    let outgoing = jmap::Outgoing { to: BOB.into(), subject: "fixture sub-address delivery".into(), text: "Loopback review".into(), sub_address: Some("alice+review@barbican.test".into()), ..Default::default() };
+    let tagged = "alice+tag@barbican.test";
+    let outgoing = jmap::Outgoing { to: BOB.into(), subject: "fixture sub-address delivery".into(), text: "Loopback review".into(), sub_address: Some(tagged.into()), ..Default::default() };
     alice.send_message(&outgoing).unwrap();
     let delivered = wait_mail(&bob, "inbox", "fixture sub-address delivery");
-    assert_eq!(delivered["from"][0]["email"], "alice+review@barbican.test");
-    bob.send("alice+review@barbican.test", "fixture sub-address reply", "Loopback review", None).unwrap();
+    assert_eq!(delivered["from"][0]["email"], tagged);
+    bob.send(tagged, "fixture sub-address reply", "Loopback review", None).unwrap();
     wait_mail(&alice, "inbox", "fixture sub-address reply");
     eprintln!("PASS 13 Bob saw Alice's tagged From, and Alice received the reply to that address");
+    verify_security(&alice, &bob);
 }
 
 fn verify_conditions_and_actions(alice: &jmap::Client, bob: &jmap::Client, ext: &[String]) {
@@ -250,17 +261,21 @@ fn verify_conditions_and_actions(alice: &jmap::Client, bob: &jmap::Client, ext: 
     alice.send(ALICE, "fixture forward and keep", "Loopback review", None).unwrap();
     wait_mail(alice, "inbox", "fixture forward and keep");
     wait_mail(bob, "inbox", "fixture forward and keep");
-    eprintln!("PASS 6 validated all condition and advertised action types and quoting, and delivered a forwarded copy with Inbox kept");
+    eprintln!("PASS 6 validated all condition and advertised action types and quoting, and delivered a forwarded copy with Inbox kept (reject advertised: {})", sieve::action_offered("reject", ext));
 }
 
 fn confirm_security(c: &jmap::Client, shared: &srv::Shared, action: &str) {
     let first = security::button(&mut shared.lock().unwrap().sec, action).expect("first press");
     assert!(!shared.lock().unwrap().sec.busy, "first press started a write");
+    if action == "enc.enable" {
+        let k = shared.lock().unwrap();
+        assert!(k.sec.status.contains("private key") && k.sec.status.contains("cannot decrypt message content"));
+    }
     first(c, shared).unwrap();
     std::thread::sleep(Duration::from_millis(510));
     let second = security::button(&mut shared.lock().unwrap().sec, action).expect("confirm");
     assert!(shared.lock().unwrap().sec.busy, "second press did not start the requested action");
-    second(c, shared).unwrap();
+    second(c, shared).unwrap_or_else(|e| panic!("confirmed {}: {e}", action.split(':').next().unwrap_or(action)));
 }
 
 fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
@@ -286,18 +301,24 @@ fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
         };
         confirm_security(alice, &alice_cache, &format!("revoke.{kind}:{id}"));
         assert!(!authenticates(), "the revoked {kind} should be rejected");
+        if let Some(trace) = std::env::var_os("MDMAIL_JMAP_TRACE") {
+            let trace = std::fs::read_to_string(trace).expect("read the disposable client trace");
+            assert!(trace.contains("/set") && !trace.contains(&secret), "credential leaked into the JMAP trace");
+        }
         eprintln!("PASS 10 {kind} required confirmation, secret cleared on exit, authentication worked, then revocation took effect");
     }
 
     let bob_cache = Arc::new(Mutex::new(srv::Cache::default()));
     security::load(bob, &bob_cache).unwrap();
     {
+        let path = std::path::PathBuf::from(std::env::var_os("MDMAIL_TEST_PUBLIC_CERT").expect("fixture certificate path"));
+        let private_key = std::fs::read_to_string(path.with_file_name("fixture-key.pem")).unwrap();
+        let cert = std::fs::read_to_string(path).unwrap();
         let mut k = bob_cache.lock().unwrap();
         security::edit(&mut k.sec, "pk.desc", &json!("Review certificate"));
-        security::edit(&mut k.sec, "pk.key", &json!("fixture PRIVATE KEY sentinel"));
+        security::edit(&mut k.sec, "pk.key", &json!(private_key));
         assert!(security::button(&mut k.sec, "pk.add").is_some());
         assert!(k.sec.status.contains("Paste only your public key") && !k.sec.busy);
-        let cert = std::fs::read_to_string(std::env::var_os("MDMAIL_TEST_PUBLIC_CERT").expect("fixture certificate path")).unwrap();
         security::edit(&mut k.sec, "pk.key", &json!(cert));
     }
     confirm_security(bob, &bob_cache, "pk.add");
@@ -307,11 +328,18 @@ fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
     confirm_security(bob, &bob_cache, "enc.enable");
     alice.send(BOB, "fixture encryption delivery", "Bob-only encryption review", None).unwrap();
     let message = wait_mail(bob, "inbox", "fixture encryption delivery");
-    let mime = bob.download(message["blobId"].as_str().unwrap(), "encrypted.eml", "message/rfc822").unwrap();
-    assert!(!String::from_utf8_lossy(&mime).contains("Bob-only encryption review"));
+    let download = |message: &Value| bob.download(message["blobId"].as_str().unwrap(), "review.eml", "message/rfc822").unwrap();
+    let mime = download(&message);
+    let raw = String::from_utf8_lossy(&mime);
+    assert_eq!(message["from"][0]["email"], ALICE);
+    assert!(raw.to_ascii_lowercase().contains("pkcs7-mime") && !raw.contains("Bob-only encryption review"));
     confirm_security(bob, &bob_cache, "enc.disable");
     security::load(bob, &bob_cache).unwrap();
     assert!(!bob_cache.lock().unwrap().sec.encryption.enabled());
+    alice.send(BOB, "fixture post-encryption delivery", "Bob plaintext after disabling", None).unwrap();
+    let next = wait_mail(bob, "inbox", "fixture post-encryption delivery");
+    assert!(String::from_utf8_lossy(&download(&next)).contains("Bob plaintext after disabling"));
+    assert_eq!(download(&message), mime);
     confirm_security(bob, &bob_cache, &format!("pk.remove:{id}"));
     eprintln!("PASS 10/11 private key refused, public key added and removed with confirmation, Bob kept headers while the message body was encrypted, and encryption was switched off");
 }

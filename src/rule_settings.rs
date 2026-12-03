@@ -141,15 +141,29 @@ mod tests {
     #[test]
     fn a_name_change_keeps_the_existing_condition_value_and_period() {
         let k = Cache::default();
-        let base = json!({"id":"r", "name":"Old", "activeFrom":"2026-12-05T15:37:00Z",
+        let base = json!({"id":"r", "name":"Old", "activeFrom":"2026-12-05T12:00Z",
             "conditions":[{"field":"subject", "comparator":"contains", "value":"literal, comma"}],
             "actions":[{"type":"mark_read"}]});
         let mut e = Editor::new(base.clone(), &k, vec![]);
+        assert!(!e.from.is_empty());
         edit(&mut e, "name", &json!("New"));
         let saved = e.build().unwrap();
         assert_eq!(saved["name"], "New");
         assert_eq!(saved["conditions"], base["conditions"]);
         assert_eq!(saved["activeFrom"], base["activeFrom"]);
+    }
+
+    #[test]
+    fn editing_another_row_keeps_an_unknown_action_verbatim() {
+        let k = Cache::default();
+        let base = json!({"id":"r", "name":"Existing",
+            "conditions":[{"field":"subject", "comparator":"contains", "value":"before"}],
+            "actions":[{"type":"future_action", "value":"untouched", "options":{"future":true}}]});
+        let mut editor = Editor::new(base.clone(), &k, vec![]);
+        edit(&mut editor, "condition.value:0", &json!("after"));
+        let saved = editor.build().unwrap();
+        assert_eq!(saved["conditions"][0]["value"], "after");
+        assert_eq!(saved["actions"], base["actions"]);
     }
 }
 

@@ -2553,8 +2553,7 @@ mod tests {
     }
 
     #[test]
-    fn the_block_switch_and_a_refusal_send_what_is_waiting_first() {
-        // typing starts a write 0.9 s later; the switch's (or a refusal's) job replaces that timer
+    fn the_block_switch_and_a_refusal_leave_the_reply_draft_unsaved() {
         for refusal in [false, true] {
             let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "")));
             {
@@ -2564,17 +2563,20 @@ mod tests {
                 v["toDate"] = json!("2026-10-08T00:00:00.000Z");
                 k.vac_saved = Some(reply_of(v, false));
             }
-            assert!(edit_vacation("textBody", &json!("Back on Monday"), &mut shared.lock().unwrap_or_else(|e| e.into_inner()), shared.clone()).is_some());
+            assert!(edit_vacation("textBody", &json!("Back on Monday"), &mut shared.lock().unwrap_or_else(|e| e.into_inner()), shared.clone()).is_none());
             let job = if refusal {
-                edit_vacation("subject", &json!("s".repeat(600)), &mut shared.lock().unwrap_or_else(|e| e.into_inner()), shared.clone())
+                edit_vacation("forwardEnabled", &json!(true), &mut shared.lock().unwrap_or_else(|e| e.into_inner()), shared.clone())
             } else {
                 edit_vacation("block", &json!(false), &mut shared.lock().unwrap_or_else(|e| e.into_inner()), shared.clone())
             }.expect("a job");
             let log = Log::default();
-            let res = job(&fake("A", &log, server(json!({}))));
-            if refusal { assert!(matches!(&res, Err(m) if m.contains("subject")), "{res:?}"); } else { assert_eq!(res, Ok(())); }
+            let c = fake("A", &log, server(json!({})));
+            let res = job(&c);
+            if refusal { assert!(matches!(&res, Err(m) if m.contains("forward")), "{res:?}"); } else { assert_eq!(res, Ok(())); }
+            assert!(sets(&log).is_empty());
+            button("server.vacation.saveMessage", &shared).expect("explicit save")(&c, &shared).unwrap();
             let s = sets(&log);
-            assert_eq!(s.len(), 1, "the typed message was not sent");
+            assert_eq!(s.len(), 1);
             assert_eq!(s[0]["update"]["singleton"]["textBody"], "Back on Monday");
             assert!(!shared.lock().unwrap_or_else(|e| e.into_inner()).vac_reply_dirty);
         }
@@ -3126,6 +3128,16 @@ mod tests {
         assert!(save_raw_script(&c, "stop;", "discard;").unwrap_err().contains("changed"));
         assert!(save_raw_script(&c, "stop;", "keep;").unwrap_err().contains("automatic replies"));
         assert!(log.lock().unwrap().iter().all(|(m, _)| m != "SieveScript/set" && m != "blob/upload"));
+    }
+
+    #[test]
+    fn raw_save_of_the_opened_script_uploads_and_updates_with_its_state() {
+        let log = Log::default();
+        let c = filter_server(&log, "keep;", false, true);
+        save_raw_script(&c, "stop;", "keep;").unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.iter().find(|(name, _)| name == "blob/upload").unwrap().1["text"], "stop;");
+        assert_eq!(log.iter().find(|(name, _)| name == "SieveScript/set").unwrap().1["ifInState"], "1");
     }
 
     #[test]

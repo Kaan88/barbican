@@ -123,7 +123,8 @@ fn same_audience(a: Option<&Value>, b: Option<&Value>) -> bool {
 /// What the vacation page needs from the account's filters script.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filters {
-    /// The filters script runs the server's vacation script (VacationResponse then reads "off").
+    /// The filters script includes the legacy vacation script. Older servers report "off" in
+    /// VacationResponse even when that include runs the reply.
     pub includes_vacation: bool,
     pub forward: Option<Value>,
     pub forward_available: bool,
@@ -160,7 +161,8 @@ pub fn read_filters(scripts: &[Value], target_text: Option<&str>, ext: &[String]
     let filters_active = target.is_some_and(|t| t["isActive"] == true);
     let vacation_active = vacation_script.is_some_and(|s| s["isActive"] == true);
     Filters {
-        includes_vacation: vacation_script.is_some() && filters_active && meta.is_some_and(|m| m["includeVacation"] == true),
+        includes_vacation: include_name == VACATION_SCRIPT_NAME && vacation_script.is_some() && filters_active
+            && meta.is_some_and(|m| m["includeVacation"] == true),
         forward_available: usable && (can_forward(ext, max_redirects) || forward.as_ref().is_some_and(|f| f["enabled"] == true)),
         audience_available: usable && has_ext(ext, "envelope"),
         not_running: !filters_active && (forward.as_ref().is_some_and(|f| f["enabled"] == true) || (audience.is_some() && vacation_active)),
