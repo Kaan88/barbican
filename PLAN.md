@@ -1738,6 +1738,8 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - Rules exclude server scripts named `managed` and `vacation` from their write targets. New includes use `:once`. A single existing Bulwark include keeps its original spelling during an unrelated rule edit. The reply bar and the explicit automation action call Reply all directly.
 - Refused security actions report the refusal. The encryption warning explains lock-out and what happens to already encrypted mail. Removing calendar handling also removes its registry parent if empty, after its Capabilities child.
 - Merged main at `7b22300`. Kept the new Files selection and preview state, density-aware Files rows, and both the Files and Settings delete dialogs.
+- On disposable Stalwart, the unconfirmed switch refused the dirty message and the confirmed switch sent the edited text to Bob. Adding a rule with `managed` active delivered exactly one reply and left VacationResponse on. A direct JMAP switch-off stopped replies with the include still in the active filter. The rule continued to run. The background demo exercised the single-message reply-bar fallback and the explicit Reply all alias.
+- Full Rust suite passed with 1987 unit tests and one integration test. The scratch HKCU test verified that Remove preserves a nonempty Calendar parent and deletes it once empty. The release built with zero warnings. The 22 Settings and two Files list mockshots passed across light and dark under `review/img/v32-settings3`. The app stayed in the background.
 
 ## v32-files — Files depth (2026-12-03)
 
