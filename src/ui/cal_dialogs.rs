@@ -26,12 +26,14 @@ use mdshared_ui::overlay;
 use mdshared_ui::theme::Palette;
 use mdshared_ui::textfield::FieldInput;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// A row of the import's event list, and the height of a field or dropdown.
 const ROW: f32 = 32.0;
 /// Rows of the event list before it scrolls.
 const LIST_ROWS: usize = 6;
+const FAILURE_ROWS: usize = 3;
 const IMPORT_W: f32 = 520.0;
 const SUB_W: f32 = 460.0;
 /// The refresh choices' labels, in `cal_extra::SUB_INTERVALS` order (Bulwark interval_*).
@@ -59,9 +61,12 @@ pub enum DAct {
 /// The import: what the server read from the file, and the user's choices.
 pub struct ImportDlg {
     pub file: String,
-    pub events: Vec<Value>,
+    pub events: Arc<Vec<Value>>,
     /// Each event's title and when, as the list shows them.
     rows: Vec<(String, String)>,
+    visible: Vec<usize>,
+    failures: HashMap<usize, String>,
+    result: Option<String>,
     pub picked: Vec<bool>,
     /// The calendars it can go to: id, name, colour.
     pub targets: Vec<(String, String, Rgb)>,
@@ -77,8 +82,14 @@ pub struct ImportDlg {
 pub struct UrlDlg {
     url: FramedField,
     input: FieldInput,
-    pub request: Option<Arc<()>>,
+    pub request: Option<Arc<crate::cal_extra::FeedRead>>,
     pub error: Option<String>,
+}
+
+impl std::ops::Drop for UrlDlg {
+    fn drop(&mut self) {
+        if let Some(read) = &self.request { read.cancel(); }
+    }
 }
 
 impl UrlDlg {
@@ -113,13 +124,34 @@ impl ImportDlg {
     pub fn new(file: &str, events: Vec<Value>, targets: Vec<(String, String, Rgb)>, fmt: &DateFmt) -> ImportDlg {
         let rows = events.iter().map(|e| (event_title(e), event_when(e, fmt))).collect();
         let alerts = crate::cal_extra::alerts_note(&events);
-        ImportDlg { file: file.to_string(), picked: vec![true; events.len()], rows, events, targets, target: 0, alerts, keep_alerts: true, busy: false, error: None, first: 0 }
+        let visible = (0..events.len()).collect();
+        ImportDlg { file: file.to_string(), picked: vec![true; events.len()], rows, visible, failures: HashMap::new(), result: None,
+            events: Arc::new(events), targets, target: 0, alerts, keep_alerts: true, busy: false, error: None, first: 0 }
     }
 
     fn count(&self) -> usize { self.picked.iter().filter(|p| **p).count() }
 
+    fn page_rows(&self) -> usize { if self.result.is_some() { FAILURE_ROWS } else { LIST_ROWS } }
+
     fn ok_label(&self) -> String {
-        match self.count() { 1 => "Import 1 event".into(), n => format!("Import {n} events") }
+        let action = if self.result.is_some() { "Retry" } else { "Import" };
+        let n = self.count();
+        format!("{action} {n} event{}", if n == 1 { "" } else { "s" })
+    }
+
+    pub fn retain_failures(&mut self, submitted: &[usize], outcome: crate::cal_extra::Imported) {
+        self.result = Some(crate::cal_extra::import_summary(&outcome));
+        self.failures = outcome.failed.into_iter().filter_map(|(i, reason)| Some((*submitted.get(i)?, reason))).collect();
+        self.visible.retain(|i| self.failures.contains_key(i));
+        for (i, checked) in self.picked.iter_mut().enumerate() { *checked = self.failures.contains_key(&i); }
+        self.busy = false;
+        self.error = None;
+        self.first = 0;
+    }
+
+    fn toggle_all(&mut self) {
+        let select = self.count() < self.visible.len();
+        for &i in &self.visible { self.picked[i] = select; }
     }
 
     fn submit(&mut self) -> DAct {
@@ -184,13 +216,15 @@ pub struct Dlg {
 }
 
 fn event_title(e: &Value) -> String {
-    e["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("(untitled event)").to_string()
+    e["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("(untitled event)").chars().take(180).collect()
 }
 
 /// "Thu 26 Nov 09:30" or, for an all-day event, "Thu 26 Nov".
 fn event_when(e: &Value, f: &DateFmt) -> String {
     let Some(t) = e["start"].as_str().and_then(crate::recurrence::parse_local) else { return String::new() };
-    if e["showWithoutTime"] == true { f.day(t.date()) } else { format!("{} {}", f.day(t.date()), f.time(t)) }
+    if e["showWithoutTime"] == true { return f.day(t.date()); }
+    let local = crate::recurrence::zone_to_local(t, e["timeZone"].as_str());
+    format!("{} {}", f.day(local.date()), f.time(local))
 }
 
 /// `text` in lines no wider than `w` (whole words).
@@ -216,12 +250,14 @@ impl Dlg {
         match &self.d { Dialog::Import(i) => i.busy, Dialog::Url(u) => u.request.is_some(), Dialog::Subscribe(s) => s.busy }
     }
 
+    fn can_cancel(&self) -> bool { !self.busy() || matches!(self.d, Dialog::Url(_)) }
+
     /// The window asked a running import or subscription to show its result: an error keeps the
     /// dialog with it, done closes it (the caller drops the dialog).
     pub fn failed(&mut self, e: String) {
         match &mut self.d {
             Dialog::Import(i) => { i.busy = false; i.error = Some(e); }
-            Dialog::Url(u) => { u.request = None; u.error = Some(e); }
+            Dialog::Url(u) => { if let Some(read) = u.request.take() { read.cancel(); } u.error = Some(e); }
             Dialog::Subscribe(s) => { s.busy = false; s.error = Some(e); }
         }
     }
@@ -289,12 +325,12 @@ impl Dlg {
         if self.hit(x, y).as_ref() != Some(&p) { return DAct::Redraw; }
         let busy = self.busy();
         match p {
-            DHit::Cancel if !busy => DAct::Close,
+            DHit::Cancel if self.can_cancel() => DAct::Close,
             DHit::Ok => self.submit(),
             _ if busy => DAct::Redraw,
             DHit::Row(i) => { if let Dialog::Import(d) = &mut self.d { if let Some(t) = d.picked.get_mut(i) { *t = !*t; } } DAct::Redraw }
             DHit::All => {
-                if let Dialog::Import(d) = &mut self.d { let all = d.count() == d.picked.len(); for t in d.picked.iter_mut() { *t = !all; } }
+                if let Dialog::Import(d) = &mut self.d { d.toggle_all(); }
                 DAct::Redraw
             }
             DHit::Keep => { if let Dialog::Import(d) = &mut self.d { d.keep_alerts = !d.keep_alerts; } DAct::Redraw }
@@ -356,7 +392,7 @@ impl Dlg {
                 let f = match s.focus { 0 => Some(&mut s.url), 1 => Some(&mut s.name), _ => None };
                 if let Some(f) = f { if !f.is_empty() && !busy { f.field_mut().set_text(""); return DAct::Redraw; } }
             }
-            return if busy { DAct::None } else { DAct::Close };
+            return if self.can_cancel() { DAct::Close } else { DAct::None };
         }
         if *name == KeyName::Enter { return if repeat { DAct::None } else { self.submit() }; }
         if calendar_dropdown::tab_key(name, mods) && !busy {
@@ -378,8 +414,8 @@ impl Dlg {
                 Self::field_key(f, &mut s.error, name, mods, typed, repeat)
             }
             Dialog::Import(d) if !busy => match name {
-                KeyName::Char(' ') if !repeat => { let all = d.count() == d.picked.len(); for t in d.picked.iter_mut() { *t = !all; } DAct::Redraw }
-                KeyName::Down => { d.first = (d.first + 1).min(d.rows.len().saturating_sub(LIST_ROWS)); DAct::Redraw }
+                KeyName::Char(' ') if !repeat => { d.toggle_all(); DAct::Redraw }
+                KeyName::Down => { d.first = (d.first + 1).min(d.visible.len().saturating_sub(d.page_rows())); DAct::Redraw }
                 KeyName::Up => { d.first = d.first.saturating_sub(1); DAct::Redraw }
                 _ => DAct::Unused,
             },
@@ -397,8 +433,8 @@ impl Dlg {
     /// The wheel over the import's list scrolls it.
     pub fn wheel(&mut self, dy: f32) -> bool {
         let Dialog::Import(d) = &mut self.d else { return false };
-        if d.rows.len() <= LIST_ROWS { return false; }
-        let max = d.rows.len() - LIST_ROWS;
+        if d.visible.len() <= d.page_rows() { return false; }
+        let max = d.visible.len() - d.page_rows();
         let next = if dy < 0.0 { (d.first + 1).min(max) } else { d.first.saturating_sub(1) };
         let changed = next != d.first;
         d.first = next;
@@ -452,7 +488,7 @@ impl Dlg {
         let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, 32.0);
         let cw = overlay::dialog_button_w(p, "Cancel");
         let cancel = Rect::new(save.x - 8.0 - cw, by, cw, 32.0);
-        if busy.is_some() { overlay::draw_dialog_button_disabled(p, pal, cancel, "Cancel", false); }
+        if !self.can_cancel() { overlay::draw_dialog_button_disabled(p, pal, cancel, "Cancel", false); }
         else { overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(DHit::Cancel), self.pressed == Some(DHit::Cancel)); }
         if busy.is_some() || !ok_on { overlay::draw_dialog_button_disabled(p, pal, save, label, true); }
         else { overlay::draw_dialog_button(p, pal, save, label, true, self.hover == Some(DHit::Ok), self.pressed == Some(DHit::Ok)); }
@@ -501,8 +537,10 @@ impl Dlg {
 
     fn draw_import(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics) {
         let Dialog::Import(d) = &self.d else { return };
-        let shown = d.rows.len().clamp(1, LIST_ROWS);
-        let list_h = shown as f32 * ROW + 2.0;
+        let page_rows = d.page_rows();
+        let shown = d.visible.len().clamp(1, page_rows);
+        let row_h = if d.result.is_some() { 72.0 } else { ROW };
+        let list_h = shown as f32 * row_h + 2.0;
         let alerts = !d.alerts.is_empty();
         let body_h = 76.0 + list_h + 18.0 + 18.0 + ROW + if alerts { 18.0 + 28.0 + 18.0 } else { 0.0 } + if d.error.is_some() { 42.0 } else { 0.0 } + 20.0;
         let (card, foot) = self.card(p, pal, win, IMPORT_W, body_h);
@@ -510,8 +548,8 @@ impl Dlg {
         let x = card.x + overlay::DIALOG_PAD;
         let w = card.w - 2.0 * overlay::DIALOG_PAD;
         p.text(Face::Semibold, 17.0, x, card.y + 34.0, "Import calendar", pal.text, w);
-        let n = d.rows.len();
-        let sub = format!("{} in {}", if n == 1 { "1 event".to_string() } else { format!("{n} events") }, d.file);
+        let n = d.visible.len();
+        let sub = d.result.clone().unwrap_or_else(|| format!("{} in {}", if n == 1 { "1 event".to_string() } else { format!("{n} events") }, d.file));
         let all_label = if d.count() == n { "Deselect all" } else { "Select all" };
         let aw = p.measure(Face::Ui, 13.0, all_label) + 12.0;
         p.text(Face::Ui, 13.0, x, card.y + 62.0, &sub, pal.muted, w - aw - 12.0);
@@ -521,25 +559,30 @@ impl Dlg {
         // the events, each with its tick
         let lr = Rect::new(x, card.y + 76.0, w, list_h);
         p.frame(lr, 6.0, pal.field, pal.line);
-        let (first, rows, picked) = (d.first, d.rows.clone(), d.picked.clone());
+        let first = d.first;
         let busy = d.busy;
         let mut hits = vec![(DHit::All, ar)];
-        for (k, (title, when)) in rows.iter().enumerate().skip(first).take(LIST_ROWS) {
-            let row = Rect::new(lr.x + 1.0, lr.y + 1.0 + (k - first) as f32 * ROW, lr.w - 2.0, ROW);
-            if k > first { p.fill(Rect::new(row.x + 10.0, row.y, row.w - 20.0, 1.0), pal.line); }
+        for (offset, &k) in d.visible.iter().skip(first).take(page_rows).enumerate() {
+            let (title, when) = &d.rows[k];
+            let row = Rect::new(lr.x + 1.0, lr.y + 1.0 + offset as f32 * row_h, lr.w - 2.0, row_h);
+            if offset > 0 { p.fill(Rect::new(row.x + 10.0, row.y, row.w - 20.0, 1.0), pal.line); }
             if self.hover == Some(DHit::Row(k)) && !busy { p.rbox(row, 5.0, pal.hover); }
             let tick = checkbox::rect(p, Rect::new(row.x + 10.0, row.y + 2.0, 22.0, ROW - 4.0), "");
-            checkbox::draw(p, pal, tick, "", if picked[k] { State::Checked } else { State::Unchecked }, ChoiceLook::default());
+            checkbox::draw(p, pal, tick, "", if d.picked[k] { State::Checked } else { State::Unchecked }, ChoiceLook::default());
             let ww = p.measure(Face::Ui, 12.0, when);
-            p.text(Face::Ui, 13.0, row.x + 40.0, row.cy(), title, pal.text, row.w - 60.0 - ww);
-            p.text_right(Face::Ui, 12.0, row.right() - 12.0, row.cy(), when, pal.muted);
+            let y = row.y + ROW / 2.0;
+            p.text(Face::Ui, 13.0, row.x + 40.0, y, title, pal.text, row.w - 60.0 - ww);
+            p.text_right(Face::Ui, 12.0, row.right() - 12.0, y, when, pal.muted);
+            if let Some(reason) = d.failures.get(&k) {
+                Self::error_line(p, pal, row.x + 40.0, y + 18.0, row.w - 56.0, reason, m);
+            }
             hits.push((DHit::Row(k), row));
         }
-        if rows.len() > LIST_ROWS {
+        if n > page_rows {
             // where the list is: a thin thumb at its right edge
             let span = lr.h - 8.0;
-            let th = (span * LIST_ROWS as f32 / rows.len() as f32).max(16.0);
-            let ty = lr.y + 4.0 + (span - th) * first as f32 / (rows.len() - LIST_ROWS) as f32;
+            let th = (span * page_rows as f32 / n as f32).max(16.0);
+            let ty = lr.y + 4.0 + (span - th) * first as f32 / (n - page_rows) as f32;
             p.rbox(Rect::new(lr.right() - 5.0, ty, 3.0, th), 1.5, pal.thumb);
         }
         self.hits.extend(hits);
@@ -663,13 +706,51 @@ mod tests {
         assert!(g.state_json()["error"].as_str().unwrap().contains("local network"));
         assert!(g.set_field("url", "webcal://example.com/team.ics"));
         assert_eq!(g.press_ok(), DAct::FetchUrl("https://example.com/team.ics".into()));
-        if let Dialog::Url(u) = &mut g.d { u.request = Some(Arc::new(())); }
+        if let Dialog::Url(u) = &mut g.d { u.request = Some(Arc::new(crate::cal_extra::FeedRead::new(crate::cal_extra::FEED_TIMEOUT))); }
         assert_eq!(g.press_ok(), DAct::None);
         g.failed("Calendar not found (HTTP 404).".into());
         assert_eq!(g.text_focus(), Some(0));
         assert!(g.set_field("url", "http://example.com/team.ics"));
         assert!(g.state_json()["warning"].as_str().unwrap().contains("not encrypted"));
         assert_eq!(g.press_ok(), DAct::FetchUrl("http://example.com/team.ics".into()));
+    }
+
+    #[test]
+    fn escape_and_cancel_close_a_busy_url_dialog_and_stop_the_read() {
+        use crate::cal_extra::{FeedRead, FEED_TIMEOUT};
+        for mouse in [true, false] {
+            let mut g = Dlg::new(Dialog::Url(UrlDlg::new()));
+            let read = Arc::new(FeedRead::new(FEED_TIMEOUT));
+            if let Dialog::Url(u) = &mut g.d { u.request = Some(read.clone()); }
+            g.hits.push((DHit::Cancel, Rect::new(1.0, 1.0, 20.0, 20.0)));
+            let action = if mouse { g.press(5.0, 5.0); g.release(5.0, 5.0) }
+                else { g.key(&KeyName::Escape, Mods::default(), None, false) };
+            assert_eq!(action, DAct::Close);
+            drop(g);
+            assert!(read.checkpoint().is_err());
+        }
+    }
+
+    #[test]
+    fn preview_converts_timed_events_to_the_grid_clock_and_leaves_all_day_dates() {
+        let f = DateFmt::default();
+        let start = "2026-12-03T23:00:00";
+        let wall = crate::recurrence::parse_local(start).unwrap();
+        for zone in ["Pacific/Kiritimati", "America/New_York"] {
+            let local = crate::recurrence::zone_to_local(wall, Some(zone));
+            assert_eq!(event_when(&json!({"start":start, "timeZone":zone}), &f), format!("{} {}", f.day(local.date()), f.time(local)));
+            assert_eq!(event_when(&json!({"start":start, "timeZone":zone, "showWithoutTime":true}), &f), f.day(wall.date()));
+        }
+    }
+
+    #[test]
+    fn partial_results_offer_only_the_refused_events_on_retry() {
+        let mut d = import();
+        d.retain_failures(&[0, 1], crate::cal_extra::Imported { created: 1, failed: vec![(1, "Could not link: refused".into())], ..Default::default() });
+        assert_eq!(d.visible, [1]);
+        assert_eq!(d.failures[&1], "Could not link: refused");
+        assert_eq!(d.ok_label(), "Retry 1 event");
+        assert_eq!(d.submit(), DAct::Import { target: "c1".into(), keep_alerts: true, picked: vec![1] });
     }
 
     /// The subscription dialog's address and name undo and redo as every one-line field does.

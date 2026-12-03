@@ -1488,6 +1488,16 @@ impl Page {
         Act::Redraw
     }
 
+    pub fn show_import(&mut self, review: super::cal_dialogs::ImportDlg) {
+        self.dlg = Some(super::cal_dialogs::Dlg::new(super::cal_dialogs::Dialog::Import(review)));
+    }
+
+    pub fn leave_task_field(&mut self) -> Act {
+        let Some(panel) = self.task_panel.as_mut() else { return Act::None };
+        let act = panel.blur();
+        self.panel_act(act)
+    }
+
     pub fn new_event(&self) -> Act {
         // a day the view shows (the Week view may hide the anchor's)
         let start = self.shown_day(self.anchor).and_hms_opt(9, 0, 0).unwrap();

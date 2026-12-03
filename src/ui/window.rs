@@ -2031,7 +2031,7 @@ impl Shell {
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
             Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
-            Target::Rail(RailItem::Settings) => self.open_settings(),
+            Target::Rail(RailItem::Settings) => self.enter_settings(cx),
             Target::Rail(RailItem::Files) => self.open_files(),
             Target::Rail(RailItem::Calendar) => self.open_calendar(),
             Target::Rail(RailItem::Contacts) => self.open_contacts(),
@@ -4074,6 +4074,7 @@ impl App for Shell {
             Some(Timer::SaveLayout) => self.save_layout(cx),
             Some(Timer::Prefetch) => self.prefetch_hovered(),
             // the preview's wait or its grace ran out; a grace may hand over to another event's wait
+            Some(Timer::CalImport) => self.cal_import_timeout(cx),
             Some(Timer::CalPeek) => {
                 let (changed, arm) = match self.cal.page.as_mut() { Some(p) => (p.peek_fire(), p.take_peek_arm()), None => (false, None) };
                 if let Some(ms) = arm { self.timers.arm_in(Timer::CalPeek, cx.now(), std::time::Duration::from_millis(ms)); }

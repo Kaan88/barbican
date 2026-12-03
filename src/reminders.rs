@@ -319,7 +319,7 @@ fn instant(e: &Value, wall: NaiveDateTime) -> i64 {
 /// Whether an event repeats (rules or per-occurrence overrides), so its occurrences must be
 /// expanded within a window.
 fn is_series(e: &Value) -> bool {
-    e["recurrenceRules"].as_array().is_some_and(|a| !a.is_empty()) || e["recurrenceOverrides"].as_object().is_some_and(|o| !o.is_empty())
+    !recurrence::rules(e).is_empty() || e["recurrenceOverrides"].as_object().is_some_and(|o| !o.is_empty())
 }
 
 /// Every display alert of `events` (and tasks) that fires in [from_ms, to_ms).
@@ -730,7 +730,17 @@ impl Runner {
                 out.missed = plan.missed;
             }
             // snoozed ones whose time has come back
-            let back: Vec<String> = self.snoozed.iter().filter(|(_, t)| **t <= now).map(|(k, _)| k.clone()).collect();
+            let allowed = |key: &str| self.shown.get(key).is_some_and(|d| tasks || !d.task);
+            let (back, snooze_next) = {
+                let mut eligible = self.snoozed.iter().filter(|(k, _)| allowed(k));
+                let mut due = Vec::new();
+                let mut next = None;
+                for (key, &at) in &mut eligible {
+                    if at <= now { due.push(key.clone()); }
+                    else { next = Some(next.map_or(at, |t: i64| t.min(at))); }
+                }
+                (due, next)
+            };
             for k in back {
                 self.snoozed.remove(&k);
                 if let Some(d) = self.shown.get(&k) { out.show.push(d.clone()); }
@@ -739,7 +749,6 @@ impl Runner {
                 acknowledge_in(self.gen, &self.owner, &plan.fresh.iter().map(|d| (d.key.clone(), d.fire_ms)).collect::<Vec<_>>(), now);
                 for d in plan.fresh { self.shown.insert(d.key.clone(), d.clone()); out.show.push(d); }
             }
-            let snooze_next = self.snoozed.values().min().copied();
             out.wake_ms = [plan.next_fire, snooze_next].into_iter().flatten().min().map(|t| (t - now).clamp(500, 60_000)).unwrap_or(60_000);
         } else {
             out.wake_ms = 60_000;
@@ -1235,6 +1244,23 @@ mod tests {
 #[cfg(test)]
 mod runner_tests {
     use super::*;
+
+    #[test]
+    fn a_snoozed_task_waits_while_tasks_are_off() {
+        let owner = format!("snoozed-task-test-{}", std::process::id());
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut r = Runner { owner, gen: run_gen(), fetched: true, ..Default::default() };
+        for (id, task) in [("task", true), ("event", false)] {
+            r.shown.insert(id.into(), Due { key: id.into(), event: id.into(), alert: "a".into(), fire_ms: now,
+                start_ms: Some(now), title: id.into(), calendar: "Personal".into(), task });
+            r.snooze(id, 1, now);
+        }
+        let due = r.tick(now + 60_000, true, false);
+        assert_eq!(due.show.iter().map(|d| d.event.as_str()).collect::<Vec<_>>(), ["event"]);
+        assert_eq!(due.wake_ms, 60_000, "a disabled task cannot keep the timer awake");
+        let due = r.tick(now + 61_000, true, true);
+        assert_eq!(due.show.iter().map(|d| d.event.as_str()).collect::<Vec<_>>(), ["task"]);
+    }
 
     #[test]
     fn a_tick_shows_once_records_it_and_a_stopped_runner_writes_nothing() {

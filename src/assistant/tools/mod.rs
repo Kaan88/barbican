@@ -150,6 +150,8 @@ pub struct Ctx {
     /// this worker's dispatch record, shared with the runner that waits for it
     run: Arc<RunState>,
     workers: Arc<Workers>,
+    #[cfg(test)]
+    pub(super) tasks_override: Option<bool>,
 }
 
 /// What the runner and its worker agree on: once the runner has given up (`.0`, closed), the
@@ -231,7 +233,15 @@ impl Ctx {
             valid: Arc::new(AtomicBool::new(true)),
             run: Arc::new(RunState::default()),
             workers: Workers::global(),
+            #[cfg(test)]
+            tasks_override: None,
         }
+    }
+
+    fn tasks_enabled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(enabled) = self.tasks_override { return enabled; }
+        calendar_tasks_enabled()
     }
 
     /// Tests: bound the workers of this context (and its clones) by their own limit.
@@ -532,12 +542,23 @@ pub fn load_open_message(ctx: &Ctx, m: crate::assistant::context::MessageRef<'_>
 /// `toolsFor(settings)`: the tool definitions the model is offered. The lookups need "look things
 /// up" or actions; the actions need actions.
 pub fn tools_for(s: &Settings) -> Vec<ToolDef> {
+    tools_for_with_tasks(s, calendar_tasks_enabled())
+}
+
+fn calendar_tasks_enabled() -> bool { crate::settings::bool_pref("enableCalendarTasks", true) }
+
+fn tools_for_with_tasks(s: &Settings, tasks: bool) -> Vec<ToolDef> {
     let actions = s.actions != Actions::Off;
     all()
         .iter()
         .filter(|t| if t.is_lookup() { s.lookups || actions } else { actions })
         .filter(|t| s.memory || t.name != "remember")
-        .map(|t| ToolDef { name: t.name.to_string(), description: t.description.to_string(), parameters: t.parameters.clone() })
+        .filter(|t| tasks || !calendar::task_only_tool(t.name))
+        .map(|t| {
+            let mut def = ToolDef { name: t.name.to_string(), description: t.description.to_string(), parameters: t.parameters.clone() };
+            if !tasks { calendar::describe_event_only(&mut def); }
+            def
+        })
         .collect()
 }
 
@@ -566,6 +587,9 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
 }
 
 fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, String> {
+    if calendar::task_only_tool(tool.name) && !ctx.tasks_enabled() {
+        return Ok(Outcome::error(calendar::TASKS_OFF));
+    }
     if tool.name == "remember" && !ctx.settings.memory {
         return Ok(Outcome::error("Remember notes for later chats is switched off in Settings."));
     }

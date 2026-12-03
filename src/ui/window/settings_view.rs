@@ -19,6 +19,16 @@ const LIST_KEYS: [&str; 12] = [
 ];
 
 impl Shell {
+    pub(super) fn enter_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        // The rail is outside the calendar's pointer area. Commit text before leaving it.
+        if self.cal_on() {
+            if let Some(act) = self.cal.page.as_mut().map(crate::ui::calendar_page::Page::leave_task_field) {
+                self.cal_act(cx, act);
+            }
+        }
+        self.open_settings();
+    }
+
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
     pub(super) fn open_settings(&mut self) {
         // A later chat uses the settings the user is about to edit, even if a
@@ -822,7 +832,7 @@ impl Shell {
         if self.signed_out() { return "error signed out".into(); }
         if sub == "open" || self.settings_page.is_none() || self.view != RailItem::Settings {
             if sub != "open" && sub != "tab" { return "error the settings view is not open (settings open)".into(); }
-            self.open_settings();
+            self.enter_settings(cx);
         }
         let page = self.settings_page.as_mut().unwrap();
         let out = match sub {

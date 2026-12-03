@@ -1,7 +1,7 @@
 mock = "cal-import-url"
 demo = "mockups"
 theme = "dark"
-steps = ["cal open", "cal view week", "cal more", "sleep 0.3", "click 1180 143", "cal dialog ?? import-url", "cal dialog url https://calendar.example.org/team-offsite.ics"]
+steps = ["cal open", "cal view week", "cal import-url", "cal dialog url https://calendar.example.org/slow.ics", "key Enter", 'cal dialog ?? "busy":true', "key Escape", 'cal state ?? "dialog_open":false', "cal import-url", "cal dialog url https://calendar.example.org/slow.ics", "key Enter", 'cal dialog ?? "busy":true', "sleep 0.2", "click 640 462", 'cal state ?? "dialog_open":false', "cal more", "sleep 0.3", "click 1180 143", "cal dialog ?? import-url", "cal dialog url https://calendar.example.org/team-offsite.ics"]
 
 [[probe]]
 id = "URL.card"

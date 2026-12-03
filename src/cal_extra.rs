@@ -532,9 +532,9 @@ fn drop_alerts(d: &mut Map<String, Value>) {
 /// `sanitize_import`, keeping the file's alerts or not (the choice of the import dialog; Bulwark
 /// `importEventsUnhooked` always keeps them: its dialog has no such choice and keeping is the default here).
 pub fn import_event(src: &Value, cal: &str, keep_alerts: bool) -> Value {
-    const KEEP: [&str; 24] = ["@type", "uid", "title", "description", "descriptionContentType", "start", "timeZone", "showWithoutTime", "status", "freeBusyStatus",
+    const KEEP: [&str; 25] = ["@type", "uid", "title", "description", "descriptionContentType", "start", "timeZone", "showWithoutTime", "status", "freeBusyStatus",
         "privacy", "color", "keywords", "categories", "locale", "locations", "virtualLocations", "links", "recurrenceRules", "recurrenceOverrides",
-        "excludedRecurrenceRules", "alerts", "due", "progress"];
+        "recurrenceRule", "excludedRecurrenceRules", "alerts", "due", "progress"];
     let mut d = Map::new();
     for k in KEEP { if let Some(v) = src.get(k).filter(|v| !v.is_null()) { d.insert(k.into(), v.clone()); } }
     let all_day = src["showWithoutTime"] == true;
@@ -570,18 +570,59 @@ pub fn import_event(src: &Value, cal: &str, keep_alerts: bool) -> Value {
 
 /// Upload an iCalendar file and let the server read it (CalendarEvent/parse).
 pub fn parse_ics(c: &Client, data: Vec<u8>) -> Result<Vec<Value>, String> {
+    parse_ics_while(c, data, None)
+}
+
+pub fn parse_ics_while(c: &Client, data: Vec<u8>, budget: Option<&dyn Fn() -> Result<std::time::Duration, String>>) -> Result<Vec<Value>, String> {
     let acc = c.account_for(CAL);
-    let (blob, _) = c.upload_to(&acc, data, "text/calendar")?;
-    let r = c.call(json!([["CalendarEvent/parse", {"accountId": acc, "blobIds": [blob]}, "p"]]))?;
-    if r[0][1]["notParsable"].as_array().is_some_and(|a| !a.is_empty()) { return Err("This file isn't a calendar the server can read.".into()); }
-    let list = r[0][1]["parsed"][&blob].clone();
-    let list = if list.is_array() { list } else { r[0][1]["parsed"].as_object().and_then(|o| o.values().next().cloned()).unwrap_or(json!([])) };
-    // one entry per event; a Group holds several
-    let mut out = vec![];
-    for e in list.as_array().cloned().unwrap_or_default() {
-        if e["@type"] == "Group" { out.extend(e["entries"].as_array().cloned().unwrap_or_default()); } else { out.push(e); }
+    let (blob, _) = c.upload_to_while(&acc, data, "text/calendar", budget)?;
+    let call = json!(["CalendarEvent/parse", {"accountId": acc, "blobIds": [blob]}, "p"]);
+    let r = if let Some(budget) = budget { c.bounded_call(call, budget)? } else { c.call(json!([call]))? };
+    if let Some(budget) = budget { budget()?; }
+    parsed_calendar(method_body(&r, "CalendarEvent/parse")?, &blob)
+}
+
+fn method_body<'a>(responses: &'a [Value], method: &str) -> Result<&'a Value, String> {
+    responses.first().filter(|r| r[0] == method).and_then(|r| r.get(1)).filter(|r| r.is_object())
+        .ok_or_else(|| format!("The server did not return a {method} result."))
+}
+
+fn parsed_calendar(response: &Value, blob: &str) -> Result<Vec<Value>, String> {
+    if response["notParsable"].as_array().is_some_and(|a| !a.is_empty()) { return Err("This file isn't a calendar the server can read.".into()); }
+    let items = response["parsed"][blob].as_array().or_else(|| response["parsed"].as_object()?.values().next()?.as_array());
+    let list = items.into_iter().flatten().flat_map(|e| {
+        if e["@type"] == "Group" { e["entries"].as_array().map(Vec::as_slice).unwrap_or_default() } else { std::slice::from_ref(e) }
+    }).filter(|e| e["@type"] == "Event" || e["@type"] == "Task" || e["start"].is_string());
+    validate_calendar(list).map(|items| items.into_iter().cloned().collect())
+}
+
+const MAX_IMPORT_ITEMS: usize = 1000;
+const MAX_IMPORT_RULES: usize = 128;
+const MAX_IMPORT_OVERRIDES: usize = 4096;
+
+/// Reject oversized calendars before cloning parsed data or building the preview.
+pub fn validate_calendar<'a>(items: impl IntoIterator<Item = &'a Value>) -> Result<Vec<&'a Value>, String> {
+    let mut out = Vec::new();
+    let mut total_rules = 0;
+    let mut total_overrides = 0;
+    for e in items {
+        if out.len() == MAX_IMPORT_ITEMS { return Err(format!("The calendar contains more than {MAX_IMPORT_ITEMS} items. Split it into smaller calendars.")); }
+        let rules = recurrence::rules(e).iter().chain(e["excludedRecurrenceRules"].as_array().into_iter().flatten());
+        let overrides = e["recurrenceOverrides"].as_object().map_or(0, Map::len);
+        let count = rules.clone().count();
+        if count > recurrence::MAX_RULES || overrides > recurrence::MAX_OVERRIDES || rules.into_iter().any(|r| {
+            recurrence::SELECTORS.iter().any(|k| r[*k].as_array().is_some_and(|a| a.len() > recurrence::MAX_SELECTOR_ENTRIES))
+        }) {
+            return Err("A calendar item has too many recurrence rules, selectors or exceptions.".into());
+        }
+        total_rules += count;
+        total_overrides += overrides;
+        if total_rules > MAX_IMPORT_RULES || total_overrides > MAX_IMPORT_OVERRIDES {
+            return Err("The calendar contains too many recurrence rules or exceptions. Split it into smaller calendars.".into());
+        }
+        out.push(e);
     }
-    Ok(out.into_iter().filter(|e| e["@type"] == "Event" || e["@type"] == "Task" || e["start"].is_string()).collect())
+    Ok(out)
 }
 
 /// The uids of every event the account holds, with their ids and calendars.
@@ -591,21 +632,24 @@ fn existing_uids(c: &Client, acc: &str) -> Result<Vec<(String, String, Value)>, 
     Ok(got.into_iter().filter_map(|e| Some((e["uid"].as_str()?.to_string(), e["id"].as_str()?.to_string(), e["calendarIds"].clone()))).collect())
 }
 
-/// Create events in batches of 50; returns (created, first refusal).
-fn create_batch(c: &Client, acc: &str, events: Vec<Value>) -> (usize, Option<String>) {
-    let mut made = 0;
-    let mut err = None;
+/// Create events in batches of 50. Keep a result for every submitted item in its input order.
+fn create_batch(c: &Client, acc: &str, events: Vec<Value>) -> Vec<Result<(), String>> {
+    let mut results = Vec::with_capacity(events.len());
     for chunk in events.chunks(50.min(c.max_set())) {
         let create: Map<String, Value> = chunk.iter().enumerate().map(|(i, e)| (format!("i{i}"), e.clone())).collect();
-        match c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false, "create": create}, "s"]])) {
-            Ok(r) => {
-                made += r[0][1]["created"].as_object().map(|o| o.len()).unwrap_or(0);
-                if let Some(e) = r[0][1]["notCreated"].as_object().and_then(|o| o.values().next()) { err.get_or_insert_with(|| crate::jmap::set_error(e)); }
-            }
-            Err(e) => { err.get_or_insert(e); }
+        let reply = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false, "create": create}, "s"]]));
+        let reply = reply.as_ref().map_err(Clone::clone).and_then(|r| method_body(r, "CalendarEvent/set"));
+        for i in 0..chunk.len() {
+            let id = format!("i{i}");
+            results.push(reply.as_ref().map_err(Clone::clone).and_then(|r| crate::jmap::created_id(r, &id).map(|_| ())));
         }
     }
-    (made, err)
+    results
+}
+
+fn set_result(body: &Value, ok: &str, refused: &str, id: &str) -> Result<(), String> {
+    if let Some(error) = body[refused].get(id) { return Err(crate::jmap::set_error(error)); }
+    body[ok].get(id).map(|_| ()).ok_or_else(|| "The server did not confirm the change.".into())
 }
 
 /// The line that asks whether to keep the file's reminders; empty when no event in it has any.
@@ -617,8 +661,14 @@ pub fn alerts_note(list: &[Value]) -> String {
     }
 }
 
-/// What an import did: (created, linked, skipped, first refusal).
-pub type Imported = (usize, usize, usize, Option<String>);
+#[derive(Default)]
+pub struct Imported {
+    pub created: usize,
+    pub linked: usize,
+    pub skipped: usize,
+    /// Index in the submitted selection and the reason it could not be imported.
+    pub failed: Vec<(usize, String)>,
+}
 
 /// Import parsed events into calendar `target` (namespaced id), with or without the file's alerts
 /// (asked only when the file has some; the answer defaults to keeping them). A uid is unique across
@@ -627,32 +677,46 @@ pub type Imported = (usize, usize, usize, Option<String>);
 pub fn import_events(c: &Client, target: &str, list: Vec<Value>, keep_alerts: bool) -> Result<Imported, String> {
     let (acc, raw) = calendar::server_ref(c, target);
     let known = existing_uids(c, &acc)?;
+    let mut by_uid = std::collections::HashMap::new();
+    for (uid, id, calendars) in known { by_uid.entry(uid).or_insert((id, calendars)); }
     let mut seen = std::collections::HashSet::new();
-    let (mut skipped, mut linked, mut new) = (0, 0, vec![]);
-    for e in list {
+    let mut out = Imported::default();
+    let (mut new, mut indexes) = (Vec::new(), Vec::new());
+    for (i, e) in list.into_iter().enumerate() {
         let uid = e["uid"].as_str().unwrap_or("").to_string();
-        if !uid.is_empty() && !seen.insert(uid.clone()) { skipped += 1; continue; }
-        match known.iter().find(|(u, _, _)| !uid.is_empty() && *u == uid) {
-            Some((_, _, cals)) if cals.get(&raw).is_some() => skipped += 1,
-            Some((_, id, cals)) => {
-                let mut ci = cals.clone();
-                ci[&raw] = json!(true);
-                if c.update("CalendarEvent/set", &acc, vec![(id.clone(), json!({"calendarIds": ci}))]).is_ok_and(|(n, _)| n > 0) { linked += 1; }
+        if !uid.is_empty() && !seen.insert(uid.clone()) { out.skipped += 1; continue; }
+        match by_uid.get(&uid).filter(|_| !uid.is_empty()) {
+            Some((_, cals)) if cals.get(&raw).is_some() => out.skipped += 1,
+            Some((id, cals)) => {
+                let mut ci = cals.as_object().cloned().unwrap_or_default();
+                ci.insert(raw.clone(), json!(true));
+                let result = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false,
+                    "update": {id: {"calendarIds": ci}}}, "u"]])).and_then(|r| set_result(method_body(&r, "CalendarEvent/set")?, "updated", "notUpdated", id));
+                match result {
+                    Ok(()) => out.linked += 1,
+                    Err(e) => out.failed.push((i, format!("Could not link: {e}"))),
+                }
             }
-            None => new.push(import_event(&e, &raw, keep_alerts)),
+            None => { indexes.push(i); new.push(import_event(&e, &raw, keep_alerts)); }
         }
     }
-    let (made, err) = create_batch(c, &acc, new);
-    Ok((made, linked, skipped, err))
+    for (i, result) in indexes.into_iter().zip(create_batch(c, &acc, new)) {
+        match result {
+            Ok(()) => out.created += 1,
+            Err(e) => out.failed.push((i, format!("Could not create: {e}"))),
+        }
+    }
+    out.failed.sort_by_key(|(i, _)| *i);
+    Ok(out)
 }
 
 /// "Imported 3 events, added 1 existing, 2 already there."
 pub fn import_summary(r: &Imported) -> String {
-    let (made, linked, skipped, err) = r;
-    let mut s = format!("Imported {made} event{}", if *made == 1 { "" } else { "s" });
+    let Imported { created, linked, skipped, failed } = r;
+    let mut s = format!("Imported {created} event{}", if *created == 1 { "" } else { "s" });
     if *linked > 0 { s += &format!(", added {linked} existing"); }
     if *skipped > 0 { s += &format!(", {skipped} already there"); }
-    if let Some(e) = err { s += &format!(". Some failed: {e}"); }
+    if !failed.is_empty() { s += &format!(", {} failed", failed.len()); }
     format!("{s}.")
 }
 
@@ -746,11 +810,11 @@ pub fn refresh_feed(c: &Client, sub: &Value) -> Result<usize, String> {
     let mut failed: Vec<String> = vec![];
     for chunk in destroy.chunks(c.max_set()) {
         let r = c.call(json!([["CalendarEvent/set", {"accountId": acc, "destroy": chunk}, "d"]]))?;
-        if let Some(nd) = r[0][1]["notDestroyed"].as_object() { failed.extend(nd.keys().map(|k| format!("{k}: not removed"))); }
+        if let Some(nd) = method_body(&r, "CalendarEvent/set")?["notDestroyed"].as_object() { failed.extend(nd.keys().map(|k| format!("{k}: not removed"))); }
     }
     if !unlink.is_empty() { failed.extend(c.update("CalendarEvent/set", &acc, unlink)?.1); }
     // still in the feed: take what the feed changed
-    const FEED: [&str; 9] = ["title", "description", "start", "duration", "timeZone", "showWithoutTime", "locations", "recurrenceRules", "status"];
+    const FEED: [&str; 10] = ["title", "description", "start", "duration", "timeZone", "showWithoutTime", "locations", "recurrenceRules", "recurrenceRule", "status"];
     let mut changes = vec![];
     for f in &feed {
         let Some(uid) = f["uid"].as_str() else { continue };
@@ -768,13 +832,58 @@ pub fn refresh_feed(c: &Client, sub: &Value) -> Result<usize, String> {
     let mut seen = std::collections::HashSet::new();
     let new: Vec<Value> = feed.iter().filter(|e| e["uid"].as_str().is_none_or(|u| !have_uids.contains(u) && seen.insert(u.to_string()))) .map(|e| sanitize_feed(e, &raw)).collect();
     let want = new.len();
-    let (made, err) = create_batch(c, &acc, new);
+    let results = create_batch(c, &acc, new);
+    let made = results.iter().filter(|r| r.is_ok()).count();
+    let err = results.into_iter().find_map(Result::err);
     if made < want { failed.push(err.unwrap_or_else(|| format!("{} events not added", want - made))); }
     if !failed.is_empty() { return Err(refresh_error(&failed)); }
     Ok(made)
 }
 
 const FEED_MAX_BYTES: u64 = 20_000_000;
+pub const FEED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub const FEED_TIMED_OUT: &str = "The calendar took too long to read. Try again.";
+
+pub struct FeedRead {
+    cancelled: std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+}
+
+impl FeedRead {
+    pub fn new(timeout: std::time::Duration) -> Self {
+        Self { cancelled: false.into(), deadline: std::time::Instant::now() + timeout }
+    }
+
+    pub fn cancel(&self) { self.cancelled.store(true, std::sync::atomic::Ordering::Release); }
+
+    pub fn checkpoint(&self) -> Result<(), String> {
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("Calendar import cancelled.".into()); }
+        if std::time::Instant::now() >= self.deadline { return Err(FEED_TIMED_OUT.into()); }
+        Ok(())
+    }
+
+    pub fn remaining(&self) -> Result<std::time::Duration, String> {
+        self.checkpoint()?;
+        Ok(self.deadline.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    pub fn wait<F: std::future::Future>(&self, future: F) -> Result<F::Output, String> {
+        static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> = std::sync::OnceLock::new();
+        let rt = RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all()
+            .worker_threads(1).max_blocking_threads(4).build().map_err(|e| e.to_string())).as_ref().map_err(Clone::clone)?;
+        rt.block_on(async {
+            let mut future = std::pin::pin!(future);
+            loop {
+                self.checkpoint()?;
+                let left = self.deadline.saturating_duration_since(std::time::Instant::now());
+                if let Ok(value) = tokio::time::timeout(left.min(std::time::Duration::from_millis(20)), future.as_mut()).await {
+                    self.checkpoint()?;
+                    return Ok(value);
+                }
+            }
+        })
+    }
+}
 
 /// GET the feed. Every address (the first and each redirect, at most 5) is checked by
 /// `feed_guard` before it is requested: not this computer or a local network, and for a name every
@@ -783,19 +892,31 @@ const FEED_MAX_BYTES: u64 = 20_000_000;
 /// is never read past FEED_MAX_BYTES (checked while reading). A system proxy is not used: it
 /// would resolve the name itself, beyond the check.
 pub fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
-    crate::feed_guard::follow(url, &crate::feed_guard::system_resolve, request_feed)
+    fetch_feed_while(url, &FeedRead::new(FEED_TIMEOUT))
 }
 
-fn request_feed(hop: &crate::feed_guard::Hop) -> Result<crate::feed_guard::Step, String> {
-    use std::io::Read;
+pub fn fetch_feed_while(url: &str, read: &FeedRead) -> Result<Vec<u8>, String> {
+    let resolve = |host: &str, port| {
+        let host = host.to_owned();
+        // The OS resolver itself may keep running after cancellation. The bounded Tokio pool
+        // owns it, and a late answer cannot start a request or reach an upload.
+        read.wait(async move { tokio::task::spawn_blocking(move || crate::feed_guard::system_resolve(&host, port)).await })
+            .map_err(std::io::Error::other)?.map_err(std::io::Error::other)?
+    };
+    let result = crate::feed_guard::follow(url, &resolve, |hop| read.wait(request_feed(hop))?);
+    read.checkpoint()?;
+    result
+}
+
+async fn request_feed(hop: &crate::feed_guard::Hop) -> Result<crate::feed_guard::Step, String> {
     use crate::feed_guard::Step;
-    let mut b = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).user_agent("mdmail calendar")
+    let mut b = reqwest::Client::builder().user_agent("mdmail calendar")
         .redirect(reqwest::redirect::Policy::none()).no_proxy();
     if let Some(pin) = &hop.pin { b = b.resolve_to_addrs(&hop.host, pin); }
     let http = b.build().map_err(|e| e.to_string())?;
     let mut req = http.get(hop.url.clone());
     if let Some((user, pass)) = &hop.auth { req = req.basic_auth(user, Some(pass)); }
-    let resp = req.send().map_err(|e| format!("Could not fetch the calendar: {}", e.without_url()))?;
+    let mut resp = req.send().await.map_err(|e| format!("Could not fetch the calendar: {}", e.without_url()))?;
     let status = resp.status();
     if crate::redirect::is_redirect(status.as_u16()) {
         return Ok(Step::Redirect(resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from)));
@@ -804,8 +925,10 @@ fn request_feed(hop: &crate::feed_guard::Hop) -> Result<crate::feed_guard::Step,
     if !status.is_success() { return Err(format!("The calendar address answered {status}.")); }
     if resp.content_length().is_some_and(|n| n > FEED_MAX_BYTES) { return Err("The calendar is too large.".into()); }
     let mut body = vec![];
-    resp.take(FEED_MAX_BYTES + 1).read_to_end(&mut body).map_err(|_| "Could not read the calendar download.")?;
-    if body.len() as u64 > FEED_MAX_BYTES { return Err("The calendar is too large.".into()); }
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "Could not read the calendar download.")? {
+        if (body.len() + chunk.len()) as u64 > FEED_MAX_BYTES { return Err("The calendar is too large.".into()); }
+        body.extend_from_slice(&chunk);
+    }
     // Some servers serve .ics as plain text. Check the calendar header in the body itself.
     let head = String::from_utf8_lossy(&body[..body.len().min(4096)]);
     if !head.trim_start_matches('\u{feff}').trim_start().lines().next().is_some_and(|line| line.trim_end().eq_ignore_ascii_case("BEGIN:VCALENDAR")) {
@@ -861,7 +984,7 @@ pub(crate) mod url_fixture {
         let result = crate::feed_guard::follow(&url, &resolve, |hop| {
             assert_eq!(hop.url.as_str(), url);
             let fixture = crate::feed_guard::Hop { url: hop.url.clone(), host: hop.host.clone(), pin: Some(vec![addr]), auth: None };
-            request_feed(&fixture)
+            FeedRead::new(FEED_TIMEOUT).wait(request_feed(&fixture))?
         });
         server.join().unwrap();
         result
@@ -879,6 +1002,43 @@ pub(crate) mod url_fixture {
         let html = calendar(b"<html>BEGIN:VCALENDAR is mentioned in an error page</html>");
         assert!(fetch(html).unwrap_err().contains("doesn't return a calendar"));
         assert!(fetch(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()).unwrap_err().contains("not found"));
+    }
+
+    #[test]
+    fn cancellation_closes_a_stalled_download_before_the_parser_can_start() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let read = Arc::new(FeedRead::new(Duration::from_secs(5)));
+        let (connected, ready) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut header = Vec::new();
+            let mut b = [0];
+            while !header.ends_with(b"\r\n\r\n") { conn.read_exact(&mut b).unwrap(); header.push(b[0]); }
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\nBEGIN:VCALENDAR\r\n").unwrap();
+            connected.send(()).unwrap();
+            match conn.read(&mut b) {
+                Ok(0) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {}
+                other => panic!("download connection stayed open: {other:?}"),
+            }
+        });
+        let worker_read = read.clone();
+        let worker = std::thread::spawn(move || -> Result<(), String> {
+            let hop = crate::feed_guard::Hop { url: format!("http://{addr}/calendar.ics").parse().unwrap(), host: addr.ip().to_string(), pin: None, auth: None };
+            worker_read.wait(request_feed(&hop))?.map(|_| panic!("cancelled bytes must not reach the parser"))
+        });
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        read.cancel();
+        assert_eq!(worker.join().unwrap().unwrap_err(), "Calendar import cancelled.");
+        server.join().unwrap();
+
+        let deadline = FeedRead::new(Duration::from_millis(35));
+        let stuck_lookup = async { tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(600))).await };
+        let start = Instant::now();
+        assert_eq!(deadline.wait(stuck_lookup).unwrap_err(), FEED_TIMED_OUT);
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }
 
@@ -950,7 +1110,8 @@ pub fn save_subscription(c: &Client, id: &str, url: &str, name: &str, color: &st
         None if !id.is_empty() => return Err("This subscription is no longer here.".into()),
         None => {
             let r = c.call(json!([["Calendar/set", {"accountId": acc, "create": {"c": {"name": name, "color": color, "isVisible": true, "isSubscribed": true}}}, "c"]]))?;
-            let cal = r[0][1]["created"]["c"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["c"]))?;
+            let body = method_body(&r, "Calendar/set")?;
+            let cal = body["created"]["c"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&body["notCreated"]["c"]))?;
             let sub = json!({"id": calendar::new_uid(), "url": url, "calendarId": cal, "accountId": acc, "owner": owner(c), "name": name, "color": color,
                 "refreshInterval": interval, "lastRefreshed": chrono::Utc::now().timestamp_millis()});
             match refresh_feed(c, &sub) {
@@ -1033,6 +1194,74 @@ pub fn prune_subscriptions(c: &Client, cals: &[Value]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_complexity_is_checked_after_flattening_and_missing_replies_are_errors() {
+        let event = json!({"@type": "Event", "start": "2026-12-01T10:00:00"});
+        let group = json!({"parsed":{"blob":[{"@type":"Group", "entries":vec![event.clone(); MAX_IMPORT_ITEMS + 1]}]}});
+        assert!(parsed_calendar(&group, "blob").unwrap_err().contains("1000"));
+        let mut too_many_rules = event.clone();
+        too_many_rules["excludedRecurrenceRules"] = json!(vec![json!({"frequency":"yearly"}); recurrence::MAX_RULES + 1]);
+        assert!(validate_calendar([&too_many_rules]).unwrap_err().contains("recurrence"));
+        let mut too_many_overrides = event.clone();
+        too_many_overrides["recurrenceOverrides"] = Value::Object((0..=recurrence::MAX_OVERRIDES).map(|i| (i.to_string(), json!({}))).collect());
+        assert!(validate_calendar([&too_many_overrides]).unwrap_err().contains("exceptions"));
+        let mut with_rule = event;
+        with_rule["recurrenceRules"] = json!([{"frequency":"yearly"}]);
+        assert!(validate_calendar(std::iter::repeat_n(&with_rule, MAX_IMPORT_RULES + 1)).unwrap_err().contains("Split"));
+        assert!(method_body(&[], "CalendarEvent/parse").unwrap_err().contains("parse result"));
+        let empty = Client::fake("https://example.test", "a", &[CAL], |_| Ok(vec![]));
+        assert!(import_events(&empty, "target", vec![], true).err().unwrap().contains("no method responses"));
+        assert!(parse_ics_while(&empty, vec![], Some(&|| Err("cancelled before upload".into()))).unwrap_err().contains("before upload"));
+    }
+
+    #[test]
+    fn partial_import_records_refused_links_and_later_batch_failures_for_retry() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let retrying = Arc::new(AtomicBool::new(false));
+        let create_calls = Arc::new(AtomicUsize::new(0));
+        let (retry, batches) = (retrying.clone(), create_calls.clone());
+        let c = Client::fake("https://example.test", "a", &[CAL], move |calls| {
+            let request = &calls[0];
+            let method = request[0].as_str().unwrap();
+            let args = &request[1];
+            let result = match method {
+                "CalendarEvent/query" => json!({"ids":["found"], "total":1}),
+                "CalendarEvent/get" => json!({"list":[{"id":"found", "uid":"existing", "calendarIds":{"other":true}}]}),
+                "CalendarEvent/set" if !args["update"].is_null() => {
+                    assert_eq!(args["sendSchedulingMessages"], false);
+                    if retry.load(Ordering::Relaxed) { json!({"updated":{"found":null}}) }
+                    else { json!({"notUpdated":{"found":{"type":"forbidden", "description":"Link refused"}}}) }
+                }
+                "CalendarEvent/set" => {
+                    assert_eq!(args["sendSchedulingMessages"], false);
+                    let batch = batches.fetch_add(1, Ordering::Relaxed);
+                    if batch == 1 { return Err("The second batch failed".into()); }
+                    let mut made: Map<String, Value> = args["create"].as_object().unwrap().keys().map(|k| (k.clone(), json!({"id":k}))).collect();
+                    if batch == 0 {
+                        made.remove("i7");
+                        json!({"created":made, "notCreated":{"i7":{"type":"invalidProperties", "properties":["title"], "description":"Invalid event title"}}})
+                    } else { json!({"created":made}) }
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(vec![json!([method, result, request[2]])])
+        });
+        let events: Vec<_> = std::iter::once("existing".into()).chain((0..52).map(|i| format!("new-{i}")))
+            .map(|uid| json!({"uid":uid, "title":"Event", "start":"2026-12-01T10:00:00"})).collect();
+        let result = import_events(&c, "target", events.clone(), true).unwrap();
+        assert_eq!((result.created, result.linked, result.skipped), (49, 0, 0));
+        assert_eq!(result.failed.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 8, 51, 52]);
+        assert!(result.failed[0].1.starts_with("Could not link:") && result.failed[0].1.contains("permission"));
+        assert!(result.failed[1].1.contains("Invalid event title"));
+        assert!(result.failed[2..].iter().all(|(_, e)| e.contains("second batch failed")));
+        assert!(import_summary(&result).contains("4 failed"));
+        retrying.store(true, Ordering::Relaxed);
+        let retry = result.failed.iter().map(|(i, _)| events[*i].clone()).collect();
+        let result = import_events(&c, "target", retry, true).unwrap();
+        assert_eq!((result.created, result.linked), (3, 1));
+        assert!(result.failed.is_empty());
+    }
 
     /// The cards are process-wide (a session's start clears them from the sign-in's thread), so
     /// the tests that set them take turns.
