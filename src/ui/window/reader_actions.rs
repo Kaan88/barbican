@@ -180,6 +180,7 @@ mod row_source_tests {
                 let name = c[0].as_str().unwrap_or("").to_string();
                 out.push(match name.as_str() {
                     "Mailbox/get" => json!([name, {"list": [{"id": "in", "role": "inbox", "name": "Inbox"}, {"id": format!("trash-{acct}"), "role": "trash", "name": "Trash"}], "state": "s"}, c[2]]),
+                    "Email/set" if c[1]["destroy"].is_array() => json!([name, {"destroyed": c[1]["destroy"]}, c[2]]),
                     _ => json!([name, {"updated": {}}, c[2]]),
                 });
             }

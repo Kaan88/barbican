@@ -1104,12 +1104,18 @@ fn shared_junk_lookup_does_not_use_a_same_named_primary_id() {
     install_mailboxes("own", "scope", vec![json!({"id": "same", "role": "junk"}), json!({"id": "other", "role": "inbox"})]);
     shared_mail::install("scope".into(), login.into(), vec![Account {
         id: "shared".into(), name: "Team".into(), error: None,
-        boxes: vec![json!({"id": "same", "role": "inbox"}), json!({"id": "other", "role": "junk"})],
+        boxes: vec![json!({"id": "same", "role": "inbox"}), json!({"id": "other", "role": "junk"}),
+            json!({"id": "bin", "role": "trash"})],
     }]);
     let m = |folder: &str| json!({"id": row_id(login, Some("shared"), "m"), "mailboxIds": {folder: true}});
     assert!(!in_junk(&m("same")));
     assert!(in_junk(&m("other")));
     assert!(in_junk(&json!({"id": "m", "mailboxIds": {"same": true}})));
+    let in_trash = m("bin");
+    let key = in_trash["id"].as_str().unwrap().to_string();
+    set_conv_messages(vec![in_trash]);
+    assert_eq!(role_groups(CONV, std::slice::from_ref(&key)), vec![("trash".into(), vec![key.clone()])]);
+    set_conv_messages(vec![]);
     shared_mail::clear();
 }
 
