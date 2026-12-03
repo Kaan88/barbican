@@ -2188,6 +2188,31 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
   white, grey, then light). It is inside the page (the reader shell's `reshow`/`reveal`, the view
   stays placed), `theme-reader` in tools/flicker.
 
+## v32-flicker2 — theme switch with a page open (2026-12-03)
+
+- Root cause (mdmail): the reader shell's `__bb.reveal` (`src/mailview.rs`) set a new frame's
+  `opacity='0'` and its `transition` in one style change. The frame's computed opacity was still 1,
+  from while it was hidden, so the browser ran a transition from 1 down to 0 and back up two frames
+  later. The new page showed whole for a frame, then the old page showed through it (dark 32 → 255
+  → 181 → 224 → light). The frame is now made at `opacity:0`, the fade only goes up, and a reveal
+  without a fade is a cut (`a_revealed_frame_fades_up_from_transparent`). The same frame-level fix
+  removes the one-frame new-page flash from every faded reveal, including opening a message.
+- Conversation cards: `card_pages` blanked a page whose colours changed, so the card cut to an
+  empty page of the new colour ahead of the window's cross-fade. Now it is shown again over its old
+  frame (`MailWeb::reshow`) and keeps its owner, height and scroll.
+- Files previews are always the dark surface and are not shown again, so a theme switch only
+  cross-fades the window around them. High contrast does not reshow pages: `Event::Contrast` is not
+  handled, and the contrast CSS applies at the next show. This was read from the code. I did not
+  capture it, because toggling Windows high contrast changes the owner's desktop.
+- tools/flicker: `theme-repeat`, `theme-card` and `theme-files` record each switch separately.
+  WGC flags with 6 trials per direction: reader 11 in 7 of 12 trials before, 0 of 12 after. Cards
+  51 in 12 of 12 before, 0 after. Files 0 on both builds. Regression reruns on the fixed build had
+  no short flashes in park-repeat, card menu, reader menu or park-restyle. Files showed only
+  WebView2's PDF viewer frames, as main does in an A/B. Evidence: `../review/img/flicker2/`.
+- Verification: 2,088 unit tests and both integration tests passed, with 35 ignored. The release
+  build had zero warnings. Mockshot passed 50 of 50 probes on 12 reader, thread, card and Files
+  screens in light and dark, and the app never came to the front.
+
 ## v32-pin3 (2026-12-03)
 
 - Pin `mdshared-ui`, `mdshared-app` and `mdshared-text` to `3d1bae2`. The toolkit range contains the envelope glyph, the two optional Dropdown behaviors and PropGrid typography. `Dropdown::selected()` keeps its `Option<usize>` signature. mdmail has no callers on that widget.
