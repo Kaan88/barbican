@@ -165,6 +165,7 @@ impl Shell {
     /// The control with a tip under the pointer at `x, y`, if any.
     pub(super) fn tip_at(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> Option<Over<String>> {
         if self.signed_out() || self.menu.is_some() || self.modal_open() || self.popups().over(x, y) { return None; }
+        if let Some(tip) = self.ai_tip(x, y) { return Some(tip); }
         let (w, _) = cx.size();
         let f = self.frame(cx);
         for (n, b) in [(0, WinButton::Close), (1, WinButton::Max), (2, WinButton::Min)] {

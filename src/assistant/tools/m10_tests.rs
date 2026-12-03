@@ -1,5 +1,5 @@
-use super::{fake, run_tool, Approve, Ctx, Host, Risk};
-use crate::assistant::{config::{Actions, Settings}, context::MessageRef, Cancel, ToolCall};
+use super::{fake, run_tool, Approve, Ctx, Host, Navigation, NavigationTarget, Risk};
+use crate::assistant::{config::{Actions, Settings}, Cancel, ToolCall};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -91,21 +91,19 @@ fn upload_needs_approval_and_download_keeps_truncated_json_valid() {
 }
 
 #[derive(Default)]
-struct Window(Mutex<Vec<String>>);
+struct Window(Mutex<Vec<String>>, bool);
 
 impl Host for Window {
     fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { panic!("a navigation tool never asks") }
-    fn open_message(&self, m: MessageRef<'_>) -> Result<(), String> {
-        self.0.lock().unwrap().push(format!("{}/{}/{}", m.login, m.account, m.id));
-        Ok(())
-    }
-    fn show_folder(&self, login: &str, account: &str, id: &str) -> Result<(), String> {
-        self.0.lock().unwrap().push(format!("{login}/{account}/{id}"));
-        Ok(())
-    }
-    fn open_contacts(&self) -> Result<(), String> {
-        self.0.lock().unwrap().push("contacts".into());
-        Ok(())
+    fn navigate(&self, target: &NavigationTarget) -> Result<Navigation, String> {
+        if self.1 { return Ok(Navigation::Deferred); }
+        let path = match target {
+            NavigationTarget::Message(m) => format!("{}/{}/{}", m.login, m.account, m.id),
+            NavigationTarget::Folder { login, account, id } => format!("{login}/{account}/{id}"),
+            NavigationTarget::Contacts => "contacts".into(),
+        };
+        self.0.lock().unwrap().push(path);
+        Ok(Navigation::Opened)
     }
 }
 
@@ -118,6 +116,31 @@ fn window_tools_call_only_the_host() {
     call(&c, "show_folder", json!({"folder": "/Inbox/Clients"}));
     call(&c, "open_address_book", json!({}));
     assert_eq!(*h.0.lock().unwrap(), ["l1/a/M1", "l1/a/work", "contacts"]);
+    assert!(s.calls("Email/set").is_empty());
+}
+
+#[test]
+fn superseded_window_tools_return_links_without_performing_navigation() {
+    let s = fake::store();
+    let host = Arc::new(Window(Mutex::default(), true));
+    let ctx = context(&s, Actions::Off, host.clone());
+    let cases = [
+        ("open_message", json!({"id": fake::message("M1")}), NavigationTarget::Message(super::mail::MessageId {
+            login: "l1".into(), account: "a".into(), id: "M1".into(),
+        }), "Open Lunch on Thursday"),
+        ("show_folder", json!({"folder": "/Inbox/Clients"}), NavigationTarget::Folder {
+            login: "l1".into(), account: "a".into(), id: "work".into(),
+        }, "Open /Inbox/Clients"),
+        ("open_address_book", json!({}), NavigationTarget::Contacts, "Open Contacts"),
+    ];
+    for (name, args, target, label) in cases {
+        let call = ToolCall { id: "test".into(), name: name.into(), args, invalid: false };
+        let result = run_tool(&call, &ctx).unwrap();
+        assert!(!result.is_error);
+        assert!(result.content.contains("Navigation was deferred"));
+        assert_eq!(result.navigation, Some((target, label.into())));
+    }
+    assert!(host.0.lock().unwrap().is_empty());
     assert!(s.calls("Email/set").is_empty());
 }
 

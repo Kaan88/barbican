@@ -489,6 +489,12 @@ impl Settings {
         settings
     }
 
+    /// Saves the panel's effort choice, migrating a legacy key before creating the v2 object.
+    pub(crate) fn save_effort(&mut self, effort: &str) -> Result<(), String> {
+        self.effort = update_v2_settings(|settings| settings.effort = effort.into())?.effort;
+        Ok(())
+    }
+
     /// Saves the object into `settings.json` (keeping the file's other entries) and the keys into
     /// the keystore (a blank key removes its entry). Refuses to write over a `settings.json` that
     /// does not parse, so a damaged file is never replaced by one holding only this object.
@@ -1335,6 +1341,26 @@ mod tests {
         for name in [OLD_SECRET, OPENAI_SECRET, ANTHROPIC_SECRET] {
             crate::secrets::delete(name);
         }
+    }
+
+    #[test]
+    fn changing_panel_effort_migrates_the_legacy_anthropic_key_before_creating_v2() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        let mut file = json!({"provider": 1, "base": "https://gateway.example.test"});
+        assert!(write_entry(OLD_SECRET, "sk-stored-effort", "https://approved.example.test"));
+        write_file(&file).unwrap();
+        let mut panel = Settings::load_from(&file, &crate::secrets::get);
+        panel.save_effort("high").unwrap();
+        assert_eq!(panel.effort, "high");
+        file = read_file().unwrap();
+        let settings = Settings::load_from(&file, &crate::secrets::get);
+        assert_eq!(settings.default_provider, Kind::Anthropic);
+        assert_eq!(settings.anthropic_key, "sk-stored-effort");
+        assert_eq!(settings.effort, "high");
+        assert_eq!(origin_in_store(ANTHROPIC_SECRET).as_deref(), Some("https://approved.example.test"));
+        assert!(key_check(&settings, Kind::Anthropic, "https://gateway.example.test").is_err());
+        clean_store();
     }
 
     fn origin_in_store(name: &str) -> Option<String> {

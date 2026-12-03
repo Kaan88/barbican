@@ -17,6 +17,7 @@ pub struct Saved {
     pub window: Option<String>,
     pub sidebar: Option<String>,
     pub list: Option<String>,
+    pub assistant_width: Option<f32>,
 }
 
 impl Saved {
@@ -24,7 +25,10 @@ impl Saved {
         let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
         // a value longer than any real line is not believed
         let line = |k: &str| v[k].as_str().filter(|s| !s.is_empty() && s.len() < 8192).map(String::from);
-        Saved { window: line("window"), sidebar: line("sidebar"), list: line("list") }
+        Saved {
+            window: line("window"), sidebar: line("sidebar"), list: line("list"),
+            assistant_width: v["assistantWidth"].as_f64().map(|w| assistant_width(w as f32)),
+        }
     }
 
     pub fn to_json(&self) -> String {
@@ -32,6 +36,7 @@ impl Saved {
         for (k, x) in [("window", &self.window), ("sidebar", &self.sidebar), ("list", &self.list)] {
             if let Some(x) = x { v[k] = json!(x); }
         }
+        if let Some(w) = self.assistant_width { v["assistantWidth"] = json!(assistant_width(w)); }
         serde_json::to_string_pretty(&v).unwrap_or_default()
     }
 }
@@ -58,6 +63,35 @@ fn write_atomic(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// The 1 px line between two panes (the mockups' `.split`): the last pixel of the left pane's rect.
 pub const SPLIT: f32 = 1.0;
+pub const ASSISTANT_DEFAULT: f32 = 380.0;
+pub const ASSISTANT_MIN: f32 = 260.0;
+
+pub fn assistant_width(width: f32) -> f32 {
+    if width.is_finite() { width.clamp(280.0, 900.0).round() } else { ASSISTANT_DEFAULT }
+}
+
+/// The minimum practical reader and panel fit before applying the preferred width.
+pub fn assistant_frame(area: Rect, preferred: f32, other_min: f32) -> (Rect, Rect, Rect) {
+    let min = ASSISTANT_MIN.min(area.w);
+    let width = assistant_width(preferred).min((area.w - other_min).max(min));
+    Splitter::new(Hold::B(width)).rects(area, Axis::Horizontal)
+}
+
+#[cfg(test)]
+#[test]
+fn assistant_width_round_trips_and_window_constraints_do_not_change_the_preference() {
+    let saved = Saved { assistant_width: Some(572.0), ..Saved::default() };
+    assert_eq!(Saved::parse(&saved.to_json()), saved);
+    assert_eq!(Saved::parse(r#"{"assistantWidth":40}"#).assistant_width, Some(280.0));
+    assert_eq!(Saved::parse(r#"{"assistantWidth":1100}"#).assistant_width, Some(900.0));
+    assert_eq!(Saved::parse("{}").assistant_width.unwrap_or(ASSISTANT_DEFAULT), 380.0);
+    let width = saved.assistant_width.unwrap();
+    let small = assistant_frame(Rect::new(0.0, 0.0, 650.0, 710.0), width, 600.0);
+    assert_eq!(small.2.w, 260.0);
+    let large = assistant_frame(Rect::new(0.0, 0.0, 1500.0, 710.0), width, 600.0);
+    assert_eq!(large.2.w, 572.0);
+    assert_eq!(large.0.right(), large.2.x);
+}
 
 /// The content's top border: the panes under the title row start this far below it.
 pub const CONTENT_TOP: f32 = 1.0;
@@ -88,6 +122,15 @@ pub struct Frame {
     pub list: Rect,
     pub list_grip: Rect,
     pub reader: Rect,
+    pub assistant: Rect,
+    pub assistant_grip: Rect,
+}
+
+impl Frame {
+    pub fn mail_area(&self) -> Rect {
+        if self.assistant.w <= 0.0 { self.content }
+        else { Rect::new(self.content.x, self.content.y, self.assistant.x - self.content.x, self.content.h) }
+    }
 }
 
 /// The area right of the rail and under the title row: what the sidebar splitter cuts.
@@ -112,6 +155,8 @@ pub fn frame(w: f32, h: f32, m: &Metrics, side: &Splitter, list: &Splitter) -> F
         list: list_r,
         list_grip,
         reader,
+        assistant: Rect::default(),
+        assistant_grip: Rect::default(),
     }
 }
 
@@ -378,7 +423,7 @@ mod tests {
 
     #[test]
     fn saved_sizes_round_trip_and_bad_ones_are_dropped() {
-        let s = Saved { window: Some("w".into()), sidebar: Some("a:240;a".into()), list: None };
+        let s = Saved { window: Some("w".into()), sidebar: Some("a:240;a".into()), list: None, assistant_width: None };
         assert_eq!(Saved::parse(&s.to_json()), s);
         assert_eq!(Saved::parse("not json"), Saved::default());
         assert_eq!(Saved::parse(r#"{"sidebar": 5, "list": ""}"#), Saved::default());

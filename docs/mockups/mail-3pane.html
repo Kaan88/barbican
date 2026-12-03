@@ -49,5 +49,15 @@ tb.onclick=function(){t=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=
 })();
 </script>
 <script src="reader-states.js"></script>
+<script>
+if (new URLSearchParams(location.search).has("assistant")) {
+  const content = document.querySelector(".content");
+  content.style.marginRight = "380px";
+  const list = content.querySelector(".list");
+  list.style.width = "294px";
+  const tools = content.querySelectorAll(".cmdbar > .btn");
+  for (const tool of Array.from(tools).slice(5, -1)) tool.style.display = "none";
+}
+</script>
 </body>
 </html>

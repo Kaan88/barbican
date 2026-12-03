@@ -221,15 +221,21 @@ impl Shell {
         Ok(())
     }
 
-    pub(super) fn assistant_draft_card(&mut self, cx: &mut Cx<'_, Msg>, text: &str, reply: Option<(&str, &serde_json::Value)>) {
-        let Some((row, message)) = reply else { return self.compose_new(cx, "", "", "", "", text); };
-        if self.composer_busy(cx) { return; }
-        self.compose_answer(cx, actions::Kind::Reply, row, message);
+    pub(super) fn assistant_draft_card(&mut self, cx: &mut Cx<'_, Msg>, text: &str,
+        reply: Option<(&str, &serde_json::Value)>, action: actions::Kind) -> Result<(), String> {
+        if self.composer.is_some() || self.composer_busy(cx) { return Err("Close or park the current composer first.".into()); }
+        let Some((row, message)) = reply else {
+            self.compose_new(cx, "", "", "", "", text);
+            return Ok(());
+        };
+        self.compose_answer(cx, action, row, message);
+        if self.composer.is_none() { return Err("Could not open the reply.".into()); }
         let mut doc = crate::rte::model::Doc::from_text(text);
         doc.blocks.extend(crate::rte::doc().blocks);
         crate::rte::set_doc(doc);
         if let Some(c) = self.composer.as_mut() { c.body_dirty = true; }
         cx.request_redraw_all();
+        Ok(())
     }
 
     /// A new message with the open message attached as .eml. `source`: the message's own client

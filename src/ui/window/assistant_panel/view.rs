@@ -1,0 +1,1323 @@
+//! Dock chrome, native input and hit geometry. Transcript layouts are cached per row.
+use super::*;
+use mdshared_ui::{cursor::Cursor, menu, scroll, textarea::AreaColors, tooltip::Over};
+use parley_panel::{Affinity, Cursor as TextCursor, Selection};
+use std::time::Instant;
+
+const SPARKLE: &str = "M8 2l1.2 3.1 3.1 1.2-3.1 1.2L8 10.7 6.8 7.5 3.7 6.3l3.1-1.2z M12.7 10l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z";
+const RESET: &str = "M2.5 6a5.8 5.8 0 1 1 0 4M2.5 2.5V6H6";
+const SETTINGS: &str = "M6.8 2h2.4l.4 1.7 1.2.7 1.7-.5 1.2 2.1-1.2 1.2v1.5l1.2 1.2-1.2 2.1-1.7-.5-1.2.7-.4 1.8H6.8l-.4-1.8-1.2-.7-1.7.5-1.2-2.1 1.2-1.2V7.2L2.3 6l1.2-2.1 1.7.5 1.2-.7z M10 8a2 2 0 1 1-4 0 2 2 0 0 1 4 0z";
+const CHEVRON: &str = "M4 6l4 4 4-4";
+const SEND: &str = "M8 13V3M3.5 7.5L8 3l4.5 4.5";
+const STOP: &str = "M4 4h8v8H4z";
+const TICK: &str = "mdmail.assistant.tick";
+const EFFORT: [(&str, &str); 5] = [("", "Auto"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("max", "Max")];
+
+#[derive(Clone)]
+pub(super) enum Choice { Prompt(MenuItem), Provider(String), Effort(&'static str), Heading }
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
+struct Piece(usize, usize, usize);
+
+#[derive(Clone, Copy)]
+struct TextSelection {
+    anchor: (Piece, usize),
+    end: (Piece, usize),
+}
+
+impl TextSelection {
+    fn range(self, piece: Piece, len: usize) -> Option<std::ops::Range<usize>> {
+        let (first, start) = self.anchor.min(self.end);
+        let (last, end) = self.anchor.max(self.end);
+        if piece.0 != first.0 || piece.1 != first.1 || piece < first || piece > last { return None; }
+        Some((if piece == first { start.min(len) } else { 0 })..(if piece == last { end.min(len) } else { len }))
+    }
+
+    fn copy<'a>(self, mut text: impl FnMut(Piece) -> Option<&'a str>) -> String {
+        let first = self.anchor.min(self.end).0;
+        let last = self.anchor.max(self.end).0;
+        (first.2..=last.2).filter_map(|i| {
+            let piece = Piece(first.0, first.1, i);
+            let text = text(piece)?;
+            text.get(self.range(piece, text.len())?)
+        }).collect::<Vec<_>>().join("\n")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ScrollId { Log, Item(usize, usize) }
+
+#[derive(Clone, Copy)]
+struct Scrollbar {
+    id: ScrollId,
+    area: Rect,
+    track: Rect,
+    thumb: Rect,
+    extent: f32,
+    max: f32,
+    horizontal: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Grip { offset: f32, width: Option<f32> }
+
+#[derive(Default)]
+pub(super) struct View {
+    pub focus: Option<Hit>,
+    pub pressed: Option<Hit>,
+    pub reveal_pending: bool,
+    pub close_confirmation: Option<usize>,
+    approval_painted: HashMap<usize, Instant>,
+    pub menu: Option<menu::Menu<Choice>>,
+    menu_press: bool,
+    hit_rects: Vec<(Hit, Rect)>,
+    context: Option<(String, Rect)>,
+    selection_tip: Option<(String, Rect)>,
+    links: Vec<(String, Rect)>,
+    text: Vec<(Piece, Rect, Rect)>,
+    selected: Option<TextSelection>,
+    selecting: bool,
+    bars: Vec<Scrollbar>,
+    offsets: HashMap<ScrollId, f32>,
+    bar_drag: Option<(ScrollId, f32)>,
+    input: Option<Area>,
+    pub caret: Option<Rect>,
+    body: Rect,
+    grip: Option<Grip>,
+    ime: bool,
+    style: Option<(f32, f32, f32, Palette, bool)>,
+    copied: Option<(Hit, Instant)>,
+    draft_failure: Option<(usize, usize, DraftAction, String)>,
+    draft_load: Option<Arc<()>>,
+    typing_visible: bool,
+}
+
+impl View {
+    pub fn blur(&mut self) {
+        self.focus = None;
+        self.reveal_pending = false;
+        self.close_confirmation = None;
+        self.pressed = None;
+        self.menu = None;
+        self.selecting = false;
+        self.bar_drag = None;
+        self.ime = false;
+        self.caret = None;
+
+    }
+
+    pub fn offer_close(&mut self, pending: Option<usize>) {
+        self.close_confirmation = pending;
+        self.hit_rects.retain(|(hit, _)| *hit != Hit::ConfirmClose);
+    }
+
+    pub fn request_close(&mut self, pending: Option<usize>) -> bool {
+        if pending.is_none() { return true; }
+        if self.close_confirmation == pending && self.rect(Hit::ConfirmClose).is_some() { return true; }
+        self.offer_close(pending);
+        false
+    }
+
+    fn handles_escape(&self, prompt: &TextArea) -> bool {
+        !prompt.menu_open() && (self.focus != Some(Hit::Prompt) || prompt.preedit().is_none())
+    }
+
+    pub(super) fn escape(&mut self, pending: bool) -> bool {
+        let dismissed_confirmation = self.close_confirmation.is_some();
+        self.offer_close(None);
+        if self.focus == Some(Hit::Transcript) && !pending && !dismissed_confirmation { return true; }
+        self.focus = Some(Hit::Transcript);
+        self.pressed = None;
+        self.ime = false;
+        self.caret = None;
+        false
+    }
+
+    pub fn cancel_draft_load(&mut self) { self.draft_load = None; }
+
+    pub fn invalidate_geometry(&mut self) {
+        self.pressed = None;
+        self.hit_rects.clear();
+        self.links.clear();
+        self.text.clear();
+        self.bars.clear();
+        self.input = None;
+        self.caret = None;
+        self.context = None;
+        self.selection_tip = None;
+        self.selecting = false;
+        self.bar_drag = None;
+        self.menu = None;
+    }
+
+    pub fn hide(&mut self) {
+        self.blur();
+        self.invalidate_geometry();
+        self.cancel_draft_load();
+        self.grip = None;
+    }
+
+    pub fn drag_width(&self) -> Option<f32> { self.grip.and_then(|g| g.width) }
+
+    fn finish_drag(&mut self, released: bool) -> Option<f32> {
+        self.grip.take().and_then(|g| g.width.filter(|_| released))
+    }
+
+    fn approval_ready(&self, hit: Hit, now: Instant, guard_time: Duration) -> bool {
+        match hit {
+            Hit::Approve(i) | Hit::Skip(i) => self.approval_painted.get(&i)
+                .is_some_and(|since| now.saturating_duration_since(*since) >= guard_time),
+            _ => true,
+        }
+    }
+
+    fn keyboard_action(&self, now: Instant, guard_time: Duration) -> Option<Hit> {
+        self.focus.filter(|hit| *hit != Hit::Prompt && self.rect(*hit).is_some()
+            && self.approval_ready(*hit, now, guard_time))
+    }
+
+    fn press_hit(&mut self, hit: Option<Hit>, clicks: u32, now: Instant, guard_time: Duration) {
+        self.pressed = hit.filter(|h| clicks == 1 && self.approval_ready(*h, now, guard_time));
+        if hit.is_some_and(|h| !self.approval_ready(h, now, guard_time)) { return; }
+        self.focus = hit.or(Some(Hit::Transcript));
+    }
+
+    pub fn clear_log(&mut self) {
+        self.hide();
+        self.approval_painted.clear();
+        self.selected = None;
+        self.offsets.clear();
+        self.copied = None;
+        self.draft_failure = None;
+        self.draft_load = None;
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hit_rects.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
+    }
+
+    fn rect(&self, hit: Hit) -> Option<Rect> {
+        self.hit_rects.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r)
+    }
+
+    fn add(&mut self, hit: Hit, r: Rect, enabled: bool) {
+        if enabled && r.w > 0.0 && r.h > 0.0 { self.hit_rects.push((hit, r)); }
+    }
+
+    fn ring(&self, p: &mut Painter, pal: &Palette, hit: Hit, r: Rect) {
+        if self.focus == Some(hit) { focus::draw_ring(p, pal, r, 6.0); }
+    }
+}
+
+fn intersection(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    Rect::new(x, y, (a.right().min(b.right()) - x).max(0.0), (a.bottom().min(b.bottom()) - y).max(0.0))
+}
+
+fn translated(r: Rect, x: f32, y: f32) -> Rect { Rect::new(x + r.x, y + r.y, r.w, r.h) }
+
+fn provider_label(provider: &config::Provider) -> &str {
+    provider.title.as_deref().unwrap_or(provider.label)
+}
+
+fn effort_applies(provider: &config::Provider) -> bool {
+    provider.kind != config::Kind::OpenAi && ai::anthropic::supports_effort(&provider.model)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Enter { Send, Newline, Composing, Ignore }
+
+fn input_enter(mods: Mods, ime: bool, repeat: bool) -> Enter {
+    if ime { Enter::Composing }
+    else if mods.ctrl || mods.control || mods.alt { Enter::Ignore }
+    else if mods.shift { Enter::Newline }
+    else if repeat { Enter::Ignore }
+    else { Enter::Send }
+}
+
+struct Paint<'a, 'p> {
+    p: &'a mut Painter<'p>,
+    pal: Palette,
+    view: &'a mut View,
+    pointer: (f32, f32),
+    size: f32,
+    busy: bool,
+    high_contrast: bool,
+    now: Instant,
+}
+
+impl Paint<'_, '_> {
+    fn label(&mut self, r: Rect, s: &str, face: Face, size: f32, ink: Rgb) {
+        self.p.text(face, size, r.x, r.cy(), s, ink, r.w);
+    }
+
+    fn frame_button(&mut self, hit: Hit, r: Rect, label: &str, kind: button::Kind, enabled: bool) {
+        self.view.add(hit, r, enabled);
+        button::draw(self.p, &self.pal, r, label, kind, button::Look {
+            hovered: enabled && r.contains(self.pointer.0, self.pointer.1),
+            pressed: enabled && self.view.pressed == Some(hit),
+            disabled: !enabled, high_contrast: self.high_contrast, ..Default::default()
+        });
+        self.view.ring(self.p, &self.pal, hit, r);
+    }
+
+    fn icon(&mut self, hit: Hit, r: Rect, icon: &str, enabled: bool, primary: bool) {
+        self.view.add(hit, r, enabled);
+        let over = enabled && r.contains(self.pointer.0, self.pointer.1);
+        let pal = self.pal;
+        if primary {
+            let color = if enabled { pal.accent } else { pal.on };
+            self.p.frame(r, r.h * 0.5, color, color);
+        } else if over {
+            let color = if self.view.pressed == Some(hit) { pal.press } else { pal.hover };
+            self.p.frame(r, 6.0, color, color);
+        }
+        let ink = if primary && enabled { pal.on_accent } else if enabled { pal.text } else { pal.muted };
+        self.p.icon(icon, 15.0, r.cx(), r.cy(), ink);
+        self.view.ring(self.p, &pal, hit, r);
+    }
+
+    fn combo(&mut self, hit: Hit, r: Rect, label: &str) {
+        self.view.add(hit, r, true);
+        let pal = self.pal;
+        let fill = if r.contains(self.pointer.0, self.pointer.1) { pal.hover } else { pal.field };
+        self.p.frame(r, 6.0, fill, pal.line);
+        self.label(Rect::new(r.x + 7.0, r.y + 3.0, r.w - 22.0, r.h), label, Face::Ui, self.size - 1.0, pal.text);
+        self.p.icon(CHEVRON, 11.0, r.right() - 9.0, r.cy(), pal.muted);
+        self.view.ring(self.p, &pal, hit, r);
+    }
+
+    fn header(&mut self, panel: Rect, provider: Option<&config::Provider>, multiple: bool, effort: &str, subject: Option<&str>) -> f32 {
+        let pal = self.pal;
+        let head = Rect::new(panel.x, panel.y, panel.w, 42.0);
+        self.p.fill(head, pal.bar);
+        self.p.fill(Rect::new(head.x, head.bottom() - 1.0, head.w, 1.0), pal.line);
+        self.p.icon(SPARKLE, 18.0, head.x + 20.0, head.cy(), pal.accent);
+        if panel.w >= 400.0 {
+            self.label(Rect::new(head.x + 34.0, head.y + 11.0, 92.0, 20.0), "AI assistant", Face::Semibold, self.size, pal.text);
+        }
+        let mut right = head.right() - 8.0;
+        for (hit, glyph) in [(Hit::Close, mdshared_ui::glyph::CLOSE), (Hit::Settings, SETTINGS), (Hit::Reset, RESET)] {
+            right -= 26.0;
+            self.icon(hit, Rect::new(right, head.y + 7.0, 26.0, 28.0), glyph, true, false);
+        }
+        if let Some(provider) = provider {
+            let show_effort = effort_applies(provider);
+            if show_effort {
+                right -= 69.0;
+                let label = EFFORT.iter().find(|(id, _)| *id == effort).map_or("Auto", |(_, label)| *label);
+                self.combo(Hit::Effort, Rect::new(right, head.y + 8.0, 65.0, 26.0), label);
+            }
+            if multiple {
+                let left = head.x + if panel.w >= 400.0 { 123.0 } else { 34.0 };
+                let w = 130.0_f32.min(right - left - 4.0);
+                self.combo(Hit::Provider, Rect::new(right - 4.0 - w, head.y + 8.0, w, 26.0), provider_label(provider));
+            }
+        }
+        self.view.context = subject.map(|subject| {
+            let subject = if subject.trim().is_empty() { "(no subject)" } else { subject };
+            let full = format!("Now about: {}", context::one_line(subject));
+            let r = Rect::new(panel.x + 12.0, head.bottom() + 5.0, panel.w - 24.0, 18.0);
+            self.label(r, &full, Face::Ui, self.size - 1.0, pal.muted);
+            (full, r)
+        });
+        head.bottom() + if subject.is_some() { 24.0 } else { 0.0 }
+    }
+
+    fn close_question(&mut self, panel: Rect, y: f32) -> f32 {
+        const PROMPT: &str = "Closing will deny the pending action.";
+        let pal = self.pal;
+        let width = panel.w - 118.0;
+        let height = (self.p.paragraph_height(Face::Ui, self.size, width, PROMPT) + 12.0).max(36.0);
+        self.p.fill(Rect::new(panel.x, y, panel.w, height), pal.bar);
+        self.p.paragraph(Face::Ui, self.size, panel.x + 12.0, y + 6.0, width, PROMPT, pal.danger);
+        self.frame_button(Hit::ConfirmClose, Rect::new(panel.right() - 96.0, y + (height - 26.0) / 2.0, 84.0, 26.0),
+            "Close panel", button::Kind::Destructive, true);
+        y + height
+    }
+
+    fn composer(&mut self, panel: Rect, prompt: &mut TextArea, passage: Option<&str>, about: bool, usable: bool, hc: bool, active: bool) -> f32 {
+        let pal = self.pal;
+        let width = panel.w - 16.0;
+        let text_width = width - 18.0;
+        let height = self.p.paragraph_height(Face::Ui, self.size, text_width, prompt.text())
+            .clamp((self.size * 2.8).ceil(), (panel.h - 186.0).clamp(38.0, 160.0));
+        let top = panel.bottom() - height - 52.0 - if passage.is_some() { 24.0 } else { 0.0 };
+        self.p.fill(Rect::new(panel.x, top, panel.w, panel.bottom() - top), pal.bar);
+        self.p.fill(Rect::new(panel.x, top, panel.w, 1.0), pal.line);
+        self.view.selection_tip = passage.map(|text| {
+            let row = Rect::new(panel.x + 9.0, top + 3.0, width, 23.0);
+            let preview = format!("“{}”", context::one_line(text));
+            self.label(row, "Highlighted:", Face::Semibold, self.size - 1.0, pal.accent);
+            let start = self.p.measure(Face::Semibold, self.size - 1.0, "Highlighted:") + 5.0;
+            self.label(Rect::new(row.x + start, row.y, row.w - start - 25.0, row.h), &preview, Face::Ui, self.size - 1.0, pal.muted);
+            self.icon(Hit::ClearSelection, Rect::new(row.right() - 22.0, row.y, 22.0, 22.0), mdshared_ui::glyph::CLOSE, true, false);
+            (text.to_owned(), row)
+        });
+        let box_y = top + if passage.is_some() { 32.0 } else { 8.0 };
+        let frame = Rect::new(panel.x + 8.0, box_y, width, height + 36.0);
+        let edit_focus = active && self.view.focus == Some(Hit::Prompt);
+        self.p.frame(frame, 12.0, pal.field, if edit_focus { pal.accent } else if hc { pal.text } else { pal.line });
+        let area = Area::new(Rect::new(frame.x + 9.0, frame.y + 4.0, text_width, height), Face::Ui, self.size, self.p.scale);
+        self.view.add(Hit::Prompt, area.rect, true);
+        self.view.input = Some(area);
+        prompt.set_placeholder(if passage.is_some() { "Ask about the highlighted passage…" } else if about { "Ask about this message…" } else { "Ask anything or search your mail…" });
+        self.view.caret = prompt.draw(self.p, area, &AreaColors::from_palette(&pal), edit_focus,
+            edit_focus && crate::ui::caret::on(edit_focus, area.rect));
+        prompt.draw_bars(self.p, &pal, area, area.rect.contains(self.pointer.0, self.pointer.1));
+        let button_y = frame.bottom() - 32.0;
+        let actions = Rect::new(frame.x + 4.0, button_y, 93.0, 28.0);
+        self.view.add(Hit::Actions, actions, true);
+        if actions.contains(self.pointer.0, self.pointer.1) || self.view.menu.is_some() && self.view.focus == Some(Hit::Actions) {
+            self.p.frame(actions, 6.0, pal.hover, pal.hover);
+        }
+        self.p.icon(SPARKLE, 15.0, actions.x + 11.0, actions.cy(), pal.accent);
+        self.label(Rect::new(actions.x + 22.0, actions.y + 5.0, 54.0, 18.0), "Actions", Face::Ui, self.size - 1.0, pal.text);
+        self.p.icon(CHEVRON, 10.0, actions.right() - 10.0, actions.cy(), pal.muted);
+        self.view.ring(self.p, &pal, Hit::Actions, actions);
+        let action = if self.busy { (Hit::Stop, STOP) } else { (Hit::Send, SEND) };
+        self.icon(action.0, Rect::new(frame.right() - 34.0, button_y, 28.0, 28.0), action.1, self.busy || usable, true);
+        top
+    }
+
+    fn empty(&mut self, body: Rect, message: bool, usable: bool, lookups: bool) {
+        let pal = self.pal;
+        let x = body.x + 12.0;
+        let w = body.w - 24.0;
+        let mut y = body.y + 12.0;
+        let intro = if message {
+            "Pick an action from the Actions menu, or ask about this message. Highlight a passage to ask about that part."
+        } else {
+            "Open a message to work on it, or ask anything: the assistant can look in your mail, calendar and contacts."
+        };
+        y += self.p.paragraph(Face::Ui, self.size, x, y, w, intro, pal.muted) + 12.0;
+        if message || lookups {
+            let mut left = x;
+            for (i, item) in prompts::chips(message).iter().enumerate() {
+                let width = (self.p.measure(Face::Ui, self.size - 1.0, item.label) + 20.0).min(w);
+                if left + width > x + w { left = x; y += 32.0; }
+                let r = Rect::new(left, y, width, 26.0);
+                self.view.add(Hit::Chip(i), intersection(r, body), usable);
+                let fill = if usable && r.contains(self.pointer.0, self.pointer.1) { pal.hover } else { pal.field };
+                self.p.frame(r, 13.0, fill, pal.line);
+                self.p.text_center(Face::Ui, self.size - 1.0, r, item.label, if usable { pal.text } else { pal.muted });
+                self.view.ring(self.p, &pal, Hit::Chip(i), r);
+                left += width + 6.0;
+            }
+            y += 38.0;
+        }
+        if !usable {
+            let text = "Set up an AI service first: an OpenAI-compatible one (OpenAI, Ollama, …) or Anthropic.";
+            y += self.p.paragraph(Face::Ui, self.size, x, y, w, text, pal.muted) + 8.0;
+            self.frame_button(Hit::Settings, Rect::new(x, y, 124.0, 30.0), "Open settings", button::Kind::Primary, y + 30.0 <= body.bottom());
+        }
+    }
+
+    fn scrollbar(&mut self, area: Rect, extent: f32, offset: f32, axis_x: bool, id: ScrollId) {
+        let view = if axis_x { area.w } else { area.h };
+        let rects = if axis_x { scroll::hscrollbar(area, extent, view, offset) } else { scroll::scrollbar(area, extent, view, offset) };
+        if let Some((track, thumb)) = rects {
+            let active = area.contains(self.pointer.0, self.pointer.1) || self.view.bar_drag.is_some_and(|(which, _)| which == id);
+            if axis_x { scroll::draw_hscrollbar(self.p, &self.pal, track, thumb, active); }
+            else { scroll::draw_scrollbar(self.p, &self.pal, track, thumb, active); }
+            self.view.bars.push(Scrollbar { id, area, track, thumb, extent, max: (extent - view).max(0.0), horizontal: axis_x });
+        }
+    }
+
+    fn items(&mut self, items: &[render::Item], row: usize, region: usize, origin: (f32, f32), viewport: Rect, failed: bool, ordered_lines: bool) {
+        use render::Shape::*;
+        let first = if ordered_lines { items.partition_point(|i| origin.1 + i.rect.bottom() <= viewport.y) } else { 0 };
+        for (i, item) in items.iter().enumerate().skip(first) {
+            let r = translated(item.rect, origin.0, origin.1);
+            if ordered_lines && r.y >= viewport.bottom() { break; }
+            let visible = intersection(r, viewport);
+            if visible.h <= 0.0 || visible.w <= 0.0 { continue; }
+            match &item.shape {
+                Fill(c) => self.p.fill(r, *c),
+                Bubble => {
+                    let (x, y, right, bottom) = (r.x, r.y, r.right(), r.bottom());
+                    let path = mdshared_ui::gfx::Path::new().move_to(x + 12.0, y)
+                        .line_to(right - 12.0, y).quad_to(right, y, right, y + 12.0)
+                        .line_to(right, bottom - 2.0).quad_to(right, bottom, right - 2.0, bottom)
+                        .line_to(x + 12.0, bottom).quad_to(x, bottom, x, bottom - 12.0)
+                        .line_to(x, y + 12.0).quad_to(x, y, x + 12.0, y).close();
+                    self.p.fill_path(&path, self.pal.on, 1.0);
+                    if self.high_contrast { self.p.stroke_path(&path, 1.0, self.pal.text, 1.0); }
+                }
+                Frame { radius, fill, line } => self.p.frame(r, *radius, *fill, *line),
+                Text(text) => {
+                    let piece = Piece(row, region, i);
+                    self.view.text.push((piece, r, visible));
+                    let selection = |a: usize, b: usize| Selection::from_byte_index(&text.layout, a, Affinity::Downstream)
+                        .extend(TextCursor::from_byte_index(&text.layout, b, Affinity::Upstream));
+                    let scale = self.p.scale;
+                    let rect = |b: parley_panel::BoundingBox| Rect::new(r.x + b.x0 as f32 / scale, r.y + b.y0 as f32 / scale,
+                        (b.x1 - b.x0) as f32 / scale, (b.y1 - b.y0) as f32 / scale);
+                    if let Some(range) = self.view.selected.and_then(|s| s.range(piece, text.text.len())) {
+                        for (box_, _) in selection(range.start, range.end).geometry(&text.layout) {
+                            self.p.fill(rect(box_), self.pal.selection);
+                        }
+                    }
+                    self.p.rich_text(&text.layout, r.x, r.y);
+                    for (range, href) in &text.links {
+                        if !safe_link(href) { continue; }
+                        for (box_, _) in selection(range.start, range.end).geometry(&text.layout) {
+                            let part = intersection(rect(box_), viewport);
+                            let hit = Hit::Link(self.view.links.len());
+                            self.view.links.push((href.clone(), part));
+                            self.view.add(hit, part, true);
+                            self.view.ring(self.p, &self.pal, hit, part);
+                        }
+                    }
+                }
+                Control { hit, label, kind, enabled } => {
+                    let enabled = *enabled;
+                    let label = if self.view.copied.is_some_and(|(id, until)| id == *hit && self.now < until) { "Copied" } else { label };
+                    if matches!(hit, Hit::Step(_) | Hit::Found(..) | Hit::Navigate(_) | Hit::Copy(_)) {
+                        self.view.add(*hit, visible, enabled);
+                        if visible.contains(self.pointer.0, self.pointer.1) {
+                            self.p.frame(r, 5.0, self.pal.hover, self.pal.hover);
+                        }
+                        let ink = if matches!(hit, Hit::Step(_)) && failed { self.pal.danger }
+                            else if matches!(hit, Hit::Found(..) | Hit::Navigate(_)) { self.pal.accent } else { self.pal.muted };
+                        let size = self.size - if matches!(hit, Hit::Copy(_)) { 2.0 } else { 1.0 };
+                        self.label(Rect::new(r.x + 4.0, r.y + 3.0, r.w - 8.0, r.h), label, Face::Ui, size, ink);
+                        self.view.ring(self.p, &self.pal, *hit, r);
+                    } else {
+                        // Keep focus and hit-testing on the visible part of a scrolled card.
+                        self.frame_button(*hit, r, label, *kind, enabled);
+                        if enabled { if let Some(last) = self.view.hit_rects.last_mut() { last.1 = visible; } }
+                    }
+                }
+                Scroll { children, extent, horizontal, ordered_lines } => {
+                    let id = ScrollId::Item(row, i);
+                    let view = if *horizontal { r.w } else { r.h };
+                    let offset = self.view.offsets.get(&id).copied().unwrap_or(0.0).clamp(0.0, (*extent - view).max(0.0));
+                    let area = if *horizontal && *extent > r.w { Rect::new(r.x, r.y, r.w, r.h - 9.0) } else { r };
+                    let clip = intersection(area, viewport);
+                    let save = self.p.clip(clip);
+                    let origin = if *horizontal { (r.x - offset, r.y) } else { (r.x, r.y - offset) };
+                    self.items(children, row, i + 1, origin, clip, failed, *ordered_lines);
+                    self.p.restore(save);
+                    let save = self.p.clip(viewport);
+                    self.scrollbar(r, *extent, offset, *horizontal, id);
+                    self.p.restore(save);
+                }
+            }
+        }
+    }
+}
+
+fn safe_link(s: &str) -> bool {
+    reqwest::Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}
+
+
+
+impl Shell {
+    pub(in crate::ui::window) fn ai_redraw(&self, cx: &mut Cx<'_, Msg>) {
+        if self.ai_visible() { cx.request_redraw(self.frame(cx).assistant); }
+    }
+
+    pub(in crate::ui::window) fn ai_wake(&self, cx: &mut Cx<'_, Msg>) {
+        cx.timer_at(TICK, cx.now() + Duration::from_millis(100));
+    }
+
+    pub(in crate::ui::window) fn draw_ai(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
+        let panel = f.assistant;
+        if panel.w <= 0.0 { return; }
+        let row = self.reader.guard.current();
+        let subject = row.map(|_| self.reader.head.as_ref().map_or("", |h| h.subject.as_str()));
+        let pal = self.col.pal;
+        let hc = cx.high_contrast();
+        let pointer = self.content_pointer();
+        let busy = self.ai.run.is_some();
+        let size = self.m.text;
+        let provider = self.ai.provider();
+        let ai = &mut self.ai;
+        let passage = ai.selection.as_ref().filter(|p| Some(p.reader_row.as_str()) == row);
+        let selection = passage.map(|p| p.text.as_str());
+        let subject = Panel::context_subject(passage, ai.run.as_ref(), subject);
+        let log = &mut ai.log;
+        let view = &mut ai.view;
+        view.hit_rects.clear();
+        view.text.clear();
+        view.links.clear();
+        view.bars.clear();
+
+        p.fill(panel, pal.page);
+        let cut = if view.grip.is_some() || f.assistant_grip.contains(pointer.0, pointer.1) { pal.accent } else { pal.line };
+        p.fill(Rect::new(panel.x, panel.y, 1.0, panel.h), cut);
+        let panel = Rect::new(panel.x + 1.0, panel.y, panel.w - 1.0, panel.h);
+        let clip = p.clip(panel);
+        let mut paint = Paint { p, pal, view, pointer, size, busy, high_contrast: hc, now: cx.now() };
+        let mut log_top = paint.header(panel, provider.as_ref(), ai.providers.len() > 1, &ai.settings.effort, subject);
+        if log.pending.is_some() && paint.view.close_confirmation == log.pending {
+            log_top = paint.close_question(panel, log_top);
+        }
+        let log_bottom = paint.composer(panel, &mut ai.prompt, selection, subject.is_some(), provider.is_some(), hc,
+            cx.focused() || self.background);
+        let body = Rect::new(panel.x, log_top, panel.w, (log_bottom - log_top).max(0.0));
+        paint.view.body = body;
+        let log_clip = paint.p.clip(body);
+        if log.rows.is_empty() {
+            paint.empty(body, subject.is_some(), provider.is_some(), ai.settings.lookups);
+        } else {
+            let width = body.w - 24.0;
+            let style = (width, size, paint.p.scale, pal, hc);
+            if paint.view.style != Some(style) {
+                paint.view.style = Some(style);
+                for entry in &mut log.rows { entry.page = None; }
+                log.dirty = Some(0);
+            }
+            if let Some(first) = log.dirty.take() {
+                let mut y = first.checked_sub(1).map_or(12.0, |i| {
+                    let previous = &log.rows[i];
+                    previous.top + previous.page.as_ref().map_or(0.0, |p| p.height) + log::GAP
+                });
+                for (i, entry) in log.rows.iter_mut().enumerate().skip(first) {
+                    let failure = paint.view.draft_failure.as_ref().filter(|(row, ..)| *row == i)
+                        .map(|(_, n, action, message)| (*n, *action, message.as_str()));
+                    let page = if matches!(entry.row, Row::Answer { .. }) {
+                        let page = entry.page.get_or_insert_with(render::Page::new);
+                        render::update_answer(paint.p, pal, i, page, &entry.row, width, size, hc, log.streaming == Some(i), failure);
+                        page
+                    } else {
+                        entry.page.get_or_insert_with(|| render::row(paint.p, pal, i, &entry.row, width, size, hc, failure))
+                    };
+                    entry.top = y;
+                    y += page.height + log::GAP;
+                }
+                log.end = y;
+            }
+            let typing = busy && log.pending.is_none();
+            let extent = log.end + if typing { 20.0 } else { 0.0 };
+            log.resize_view(extent, body.h);
+            if std::mem::take(&mut paint.view.reveal_pending) { log.reveal_pending(body.h); }
+            let first = log.rows.partition_point(|entry| entry.top + entry.page.as_ref().map_or(0.0, |p| p.height) < log.scroll);
+            for (i, entry) in log.rows.iter().enumerate().skip(first) {
+                let y = body.y + entry.top - log.scroll;
+                if y >= body.bottom() { break; }
+                let failed = matches!(&entry.row, Row::Step { result, .. } if result.is_error);
+                if let Some(page) = &entry.page {
+                    paint.items(&page.items, i, 0, (body.x + 12.0, y), body, failed, false);
+                    if y + page.height > body.y && matches!(&entry.row, Row::Approval { card, .. } if card.reply.is_some()) {
+                        paint.view.approval_painted.entry(i).or_insert(paint.now);
+                    }
+                }
+            }
+            if typing && (paint.view.typing_visible || self.background || !cx.anim().animates()) {
+                paint.p.text(Face::Semibold, size + 2.0, body.x + 12.0, body.y + log.end - log.scroll + 5.0, "…", pal.muted, 40.0);
+            }
+            paint.scrollbar(body, extent, log.scroll, false, ScrollId::Log);
+
+        }
+        paint.p.restore(log_clip);
+        if self.background || cx.focused() {
+            let ring = Rect::new(body.x + 4.0, body.y + 4.0, (body.w - 8.0).max(0.0), (body.h - 8.0).max(0.0));
+            paint.view.ring(paint.p, &pal, Hit::Transcript, ring);
+        }
+        paint.p.restore(clip);
+        if let Some(menu) = paint.view.menu.as_mut() {
+            let from_actions = paint.view.focus == Some(Hit::Actions);
+            let menu_area = if from_actions {
+                let bottom = paint.view.input.map_or(panel.bottom(), |input| input.rect.bottom() + 7.0);
+                let height = (panel.h * 0.6).min(bottom - panel.y);
+                Rect::new(panel.x, bottom - height, panel.w, height)
+            } else { panel };
+            menu.set_high_contrast(hc);
+            menu.draw_in(paint.p, &pal, menu_area);
+        }
+        let (w, h) = cx.size();
+        ai.prompt.draw_menu(paint.p, &pal, Rect::new(0.0, 0.0, w, h));
+    }
+
+    pub(in crate::ui::window) fn ai_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
+        if !self.ai_visible() { return None; }
+        let v = &self.ai.view;
+        if v.menu.is_some() || self.ai.prompt.menu_open() { return None; }
+        if let Some(hit) = v.hit(x, y) {
+            let text = match hit {
+                Hit::Close => "Close", Hit::Settings => "Settings", Hit::Reset => "New chat",
+                Hit::Provider => "AI service and model", Hit::Effort => "Effort: how long the model may think",
+                Hit::Stop => "Stop", Hit::Send => "Send (Enter)", Hit::ClearSelection => "Don't use the highlighted passage",
+                Hit::Link(i) => v.links.get(i)?.0.as_str(),
+                Hit::Navigate(i) => {
+                    let Row::Step { result, .. } = &self.ai.log.rows.get(i)?.row else { return None; };
+                    result.navigation.as_ref()?.1.as_str()
+                }
+                _ => "",
+            };
+            if !text.is_empty() { return Some(Over { key: format!("assistant:{hit:?}"), text: text.into(), anchor: v.rect(hit)? }); }
+            if let Hit::Found(row, index) = hit {
+                let Row::Step { result, .. } = &self.ai.log.rows.get(row)?.row else { return None; };
+                let header = &result.found.get(index)?.header;
+                let from = &header["from"][0];
+                let author = from["name"].as_str().filter(|s| !s.is_empty()).or_else(|| from["email"].as_str()).unwrap_or("");
+                let date = context::short_date(header["receivedAt"].as_str().unwrap_or(""));
+                let text = [author, &date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                if !text.is_empty() { return Some(Over { key: format!("assistant:{hit:?}"), text, anchor: v.rect(hit)? }); }
+            }
+        }
+        for (key, tip) in [("context", &v.context), ("selection", &v.selection_tip)] {
+            if let Some((text, rect)) = tip.as_ref().filter(|(_, r)| r.contains(x, y)) {
+                return Some(Over { key: format!("assistant:{key}"), text: text.clone(), anchor: *rect });
+            }
+        }
+        None
+    }
+
+    pub(in crate::ui::window) fn ai_has_keyboard(&self) -> bool {
+        self.ai_visible() && self.focus.is_focused(Fid::Assistant) && self.ai.view.focus.is_some()
+    }
+
+    pub(in crate::ui::window) fn ai_caret(&self) -> Option<Rect> {
+        if self.ai.view.focus == Some(Hit::Prompt) { self.ai.view.caret } else { None }
+    }
+
+    pub(in crate::ui::window) fn ai_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name == TICK {
+            let active = self.ai.run.is_some() && self.ai.log.pending.is_none();
+            let copied = self.ai.view.copied.is_some_and(|(_, until)| cx.now() < until);
+            if !copied { self.ai.view.copied = None; }
+            self.ai.view.typing_visible = !self.ai.view.typing_visible;
+            self.ai_redraw(cx);
+            if self.ai_visible() && (active || copied) {
+                cx.timer_at(TICK, cx.now() + Duration::from_millis(500));
+            }
+            return true;
+        }
+        self.ai_visible() && self.ai.view.input.is_some_and(|area| self.ai.prompt.on_timer(cx, area, name).taken())
+    }
+
+    fn ai_open_menu(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit) {
+        let Some(r) = self.ai.view.rect(hit) else { return; };
+        self.ai.prompt.close_menu();
+        let items = match hit {
+            Hit::Provider => {
+                let picked = self.ai.provider();
+                self.ai.providers.iter().map(|p| {
+                    menu::Item::new(Choice::Provider(p.id.clone()), menu::escape_access(provider_label(p)))
+                        .radio(picked.as_ref().is_some_and(|s| s.id == p.id))
+                }).collect()
+            }
+            Hit::Effort => EFFORT.iter().map(|(id, label)| {
+                menu::Item::new(Choice::Effort(id), *label).radio(self.ai.settings.effort == *id)
+            }).collect(),
+            Hit::Actions => {
+                let mut items = vec![];
+                let usable = self.ai.provider().is_some() && self.ai.run.is_none();
+                for (group, actions) in prompts::actions_menu(&self.ai.settings, self.reader.guard.current().is_some()) {
+                    items.push(menu::Item::new(Choice::Heading, group).heading());
+                    for action in actions {
+                        let label = menu::escape_access(&action.label);
+                        items.push(menu::Item::new(Choice::Prompt(action), label).enabled(usable).into());
+                    }
+                }
+                items
+            }
+            _ => return,
+        };
+        if items.is_empty() { return; }
+        let above = hit == Hit::Actions;
+        let mut look = crate::ui::elevation::menu_look();
+        look.row = 27.0;
+        look.text = 12.0;
+        look.pad = 4.0;
+        let mut menu = menu::Menu::new_marked(items, r.x, if above { r.y } else { r.bottom() }, false)
+            .min_width(if above { 230.0 } else { 172.0 }).with_look(look).access_keys(false);
+        if above { menu = menu.above(); }
+        menu.step(true);
+        self.ai.view.menu = Some(menu);
+        self.ai.view.menu_press = false;
+        self.ai.view.focus = Some(hit);
+        self.ai_redraw(cx);
+    }
+
+    fn ai_menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(menu) = self.ai.view.menu.as_mut() else { return false; };
+        let mut close = false;
+        let choice = match event {
+            Event::Key(k) if k.name == Some(KeyName::Escape) => { close = true; None }
+            Event::Key(k) if k.name == Some(KeyName::Up) => { menu.step(false); None }
+            Event::Key(k) if k.name == Some(KeyName::Down) => { menu.step(true); None }
+            Event::Key(k) if !k.repeat && k.name.as_ref().is_some_and(|n| button::key(n, k.mods)) => menu.chosen(),
+            Event::PointerMove { x, y } => { menu.pointer(*x, *y); None }
+            Event::Wheel { dy, .. } => { menu.scroll_by(-dy); None }
+            Event::Press { x, y, button: Button::Left, .. } => {
+                self.ai.view.menu_press = menu.contains(*x, *y);
+                close = !self.ai.view.menu_press;
+                menu.pointer(*x, *y);
+                None
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                let pressed = std::mem::take(&mut self.ai.view.menu_press);
+                menu.pointer(*x, *y);
+                if pressed && menu.contains(*x, *y) { menu.chosen() } else { None }
+            }
+            Event::Press { .. } | Event::Focus(false) | Event::PressLost { .. } => { close = true; None }
+            Event::Text(_) | Event::Preedit(_) | Event::Key(_) | Event::Release { .. } => None,
+            _ => return false,
+        };
+        if close || choice.is_some() { self.ai.view.menu = None; }
+        match choice {
+            Some(Choice::Prompt(item)) => self.ai_quick(cx, item),
+            Some(Choice::Provider(id)) => self.ai.preferred = Some(id),
+            Some(Choice::Effort(effort)) => {
+                if self.demo { self.ai.settings.effort = effort.into(); }
+                else if let Err(error) = self.ai.settings.save_effort(effort) { self.status = format!("Could not save effort: {error}"); }
+            }
+            Some(Choice::Heading) | None => {}
+        }
+        self.ai_redraw(cx);
+        true
+    }
+
+    fn ai_quick(&mut self, cx: &mut Cx<'_, Msg>, item: MenuItem) {
+        if let Some(fill) = item.fill {
+            self.ai.prompt.set_text("");
+            self.ai.prompt.insert(&fill);
+            self.ai.view.focus = Some(Hit::Prompt);
+        } else if let Some(prompt) = item.prompt { self.ai_send_text(cx, item.label, prompt); }
+    }
+
+    fn ai_click(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit) {
+        if !self.ai.view.approval_ready(hit, cx.now(), mdshared_ui::platform::double_click_time()) { return; }
+        match hit {
+            Hit::Prompt => self.ai.view.focus = Some(Hit::Prompt),
+            Hit::Transcript => {}
+            Hit::Send => self.ai_send(cx),
+            Hit::Stop => {
+                self.ai.stop();
+                self.ai.view.focus = Some(Hit::Prompt);
+            }
+            Hit::Close | Hit::ConfirmClose => self.ai_request_close(cx),
+            Hit::Reset => self.ai.new_chat(),
+            Hit::Settings => {
+                self.ai_hide(cx);
+                self.go_view(cx, RailItem::Settings);
+                if let Some(page) = self.settings_page.as_mut() { page.open_id("ai"); }
+            }
+            Hit::ClearSelection => {
+                self.ai.selection = None;
+                self.ai.view.focus = Some(Hit::Prompt);
+            }
+            Hit::Actions | Hit::Provider | Hit::Effort => self.ai_open_menu(cx, hit),
+            Hit::Chip(i) => {
+                if let Some(item) = prompts::chips(self.reader.guard.current().is_some()).get(i) {
+                    self.ai_quick(cx, MenuItem::from(item));
+                }
+            }
+            Hit::Skip(i) | Hit::Approve(i) => {
+                self.ai.log.answer(i, matches!(hit, Hit::Approve(_)));
+                self.ai.view.offer_close(None);
+                self.ai.view.focus = Some(Hit::Prompt);
+
+                self.ai_wake(cx);
+            }
+            Hit::Step(i) => self.ai.log.toggle(i),
+            Hit::Found(i, n) => self.ai_open_found(cx, i, n),
+            Hit::Navigate(i) => {
+                let Some(log::Entry { row: Row::Step { result, .. }, .. }) = self.ai.log.rows.get(i) else { return; };
+                let Some((target, _)) = result.navigation.clone() else { return; };
+                if let Err(error) = self.ai_navigate(cx, &target) { self.status = error; }
+            }
+            Hit::Copy(i) => {
+                if let Some(text) = self.ai.log.copy_answer(i) { self.ai_copy(cx, hit, text.trim()); }
+            }
+            Hit::Draft(row, n, action) => self.ai_draft(cx, row, n, action),
+            Hit::Link(i) => if let Some((href, _)) = self.ai.view.links.get(i).filter(|(s, _)| safe_link(s)) {
+                crate::platform::open_url(href);
+            },
+        }
+        self.ai_redraw(cx);
+    }
+
+    fn ai_copy(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit, text: &str) {
+        if mail::copy_to_clipboard(text) {
+            self.ai.view.copied = Some((hit, cx.now() + Duration::from_millis(1500)));
+            self.ai_wake(cx);
+        }
+    }
+
+    fn ai_draft(&mut self, cx: &mut Cx<'_, Msg>, row: usize, n: usize, action: DraftAction) {
+        let Some(log::Entry { row: Row::Answer { text, reply }, .. }) = self.ai.log.rows.get(row) else { return; };
+        let Some(text) = render::draft_text(text, n) else { return; };
+        let reply = reply.clone();
+        if action == DraftAction::Copy {
+            self.ai_copy(cx, Hit::Draft(row, n, action), &text);
+            return;
+        }
+        if self.ai.view.draft_load.is_some() { return; }
+        let kind = match action {
+            DraftAction::Forward => crate::ui::actions::Kind::Forward,
+            DraftAction::ReplyAll => crate::ui::actions::Kind::ReplyAll,
+            _ => crate::ui::actions::Kind::Reply,
+        };
+        let result = match (action, reply) {
+            (DraftAction::New, _) => self.assistant_draft_card(cx, &text, None, kind),
+            (_, Some(target)) => {
+                let id = target.message;
+                let sources = self.ai_sources();
+                let Some((user, client)) = sources.iter().find(|(_, client)| Login::id_for(client) == id.login) else {
+                    return self.ai_draft_error(row, n, action, "The original account is unavailable.".into());
+                };
+                let shared = (client.account != id.account).then_some(id.account.as_str());
+                let source_row = if shared.is_none() && sources.first().is_some_and(|(active, _)| active == user) {
+                    id.id.clone()
+                } else {
+                    crate::unified::row_id(user, shared, &id.id)
+                };
+                let (user, client) = (user.clone(), client.clone());
+                let generation = app::session_gen();
+                let token = Arc::new(());
+                self.ai.view.draft_load = Some(token.clone());
+                std::thread::spawn(move || {
+                    let message = client.scoped(&id.account).email_body(&id.id).and_then(|m| {
+                        if m["id"] == id.id { Ok(m) } else { Err("The original message is unavailable.".into()) }
+                    });
+                    post::hop(move |sh, cx| {
+                        if !sh.ai.view.draft_load.as_ref().is_some_and(|current| Arc::ptr_eq(current, &token)) { return; }
+                        sh.ai.view.draft_load = None;
+                        if !sh.ai_visible() || !app::is_current(generation) { return; }
+                        let result = if crate::unified::cached_client(&user).is_some_and(|current| Arc::ptr_eq(&client, &current)) {
+                            message.and_then(|m| sh.assistant_draft_card(cx, &text, Some((&source_row, &m)), kind))
+                        } else {
+                            Err("The original account is unavailable.".into())
+                        };
+                        if let Err(error) = result { sh.ai_draft_error(row, n, action, error); }
+                        sh.ai_redraw(cx);
+                    });
+                });
+                return;
+            }
+            _ => Err("The original message is unavailable.".into()),
+        };
+        if let Err(error) = result { self.ai_draft_error(row, n, action, error); }
+    }
+
+    fn ai_draft_error(&mut self, row: usize, n: usize, action: DraftAction, error: String) {
+        self.ai.view.draft_failure = Some((row, n, action, error));
+        self.ai.log.rows[row].page = None;
+        self.ai.log.dirty = Some(self.ai.log.dirty.map_or(row, |old| old.min(row)));
+    }
+
+    fn ai_open_found(&mut self, cx: &mut Cx<'_, Msg>, i: usize, n: usize) {
+        let Some(log::Entry { row: Row::Step { result, .. }, .. }) = self.ai.log.rows.get(i) else { return; };
+        let Some(found) = result.found.get(n) else { return; };
+        let target = NavigationTarget::Message(found.message.clone());
+        if let Err(error) = self.ai_navigate(cx, &target) { self.status = error; }
+    }
+
+    fn ai_scroll_to(&mut self, id: ScrollId, offset: f32) {
+        if id == ScrollId::Log { self.ai.log.scroll = offset; }
+        else { self.ai.view.offsets.insert(id, offset); }
+    }
+
+    fn ai_drag_bar(&mut self, bar: Scrollbar, value: f32) {
+        let offset = if bar.horizontal {
+            scroll::offset_for_hthumb(bar.track, bar.thumb.w, value, bar.extent, bar.area.w)
+        } else {
+            scroll::offset_for_thumb(bar.track, bar.thumb.h, value, bar.extent, bar.area.h)
+        };
+        self.ai_scroll_to(bar.id, offset);
+    }
+
+    fn ai_text(&self, piece: Piece) -> Option<&render::Text> {
+        let items = &self.ai.log.rows.get(piece.0)?.page.as_ref()?.items;
+        let items = if piece.1 == 0 { items } else {
+            let render::Shape::Scroll { children, .. } = &items.get(piece.1 - 1)?.shape else { return None; };
+            children
+        };
+        if let render::Shape::Text(text) = &items.get(piece.2)?.shape { Some(text) } else { None }
+    }
+
+    fn ai_select(&mut self, x: f32, y: f32, clicks: u32) {
+        let existing = self.ai.view.selected.filter(|_| clicks == 0);
+        let view = &self.ai.view;
+        let found = if let Some(selection) = existing {
+            let (anchor, _) = selection.anchor;
+            let across_lines = anchor.1.checked_sub(1).and_then(|i| {
+                self.ai.log.rows.get(anchor.0)?.page.as_ref()?.items.get(i)
+            }).is_some_and(|i| matches!(i.shape, render::Shape::Scroll { ordered_lines: true, .. }));
+            if across_lines {
+                view.text.iter().filter(|(piece, _, _)| (piece.0, piece.1) == (anchor.0, anchor.1))
+                    .min_by(|(_, _, a), (_, _, b)| {
+                        let distance = |r: &Rect| (r.y - y).max(y - r.bottom()).max(0.0);
+                        distance(a).total_cmp(&distance(b))
+                    })
+            } else {
+                view.text.iter().find(|(piece, _, _)| *piece == anchor)
+            }
+        } else {
+            view.text.iter().rev().find(|(_, _, visible)| visible.contains(x, y))
+        };
+        let Some((piece, rect, _)) = found.copied() else { return; };
+        let Some(text) = self.ai_text(piece) else { return; };
+        let scale = view.style.map_or(1.0, |(_, _, scale, _, _)| scale);
+        let (x, y) = ((x - rect.x) * scale, (y - rect.y) * scale);
+        let cursor = TextCursor::from_point(&text.layout, x, y).index();
+        let (a, b) = match clicks {
+            0 => (cursor, cursor),
+            2 => {
+                let range = Selection::word_from_point(&text.layout, x, y).text_range();
+                (range.start, range.end)
+            }
+            3 => (0, text.text.len()),
+            _ => (cursor, cursor),
+        };
+        if clicks > 0 { self.ai.view.selecting = true; }
+        self.ai.view.selected = Some(TextSelection {
+            anchor: existing.map_or((piece, a), |s| s.anchor), end: (piece, b),
+        });
+    }
+
+    fn ai_transcript_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
+        let Some(name) = k.name.as_ref() else { return false; };
+        if *name == KeyName::Tab && !k.mods.ctrl && !k.mods.alt {
+            let v = &mut self.ai.view;
+            if k.mods.shift && v.focus == Some(Hit::Prompt)
+                && self.ai.log.pending.is_some_and(|i| v.rect(Hit::Approve(i)).is_none()) {
+                v.reveal_pending = true;
+                return true;
+            }
+            let guard_time = mdshared_ui::platform::double_click_time();
+            let mut order = v.hit_rects.iter().map(|(h, _)| *h)
+                .filter(|h| v.approval_ready(*h, cx.now(), guard_time)).collect::<Vec<_>>();
+            // Header and transcript are drawn around the composer; tab in reading order.
+            order.sort_by(|a, b| {
+                let ar = v.rect(*a).unwrap_or_default();
+                let br = v.rect(*b).unwrap_or_default();
+                ar.y.total_cmp(&br.y).then_with(|| ar.x.total_cmp(&br.x))
+            });
+            let next = v.focus.and_then(|hit| order.iter().position(|h| *h == hit))
+                .and_then(|i| if k.mods.shift { i.checked_sub(1) } else { Some(i + 1) });
+            v.focus = next.and_then(|i| order.get(i)).copied().or_else(|| {
+                (v.focus == Some(Hit::Transcript)).then(|| if k.mods.shift { Hit::Close } else { Hit::Prompt })
+            });
+            return v.focus.is_some();
+        }
+        if k.mods.ctrl && matches!(name, KeyName::Char('c' | 'C')) {
+            if let Some(selection) = self.ai.view.selected {
+                let text = selection.copy(|piece| Some(self.ai_text(piece)?.text.as_str()));
+                if !text.is_empty() { let _ = mail::copy_to_clipboard(&text); }
+                return true;
+            }
+        }
+        if !k.repeat && button::key(name, k.mods) {
+            if let Some(hit) = self.ai.view.keyboard_action(cx.now(), mdshared_ui::platform::double_click_time()) {
+                self.ai_click(cx, hit);
+                return true;
+            }
+        }
+        if self.ai.view.focus == Some(Hit::Prompt) { return false; }
+        let delta = match name {
+            KeyName::PageDown => self.ai.view.body.h * 0.9, KeyName::PageUp => -self.ai.view.body.h * 0.9,
+            KeyName::Down => 32.0, KeyName::Up => -32.0,
+            KeyName::End => f32::INFINITY, KeyName::Home => f32::NEG_INFINITY,
+            _ => return false,
+        };
+        self.ai.log.scroll_by(delta);
+        true
+    }
+
+    pub(in crate::ui::window) fn ai_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if let Event::Key(k) = event {
+            if matches!(k.name, Some(KeyName::Char('y' | 'Y'))) && k.mods.ctrl && k.mods.shift && !k.mods.alt {
+                if !k.repeat { self.ai_toggle(cx); }
+                return true;
+            }
+        }
+        if !self.ai_visible() || self.modal_open() || self.menu.is_some() || self.cal_modal()
+            || self.side.dragging() || self.list.dragging() { return false; }
+        let has_keyboard = self.ai_has_keyboard();
+        if matches!(event, Event::Key(k) if k.name == Some(KeyName::F(6))) {
+            if let Event::Key(k) = event {
+                if has_keyboard { self.focus_next_pane(cx, k.mods.shift); }
+            }
+            return has_keyboard;
+        }
+        if self.ai_menu_event(cx, event) { return true; }
+        if has_keyboard && self.ai.view.handles_escape(&self.ai.prompt)
+            && matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)) {
+            if matches!(event, Event::Key(k) if !k.repeat) {
+                if self.ai.view.escape(self.ai.log.pending.is_some()) {
+                    self.ai_hide(cx);
+                    cx.request_redraw_all();
+                } else {
+                    crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
+                    cx.set_ime_focus(None);
+                    self.ai_redraw(cx);
+                }
+            }
+            return true;
+        }
+        let f = self.frame(cx);
+        if self.ai.view.input.is_none() {
+            return (has_keyboard && matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_)))
+                || matches!(event, Event::Press { x, y, .. } | Event::Release { x, y, .. } if f.assistant.contains(*x, *y));
+        }
+        let pointer = self.pointer;
+        let command_focus = has_keyboard && self.ai.view.focus == Some(Hit::Prompt);
+        let resizing = self.ai.view.grip.is_some();
+        let area = self.ai.view.input;
+        let is_prompt_press = matches!(event, Event::Press { x, y, .. } if area.is_some_and(|a| a.rect.contains(*x, *y)));
+        if is_prompt_press {
+            self.focus.focus(Fid::Assistant);
+            self.ai.view.focus = Some(Hit::Prompt);
+        }
+        if command_focus && !self.ai.prompt.menu_open() {
+            if let Event::Key(k) = event {
+                if k.name == Some(KeyName::Enter) {
+                    match input_enter(k.mods, self.ai.view.ime || self.ai.prompt.preedit().is_some(), k.repeat) {
+                        Enter::Send => self.ai_send(cx),
+                        Enter::Newline => { self.ai.prompt.insert("\n"); }
+                        Enter::Composing | Enter::Ignore => {}
+                    }
+                    self.ai_redraw(cx);
+                    return true;
+                }
+            }
+        }
+        if let Some(area) = area {
+            if self.ai.view.focus == Some(Hit::Prompt) {
+                match event {
+                    Event::ImeEnabled => self.ai.view.ime = true,
+                    Event::ImeDisabled | Event::Focus(false) => self.ai.view.ime = false,
+                    _ => {}
+                }
+            }
+            let took = !resizing && self.ai.prompt.on_event(cx, area, self.ai.view.focus == Some(Hit::Prompt), event).taken();
+            if took {
+                if matches!(event, Event::PointerMove { .. }) && area.rect.contains(pointer.0, pointer.1) { cx.set_cursor(Cursor::Text); }
+                self.ai_redraw(cx);
+                return true;
+            }
+        }
+        match *event {
+            Event::Press { x, y, button: Button::Left, clicks, .. } if f.assistant_grip.contains(x, y) => {
+                if clicks == 2 {
+                    self.saved.assistant_width = Some(layout::ASSISTANT_DEFAULT);
+                    self.save_layout(cx);
+                } else { self.ai.view.grip = Some(Grip { offset: x - f.assistant.x, width: None }); }
+                cx.request_redraw_all();
+            }
+            Event::PointerMove { x, .. } if resizing => {
+                let grip = self.ai.view.grip.as_mut().unwrap();
+                let wanted = layout::assistant_width(f.assistant.right() - x + grip.offset);
+                if grip.width != Some(wanted) {
+                    grip.width = Some(wanted);
+                    cx.request_redraw_all();
+                }
+                cx.set_cursor(Cursor::ResizeEw);
+            }
+            Event::Release { button: Button::Left, .. } | Event::PressLost { button: Button::Left } if resizing => {
+                let released = matches!(event, Event::Release { .. });
+                if let Some(width) = self.ai.view.finish_drag(released) {
+                    self.saved.assistant_width = Some(width);
+                    self.save_layout(cx);
+                }
+                cx.request_redraw_all();
+            }
+            Event::PointerMove { x, y } if f.assistant_grip.contains(x, y) => cx.set_cursor(Cursor::ResizeEw),
+            Event::Key(ref k) if has_keyboard => {
+                if !self.ai_transcript_key(cx, k) {
+                    if self.ai.view.focus.is_none() { cx.set_ime_focus(None); }
+                    self.ai_redraw(cx);
+                    return self.ai.view.focus.is_some();
+                }
+            }
+            Event::Press { x, y, button: Button::Left, clicks, .. } if f.assistant.contains(x, y) => {
+                if let Some(bar) = self.ai.view.bars.iter().rev()
+                    .find(|b| self.ai.view.body.contains(x, y) && b.track.contains(x, y)).copied() {
+                    let (pointer, start, half) = if bar.horizontal { (x, bar.thumb.x, bar.thumb.w / 2.0) } else { (y, bar.thumb.y, bar.thumb.h / 2.0) };
+                    let grab = if bar.thumb.contains(x, y) { pointer - start } else { half };
+                    self.ai.view.bar_drag = Some((bar.id, grab));
+                    self.ai_drag_bar(bar, pointer - grab);
+                } else {
+                    let hit = self.ai.view.hit(x, y);
+                    self.ai.view.press_hit(hit, clicks, cx.now(), mdshared_ui::platform::double_click_time());
+                    if self.ai.view.focus.is_some() { self.focus.focus(Fid::Assistant); }
+                    self.ai.view.selected = None;
+                    if hit.is_none() || matches!(hit, Some(Hit::Link(_))) { self.ai_select(x, y, clicks); }
+                }
+            }
+            Event::PointerMove { x, y } if self.ai.view.bar_drag.is_some() => {
+                let (id, grab) = self.ai.view.bar_drag.unwrap();
+                if let Some(bar) = self.ai.view.bars.iter().find(|b| b.id == id).copied() {
+                    self.ai_drag_bar(bar, (if bar.horizontal { x } else { y }) - grab);
+                }
+            }
+            Event::PointerMove { x, y } if self.ai.view.selecting => {
+                self.ai_select(x, y, 0);
+                cx.set_cursor(Cursor::Text);
+            }
+            Event::PointerMove { x, y } if f.assistant.contains(x, y) => {
+                if self.hover.is_some() { self.drop_hover(cx); }
+                let cursor = if self.ai.view.hit(x, y).is_some() { Cursor::Hand }
+                    else if self.ai.view.text.iter().any(|(_, _, r)| r.contains(x, y)) { Cursor::Text }
+                    else { Cursor::Default };
+                cx.set_cursor(cursor);
+            }
+            Event::Release { x, y, button: Button::Left } if f.assistant.contains(x, y) || self.ai.view.pressed.is_some()
+                || self.ai.view.selecting || self.ai.view.bar_drag.is_some() => {
+                let at = self.ai.view.hit(x, y);
+                let selected = self.ai.view.selected.is_some_and(|s| s.anchor != s.end);
+                if let Some(hit) = self.ai.view.pressed.take().filter(|hit| Some(*hit) == at && !selected) {
+                    self.ai_click(cx, hit);
+                }
+                self.ai.view.selecting = false;
+                self.ai.view.bar_drag = None;
+            }
+            Event::Wheel { dx, dy, .. } if f.assistant.contains(pointer.0, pointer.1) => {
+                let bar = self.ai.view.bars.iter().rev().find(|b| b.id != ScrollId::Log && b.area.contains(pointer.0, pointer.1)
+                    && if b.horizontal { dx != 0.0 } else { dy != 0.0 }).copied();
+                let mut used = false;
+                if let Some(bar) = bar {
+                    let before = self.ai.view.offsets.get(&bar.id).copied().unwrap_or(0.0);
+                    let offset = (before - if bar.horizontal { dx } else { dy }).clamp(0.0, bar.max);
+                    self.ai_scroll_to(bar.id, offset);
+                    used = offset != before || bar.horizontal;
+                }
+                if !used && self.ai.view.body.contains(pointer.0, pointer.1) { self.ai.log.scroll_by(-dy); }
+            }
+            Event::Text(_) | Event::Preedit(_) if has_keyboard => {}
+            Event::Press { .. } | Event::ChildFocus(Some(_)) => {
+                if has_keyboard {
+                    self.ai_leave_keyboard(cx);
+                    self.ai_release_focus();
+                    self.ai_redraw(cx);
+                }
+                return false;
+            }
+            Event::Focus(false) | Event::PressLost { .. } => {
+                if self.ai.view.grip.take().is_some() { cx.request_redraw_all(); }
+                self.ai.view.pressed = None;
+                self.ai.view.selecting = false;
+                self.ai.view.bar_drag = None;
+                return false;
+            }
+            _ => return false,
+        }
+        self.ai_redraw(cx);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_joins_selected_code_lines_without_losing_line_breaks() {
+        let selection = TextSelection { anchor: (Piece(1, 2, 3), 2), end: (Piece(1, 2, 1), 4) };
+        let lines = ["language", "one two", "", "three"];
+        assert_eq!(selection.copy(|piece| lines.get(piece.2).copied()), "two\n\nth");
+    }
+
+    #[test]
+    fn new_approval_cannot_inherit_focus_or_a_held_press() {
+        let now = Instant::now();
+        let guard = Duration::from_millis(500);
+        let confirm = Hit::Approve(2);
+        let mut view = View { focus: Some(Hit::Prompt), ..View::default() };
+        view.add(confirm, Rect::new(10.0, 10.0, 40.0, 20.0), true);
+        view.press_hit(Some(confirm), 1, now, guard);
+        view.approval_painted.insert(2, now + Duration::from_millis(10));
+        assert_eq!(view.focus, Some(Hit::Prompt));
+        assert!(view.pressed.is_none());
+        view.press_hit(Some(confirm), 1, now + guard, guard);
+        assert_eq!(view.focus, Some(Hit::Prompt));
+        assert!(view.pressed.is_none());
+        assert_eq!(view.keyboard_action(now + guard * 2, guard), None);
+        view.focus = Some(confirm); // explicit Tab navigation
+        assert_eq!(view.keyboard_action(now + guard, guard), None);
+        assert_eq!(view.keyboard_action(now + guard * 2, guard), Some(confirm));
+        assert!(view.pressed.is_none()); // holding through the grace period never arms a click
+        view.press_hit(Some(confirm), 1, now + guard * 2, guard);
+        assert_eq!(view.pressed, Some(confirm));
+    }
+
+    #[test]
+    fn hiding_or_losing_a_splitter_grab_cannot_commit_the_trial_width() {
+        let mut view = View { grip: Some(Grip { offset: 2.0, width: Some(525.0) }), ..View::default() };
+        view.add(Hit::Send, Rect::new(0.0, 0.0, 40.0, 20.0), true);
+        view.hide();
+        assert_eq!(view.hit(3.0, 3.0), None);
+        assert_eq!(view.drag_width(), None);
+        assert_eq!(view.finish_drag(true), None);
+        view.grip = Some(Grip { offset: 4.0, width: Some(510.0) });
+        assert_eq!(view.finish_drag(false), None);
+        view.grip = Some(Grip { offset: 4.0, width: Some(510.0) });
+        assert_eq!(view.finish_drag(true), Some(510.0));
+    }
+
+    #[test]
+    fn escape_goes_to_the_text_area_during_preedit_and_keeps_prompt_focus() {
+        let mut view = View { focus: Some(Hit::Prompt), ime: true, ..Default::default() };
+        let mut prompt = TextArea::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let area = Area::new(Rect::new(0.0, 0.0, 200.0, 50.0), Face::Ui, 13.0, 1.0);
+        let now = Instant::now();
+        prompt.set_text("Draft question");
+        assert!(view.handles_escape(&prompt)); // IME enabled, but no composition
+        let preedit = Event::Preedit(mdshared_ui::textfield::Preedit::new("か".into(), Some((0, 3))));
+        prompt.route(&mut gfx, area, true, Mods::default(), now, &preedit);
+        assert!(prompt.preedit().is_some());
+        assert!(!view.handles_escape(&prompt));
+        let escape = Event::Key(KeyPress { name: Some(KeyName::Escape), mods: Mods::default(), text: None, repeat: false });
+        assert!(prompt.route(&mut gfx, area, true, Mods::default(), now, &escape).0.taken());
+
+        // The input method reports that Escape cancelled the composition.
+        prompt.route(&mut gfx, area, true, Mods::default(), now, &Event::Preedit(None));
+        assert_eq!(view.focus, Some(Hit::Prompt));
+        assert_eq!(prompt.text(), "Draft question");
+        assert!(view.handles_escape(&prompt));
+        assert!(!view.escape(false));
+        assert_eq!(view.focus, Some(Hit::Transcript));
+    }
+
+    #[test]
+    fn escape_leaves_the_prompt_and_only_closes_from_an_unblocked_dock() {
+        let mut view = View { focus: Some(Hit::Prompt), ..Default::default() };
+        assert!(!view.escape(true));
+        assert_eq!(view.focus, Some(Hit::Transcript));
+        assert!(!view.escape(true));
+        view.focus = Some(Hit::Approve(7));
+        assert!(!view.escape(true));
+        assert_eq!(view.focus, Some(Hit::Transcript));
+        assert!(!view.escape(true));
+
+        view.focus = Some(Hit::Prompt);
+        assert!(!view.escape(false));
+        assert_eq!(view.focus, Some(Hit::Transcript));
+        assert!(view.escape(false));
+    }
+
+    #[test]
+    fn closing_a_pending_card_requires_its_own_painted_confirmation() {
+        let mut view = View::default();
+        let rect = Rect::new(10.0, 10.0, 84.0, 26.0);
+        assert!(view.request_close(None));
+        assert!(!view.request_close(Some(2)));
+        assert!(!view.request_close(Some(2)));
+        view.add(Hit::ConfirmClose, rect, true);
+        assert!(view.request_close(Some(2)));
+        assert!(!view.request_close(Some(3)));
+        assert!(!view.request_close(Some(3)));
+        view.add(Hit::ConfirmClose, rect, true);
+        assert!(!view.escape(true));
+        assert!(view.rect(Hit::ConfirmClose).is_none());
+        assert!(!view.request_close(Some(3)));
+    }
+
+    #[test]
+    fn enter_routes_send_newline_repeat_and_ime() {
+        assert_eq!(input_enter(Mods::default(), false, false), Enter::Send);
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert_eq!(input_enter(shift, false, false), Enter::Newline);
+        assert_eq!(input_enter(shift, true, false), Enter::Composing);
+        assert_eq!(input_enter(Mods::default(), true, false), Enter::Composing);
+        assert_eq!(input_enter(Mods::default(), false, true), Enter::Ignore);
+    }
+}

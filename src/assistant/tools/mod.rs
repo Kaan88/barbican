@@ -282,17 +282,9 @@ pub trait Host: Send + Sync + 'static {
     /// `approve(description, opts)`: true = do it. With `always: false` the panel shows a `Did:`
     /// card and answers true at once. On Stop the host must dismiss the card and release its wait.
     fn approve(&self, description: &str, opts: Approve<'_>, signal: &Cancel) -> bool;
-    /// Show a message in the reader.
-    fn open_message(&self, message: crate::assistant::context::MessageRef<'_>) -> Result<(), String> {
-        Err("Opening a message is not available here.".into())
-    }
-    /// Select a mail folder.
-    fn show_folder(&self, login: &str, account: &str, folder: &str) -> Result<(), String> {
-        Err("Showing a folder is not available here.".into())
-    }
-    /// Switch to Contacts.
-    fn open_contacts(&self) -> Result<(), String> {
-        Err("Opening the address book is not available here.".into())
+    /// Navigate in the window, or defer navigation until the user clicks a transcript link.
+    fn navigate(&self, target: &NavigationTarget) -> Result<Navigation, String> {
+        Err("Window navigation is not available here.".into())
     }
     /// Open the composer with these arguments (`composeParams`, 5.7).
     fn compose(&self, args: &Value) -> Result<(), String> {
@@ -348,22 +340,42 @@ impl Tool {
     }
 }
 
-/// A tool's answer for the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavigationTarget {
+    Message(mail::MessageId),
+    Folder { login: String, account: String, id: String },
+    Contacts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Navigation { Opened, Deferred }
+
+/// A tool's answer for the model and its accompanying transcript data.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
     pub content: String,
     pub is_error: bool,
     /// Search step metadata for the host, never put into the provider's tool history.
     pub found: Vec<mail::FoundMessage>,
+    /// Verified compose context for the host, never serialized into provider history.
+    pub draft_target: Option<mail::DraftTarget>,
+    /// A verified destination to show as a link, never serialized into provider history.
+    pub navigation: Option<(NavigationTarget, String)>,
 }
 
 impl Outcome {
     pub fn ok(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: false, found: Vec::new() }
+        Outcome { content: text.into(), is_error: false, found: Vec::new(), draft_target: None, navigation: None }
+    }
+
+    fn deferred(target: NavigationTarget, label: &str) -> Outcome {
+        let mut result = Self::ok("Navigation was deferred because the reader context changed. An Open link was added to the assistant log.");
+        result.navigation = Some((target, format!("Open {}", crate::assistant::context::one_line(label))));
+        result
     }
 
     pub fn error(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: true, found: Vec::new() }
+        Outcome { content: text.into(), is_error: true, found: Vec::new(), draft_target: None, navigation: None }
     }
 }
 
