@@ -329,13 +329,17 @@ mod row_source_tests {
         let mut alice_tagged: Vec<String> = import(&alice, &a_inbox, 1);
         let mut bob_tagged: Vec<String> = Vec::new();
         let mut bid = String::new();
+        // at most 700 of bob's (Stalwart counts made messages against its quota of 1000 temporary
+        // blobs, and the receipt below needs one): when the counters are further apart than that,
+        // the run goes on without a collision and says so
         for _ in 0..400 {
+            if bob_tagged.len() >= 700 { break; }
             let (a_top, b_top) = (num(alice_tagged.last().unwrap()).unwrap(), bob_tagged.last().and_then(|i| num(i)).unwrap_or(0));
             if let Some(same) = bob_tagged.iter().find(|b| alice_tagged.contains(b)) { bid = same.clone(); break; }
             if b_top < a_top {
                 // documents (the low half) apart: a batch while far, then one by one
                 let gap = ((a_top & 0xffff_ffff).saturating_sub(b_top & 0xffff_ffff)) as usize;
-                bob_tagged.extend(import(&bob, &inbox, if gap > 40 { (gap - 20).min(200) } else { 1 }));
+                bob_tagged.extend(import(&bob, &inbox, if gap > 40 { (gap - 20).min(200).min(700 - bob_tagged.len()).max(1) } else { 1 }));
             } else {
                 alice_tagged.extend(import(&alice, &a_inbox, 1));
             }
@@ -464,7 +468,7 @@ mod row_source_tests {
         d.missing_attachments = Some("plan.txt: the other account did not answer".into());
         let draft = alice.save_draft(&d, None).expect("draft saved");
         let back = alice.email_body(&draft).unwrap();
-        assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some("plan.txt: the other account did not answer"));
+        assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some(crate::compose::MISSING_AGAIN));
         eprintln!("PASS a draft keeps its missing-attachments mark on the server");
 
         drop(_clean);

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<style>
+body { margin: 0; padding: 0; width: 100% !important; -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; background: #f1f2f3; }
+table { border-spacing: 0; border-collapse: collapse; }
+td { font-family: Arial, sans-serif; font-size: 15px; line-height: 21px; color: #3b4045; }
+a { color: #0077cc; text-decoration: none; }
+</style>
+</head>
+<body>
+<table width="100%"><tr><td align="center">
+<table width="680" style="background:#ffffff"><tr><td style="padding: 24px 30px;">
+<p style="margin:0 0 12px 0;font-size:19px;line-height:25px"><a href="https://stackoverflow.com/q/1">How do I list files sorted by size?</a></p>
+<p style="margin:0 0 12px 0">I tried this but it ignores hidden files:</p>
+<pre style="margin:0 0 12px 0;padding:12px;background-color:#f6f6f6;border-radius:5px;overflow:auto;font-family:ui-monospace,'Cascadia Mono','Segoe UI Mono','Liberation Mono',Menlo,Monaco,Consolas,monospace;font-size:13px;line-height:17px;color:#0c0d0e"><code style="font-family:inherit;font-size:inherit">ls -lS
+du -sh * | sort -h</code></pre>
+<p style="margin:0 0 12px 0">Answer (42 votes):</p>
+<pre style="margin:0 0 12px 0;padding:12px;background-color:#f6f6f6;border-radius:5px;overflow:auto;font-family:ui-monospace,'Cascadia Mono','Segoe UI Mono','Liberation Mono',Menlo,Monaco,Consolas,monospace;font-size:13px;line-height:17px;color:#0c0d0e"><code style="font-family:inherit;font-size:inherit">ls -laS --block-size=K</code></pre>
+</td></tr></table>
+</td></tr></table>
+</body>
+</html>

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+body { margin: 0; padding: 0; -webkit-text-size-adjust: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14px; line-height: 1.5; color: #1f2328; background: #ffffff; }
+.container { max-width: 800px; margin: 0 auto; padding: 16px; }
+.markdown-body { word-wrap: break-word; }
+.markdown-body p { margin-top: 0; margin-bottom: 16px; }
+.markdown-body code { padding: .2em .4em; margin: 0; font-size: 85%; white-space: break-spaces; background-color: rgba(175, 184, 193, 0.2); border-radius: 6px; font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, Liberation Mono, monospace; }
+.markdown-body pre { padding: 16px; overflow: auto; font-size: 85%; line-height: 1.45; color: #1f2328; background-color: #f6f8fa; border-radius: 6px; margin-top: 0; margin-bottom: 16px; word-wrap: normal; font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, Liberation Mono, monospace; }
+.markdown-body pre code { display: inline; max-width: auto; padding: 0; margin: 0; overflow: visible; line-height: inherit; word-wrap: normal; background-color: transparent; border: 0; font-size: 100%; white-space: pre; }
+.pl-c { color: #6e7781; }
+.pl-k { color: #cf222e; }
+.pl-s { color: #0a3069; }
+.pl-en { color: #8250df; }
+.pl-c1 { color: #0550ae; }
+.footer { color: #636c76; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="container">
+<p><strong>octocat</strong> commented on this pull request.</p>
+<div class="markdown-body">
+<p>This fails on a clean checkout; to reproduce:</p>
+<pre><code>git clone https://github.com/example/project.git
+cd project
+cargo test --all-features</code></pre>
+<p>The patch below fixes it:</p>
+<pre><code><span class="pl-k">fn</span> <span class="pl-en">main</span>() {
+    <span class="pl-c">// read the config once</span>
+    <span class="pl-k">let</span> cfg = <span class="pl-en">load</span>(<span class="pl-s">"config.toml"</span>);
+    <span class="pl-en">run</span>(cfg, <span class="pl-c1">42</span>);
+}</code></pre>
+<p>Thanks!</p>
+</div>
+<p class="footer">Reply to this email directly or view it on GitHub.</p>
+</div>
+</body>
+</html>

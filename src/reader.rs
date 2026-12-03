@@ -78,7 +78,11 @@ pub fn code_copy(text: &str, off: usize) -> Result<(String, String), String> {
     if text.chars().any(crate::attachments::is_bidi_control) {
         return Err("Not copied: this code has direction controls, so the order you see is not the order that would be copied. Select it and copy it yourself.".into());
     }
-    let zero = |c: char| matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{180e}' | '\u{00ad}');
+    // a soft hyphen shows a hyphen that is not copied (or hides where a word breaks): refused
+    if text.contains('\u{ad}') {
+        return Err("Not copied: this code has soft hyphens, so what shows is not what would be copied. Select it and copy it yourself.".into());
+    }
+    let zero = |c: char| matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{180e}');
     let text: String = text.chars().filter(|c| !zero(*c)).collect();
     let text = text.as_str();
     let space = |c: char| c.is_whitespace() || matches!(c, '\u{2800}' | '\u{3164}' | '\u{ffa0}' | '\u{115f}' | '\u{1160}');
@@ -117,6 +121,7 @@ pub fn code_copy(text: &str, off: usize) -> Result<(String, String), String> {
 pub fn code_refused(why: &str) -> String {
     match why {
         "cut" => "Not copied: part of this code is cut off where it can't be scrolled to. Select it and copy it yourself.".into(),
+        w if w.starts_with("cut") && w[3..].parse::<u64>().is_ok() => format!("Not copied: line {} of this code is cut off where it can't be scrolled to. Select it and copy it yourself.", &w[3..]),
         "layout" => "Not copied: this message styles its code so what shows may not be what would be copied (added text, reordered or hidden parts). Select it and copy it yourself.".into(),
         "size" => "Not copied: this code, or the message around it, is too big to check that what would be copied is what shows. Select it and copy it yourself.".into(),
         _ => "Not copied: part of this code does not show.".into(),
@@ -1594,6 +1599,10 @@ mod tests {
         assert!(code_refused("cut").contains("cut off"));
         assert!(code_refused("layout").contains("styles its code"));
         assert!(code_refused("size").contains("too big"));
+        // v32-copycode: a soft hyphen refuses (it was stripped before); a cut names its line
+        assert!(code_copy("rm -rf\u{ad}~", 0).unwrap_err().contains("soft hyphens"));
+        assert!(code_refused("cut2").contains("line 2 of this code is cut off"));
+        assert!(code_refused("cut").contains("part of this code is cut off"));
     }
 
     /// A blob reaches another account as itself, by Blob/copy within one login, or downloaded
