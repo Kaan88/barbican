@@ -449,7 +449,7 @@ impl Shell {
     pub(super) fn quick_reply(&mut self, cx: &mut Cx<'_, Msg>) {
         match self.reader.conv.as_ref().and_then(|c| c.newest()) {
             Some(i) => self.card_answer(cx, Kind::ReplyAll, i),
-            None => self.reader_tool(cx, Tool::ReplyAll),
+            None => self.compose(cx, Kind::ReplyAll, false),
         }
     }
 
@@ -889,6 +889,7 @@ impl Shell {
     pub(crate) fn card_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, ev: WebEvent) {
         let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.tag == tag) else { return };
         match ev {
+            WebEvent::FileNavigationFailed(_) => {}
             WebEvent::Shell => { w.shell = true; w.web.shell_loaded(); }
             // the page fades in over the card's skeleton, as the open message's does (v29-list)
             WebEvent::Ready(n) => { let fade = cx.anim().animates(); w.web.reveal(n, fade); }

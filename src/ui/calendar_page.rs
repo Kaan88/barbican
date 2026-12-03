@@ -405,6 +405,7 @@ pub struct Page {
     wheel_acc: f32,
     /// How many days the agenda holds (free scrolling adds to it).
     agenda_days: i64,
+    agenda_row_scale: f32,
     /// Event hover preview: the delay in ms, 0 at once, -1 off.
     pub hover_delay: i32,
     /// The event the pointer rests on while the delay runs; the event previewed; whether the
@@ -536,7 +537,7 @@ impl Page {
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
-            tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS,
+            tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS, agenda_row_scale: 1.0,
             hover_delay: 500, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
         }
     }
@@ -1578,6 +1579,7 @@ impl Page {
     /// window, for the dialogs.
     pub fn draw(&mut self, p: &mut Painter, cols: &super::metrics::Colours, side: Rect, r: Rect, win: Rect, m: &Metrics, focused: bool) {
         let pal = &cols.pal;
+        self.agenda_row_scale = m.data_row_scale;
         self.hits.clear();
         self.cols.clear();
         self.win = win;
@@ -2331,7 +2333,7 @@ impl Page {
 
     /// The agenda's drawn height: a 36 px heading per day, a 54 px pitch per event.
     fn agenda_height(&self) -> f32 {
-        self.agenda.iter().map(|r| (if r.header.is_empty() { 0.0 } else { 36.0 }) + if r.empty { 0.0 } else { 54.0 }).sum()
+        self.agenda.iter().map(|r| (if r.header.is_empty() { 0.0 } else { 36.0 }) + if r.empty { 0.0 } else { 54.0 }).sum::<f32>() * self.agenda_row_scale
     }
 
     /// How far the agenda scrolls: its height and a margin past the content under the head.
@@ -2347,29 +2349,30 @@ impl Page {
             return;
         }
         let mut y = area.y - self.scroll;
+        let scale = self.agenda_row_scale;
         for r in self.agenda.clone() {
             if !r.header.is_empty() {
-                let h = Rect::new(area.x, y, area.w, 36.0);
+                let h = Rect::new(area.x, y, area.w, 36.0 * scale);
                 if h.bottom() > area.y && h.y < area.bottom() {
                     p.text(Face::Semibold, m.text, h.x + 20.0, h.cy(), &r.header, if r.today { pal.accent } else { pal.muted }, h.w - 40.0);
                 }
-                y += 36.0;
+                y += 36.0 * scale;
             }
             if r.empty { continue; }
-            let row = Rect::new(area.x + 8.0, y, area.w - 16.0, 52.0);
-            y += 54.0;
+            let row = Rect::new(area.x + 8.0, y, area.w - 16.0, 52.0 * scale);
+            y += 54.0 * scale;
             if row.bottom() < area.y || row.y > area.bottom() { continue; }
             let sel = self.sel.as_deref() == Some(r.id.as_str());
             let hot = self.hover == Some(Hit::Row(r.id.clone()));
             if sel { p.rbox(row, 5.0, pal.on); } else if hot { p.rbox(row, 5.0, pal.hover); }
             if self.ctx_target(&r.id) { p.outline(row.inset(0.5), 5.0, mix(pal.page, pal.accent, 0.6)); }
-            p.text(Face::Ui, m.text_small, row.x + 12.0, row.y + 16.0, &r.time, pal.muted, 92.0);
+            p.text(Face::Ui, m.text_small, row.x + 12.0, row.y + 16.0 * scale, &r.time, pal.muted, 92.0);
             let c = self.occ(&r.id).and_then(|o| self.ev_colors.get(&o.base)).copied().unwrap_or([r.color.red(), r.color.green(), r.color.blue()]);
-            p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 12.0, 10.0, 10.0), 5.0, c);
+            p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 17.0 * scale - 5.0, 10.0, 10.0), 5.0, c);
             let tx = row.x + AGENDA_TEXT_X;
-            p.text(Face::Semibold, m.text, tx, row.y + 17.0, &r.title, pal.text, row.right() - tx - 12.0);
+            p.text(Face::Semibold, m.text, tx, row.y + 17.0 * scale, &r.title, pal.text, row.right() - tx - 12.0);
             let sub = if r.location.is_empty() { self.cal_name_of(&r.id) } else { r.location.clone() };
-            p.text(Face::Ui, m.text_small, tx, row.y + 35.0, &sub, pal.muted, row.right() - tx - 12.0);
+            p.text(Face::Ui, m.text_small, tx, row.y + 35.0 * scale, &sub, pal.muted, row.right() - tx - 12.0);
             self.hits.push((Hit::Row(r.id.clone()), row));
         }
     }

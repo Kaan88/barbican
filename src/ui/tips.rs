@@ -110,8 +110,11 @@ pub fn keyed(label: &str, cmd: Cmd) -> String { text(label, cmd.key()) }
 
 /// The reader toolbar's tip for `t` (`starred`: the open message is starred, `junk`: it is in Spam).
 pub fn reader_tool(t: Tool, starred: bool, junk: bool) -> String {
+    use super::actions::Kind;
+    let reply_cmd = |kind| if kind == Kind::ReplyAll { Cmd::ReplyAll } else { Cmd::Reply };
     let cmd = match t {
-        Tool::Reply => Some(Cmd::Reply), Tool::ReplyAll => Some(Cmd::ReplyAll), Tool::Forward => Some(Cmd::Forward),
+        Tool::Reply => Some(reply_cmd(Kind::primary_reply())), Tool::ReplyAll => Some(reply_cmd(Kind::alternate_reply())),
+        Tool::Forward => Some(Cmd::Forward),
         Tool::Archive => Some(Cmd::Archive), Tool::Delete => Some(Cmd::Delete), Tool::Spam => Some(Cmd::Spam),
         Tool::Move => Some(Cmd::Move), Tool::Tag => Some(Cmd::Tag), Tool::Unread => Some(Cmd::Unread), Tool::Star => Some(Cmd::Star),
         Tool::Back | Tool::Newer | Tool::Older | Tool::More => None,

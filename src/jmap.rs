@@ -1239,12 +1239,33 @@ impl Client {
         std::io::copy(&mut resp, out).map_err(|x| x.to_string())
     }
 
-    /// Stop reading a contact photo or mail export as soon as its size cap is exceeded.
+    /// Read only the part shown by a file preview, plus a byte to distinguish truncation.
+    pub fn download_prefix(&self, account: &str, blob_id: &str, mime: &str, max: usize) -> R<Vec<u8>> {
+        use std::io::Read;
+        #[cfg(test)]
+        if self.fake.is_some() {
+            let mut bytes = self.download_from(account, blob_id, "file", mime)?;
+            bytes.truncate(max.saturating_add(1));
+            return Ok(bytes);
+        }
+        let mut bytes = Vec::new();
+        self.download_response(account, blob_id, "file", mime)?
+            .take((max as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+
+    /// Stop reading a blob as soon as its size cap is exceeded.
     pub fn download_capped(&self, account: &str, blob_id: &str, mime: &str, max: usize) -> R<Vec<u8>> {
         use std::io::Read;
-        let (name, too_large) = if mime == "message/rfc822" {
-            ("message.eml", "Message is too large to export.")
-        } else { ("photo", "Photo is too large.") };
+        let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let (name, too_large) = match essence.as_str() {
+            "message/rfc822" => ("message.eml", "Message is too large to export."),
+            "application/pdf" => ("document.pdf", "PDF is too large to preview."),
+            "text/html" | "application/xhtml+xml" => ("document.html", "HTML file is too large to preview."),
+            s if s.starts_with("text/") => ("document.txt", "Text file is too large to preview."),
+            s if s.starts_with("image/") => ("photo", "Photo is too large."),
+            _ => ("file", "File is too large."),
+        };
         #[cfg(test)]
         if self.fake.is_some() {
             let bytes = self.download_from(account, blob_id, name, mime)?;
@@ -1291,6 +1312,15 @@ impl Client {
     pub fn upload_to(&self, account: &str, data: Vec<u8>, mime: &str) -> R<(String, usize)> {
         if data.len() > self.max_upload() {
             return Err(format!("The file is larger than the server allows ({} MB).", self.max_upload() / 1_000_000));
+        }
+        // The fake server can inspect the UTF-8 script sent for validation and activation.
+        #[cfg(test)]
+        if let Some(f) = &self.fake {
+            let len = data.len();
+            let text = String::from_utf8(data).map_err(e)?;
+            let r = f(&json!([["blob/upload", {"accountId": account, "type": mime, "text": text}, "u"]]))?;
+            let blob = r.first().and_then(|x| x[1]["blobId"].as_str()).ok_or("Upload failed")?;
+            return Ok((blob.to_string(), len));
         }
         let t = self.url_template("uploadUrl").ok_or("The server has no upload URL.")?;
         let url = t.replace("{accountId}", &pct(account));

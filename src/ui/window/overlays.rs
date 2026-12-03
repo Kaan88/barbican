@@ -322,10 +322,10 @@ impl Shell {
             return;
         }
         match id {
-            "mail:reply" => self.reader_tool(cx, Tool::Reply),
+            "mail:reply" => self.compose(cx, crate::ui::actions::Kind::Reply, false),
             "mail:expand-all" => self.conv_all(cx, true),
             "mail:collapse-all" => self.conv_all(cx, false),
-            "mail:reply-all" => self.reader_tool(cx, Tool::ReplyAll),
+            "mail:reply-all" => self.compose(cx, crate::ui::actions::Kind::ReplyAll, false),
             "mail:forward" => self.reader_tool(cx, Tool::Forward),
             "mail:archive" => self.reader_tool(cx, Tool::Archive),
             "mail:delete" => self.reader_tool(cx, Tool::Delete),
@@ -565,8 +565,8 @@ impl Shell {
                 self.act(cx, ids, a);
             }
             keys::Action::Mail(a) if mail && k.mods.ctrl => match a {
-                "reply" => self.reader_tool(cx, Tool::Reply),
-                "reply-all" => self.reader_tool(cx, Tool::ReplyAll),
+                "reply" => self.compose(cx, crate::ui::actions::Kind::Reply, false),
+                "reply-all" => self.compose(cx, crate::ui::actions::Kind::ReplyAll, false),
                 "forward" => self.reader_tool(cx, Tool::Forward),
                 _ => self.reader_tool(cx, Tool::Unread),
             },

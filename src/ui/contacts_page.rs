@@ -34,7 +34,7 @@ use serde_json::Value;
 pub const LIST_W: f32 = 320.0;
 const PANE_HEAD: f32 = 44.0;
 const ROW_H: f32 = 48.0;
-const ROW_PITCH: f32 = 50.0;
+const ROW_GAP: f32 = 2.0;
 const HEAD_H: f32 = 26.0;
 const CARD_HEAD: f32 = 38.0;
 const LINE_H: f32 = 22.0;
@@ -216,6 +216,7 @@ pub struct Page {
     hits: Vec<(Hit, Rect)>,
     side_scroll: f32,
     list_scroll: f32,
+    list_row_h: f32,
     detail_scroll: f32,
     side_area: Rect,
     list_area: Rect,
@@ -240,7 +241,7 @@ impl Page {
             search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, recent: Default::default(), recent_asked: Default::default(), want_recent: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
-            hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, detail_scroll: 0.0,
+            hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
         }
@@ -406,7 +407,7 @@ impl Page {
     fn ent_y(&self, k: usize) -> (f32, f32) {
         let mut y = 0.0;
         for (i, e) in self.ents.iter().enumerate() {
-            let h = match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => ROW_PITCH };
+            let h = match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => self.list_row_h + ROW_GAP };
             if i == k { return (y, h); }
             y += h;
         }
@@ -894,6 +895,7 @@ impl Page {
         p.fill(r, pal.page);
         let list = Rect::new(r.x, r.y, LIST_W.min(r.w * 0.45), r.h);
         let detail = Rect::new(list.right(), r.y, (r.w - list.w).max(0.0), r.h);
+        self.list_row_h = (ROW_H * m.data_row_scale).max(32.0);
         self.draw_list(p, cols, list, m, focused_main);
         p.fill(Rect::new(list.right() - 1.0, list.y, 1.0, list.h), pal.line);
         self.detail_area = detail;
@@ -984,14 +986,14 @@ impl Page {
         let area = Rect::new(r.x, head.bottom(), r.w, (r.h - PANE_HEAD).max(0.0));
         self.list_area = area;
         if self.loading {
-            if let Some(phase) = self.skel { skeleton::contact_rows(p, cols, area, HEAD_H, ROW_H, ROW_PITCH, phase); }
+            if let Some(phase) = self.skel { skeleton::contact_rows(p, cols, area, HEAD_H, self.list_row_h, self.list_row_h + ROW_GAP, phase); }
             return;
         }
         if let Some(n) = self.note.clone().or_else(|| self.rows.is_empty().then(|| if self.search.text().is_empty() { "No contacts here yet.".to_string() } else { "No contact matches the search.".to_string() })) {
             p.text_center(Face::Ui, m.text, Rect::new(area.x, area.y + 20.0, area.w, 40.0), &n, pal.muted);
             return;
         }
-        let total: f32 = self.ents.iter().map(|e| match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => ROW_PITCH }).sum();
+        let total: f32 = self.ents.iter().map(|e| match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => self.list_row_h + ROW_GAP }).sum();
         self.list_scroll = self.list_scroll.clamp(0.0, (total - area.h).max(0.0));
         let clip = p.clip(area);
         let mut y = area.y - self.list_scroll;
@@ -1002,8 +1004,8 @@ impl Page {
                     y += HEAD_H;
                 }
                 Ent::Row(i) => {
-                    let b = Rect::new(area.x + 6.0, y, area.w - 12.0, ROW_H);
-                    y += ROW_PITCH;
+                    let b = Rect::new(area.x + 6.0, y, area.w - 12.0, self.list_row_h);
+                    y += self.list_row_h + ROW_GAP;
                     if b.bottom() < area.y || b.y > area.bottom() { continue; }
                     let row = &self.rows[i];
                     let selected = self.sel.as_deref() == Some(row.id.as_str()) && self.group.is_none();
@@ -1015,10 +1017,10 @@ impl Page {
                     let av = Rect::new(b.x + 10.0, b.cy() - 16.0, 32.0, 32.0);
                     mlist::draw_tile(p, cols, av, &row.name, &row.initials);
                     let tx = av.right() + 10.0;
-                    p.text(Face::Ui, m.text, tx, b.cy() - 9.0, &row.name, pal.text, b.right() - tx - 8.0);
+                    p.text(Face::Ui, m.text, tx, b.cy() - 9.0 * m.text_scale.max(1.0), &row.name, pal.text, b.right() - tx - 8.0);
                     let fav = self.favs.contains(&row.id);
                     let tw = b.right() - tx - if fav { 28.0 } else { 8.0 };
-                    p.text(Face::Ui, m.text_small, tx, b.cy() + 9.0, &row.email, pal.muted, tw);
+                    p.text(Face::Ui, m.text_small, tx, b.cy() + 9.0 * m.text_scale.max(1.0), &row.email, pal.muted, tw);
                     if fav { p.icon(icons::STAR, 13.0, b.right() - 18.0, b.cy(), pal.accent); }
                     self.hits.push((Hit::ListRow(i), b));
                 }
@@ -1212,17 +1214,21 @@ impl Page {
     fn card_h(d: &Detail, idx: &[usize]) -> f32 { CARD_HEAD + Self::line_hs(d, idx).iter().sum::<f32>() }
 
     // PropGrid owns the value, link and placement. Contact labels and notes use the small
-    // text token, and the copy button uses the contact card's smaller muted glyph.
+    // text token, and lead and copy glyphs use the original contact card sizes.
     fn draw_contact_grid(
         p: &mut Painter, pal: &Palette, grid: &PropGrid, layout: &propgrid::Layout, entry: usize,
         small: f32, label: Option<&str>, copy_hovered: bool,
     ) {
         let Some(place) = layout.place(entry) else { return };
         let parts = grid.parts(layout, entry);
+        let left = parts.lead.map_or(place.row.x, |r| r.right());
         let right = parts.note.or(parts.button).map_or(place.row.right(), |r| r.x);
-        let clip = p.clip(Rect::new(place.row.x, place.row.y - 6.0, (right - place.row.x).max(0.0), place.row.h + 12.0));
+        let clip = p.clip(Rect::new(left, place.row.y - 6.0, (right - left).max(0.0), place.row.h + 12.0));
         propgrid::draw(p, pal, grid, layout, false);
         p.restore(clip);
+        if let (Some(icon), Some(lead)) = (grid.lead_icon(entry), parts.lead) {
+            p.icon(icon, 14.0, place.row.x + 7.0, lead.cy(), pal.muted);
+        }
         if let Some(label) = label {
             let r = place.label;
             p.text(Face::Ui, small, r.x, r.cy(), label, pal.muted, r.w + 8.0);
@@ -1233,7 +1239,7 @@ impl Page {
             p.text(Face::Ui, small, note.right() - width, note.cy(), &text, pal.muted, note.w);
         }
         if let Some(button) = parts.button {
-            if copy_hovered { p.rbox(button.inset(1.0), 5.0, pal.hover); }
+            if copy_hovered { p.rbox(button.inset(-3.0), 5.0, pal.hover); }
             p.icon(COPY_SMALL, 12.0, button.cx(), button.cy(), pal.muted);
         }
     }
@@ -1268,7 +1274,7 @@ impl Page {
             let copy = matches!(l.act.as_str(), "mail" | "tel");
             if copy { grid.set_button(entry, Some(IconButton::new(COPY_SMALL, "Copy"))); }
             let line_h = propgrid::line_height(p);
-            let right_pad = if copy { 7.0 } else { 14.0 };
+            let right_pad = if copy { 11.0 } else { 14.0 };
             let layout = propgrid::measure(p, &palette, &grid, rr.x + 14.0, rr.y + 17.0 - line_h / 2.0, rr.w - 14.0 - right_pad);
             let parts = grid.parts(&layout, entry);
             if let Some(place) = layout.place(entry).filter(|_| clickable) {
@@ -1279,7 +1285,7 @@ impl Page {
                 }
             }
             if let Some(button) = parts.button {
-                self.hits.push((Hit::CopyLine(i), button));
+                self.hits.push((Hit::CopyLine(i), button.inset(-3.0)));
             }
             let clip = p.clip(rr);
             Self::draw_contact_grid(p, &palette, &grid, &layout, entry, small, label, self.hover == Some(Hit::CopyLine(i)));

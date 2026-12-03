@@ -66,6 +66,8 @@ pub struct Metrics {
     pub text_small: f32,
     pub text_label: f32,
     pub text_title: f32,
+    pub text_scale: f32,
+    pub data_row_scale: f32,
     /// A pane's head (pane.rs HEAD).
     pub pane_head: f32,
     /// The message list: a date heading's height and the avatar tile in a row (the row's own
@@ -127,6 +129,8 @@ impl Metrics {
         text_small: 12.0,
         text_label: 11.0,
         text_title: 14.0,
+        text_scale: 1.0,
+        data_row_scale: 1.0,
         pane_head: mdshared_ui::pane::HEAD,
         list_head: 30.0,
         list_avatar: 32.0,
@@ -138,6 +142,30 @@ impl Metrics {
         att_w: 220.0,
         att_h: 52.0,
     };
+
+    pub fn apply_readability(&mut self, prefs: &crate::settings::Settings) {
+        let standard = Self::DEFAULT;
+        let scale = crate::a11y::font_scale(&prefs.str("fontSize", "medium"));
+        self.text_scale = scale;
+        self.text = standard.text * scale;
+        self.text_small = standard.text_small * scale;
+        self.text_label = standard.text_label * scale;
+        self.text_title = standard.text_title * scale;
+        self.text_subject = standard.text_subject * scale;
+        self.text_body = standard.text_body * crate::a11y::A11y::from(&prefs.prefs, Default::default()).text_factor();
+        self.mark_text = standard.mark_text * scale;
+        self.row_h = standard.row_h * scale.max(1.0);
+        self.row_pitch = standard.row_pitch * scale.max(1.0);
+        let density = match prefs.str("density", "regular").as_str() {
+            "extra-compact" => 0.76,
+            "compact" => 0.88,
+            "comfortable" => 1.15,
+            _ => 1.0,
+        };
+        self.data_row_scale = density * scale.max(1.0);
+    }
+
+    pub fn composer_text_size(&self) -> f32 { Self::DEFAULT.text_body * self.text_scale }
 }
 
 impl Default for Metrics {

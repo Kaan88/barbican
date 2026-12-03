@@ -1578,6 +1578,22 @@ Owner: "still no context menu on mail body". WebView2's menu is off in the reade
 3. The keyboard goes back to the page after the menu (Escape, a click beside it, a copy) when the page's show is still on screen (`body_page_show`, placed or parked under the menu: `card_show`), not only when it is placed: before, a page parked under the menu never got it back. Reader and card pages.
 4. Shift+F10 on a card drawn as text: the card whose text was last pressed in (`sel_card`), else the conversation ring's card, opens its menu at its caret line (`reader_pane::card_caret_point`); the ring on a card with a page opens that page's.
 
+### v29-bodymenu: real right-click fix (v32-bodyfix, 2026-12-03)
+
+Owner: with a real account, a right-click in an HTML mail did nothing. The automation never used the page's `contextmenu` listener (`body at` calls `__bb.ctxAt` straight into `hit()`), so its mistakes shipped unseen.
+- Root cause 1 (every page, reader and cards, mouse and Menu key): `body_menu::JS` saved `isTrusted`'s getter off `Event.prototype`. `isTrusted` is [LegacyUnforgeable]: an own, non-configurable accessor of each event, with none on the prototype; the saved getter was undefined, `cm` threw at its first line into its own `catch`, nothing was posted, and WebView2's own menu is off. Now `tr(e)` reads the event's own descriptor (`Object.getOwnPropertyDescriptor(e,'isTrusted')`), which a message cannot shadow. Checked live: in the WebView2, `Event.prototype` has no `isTrusted` and a new event has its own.
+- Pointer or keyboard is the event's own word now: Chromium gives the right button's `contextmenu` `button` 2 and the keyboard's (the Menu key, Shift+F10) -1. The old guess (a right button in the last 1.5 s, from mousedown/mouseup listeners that never ran either) put a Menu key pressed soon after a right-click at the page's corner. Those listeners are gone.
+- Root cause 2 (unified-inbox rows): the reader's open row id carries its login, the fetched message has the server id, so `body_page_show` never matched and every report of such a page was dropped. It compares through `unified::real_id` now (`page_is_open`), and `body_page_msg_id` is the list's row id (the reader's open row, a card's own id): `rx.menu_for`, the staleness check, the picture fetch and the message actions take the list's ids and the list's way (`act`, `act_in`, `ask_phishing`, `card_act`), where another login's row is refused today and routed by v31-xacct.
+- A background (automation) window never moves native focus from the menu (`body_page_focus`), as the reader's F6 path already does: WebView2's focus move brought the test window to the front.
+- Other page scripts checked for the same mistake: every other saved getter (SHELL_JS, the reader tools, the body menu) is an ordinary prototype accessor; the code-copy button reads `e.isTrusted` off the event itself. Nothing else threw this way.
+- Proof with real trusted input: `tools/cdp_bodymenu.py EXE OUTDIR [--expect-closed]` starts the demo (`mockups-html`, background window, throwaway profile) with WebView2 remote debugging (`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port`) and sends CDP `Input.dispatchMouseEvent` (right button) and `Input.dispatchKeyEvent` (ContextMenu, Shift+F10) into the reader's page (row 2) and a conversation card's page (row 8, `-m104`), checking the `body` probe each time. CDP keys reach the renderer past WebView2's accelerator hook, so its Shift+F10 is Blink's keyboard `contextmenu` like the Menu key (the app's own Shift+F10 path is `body key`). Before (the owner's mdmail-pin4, same page code as main 3239f22): `--expect-closed` passes, every case stays closed. After: every case opens, pointer at the clicked point, keyboard under the selection or focus, the window never in front. Rerun it after any change to the page scripts. Not covered live: a unified row (the demo has no unified inbox; `a_unified_row_page_is_the_open_message`).
+
+#### v32-bodyfix round 2 (after v30-pin)
+
+- Merged main 946c23c (v30-pin: the body menu as a submenu tree): only CHANGELOG conflicted; `tools/cdp_bodymenu.py` after the merge: all six cases open, the window never in front.
+- The menu key on a row's Actions button (`list_menu_key`, `list_menu_key_target`): Shift+F10 or the Menu key there opens that row's own Actions menu (`row_action(More)`), as Enter on it does; on the list itself the right-click rule stays (`context_key`: the selection when the cursor row is in it). Before, with A, B and C checked and the keyboard on B's Actions button, Enter acted on B and the Menu key on all three.
+- Undo in every one-line field the app makes: the calendar subscription dialog's address and name had none (`cal_dialogs::SubDlg`). A guard test (`textin::tests::every_one_line_field_has_undo`) fails on any `FramedField::new()` / `TextField::new()` in the sources without `with_undo()` / `set_undo(true)` in that statement (an exception says `// no undo:` and why). Not reachable from the app (toolkit asks): the settings form's text rows (`settings::Form`, its fields private) and the command palette's search (`palette::Palette`); the Move picker's "Find a folder" is no text field (a typed `String`, no caret), so it has no undo either.
+
 ## v31-calhook: calendar hookups (v31-calhook, 2026-12-02)
 
 ROADMAP "Order from here" item 2. Every row was checked against main 8a30a5c first: none was done (S-keyless-049 had no key at all). Mockups: `cal-allday`, `cal-more`, `cal-import`, `cal-subscribe`, `mail-invite-cancel`, `mail-invite-counter` (built from the approved cal-week and mail-reader-banners), probes for each, light and dark.
@@ -1696,6 +1712,97 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - Retests: see the report of round 4 (in-app: a popup over the focused search box keeps typed text, the Menu key and Ctrl+Z from it; a drag at fractional coordinates; the Tag submenu by Menu key, menu-pick and digit; held Menu key opens nothing; the event editor's time list picks 09:45 and moves the end; undo in the search box after the popup closes). Unit tests added: a caret move ends a typing step; a time list closes when its time changes or goes; the hidden password.
 - Merge origin/main 3239f22 (v31-reader): main's row "..." menu is a cascade like the other message menus; main's list_menu_key focus set kept.
 - Checks: cargo test 1971 + 1 passed; release build 0 warnings; privacy-check clean; mockshot mail-*, cal-*, settings-* (light and dark): 145/145 screens pass, no flakes.
+
+## v32-settings — Settings and account leftovers (2026-12-03)
+
+- Added the inline rule editor for Sieve conditions and actions, including headers, size and regex, folder and tag choices, reordering, confirmed deletion, and preview then apply on existing Inbox mail. Rule updates reread Sieve and check its state before activating a new revision. Structured edits preserve a standalone vacation script and its active reply.
+- Added built-in out-of-office templates to the existing server-backed audience, forwarding, Inbox copy and message controls. They fill the subject and body draft. Save message updates the reply, including its HTML, and preserves the activation, dates and forwarding. The organisation template library is web-server policy. mdmail uses its own starting points.
+- Account & addresses shows the login name, personal or shared account type and delimiter. The composer From menu previews and applies a tag to an identity address. The existing quota, masked-address and management capability checks stay in use. Credential and public-key creation require a separate confirmation.
+- This PC controls OS notifications while leaving the in-app history available. Calendar protocol links and .ics files use the existing background-safe handoff and calendar review dialogs. The browser’s new-tab mode is represented by asking before opening in mdmail’s one window. Default reply orders the two toolbar actions. Reply and Reply all remain separate shortcuts and commands. Bulwark 1.21.2 binds the shortcuts to separate handlers and leaves `defaultReplyMode` unused in its client. Download names, printing and company calendar settings remain cut.
+- Density scales Contacts, Files list and agenda rows. Text size updates the main app text and composer, with the separate message-scale override. The toolkit Settings controls and menus still use their fixed typography. They need a configurable text scale that also adjusts layout, hit testing, and caret geometry.
+
+### v32-settings, Opus review of 23c2c91
+
+- Merged origin/main at `946c23c` with toolkit `0ac7189`. The composer’s tag field enables one-line undo. The toolkit’s Settings form does not expose one-line undo for its rows.
+- Out of office precedes Rules. The editor gets its own view of the page while open. When its rows change, the form drops its retained row focus and scrolls to the editor heading. Held Enter and Space skip activation rows, and held Left, Right, Home and End skip direct switch and choice changes. Rules have per-rule switches. A folder load finishes before move and copy actions can be edited. A delete only closes the editor for the deleted rule.
+- Script and rule saves preserve the revision captured on open. Structured, quick, and agent rules share the vacation write lock. Unknown untouched actions, untouched raw blocks, and `require` lines within Sieve multiline strings stay intact. Dates accept boundaries without seconds. A returning-date template without an end date explains that the return date is unknown.
+- Standalone automatic replies are preserved with the legacy `vacation` include or the current Stalwart reserved `managed` script. The legacy name passed against a fake server, and the managed name passed on the local Stalwart build.
+- Windows calendar registration uses a background worker and native registry calls, reports status, and has a Remove action. The installer removes the app’s registration on uninstall. Linux exposes the handler for the desktop to choose. Encryption at rest rejects pasted private keys before the confirmation step. Stalwart supplies public-key addresses and expiry, and its current encryption API chooses the algorithm. The legacy AES settings remain available for servers that accept them.
+- Signatures are edited with their address in Account & addresses, the single home for signatures. Composing omits the former Edit signatures link. Text size and density apply immediately when changed from Settings. Live application after a sync pull was left out because production startup does not install the sync callback.
+- Live checks used a fresh loopback Stalwart instance with only Alice and Bob. They covered the Bulwark rename diff, handwritten and inactive scripts, concurrent edits, standalone vacation delivery, templates, advertised condition and action validation, forwarding with a copy, Inbox preview and apply, app passwords and API keys, Bob’s S/MIME key and encryption, and tagged-sender delivery and reply. The registry test created and removed a random HKCU subkey. The installer entries were checked by reading the file. A real install and uninstall on a test Windows profile was not performed.
+- Full Rust suite passed with 1981 unit tests and one integration test. All 22 Settings mockshots passed in the background, across light and dark, under `review/img/v32-settings2`. The notification and Reply all checks used the background demo.
+
+### v32-settings, Opus recheck of aeac98e
+
+- Bulwark saves its latest reply and switch in the same payload. mdmail keeps its explicit draft and lets you confirm a combined message and switch save. Other vacation writes wait for Save or Discard.
+- Rules exclude server scripts named `managed` and `vacation` from their write targets. New includes use `:once`. A single existing Bulwark include keeps its original spelling during an unrelated rule edit. The reply bar and the explicit automation action call Reply all directly.
+- Refused security actions report the refusal. The encryption warning explains lock-out and what happens to already encrypted mail. Removing calendar handling also removes its registry parent if empty, after its Capabilities child.
+- Merged main at `7b22300`. Kept the new Files selection and preview state, density-aware Files rows, and both the Files and Settings delete dialogs.
+- On disposable Stalwart, the unconfirmed switch refused the dirty message and the confirmed switch sent the edited text to Bob. Adding a rule with `managed` active delivered exactly one reply and left VacationResponse on. A direct JMAP switch-off stopped replies with the include still in the active filter. The rule continued to run. The background demo exercised the single-message reply-bar fallback and the explicit Reply all alias.
+- Full Rust suite passed with 1987 unit tests and one integration test. The scratch HKCU test verified that Remove preserves a nonempty Calendar parent and deletes it once empty. The release built with zero warnings. The 22 Settings and two Files list mockshots passed across light and dark under `review/img/v32-settings3`. The app stayed in the background.
+
+## v32-files — Files depth (2026-12-03)
+
+- G-013 previews supported raster images and text in Files. HTML and EML use the locked reader shell
+  with scripts disabled. Imported EML uses the global remote-content policy without trusting a From
+  header from a file. The reader's global policy also governs remote resources in standalone HTML.
+  Windows PDF preview serves one capped file from
+  memory to WebView2 and falls back to Download if the runtime cannot display it.
+- G-015 adds on-screen thumbnail loading for list, grid and image preview. Selection is keyed by
+  file ID and supports Ctrl, Shift and keyboard range selection. Sort and search work in both views.
+  Bulk move, ZIP and delete are available from the selection menu. Trash moves offer Undo and
+  permanent deletion requires confirmation. G-102 reuses the mail drag model for Files row and
+  sidebar folder targets.
+- G-016 adds Replace, Keep both, Skip and apply to all. Replace preserves the node and its shares
+  and checks the file and server state before updating. G-017 adds selection and folder ZIPs.
+  G-018 creates empty text files. G-019 applies the download filename settings to Files and ZIPs.
+  After export continues to apply to mail and mailbox exports.
+- Owner decisions: initial keyboard focus is Keep both on a conflict and Cancel on a delete.
+  In-app raster decoding covers PNG, JPEG, WebP, GIF, BMP and ICO. SVG and AVIF keep their external
+  open behavior. Windows WebView2 provides PDF rendering. Public file links, file links in mail,
+  Files sync and WOPI are cut.
+- Loopback FileNode workers verified on alice and bob for empty text, all conflict choices, blob
+  replacement, moves, ZIP, Trash and restore, and HTML and EML payloads. Fixtures were removed.
+  Background UI checks exercised range selection, ZIP, both drag targets, delete and Undo,
+  upload conflict choices and preview for raster images, text, PDF, HTML and EML.
+
+### v32-files review of 847d98c
+
+- Files reuses one hidden WebView2. The native child shows without activation, and PDF navigation
+  starts after the host places it. Closing, switching or parking it returns focus when Files owns
+  the keyboard. Left and Right move between previews. Links use the reader's click-time policy,
+  and automation records external-open requests. Toasts draw above the preview.
+- The Files Trash toast and its Undo action expire together at 15 seconds. A retired Undo click is
+  consumed. Delete counts successful moves and purges, skipped items and failures separately. Stale
+  selection hits are ignored. ZIP shows byte progress and can be cancelled before the archive is
+  saved. A failed thumbnail fetch can retry, and preview size errors identify the file type.
+- Text lays out a capped prefix and repaints the visible lines. Image dimensions and decoder
+  allocations are bounded, including for PNG images embedded in ICO. EML parsing runs on a worker.
+  Closing the native picker with Enter requires a release before Enter can answer a conflict.
+  Files loads and preview callbacks from the previous account are discarded after a switch.
+- Merged main at 946c23c with toolkit 0ac7189. The new Files name fields use the toolkit's typing
+  undo. The background monitor saw zero window or keyboard focus changes to mdmail on both builds.
+  All 50 probes passed for the eight Files mockshots. Alice and Bob fixtures were removed after
+  loopback checks, including the 40 MiB EML and Trash Undo to several folders. Native input into the
+  PDF viewer and native file picker remain unverified under the background-only test rule.
+
+### v32-files2 recheck of 7b22300
+
+- Files result and Undo toasts reserve a strip below the PDF and HTML WebView. The toast close
+  button and Undo take input before the preview. An overlapping popup parks the child and can use
+  WebView2 CapturePreview if the host grab is unavailable. Timed toasts still expire, and toasts
+  set to stay until closed can be dismissed from an open preview.
+- Only the Undo expiry timer retires its hit area. The retired area lasts at most one second and
+  any pointer movement clears it. The WebView only accepts top-level `about:blank` when empty.
+  Truncated EML bodies show the download notice in the WebView and the plain-text fallback.
+- Files ZIP jobs track their own `.mdmail-zip.part` files. Cancel removes the part as the worker
+  stops, and normal exit or an account reset removes it through the same job. Existing sibling
+  files are preserved. A forced process termination can still leave a partial ZIP.
+- Background demo verified timed and persistent PDF download toasts, popup parking, Back history
+  between HTML and PDF, the EML truncation notice, Undo and the post-expiry pointer move, and
+  cancellation and normal exit during an 80 MiB ZIP. No foreground or focus hits in 2,845 samples.
+  Full test results were 1,977 main tests and one integration test passed. The release build had
+  zero warnings and all 50 probes passed across eight light and dark Files mockshots.
 
 ## v31-pin2: toolkit Q1–Q8 (2026-12-03)
 

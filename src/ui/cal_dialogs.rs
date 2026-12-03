@@ -113,9 +113,9 @@ pub struct SubDlg {
 impl SubDlg {
     /// A new subscription; `url` and `name` filled when known (an edit, a link).
     pub fn new(id: &str, url: &str, name: &str, color: Option<&str>, interval: i64) -> SubDlg {
-        let mut u = FramedField::new().with_placeholder("webcal://example.com/calendar.ics");
+        let mut u = FramedField::new().with_undo().with_placeholder("webcal://example.com/calendar.ics");
         u.field_mut().set_text(url);
-        let mut n = FramedField::new().with_placeholder("e.g. Team events");
+        let mut n = FramedField::new().with_undo().with_placeholder("e.g. Team events");
         n.field_mut().set_text(name);
         let color = color.and_then(|c| super::calendar_page::EVENT_COLORS.iter().position(|(_, h)| h.eq_ignore_ascii_case(c))).unwrap_or(0);
         let interval = crate::cal_extra::SUB_INTERVALS.iter().position(|m| *m == interval).unwrap_or(2);
@@ -544,6 +544,13 @@ impl Dlg {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The subscription dialog's address and name undo and redo as every one-line field does.
+    #[test]
+    fn the_subscription_fields_have_undo() {
+        let d = SubDlg::new("", "webcal://example.com/a.ics", "Team", None, 60);
+        assert!(d.url.field().has_undo() && d.name.field().has_undo());
+    }
 
     fn import() -> ImportDlg {
         let evs = vec![json!({"title": "Offsite", "start": "2026-12-03T00:00:00", "showWithoutTime": true}),

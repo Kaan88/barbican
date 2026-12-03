@@ -135,7 +135,7 @@ fn read_dword(key: &str, value: &str) -> Option<u32> {
     r.is_ok().then_some(data)
 }
 
-fn read_string(key: &str, value: Option<&str>) -> Option<String> {
+pub(crate) fn read_string(key: &str, value: Option<&str>) -> Option<String> {
     let k = wide(key);
     let v = value.map(wide);
     let vp = v.as_ref().map(|v| PCWSTR(v.as_ptr())).unwrap_or(PCWSTR::null());
@@ -202,7 +202,7 @@ fn delete_value(key: &str, name: &str) -> Result<(), String> {
 }
 
 /// Write (Some) or remove (None) the string value `name` of HKCU\`key`.
-fn set_string_in(key: &str, name: &str, command: Option<&str>) -> Result<(), String> {
+pub(crate) fn set_string_in(key: &str, name: &str, command: Option<&str>) -> Result<(), String> {
     let (k, n) = (wide(key), wide(name));
     unsafe {
         match command {
@@ -216,6 +216,30 @@ fn set_string_in(key: &str, name: &str, command: Option<&str>) -> Result<(), Str
                 if r.is_ok() || r == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(r.to_hresult().message().to_string()) }
             }
         }
+    }
+}
+
+pub(crate) fn delete_registry_tree(key: &str) -> Result<(), String> {
+    let key = wide(key);
+    let result = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())) };
+    if result.is_ok() || result == ERROR_FILE_NOT_FOUND { Ok(()) }
+    else { Err(result.to_hresult().message().to_string()) }
+}
+
+/// Remove an empty HKCU key, including only the key itself. Preserve any values or subkeys.
+pub(crate) fn delete_empty_registry_key(key: &str) -> Result<(), String> {
+    let key = wide(key);
+    let (mut opened, mut subkeys, mut values) = (HKEY::default(), 0u32, 0u32);
+    unsafe {
+        let status = RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_READ, &mut opened);
+        if status == ERROR_FILE_NOT_FOUND { return Ok(()); }
+        status.ok().map_err(|e| e.to_string())?;
+        let info = RegQueryInfoKeyW(opened, None, None, None, Some(&mut subkeys), None, None, Some(&mut values), None, None, None, None);
+        let _ = RegCloseKey(opened);
+        info.ok().map_err(|e| e.to_string())?;
+        if subkeys != 0 || values != 0 { return Ok(()); }
+        let status = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()));
+        if status == ERROR_FILE_NOT_FOUND { Ok(()) } else { status.ok().map_err(|e| e.to_string()) }
     }
 }
 

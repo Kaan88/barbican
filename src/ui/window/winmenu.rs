@@ -4,9 +4,8 @@
 //! be swapped for a second one in the same place.
 //!
 //! Reading the menu (`Deref`) gives the menu that has the keys: the plain menu, or the
-//! cascade's innermost open level (the tag rows while the Tag submenu has them), so the tag
-//! flyout's number keys and a multi-check row that keeps the menu open (`menu_keep`) work on
-//! the rows shown. [`WinMenu::root`] is the first level.
+//! cascade's focused level. The Tag submenu keeps its filters and multi-check actions at that
+//! level. [`WinMenu::root`] is the first level.
 
 use super::reading::Pick;
 use mdshared_ui::gfx::{Painter, Rect};
@@ -115,7 +114,7 @@ impl WinMenu {
         }
     }
 
-    /// A key (not a tag digit, which the window gives the tag rows first).
+    /// A key on a test cascade.
     #[cfg(test)]
     pub fn key(&mut self, name: &KeyName) -> KeyOut { self.key_typed(name, Mods::default(), None, false) }
 
@@ -158,7 +157,8 @@ impl WinMenu {
         }
     }
 
-    /// The innermost open level, to read.
+    /// The innermost open level, to read in tests.
+    #[cfg(test)]
     pub fn deepest(&self) -> &Menu<Pick> {
         match self {
             WinMenu::Flat(m) => m,
@@ -166,8 +166,7 @@ impl WinMenu {
         }
     }
 
-    /// The innermost open level (the tags while the Tag submenu is open, by the keys or by
-    /// the pointer resting on Tag): where the tag flyout's number keys act.
+    /// The innermost open level, including the Tag submenu's filter when it is open.
     pub fn deepest_mut(&mut self) -> &mut Menu<Pick> {
         match self {
             WinMenu::Flat(m) => m,
@@ -322,7 +321,7 @@ mod tests {
         for k in [KeyName::Down, KeyName::Down, KeyName::Right] { assert!(matches!(m.key(&k), KeyOut::Taken)); }
         m.draw(&mut p, &mdshared_ui::theme::DARK, area, Look::ROUNDED, false);
         assert_eq!(m.depth_open(), 2, "Right opens the tags beside the Tag row");
-        // the rows with the keys are the tags (the number keys and menu_keep read them)
+        // the rows with the keys are the tags
         assert_eq!(m.items.len(), 2);
         assert!(m.bounds().w > m.root().rect().w, "the bounds take both menus");
         // Right lit the first tag
