@@ -125,13 +125,15 @@ impl Shell {
         match &self.session { Session::Live { client, .. } => Some(client.state_key()), _ => None }
     }
 
-    fn centre_mark_all(&self) {
-        let save = !matches!(self.session, Session::Demo { .. });
+    fn centre_mark_all(&mut self) {
         let owner = self.centre_owner();
-        notices::center(|c| {
-            let ids: Vec<_> = c.visible_to(owner.as_deref()).filter(|e| !e.read).map(|e| e.id.clone()).collect();
-            for id in ids { c.mark_read(&id); }
-        }, save);
+        let ids = notices::center(|c| c.visible_to(owner.as_deref()).filter(|e| !e.read).map(|e| e.id.clone()).collect::<Vec<_>>(), false);
+        self.centre_interact(&ids, notices::Interaction::Read);
+    }
+
+    fn centre_interact(&mut self, ids: &[String], action: notices::Interaction) {
+        let save = !matches!(self.session, Session::Demo { .. });
+        if let Err(e) = notices::interact(ids, action, save) { self.status = format!("Could not save notifications: {e}"); }
     }
 
     /// An entry for the centre from the shell (the demo keeps them in memory only).
@@ -188,7 +190,7 @@ impl Shell {
     /// What a click on an entry opens.
     fn centre_open(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         let Some(e) = notices::center(|c| c.entries.iter().find(|e| e.id == id).cloned(), false) else { return };
-        notices::center(|c| c.mark_read(id), !matches!(self.session, Session::Demo { .. }));
+        self.centre_interact(&[id.to_string()], notices::Interaction::Read);
         if let Some(r) = notify::parse_mail_context(&e.target) {
             self.ov.centre = None;
             self.go_view(cx, RailItem::Mail);
@@ -219,16 +221,15 @@ impl Shell {
             CAct::MarkAll => self.centre_mark_all(),
             CAct::Clear => {
                 let owner = self.centre_owner();
-                let ids = notices::center(|c| c.visible_to(owner.as_deref()).map(|e| e.id.clone()).collect(), false);
-                self.centre_dismiss(ids);
+                let ids = notices::center(|c| c.visible_to(owner.as_deref()).map(|e| e.id.clone()).collect::<Vec<_>>(), false);
+                self.centre_interact(&ids, notices::Interaction::Clear);
             }
         }
         cx.request_redraw_all();
     }
 
     fn centre_dismiss(&mut self, ids: Vec<String>) {
-        let save = !matches!(self.session, Session::Demo { .. });
-        notices::center(|c| { for id in ids { c.remove(&id); } }, save);
+        self.centre_interact(&ids, notices::Interaction::Dismiss);
     }
 
     /// What a press (or Enter on the focused entry) does.

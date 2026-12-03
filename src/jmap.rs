@@ -867,12 +867,12 @@ impl Client {
         let mut n = 0;
         loop {
             let q = self.call(json!([["Email/query", {"accountId": self.account, "filter": {"inMailbox": id}, "limit": self.max_set()}, "q"]]))?;
-            let ids: Vec<Value> = q[0][1]["ids"].as_array().cloned().unwrap_or_default();
+            let ids = q.first().filter(|reply| reply[0] == "Email/query").and_then(|reply| reply[1]["ids"].as_array())
+                .ok_or("The server did not return the messages in this folder.")?;
             if ids.is_empty() { return Ok(n); }
-            let r = self.call(json!([["Email/set", {"accountId": self.account, "destroy": ids}, "d"]]))?;
-            let d = r[0][1]["destroyed"].as_array().map(|a| a.len()).unwrap_or(0);
-            if d == 0 { return Err("The server did not delete the messages.".into()); }
-            n += d;
+            let ids: Vec<String> = ids.iter().map(|id| id.as_str().map(str::to_owned)
+                .ok_or("The server returned an invalid message ID.")).collect::<Result<_, _>>()?;
+            n += self.destroy(&ids)?;
         }
     }
 
@@ -1211,9 +1211,12 @@ impl Client {
             let result = r.first().filter(|reply| reply[0] == "Email/set" && reply[2] == "d")
                 .map(|reply| &reply[1]).unwrap_or(&Value::Null);
             let destroyed = result["destroyed"].as_array();
-            let confirmed = chunk.iter().filter(|id| destroyed.is_some_and(|ids| ids.iter().any(|v| v == id.as_str()))).count();
+            let refused = &result["notDestroyed"];
+            let confirmed = chunk.iter().filter(|id| refused[id.as_str()]["type"] == "notFound"
+                || destroyed.is_some_and(|ids| ids.iter().any(|v| v == id.as_str()))).count();
             n += confirmed;
-            let refused: Vec<_> = result["notDestroyed"].as_object().into_iter().flat_map(|errors| errors.values()).map(set_error).collect();
+            let refused: Vec<_> = refused.as_object().into_iter().flat_map(|errors| errors.values())
+                .filter(|error| error["type"] != "notFound").map(set_error).collect();
             if confirmed != chunk.len() || !refused.is_empty() {
                 let reason = if refused.is_empty() { "The server did not confirm every deletion.".into() } else { refused.join("; ") };
                 return Err(format!("{n} of {} were deleted. {reason}", ids.len()));
@@ -1784,6 +1787,30 @@ fn destroy_reports_refused_and_unconfirmed_ids() {
     assert_eq!(c.destroy(&[]), Ok(0));
     let c = Client::fake("https://destroy.example.test", "a", &[], |_| Ok(vec![]));
     assert!(c.destroy(&["requested".into()]).is_err());
+}
+
+#[test]
+fn discard_draft_that_was_already_deleted_succeeds() {
+    let c = Client::fake("https://draft.example.test", "a", &[], |calls| {
+        assert_eq!(calls[0][1]["destroy"], json!(["draft"]));
+        Ok(vec![json!(["Email/set", {"notDestroyed": {"draft": {"type": "notFound"}}}, "d"])])
+    });
+    assert_eq!(c.destroy(&["draft".into()]), Ok(1));
+}
+
+#[test]
+fn empty_trash_tolerates_a_message_deleted_after_the_query() {
+    let first_query = std::sync::atomic::AtomicBool::new(true);
+    let c = Client::fake("https://trash.example.test", "a", &[], move |calls| {
+        if calls[0][0] == "Email/query" {
+            assert_eq!(calls[0][1]["filter"], json!({"inMailbox": "trash"}));
+            let ids = if first_query.swap(false, std::sync::atomic::Ordering::Relaxed) { json!(["gone", "left"]) } else { json!([]) };
+            return Ok(vec![json!(["Email/query", {"ids": ids}, "q"])]);
+        }
+        assert_eq!(calls[0][1]["destroy"], json!(["gone", "left"]));
+        Ok(vec![json!(["Email/set", {"destroyed": ["left"], "notDestroyed": {"gone": {"type": "notFound"}}}, "d"])])
+    });
+    assert_eq!(c.empty_mailbox("trash"), Ok(2));
 }
 
 // Helpers and constants

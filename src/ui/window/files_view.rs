@@ -50,8 +50,8 @@ pub(super) struct FilesUi {
     pub page: Option<Page>,
     /// The composer's "Attach from Files" picker, drawn over the composer.
     pub picker: Option<Page>,
-    loaded: bool,
-    loading: bool,
+    pub(super) loaded: bool,
+    pub(super) loading: bool,
     load_epoch: u64,
     /// The server has no file storage: the view says so.
     no_storage: bool,
@@ -61,7 +61,7 @@ pub(super) struct FilesUi {
     quota_raw: Option<(u64, u64)>,
     separate_quota: bool,
     /// A reload was asked for while one ran.
-    again: bool,
+    pub(super) again: bool,
     search_file: Option<(String, String)>,
     upload: Option<UploadQuestion>,
     undo: Vec<(String, String)>,
@@ -205,6 +205,8 @@ impl Shell {
                 else if again || !self.files.loaded {
                     self.files.loading = true;
                     let c = client.clone();
+                    let view = crate::livesync::View::Files;
+                    let gen = crate::livesync::begin_load(view);
                     std::thread::spawn(move || {
                         let res = files::fetch_nodes(&c);
                         let quota = c.files_quota().ok().flatten();
@@ -212,8 +214,16 @@ impl Shell {
                             if sh.files.load_epoch != epoch || !sh.is_live(&c) { return; }
                             sh.files.loading = false;
                             match res {
-                                Ok(l) => { files::store(l); sh.files.loaded = true; sh.files.error = None; }
-                                Err(e) => sh.files.error = Some(e),
+                                Ok(l) => {
+                                    crate::livesync::loaded(view, &c.state_key(), &l.states, l.complete, gen);
+                                    files::store(l);
+                                    sh.files.loaded = true;
+                                    sh.files.error = None;
+                                }
+                                Err(e) => {
+                                    crate::livesync::load_failed(view, &c.state_key(), gen);
+                                    sh.files.error = Some(e);
+                                }
                             }
                             sh.files.quota_raw = quota.map(|(amount, _)| amount);
                             sh.files.separate_quota = quota.is_some_and(|(_, separate)| separate);
@@ -230,6 +240,11 @@ impl Shell {
             }
             _ => {}
         }
+        self.files_refresh();
+    }
+
+    pub(super) fn apply_files_push(&mut self, ds: &[crate::livesync::Applied]) {
+        files::apply_live(ds);
         self.files_refresh();
     }
 

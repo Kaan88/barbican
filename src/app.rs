@@ -363,33 +363,23 @@ pub fn session_ended(st: &Shared, srv: &server_settings::Shared, account: &str, 
 
 // ---------------- push and notifications ----------------
 
-/// EventSource does not replay missed changes. Allow a catch-up at most every 15 minutes
-/// across stream opens, independently of normal StateChange delivery.
-#[derive(Default)]
-struct ReconnectRefresh(Option<std::time::Instant>);
-
-impl ReconnectRefresh {
-    const MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-
-    fn should_refresh(&mut self, now: std::time::Instant) -> bool {
-        if self.0.is_some_and(|last| now.saturating_duration_since(last) < Self::MIN_INTERVAL) { return false; }
-        self.0 = Some(now);
-        true
-    }
+/// A stream opening checks all supported sources. Each view can use its own saved
+/// state to catch up without transferring the collection again.
+fn reconnect_types(c: &jmap::Client) -> std::collections::HashSet<String> {
+    livesync::push_types(c, true).into_iter().chain(["SharedMailbox", "SharedEmail", "Reconnect"])
+        .map(String::from).collect()
 }
 
-#[cfg(test)]
 #[test]
-fn churned_streams_get_only_periodic_catch_up() {
-    use std::time::{Duration, Instant};
-    let now = Instant::now();
-    let mut refresh = ReconnectRefresh::default();
-    assert!(refresh.should_refresh(now));
-    for seconds in [2, 120, 240, 360, 480, 600, 720, 840, 899] {
-        assert!(!refresh.should_refresh(now + Duration::from_secs(seconds)));
+fn every_reconnect_checks_mail_and_supported_pim_types() {
+    let c = jmap::Client::fake("https://reconnect.example.test", "a",
+        &[crate::calendar::CAL, "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:submission",
+          "urn:ietf:params:jmap:principals", crate::files::CAP], |_| unreachable!());
+    let types = reconnect_types(&c);
+    for ty in ["Reconnect", "Mailbox", "SharedMailbox", "Identity", "ShareNotification",
+        "CalendarEventNotification", "AddressBook", "CalendarEvent", "FileNode"] {
+        assert!(types.contains(ty), "{ty}");
     }
-    assert!(refresh.should_refresh(now + Duration::from_secs(900)));
-    assert!(!refresh.should_refresh(now + Duration::from_secs(902)));
 }
 
 /// Live updates: listen to the JMAP event stream and hand `on_change` the data types a
@@ -402,7 +392,6 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
     std::thread::spawn(move || {
         let mut backoff = 2u64;
         let mut more = true;
-        let mut reconnect_refresh = ReconnectRefresh::default();
         loop {
             if !live() { return; }
             let started = std::time::Instant::now();
@@ -412,7 +401,7 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
                 if !live() { return false; }
                 if ev == jmap::PushEvent::Open { opened = true; }
                 let types: std::collections::HashSet<String> = match ev {
-                    jmap::PushEvent::Open if reconnect_refresh.should_refresh(std::time::Instant::now()) => types_wanted.iter().copied().chain(["SharedMailbox", "SharedEmail"]).map(String::from).collect(),
+                    jmap::PushEvent::Open => reconnect_types(&c),
                     jmap::PushEvent::State(v) => livesync::pushed_types(&v, &c.account),
                     _ => Default::default(),
                 };

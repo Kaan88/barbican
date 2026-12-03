@@ -245,6 +245,7 @@ pub struct Shell {
     popup_watch: popup::Watch,
     timers: Timers,
     push_types: HashSet<String>,
+    pim_full_catch_up: std::collections::HashMap<crate::livesync::View, Instant>,
     shared_mail: shared_mail_view::SharedMailView,
     sender_identities_loading: bool,
     sender_identities_again: bool,
@@ -443,6 +444,7 @@ impl Shell {
             popup_watch: Default::default(),
             timers: Timers::new(),
             push_types: HashSet::new(),
+            pim_full_catch_up: Default::default(),
             shared_mail: Default::default(),
             sender_identities_loading: false,
             sender_identities_again: false,
@@ -565,27 +567,35 @@ impl Shell {
             return;
         }
         self.sender_identities_loading = true;
-        let (client, srv) = (client.clone(), self.srv.clone());
+        let client = client.clone();
+        let view = crate::livesync::View::Identities;
+        let gen = crate::livesync::begin_load(view);
+        crate::livesync::set_settings_cache(self.srv.clone());
         settings_view::server_queue(Box::new(move || {
             let result = crate::livesync::load_identities(&client);
-            if let Ok((ids, _)) = &result {
-                let mut cache = srv.lock().unwrap_or_else(|e| e.into_inner());
-                if cache.owner == client.state_key() && cache.ids_loaded { cache.identities = ids.clone(); }
-            }
             post::hop(move |sh, cx| {
                 if !sh.is_live(&client) { return; }
                 sh.sender_identities_loading = false;
-                if let Ok((ids, _)) = result {
-                    crate::set_identities(&client, &ids);
-                    sh.compose_identities_changed(&ids);
-                    if let Some(page) = sh.settings_page.as_mut().filter(|p| matches!(p.tab_id(), "account" | "composing")) {
-                        page.load();
+                let mut again = std::mem::take(&mut sh.sender_identities_again);
+                match result {
+                    Ok((ids, state)) => {
+                        if let Some(pending) = crate::livesync::identities_loaded(&client, ids.clone(), state, gen) {
+                            again |= pending;
+                            sh.install_sender_identities(cx, &client, &ids);
+                        }
                     }
-                    cx.request_redraw_all();
+                    Err(_) => { crate::livesync::load_failed(view, &client.state_key(), gen); }
                 }
-                if std::mem::take(&mut sh.sender_identities_again) { sh.load_sender_identities(); }
+                if again { sh.catch_up_pim(cx, view); }
             });
         }));
+    }
+
+    fn install_sender_identities(&mut self, cx: &mut Cx<'_, Msg>, client: &jmap::Client, ids: &[Value]) {
+        crate::set_identities(client, ids);
+        self.compose_identities_changed(ids);
+        if let Some(page) = self.settings_page.as_mut().filter(|p| matches!(p.tab_id(), "account" | "composing")) { page.load(); }
+        cx.request_redraw_all();
     }
 
     fn folded(&self) -> bool { self.side.collapsed() == Some(Side::A) }
@@ -927,6 +937,7 @@ impl Shell {
             0
         });
         self.session = Session::Live { client: client.clone(), user: s.user.clone() };
+        self.pim_full_catch_up.clear();
         self.shared_refresh(false);
         self.load_sender_identities();
         self.contacts_load(false);
@@ -1524,12 +1535,87 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    fn full_pim_catch_up(&mut self, cx: &mut Cx<'_, Msg>, view: crate::livesync::View) {
+        use crate::livesync::View::*;
+        match view {
+            Calendar => self.calendar_changed(cx),
+            Contacts => self.contacts_load(true),
+            Files => self.files_pushed(),
+            Identities => self.load_sender_identities(),
+        }
+    }
+
+    /// On reopening the stream, read each loaded view's changes. The full-load fallback
+    /// is limited separately for each collection and doesn't slow down successful deltas.
+    fn catch_up_pim(&mut self, cx: &mut Cx<'_, Msg>, view: crate::livesync::View) {
+        use crate::livesync::{self as sync, Outcome, View::*};
+        let Session::Live { client, .. } = &self.session else { return };
+        let client = client.clone();
+        let owner = client.state_key();
+        match view {
+            Calendar if !self.cal.loaded && !self.cal.loading => return,
+            Files if !self.files.loaded && !self.files.loading => return,
+            Calendar if self.cal.loading => { self.cal.again = true; return; }
+            Contacts if self.contacts.loading => { self.contacts.again = true; return; }
+            Files if self.files.loading => { self.files.again = true; return; }
+            Identities if self.sender_identities_loading => { self.sender_identities_again = true; return; }
+            _ => {}
+        }
+        if sync::owner(view) != owner {
+            if self.allow_full_pim_catch_up(view, cx.now()) { self.full_pim_catch_up(cx, view); }
+            return;
+        }
+        std::thread::spawn(move || {
+            let Some(result) = sync::run_deltas(view, &client) else { return };
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&client) { return; }
+                let result = if matches!(result, Outcome::Full) && !sh.allow_full_pim_catch_up(view, cx.now()) {
+                    Outcome::Nothing
+                } else { result };
+                let next = sync::settle(view, &owner, &result);
+                if next.full { sh.full_pim_catch_up(cx, view); }
+                if let Outcome::Apply(ds) = result {
+                    if next.apply {
+                        match view {
+                            Calendar => sh.apply_calendar_push(cx, &client, &ds),
+                            Contacts => sh.apply_contacts_push(&ds),
+                            Files => sh.apply_files_push(&ds),
+                            Identities => if let Some(ids) = sync::apply_identities(&client, &ds) {
+                                sh.install_sender_identities(cx, &client, &ids);
+                            },
+                        }
+                        cx.request_redraw_all();
+                    }
+                }
+                if next.rerun { sh.catch_up_pim(cx, view); }
+            });
+        });
+    }
+
+    fn allow_full_pim_catch_up(&mut self, view: crate::livesync::View, now: Instant) -> bool {
+        if view == crate::livesync::View::Identities { return true; }
+        if self.pim_full_catch_up.get(&view).is_some_and(|last| now.saturating_duration_since(*last) < Duration::from_secs(15 * 60)) {
+            return false;
+        }
+        self.pim_full_catch_up.insert(view, now);
+        true
+    }
+
     fn push_fired(&mut self, cx: &mut Cx<'_, Msg>) {
         let types = std::mem::take(&mut self.push_types);
         let r = refresh_for(types.iter().map(|s| s.as_str()));
-        if r.identities { self.load_sender_identities(); }
-        if r.contacts { self.contacts_load(true); }
-        if r.files { self.files_pushed(); }
+        use crate::livesync::View;
+        let reconnect = types.contains("Reconnect");
+        if r.identities { self.catch_up_pim(cx, View::Identities); }
+        if reconnect {
+            if r.contacts { self.catch_up_pim(cx, View::Contacts); }
+            if r.files { self.catch_up_pim(cx, View::Files); }
+            if r.calendar { self.catch_up_pim(cx, View::Calendar); }
+        } else {
+            if r.contacts { self.contacts_load(true); }
+            if r.files { self.files_pushed(); }
+            if r.calendar { self.calendar_changed(cx); }
+        }
         if r.folders { self.reload_folders_from(false); }
         let shared_changed = types.contains("SharedMailbox") || types.contains("ShareNotification");
         if shared_changed { self.shared_refresh(types.contains("ShareNotification")); }
@@ -1537,7 +1623,6 @@ impl Shell {
             if let Session::Live { client, .. } = &self.session { app::check_new_mail(client.clone()); }
             self.refresh_other_counts();
         }
-        if r.calendar { self.calendar_changed(cx); }
         if r.notices { self.pull_notices(); }
         // the list in step with `Email/queryChanges` (or reloaded), where it is: not reset
         if (r.list && !self.shared_has_open()) ||

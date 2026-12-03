@@ -18,6 +18,7 @@ use std::sync::Mutex;
 
 /// Bulwark MAX_ENTRIES (stores/notification-center-store.ts:10).
 pub const MAX_ENTRIES: usize = 50;
+const MAX_SERVER_ENTRIES_PER_LOGIN: usize = 500;
 pub const FILE: &str = "notification-center.json";
 const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
 
@@ -91,13 +92,20 @@ impl Center {
     fn remember_dismissed(&mut self, id: &str) {
         if server_notice(id).is_none() || self.dismissed.iter().any(|old| old == id) { return; }
         self.dismissed.push(id.into());
-        // Keep receipts for notices dismissed before acknowledgement, including evicted entries.
+        // Keep receipts for notices the user explicitly dismissed before acknowledgement.
         if self.dismissed.len() > MAX_NOTIFICATIONS { self.dismissed.remove(0); }
     }
 
     fn trim(&mut self) {
-        let extra = self.entries.split_off(self.entries.len().min(MAX_ENTRIES));
-        for entry in extra { self.remember_dismissed(&entry.id); }
+        let mut local = 0;
+        let mut server = std::collections::HashMap::new();
+        self.entries.retain(|entry| {
+            let (count, limit) = if let Some((owner, ..)) = server_notice(&entry.id) {
+                (server.entry(owner).or_insert(0), MAX_SERVER_ENTRIES_PER_LOGIN)
+            } else { (&mut local, MAX_ENTRIES) };
+            *count += 1;
+            *count <= limit
+        });
     }
 
     pub fn visible_to<'a>(&'a self, owner: Option<&'a str>) -> impl Iterator<Item = &'a Entry> + 'a {
@@ -122,10 +130,12 @@ impl Center {
             id: e["id"].as_str()?.into(), time: e["time"].as_i64()?, level: Level::parse(e["level"].as_str()?)?,
             title: e["title"].as_str()?.into(), body: e["body"].as_str()?.into(), read: e["read"].as_bool()?,
             kind: Kind::parse(e["kind"].as_str().unwrap_or("")), target: e["target"].as_str().unwrap_or("").into(),
-        })).take(MAX_ENTRIES).collect()).unwrap_or_default();
+        })).collect()).unwrap_or_default();
         let dismissed = v["dismissed"].as_array().into_iter().flatten().filter_map(Value::as_str)
             .filter(|id| server_notice(id).is_some()).take(MAX_NOTIFICATIONS).map(str::to_owned).collect();
-        Center { next: entries.len() as u64, entries, dismissed }
+        let mut center = Center { next: entries.len() as u64, entries, dismissed };
+        center.trim();
+        center
     }
 }
 
@@ -260,8 +270,7 @@ pub fn share_toasts(notes: &[Value], name_of: impl Fn(&Value) -> Option<String>)
 /// More notifications at once than this come as one summary (MAX_SEPARATE_TOASTS).
 pub const MAX_SEPARATE: usize = 3;
 
-/// The toasts of event notifications, and the drafts: the user's own unsent changes, never
-/// announced but acknowledged as Bulwark does (calendar-event-notification-toaster.tsx:30-50).
+/// The toasts of event notifications, and the IDs of private drafts omitted from them.
 pub fn event_toasts(notes: &[Value]) -> (Vec<Toast>, Vec<String>) {
     let drafts: Vec<String> = notes.iter().filter(|n| n["isDraft"] == true).map(id_of).collect();
     let announced: Vec<&Value> = notes.iter().filter(|n| n["isDraft"] != true).collect();
@@ -364,7 +373,29 @@ pub fn accept(owner: &str, current: Option<&str>) -> bool { current == Some(owne
 
 /// A toast waiting for the status line of the login it belongs to.
 #[derive(Clone, Debug, PartialEq)]
-pub struct QItem { pub owner: String, pub kind: NoticeKind, pub toast: Toast }
+pub struct QItem {
+    pub owner: String,
+    members: Vec<(NoticeKind, String)>,
+    away: bool,
+    detailed: bool,
+    pub toast: Toast,
+}
+
+impl QItem {
+    fn keep_visible(&mut self, visible: impl Fn(&(NoticeKind, String)) -> bool) -> bool {
+        let before = self.members.len();
+        self.members.retain(visible);
+        if self.members.is_empty() { return false; }
+        if self.away || self.members.len() != before {
+            let n = self.members.len();
+            let noun = if n == 1 { "notification" } else { "notifications" };
+            self.toast.text = if self.away { format!("{n} {noun} while you were away") } else { format!("{n} new {noun}") };
+            self.toast.body.clear();
+            self.detailed = false;
+        }
+        true
+    }
+}
 
 /// The notifications' toast queue waits for the window, separately from the centre's history.
 #[derive(Default, Debug)]
@@ -451,6 +482,7 @@ pub enum NoticeKind { Share, Event }
 impl NoticeKind {
     const ALL: [Self; 2] = [Self::Share, Self::Event];
     fn ty(self) -> &'static str { match self { Self::Share => "ShareNotification", Self::Event => "CalendarEventNotification" } }
+    fn from_type(ty: &str) -> Option<Self> { Self::ALL.into_iter().find(|kind| kind.ty() == ty) }
     fn account(self, c: &Client) -> String {
         match self { Self::Share => c.account.clone(), Self::Event => c.account_for(crate::calendar::CAL) }
     }
@@ -546,14 +578,7 @@ pub fn begin_pull(c: &std::sync::Arc<Client>) -> Option<PullJob> {
     let now = c.server_now().map(|t| t.saturating_mul(1_000)).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     let mut pulls = PULLS.lock().unwrap_or_else(|e| e.into_inner());
     let state = pulls.get_or_insert_with(Default::default).entry(owner.clone()).or_default();
-    if state.begin(c, now) {
-        // The old session’s waiting toasts were already saved. A new session keeps its
-        // incremental cursor and acknowledges any remaining old toasts quietly.
-        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(q) = queue.as_mut() {
-            while let Next::Show(item) = q.next(Some(&owner), true) { shown(item); }
-        }
-    }
+    state.begin(c, now);
     Some(PullJob { owner, now, cursors: state.cursors.clone() })
 }
 
@@ -573,16 +598,24 @@ fn created(n: &Value) -> Option<i64> {
     n["created"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|t| t.timestamp_millis())
 }
 
-fn toast_arrivals(kind: NoticeKind, notes: &[Value], new: &HashSet<(&'static str, String)>, first: i64, quiet: bool,
-    name_of: &impl Fn(&Value) -> Option<String>) -> (Vec<Toast>, Vec<String>)
+fn toast_arrivals(owner: &str, shares: Vec<Value>, events: Vec<Value>, new: &HashSet<(&'static str, String)>, first: i64,
+    name_of: &impl Fn(&Value) -> Option<String>) -> Vec<QItem>
 {
-    let (alert, silent): (Vec<_>, Vec<_>) = notes.iter().partition(|n| {
-        let id = n["id"].as_str().unwrap_or("");
-        !quiet && n["isDraft"] != true && created(n).is_some_and(|t| t >= first) && new.contains(&(kind.ty(), id.to_string()))
-    });
-    let alert: Vec<_> = alert.into_iter().cloned().collect();
-    let toasts = match kind { NoticeKind::Share => share_toasts(&alert, name_of), NoticeKind::Event => event_toasts(&alert).0 };
-    (toasts, silent.into_iter().map(id_of).filter(|id| !id.is_empty()).collect())
+    let mut away = QItem { owner: owner.into(), members: vec![], away: true, detailed: false,
+        toast: Toast { level: Level::Info, text: String::new(), body: String::new(), ids: vec![] } };
+    let mut out = vec![];
+    for (kind, notes) in [(NoticeKind::Share, shares), (NoticeKind::Event, events)] {
+        let arrivals: Vec<_> = notes.into_iter().filter(|n| new.contains(&(kind.ty(), id_of(n)))).filter(|n| {
+            if created(n).is_some_and(|t| t >= first) { return true; }
+            away.members.push((kind, id_of(n)));
+            false
+        }).collect();
+        let toasts = match kind { NoticeKind::Share => share_toasts(&arrivals, name_of), NoticeKind::Event => event_toasts(&arrivals).0 };
+        out.extend(toasts.into_iter().map(|toast| QItem { owner: owner.into(), away: false, detailed: toast.ids.len() == 1,
+            members: toast.ids.iter().map(|id| (kind, id.clone())).collect(), toast }));
+    }
+    if away.keep_visible(|_| true) { out.insert(0, away); }
+    out
 }
 
 /// Keep arrivals on disk before allowing a toast or a server acknowledgement. The
@@ -602,11 +635,7 @@ pub fn store_pulled(c: &Client, login: &str, pulled: Pulled, quiet: bool, name_o
     for (i, cursor) in cursors.into_iter().enumerate() {
         if let Some(cursor) = cursor { state.cursors[i] = cursor; }
     }
-    for (kind, notes) in [(NoticeKind::Share, shares), (NoticeKind::Event, events)] {
-        let (toasts, silent) = toast_arrivals(kind, &notes, &new, state.first, quiet, &name_of);
-        enqueue(toasts.into_iter().map(|toast| QItem { owner: owner.clone(), kind, toast }));
-        ready_to_ack(&owner, kind, silent);
-    }
+    if !quiet { enqueue(toast_arrivals(&owner, shares, events, &new, state.first, &name_of)); }
     Ok(())
 }
 
@@ -617,8 +646,13 @@ fn enqueue(items: impl IntoIterator<Item = QItem>) {
 }
 
 pub fn next(ready: bool) -> Next {
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Queue::default)
-        .next(crate::livesync::current_key().as_deref(), ready)
+    let owner = crate::livesync::current_key();
+    let visible: HashSet<_> = center(|c| c.visible_to(owner.as_deref()).filter_map(|e| server_notice(&e.id))
+        .filter_map(|(_, _, ty, _, id)| Some((NoticeKind::from_type(&ty)?, id))).collect(), false);
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let q = queue.get_or_insert_with(Queue::default);
+    q.items.retain_mut(|item| Some(item.owner.as_str()) != owner.as_deref() || item.keep_visible(|member| visible.contains(member)));
+    q.next(owner.as_deref(), ready)
 }
 
 #[derive(Default)]
@@ -634,7 +668,41 @@ fn ready_to_ack(owner: &str, kind: NoticeKind, ids: Vec<String>) {
     g.get_or_insert_with(Default::default).entry(owner.into()).or_default().ids[kind as usize].extend(ids);
 }
 
-pub fn shown(item: QItem) { ready_to_ack(&item.owner, item.kind, item.toast.ids); }
+/// Only an individual toast presents the notice itself. Summaries leave their members
+/// on the server until the user opens, marks read or dismisses those entries in the bell.
+pub fn shown(mut item: QItem) {
+    if item.detailed {
+        if let Some((kind, id)) = item.members.pop() { ready_to_ack(&item.owner, kind, vec![id]); }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Interaction { Read, Dismiss, Clear }
+
+pub fn interact(ids: &[String], action: Interaction, save: bool) -> std::io::Result<()> {
+    let keys = center(|c| -> std::io::Result<Vec<ServerNotice>> {
+        let mut next = c.clone();
+        let mut keys = Vec::new();
+        for id in ids {
+            if !matches!(action, Interaction::Clear) {
+                if let Some(key) = next.entries.iter().find(|e| &e.id == id).and_then(|e| server_notice(&e.id)) { keys.push(key); }
+            }
+            match action {
+                Interaction::Read => next.mark_read(id),
+                Interaction::Dismiss | Interaction::Clear => next.remove(id),
+            }
+        }
+        if save { save_center(&next)?; }
+        *c = next;
+        Ok(keys)
+    }, false)?;
+    if save {
+        for (owner, _, ty, _, id) in keys {
+            if let Some(kind) = NoticeKind::from_type(&ty) { ready_to_ack(&owner, kind, vec![id]); }
+        }
+    }
+    Ok(())
+}
 
 /// Run the scoped acknowledgement jobs off the window thread. Refusals stay queued
 /// and retry at most twice a minute while the login is active.
@@ -750,7 +818,7 @@ impl Center {
         self.trim();
         let visible: HashSet<_> = self.entries.iter().filter_map(|e| server_notice(&e.id))
             .filter(|(key, _, _, _, _)| key == owner).map(|(_, _, ty, _, id)| (ty, id)).collect();
-        added.retain(|(ty, id)| visible.iter().any(|(t, i)| t == ty && i == id));
+        added.retain(|(ty, id)| visible.contains(&(ty.to_string(), id.clone())));
         added
     }
 }
@@ -845,7 +913,8 @@ mod tests {
     }
 
     fn item(owner: &str, text: &str) -> QItem {
-        QItem { owner: owner.into(), kind: NoticeKind::Share, toast: Toast { level: Level::Info, text: text.into(), body: String::new(), ids: vec![] } }
+        QItem { owner: owner.into(), members: vec![], away: false, detailed: false,
+            toast: Toast { level: Level::Info, text: text.into(), body: String::new(), ids: vec![] } }
     }
 
     #[test]
@@ -1074,9 +1143,10 @@ mod session_tests {
         ];
         let mut c = Center::default();
         let new = c.retain_server_notices("owner", "login", "M", "C", &[], &notes, 5000, |_| None);
-        let (toasts, quiet) = toast_arrivals(NoticeKind::Event, &notes, &new, 5000, false, &|_| None);
-        assert_eq!(toasts[0].ids, ["new"]);
-        assert_eq!(quiet, ["old", "draft"]);
+        let toasts = toast_arrivals("owner", vec![], notes.to_vec(), &new, 5000, &|_| None);
+        assert_eq!(toasts[0].toast.text, "1 notification while you were away");
+        assert!(!toasts[0].detailed);
+        assert_eq!(toasts[1].toast.ids, ["new"]);
         assert_eq!(c.visible_to(Some("owner")).count(), 2);
         assert_eq!(c.visible_to(Some("other")).count(), 0);
         c.clear();
@@ -1084,9 +1154,47 @@ mod session_tests {
         let new = restarted.retain_server_notices("owner", "login", "M", "C", &[], &notes, 5000, |_| None);
         assert!(new.is_empty());
         assert!(restarted.entries.is_empty());
-        let (toasts, quiet) = toast_arrivals(NoticeKind::Event, &notes, &new, 5000, false, &|_| None);
+        let toasts = toast_arrivals("owner", vec![], notes.to_vec(), &new, 5000, &|_| None);
         assert!(toasts.is_empty());
-        assert_eq!(quiet, ["old", "new", "draft"]);
+    }
+
+    #[test]
+    fn eighty_away_notices_survive_the_local_cap_and_are_not_acknowledged_by_the_summary() {
+        let owner = "eighty-away";
+        let old = |id: usize| json!({"id": id.to_string(), "created": "1970-01-01T00:00:01Z"});
+        let shares: Vec<_> = (0..40).map(old).collect();
+        let events: Vec<_> = (40..80).map(old).collect();
+        let mut c = Center::default();
+        for n in 0..MAX_ENTRIES { c.add(Level::Info, "New mail", "", 6000 + n as i64); }
+        let added = c.retain_server_notices(owner, "login", "M", "C", &shares, &events, 5000, |_| None);
+        let saved = Center::from_json(&c.to_json());
+        assert_eq!(saved.entries.len(), 80 + MAX_ENTRIES);
+        assert!(saved.dismissed.is_empty());
+        let mut toasts = toast_arrivals(owner, shares, events, &added, 5000, &|_| None);
+        assert_eq!(toasts.len(), 1);
+        let toast = toasts.pop().unwrap();
+        assert_eq!(toast.toast.text, "80 notifications while you were away");
+        assert_eq!(toast.members.len(), 80);
+        shown(toast);
+        assert!(ACKS.lock().unwrap().as_ref().is_none_or(|acks| !acks.contains_key(owner)));
+    }
+
+    #[test]
+    fn overflow_stays_unacknowledged_and_dismissed_members_never_toast() {
+        let owner = "capped";
+        let mut c = Center::default();
+        let events: Vec<_> = (0..MAX_SERVER_ENTRIES_PER_LOGIN + 1)
+            .map(|n| json!({"id": n.to_string(), "created": "1970-01-01T00:00:01Z"})).collect();
+        let added = c.retain_server_notices(owner, "login", "M", "C", &[], &events, 5000, |_| None);
+        assert_eq!(added.len(), MAX_SERVER_ENTRIES_PER_LOGIN);
+        assert!(c.dismissed.is_empty());
+        let mut toast = toast_arrivals(owner, vec![], events, &added, 5000, &|_| None).pop().unwrap();
+        let removed = c.entries.last().unwrap().id.clone();
+        c.remove(&removed);
+        let (_, _, _, _, server_id) = server_notice(&removed).unwrap();
+        assert!(toast.keep_visible(|(_, id)| id != &server_id));
+        assert_eq!(toast.members.len(), MAX_SERVER_ENTRIES_PER_LOGIN - 1);
+        assert!(!toast.keep_visible(|_| false));
     }
 
     #[test]

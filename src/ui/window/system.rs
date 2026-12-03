@@ -527,7 +527,7 @@ impl Shell {
         self.other_reminders.clear();
         self.rang.clear();
         self.desk.fetched_at = None;
-        if let Some((item, _, _)) = self.desk.notice.take() { notices::shown(item); }
+        self.desk.notice = None;
         self.desk.open_when_listed = None;
         self.timers.cancel(Timer::Reminders);
         self.timers.cancel(Timer::Notices);
@@ -788,8 +788,9 @@ impl Shell {
         if let Session::Live { client, .. } = &self.session { notices::flush_acknowledgements(client); }
         if let Some((_, text, since)) = &self.desk.notice {
             if since.elapsed() < NOTICE_SHOWS { return; }
-            if self.status == *text { self.status.clear(); cx.request_redraw_all(); }
-            if let Some((item, _, _)) = self.desk.notice.take() { notices::shown(item); }
+            let shown = self.status == *text;
+            if shown { self.status.clear(); cx.request_redraw_all(); }
+            if let Some((item, _, _)) = self.desk.notice.take().filter(|_| shown) { notices::shown(item); }
         }
         // the line is free when it is empty, or has said the same thing for a while
         if self.desk.status_seen.as_ref().is_none_or(|(s, _)| *s != self.status) {
@@ -799,7 +800,7 @@ impl Shell {
         let ready = free && !self.desk.hidden && !cx.hidden() && cx.window().is_minimized() != Some(true);
         let quiet = settings::bool_pref("doNotDisturb", false);
         let notices::Next::Show(item) = notices::next(ready || quiet) else { return };
-        if quiet { notices::shown(item); return; }
+        if quiet { return; }
         let t = &item.toast;
         let text = if t.body.is_empty() { t.text.clone() } else { format!("{}: {}", t.text, t.body) };
         self.status = text.clone();

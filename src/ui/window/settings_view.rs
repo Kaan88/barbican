@@ -323,10 +323,6 @@ impl Shell {
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
             k if k.starts_with(crate::shared_mail::ACTION) => self.shared_setting(cx, k),
-            "signatures.open" => {
-                if let Some(p) = self.settings_page.as_mut() { p.open_id("account"); }
-                self.settings_server_load();
-            }
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
                 self.settings_server_load();

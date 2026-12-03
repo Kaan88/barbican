@@ -282,7 +282,12 @@ pub fn landing(view: View, owner: &str, gen: u64) -> bool {
 /// login that is no longer current, or one a newer load has overtaken, changes nothing.
 pub fn load_failed(view: View, owner: &str, gen: u64) {
     if !is_current(owner) { return; }
-    with(|l| l.load_failed(view, owner, gen));
+    with(|l| {
+        if l.newest_load(view, gen) {
+            l.load_failed(view, owner, gen);
+            l.finish(view);
+        }
+    });
 }
 
 /// `view`'s changes cannot be read from the server (a refused push type): nothing keeps it fresh
@@ -472,6 +477,7 @@ pub fn view_props(view: View, ty: &str) -> Option<Value> {
     match view {
         View::Calendar => (ty == "Calendar").then(|| json!(crate::calendar::CAL_PROPS.to_vec())),
         View::Files => Some(json!(crate::files::PROPS.to_vec())),
+        View::Contacts if ty == "AddressBook" => Some(json!(["id", "name", "description", "sortOrder", "isDefault", "isSubscribed", "shareWith", "myRights"])),
         View::Contacts | View::Identities => None,
     }
 }
@@ -482,10 +488,12 @@ pub fn view_props(view: View, ty: &str) -> Option<Value> {
 /// Hand the outcome to [`settle`] on the UI thread.
 pub fn run_deltas(view: View, c: &Client) -> Option<Outcome> {
     let owner = c.state_key();
-    if !is_current(&owner) { return None; }
-    let steps = with(|l| l.steps(view, &owner))?;
-    if !with(|l| l.begin(view, Instant::now())) { return None; }
-    Some(run(c, &steps, |ty| view_props(view, ty)))
+    if !current().is_some_and(|active| std::ptr::eq(active.as_ref(), c)) { return None; }
+    let steps = with(|l| {
+        if !l.begin(view, Instant::now()) { return None; }
+        Some(l.steps(view, &owner).filter(|_| l.health(view, &owner).complete))
+    })?;
+    Some(steps.map_or(Outcome::Full, |steps| run(c, &steps, |ty| view_props(view, ty))))
 }
 
 /// A view's delta outcome is in (UI thread): the full load to run, the delta to apply, or a rerun,

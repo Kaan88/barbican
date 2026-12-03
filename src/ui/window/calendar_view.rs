@@ -26,12 +26,12 @@ pub(super) struct CalUi {
     /// Calendars outside `cals` (the birthday calendar) the user hid.
     hidden_extra: HashSet<String>,
     prefs: Option<calendar::CalPrefs>,
-    loaded: bool,
-    loading: bool,
+    pub(super) loaded: bool,
+    pub(super) loading: bool,
     no_calendar: bool,
     error: Option<String>,
     /// A reload was asked for while one ran.
-    again: bool,
+    pub(super) again: bool,
     search_event: Option<String>,
     pending_import: Option<std::path::PathBuf>,
     /// Demo ids of events made by the editor.
@@ -274,6 +274,8 @@ impl Shell {
                 else if again || !self.cal.loaded {
                     self.cal.loading = true;
                     let c = client.clone();
+                    let view = crate::livesync::View::Calendar;
+                    let gen = crate::livesync::begin_load(view);
                     std::thread::spawn(move || {
                         let res = calendar::fetch_all(&c);
                         let recs = cal_extra::subscriptions(&c);
@@ -282,8 +284,19 @@ impl Shell {
                             if !sh.is_live(&c) { return; }
                             sh.cal.loading = false;
                             match res {
-                                Ok(l) => { sh.cal.cals = l.cals; sh.cal.events = l.events; sh.cal.subs = subs; sh.cal.sub_recs = recs; sh.cal.loaded = true; sh.cal.error = None; }
-                                Err(e) => sh.cal.error = Some(e),
+                                Ok(l) => {
+                                    crate::livesync::loaded(view, &c.state_key(), &l.states, l.complete, gen);
+                                    sh.cal.cals = l.cals;
+                                    sh.cal.events = l.events;
+                                    sh.cal.subs = subs;
+                                    sh.cal.sub_recs = recs;
+                                    sh.cal.loaded = true;
+                                    sh.cal.error = None;
+                                }
+                                Err(e) => {
+                                    crate::livesync::load_failed(view, &c.state_key(), gen);
+                                    sh.cal.error = Some(e);
+                                }
                             }
                             sh.cal_sync();
                             sh.cal_open_pending_file();
@@ -299,6 +312,14 @@ impl Shell {
             _ => {}
         }
         self.cal_sync();
+    }
+
+    pub(super) fn apply_calendar_push(&mut self, cx: &mut Cx<'_, Msg>, c: &jmap::Client, ds: &[crate::livesync::Applied]) {
+        let colors = settings::snapshot().get("sharedCalendarColors").cloned().unwrap_or(Value::Null);
+        calendar::apply_deltas(&mut self.cal.cals, &mut self.cal.events, &calendar::calendar_accounts(c),
+            &c.account_for(calendar::CAL), &c.username, &colors, ds);
+        self.cal_sync();
+        if ds.iter().any(|(_, _, _, delta)| !delta.fetched.is_empty() || !delta.destroyed.is_empty()) { self.fetch_reminders(cx, true); }
     }
 
     /// Puts the demo account's calendars and events in.
