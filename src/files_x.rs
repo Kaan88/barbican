@@ -10,7 +10,7 @@ use crate::jmap::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 
 const CAP: &str = "urn:ietf:params:jmap:filenode";
 
@@ -502,8 +502,13 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
 /// A part file beside `target` that is not there yet: "<target>.part", then "<target>.1.part"…
 /// An existing file of that name is never truncated or removed.
 pub fn create_part(target: &std::path::Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    create_named_part(target, "")
+}
+
+fn create_named_part(target: &std::path::Path, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     for i in 0..1000 {
         let mut p = target.as_os_str().to_owned();
+        p.push(suffix);
         if i == 0 { p.push(".part"); } else { p.push(format!(".{i}.part")); }
         let p = PathBuf::from(p);
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
@@ -519,31 +524,73 @@ pub fn create_part(target: &std::path::Path) -> std::io::Result<(PathBuf, std::f
 pub struct PartGuard { pub part: PathBuf, pub keep: bool }
 impl Drop for PartGuard { fn drop(&mut self) { if !self.keep { let _ = std::fs::remove_file(&self.part); } } }
 
+/// The Files window and worker share the exact part path created by this job. There is no scan
+/// of the download directory. The lock orders an exit against creating or publishing the part.
+#[derive(Default)]
+pub struct ZipJob {
+    cancel: AtomicBool,
+    part: Mutex<Option<PathBuf>>,
+}
+
+impl ZipJob {
+    pub fn cancel(&self) { self.cancel.store(true, Ordering::Relaxed); }
+    pub fn cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
+
+    pub fn abandon(&self) {
+        self.cancel();
+        self.remove_part();
+    }
+
+    fn remove_part(&self) {
+        let mut part = self.part.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(path) = part.as_ref() {
+            // The worker's File is opened with delete sharing on Windows. If removal fails
+            // while it is open, the worker's guard tries again after closing it.
+            match std::fs::remove_file(path) {
+                Ok(()) => *part = None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => *part = None,
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+struct ZipPart<'a>(&'a ZipJob);
+impl Drop for ZipPart<'_> { fn drop(&mut self) { self.0.remove_part(); } }
+
 /// Write the plan's zip to `target`: into a part file beside it first, moved over it only once
 /// complete, so a cancel or a failure never leaves half a zip nor destroys a file the user
 /// chose to replace.
-pub fn save_zip(plan: &ZipPlan, target: &std::path::Path, cancel: &AtomicBool,
+pub fn save_zip(plan: &ZipPlan, target: &std::path::Path, job: &ZipJob,
     fetch: &mut dyn FnMut(&ZipFile, &mut dyn std::io::Write) -> Result<u64, String>,
     progress: &mut dyn FnMut(f32, &str)) -> Result<(), String> {
-    let (part, file) = create_part(target).map_err(|e| format!("Could not create the file: {e}"))?;
-    let mut guard = PartGuard { part, keep: false };
-    let out = write_zip(plan, std::io::BufWriter::with_capacity(1 << 20, file), cancel, fetch, progress)?;
+    let file = {
+        let mut registered = job.part.lock().unwrap_or_else(|e| e.into_inner());
+        if job.cancelled() { return Err(crate::zip::CANCELLED.into()); }
+        let (part, file) = create_named_part(target, ".mdmail-zip").map_err(|e| format!("Could not create the file: {e}"))?;
+        *registered = Some(part);
+        file
+    };
+    let _guard = ZipPart(job);
+    let out = write_zip(plan, std::io::BufWriter::with_capacity(1 << 20, file), &job.cancel, fetch, progress)?;
     let file = out.into_inner().map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
-    if cancel.load(Ordering::Relaxed) { return Err(crate::zip::CANCELLED.into()); }
-    std::fs::rename(&guard.part, target).map_err(|e| format!("Could not write the file: {e}"))?;
-    guard.keep = true;
+    let mut registered = job.part.lock().unwrap_or_else(|e| e.into_inner());
+    if job.cancelled() { return Err(crate::zip::CANCELLED.into()); }
+    let part = registered.as_ref().ok_or(crate::zip::CANCELLED)?;
+    std::fs::rename(part, target).map_err(|e| format!("Could not write the file: {e}"))?;
+    *registered = None;
     Ok(())
 }
 
 /// Download a plan as one zip at `target`, streamed from the server as it is written (Bulwark
 /// downloadZip); blocking. The message to show, and whether it is an error.
-pub fn download_zip(c: &Client, plan: &ZipPlan, target: &std::path::Path, zip_name: &str, cancel: &AtomicBool, progress: &mut dyn FnMut(f32, &str)) -> (String, bool) {
+pub fn download_zip(c: &Client, plan: &ZipPlan, target: &std::path::Path, zip_name: &str, job: &ZipJob, progress: &mut dyn FnMut(f32, &str)) -> (String, bool) {
     let mut fetch = |f: &ZipFile, out: &mut dyn std::io::Write| c.download_to(&f.acc, &f.blob, &f.name, &f.mime, out);
-    match save_zip(plan, target, cancel, &mut fetch, progress) {
+    match save_zip(plan, target, job, &mut fetch, progress) {
         Ok(()) => (format!("Saved {zip_name}"), false),
-        Err(_) if cancel.load(Ordering::SeqCst) => ("Download cancelled".into(), false),
+        Err(_) if job.cancelled() => ("Download cancelled".into(), false),
         Err(e) => (format!("Couldn't download {zip_name}: {e}"), true),
     }
 }
@@ -820,25 +867,40 @@ mod tests {
         let dir = scratch("save");
         let target = dir.join("Docs.zip");
         // someone else's file where the part file would go: kept as it is
-        std::fs::write(dir.join("Docs.zip.part"), b"not ours").unwrap();
+        let foreign = dir.join("Docs.zip.mdmail-zip.part");
+        std::fs::write(&foreign, b"not ours").unwrap();
         let nodes = vec![n("a", None, "a.txt", false, 3)];
         let plan = plan_zip(&nodes, &["a".into()]);
         let data: HashMap<String, Vec<u8>> = [("b-a".to_string(), b"abc".to_vec())].into();
-        save_zip(&plan, &target, &AtomicBool::new(false), &mut chunked(&data), &mut |_, _| {}).unwrap();
+        save_zip(&plan, &target, &ZipJob::default(), &mut chunked(&data), &mut |_, _| {}).unwrap();
         let files = unzipped(&std::fs::read(&target).unwrap());
         assert_eq!(files[0].1, b"abc");
-        assert_eq!(std::fs::read(dir.join("Docs.zip.part")).unwrap(), b"not ours");
-        assert!(!dir.join("Docs.zip.1.part").exists(), "our part file became the zip");
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
+        let owned = dir.join("Docs.zip.mdmail-zip.1.part");
+        assert!(!owned.exists(), "our part file became the zip");
         // a failure half way: the old zip stays, no part file of ours is left
         let mut failing = |_: &ZipFile, w: &mut dyn std::io::Write| { w.write_all(b"partial").map_err(|e| e.to_string())?; Err("Download failed (500)".to_string()) };
-        let r = save_zip(&plan, &target, &AtomicBool::new(false), &mut failing, &mut |_, _| {});
+        let r = save_zip(&plan, &target, &ZipJob::default(), &mut failing, &mut |_, _| {});
         assert_eq!(r.err().as_deref(), Some("Download failed (500)"));
         assert_eq!(unzipped(&std::fs::read(&target).unwrap())[0].1, b"abc");
-        assert!(!dir.join("Docs.zip.1.part").exists());
+        assert!(!owned.exists());
         // a cancel before it starts leaves nothing either
-        let r = save_zip(&plan, &dir.join("New.zip"), &AtomicBool::new(true), &mut chunked(&data), &mut |_, _| {});
+        let job = ZipJob::default();
+        job.cancel();
+        let r = save_zip(&plan, &dir.join("New.zip"), &job, &mut chunked(&data), &mut |_, _| {});
         assert!(r.is_err());
-        assert!(!dir.join("New.zip").exists() && !dir.join("New.zip.part").exists());
+        assert!(!dir.join("New.zip").exists() && !dir.join("New.zip.mdmail-zip.part").exists());
+        let job = ZipJob::default();
+        let mut exiting = |_: &ZipFile, w: &mut dyn std::io::Write| {
+            assert!(owned.exists());
+            job.abandon();
+            w.write_all(b"abc").map_err(|e| e.to_string())?;
+            Ok(3)
+        };
+        assert!(save_zip(&plan, &target, &job, &mut exiting, &mut |_, _| {}).is_err());
+        assert!(!owned.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
+        assert_eq!(unzipped(&std::fs::read(&target).unwrap())[0].1, b"abc");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -31,6 +31,11 @@ struct LocalFileSample {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConflictButton { All, Skip, Keep, Replace }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusButton { Undo, RetiredUndo, Close }
+
+const FILES_STATUS_INSET: f32 = 74.0;
+
 use crate::ui::files_page::{self, Act, Page};
 
 #[path = "files_preview.rs"]
@@ -61,8 +66,9 @@ pub(super) struct FilesUi {
     upload: Option<UploadQuestion>,
     undo: Vec<(String, String)>,
     undo_rect: Option<Rect>,
-    retired_undo_rect: Option<Rect>,
-    undo_pressed: bool,
+    retired_undo: Option<(Rect, std::time::Instant)>,
+    status_close_rect: Option<Rect>,
+    status_pressed: Option<StatusButton>,
     undo_until: Option<std::time::Instant>,
     preview: Option<FilePreview>,
     preview_web: Option<crate::ui::webview::MailWeb>,
@@ -70,8 +76,14 @@ pub(super) struct FilesUi {
     preview_web_place: crate::ui::webview::Place,
     preview_web_starts: u32,
     thumb_retry: std::collections::HashMap<String, std::time::Instant>,
-    zip_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    zip_job: Option<Arc<transfer::ZipJob>>,
     thumb_work: Option<String>,
+}
+
+impl Drop for FilesUi {
+    fn drop(&mut self) {
+        if let Some(job) = &self.zip_job { job.abandon(); }
+    }
 }
 
 impl Shell {
@@ -80,14 +92,17 @@ impl Shell {
         self.files_close_preview(cx);
         self.timers.cancel(Timer::FilesUndo);
         self.timers.cancel(Timer::FilesThumb);
-        self.files_cancel_zip();
         let web = self.files.preview_web.take();
         let seq = self.files.preview_seq;
         let starts = self.files.preview_web_starts;
         let load_epoch = self.files.load_epoch.wrapping_add(1);
         files::reset();
         let view = self.files.page.is_some();
-        self.files = FilesUi { preview_web: web, preview_seq: seq, preview_web_starts: starts, load_epoch, ..Default::default() };
+        self.files = FilesUi::default();
+        self.files.preview_web = web;
+        self.files.preview_seq = seq;
+        self.files.preview_web_starts = starts;
+        self.files.load_epoch = load_epoch;
         if view { self.files.page = Some(Page::new(false)); }
     }
 
@@ -431,6 +446,7 @@ impl Shell {
 
     fn files_deleted(&mut self, cx: &mut Cx<'_, Msg>, requested: usize, attempted: usize, purged: usize, undo: Vec<(String, String)>, errors: Vec<String>) {
         self.timers.cancel(Timer::FilesUndo);
+        self.files.retired_undo = None;
         let now = cx.now();
         self.files.undo_until = (!undo.is_empty()).then(|| now + Timer::FilesUndo.delay());
         if self.files.undo_until.is_some() { self.timers.arm(Timer::FilesUndo, now); }
@@ -617,8 +633,8 @@ impl Shell {
         };
         let name = download_name(&name);
         let Some(path) = crate::automation::save_file(&name, "ZIP archive", &["zip"]) else { return };
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.files.zip_cancel = Some(cancel.clone());
+        let job = Arc::new(transfer::ZipJob::default());
+        self.files.zip_job = Some(job.clone());
         if let Some(page) = self.files.page.as_mut() { page.zip_progress = Some(0.0); }
         self.files_busy(format!("Downloading {name}…"));
         cx.request_redraw_all();
@@ -629,45 +645,56 @@ impl Shell {
             let mut progress = |fraction: f32, file: &str| {
                 if last.elapsed() < std::time::Duration::from_millis(100) && fraction < 1.0 { return; }
                 last = std::time::Instant::now();
-                let job = cancel.clone();
+                let job = job.clone();
                 let message = format!("Downloading ZIP · {:.0}% · {file}", fraction * 100.0);
                 post::hop(move |sh, cx| {
-                    if job.load(std::sync::atomic::Ordering::Relaxed) || !sh.files_same_zip(&job) { return; }
+                    if job.cancelled() || !sh.files_same_zip(&job) { return; }
                     if let Some(page) = sh.files.page.as_mut() { page.zip_progress = Some(fraction); page.busy = Some(message); }
                     cx.request_redraw_all();
                 });
             };
             let message = if let Some(client) = client {
-                transfer::download_zip(&client, &plan, &path, &name, &cancel, &mut progress).0
+                transfer::download_zip(&client, &plan, &path, &name, &job, &mut progress).0
             } else {
                 let mut fetch = |f: &transfer::ZipFile, out: &mut dyn std::io::Write| {
+                    if f.blob == "demo-zip-stream" {
+                        let block = vec![b'x'; 256 * 1024];
+                        let mut remaining = f.size;
+                        while remaining > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(30));
+                            let n = remaining.min(block.len() as u64);
+                            out.write_all(&block[..n as usize]).map_err(|e| e.to_string())?;
+                            remaining -= n;
+                        }
+                        return Ok(f.size);
+                    }
                     if !demo_delay.is_zero() { std::thread::sleep(demo_delay); }
                     let data = demo_file_bytes(&f.blob, &f.name);
                     out.write_all(&data).map_err(|e| e.to_string())?;
                     Ok(data.len() as u64)
                 };
-                match transfer::save_zip(&plan, &path, &cancel, &mut fetch, &mut progress) {
+                match transfer::save_zip(&plan, &path, &job, &mut fetch, &mut progress) {
                     Ok(()) => format!("Saved {name}"),
-                    Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => "Download cancelled".into(),
+                    Err(_) if job.cancelled() => "Download cancelled".into(),
                     Err(e) => format!("Could not save {name}: {e}"),
                 }
             };
             post::hop(move |sh, cx| {
-                if !sh.files_same_zip(&cancel) { return; }
-                sh.files.zip_cancel = None;
+                if !sh.files_same_zip(&job) { return; }
+                sh.files.zip_job = None;
                 if let Some(page) = sh.files.page.as_mut() { page.zip_progress = None; }
                 sh.files_done(cx, message);
             });
         });
     }
 
-    fn files_same_zip(&self, job: &Arc<std::sync::atomic::AtomicBool>) -> bool {
-        self.files.zip_cancel.as_ref().is_some_and(|current| Arc::ptr_eq(current, job))
+    fn files_same_zip(&self, job: &Arc<transfer::ZipJob>) -> bool {
+        self.files.zip_job.as_ref().is_some_and(|current| Arc::ptr_eq(current, job))
     }
 
     fn files_cancel_zip(&mut self) {
-        if let Some(cancel) = &self.files.zip_cancel {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(job) = &self.files.zip_job {
+            job.cancel();
             self.files_busy("Cancelling ZIP…".into());
         }
     }
@@ -843,7 +870,14 @@ impl Shell {
     /// Files' overlays get input before global shortcuts and the title search.
     pub(super) fn files_overlay_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.view != RailItem::Files || self.signed_out() { return false; }
-        if self.files_preview_event(cx, event) { return true; }
+        if matches!(event, Event::PointerMove { .. } | Event::PointerLeave) { self.files.retired_undo = None; }
+        if !self.popups().any() {
+            if self.files_status_event(cx, event) { return true; }
+            if self.files_preview_event(cx, event) { return true; }
+        } else {
+            self.files.status_pressed = None;
+            if self.files.preview.is_some() { return false; }
+        }
         if let Some(u) = self.files.upload.as_mut() {
             let at = |x, y| u.hits.iter().find(|(_, r)| r.contains(x, y)).map(|(b, _)| *b);
             let choice = match event {
@@ -885,9 +919,6 @@ impl Shell {
             cx.request_redraw_all();
             return true;
         }
-        if let Event::PointerMove { x, y } = *event {
-            if self.files.retired_undo_rect.is_some_and(|r| !r.contains(x, y)) { self.files.retired_undo_rect = None; }
-        }
         if let Event::Key(k) = event {
             if k.mods.ctrl && !k.repeat && matches!(k.name, Some(KeyName::Char('z' | 'Z')))
                 && self.focus.focused() != Some(Fid::Search)
@@ -896,16 +927,33 @@ impl Shell {
                 return true;
             }
         }
+        false
+    }
+
+    fn files_status_at(&self, x: f32, y: f32, now: std::time::Instant) -> Option<StatusButton> {
+        if self.files.undo_rect.is_some_and(|r| r.contains(x, y)) { return Some(StatusButton::Undo); }
+        if self.files.status_close_rect.is_some_and(|r| r.contains(x, y)) { return Some(StatusButton::Close); }
+        self.files.retired_undo.filter(|(r, until)| now < *until && r.contains(x, y)).map(|_| StatusButton::RetiredUndo)
+    }
+
+    fn files_status_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         match *event {
-            Event::Press { x, y, button: Button::Left, .. } if self.files.undo_rect.or(self.files.retired_undo_rect).is_some_and(|r| r.contains(x, y)) => {
-                self.files.undo_pressed = true;
+            Event::Press { x, y, button: Button::Left, .. } => {
+                self.files.status_pressed = self.files_status_at(x, y, cx.now());
+                return self.files.status_pressed.is_some();
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                let Some(pressed) = self.files.status_pressed.take() else { return false; };
+                if Some(pressed) == self.files_status_at(x, y, cx.now()) {
+                    match pressed {
+                        StatusButton::Undo => self.files_undo(cx),
+                        StatusButton::Close => { self.status.clear(); cx.request_redraw_all(); }
+                        StatusButton::RetiredUndo => {}
+                    }
+                }
                 return true;
             }
-            Event::Release { x, y, button: Button::Left } if std::mem::take(&mut self.files.undo_pressed) => {
-                if self.files.undo_rect.is_some_and(|r| r.contains(x, y)) && self.files_can_undo() { self.files_undo(cx); }
-                return true;
-            }
-            Event::PressLost { .. } => self.files.undo_pressed = false,
+            Event::PressLost { .. } => self.files.status_pressed = None,
             _ => {}
         }
         false
@@ -918,8 +966,9 @@ impl Shell {
     pub(super) fn files_undo_expired(&mut self, cx: &mut Cx<'_, Msg>) {
         self.files.undo.clear();
         self.files.undo_until = None;
-        // Keep the last drawn hit rect until the next frame and consume a release
-        // whose press already belonged to the Undo button.
+        // Discard a late click on the expired button at the current pointer position.
+        self.files.retired_undo = self.files.undo_rect.take().filter(|r| r.contains(self.pointer.0, self.pointer.1))
+            .map(|r| (r, cx.now() + std::time::Duration::from_secs(1)));
         cx.request_redraw_all();
     }
 
@@ -1066,26 +1115,30 @@ impl Shell {
     }
 
     fn draw_files_status(&mut self, p: &mut Painter, f: &Frame) {
-        let prior = self.files.undo_rect.take();
+        self.files.undo_rect = None;
+        self.files.status_close_rect = None;
         let undo = self.files_can_undo();
-        if !undo && prior.is_some_and(|r| r.contains(self.pointer.0, self.pointer.1)) {
-            self.files.retired_undo_rect = prior;
-        }
         if self.status.is_empty() && !undo { return; }
         let label = if undo && self.status.is_empty() { "Items moved to Trash" } else { self.status.as_str() };
         let pal = self.col.pal;
         let m = self.m;
-        let w = (p.measure(Face::Ui, m.text_small, label) + if undo { 91.0 } else { 28.0 }).min(f.content.w - 24.0);
-        let r = Rect::new((f.content.cx() - w / 2.0).round(), f.content.bottom() - 74.0, w, 30.0);
+        let trailing = if undo { 62.0 } else { 32.0 };
+        let w = (p.measure(Face::Ui, m.text_small, label) + 22.0 + trailing).min((f.content.w - 24.0).max(0.0));
+        let r = Rect::new((f.content.cx() - w / 2.0).round(), f.content.bottom() - FILES_STATUS_INSET, w, 30.0);
         crate::ui::elevation::low(p, r, 6.0, pal.dark);
         p.frame(r, 6.0, pal.popup, pal.line);
-        let text = if undo { Rect::new(r.x + 8.0, r.y, r.w - 72.0, r.h) } else { r };
+        let text = Rect::new(r.x + 8.0, r.y, (r.w - trailing - 11.0).max(0.0), r.h);
         p.text_center(Face::Ui, m.text_small, text, label, pal.text);
         if undo {
             let btn = Rect::new(r.right() - 60.0, r.y, 58.0, r.h);
             p.text_center(Face::Semibold, m.text_small, btn, "Undo", pal.accent);
             self.files.undo_rect = Some(btn);
-            self.files.retired_undo_rect = None;
+            self.files.retired_undo = None;
+        } else {
+            let close = Rect::new(r.right() - 29.0, r.y + 2.0, 26.0, 26.0);
+            if close.contains(self.pointer.0, self.pointer.1) { p.rbox(close, 4.0, pal.hover); }
+            p.icon(icons::CROSS, 12.0, close.cx(), close.cy(), pal.muted);
+            self.files.status_close_rect = Some(close);
         }
     }
 
@@ -1133,11 +1186,13 @@ impl Shell {
             "fixture-folder-rect" if self.demo && crate::automation::enabled() => {
                 return page.folder_rect(arg).map(|r| json!([r.cx(), r.cy()]).to_string()).unwrap_or_else(|| "error no folder hit".into());
             }
-            "fixture-size" if self.demo && crate::automation::enabled() && !picker => {
+            "fixture-size" | "fixture-zip-stream" if self.demo && crate::automation::enabled() && !picker => {
                 let Some((key, size)) = arg.split_once(' ') else { return "error fixture-size KEY BYTES".into(); };
                 let Some(size) = size.parse::<u64>().ok() else { return "error fixture-size KEY BYTES".into(); };
                 let Some(node) = files::node(key) else { return "error no fixture node".into(); };
-                demo_set(&json!({"update": {files::raw_id(&node): {"size": size}}}));
+                let mut update = json!({"size": size});
+                if sub == "fixture-zip-stream" { update["blobId"] = json!("demo-zip-stream"); }
+                demo_set(&json!({"update": {files::raw_id(&node): update}}));
                 self.files_refresh();
                 Act::Redraw
             }
@@ -1145,6 +1200,7 @@ impl Shell {
                 return json!({"picker": picker, "cwd": page.cwd, "crumbs": page.crumbs.iter().map(|c| c.1.clone()).collect::<Vec<_>>(),
                     "rows": page.rows.len(), "sel": page.sel, "selected": page.selection(),
                     "undo_rect": self.files.undo_rect.map(|r| [r.cx(), r.cy()]), "zip_progress": page.zip_progress, "picked": page.picked, "note": page.note, "quota": page.quota, "busy": page.busy,
+                    "status_close_rect": self.files.status_close_rect.map(|r| [r.cx(), r.cy()]),
                     "editing": page.edit.as_ref().map(|e| e.field.text().to_string()), "moving": page.moving.as_ref().map(|m| m.1.iter().map(|t| t.1.trim().to_string()).collect::<Vec<_>>()),
                     "tools": page.tools().iter().map(|t| t.label()).collect::<Vec<_>>(), "status": self.status}).to_string();
             }
