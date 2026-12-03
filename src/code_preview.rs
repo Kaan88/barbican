@@ -21,6 +21,8 @@
 //!   (Hangul fillers, the Braille blank), line and paragraph separators and private-use
 //!   characters: `‹U+202E›`, counted in the dialog's warning (direction controls apart: they
 //!   change how the text reads where it is pasted);
+//! - more than [`MAX_COMBINING`] combining marks on one character (stacked marks paint over
+//!   other lines): the character, then one mark `‹5 combining marks›`, counted as hidden;
 //! - right-to-left letters are drawn one by one, in the order they are copied (no reordering);
 //! - a line break at the very end (pasted into a terminal it runs the line): `↵`, and said.
 //!
@@ -35,6 +37,8 @@ pub const BLANK_RUN: usize = 32;
 pub const BLANK_LINES: usize = 8;
 /// The longest text previewed (characters; the page posts no more).
 pub const MAX_CHARS: usize = 131_072;
+/// More combining marks than this on one character show as one mark.
+pub const MAX_COMBINING: usize = 2;
 /// A plain text segment is cut every so many characters (each is drawn on its own).
 const CHUNK: usize = 128;
 
@@ -127,12 +131,23 @@ pub fn invisible(c: char) -> bool {
     if c == '\t' || c == '\n' { return false; }
     u < 0x20 || (0x7f..=0x9f).contains(&u)
         || matches!(u, 0xa0 | 0xad | 0x34f | 0x61c | 0x6dd | 0x70f | 0x8e2 | 0x115f | 0x1160 | 0x1680 | 0x17b4 | 0x17b5
-            | 0x180e | 0x180f | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x2800 | 0x3000 | 0x3164 | 0xfeff | 0xffa0 | 0x110bd | 0x110cd | 0xe0001)
+            | 0x180e | 0x180f | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x2800 | 0x3000 | 0x3164 | 0xfeff | 0xffa0 | 0x110bd | 0x110cd)
         || (0x600..=0x605).contains(&u) || (0x890..=0x891).contains(&u) || (0x180b..=0x180d).contains(&u)
         || (0x2000..=0x200f).contains(&u) || (0x202a..=0x202e).contains(&u) || (0x2060..=0x206f).contains(&u)
         || (0xfe00..=0xfe0f).contains(&u) || (0xfff0..=0xfffb).contains(&u) || (0x13430..=0x1343f).contains(&u)
-        || (0x1bca0..=0x1bca3).contains(&u) || (0x1d173..=0x1d17a).contains(&u) || (0xe0020..=0xe007f).contains(&u)
-        || (0xe0100..=0xe01ef).contains(&u) || (0xe000..=0xf8ff).contains(&u) || u >= 0xf0000
+        || (0x1bca0..=0x1bca3).contains(&u) || (0x1d173..=0x1d17a).contains(&u)
+        // tags, variation selectors supplement and the rest of plane 14: all of it
+        || (0xe0000..=0xe0fff).contains(&u) || (0xe000..=0xf8ff).contains(&u) || u >= 0xf0000
+}
+
+/// A combining mark (the diacritics blocks, Hebrew points, Arabic harakat, Thai vowel and tone
+/// marks): drawn on the character before it.
+pub fn combining(c: char) -> bool {
+    let u = c as u32;
+    (0x300..=0x36f).contains(&u) || (0x483..=0x489).contains(&u) || (0x591..=0x5bd).contains(&u) || matches!(u, 0x5bf | 0x5c1 | 0x5c2 | 0x5c4 | 0x5c5 | 0x5c7 | 0x670 | 0xe31)
+        || (0x610..=0x61a).contains(&u) || (0x64b..=0x65f).contains(&u) || (0x6d6..=0x6dc).contains(&u) || (0x6df..=0x6e4).contains(&u)
+        || (0xe34..=0xe3a).contains(&u) || (0xe47..=0xe4e).contains(&u) || (0x1ab0..=0x1aff).contains(&u) || (0x1dc0..=0x1dff).contains(&u)
+        || (0x20d0..=0x20ff).contains(&u) || (0xfe20..=0xfe2f).contains(&u)
 }
 
 /// A right-to-left letter (Hebrew, Arabic, Syriac, Thaana, NKo, ... and their presentation
@@ -252,6 +267,27 @@ fn row(line: &str) -> (Vec<Seg>, usize, usize, usize) {
             i = j;
             continue;
         }
+        if combining(c) {
+            let mut j = i;
+            while j < v.len() && combining(v[j]) { j += 1; }
+            if j - i > MAX_COMBINING {
+                hidden += j - i;
+                let text = format!("\u{2039}{} combining marks\u{203a}", j - i);
+                let width = text.chars().count();
+                segs.push(Seg { col, width, text, look: Look::Hidden });
+                col += width;
+                open = false;
+            } else if let Some(s) = segs.last_mut().filter(|s| s.look == Look::Text) {
+                // on the character before it, in its segment (a sealed one too), no column of its own
+                s.text.extend(&v[i..j]);
+            } else {
+                segs.push(Seg { col, width: 1, text: v[i..j].iter().collect(), look: Look::Text });
+                col += 1;
+                open = false;
+            }
+            i = j;
+            continue;
+        }
         if invisible(c) {
             hidden += 1;
             if crate::attachments::is_bidi_control(c) { bidi += 1; }
@@ -360,6 +396,16 @@ mod tests {
         assert_eq!(segs[1].col, CHUNK);
         assert_eq!(p.rows[0].cols, 203, "a wide character takes two columns");
         assert_eq!(p.cols, 203);
+    }
+
+    #[test]
+    fn stacked_combining_marks_fold_and_plane_14_is_marked() {
+        let p = preview(format!("x{}y \u{e9}\u{301}z", "\u{305}".repeat(120))).unwrap();
+        assert_eq!(row_text(&p.rows[0]), "x\u{2039}120 combining marks\u{203a}y \u{e9}\u{301}z");
+        assert_eq!(p.hidden, 120);
+        assert_eq!(p.text.chars().filter(|c| *c == '\u{305}').count(), 120, "copied as they came");
+        for c in ['\u{e0000}', '\u{e0080}', '\u{e01f0}', '\u{e0fff}'] { assert!(invisible(c), "{:X}", c as u32); }
+        assert!(!invisible('a') && !combining('a'));
     }
 
     #[test]

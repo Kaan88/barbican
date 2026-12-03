@@ -668,6 +668,8 @@ impl Shell {
     /// whole text is shown in the preview (`ui/code_dialog.rs`) and nothing is copied until Copy
     /// there. `why`: the page posted no text ("size": too long to post).
     pub(super) fn copy_code_block(&mut self, cx: &mut Cx<'_, Msg>, text: String, why: &str, card: Option<String>) {
+        // one preview at a time: another block's text while one is up is not taken
+        if self.rx.code.is_some() { return; }
         self.rx.last = format!("copy code {} {why}", text.len());
         let res = if why.is_empty() { crate::code_preview::preview(text) } else { Err(crate::code_preview::too_long()) };
         match res {
@@ -677,9 +679,12 @@ impl Shell {
                 // the keyboard back after if it had it
                 let back = self.rx.web_focus;
                 let page = card.clone().map_or(crate::ui::body_menu::BodyPage::Reader, crate::ui::body_menu::BodyPage::Card);
+                let show = self.body_page_show(&page);
                 self.body_page_focus(&page, false);
                 self.focus.focus(Fid::Reader);
-                self.rx.code = Some(crate::ui::code_dialog::CodeDialog::new(p, back, card));
+                let mut d = crate::ui::code_dialog::CodeDialog::new(p, back, card);
+                d.show = show;
+                self.rx.code = Some(d);
                 self.popup_opened(cx);
             }
             Err(why) => self.status = why,
@@ -696,9 +701,12 @@ impl Shell {
             self.status = if crate::platform::copy_exact(&d.preview.text) { d.preview.copied() } else { "Could not copy the code.".into() };
         }
         self.rx.last = format!("copy code {answer:?} {}", d.preview.text.len());
-        if d.back_to_page {
+        // the keyboard back to the page only when it had it, the reader still has the window's
+        // focus and that very page (its show) is still the one on screen
+        if d.back_to_page && self.focus.focused() == Some(Fid::Reader) {
             let page = d.card.clone().map_or(crate::ui::body_menu::BodyPage::Reader, crate::ui::body_menu::BodyPage::Card);
-            if self.body_page_show(&page).is_some() { self.body_page_focus(&page, true); }
+            let now = self.body_page_show(&page);
+            if now.is_some() && now == d.show { self.body_page_focus(&page, true); }
         }
         cx.request_redraw_all();
     }
@@ -707,10 +715,10 @@ impl Shell {
     pub(super) fn code_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(d) = self.rx.code.as_mut() else { return false };
         let answer = match event {
-            Event::Key(k) => match &k.name { Some(name) => d.key(name, k.mods, k.repeat), None => None },
+            Event::Key(k) => match &k.name { Some(name) => d.key(name, k.mods, k.repeat, cx.now()), None => None },
             Event::PointerMove { x, y } => { if d.pointer(*x, *y) { cx.request_redraw_all(); } return true; }
-            Event::Press { x, y, .. } => { d.press(*x, *y); None }
-            Event::Release { x, y, .. } => d.release(*x, *y),
+            Event::Press { x, y, button, clicks } => { d.press(*x, *y, *button, *clicks, cx.now()); None }
+            Event::Release { x, y, button } => d.release(*x, *y, *button),
             Event::Wheel { dx, dy, .. } => { d.wheel(*dx, *dy); None }
             Event::Text(_) => None,
             _ => return false,

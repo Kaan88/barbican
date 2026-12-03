@@ -166,7 +166,8 @@ fn page_code(json: &str) -> Option<WebEvent> {
     let text = v.get(1)?.as_str()?.to_string();
     // why the page posted no text ("size": past what it posts)
     let why: String = v.get(2).and_then(|w| w.as_str()).unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect();
-    (seq > 0 && (!text.is_empty() || !why.is_empty()) && text.len() <= 512 * 1024).then_some(WebEvent::CopyCode(seq, text, why))
+    // an empty block too: the preview says it is empty
+    (seq > 0 && text.len() <= 512 * 1024).then_some(WebEvent::CopyCode(seq, text, why))
 }
 
 /// A key WebView2 raised as an accelerator (virtual key `vk`, the modifiers held): the window's
