@@ -176,7 +176,8 @@ impl Shell {
                 self.focus.key_used();
                 self.focus.next_group(mods.shift);
                 self.rx.web_focus = false;
-                if let Some(w) = &self.web { w.focus(false); }
+                // a background (automation) window never moves native focus (`ui::background`)
+                if !self.background { if let Some(w) = &self.web { w.focus(false); } }
                 cx.request_redraw_all();
             }
             WebEvent::Key { name, mods, repeat } => {

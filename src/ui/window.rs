@@ -3403,6 +3403,8 @@ impl App for Shell {
         self.sync_light_page();
         self.blink = platform::caret_blink_time();
         self.restore_window(cx);
+        // a test run's window can't be activated at all (the owner's rule: it stays behind)
+        if self.background { self.no_activate(cx); }
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
         if crate::automation::enabled() { crate::automation::listen(); }
         // mailto: links from later launches come here (`instance`, the single-instance handoff)
