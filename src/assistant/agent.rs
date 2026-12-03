@@ -2,7 +2,7 @@
 //! tool calls of each turn run one after another, their results go back as one `tool` entry, and a
 //! turn with no tool calls ends the message. `run` blocks: call it on the assistant's worker thread
 //! (see [`super::block_on`](super::block_on) about runtimes).
-use crate::assistant::config::{self, Provider};
+use crate::assistant::config::{self, Kind, Provider};
 use crate::assistant::error::ProviderError;
 use crate::assistant::history::{AssistantTurn, Entry, Raw, ToolCall, ToolResult};
 use crate::assistant::tools::{self, Ctx, Outcome, STOPPED};
@@ -46,6 +46,11 @@ pub fn run(
 ) -> Result<(), ProviderError> {
     let settings = &ctx.settings;
     let cancel = &ctx.signal;
+    if provider.kind == Kind::Claude {
+        let result = super::claude::run(settings, provider, system, history, Some(ctx), cancel, sink)?;
+        history.push(Entry::Assistant(result.turn));
+        return Ok(());
+    }
     let defs = tools::tools_for(settings);
     for step in 0..MAX_STEPS {
         if cancel.is_cancelled() {

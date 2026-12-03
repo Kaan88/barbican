@@ -175,6 +175,21 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
 - The assistant suite passed 204 tests. Raw risk and approval, blob upload and download, and
   all three window routes used fake JMAP and a recording Host.
 
+### M11 — Claude Code and the MCP bridge
+
+- The bridge subcommand is dispatched before the instance mutex, updater, mailto and profile work.
+  Hub COMPLIANCE.md covers the existing process name. The bridge uses the same executable, so
+  the release manifest, version resource and installer need no separate helper entry.
+- Claude Code uses an isolated working directory and the mdmail-only MCP configuration. Every
+  RPC gets its own token-authenticated request on an ephemeral IPv4 loopback listener. Stop
+  closes the process tree and the bridge. A failed resume falls back to a transcript before any
+  text or tool use has occurred. Progress and approval go through the shared tool runner.
+- Fake Claude tests cover version, recorded stream parsing, fallback, and Windows child-tree
+  cancellation. The real exe's bridge entry was tested with piped stdio and a fake listener.
+  One stale pre-M11 test discovered the installed CLI and sent its literal test prompts `s`
+  and `p` without context or tools. It was replaced and unit-test discovery is now disabled.
+  After that fix the full suite passed 1,988 unit tests and two integration tests, 11 ignored.
+
 ## Slint removal
 
 Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable

@@ -911,13 +911,19 @@ mod search_scope_tests {
 }
 
 fn main() -> std::io::Result<()> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    // Claude starts another copy of this exe with stdio pipes. Dispatch before the
+    // instance mutex, the updater and any profile or window initialization.
+    if args.first().is_some_and(|arg| arg == "--ai-mcp-bridge") {
+        return assistant::bridge::stdio(&args[1..]);
+    }
     // an update the user approved ("Install next time") installs before anything else (only when
     // no other mdmail runs: the installer would replace it while it is open). first_instance()
     // takes the instance mutex for the life of the process; only the default profile installs.
     let first = platform::first_instance();
     if first && profile::is_default(profile::current()) && updater::on_start() { return Ok(()); }
     // a mailto: link from the OS while mdmail already runs: hand it over and quit
-    let link = instance::mailto_arg(&std::env::args().skip(1).collect::<Vec<_>>());
+    let link = instance::mailto_arg(&args.iter().filter_map(|arg| arg.to_str().map(str::to_owned)).collect::<Vec<_>>());
     if link.as_deref().is_some_and(instance::forward) { return Ok(()); }
     // the window; the opt-in automation channel (a test profile only) is served from it, and
     // the demo data source runs only there (ui::demo::enabled)

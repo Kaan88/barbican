@@ -24,6 +24,9 @@
 
 pub mod agent;
 pub mod anthropic;
+pub mod bridge;
+pub mod claude;
+mod claude_process;
 pub mod config;
 pub mod context;
 pub mod error;
@@ -38,6 +41,8 @@ pub mod tools;
 
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(test)]
+mod claude_tests;
 
 
 // the API M12 and the new UI use; nothing outside the module calls it yet
