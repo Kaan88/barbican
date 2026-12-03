@@ -465,8 +465,14 @@ fn source_list(c: &Client, login: &str, shared: Option<&str>, boxes: Vec<Value>,
         let roles = roles_in(&boxes, m);
         crate::auth::prepare_sender_row(m, &host, &roles, false);
         tag_row(m, login, shared, &key);
+        if collapse { m["__conversationFilter"] = filter.clone(); }
+        let mailbox = crate::thread_rows::filter_mailbox(filter);
+        if let Some(id) = mailbox { m["__viewMailbox"] = json!(id); }
         if let Some(others) = m["__threadMembers"].as_array_mut() {
-            for other in others { tag_row(other, login, shared, &key); }
+            for other in others {
+                tag_row(other, login, shared, &key);
+                if let Some(id) = mailbox { other["__viewMailbox"] = json!(id); }
+            }
         }
     }
     // the rows' folders are this account's: their roles and move targets are read from here
@@ -504,12 +510,12 @@ fn source_conversations(c: &Client, account: &str, filter: &Value, limit: usize)
     }
     let tids: Vec<_> = seen.into_iter().map(Value::from).collect();
     let threads = c.get_all("Thread/get", account, &tids, None)?;
-    c.fill_conversations(account, filter, &mut rows, &threads)?;
+    c.fill_conversations(account, filter, &mut rows, &threads, r[0][1]["queryState"].as_str())?;
     Ok((rows, total, threads))
 }
 
 /// Give a fetched message its unified row id (the server id stays in `__id`) and source.
-fn tag_row(m: &mut Value, user: &str, shared: Option<&str>, key: &str) {
+pub fn tag_row(m: &mut Value, user: &str, shared: Option<&str>, key: &str) {
     let real = m["id"].as_str().unwrap_or("").to_string();
     m["__id"] = json!(real);
     m["id"] = json!(row_id(user, shared, &real));

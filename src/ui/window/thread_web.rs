@@ -152,12 +152,12 @@ impl Shell {
         // what Trash and Spam hold of another conversation stays out until asked for
         if self.rx.cards.away_for.as_deref() != Some(id) { self.rx.cards.away_for = None; }
         let (shown, hidden) = self.conv_visible(id, thread);
+        mail::set_conv_messages(thread.to_vec());
         self.reader.conv_hidden = hidden;
         let thread = shown.as_slice();
-        if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); mail::set_conv_messages(Vec::new()); return; }
+        if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); return; }
         crate::mailview::set_conv_bg(Some(self.card_bg()));
         // each card acts from its own mailbox (`mail::CONV`), so the thread's mailboxes are kept
-        mail::set_conv_messages(thread.to_vec());
         let (cards, main) = cards_of(id, thread);
         let conv = Conv::new(cards, &main);
         // the cards start where their state says, not where an earlier visit left them
@@ -340,7 +340,7 @@ impl Shell {
     }
 
     /// Card `id` was read: its row and the server (the list row too, when it is listed).
-    fn card_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+    pub(super) fn card_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         if let Some(c) = self.reader.conv.as_mut() { if let Some(i) = c.index_of(id) { if !c.cards[i].unread { return; } c.mark_read(i); } }
         // read here until the server says so too (a merge before the write lands keeps it read)
         self.rx.cards.read_local.insert(id.to_string());
@@ -412,7 +412,7 @@ impl Shell {
         let text = match name { KeyName::Char(c) => c.to_string(), KeyName::Delete => "#".into(), _ => return false };
         // the menus the keys open (v moves, l tags) are the ring card's too, as its actions are
         match crate::shortcuts::mail_key_action(&text) {
-            Some("move-menu") => { self.open_picker_for(cx, vec![id]); return true; }
+            Some("move-menu") => { self.open_picker_for(cx, vec![id], false); return true; }
             Some("tag-menu") => {
                 let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default();
                 self.tag_menu_ids(cx, vec![id], false, (r.x, r.bottom()));
@@ -496,7 +496,7 @@ impl Shell {
     pub(super) fn card_act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool) {
         // marked unread here: the server's state comes through the next merge as it is
         if action.starts_with("unread") { for id in &ids { self.rx.cards.read_local.remove(id); } }
-        if !self.act_in(cx, ids.clone(), action, mail::CONV, confirmed) { return; }
+        if !self.act_in(cx, ids.clone(), action, mail::CONV, confirmed, false) { return; }
         // deleted or reported: the card leaves the conversation at once (the server's answer
         // and the next sync confirm it); archived or moved, it stays where it is
         if matches!(action, "delete" | "spam") {

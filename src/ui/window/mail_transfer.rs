@@ -256,7 +256,7 @@ impl Shell {
         let role = if action == "archive" { "archive" } else { "trash" };
         if self.demo {
             if let Some(target) = mail::role_id(role).filter(|id| id != &folder) {
-                self.act(cx, ids, &format!("move:{target}"));
+                self.act(cx, ids, &format!("move:{target}"), false);
             }
             return;
         }

@@ -213,7 +213,7 @@ pub fn mail(q: &Queues, c: &Arc<crate::jmap::Client>, plan: crate::mail::ApplyPl
                 }
             }
         }
-        crate::mail::apply_remote(&c2, plan)
+        crate::mail::apply_remote_record(&c2, plan)
     }, move |res| {
         let plan = p_done.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(plan) = plan { done(plan, res); }
@@ -461,7 +461,7 @@ mod tests {
     }
 
     fn plan(action: &str, ids: &[&str]) -> crate::mail::ApplyPlan {
-        crate::mail::ApplyPlan { action: action.into(), ids: ids.iter().map(|s| s.to_string()).collect(), shared: None, permanent: false,
+        crate::mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), ids: ids.iter().map(|s| s.to_string()).collect(), shared: None, permanent: false,
             received: vec![], archive_mode: String::new(), removed: false, close_reader: false, open_next: None }
     }
 

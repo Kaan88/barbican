@@ -156,7 +156,7 @@ impl Shell {
                     .filter(|i| mail::email(i).is_some_and(|m| m["keywords"]["$seen"] != true)).collect();
                 let n = ids.len();
                 // refused (a login of those rows is not connected): the reason stays on screen
-                if n > 0 && !self.act(cx, ids, "read!") { return; }
+                if n > 0 && !self.act(cx, ids, "read!", true) { return; }
                 self.status = marked_note(n);
             }
         }
@@ -211,6 +211,7 @@ impl Shell {
                 let ids = self.targets(true);
                 let c = self.sel_cmd(a, &ids);
                 self.rx.menu_for = ids;
+                self.rx.menu_expand = true;
                 self.mail_cmd(cx, c);
             }
         }

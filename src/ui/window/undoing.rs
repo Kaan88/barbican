@@ -109,6 +109,7 @@ impl Shell {
     /// every account before anything changes, as an action is). The reason; None: it can go.
     fn undo_refused(&self, u: &MailUndo) -> Option<String> {
         if !matches!(self.session, Session::Live { .. }) { return None; }
+        if !u.pending.is_empty() { return Some("The conversation change is still being confirmed.".into()); }
         undo_refusal(u, |g| self.write_client(g).map(|_| ()))
     }
 

@@ -60,7 +60,8 @@ pub(super) fn undo_groups(u: &crate::undo::MailUndo, loaded: &[String], inbox: O
         let patches = u.rows.iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i))).filter_map(|(_, m)| {
             let id = m["id"].as_str()?;
             let p = if !src.is_empty() { crate::undo::restore_patch(m, &u.action, u.read_after) } else { crate::undo::restore_patch_in(m, &u.action, u.read_after, loaded, inbox)? };
-            p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty()).then(|| (crate::unified::real_id(id).to_string(), p))
+            (p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty())
+                || m.get("__scopedRestore").is_some()).then(|| (crate::unified::real_id(id).to_string(), p))
         }).collect();
         (ids, patches)
     }).collect()
@@ -186,7 +187,7 @@ mod row_source_tests {
     }
 
     fn plan(action: &str, shared: Option<&str>) -> mail::ApplyPlan {
-        mail::ApplyPlan { action: action.into(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, received: vec![],
+        mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, received: vec![],
             archive_mode: "single".into(), removed: false, close_reader: false, open_next: None }
     }
 
@@ -619,6 +620,7 @@ impl Shell {
             // the message menu as a cascade (Tag and Copy to account open beside their rows)
             self.mlist.set_ctx(Some(id.clone()));
             self.rx.menu_for = vec![id];
+            self.rx.menu_expand = true;
             self.menu = Some(super::winmenu::WinMenu::tree(items, at, 240.0, cx.high_contrast()));
         } else if action == Tag {
             self.tag_menu_ids(cx, vec![id], true, at);
@@ -631,7 +633,7 @@ impl Shell {
                 Read if row.unread => "read!", Read => "unread!", Archive => "archive",
                 Spam if junk => "notspam", Spam => "spam", _ => return,
             };
-            self.act(cx, vec![id], name);
+            self.act(cx, vec![id], name, true);
         }
         cx.request_redraw_all();
     }
@@ -669,7 +671,13 @@ impl Shell {
         }).collect()
     }
 
-    pub(super) fn ask_phishing(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>) {
+    pub(super) fn ask_phishing(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
+        if expand {
+            let again = ids.clone();
+            if self.with_complete_rows(cx, &ids, move |sh, cx| sh.ask_phishing(cx, again, true)) { return; }
+        }
+        let conversations = (expand && mail::all_conversation_rows(&ids)).then_some(ids.len());
+        let ids = if expand { mail::action_ids(&ids) } else { ids };
         let address = if self.demo { "security@example.test".into() } else {
             let Some(setup) = phish::setup_from_settings() else { self.status = phishflow::NO_ADDRESS.into(); return; };
             setup.address
@@ -679,7 +687,7 @@ impl Shell {
             self.status = phishflow::nothing_text(&plan);
         } else {
             let omitted = phishflow::left_out_text(&plan);
-            self.ask_open(Ask::Phish { ids: plan.ok, address, omitted });
+            self.ask_open(Ask::Phish { ids: plan.ok, address, omitted, conversations });
         }
         cx.request_redraw_all();
     }

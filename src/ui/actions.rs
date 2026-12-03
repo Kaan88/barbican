@@ -74,6 +74,7 @@ pub fn key_do(text: &str) -> Option<Do> {
 pub struct Planned {
     pub plan: mail::ApplyPlan,
     pub deltas: Vec<(String, i64, i64)>,
+    pub count_changes: Vec<(String, Vec<(String, i64, i64)>)>,
     /// What a failure of the server write puts back in the list (`mail::settle`).
     pub revert: mail::Revert,
     /// How to undo it (None: a delete for good, or nothing that can be undone).
@@ -100,6 +101,10 @@ pub fn run_confirmed(ids: &[String], action: &str, folder: &str, open: &str, sel
 /// [`run_confirmed`] with star / read already resolved (from a whole selection run in groups:
 /// every group goes the same way).
 pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> Planned {
+    run_resolved_rows(ids, action, folder, open, selection, false)
+}
+
+pub fn run_resolved_rows(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String], expanded: bool) -> Planned {
     let action = action.to_string();
     let msgs: Vec<Value> = ids.iter().filter_map(|i| mail::email(i)).collect();
     let role = mail::acting_role(folder, ids);
@@ -108,8 +113,25 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
     let read_after = action == "delete" && delete_how == "trash-and-read";
     // the folder counts on screen are the active account's: another account's message (a unified
     // row) is in folders of its own, whose ids may be the same short ids as folders here
-    let deltas = if ids.iter().any(|i| mail::foreign(i)) { Vec::new() }
-        else { mail::count_deltas(&msgs, &action, mail::action_target(&action).as_deref(), permanent, read_after) };
+    let move_scope = if expanded && !permanent && (crate::undo::moves(&action) || action.starts_with("moveto:")) {
+        mail::conversation_move_scope(ids)
+    } else { vec![] };
+    let target = mail::action_target(&action);
+    let count_changes: Vec<_> = if ids.iter().any(|i| mail::foreign(i)) { vec![] } else {
+        msgs.iter().filter_map(|m| {
+            let id = m["id"].as_str()?;
+            let mut count = m.clone();
+            if let Some((_, source)) = move_scope.iter().find(|(raw, _)| raw == crate::unified::real_id(id)) {
+                if let Some(boxes) = count["mailboxIds"].as_object_mut() {
+                    boxes.retain(|folder, _| folder == source || target.as_ref() == Some(folder));
+                }
+            }
+            Some((id.to_string(), mail::count_deltas(&[count], &action, target.as_deref(), permanent, read_after)))
+        }).collect()
+    };
+    let deltas = if expanded { count_changes.iter().flat_map(|(_, deltas)| deltas.iter().cloned()).collect() }
+        else if ids.iter().any(|i| mail::foreign(i)) { Vec::new() }
+        else { mail::count_deltas(&msgs, &action, target.as_deref(), permanent, read_after) };
     mail::adjust_counts(&deltas);
     // what each message was, before the change (an undo puts it back)
     let mut undo = crate::undo::capture(&action, mail::listed_rows(ids), mail::list_generation(), deltas.clone(),
@@ -118,8 +140,10 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
     if let Some(u) = undo.as_mut() { u.kept = mail::kept_among(ids); }
     if let Some(u) = undo.as_mut() { u.text = undo_text(&action, ids, u.rows.len()); }
     let revert = mail::revert_for(ids, &action);
-    let plan = mail::apply_local(ids, &action, folder, open, selection);
-    Planned { plan, deltas, revert, undo }
+    let mut plan = mail::apply_local(ids, &action, folder, open, selection);
+    plan.expanded = expanded;
+    plan.move_scope = move_scope;
+    Planned { plan, deltas, count_changes, revert, undo }
 }
 
 /// The toast of `action` on `n` messages (of which `ids` are some): a move to another account's
@@ -225,6 +249,7 @@ pub struct Picker {
     pub filter: String,
     /// The account the folders are of (`reader_actions::write_source`; "" the account on screen).
     pub source: String,
+    pub expand: bool,
 }
 
 impl Picker {
@@ -251,7 +276,7 @@ impl Picker {
         }
         for p in kids.iter().filter_map(|k| k.0.as_ref()) { outline.expand(p); }
         if let Some(first) = outline.visible().first().map(|r| r.id.clone()) { outline.select(&first); }
-        Picker { outline, names, scroll: 0.0, ids, filter: String::new(), source: String::new() }
+        Picker { outline, names, scroll: 0.0, ids, filter: String::new(), source: String::new(), expand: false }
     }
 
     /// The chosen folder: only one the filter shows (a hidden choice is no choice).

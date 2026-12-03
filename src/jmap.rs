@@ -29,6 +29,7 @@ pub struct Client {
     /// The server's clock as its last answer's HTTP Date said (unix seconds) and when that was
     /// here, shared with `scoped` clients (`server_now`).
     clock: Arc<std::sync::Mutex<Option<(i64, std::time::Instant)>>>,
+    search_hits: Arc<std::sync::Mutex<SearchHitCache>>,
     /// Tests: answers the method calls instead of the server (see [`Client::fake`]).
     #[cfg(test)]
     fake: Option<Arc<FakeServer>>,
@@ -38,6 +39,14 @@ pub struct Client {
 pub type FakeServer = dyn Fn(&Value) -> R<Vec<Value>> + Send + Sync;
 
 type R<T> = Result<T, String>;
+
+struct SearchHits {
+    ids: std::collections::HashSet<String>,
+    complete: bool,
+}
+
+type SearchHitCache = std::collections::VecDeque<((String, String, String), Arc<SearchHits>)>;
+
 
 fn e<E: std::fmt::Display>(x: E) -> String {
     x.to_string()
@@ -279,6 +288,7 @@ impl Client {
             live: std::sync::RwLock::new(s.clone()), session: s,
             roles: std::sync::Mutex::new(None),
             clock: Default::default(),
+            search_hits: Default::default(),
             #[cfg(test)]
             fake: None,
         })
@@ -298,6 +308,7 @@ impl Client {
             // the role map is per account
             roles: std::sync::Mutex::new(None),
             clock: self.clock.clone(),
+            search_hits: self.search_hits.clone(),
             #[cfg(test)]
             fake: self.fake.clone(),
         }
@@ -318,6 +329,7 @@ impl Client {
             live: std::sync::RwLock::new(s.clone()), session: s,
             roles: std::sync::Mutex::new(None),
             clock: Default::default(),
+            search_hits: Default::default(),
             fake: Some(Arc::new(answer)),
         }
     }
@@ -935,7 +947,7 @@ impl Client {
             let tids: Vec<Value> = emails.iter().filter_map(|m| m["threadId"].as_str().map(String::from)).collect::<std::collections::BTreeSet<_>>().into_iter().map(Value::from).collect();
             let thread_list = self.get_all("Thread/get", &self.account, &tids, None)?;
             let threads = thread_sizes(&thread_list);
-            if collapse { self.fill_conversations(&self.account, &filter, &mut emails, &thread_list)?; }
+            if collapse { self.fill_conversations(&self.account, &filter, &mut emails, &thread_list, r[0][1]["queryState"].as_str())?; }
             return Ok(ListPage {
                 emails, total: r[0][1]["total"].as_u64().unwrap_or(0) as usize, threads,
                 query_state: r[0][1]["queryState"].as_str().map(String::from),
@@ -969,7 +981,7 @@ impl Client {
         emails.sort_by_key(|m| order.get(m["id"].as_str().unwrap_or("")).copied().unwrap_or(usize::MAX));
         for m in &mut emails { self.annotate_sender(m, false); }
         let threads = r[2][1]["list"].as_array().map(Vec::as_slice).unwrap_or_default();
-        if collapse { self.fill_conversations(&self.account, &filter, &mut emails, threads)?; }
+        if collapse { self.fill_conversations(&self.account, &filter, &mut emails, threads, r[0][1]["queryState"].as_str())?; }
         Ok(ListPage {
             total: r[0][1]["total"].as_u64().unwrap_or(0) as usize,
             emails,
@@ -991,32 +1003,122 @@ impl Client {
 
     /// Fetch the other messages of the returned threads, then intersect them with
     /// the view's filter. Bodies and search snippets still belong to the representative.
-    pub fn fill_conversations(&self, account: &str, filter: &Value, rows: &mut [Value], threads: &[Value]) -> R<()> {
+    /// Fetch a bounded set of recent members. Full membership is resolved on demand
+    /// before a conversation-wide action. Thread/get still supplies the full count.
+    pub fn fill_conversations(&self, account: &str, filter: &Value, rows: &mut [Value], threads: &[Value], state: Option<&str>) -> R<()> {
+        const RECENT: usize = 32;
+        let leads: std::collections::HashSet<_> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
         let mut ids = std::collections::BTreeSet::new();
+        let mut partial = std::collections::HashSet::new();
         for thread in threads {
-            ids.extend(thread["emailIds"].as_array().into_iter().flatten().filter_map(Value::as_str));
+            let Some(all) = thread["emailIds"].as_array() else { continue };
+            let others = all.iter().rev().filter_map(Value::as_str).filter(|id| !leads.contains(id));
+            ids.extend(others.take(RECENT - 1));
+            if all.len() > RECENT {
+                if let Some(key) = thread["id"].as_str() { partial.insert(key.to_string()); }
+            }
         }
-        for row in rows.iter() { if let Some(id) = row["id"].as_str() { ids.remove(id); } }
         let ids: Vec<_> = ids.into_iter().map(Value::from).collect();
         let props = email_list_properties();
         let others = self.get_all("Email/get", account, &ids, Some(&props))?;
-        let search_hits = if others.iter().any(|m| crate::thread_rows::matches(filter, m).is_none()) {
-            self.query_all("Email/query", account, json!({"filter": filter}))?.into_iter()
-                .filter_map(|m| m.as_str().map(String::from)).collect::<std::collections::HashSet<_>>()
-        } else { Default::default() };
+        let hits = if others.iter().any(|m| crate::thread_rows::matches(filter, m).is_none()) {
+            Some(self.conversation_hits(account, filter, state)?)
+        } else { None };
         let mut groups = HashMap::<String, Vec<Value>>::new();
         for m in others {
-            if crate::thread_rows::matches(filter, &m).unwrap_or_else(|| m["id"].as_str().is_some_and(|id| search_hits.contains(id))) {
-                if let Some(t) = m["threadId"].as_str() { groups.entry(t.to_string()).or_default().push(m); }
-            }
+            let Some(t) = m["threadId"].as_str() else { continue; };
+            let includes = crate::thread_rows::matches(filter, &m).unwrap_or_else(|| {
+                let h = hits.as_ref().unwrap();
+                let matches = m["id"].as_str().is_some_and(|id| h.ids.contains(id));
+                if !matches && !h.complete { partial.insert(t.to_string()); }
+                matches
+            });
+            if includes { groups.entry(t.to_string()).or_default().push(m); }
         }
         let login = crate::unified::login_of(self);
         let me = if login.contains('@') { login.as_str() } else { self.session["username"].as_str().unwrap_or(&self.username) };
         for row in rows {
-            let members = row["threadId"].as_str().and_then(|t| groups.remove(t)).unwrap_or_default();
+            let key = row["threadId"].as_str().unwrap_or("").to_string();
+            let members = groups.remove(&key).unwrap_or_default();
             crate::thread_rows::attach(row, members, me);
+            if partial.contains(&key) { row["__threadPartial"] = json!(true); }
+            else if let Some(obj) = row.as_object_mut() { obj.remove("__threadPartial"); }
         }
         Ok(())
+    }
+
+    fn conversation_hits(&self, account: &str, filter: &Value, state: Option<&str>) -> R<Arc<SearchHits>> {
+        const LIMIT: usize = 4096;
+        const CACHE_SIZE: usize = 8;
+        if state.is_none() { return self.bounded_hits(account, filter, LIMIT).map(Arc::new); }
+        let key = (self.key_for(account), filter.to_string(), state.unwrap_or("").to_string());
+        // Serialize a cache miss so prefetch, push and paging cannot all scan the
+        // same result for the same account and state.
+        let mut cache = self.search_hits.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = cache.iter().position(|(k, _)| k == &key) {
+            let entry = cache.remove(i).unwrap();
+            let value = entry.1.clone();
+            cache.push_front(entry);
+            return Ok(value);
+        }
+        let value = Arc::new(self.bounded_hits(account, filter, LIMIT)?);
+        cache.push_front((key, value.clone()));
+        cache.truncate(CACHE_SIZE);
+        Ok(value)
+    }
+
+    fn bounded_hits(&self, account: &str, filter: &Value, cap: usize) -> R<SearchHits> {
+        let mut ids = std::collections::HashSet::new();
+        let mut position = 0;
+        let mut state = None;
+        while position < cap {
+            let r = self.call(json!([["Email/query", {"accountId": account, "filter": filter,
+                "sort": list_sort(), "position": position, "limit": (cap - position).min(1024), "calculateTotal": true}, "hits"]]))?;
+            let p = r.first().map(|r| &r[1]).ok_or("The server did not return search results.")?;
+            let now = p["queryState"].as_str().unwrap_or("");
+            if state.as_deref().is_some_and(|old| old != now) { return Ok(SearchHits { ids, complete: false }); }
+            state = Some(now.to_string());
+            let page = p["ids"].as_array().ok_or("The server did not return search ids.")?;
+            position += page.len();
+            ids.extend(page.iter().filter_map(Value::as_str).map(String::from));
+            if page.is_empty() || p["total"].as_u64().is_some_and(|n| position as u64 >= n) {
+                return Ok(SearchHits { ids, complete: true });
+            }
+        }
+        Ok(SearchHits { ids, complete: false })
+    }
+
+    /// Resolve an incomplete row on user action. Stalwart can scope full-text to
+    /// the thread. Other servers use Thread/get and the ordinary search cap.
+    pub fn complete_conversation(&self, filter: &Value, thread: &str) -> R<Vec<Value>> {
+        const ACTION_LIMIT: usize = 16_384;
+        let real_ids = if self.is_stalwart() {
+            let scoped = json!({"operator": "AND", "conditions": [filter, {"inThread": thread}]});
+            match self.bounded_hits(&self.account, &scoped, ACTION_LIMIT) {
+                Ok(hits) if hits.complete => Some(hits.ids.into_iter().map(Value::from).collect::<Vec<_>>()),
+                Ok(_) => return Err("This conversation has too many matching messages for one action.".into()),
+                Err(_) => None,
+            }
+        } else { None };
+        let exact = real_ids.is_some();
+        let ids = match real_ids {
+            Some(ids) => ids,
+            None => {
+                let threads = self.get_all("Thread/get", &self.account, &[json!(thread)], None)?;
+                threads.first().and_then(|t| t["emailIds"].as_array().cloned()).unwrap_or_default()
+            }
+        };
+        if ids.len() > ACTION_LIMIT { return Err("This conversation has too many messages for one action.".into()); }
+        let rows = self.get_all("Email/get", &self.account, &ids, Some(&email_list_properties()))?;
+        if exact { return Ok(rows.into_iter().filter(|m| m["threadId"] == thread).collect()); }
+        let hits = if rows.iter().any(|m| crate::thread_rows::matches(filter, m).is_none()) {
+            let hits = self.bounded_hits(&self.account, filter, ACTION_LIMIT)?;
+            if !hits.complete { return Err("This search is too broad to resolve all conversation members. Narrow the search first.".into()); }
+            Some(hits.ids)
+        } else { None };
+        Ok(rows.into_iter().filter(|m| crate::thread_rows::matches(filter, m).unwrap_or_else(|| {
+            m["id"].as_str().is_some_and(|id| hits.as_ref().is_some_and(|h| h.contains(id)))
+        })).collect())
     }
 
     /// What changed in a list since its states, in one request (RFC 8620 §5.2/§5.6):
@@ -1089,7 +1191,7 @@ impl Client {
             let ids: Vec<_> = rows.iter().filter_map(|m| m["threadId"].as_str()).collect::<std::collections::BTreeSet<_>>()
                 .into_iter().map(Value::from).collect();
             let threads = self.get_all("Thread/get", acc, &ids, None)?;
-            self.fill_conversations(acc, filter, &mut rows, &threads)?;
+            self.fill_conversations(acc, filter, &mut rows, &threads, Some(new_query_state))?;
             delta.threads.extend(thread_sizes(&threads));
             for row in rows {
                 if let Some(id) = row["id"].as_str() { delta.emails.insert(id.to_string(), row); }
@@ -1200,12 +1302,42 @@ impl Client {
         self.update("Email/set", &self.account, ids.iter().map(|i| (i.clone(), json!({ key.clone(): v.clone() }))).collect())
     }
 
+    /// Write independent messages in bounded batches and retain each refusal.
+    pub fn email_set_report(&self, updates: &[(String, Value)], destroys: &[String]) -> Vec<(String, String)> {
+        let mut failure = Vec::new();
+        let work: Vec<_> = updates.iter().map(|(id, value)| (id, Some(value))).chain(destroys.iter().map(|id| (id, None))).collect();
+        for batch in work.chunks(self.max_set()) {
+            let update: Map<String, Value> = batch.iter().filter_map(|(id, patch)| Some(((*id).clone(), (*patch)?.clone()))).collect();
+            let destroy: Vec<_> = batch.iter().filter_map(|(id, patch)| patch.is_none().then_some(*id)).collect();
+            let reply = self.call(json!([["Email/set", {"accountId": self.account, "update": update, "destroy": destroy}, "set"]]));
+            match reply {
+                Ok(reply) => {
+                    let reply = &reply[0][1];
+                    for (id, patch) in batch {
+                        let bad = if patch.is_some() { "notUpdated" } else { "notDestroyed" };
+                        let ok = if patch.is_some() { reply["updated"].get(id.as_str()).is_some() }
+                            else { reply["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|value| value == id.as_str())) };
+                        if let Some(err) = reply[bad].get(id.as_str()) { failure.push(((*id).clone(), set_error(err))); }
+                        else if !ok { failure.push(((*id).clone(), "The server did not confirm the change.".into())); }
+                    }
+                }
+                Err(error) => failure.extend(batch.iter().map(|(id, _)| ((*id).clone(), error.clone()))),
+            }
+        }
+        failure
+    }
+
     /// Move: replace all mailboxes with `target`.
     pub fn move_to(&self, ids: &[String], target: &str) -> R<(usize, Vec<String>)> {
         self.update("Email/set", &self.account, ids.iter().map(|i| (i.clone(), json!({"mailboxIds": { target: true }}))).collect())
     }
 
     pub fn move_to_role(&self, ids: &[String], role: &str) -> R<(usize, Vec<String>)> {
+        let t = self.move_destination(role)?;
+        self.move_to(ids, &t)
+    }
+
+    pub fn move_destination(&self, role: &str) -> R<String> {
         let roles = self.role_ids()?;
         let t = match roles.get(role) {
             Some(t) => t.clone(),
@@ -1218,7 +1350,7 @@ impl Client {
             }
             None => return Err(format!("This account has no {role} folder.")),
         };
-        self.move_to(ids, &t)
+        Ok(t)
     }
 
     /// Longest server-side hold in seconds: the submission account capability `maxDelayedSend`
@@ -2375,6 +2507,10 @@ pub fn valid_keyword(k: &str) -> bool {
 
 /// The patch path of a keyword (RFC 8620 §5.3: a JSON Pointer, `~` and `/` escaped); keywords
 /// are case-insensitive and sent lower-case.
+pub fn mailbox_path(id: &str) -> String {
+    format!("mailboxIds/{}", id.replace('~', "~0").replace('/', "~1"))
+}
+
 pub fn keyword_path(k: &str) -> String {
     format!("keywords/{}", k.to_lowercase().replace('~', "~0").replace('/', "~1"))
 }

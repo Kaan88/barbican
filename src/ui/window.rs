@@ -1306,8 +1306,7 @@ impl Shell {
         let seq = self.reader.opening(id, listed.as_ref(), &me);
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
-        let unseen = listed.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
-        let plan = rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), unseen);
+        let plan = rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true);
         let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
         // the mark waits for the message to show: one that fails to load is not marked read
         match &self.session {
@@ -1363,9 +1362,17 @@ impl Shell {
     fn mark_when_shown(&mut self, cx: &mut Cx<'_, Msg>, id: &str, plan: MarkRead) {
         if !self.reader.is_ready() || !self.reader.guard.is_open(id) { return; }
         match plan {
-            MarkRead::Now => self.mark_read(cx, id),
+            MarkRead::Now => self.mark_open_conversation(cx, id),
             MarkRead::After(d) => { self.reader.mark.arm(id); self.timers.arm_in(Timer::MarkRead, cx.now(), d); }
             MarkRead::Never => {}
+        }
+    }
+
+    fn mark_open_conversation(&mut self, cx: &mut Cx<'_, Msg>, main: &str) {
+        for id in std::mem::take(&mut self.rx.open_auto_read) {
+            let is_card = id != main && self.reader.conv.as_ref().is_some_and(|c| c.index_of(&id).is_some());
+            if is_card { self.card_read(cx, &id); }
+            else { self.mark_read(cx, &id); }
         }
     }
 
@@ -1374,7 +1381,7 @@ impl Shell {
     fn mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         // the folder counts follow at once (they did not before U5)
         // (not for another account's row: its folders are not the ones counted here)
-        let deltas = mail::email(id).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"].as_bool() != Some(true))
+        let deltas = mail::email(id).or_else(|| mail::conv_message(id)).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"].as_bool() != Some(true))
             .map(|m| mail::count_deltas(&[m], "read", None, false, false)).unwrap_or_default();
         mail::adjust_counts(&deltas);
         if !deltas.is_empty() { self.folders_changed(cx); }
@@ -3748,7 +3755,7 @@ impl App for Shell {
             Some(Timer::ConvMark) => { self.card_marks_due(cx); cx.request_redraw_all(); }
             Some(Timer::MarkRead) => {
                 if let Some(id) = self.reader.mark.fired(&self.reader.guard) {
-                    self.mark_read(cx, &id);
+                    self.mark_open_conversation(cx, &id);
                     if let Some(r) = self.mlist.index_of(&id).and_then(|i| self.mlist.row_rect(self.list_body(&self.frame(cx)), i)) { cx.request_redraw(r); }
                 }
             }

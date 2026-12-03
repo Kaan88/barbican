@@ -45,6 +45,8 @@ pub struct MailUndo {
     /// Of the messages, those the list kept listed before the action (opened on the Unread or
     /// Starred tab, `mail::keep_listed`): an undo keeps them listed for good, as they were.
     pub kept: Vec<String>,
+    /// Routed ids whose result and inverse patch are still in the write queue.
+    pub pending: Vec<String>,
 }
 
 impl MailUndo {
@@ -56,7 +58,13 @@ impl MailUndo {
     /// messages leave the undo, and its count changes are not undone a second time. True while
     /// messages remain.
     pub fn drop_group(&mut self, ids: &[String], deltas: &[(String, i64, i64)]) -> bool {
+        self.pending.retain(|id| !ids.contains(id));
         self.rows.retain(|(_, m)| !m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i)));
+        for (_, m) in &mut self.rows {
+            if let Some(members) = m.get_mut("__threadMembers").and_then(Value::as_array_mut) {
+                members.retain(|m| !m["id"].as_str().is_some_and(|id| ids.iter().any(|failed| failed == id)));
+            }
+        }
         self.deltas.extend(deltas.iter().map(|(b, t, u)| (b.clone(), -t, -u)));
         !self.rows.is_empty()
     }
@@ -68,6 +76,7 @@ impl MailUndo {
         self.rows.sort_by_key(|(i, _)| *i);
         self.deltas.extend(other.deltas);
         self.kept.extend(other.kept);
+        self.pending.extend(other.pending);
         if self.shared.is_none() { self.shared = other.shared; }
     }
 }
@@ -146,6 +155,19 @@ impl Stack {
         keep
     }
 
+    pub fn completed(&mut self, seq: u64, ids: &[String], receipts: &std::collections::HashMap<String, Value>) {
+        if let Some((_, _, Entry::Mail(u))) = self.items.iter_mut().find(|(s, _, _)| *s == seq) {
+            u.pending.retain(|id| !ids.contains(id));
+            for (_, message) in &mut u.rows {
+                if let Some(row) = message["id"].as_str().filter(|row| ids.iter().any(|id| id == row)) {
+                    if let Some(receipt) = receipts.get(crate::unified::real_id(row)) {
+                        message["__scopedRestore"] = receipt.clone();
+                    }
+                }
+            }
+        }
+    }
+
     pub fn contains(&self, seq: u64) -> bool { self.items.iter().any(|(s, ..)| *s == seq) }
 
     pub fn clear(&mut self) { self.items.clear(); }
@@ -185,12 +207,13 @@ pub fn capture(action: &str, rows: Vec<(usize, Value)>, generation: u64, deltas:
                permanent: bool, read_after: bool) -> Option<MailUndo> {
     if !undoable(action, permanent) || rows.is_empty() { return None; }
     let text = toast_text(action, rows.len());
-    Some(MailUndo { action: action.to_string(), rows, generation, deltas, shared, read_after, text, kept: vec![] })
+    Some(MailUndo { action: action.to_string(), rows, generation, deltas, shared, read_after, text, kept: vec![], pending: vec![] })
 }
 
 /// The `Email/set` patch that puts message `m` back as it was before `action`: its folders and
 /// the keywords the action changed (true where it had them, else removed).
 pub fn restore_patch(m: &Value, action: &str, read_after: bool) -> Value {
+    if let Some(scoped) = m.get("__scopedRestore") { return scoped.clone(); }
     let mut p = Map::new();
     let had = |kw: &str| m["keywords"].as_object().is_some_and(|o| o.iter().any(|(k, v)| k.eq_ignore_ascii_case(kw) && v == true));
     let mut kws: Vec<String> = Vec::new();
