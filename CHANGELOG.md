@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Calendar dropdowns apply a choice only while the list is open. Enter returns to the dialog’s default action after a choice, and custom repeat keeps input inside its dialog. Settings undo stays with its own field, digits work in the Tag filter, and contact labels and copy icons use their original sizes.
+
 - Task due times have a quarter-hour list in the chosen clock format. One-line edit menus offer Undo and Redo where available, Tag can filter its list, and Copy to account opens the destination's folders in the same menu. Rail tips sit beside their controls, and contact details and calendar dropdowns use the toolkit controls.
 - Shift+F10 or the Menu key on a message's Actions button opens that message's own menu, as Enter does (it opened the menu for every checked message); the calendar subscription dialog's boxes have undo.
 - Right-clicking in a message's text (or pressing the Menu key there) opens the message menu again: it never opened from a real mouse, in the reader or in conversation messages, and messages of the unified inbox never got it.
