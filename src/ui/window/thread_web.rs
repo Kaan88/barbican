@@ -449,7 +449,7 @@ impl Shell {
     pub(super) fn quick_reply(&mut self, cx: &mut Cx<'_, Msg>) {
         match self.reader.conv.as_ref().and_then(|c| c.newest()) {
             Some(i) => self.card_answer(cx, Kind::ReplyAll, i),
-            None => self.reader_tool(cx, Tool::ReplyAll),
+            None => self.compose(cx, Kind::ReplyAll, false),
         }
     }
 

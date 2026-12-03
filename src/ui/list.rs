@@ -56,6 +56,7 @@ pub struct MessageList {
     /// A ticked row pressed on its tick: it leaves the selection on release (`release_tick`).
     untick: Option<usize>,
     row_h: f32,
+    row_scale: f32,
     head_h: f32,
     /// Gaps left by rows that were just removed (archive, delete), as the row below the gap and
     /// the gap's height now; they close as the list animates (`set_gaps`).
@@ -96,6 +97,7 @@ impl MessageList {
             tick_at: std::cell::Cell::new(None),
             untick: None,
             row_h,
+            row_scale: 1.0,
             head_h,
             gaps: Vec::new(),
             replaced: false,
@@ -159,8 +161,9 @@ impl MessageList {
 
     /// Where the avatar is in row box `r` (none in the one-line densities, which have none).
     fn avatar_rect(&self, r: Rect) -> Option<Rect> {
-        if r.h < 40.0 { return None; }
-        let relaxed = r.h >= 84.0;
+        let height = r.h / self.row_scale;
+        if height < 40.0 { return None; }
+        let relaxed = height >= 84.0;
         let pad = if relaxed { 13.0 } else { 9.0 };
         let side = if relaxed { 40.0 } else { self.avatar };
         Some(Rect::new(r.x + 6.0 + 14.0, r.y + pad + 2.0, side, side))
@@ -289,6 +292,8 @@ impl MessageList {
         let rows = std::mem::take(&mut self.rows);
         self.layout(rows);
     }
+
+    pub fn set_row_scale(&mut self, scale: f32) { self.row_scale = scale.max(1.0); }
 
     /// Groups `rows` under their headings and lays them out (the scroll is kept as a number).
     fn layout(&mut self, rows: Vec<Mail>) {
@@ -792,7 +797,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let preview = || match_text(&row.preview, snippets.as_ref().map(|s| s.1.as_slice()), false);
     let right = geo.right.min(line_one_right);
     if dense {
-        let size = if r.h < 30.0 { m.text_small } else { m.text };
+        let size = if r.h < 30.0 * m.text_scale.max(1.0) { m.text_small } else { m.text };
         let y = b.cy();
         let x = b.x + 14.0;
         let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
@@ -857,7 +862,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         px = chip.x - 6.0;
     }
     let (text, hits) = preview();
-    draw_hit_text(p, &pal, Face::Ui, 12.5, x, y3, &text, pal.muted, px - x, &hits);
+    draw_hit_text(p, &pal, Face::Ui, 12.5 * m.text_scale, x, y3, &text, pal.muted, px - x, &hits);
 }
 
 fn match_text<'a>(text: &'a str, segments: Option<&[(String, bool)]>, subject: bool)
