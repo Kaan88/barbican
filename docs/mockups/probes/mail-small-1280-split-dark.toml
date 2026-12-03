@@ -2,7 +2,7 @@ mock = "mail-3pane"
 theme = "dark"
 demo = "mockups"
 size = [1280, 800]
-steps = ["head off", "sleep 0.4", "shell ?? \"folded\":false", "shell ?? \"listOnly\":false", "open 0", "sleep 0.8", "shell ?? \"reader\":\"ready\""]
+steps = ["head off", "sleep 0.4", "shell ?? \"folded\":false", "shell ?? \"listOnly\":false", "open 0", "sleep 0.8", "shell ?? \"reader\":\"ready\"", "ctx", "sleep 0.2", "menu-pick Tag", "sleep 0.2", "key Escape", "shell ?? \"menu\":true", "key-repeat Escape", "shell ?? \"menu\":false"]
 
 [[probe]]
 id = "small.content"

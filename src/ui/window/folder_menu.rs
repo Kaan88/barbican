@@ -942,7 +942,7 @@ impl Shell {
                 let was = self.fm.drag.is_dragging();
                 match self.fm.drag.release() {
                     Release::Click(_) => {
-                        if let Some(r) = self.fm.deferred.take() { self.mlist.click(r, Mods::default()); self.selection_changed(cx); }
+                        if let Some(r) = self.fm.deferred.take() { self.mlist.click(r, Mods::default()); self.activate_list_selection(cx); }
                     }
                     Release::Drop { source, target } => { self.fm.deferred = None; self.drop_mail(cx, source, target); }
                     Release::Cancel(_) | Release::Nothing => { self.fm.deferred = None; }

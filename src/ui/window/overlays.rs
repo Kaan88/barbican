@@ -96,10 +96,15 @@ impl Shell {
 
     /// The commands the palette offers where the user is.
     fn palette_ctx(&self) -> cmds::Ctx {
-        let open = self.reader.guard.current().and_then(mail::email);
-        let flagged = open.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
-        let unread = open.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
-        let cur: Vec<String> = self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default();
+        let from_list = self.mail_commands_use_list();
+        let cur = self.targets(from_list);
+        let message = super::reading::menu_message(&cur, mail::email, self.rx.msg.as_deref());
+        let flagged = message.as_ref().is_some_and(|m| {
+            if from_list { crate::thread_rows::any_keyword(m, "$flagged") } else { m["keywords"]["$flagged"] == true }
+        });
+        let unread = message.as_ref().is_some_and(|m| {
+            if from_list { crate::thread_rows::unread(m) } else { m["keywords"]["$seen"] != true }
+        });
         let role = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur);
         let settings_open = self.view == RailItem::Settings && self.settings_page.is_some();
         let settings_tabs: Vec<(String, String)> = self.settings_page.as_ref()
@@ -110,8 +115,8 @@ impl Shell {
             settings_open,
             settings_tab: self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default(),
             settings_tabs,
-            has_mail: self.view == RailItem::Mail && open.is_some(),
-            conversation: self.view == RailItem::Mail && self.reader.conv.is_some(),
+            has_mail: message.is_some(),
+            conversation: self.reader_shown() && self.reader.conv.is_some(),
             mail_unread: unread,
             mail_flagged: flagged,
             in_junk: role == "junk",
@@ -312,7 +317,6 @@ impl Shell {
     }
 
     fn palette_command(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        use crate::ui::reader_pane::Tool;
         if let Some(tab) = id.strip_prefix("settings:") {
             if let Some(p) = self.settings_page.as_mut() { p.open_id(tab); }
             return self.settings_server_load();
@@ -321,17 +325,22 @@ impl Shell {
             if let Some(i) = self.accounts.iter().position(|a| a.email == email) { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); }
             return;
         }
+        let from_list = self.mail_commands_use_list();
         match id {
-            "mail:reply" => self.compose(cx, crate::ui::actions::Kind::Reply, false),
-            "mail:expand-all" => self.conv_all(cx, true),
-            "mail:collapse-all" => self.conv_all(cx, false),
-            "mail:reply-all" => self.compose(cx, crate::ui::actions::Kind::ReplyAll, false),
-            "mail:forward" => self.reader_tool(cx, Tool::Forward),
-            "mail:archive" => self.reader_tool(cx, Tool::Archive),
-            "mail:delete" => self.reader_tool(cx, Tool::Delete),
-            "mail:read" | "mail:unread" => self.reader_tool(cx, Tool::Unread),
-            "mail:star" => self.reader_tool(cx, Tool::Star),
-            "mail:spam" => self.reader_tool(cx, Tool::Spam),
+            "mail:expand-all" | "mail:collapse-all" if self.reader_shown() => self.conv_all(cx, id == "mail:expand-all"),
+            "mail:reply" => self.compose(cx, crate::ui::actions::Kind::Reply, from_list),
+            "mail:reply-all" => self.compose(cx, crate::ui::actions::Kind::ReplyAll, from_list),
+            "mail:forward" => self.compose(cx, crate::ui::actions::Kind::Forward, from_list),
+            "mail:archive" => self.command_mail_action(cx, "archive"),
+            "mail:delete" => self.command_mail_action(cx, "delete"),
+            "mail:read" => self.command_mail_action(cx, "read!"),
+            "mail:unread" => self.command_mail_action(cx, "unread!"),
+            "mail:star" => self.command_mail_action(cx, "star"),
+            "mail:spam" => {
+                let ids = self.targets(from_list);
+                let role = mail::acting_role(self.open.as_deref().unwrap_or(""), &ids);
+                self.act(cx, ids, if role == "junk" { "notspam" } else { "spam" }, from_list);
+            }
             "ct:new" => { self.open_contacts(); if let Some(p) = self.contacts.page.as_mut() { p.start_new(); } }
             "ct:group" => { self.open_contacts(); if let Some(p) = self.contacts.page.as_mut() { p.begin_group(); } }
             "fl:upload" => { self.open_files(); self.files_tool(cx, crate::ui::files_page::Tool::Upload); }
@@ -517,10 +526,15 @@ impl Shell {
         }
     }
 
+    fn command_mail_action(&mut self, cx: &mut Cx<'_, Msg>, action: &str) {
+        let from_list = self.mail_commands_use_list();
+        self.act(cx, self.targets(from_list), action, from_list);
+    }
+
     /// What `shortcuts::resolve` is told about the window.
     fn key_ctx(&self) -> keys::Ctx {
         keys::Ctx {
-            has_mail: self.view == RailItem::Mail && self.reader.guard.current().is_some(),
+            has_mail: !self.targets(self.mail_commands_use_list()).is_empty(),
             single_keys: settings::bool_pref("singleKeyShortcuts", true),
             ..Default::default()
         }
@@ -538,9 +552,8 @@ impl Shell {
 
     /// Chords and the refresh keys, before any field has the key: Ctrl+K, Ctrl+1..4, Ctrl+N,
     /// Alt+Shift+A, F5 and F9 in Mail, and the mail chords (Ctrl+R, Ctrl+Shift+R, Ctrl+F, Ctrl+U,
-    /// Ctrl+Q) on an open message. True: taken.
+    /// Ctrl+Q) on the visible mail target. True: taken.
     pub(super) fn chord_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
-        use crate::ui::reader_pane::Tool;
         let Some(name) = &k.name else { return false };
         if self.signed_out() || self.ov.modal() || self.modal_open() || self.cal_modal() || k.repeat { return false; }
         if !(k.mods.ctrl || k.mods.alt || matches!(name, KeyName::F(5 | 9))) { return false; }
@@ -560,16 +573,11 @@ impl Shell {
                 if self.sx.panel.is_none() { self.open_filters(cx); }
             }
             // Mark as read / unread: the plain action, never the toggle
-            keys::Action::Mail(a @ ("read!" | "unread!")) if mail && k.mods.ctrl => {
-                let ids = self.targets(false);
-                self.act(cx, ids, a, false);
-            }
-            keys::Action::Mail(a) if mail && k.mods.ctrl => match a {
-                "reply" => self.compose(cx, crate::ui::actions::Kind::Reply, false),
-                "reply-all" => self.compose(cx, crate::ui::actions::Kind::ReplyAll, false),
-                "forward" => self.reader_tool(cx, Tool::Forward),
-                _ => self.reader_tool(cx, Tool::Unread),
-            },
+            keys::Action::Mail("read!") if mail && k.mods.ctrl => self.palette_command(cx, "mail:read"),
+            keys::Action::Mail("unread!") if mail && k.mods.ctrl => self.palette_command(cx, "mail:unread"),
+            keys::Action::Mail("reply") if mail && k.mods.ctrl => self.palette_command(cx, "mail:reply"),
+            keys::Action::Mail("reply-all") if mail && k.mods.ctrl => self.palette_command(cx, "mail:reply-all"),
+            keys::Action::Mail("forward") if mail && k.mods.ctrl => self.palette_command(cx, "mail:forward"),
             _ => return false,
         }
         cx.request_redraw_all();

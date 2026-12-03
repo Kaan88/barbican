@@ -121,6 +121,14 @@ impl Responsive {
     pub fn list_only(self, pane_off: bool) -> bool { self.single || pane_off }
 }
 
+/// Defer responsive decisions until the scale and physical resize have both had time to arrive.
+pub(super) fn defer_dpi_resize(timers: &mut super::timers::Timers, scale_changed: bool, now: std::time::Instant) -> bool {
+    use super::timers::Timer;
+    let defer = scale_changed || timers.is_armed(Timer::DpiLayout);
+    if defer { timers.arm(Timer::DpiLayout, now); }
+    defer
+}
+
 /// Read the native client area after placement. The host caches its size until the first resize
 /// event, which can arrive after the initial draw.
 pub(super) fn client_size(window: &winit::window::Window, fallback: (f32, f32)) -> (f32, f32) {
@@ -561,4 +569,27 @@ mod tests {
         assert!(!p.with_extension("json.tmp").exists(), "nothing left beside it");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn dpi_resize_feeds_hysteresis_only_the_settled_logical_width() {
+    use super::timers::{Timer, Timers};
+    use std::time::{Duration, Instant};
+
+    let mut timers = Timers::new();
+    let now = Instant::now();
+    let mut layout = Responsive::at(768.0);
+    let old_pixels = logical_client_size(768, 600, 1.5).0;
+    assert!(layout.resized(old_pixels).single);
+    if !defer_dpi_resize(&mut timers, true, now) { layout = layout.resized(old_pixels); }
+    assert!(!layout.single);
+
+    let resize = now + Duration::from_millis(20);
+    let settled = logical_client_size(1152, 900, 1.5).0;
+    assert!(defer_dpi_resize(&mut timers, false, resize));
+    let due = timers.deadline(Timer::DpiLayout).unwrap();
+    assert!(due > now + Timer::DpiLayout.delay());
+    assert_eq!(timers.fired(Timer::DpiLayout.name(), due), Some(Timer::DpiLayout));
+    assert!(!layout.resized(settled).single);
+    assert!(!defer_dpi_resize(&mut timers, false, due));
 }

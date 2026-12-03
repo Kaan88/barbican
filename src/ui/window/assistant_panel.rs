@@ -132,8 +132,9 @@ impl Panel {
         self.open && self.run.as_ref().is_none_or(|r| !r.cancel.is_cancelled() && !r.approval_scope.is_cancelled())
     }
 
-    fn set_width_fit(&mut self, fits: bool) -> bool {
-        let hidden = self.open && !fits;
+    fn sync_width(&mut self, room: f32) -> bool {
+        let resume_margin = if self.width_hidden { 16.0 } else { 0.0 };
+        let hidden = self.open && room < layout::ASSISTANT_MIN + resume_margin;
         if self.width_hidden == hidden { return false; }
         self.width_hidden = hidden;
         if hidden { self.view.hide(); }
@@ -557,17 +558,20 @@ impl Shell {
     }
 
     fn ai_clear_focus(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.ai_release_focus();
+        let owned_ime = self.ai_release_focus();
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
-        cx.set_ime_focus(None);
+        if owned_ime {
+            self.ime = None;
+            cx.set_ime_focus(None);
+        }
     }
 
-    pub(super) fn ai_release_focus(&mut self) {
-        if self.focus.is_focused(Fid::Assistant) {
-            if self.reader_shown() { self.focus.focus(Fid::Reader); }
-            else if self.list_shown() { self.focus.focus(Fid::List); }
-            else { self.focus.blur(); }
-        }
+    pub(super) fn ai_release_focus(&mut self) -> bool {
+        if !self.focus.is_focused(Fid::Assistant) { return false; }
+        if self.reader_shown() { self.focus.focus(Fid::Reader); }
+        else if self.list_shown() { self.focus.focus(Fid::List); }
+        else { self.focus.blur(); }
+        true
     }
 
     pub(super) fn ai_focus_pane(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -588,6 +592,7 @@ impl Shell {
     pub(super) fn ai_leave_keyboard(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai.view.blur();
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
+        self.ime = None;
         cx.set_ime_focus(None);
     }
 
@@ -655,9 +660,9 @@ impl Shell {
     }
 
     pub(super) fn ai_sync_width(&mut self, cx: &mut Cx<'_, Msg>) {
-        let fits = self.assistant_fits(cx);
-        if !self.ai.set_width_fit(fits) { return; }
-        if !fits {
+        if self.timers.is_armed(super::Timer::DpiLayout) { return; }
+        if !self.ai.sync_width(self.assistant_room(cx)) { return; }
+        if self.ai.width_hidden {
             self.ai_clear_focus(cx);
         } else if self.ai.run.is_some() {
             self.ai_wake(cx);

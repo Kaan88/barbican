@@ -142,7 +142,7 @@ impl Shell {
             // a mark or tag: the opposite one, through the usual path (counts, list, the write
             // in order); it is not an action of its own to undo
             let folder = self.open.clone().unwrap_or_default();
-            let open = self.reader.guard.current().unwrap_or("").to_string();
+            let open = self.command_reader_id().unwrap_or("").to_string();
             let mut all = true;
             for (back, ids) in undo::keyword_undo(&u) {
                 // account by account, each through the login and lane its action went through
@@ -274,7 +274,7 @@ impl Shell {
             if let Some(keywords) = m["keywords"].as_object_mut() { keywords.remove(crate::phish::KEYWORD); }
         });
         self.mlist.rebuild(mail::list_rows());
-        if let Some(id) = self.reader.guard.current().filter(|id| ids.iter().any(|i| i == *id)).map(String::from) {
+        if let Some(id) = self.command_reader_id().filter(|id| ids.iter().any(|i| i == *id)).map(String::from) {
             self.open_message(cx, &id);
         } else {
             self.conv_refresh(cx);

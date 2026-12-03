@@ -376,7 +376,7 @@ impl Shell {
         }
         let action = desk::list_action(button);
         let folder = r.mailbox.clone().or_else(|| mail::role_id("inbox")).unwrap_or_default();
-        let open = self.reader.guard.current().unwrap_or("").to_string();
+        let open = self.command_reader_id().unwrap_or("").to_string();
         let ids = vec![r.id.clone()];
         let p = crate::ui::actions::run_confirmed(&ids, action, &folder, &open, &ids);
         self.desk.note(format!("{} {} in {folder}", p.plan.action, r.id));
@@ -451,7 +451,7 @@ impl Shell {
             // a tab narrows the list as a search does
             narrowed: self.searching.is_some() || self.tab != Tab::All,
             listed: !id.is_empty() && self.mlist.index_of(id).is_some(),
-            current_mail: self.reader.guard.current().unwrap_or("").to_string(),
+            current_mail: self.command_reader_id().unwrap_or("").to_string(),
             inbox: mail::role_id("inbox").filter(|i| folders.contains(i)),
             folders,
         }

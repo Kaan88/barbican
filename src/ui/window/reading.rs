@@ -107,6 +107,8 @@ pub struct Rx {
     pub undo_skip: (Vec<u64>, Option<std::time::Instant>),
     /// The open message as fetched.
     pub msg: Option<Arc<Value>>,
+    /// The split layout restored this message without activating a draft.
+    pub layout_preview: bool,
     /// The page's show number, and the one on screen.
     pub seq: u64,
     pub revealed: u64,
@@ -178,6 +180,7 @@ impl Shell {
 
     /// What the view said.
     pub(crate) fn web_event(&mut self, cx: &mut Cx<'_, Msg>, ev: WebEvent) {
+        if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         match ev {
             WebEvent::FileNavigationFailed(_) => {}
@@ -281,6 +284,7 @@ impl Shell {
         crate::set_current(None, None);
         crate::reader::detach();
         self.rx.msg = None;
+        self.rx.layout_preview = false;
         self.rx.shown_row = None;
         self.rx.closed.clear();
         self.risky_close();
@@ -350,6 +354,14 @@ impl Shell {
     }
 
     // ---------------- opening ----------------
+
+    pub(super) fn message_is_draft(&self, id: &str) -> bool {
+        if !self.draft_is_ours(id) { return false; }
+        match self.rx.msg.as_deref().filter(|m| m["id"] == id) {
+            Some(message) => activates_draft(OpenMode::Activate, message),
+            None => mail::email(id).is_some_and(|m| m["keywords"]["$draft"] == true),
+        }
+    }
 
     /// The open's load landed: the reader takes it, then the page, the banners, the
     /// conversation and the thumbnails.
@@ -693,7 +705,7 @@ impl Shell {
             if let Some(r) = self.mlist.ctx_row() { return self.mlist.rows.get(r).map(|m| vec![m.id.clone()]).unwrap_or_default(); }
             self.mlist.sel.iter().filter_map(|i| self.mlist.rows.get(i).map(|r| r.id.clone())).collect()
         } else {
-            self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default()
+            self.command_reader_id().map(|s| vec![s.to_string()]).unwrap_or_default()
         }
     }
 
@@ -788,7 +800,7 @@ impl Shell {
     }
 
     pub(super) fn shared_tool_error(&self, tool: Tool) -> Option<&'static str> {
-        let id = self.reader.guard.current()?;
+        let id = self.command_reader_id()?;
         if !crate::shared_mail::is_shared(id) { return None; }
         let folder = self.open.as_deref().unwrap_or(mail::CONV);
         let action = match tool {
@@ -842,7 +854,7 @@ impl Shell {
         // a view over several mailboxes (Starred): each group of messages acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in
         // Spam is Not spam); each of those groups goes out account by account
-        let open = self.reader.guard.current().unwrap_or("").to_string();
+        let open = self.command_reader_id().unwrap_or("").to_string();
         let groups: Vec<(String, Vec<String>)> = mail::role_groups(&folder, &ids).into_iter()
             .flat_map(|(role, g)| super::reader_actions::by_source(&g).into_iter().map(move |(_, g)| (role.clone(), g)))
             .collect();
@@ -1006,10 +1018,10 @@ impl Shell {
             self.status = error.into();
             return cx.request_redraw_all();
         }
-        let m = self.reader.guard.current().and_then(mail::email).or_else(|| self.rx.msg.as_ref().map(|m| m.as_ref().clone()));
+        let cur = self.targets(false);
+        let m = menu_message(&cur, mail::email, self.rx.msg.as_deref());
         let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
         let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
-        let cur: Vec<String> = self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default();
         let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
         match t {
             Tool::Reply => self.compose(cx, Kind::primary_reply(), false),
@@ -1036,7 +1048,7 @@ impl Shell {
         // Bulwark's go-to sequence: g, then i / s / t / d / a (shortcuts::resolve's mail keys)
         if settings_single_keys() {
             let ctx = crate::shortcuts::Ctx {
-                has_mail: self.reader.guard.current().is_some(), editor_open: false, has_contact: false, has_file: false,
+                has_mail: !self.targets(from_list).is_empty(), editor_open: false, has_contact: false, has_file: false,
                 single_keys: true, g_pending: self.go_live.take().is_some_and(|t| t.elapsed() < crate::shortcuts::GO_TO_SEQUENCE),
             };
             match crate::shortcuts::resolve(crate::shortcuts::Place::Mail, ctx, &text, mods.shift, false, false) {
@@ -1367,14 +1379,14 @@ impl Shell {
         let expand = self.rx.menu_expand;
         // the messages the menu was opened for, as far as they are still here (the open message
         // counts): a row that went while the menu was up is not replaced by the selection
-        let open = self.rx.msg.as_ref().and_then(|m| m["id"].as_str().map(String::from));
+        let open = self.command_reader_id().map(String::from);
         let live = still_here(&ids, |i| mail::has_email(i) || open.as_deref() == Some(i));
         let reader_id = ids.first().map(String::as_str).unwrap_or_default();
         match c {
-            Cmd::ReaderTool(t) if self.reader.guard.is_open(reader_id) => self.tool(cx, t),
+            Cmd::ReaderTool(t) if open.as_deref() == Some(reader_id) => self.tool(cx, t),
             Cmd::ReaderTool(_) => {}
             Cmd::ReaderSeen(seen) => {
-                if self.reader.guard.is_open(reader_id) {
+                if open.as_deref() == Some(reader_id) {
                     if let Some(ids) = live { self.act(cx, ids, reader_seen_action(seen).1, false); }
                 }
             }
@@ -1398,7 +1410,7 @@ impl Shell {
             }
             Cmd::Tag => { if let Some(l) = live { let p = self.pointer; self.tag_menu_ids(cx, l, expand, p); } }
             Cmd::Phish => self.ask_phishing(cx, ids, expand),
-            Cmd::Source if self.reader.guard.is_open(reader_id) && self.close_reader_source(cx) => {}
+            Cmd::Source if open.as_deref() == Some(reader_id) && self.close_reader_source(cx) => {}
             Cmd::Source => self.reader_source(cx, reader_id),
             Cmd::ForwardAttachment => self.forward_attachment(cx, reader_id),
             Cmd::Files(index) => self.reader_files(cx, reader_id, index),
@@ -1432,7 +1444,7 @@ impl Shell {
     }
 
     pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
-        if ids.is_empty() { return; }
+        if ids.is_empty() || (!expand && !self.reader_shown()) { return; }
         if let Some(error) = self.shared_action_error(&ids, "move", self.open.as_deref().unwrap_or(mail::CONV)) {
             self.status = error.into();
             return cx.request_redraw_all();
@@ -1473,6 +1485,7 @@ impl Shell {
     fn picker_after_folders(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
         let (Ok(c), Some(key), Session::Live { client, .. }) = (self.write_client(&ids), crate::unified::row_source_key(&ids[0]), &self.session) else { return };
         let session = client.clone();
+        let reader = self.command_reader_id().map(String::from);
         self.status = "Reading that account's folders\u{2026}".into();
         cx.request_redraw_all();
         std::thread::spawn(move || {
@@ -1480,7 +1493,11 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&session) { return; }
                 match res {
-                    Ok(list) => { crate::unified::remember_boxes(&key, list); sh.status.clear(); sh.open_picker_for(cx, ids, expand); }
+                    Ok(list) => {
+                        crate::unified::remember_boxes(&key, list);
+                        sh.status.clear();
+                        if expand || reader.as_deref() == sh.command_reader_id() { sh.open_picker_for(cx, ids, expand); }
+                    }
                     Err(e) => { sh.status = format!("Could not read that account's folders: {e}"); cx.request_redraw_all(); }
                 }
             });

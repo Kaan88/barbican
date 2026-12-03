@@ -547,8 +547,8 @@ impl Shell {
         if self.list_only() { self.m.reader_min } else { self.m.list_min + self.m.reader_min }
     }
 
-    fn assistant_fits(&self, cx: &Cx<'_, Msg>) -> bool {
-        self.base_frame(cx).content.w >= self.assistant_other_min() + layout::ASSISTANT_MIN
+    fn assistant_room(&self, cx: &Cx<'_, Msg>) -> f32 {
+        self.base_frame(cx).content.w - self.assistant_other_min()
     }
 
     fn frame(&self, cx: &Cx<'_, Msg>) -> Frame {
@@ -559,7 +559,7 @@ impl Shell {
             f.reader = f.content;
             f.list_grip = Rect::default();
         }
-        if self.ai_visible() && self.assistant_fits(cx) {
+        if self.ai_visible() && self.assistant_room(cx) >= layout::ASSISTANT_MIN {
             let width = self.ai.preferred_width(self.saved.assistant_width);
             let other = self.assistant_other_min();
             let (mail, grip, panel) = layout::assistant_frame(f.content, width, other);
@@ -599,6 +599,15 @@ impl Shell {
     fn reader_shown(&self) -> bool {
         self.has_folders() && self.view == RailItem::Mail && (!self.list_only() || self.reading)
             && self.composer.is_none() && !(self.searching.is_some() && self.list_flags().0)
+    }
+
+    /// The retained reader can keep the assistant's context while the list owns mail commands.
+    fn command_reader_id(&self) -> Option<&str> {
+        self.reader.guard.current().filter(|_| self.reader_shown())
+    }
+
+    fn mail_commands_use_list(&self) -> bool {
+        self.list_shown() && !self.reader_shown()
     }
 
     /// The live session's client, when `c` is still it (a worker's answer for a session that
@@ -673,7 +682,7 @@ impl Shell {
         if !self.list_only() { self.reading = false; }
         if self.view == RailItem::Mail {
             if self.list_only() && !was_single && self.composer.is_none() {
-                self.menu = None;
+                self.dismiss_reader_overlays();
                 // The WebView parks with the hidden pane. Keep the opened message and the
                 // assistant's context until the user actually navigates.
             } else if !self.list_only() && was_single && !was_reading && self.composer.is_none() {
@@ -1467,6 +1476,20 @@ impl Shell {
         self.selection_changed_for(cx, OpenMode::Activate);
     }
 
+    fn selected_draft_preview(&self) -> Option<&str> {
+        if !self.rx.layout_preview || self.list_only() || self.mlist.checking() { return None; }
+        let id = self.mlist.single()?.id.as_str();
+        (self.reader.guard.is_open(id) && self.message_is_draft(id)).then_some(id)
+    }
+
+    /// A row click can activate a draft that resize opened as a preview.
+    fn activate_list_selection(&mut self, cx: &mut Cx<'_, Msg>) {
+        match self.selected_draft_preview().map(String::from) {
+            Some(id) => self.open_message(cx, &id),
+            None => self.selection_changed(cx),
+        }
+    }
+
     fn selection_changed_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
         if self.list_only() { return; }
         // check mode (an avatar, x, Space): one checked row does not open; the reader keeps the
@@ -1515,6 +1538,7 @@ impl Shell {
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
         let me = self.me();
         let seq = self.reader.opening(id, listed.as_ref(), &me);
+        self.rx.layout_preview = mode == OpenMode::LayoutPreview;
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
         let plan = if may_mark_read { rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true) } else { MarkRead::Never };
@@ -1634,7 +1658,8 @@ impl Shell {
 
     /// The message after (`older`) or before the open one in the list, opened.
     fn step_message(&mut self, cx: &mut Cx<'_, Msg>, older: bool) {
-        let at = self.reader.guard.current().and_then(|id| self.mlist.index_of(id)).or(self.mlist.sel.cursor());
+        if !self.reader_shown() { return; }
+        let at = self.command_reader_id().and_then(|id| self.mlist.index_of(id)).or(self.mlist.sel.cursor());
         let to = match at {
             Some(i) if older => i + 1,
             Some(i) => match i.checked_sub(1) { Some(j) => j, None => return },
@@ -1662,7 +1687,8 @@ impl Shell {
 
     /// Back from a message shown in the list's place.
     fn back_to_list(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.reader_can_go_back() { return; }
+        if !self.reader_can_go_back() || self.non_reader_modal() { return; }
+        self.dismiss_reader_overlays();
         self.reading = false;
         self.close_reader(cx);
         if let Some(r) = self.mlist.sel.cursor() { self.mlist.reveal(r); }
@@ -1670,11 +1696,23 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    fn dismiss_reader_overlays(&mut self) {
+        self.menu = None;
+        if self.rx.picker.as_ref().is_some_and(|p| !p.expand) && self.fm.moving_folder.is_none() {
+            self.rx.picker = None;
+            self.rx.hover_pick = None;
+        }
+        self.rx.draft = None;
+        self.rx.code = None;
+        self.risky_close();
+    }
+
     fn reader_can_go_back(&self) -> bool {
         full_reader_back(self.view, self.reading, self.composer.is_some())
     }
 
     fn tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
+        if !self.reader_shown() { return; }
         match t {
             Tool::Back => self.back_to_list(cx),
             Tool::Newer => self.step_message(cx, false),
@@ -2016,7 +2054,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
+            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -2377,7 +2415,9 @@ impl Shell {
                     self.move_layout_focus(if self.reader_can_go_back() { Fid::Reader } else { Fid::List });
                 } else { self.clear_search(cx); }
             }
-            KeyName::Escape if self.reader_can_go_back() => self.back_to_list(cx),
+            KeyName::Escape if self.reader_can_go_back() => {
+                if !k.repeat { self.back_to_list(cx); }
+            }
             // Escape leaves check mode / a selection of several (the selection bar's Clear)
             KeyName::Escape if matches!(focused, Some(Fid::List | Fid::ListHead(_))) && self.mlist.checks() => self.leave_checks(cx),
             KeyName::Escape if !self.status.is_empty() => self.status.clear(),
@@ -2527,13 +2567,14 @@ impl Shell {
     fn restore_open_row(&mut self) {
         let back = self.checks_return.take();
         if !self.mlist.sel.is_empty() { return; }
-        let Some(r) = self.reader.guard.current().or(back.as_deref()).and_then(|id| self.mlist.index_of(id)) else { return };
+        let Some(r) = self.command_reader_id().or(back.as_deref().filter(|_| self.reader_shown())).and_then(|id| self.mlist.index_of(id)) else { return };
         self.mlist.sel.select_only(r);
     }
 
     /// A page (a native child) took the keyboard (`into`), or gave it back: a click into a page
     /// makes the reader the focused part and takes the conversation's ring away.
     pub(super) fn child_focus(&mut self, cx: &mut Cx<'_, Msg>, into: bool) {
+        let into = into && self.reader_shown();
         self.rx.web_focus = into;
         if into { self.focus.focus(Fid::Reader); self.reader.kb_focus = false; }
         cx.request_redraw_all();
@@ -2542,6 +2583,7 @@ impl Shell {
     /// Keys in the reader: Ctrl+C copies the selected text, Ctrl+A selects it all, the
     /// arrows and pages scroll, Backspace goes back when the message took the list's place.
     fn reader_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
+        if !self.reader_shown() { return; }
         if mods.ctrl && matches!(name, KeyName::Char('c' | 'C' | 'a' | 'A')) {
             if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.selection_text().key(name, mods) { mail::copy_to_clipboard(&t); }
             return;
@@ -2651,6 +2693,11 @@ impl Shell {
 
     /// The search field's first refusal of an event; true when it took it.
     /// A dialog is up: the window's own (Move picker, draft, risky attachment) or the composer's.
+    fn non_reader_modal(&self) -> bool {
+        self.fm.ask.is_some() || self.fm.moving_folder.is_some() || self.ov.modal() || self.admin_modal()
+            || self.rx.picker.as_ref().is_some_and(|p| p.expand)
+    }
+
     fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() }
 
     /// The composer's send warnings dialog is up: it takes every key and press first
@@ -3871,7 +3918,11 @@ impl App for Shell {
             if self.focus.is_focused(Fid::PageTools) && self.tips.restore_tool.is_none() {
                 self.tips.restore_tool = self.page_tool().map(|t| t.0);
             }
-            self.resize_layout(cx);
+            // ScaleFactorChanged may still see the old physical client pixels. Coalesce it
+            // with the native resize before feeding the new logical width into hysteresis.
+            if !layout::defer_dpi_resize(&mut self.timers, matches!(event, Event::Scale(_)), cx.now()) {
+                self.resize_layout(cx);
+            }
             self.timers.arm(Timer::SaveLayout, cx.now());
         }
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
@@ -3886,17 +3937,13 @@ impl App for Shell {
         self.tip_event(cx, &event);
         let escape = matches!(event, Event::Key(ref k) if k.name == Some(KeyName::Escape));
         if let Event::Key(k) = &event {
-            if escape && k.repeat && self.view == RailItem::Mail { return; }
             if escape && self.menu.is_some() {
                 if !self.menu_filter_event(cx, &event) { self.menu_key(cx, k); }
                 self.after(cx);
                 return;
             }
-            if self.reader_can_go_back() && reader_back_chord(k) && !self.modal_open() {
-                if !k.repeat {
-                    self.menu = None;
-                    self.back_to_list(cx);
-                }
+            if self.reader_can_go_back() && reader_back_chord(k) && !self.non_reader_modal() {
+                if !k.repeat { self.back_to_list(cx); }
                 self.after(cx);
                 return;
             }
@@ -4078,7 +4125,7 @@ impl App for Shell {
                             } else if clicks == 2 && self.list_only() && self.mlist.single().is_some() {
                                 self.open_full(cx);
                             } else {
-                                self.selection_changed(cx);
+                                self.activate_list_selection(cx);
                             }
                         }
                     }
@@ -4268,6 +4315,7 @@ impl App for Shell {
         if self.text_timer(cx, name) { return self.after(cx); }
         match self.timers.fired(name, cx.now()) {
             Some(Timer::Push) => self.push_fired(cx),
+            Some(Timer::DpiLayout) => self.resize_layout(cx),
             Some(Timer::SaveLayout) => self.save_layout(cx),
             Some(Timer::Prefetch) => self.prefetch_hovered(),
             // the preview's wait or its grace ran out; a grace may hand over to another event's wait
@@ -4581,6 +4629,74 @@ mod light_page_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hidden_reader_is_context_but_the_list_owns_mail_commands() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.pane_off = false;
+        sh.responsive = layout::Responsive::at(1280.0);
+        sh.mlist.replace(vec![
+            mail::Mail { id: "open".into(), ..Default::default() },
+            mail::Mail { id: "highlighted".into(), ..Default::default() },
+        ]);
+        sh.reader.guard.begin("open");
+        sh.mlist.select_id("highlighted");
+        assert!(!sh.mail_commands_use_list());
+        assert_eq!(sh.targets(false), ["open"]);
+
+        sh.responsive = sh.responsive.resized(700.0);
+        assert!(sh.mail_commands_use_list());
+        assert_eq!(sh.targets(sh.mail_commands_use_list()), ["highlighted"]);
+        assert!(sh.targets(false).is_empty());
+        assert_eq!(sh.reader.guard.current(), Some("open"));
+        sh.view = RailItem::Files;
+        assert!(!sh.mail_commands_use_list());
+        assert!(sh.targets(false).is_empty());
+    }
+
+    #[test]
+    fn explicit_row_activation_can_promote_the_current_draft_preview() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.pane_off = false;
+        sh.mlist.replace(vec![mail::Mail { id: "draft".into(), ..Default::default() }]);
+        sh.mlist.select_id("draft");
+        sh.reader.guard.begin("draft");
+        sh.rx.msg = Some(Arc::new(json!({
+            "id": "draft", "keywords": {"$draft": true},
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "Editable draft text."}},
+        })));
+        assert_eq!(sh.selected_draft_preview(), None);
+        sh.rx.layout_preview = true;
+        assert_eq!(sh.selected_draft_preview(), Some("draft"));
+        sh.reader.guard.begin("different");
+        assert_eq!(sh.selected_draft_preview(), None);
+    }
+
+    #[test]
+    fn move_picker_owned_by_the_reader_is_dismissed_on_back() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.reading = true;
+        sh.rx.picker = Some(crate::ui::actions::Picker::new(&[], "", vec!["open".into()]));
+        assert!(sh.modal_open());
+        assert!(!sh.non_reader_modal());
+        assert!(sh.reader_can_go_back());
+        sh.dismiss_reader_overlays();
+        assert!(sh.rx.picker.is_none());
+
+        let mut picker = crate::ui::actions::Picker::new(&[], "", vec!["highlighted".into()]);
+        picker.expand = true;
+        sh.rx.picker = Some(picker);
+        assert!(sh.non_reader_modal());
+        sh.dismiss_reader_overlays();
+        assert!(sh.rx.picker.is_some());
+    }
+
     #[test]
     fn reader_back_shortcut_ignores_composer_and_other_views() {
         use super::*;

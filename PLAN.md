@@ -2402,3 +2402,10 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Escape closes the active popup first and respects the focused search field, assistant and composer. Alt+Left and Back return from the full-width reader. A composer that replaces the reader keeps its own Escape close and draft-save behavior, and Alt+Left leaves the composer in place.
 - Reader toolbar stops share reader shortcuts and leave the tab order when scrolled out of view. More refreshes the displayed read action and invokes the explicitly chosen mark. Report phishing keeps its selection menu when enabled. Files selection menus close when their pinned selection changes and validate the same file IDs at dispatch.
 - The full Windows suite passed 2,214 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 32 mockshot probes and the focused review interactions passed in the background Windows demo in light and dark at 100% scaling. Captured the compact first frame restored at 520 × 560. Review images are in `../review/img/v33-smallwin/round2/`.
+
+### Small-window regression recheck
+
+- Mail shortcuts, menus and palette commands follow the visible list selection when the reader is hidden. The retained reader remains available as context for the assistant.
+- The layout coalesces Windows scale and resize events before evaluating widths. The assistant preserves the search field's IME and reappears when it has 16 logical pixels beyond its minimum.
+- Clicking the highlighted draft after widening opens the composer. Holding Escape closes nested menus one level at a time. Alt+Left dismisses the reader's Move picker and returns to the list.
+- Windows verification passed 2,220 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 32 mockshot probes and the focused interactions passed in light and dark, with the demo windows in the background. The scale-event sequence and IME ownership were tested in the suite. Review images are in `../review/img/v33-smallwin/round3/`.
