@@ -1845,6 +1845,32 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
   Full test results were 1,977 main tests and one integration test passed. The release build had
   zero warnings and all 50 probes passed across eight light and dark Files mockshots.
 
+## v31-pin2: toolkit Q1–Q8 (2026-12-03)
+
+- Pin Cargo.toml and Cargo.lock from 0ac7189 to f43818dfb6c31b84beef3e31d90246824a0c1ca3.
+- Q1: task due dates use a 15-minute time list. The 24-hour time cell is 76 px, and the 12-hour cell is 96 px. The 12-hour row uses more space after the Due label so the date keeps its width. The stored time stays in 24-hour form.
+- Q2: the toolkit places the left rail and folded-strip shortcuts to the right of their controls, including edge handling.
+- Q3/Q8: shared FieldInput instances opt into Undo and Redo menu rows. Settings text rows and the palette enable their toolkit history. The Move filter uses a TextField and FieldInput, and the Tag flyout and message-menu Tag submenu use toolkit filters with undo. The Move confirmation and folder outline remain in the picker. The search edit menu sits above search suggestions.
+- Q4: the composer and notes use the toolkit's 1.15em, text-bottom caret. The composer's suggestion uses the caret's x coordinate and the toolkit line box's y coordinate. The composer caret comparison crops are pixel-identical in both themes.
+- Q5: contact property cards and Recent mail use PropGrid for links, icons, notes and copy buttons. Recent mail uses mdmail's existing envelope icon.
+- Q6: the 11 event editor, task editor, import and subscription dropdown types use toolkit drawing and host input. Calendar and task-list choices show toolkit colour dots. The calendar and tag context menus keep their existing dot rows.
+- Q7: Copy to account opens a folder level in the same cascade. The lazy request is tied to that cascade, so a late result can fill a closed level and cannot fill a replacement menu. Context menus slide to fit, reader More aligns right, and cascade children inherit high contrast.
+- Q9: sign-in keeps its existing undo configuration. The toolkit omits Undo/Redo in secret fields and forgets prior history when a field becomes secret.
+- Toolkit asks: add an envelope glyph as glyph::MAIL, and support an unselected Dropdown or activation of its current option for reminder and custom-repeat action lists.
+- Verification: full cargo test passed (1,970 unit tests and the version-resource test, 11 ignored). Release build had zero warnings. Privacy check passed. Mockshot passed 105 mail, 22 calendar, 20 settings and 8 contacts screens in light and dark. Background automation also selected 12:45 with the keyboard, changed an event's calendar, filtered tags and undid the query, and chose a folder in the three-level Copy cascade. No foreground activation was observed. No live server test was run.
+- Review images: ../review/img/v31-pin2/.
+
+### v31-pin2 review fixes and merge of origin/main 99ee6ba
+
+- All 11 calendar dropdown types use one input guard. A closed field accepts only an open gesture, and a held open or commit key cannot choose again. Closing the list retires its focus, including an unchanged choice or Escape. Enter after a pick reaches Save, Done, Import or Subscribe. The selected dropdown takes focus from the text fields.
+- The custom repeat dialog covers the underlying editor with both its card and backdrop. Only its three dropdowns take input while it is open.
+- Settings keeps history on the same row mapping and starts a fresh Form on a new tab. Undo history is also cleared if the current tab reuses a position for a different setting. The merged rule editor still resets its focus when its form changes.
+- A right press outside Move dismisses it. Tag digits enter the query, matching the text input in Bulwark 1.21.2's components/email/tag-picker.tsx. The Tag mockup and row-pitch probe reflect the removed number hints.
+- PropGrid still places the contact row parts and paints values and links. The contact style uses small muted labels and notes, 14 px lead icons, and 12 px copy glyphs. Review pairs are in ../review/img/v31-pin2/round2/.
+- The merge keeps the toolkit pin at f43818d and combines the merged composer text size with the toolkit caret-line position. Files name fields inherit the shared edit menu. The toolkit could expose separate PropGrid label/note typography and lead/button icon style.
+- Merged verification: 1,993 unit tests and the version-resource test passed, including every_one_line_field_has_undo (16 ignored). The release build produced zero warnings. All 167 mockshot screens passed across mail, calendar, Settings, Contacts and Files. Four mail density probes first needed their expected label updated from Message list density to Density, as shipped by the merged Settings changes. The four passed on rerun, with their image probes unchanged.
+- Background demo checks covered the task repeat guard, reminder safety, default Enter in custom repeat, event edit, import and subscription, undo after a numeric Tag query, a right press outside Move, and Undo from a Files name field's menu. The background checks recorded no foreground activation. The live Stalwart tests were outside this run.
+
 ## v32-push — shared mail, live updates and notification history
 
 - G-061, S-showSharedMailAccounts and S-compactSharedMailboxes. Settings > Appearance controls the Shared section. Compact accounts use their Inbox as the heading and omit empty special folders. A share without an Inbox keeps its account heading. Toolbar position already works and sidebarAccountSwitcher is represented by sidebarAccountHead. Bulwark references: components/layout/sidebar.tsx:2118–2166 and lib/compact-shared-mailbox.ts:18–29.
@@ -1869,3 +1895,11 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - Shared delete uses xacct's destroy and trash-read mapping. The decision is captured when the action is confirmed. Destroy requires a server confirmation for each ID, and trash-and-read updates the mailbox and read flag together.
 - Loopback Alice/Bob verified a read-only share with zero Email/set requests and a real same-ID collision with the personal message unchanged. The live checks covered switching during a notice pull, signing out with an undismissed notice, pushes during Calendar editing and edge resizing, contact editing and Files rename, hiding and revoking the open share, forced push disconnects, delete preferences, and the shared All Mail filter. Two shared accounts were used in the demo to check reordering and hiding in both themes. The two logins have only one other shared mail account each.
 - A live CalendarEventNotification was saved and toasted before server acknowledgement. Dismiss then removed just the local entry, and the calendar grant survived. Three forced stream reconnects generated zero JMAP calls during backoff. The final server object and ACL snapshots matched for both accounts, and a scan found no remaining round-three fixtures. Checks passed with 2,023 tests, 23 ignored, a warning-free release build and 24 probes across ten light and dark mockshots.
+
+### v32-push, round 4
+
+- The bell keeps up to 500 server notices per login alongside the 50 ordinary history entries. The initial pull reports older arrivals in one summary. Summaries, capped entries, Do not disturb and hidden draft notices leave the underlying server records alone. A detailed toast or an explicit read or dismissal can acknowledge an individual record. Clear stays local. A queued toast checks which of its entries are still in the bell before displaying.
+- Destroy counts an explicit `notFound` as already gone. Draft discard and Empty Trash use the same checked destroy path.
+- Every reconnect refreshes mail folders, shared mailboxes, notices and identities. Loaded Calendar, Contacts and Files check recorded JMAP states first. Their fallback full reads are limited to one per view per 15 minutes on reconnect. StateChange pushes continue to refresh affected views.
+- The active login stays preferred for shared rows. The row key currently also scopes cached mailbox rights and routes the write and its Undo. Substituting an alternate login in that key would change the sidebar and unified row identities. An independent, permission-checked credential route with matching Undo scope is outside this merge.
+- Merged main at `64a2952` and toolkit `f43818d`. Shared action gating stays in the message, More, card and Tag menus. The toolkit Tag filter, lazy Copy to account, and Settings row construction stay in place. Removed the obsolete signatures button handler.

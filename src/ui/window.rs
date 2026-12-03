@@ -215,6 +215,7 @@ pub struct Shell {
     saved: layout::Saved,
     search: FramedField,
     search_input: FieldInput,
+    menu_filter_input: FieldInput,
     /// The search's dropdown and Filters panel (`searching`).
     sx: SearchUi,
     over_clear: bool,
@@ -426,6 +427,7 @@ impl Shell {
             saved,
             search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search mail"),
             search_input: crate::ui::textin::input("mdmail.field.search"),
+            menu_filter_input: crate::ui::textin::input("mdmail.field.menu-filter"),
             sx: SearchUi::new(),
             over_clear: false,
             ime: None,
@@ -1618,7 +1620,7 @@ impl Shell {
         }
         if r.folders { self.reload_folders_from(false); }
         let shared_changed = types.contains("SharedMailbox") || types.contains("ShareNotification");
-        if shared_changed { self.shared_refresh(types.contains("ShareNotification")); }
+        if shared_changed { self.shared_refresh(reconnect || types.contains("ShareNotification")); }
         if r.new_mail {
             if let Session::Live { client, .. } = &self.session { app::check_new_mail(client.clone()); }
             self.refresh_other_counts();
@@ -1888,9 +1890,30 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    fn menu_filter_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(menu) = self.menu.as_mut() else { return false };
+        let level = menu.deepest_mut();
+        let rect = level.filter_rect();
+        let focused = level.filter_focused();
+        let Some(field) = level.filter_field_mut() else { return false };
+        let route = match event {
+            Event::Key(k) => is_shift_f10(k) && !k.repeat,
+            Event::Wheel { .. } => false,
+            _ => true,
+        };
+        if !route && !self.menu_filter_input.menu_open() { return false; }
+        let out = field.on_event(cx, &mut self.menu_filter_input, rect, focused, event);
+        if matches!(out, FieldOutcome::Edited | FieldOutcome::Focus) { level.hover = None; }
+        if out.taken() && matches!(event, Event::PointerMove { .. }) {
+            cx.set_cursor(if self.menu_filter_input.menu_open() { Cursor::Default } else { Cursor::Text });
+        }
+        out.taken()
+    }
+
     /// A pointer event while the window's menu is open. True: it was the menu's, and nothing
     /// under it sees it.
     fn menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.menu_filter_event(cx, event) { return true; }
         let owned = self.popups().owns(event);
         let Some(m) = self.menu.as_mut() else { return false };
         match *event {
@@ -2039,10 +2062,6 @@ impl Shell {
     }
 
     fn menu_chose(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
-        // the folders of an account open where the menu (or the accounts beside it) was
-        if matches!(&a, Pick::Do(reading::Cmd::CopyAccount | reading::Cmd::CopyFolders(_))) {
-            self.rx.copy_anchor = self.menu.as_ref().map(|m| { let r = m.deepest().rect(); (r.x, r.y) }).unwrap_or(self.pointer);
-        }
         self.menu = None;
         // one of the message's actions from the body's menu: that menu is done (`window/body_ctx.rs`)
         self.body_other_pick(&a);
@@ -2096,16 +2115,10 @@ impl Shell {
     fn menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) {
         let Some(name) = k.name.clone() else { return };
         // a held key chooses nothing twice: Enter, Space (a tick row that keeps the menu open
-        // would flip on every repeat), a digit (its tag) or an access letter
+        // would flip on every repeat) or an access letter
         if held_menu_key(&name, k.repeat) { return; }
-        // the tag flyout's number hints: 1 to 9 toggle that tag (the innermost open level)
-        if let KeyName::Char(c) = &name {
-            if let Some(d) = c.to_digit(10).filter(|d| (1..=9).contains(d)) {
-                if self.tag_toggle_at(cx, d as usize - 1) { return; }
-            }
-        }
         let Some(m) = self.menu.as_mut() else { return };
-        match m.key(&name) {
+        match m.key_typed(&name, k.mods, k.text.as_deref(), k.repeat) {
             winmenu::KeyOut::Chose(a, true) => self.menu_keep(cx, a),
             winmenu::KeyOut::Chose(a, false) => self.menu_chose(cx, a),
             winmenu::KeyOut::Close => self.menu = None,
@@ -2497,6 +2510,7 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.load_copy_children(cx);
         // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)
         self.body_after(cx);
         // a view left: its text boxes' drags, menus and timers end
@@ -2506,6 +2520,7 @@ impl Shell {
         if !self.reader_shown() { crate::avatars::clear_surface(crate::avatars::Surface::Reader); }
         // a context menu's target lasts as long as its menu (and the flyouts it opens)
         if self.menu.is_none() {
+            self.menu_filter_input.cancel();
             if self.mlist.ctx_row().is_some() { self.mlist.set_ctx(None); cx.request_redraw_all(); }
             if let Some(c) = self.contacts.page.as_mut() { if c.set_ctx(None) { cx.request_redraw_all(); } }
         }
@@ -3908,6 +3923,16 @@ impl App for Shell {
             }
             return self.after(cx);
         }
+        if name == self.menu_filter_input.timer() {
+            if let Some(level) = self.menu.as_mut().map(winmenu::WinMenu::deepest_mut) {
+                let r = level.filter_rect();
+                if let Some(field) = level.filter_field_mut() {
+                    field.on_timer(cx, &mut self.menu_filter_input, r, name);
+                }
+            }
+            return self.after(cx);
+        }
+        if self.picker_timer(cx, name) { return self.after(cx); }
         if self.panel_timer(cx, name) { return self.after(cx); }
         if self.folder_ui_timer(cx, name) { return self.after(cx); }
         if let Some(r) = self.frame(cx).search {
@@ -4080,10 +4105,12 @@ impl App for Shell {
         if let Some(m) = self.menu.as_mut() {
             // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
             // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
-            m.draw(p, &pal, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast());
+            let area = Rect::new(0.0, 0.0, w, h);
+            m.draw(p, &pal, area, Self::menu_look(), cx.high_contrast());
+            self.menu_filter_input.draw_menu(p, &pal, area);
         }
-        self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
+        self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_text_menus(p, w, h);
         self.settings_motion_end(cx, p);
@@ -4132,8 +4159,7 @@ fn menu_key_as_shift_f10(event: Event) -> Event {
     }
 }
 
-/// A held key repeating in an open menu that must choose nothing: Enter, Space, a digit (a tag
-/// toggle) or any letter (an access key). The arrows and Escape repeat as they always did.
+/// A held Enter, Space or access key cannot choose a second action in an open menu.
 fn held_menu_key(name: &KeyName, repeat: bool) -> bool {
     repeat && matches!(name, KeyName::Enter | KeyName::Space | KeyName::Char(_))
 }

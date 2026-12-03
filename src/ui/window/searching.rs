@@ -326,7 +326,7 @@ impl Shell {
     /// Whether the dropdown should be showing: the search has the keyboard, in the mail view.
     pub(super) fn pop_wanted(&self, cx: &Cx<'_, Msg>) -> bool {
         self.has_folders() && !self.signed_out() && self.view == RailItem::Mail && self.sx.panel.is_none() && !self.sx.closed
-            && self.frame(cx).search.is_some() && self.focus.is_focused(Fid::Search) && (cx.focused() || self.background)
+            && !self.search_input.menu_open() && self.frame(cx).search.is_some() && self.focus.is_focused(Fid::Search) && (cx.focused() || self.background)
     }
 
     /// After every event: a search that just got the keyboard shows its dropdown again.

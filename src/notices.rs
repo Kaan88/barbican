@@ -647,7 +647,7 @@ fn enqueue(items: impl IntoIterator<Item = QItem>) {
 
 pub fn next(ready: bool) -> Next {
     let owner = crate::livesync::current_key();
-    let visible: HashSet<_> = center(|c| c.visible_to(owner.as_deref()).filter_map(|e| server_notice(&e.id))
+    let visible: HashSet<_> = center(|c| c.visible_to(owner.as_deref()).filter(|e| !e.read).filter_map(|e| server_notice(&e.id))
         .filter_map(|(_, _, ty, _, id)| Some((NoticeKind::from_type(&ty)?, id))).collect(), false);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = queue.get_or_insert_with(Queue::default);

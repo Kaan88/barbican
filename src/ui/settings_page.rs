@@ -295,6 +295,7 @@ pub struct Page {
     pub tabs: Vec<SettingTab>,
     pub tab: usize,
     pub form: Form,
+    form_tab: Option<usize>,
     /// The page's rows, by the form's id.
     pub rows: Vec<SettingRow>,
     /// The keystore may be read and written (a live session outside the automation).
@@ -343,7 +344,7 @@ impl Page {
     pub fn new(store: bool, account: settings::Account) -> Page {
         let s = Settings::load();
         let tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![] };
         p.find.set_escape_clears(true);
@@ -423,17 +424,11 @@ impl Page {
         let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
         let editor_changed = (is_editor(&self.rows) || is_editor(&rows))
             && !self.rows.iter().map(|r| (&r.key, &r.kind)).eq(rows.iter().map(|r| (&r.key, &r.kind)));
-        self.rows = rows;
         // A section heading has no activatable slot. Reset the form's retained numeric focus
         // and land at the heading, so the next Tab starts in this editor and Enter is inert.
         if editor_changed { self.reset_form(); }
-        let rows: Vec<Row> = self.rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
         self.title = s.title(&id);
-        if self.form.rows().is_empty() {
-            self.form = Form::new("", rows).inline(COLUMN_W).style(form_style(None));
-        } else {
-            self.form.set_rows(rows);
-        }
+        self.set_form_rows(rows);
         self.decorate();
         if editor_changed {
             let sections = self.rows.iter().filter(|r| matches!(r.kind.as_str(), "section" | "empty"));
@@ -445,6 +440,29 @@ impl Page {
 
     pub fn reset_form(&mut self) {
         self.form = Form::new("", vec![]);
+        self.form_tab = None;
+    }
+
+    fn set_form_rows(&mut self, rows: Vec<SettingRow>) {
+        let same_page = self.form_tab == Some(self.tab);
+        // The toolkit remembers text history by row id. Our ids are positions in this page,
+        // so a server refresh can also move a different setting into an existing id.
+        let ids_changed = self.rows.iter().zip(&rows).any(|(old, new)| {
+            old.key != new.key || old.kind != new.kind
+                || (old.key.is_empty() && old.label != new.label)
+        });
+        let controls = rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
+        if !same_page || self.form.rows().is_empty() {
+            self.form = Form::new("", controls).inline(COLUMN_W).style(form_style(None));
+            self.form.set_high_contrast(self.hc);
+            self.form.set_undo(true);
+        } else {
+            if ids_changed { self.form.set_undo(false); }
+            self.form.set_rows(controls);
+            if ids_changed { self.form.set_undo(true); }
+        }
+        self.form_tab = Some(self.tab);
+        self.rows = rows;
     }
 
     /// Page `id`'s rows: each part with what the server has for it, or a note without a server;
@@ -646,7 +664,7 @@ impl Page {
                 let Some(r) = self.rows.get(id as usize) else { return Act::None };
                 match r.kind.as_str() {
                     "textarea" => {
-                        let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
+                        let mut area = crate::ui::caret::style(TextArea::with_text(&r.text)).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
                         area.set_caret(r.text.len());
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
@@ -834,17 +852,17 @@ impl Page {
 
     /// The edit menu of the text row at `x`, `y` (or the one with the keyboard for `None`): Cut,
     /// Copy, Paste and Select all, the row taking the keyboard. None off a text row.
-    pub fn edit_menu(&mut self, at: Option<(f32, f32)>) -> Option<Vec<mdshared_ui::menu::Item<mdshared_ui::textfield::ContextAction>>> {
+    pub fn edit_menu(&mut self, at: Option<(f32, f32)>) -> Option<Vec<mdshared_ui::menu::Item<mdshared_ui::textarea::MenuAction>>> {
         if self.lines.is_some() { return None; }
-        let items = self.form.context_menu(at)?;
+        let items = self.form.edit_menu(at)?;
         self.kb = at.is_none();
         Some(items)
     }
 
     /// A chosen item of [`edit_menu`](Self::edit_menu), applied to the row with the keyboard as
     /// typing would be.
-    pub fn edit_action(&mut self, action: mdshared_ui::textfield::ContextAction) -> Act {
-        let o = self.form.apply_context_action(action);
+    pub fn edit_action(&mut self, action: mdshared_ui::textarea::MenuAction) -> Act {
+        let o = self.form.apply_edit_action(action);
         self.outcome(o)
     }
 
@@ -986,7 +1004,7 @@ impl Page {
         l.rect = Rect::new(frame.x + 10.0, frame.y + 6.0, (frame.w - 14.0).max(1.0), (frame.h - 8.0).max(1.0));
         let colors = AreaColors::from_palette(pal);
         let area = Area::new(l.rect, Face::Ui, text, p.scale);
-        super::caret::draw_area(p, &mut l.area, area, &colors, caret_on, super::caret::on(caret_on, frame));
+        l.area.draw(p, area, &colors, caret_on, super::caret::on(caret_on, frame));
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
         let save = if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" }
@@ -1219,7 +1237,7 @@ mod tests {
 
     #[test]
     fn a_text_row_takes_the_pointer_where_it_lands_and_has_an_edit_menu() {
-        use mdshared_ui::textfield::ContextAction;
+        use mdshared_ui::textarea::MenuAction;
         let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
         assert!(p.open_id("privacy"));
@@ -1247,11 +1265,40 @@ mod tests {
             p.release_with(at, y, Some((t0 + std::time::Duration::from_millis(80 * k + 10), &mut gfx, 1.0)));
         }
         let items = p.edit_menu(Some((at, y))).expect("the edit menu of a text row");
-        assert_eq!(items.len(), 4);
-        let _ = p.edit_action(ContextAction::Cut);
+        assert!(items.iter().any(|item| item.id == MenuAction::Undo && item.enabled));
+        assert!(items.iter().any(|item| item.id == MenuAction::Redo && !item.enabled));
+        let _ = p.edit_action(MenuAction::Cut);
         assert_eq!(p.pending.as_ref().map(|t| t.text.as_str()), Some(" desk example"));
+        let _ = p.edit_menu(Some((at, y))).expect("reopen the menu after Cut");
+        let _ = p.edit_action(MenuAction::Undo);
+        assert_eq!(p.pending.as_ref().map(|t| t.text.as_str()), Some("abuse desk example"));
         // no menu off the text boxes
         assert!(p.edit_menu(Some((row.x + 4.0, y))).is_none());
+    }
+
+    #[test]
+    fn matching_text_and_form_id_cannot_move_undo_to_a_different_setting() {
+        let acc = settings::Account::default();
+        let mut page = Page::new(false, acc);
+        let row = |key: &str, text: &str| SettingRow {
+            key: key.into(), kind: "text".into(), label: "Address".into(), text: text.into(), ..Default::default()
+        };
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        for tab_change in [true, false] {
+            page.set_form_rows(vec![row("first", "")]);
+            assert!(page.form.focus_row(0));
+            page.key(&KeyName::Char('x'), Mods::default(), Some("x"));
+            let before = page.edit_menu(None).expect("a text field's menu");
+            assert!(before.iter().any(|item| item.id == mdshared_ui::textarea::MenuAction::Undo && item.enabled));
+            page.pending = None;
+            if tab_change { page.tab += 1; }
+            page.set_form_rows(vec![row("second", "x")]);
+            assert!(page.form.focus_row(0));
+            let after = page.edit_menu(None).expect("the new text field's menu");
+            assert!(after.iter().any(|item| item.id == mdshared_ui::textarea::MenuAction::Undo && !item.enabled));
+            page.key(&KeyName::Char('z'), ctrl, None);
+            assert!(page.pending.is_none());
+        }
     }
 
     #[test]

@@ -90,7 +90,7 @@ impl Editor {
         let name = [form.given.as_str(), form.surname.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let has_photo = card.is_some_and(|c| c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo")));
         let mut e = Editor {
-            orig: card.cloned(), fields, notes: TextArea::with_text(&form.notes).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.contact-notes"),
+            orig: card.cloned(), fields, notes: crate::ui::caret::style(TextArea::with_text(&form.notes)).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.contact-notes"),
             form, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
             book: crate::contacts::default_book(), books, groups, error: None, scroll: 0.0, area: Rect::default(), content_h: 0.0,
             initials: String::new(), name_for_tile: name,
@@ -416,7 +416,7 @@ impl Editor {
         self.notes_rect = Rect::new(nr.x + 8.0, nr.y + 4.0, nr.w - 12.0, nr.h - 8.0);
         let colors = AreaColors::from_palette(&pal);
         let a = Area::new(self.notes_rect, Face::Ui, text, p.scale);
-        crate::ui::caret::draw_area(p, &mut self.notes, a, &colors, on, crate::ui::caret::on(on, nr));
+        self.notes.draw(p, a, &colors, on, crate::ui::caret::on(on, nr));
         y = nr.bottom() + 14.0;
         // the address book and the groups
         let mut bx = x;

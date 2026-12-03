@@ -207,7 +207,7 @@ impl Shell {
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
         Some(items.into_iter().enumerate().map(|(i, it)| {
-            let kids = if i == copy_row { copies.iter().cloned().map(MarkedNode::new).collect() } else { vec![] };
+            let kids = if i == copy_row { copies.clone() } else { vec![] };
             MarkedNode::submenu(it, kids)
         }).collect())
     }

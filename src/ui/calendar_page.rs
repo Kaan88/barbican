@@ -1338,6 +1338,21 @@ impl Page {
         }
     }
 
+    pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>, keyed: bool, event: &mdshared_ui::host::Event) -> Option<Act> {
+        if self.ask.is_some() || self.ctx.is_some() { return None; }
+        if let Some(dialog) = self.dlg.as_mut() {
+            return dialog.dropdown_event(cx, keyed, event).then_some(Act::Redraw);
+        }
+        if let Some(editor) = self.editor.as_mut() {
+            return editor.dropdown_event(cx, keyed, event).then_some(Act::Redraw);
+        }
+        if self.view == View::Tasks {
+            let action = self.task_panel.as_mut()?.dropdown_event(cx, keyed, event)?;
+            return Some(self.panel_act(action));
+        }
+        None
+    }
+
     /// The wheel or a touchpad: `dy` down, `dx` forward (later dates), px. The lists and the
     /// hours scroll; with Free scrolling on (Bulwark calendarFreeScroll, calendar-app.tsx:525) the
     /// month moves a week at a time, a sideways scroll moves the Day and Week views a day at a

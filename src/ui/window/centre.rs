@@ -4,7 +4,7 @@
 //! System), with an unread mark per entry, "Mark all read", "Clear all", a Do not disturb switch and
 //! the way to the notification settings.
 //!
-//! The list is `notices::Center` (kept on this computer, the last 50): new mail, reminders and
+//! The list is `notices::Center` (kept on this computer): new mail, reminders and
 //! the server's warnings and errors put entries there (`app::record_new_mail`,
 //! `deliver_reminders`, `notices::record`). The bell's dot is "any entry unread".
 
