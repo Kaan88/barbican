@@ -298,7 +298,16 @@ fn metadata_ok(m: &Value) -> bool {
 }
 
 fn strip_requires(s: &str) -> String {
-    s.lines().filter(|l| !l.trim_start().starts_with("require ")).collect::<Vec<_>>().join("\n").trim().to_string()
+    let mut out = String::new();
+    let mut offset = 0;
+    for block in scan_top_level(s) {
+        let end = offset + block.raw.len();
+        let keep = if block.kind == "require" { end - block.statement.len() } else { end };
+        out.push_str(&s[offset..keep]);
+        offset = end;
+    }
+    out.push_str(&s[offset..]);
+    out.trim().to_string()
 }
 
 fn esc(v: &str) -> String {
@@ -418,9 +427,8 @@ pub fn unsupported_actions(rule: &Value, ext: &[String]) -> Vec<String> {
 /// Sieve extensions a period needs (Bulwark period.ts PERIOD_REQUIRES).
 pub const PERIOD_REQUIRES: [&str; 2] = ["date", "relational"];
 
-/// A period boundary as Bulwark accepts it (period.ts isPeriodBoundary: ISO 8601 with its zone),
-/// returned as the RFC 5260 "date" and "time" parts in UTC.
-pub fn period_boundary(v: &str) -> Option<(String, String)> {
+/// A period boundary as Bulwark accepts it (period.ts isPeriodBoundary: ISO 8601 with its zone).
+pub fn period_instant(v: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let b = v.as_bytes();
     let dig = |r: std::ops::Range<usize>| r.into_iter().all(|i| b.get(i).is_some_and(u8::is_ascii_digit));
     if !(dig(0..4) && b.get(4) == Some(&b'-') && dig(5..7) && b.get(7) == Some(&b'-') && dig(8..10) && b.get(10) == Some(&b'T')
@@ -442,7 +450,12 @@ pub fn period_boundary(v: &str) -> Option<(String, String)> {
         && z[3] == b':' && z[4..6].iter().all(u8::is_ascii_digit));
     if !zone_ok { return None; }
     let full = if has_secs { v.to_string() } else { format!("{}:00{zone}", &v[..16]) };
-    let t = chrono::DateTime::parse_from_rfc3339(&full).ok()?.with_timezone(&chrono::Utc);
+    Some(chrono::DateTime::parse_from_rfc3339(&full).ok()?.with_timezone(&chrono::Utc))
+}
+
+/// The RFC 5260 "date" and "time" parts in UTC.
+pub fn period_boundary(v: &str) -> Option<(String, String)> {
+    let t = period_instant(v)?;
     let iso = t.format("%Y-%m-%dT%H:%M:%S").to_string();
     // The four-digit year of Sieve's "date" part.
     if iso.len() != 19 || !iso.as_bytes()[..4].iter().all(u8::is_ascii_digit) { return None; }
@@ -514,6 +527,10 @@ pub fn with_rules(meta: &Value, rules: &[Value]) -> Value {
 /// forwarding, rules (spam guard, active periods), then the external rules verbatim.
 /// `server_ext` is the server's sieveExtensions (spam guard, `:mailboxid`).
 pub fn generate_meta(meta: &Value, external: &str, server_ext: &[String]) -> String {
+    generate_meta_with_vacation(meta, external, server_ext, crate::vacation::VACATION_SCRIPT_NAME)
+}
+
+pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[String], vacation_script: &str) -> String {
     let has_ext = |e: &str| server_ext.iter().any(|x| x == e);
     let guard_ok = has_ext("spamtestplus") && has_ext("relational");
     let use_mbid = has_ext("mailboxid");
@@ -573,8 +590,8 @@ pub fn generate_meta(meta: &Value, external: &str, server_ext: &[String]) -> Str
         if !p.is_empty() { req.extend(PERIOD_REQUIRES); }
         if guard_ok { req.extend(SPAM_GUARD_REQUIRES); }
     }
-    let ext_req: Vec<String> = external.lines().filter_map(|l| l.trim().strip_prefix("require "))
-        .flat_map(|x| x.trim_end_matches(';').trim().trim_matches(['[', ']']).split(',').map(|s| s.trim().trim_matches('"').to_string()).collect::<Vec<_>>()).collect();
+    let ext_req = scan_top_level(external).into_iter().filter(|b| b.kind == "require")
+        .flat_map(|b| require_tokens(&b.statement));
     let mut all_req: Vec<String> = req.iter().map(|s| s.to_string()).chain(ext_req).filter(|s| !s.is_empty()).collect();
     all_req.sort();
     all_req.dedup();
@@ -584,7 +601,7 @@ pub fn generate_meta(meta: &Value, external: &str, server_ext: &[String]) -> Str
     if include_vac {
         lines.push(String::new());
         lines.push("# Vacation auto-reply".into());
-        let inc = r#"include :personal :optional "vacation";"#;
+        let inc = format!(r#"include :personal :optional "{vacation_script}";"#);
         match &audience {
             Some(a) => {
                 let doms = a["domains"].as_array().map(|d| d.iter().map(|x| format!("\"{}\"", esc(x.as_str().unwrap_or("")))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
@@ -592,7 +609,7 @@ pub fn generate_meta(meta: &Value, external: &str, server_ext: &[String]) -> Str
                 lines.push(format!("    {inc}"));
                 lines.push("}".into());
             }
-            None => lines.push(inc.into()),
+            None => lines.push(inc),
         }
     }
     if let Some(v) = vacation {

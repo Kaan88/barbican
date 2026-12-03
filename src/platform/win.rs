@@ -135,7 +135,7 @@ fn read_dword(key: &str, value: &str) -> Option<u32> {
     r.is_ok().then_some(data)
 }
 
-fn read_string(key: &str, value: Option<&str>) -> Option<String> {
+pub(crate) fn read_string(key: &str, value: Option<&str>) -> Option<String> {
     let k = wide(key);
     let v = value.map(wide);
     let vp = v.as_ref().map(|v| PCWSTR(v.as_ptr())).unwrap_or(PCWSTR::null());
@@ -202,7 +202,7 @@ fn delete_value(key: &str, name: &str) -> Result<(), String> {
 }
 
 /// Write (Some) or remove (None) the string value `name` of HKCU\`key`.
-fn set_string_in(key: &str, name: &str, command: Option<&str>) -> Result<(), String> {
+pub(crate) fn set_string_in(key: &str, name: &str, command: Option<&str>) -> Result<(), String> {
     let (k, n) = (wide(key), wide(name));
     unsafe {
         match command {
@@ -217,6 +217,13 @@ fn set_string_in(key: &str, name: &str, command: Option<&str>) -> Result<(), Str
             }
         }
     }
+}
+
+pub(crate) fn delete_registry_tree(key: &str) -> Result<(), String> {
+    let key = wide(key);
+    let result = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())) };
+    if result.is_ok() || result == ERROR_FILE_NOT_FOUND { Ok(()) }
+    else { Err(result.to_hresult().message().to_string()) }
 }
 
 /// Whether the installer registered APP_ID (read-only). Toasts under an unregistered id are

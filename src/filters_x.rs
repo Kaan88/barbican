@@ -471,7 +471,7 @@ pub fn value_kind(c: &Cond) -> &'static str {
 
 /// An RFC 3339 instant as the local day ("YYYY-MM-DD") the period fields show; "" when unset.
 pub fn local_day(v: &Value) -> String {
-    v.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()).unwrap_or_default()
+    v.as_str().and_then(crate::sieve::period_instant).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()).unwrap_or_default()
 }
 
 /// The editor's rows for a rule (Null for a new one): a folder known only by name is found by

@@ -1292,6 +1292,15 @@ impl Client {
         if data.len() > self.max_upload() {
             return Err(format!("The file is larger than the server allows ({} MB).", self.max_upload() / 1_000_000));
         }
+        // The fake server can inspect the UTF-8 script sent for validation and activation.
+        #[cfg(test)]
+        if let Some(f) = &self.fake {
+            let len = data.len();
+            let text = String::from_utf8(data).map_err(e)?;
+            let r = f(&json!([["blob/upload", {"accountId": account, "type": mime, "text": text}, "u"]]))?;
+            let blob = r.first().and_then(|x| x[1]["blobId"].as_str()).ok_or("Upload failed")?;
+            return Ok((blob.to_string(), len));
+        }
         let t = self.url_template("uploadUrl").ok_or("The server has no upload URL.")?;
         let url = t.replace("{accountId}", &pct(account));
         let len = data.len();

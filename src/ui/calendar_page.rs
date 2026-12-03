@@ -2236,7 +2236,7 @@ impl Page {
                     for _ in 0..(1 + i % 2) {
                         let row = Rect::new(body.x + 8.0, y, w - 16.0, 52.0);
                         lbar(p, row.x + 12.0, row.y + 16.0, 70.0, 9.0);
-            if let Some(c) = c { p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 12.0, 10.0, 10.0), 5.0, c); }
+                        if let Some(c) = c { p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 12.0, 10.0, 10.0), 5.0, c); }
                         lbar(p, row.x + 150.0, row.y + 16.0, (row.w - 190.0) * [0.6, 0.45, 0.75][i % 3], 11.0);
                         lbar(p, row.x + 150.0, row.y + 36.0, (row.w - 190.0) * 0.3, 9.0);
                         y += 54.0;

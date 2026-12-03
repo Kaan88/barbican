@@ -227,14 +227,16 @@ pub fn plan(p: &crate::sieve::Parsed, candidate: &Value) -> Result<Result<(Vec<V
 
 /// Read the active script, apply the rule and save it back (as the rule editor does).
 pub fn save(c: &crate::jmap::Client, candidate: &Value) -> Result<String, String> {
-    let script = crate::server_settings::read_filter_script(c)?;
-    let p = crate::sieve::parse(&script.text);
-    let (rules, msg) = match plan(&p, candidate)? {
-        Err(covered) => return Ok(covered),
-        Ok(x) => x,
-    };
-    script.save_rules(c, &p, &rules)?;
-    Ok(msg)
+    crate::vacation::serialized(c, || {
+        let script = crate::server_settings::read_filter_script(c)?;
+        let p = crate::sieve::parse(&script.text);
+        let (rules, msg) = match plan(&p, candidate)? {
+            Err(covered) => return Ok(covered),
+            Ok(x) => x,
+        };
+        script.save_rules(c, &p, &rules)?;
+        Ok(msg)
+    })
 }
 
 #[cfg(test)]

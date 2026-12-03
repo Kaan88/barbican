@@ -862,6 +862,9 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
             })
         }
         "pk.add" => {
+            if st.pk_key.to_ascii_uppercase().contains("PRIVATE KEY") {
+                return refuse(st, "This text contains a private key. Paste only your public key.");
+            }
             if st.pk_desc.trim().is_empty() || st.pk_key.trim().is_empty() { return refuse(st, "Give the key a name and paste the public key."); }
             if !confirmed { arm(st); return noop(); }
             let (d, key) = (st.pk_desc.trim().to_string(), st.pk_key.trim().to_string());

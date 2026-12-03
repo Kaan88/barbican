@@ -124,6 +124,8 @@ pub struct Lines {
     pub label: String,
     pub desc: String,
     pub area: TextArea,
+    /// The server script this buffer was opened from, even if the page has reloaded since.
+    pub script_before: Option<String>,
     pub saving: Option<std::sync::Arc<()>>,
     /// Where the text (inside its frame) and the buttons were drawn.
     pub rect: Rect,
@@ -417,7 +419,14 @@ impl Page {
         let s = Settings::load();
         let id = self.tab_id().to_string();
         let rows = self.rows_of(&s, &id, &self.config());
-        self.rows = filter_rows(rows, &self.query, &self.title_of(&id));
+        let rows = filter_rows(rows, &self.query, &self.title_of(&id));
+        let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
+        let editor_changed = (is_editor(&self.rows) || is_editor(&rows))
+            && !self.rows.iter().map(|r| (&r.key, &r.kind)).eq(rows.iter().map(|r| (&r.key, &r.kind)));
+        self.rows = rows;
+        // A section heading has no activatable slot. Reset the form's retained numeric focus
+        // and land at the heading, so the next Tab starts in this editor and Enter is inert.
+        if editor_changed { self.reset_form(); }
         let rows: Vec<Row> = self.rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
         self.title = s.title(&id);
         if self.form.rows().is_empty() {
@@ -426,6 +435,12 @@ impl Page {
             self.form.set_rows(rows);
         }
         self.decorate();
+        if editor_changed {
+            let sections = self.rows.iter().filter(|r| matches!(r.kind.as_str(), "section" | "empty"));
+            if let Some(index) = sections.enumerate().find(|(_, r)| r.key == "server.rule.heading" || (!is_editor(&self.rows) && r.label == "Rules")).map(|(i, _)| i) {
+                self.form.jump_to_category(index);
+            }
+        }
     }
 
     pub fn reset_form(&mut self) {
@@ -568,13 +583,12 @@ impl Page {
             FormValue::Number(n) => json!(n),
             FormValue::Text(t) => json!(t),
         };
-        let server = r.kind == "rule" || r.key.starts_with("server.");
-        if server && self.waits_for_key(&r.key) {
+        let key = if r.kind == "rule" { format!("server.rule.toggle:{}", r.key) } else { r.key.clone() };
+        if key.starts_with("server.") && self.waits_for_key(&key) {
             self.load();
             return Act::Say(SERVER_WAIT.into());
         }
-        if r.kind == "rule" { return Act::Server(format!("server.rule.toggle:{}", r.key), json_of(&v)); }
-        if r.key.starts_with("server.") { return Act::Server(r.key.clone(), json_of(&v)); }
+        if key.starts_with("server.") { return Act::Server(key, json_of(&v)); }
         if r.key == "subAddressDelimiter" {
             if let FormValue::Text(t) = &v {
                 if !t.trim().is_empty() && !crate::identities::valid_delimiter(t.trim()) {
@@ -633,7 +647,7 @@ impl Page {
                     "textarea" => {
                         let mut area = TextArea::with_text(&r.text).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
                         area.set_caret(r.text.len());
-                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
+                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
                     }
                     "button" => Act::Button(r.key.clone()),
@@ -876,8 +890,10 @@ impl Page {
         self.row_rect_of(id)
     }
 
-    pub fn focused_button(&self) -> bool {
-        self.form.focus_id().and_then(|id| self.rows.get(id as usize)).is_some_and(|r| r.kind == "button")
+    pub fn repeats_activation(&self) -> bool {
+        self.lines.is_some() || self.dropdown_open() || self.form.focus_id().and_then(|id| self.rows.get(id as usize)).is_some_and(|r| {
+            matches!(r.kind.as_str(), "button" | "toggle" | "select" | "rule" | "identity" | "textarea")
+        })
     }
 
     /// The overflow menu of address row `i` (where its button was drawn).
@@ -967,7 +983,8 @@ impl Page {
         super::caret::draw_area(p, &mut l.area, area, &colors, caret_on, super::caret::on(caret_on, frame));
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
-        let save = if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" } else { "Save" };
+        let save = if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" }
+            else if l.key.starts_with("server.vacation.") { "Apply to draft" } else { "Save" };
         let sw = button::width(p, save, button::Kind::Primary);
         l.save = Rect::new(x + w - sw, by, sw, button::HEIGHT);
         let cw = button::width(p, "Cancel", button::Kind::Secondary);
@@ -1282,7 +1299,7 @@ mod tests {
         let unavailable: Vec<_> = demo.iter().filter(|r| r.kind == "value").map(|r| (r.label.as_str(), r.text.as_str())).collect();
         assert_eq!(unavailable, [("API keys", "Needs a server"), ("Encryption at rest", "Needs a server")]);
         // drawn as read-only values (Form row marks): no control, so no keyboard stop and no press
-        let mut q = Page::new(false, settings::Account { email: String::new(), server: String::new(), auth: String::new() });
+        let mut q = Page::new(false, settings::Account::default());
         assert!(q.open_id("privacy"));
         let values: Vec<u32> = q.form.rows().iter().filter_map(|r| match r { Row::Text { id, .. } if id & VALUE_ID != 0 => Some(*id), _ => None }).collect();
         assert!(!values.is_empty(), "the offline rows are values");

@@ -103,10 +103,9 @@ impl Shell {
             return;
         }
         if key == "server.sieve.text" {
-            let Some(save) = self.settings_page.as_ref().and_then(|p| p.lines.as_ref()).and_then(|l| l.saving.clone()) else { return };
+            let Some((save, before)) = self.settings_page.as_ref().and_then(|p| p.lines.as_ref()).and_then(|l| Some((l.saving.clone()?, l.script_before.clone()?))) else { return };
             let text = value.as_str().unwrap_or_default().to_string();
             let saved = text.clone();
-            let before = self.settings_page.as_ref().and_then(|p| p.rows.iter().find(|r| r.key == key)).map(|r| r.text.clone()).unwrap_or_default();
             self.settings_server_job(Box::new(move |c, _| {
                 crate::server_settings::save_raw_script(c, &text, &before)
             }), Some((saved, save)));
@@ -125,6 +124,15 @@ impl Shell {
         let Some(tab) = self.settings_page.as_ref().map(|p| p.tab_id().to_string()) else { return };
         if tab == self.settings_server_tab { return; }
         self.settings_server_tab = tab.clone();
+        if tab == "general" && self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
+            std::thread::spawn(|| {
+                crate::protocol_links::refresh_calendar_status();
+                post::hop(|sh, cx| {
+                    if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "general") { p.load(); }
+                    cx.request_redraw_all();
+                });
+            });
+        }
         let Session::Live { client, .. } = &self.session else { return };
         let parts = sp::server_parts(&tab);
         if parts.is_empty() { return; }
@@ -293,10 +301,14 @@ impl Shell {
         self.status = "Every setting is back to its default.".into();
     }
 
-    pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64) {
+    pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, rule_state: Option<String>) {
         let cache = self.settings_page.as_ref().and_then(|p| p.srv.as_ref());
         if let Some(cache) = cache.filter(|c| self.view == RailItem::Settings && c.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch) {
-            if let Some(job) = crate::server_settings::confirmed_delete(key, cache) {
+            let job = match rule_state {
+                Some(state) => crate::server_settings::confirmed_rule_delete(key, cache, state),
+                None => crate::server_settings::confirmed_delete(key, cache),
+            };
+            if let Some(job) = job {
                 self.settings_server_job(job, None);
                 return;
             }
@@ -308,6 +320,10 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            "server.rule.reload" => {
+                self.settings_server_tab.clear();
+                self.settings_server_load();
+            }
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
                 let Some(page) = self.settings_page.as_mut() else { return };
                 if page.waits_for_key(k) { self.status = sp::SERVER_WAIT.into(); return; }
@@ -316,7 +332,6 @@ impl Shell {
                 if k == "server.rule.new" || k.starts_with("server.rule.edit:") {
                     page.find.field_mut().set_text("");
                     page.search("");
-                    page.reset_form();
                 }
                 page.load();
                 if let Some(job) = job { self.settings_server_job(job, None); }
@@ -385,11 +400,28 @@ impl Shell {
             // Contacts > Import / Export: the vCard file flows of the Contacts view
             "contacts.import" => { self.open_contacts(); self.contacts_import_pick(); }
             "contacts.export" => { self.open_contacts(); self.contacts_export(cx, None); }
-            "mailapp.calendar" => {
+            "mailapp.calendar.defaults" => {
                 if self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
-                    self.status = crate::protocol_links::register_calendar().unwrap_or_else(|e| e);
+                    crate::protocol_links::open_calendar_defaults();
+                }
+            }
+            "mailapp.calendar" | "mailapp.calendar.remove" => {
+                if self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
+                    let remove = key.ends_with(".remove");
+                    self.status = if remove { "Removing registration…" } else { "Registering calendar links…" }.into();
+                    std::thread::spawn(move || {
+                        static REGISTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                        let _guard = REGISTER.lock().unwrap_or_else(|e| e.into_inner());
+                        let result = if remove { crate::protocol_links::unregister_calendar() }
+                            else { crate::protocol_links::register_calendar() };
+                        post::hop(move |sh, cx| {
+                            sh.status = result.unwrap_or_else(|e| e);
+                            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "general") { p.load(); }
+                            cx.request_redraw_all();
+                        });
+                    });
                 } else {
-                    self.status = "Choose this on your usual profile to open Windows Default apps.".into();
+                    self.status = "Calendar link registration is unavailable in this session.".into();
                 }
             }
             // Composing > Default mail app
@@ -416,11 +448,11 @@ impl Shell {
                 // Demo snapshots can show the confirmation even though there is no live write.
                 let prompt = self.settings_page.as_ref().filter(|_| !waiting || matches!(self.session, Session::Demo { .. })).and_then(|p| p.srv.as_ref()).and_then(|cache| {
                     let (title, body) = crate::server_settings::delete_prompt(k, cache)?;
-                    let epoch = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
-                    Some((title, body, epoch))
+                    let st = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    Some((title, body, st.sec.epoch, crate::server_settings::rule_delete_state(k, &st)))
                 });
-                if let Some((title, body, epoch)) = prompt {
-                    self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(), title, body, epoch });
+                if let Some((title, body, epoch, rule_state)) = prompt {
+                    self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(), title, body, epoch, rule_state });
                 } else if waiting {
                     self.status = sp::SERVER_WAIT.into();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
@@ -581,7 +613,7 @@ impl Shell {
                 // F6 and the window's own shortcuts are not the page's
                 if matches!(name, KeyName::F(_)) { return false; }
                 if name == KeyName::Escape && !self.status.is_empty() { self.status.clear(); cx.request_redraw_all(); return true; }
-                if k.repeat && matches!(name, KeyName::Enter | KeyName::Space) && page.focused_button() { return true; }
+                if k.repeat && matches!(name, KeyName::Enter | KeyName::Space) && page.repeats_activation() { return true; }
                 page.key(&name, k.mods, k.text.as_deref())
             }
             Event::Text(ref t) if self.focus.focused() == Some(Fid::Settings) => {
@@ -689,8 +721,8 @@ impl Shell {
                 let idx = n.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == n));
                 let Some(r) = idx.and_then(|i| page.rows.get(i)).cloned() else { return "error no such row".into() };
                 let value = match (r.kind.as_str(), v) {
-                    ("toggle", "on") => mdshared_ui::settings::Value::Bool(true),
-                    ("toggle", "off") => mdshared_ui::settings::Value::Bool(false),
+                    ("toggle" | "rule", "on") => mdshared_ui::settings::Value::Bool(true),
+                    ("toggle" | "rule", "off") => mdshared_ui::settings::Value::Bool(false),
                     ("select", i) => match i.parse() { Ok(i) => mdshared_ui::settings::Value::Choice(i), Err(_) => return "error a choice index".into() },
                     ("text" | "password", t) => mdshared_ui::settings::Value::Text(t.to_string()),
                     _ => return "error not a settable row".into(),

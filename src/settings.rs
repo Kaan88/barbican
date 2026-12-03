@@ -582,7 +582,7 @@ pub const PAGES: [PageDef; 15] = [
     PageDef { id: "privacy", label: "Privacy & security", group: "top", parts: &[all("security"), all("privacy"), all("spam")], aliases: &["security", "spam"] },
     PageDef { id: "reading", label: "Reading", group: "mail", parts: &[all("message_list"), all("reading")], aliases: &["message_list"] },
     PageDef { id: "composing", label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[] },
-    PageDef { id: "rules", label: "Rules & out of office", group: "mail", parts: &[all("filters"), all("vacation")], aliases: &["vacation", "filters"] },
+    PageDef { id: "rules", label: "Rules & out of office", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &["vacation", "filters"] },
     PageDef { id: "folders", label: "Folders", group: "mail", parts: &[all("organize"), all("recover")], aliases: &["organize", "recover"] },
     PageDef { id: "calendar", label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"] },
     PageDef { id: "contacts", label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"] },
@@ -1161,7 +1161,18 @@ impl Settings {
                 let open = self.str("protocolOpenMode", "active-session");
                 let selected = usize::from(open == "new-tab") as i32;
                 out.push(select("protocolOpenMode", "How links open", "Choose what happens when mdmail opens an email or calendar link.", &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), selected));
-                out.push(text("button", "mailapp.calendar", "Open calendar links in mdmail", "Set mdmail as the app for webcal links and iCalendar files.", "Set as default"));
+                use crate::protocol_links::CalendarStatus;
+                match crate::protocol_links::calendar_status() {
+                    CalendarStatus::Unknown => out.push(text("button", "mailapp.calendar", "Open calendar links in mdmail", "Register a handler for webcal links and iCalendar files.", "Register")),
+                    CalendarStatus::Unregistered => out.push(text("button", "mailapp.calendar", "Open calendar links in mdmail", "Unregistered on this device.", "Register")),
+                    CalendarStatus::Registered => {
+                        out.push(text("value", "", "Open calendar links in mdmail", "Choose mdmail Calendar in your default apps.", "Registered"));
+                        if cfg!(windows) {
+                            out.push(text("button", "mailapp.calendar.defaults", "Calendar default apps", "", "Open Windows settings"));
+                        }
+                        out.push(text("button", "mailapp.calendar.remove", "Remove calendar link registration", "", "Remove"));
+                    }
+                }
                 if crate::mailto::is_default() {
                     out.push(text("value", "", "mailto: links", "", "Open in mdmail"));
                 } else {

@@ -21,8 +21,8 @@ pub const MESSAGE_TEMPLATES: [&str; 3] = ["Brief absence", "Returning on a date"
 /// Built-in starting points for the standard VacationResponse fields.
 pub fn message_template(index: usize, destination: &Value) -> Option<(&'static str, String)> {
     let end = destination["toDate"].as_str().and_then(moment_instant)
-        .map(|d| d.with_timezone(&user_tz()).format("%A, %e %B").to_string());
-    let returning = end.map_or_else(|| "I’ll reply when I return.".into(), |day| format!("I’ll reply when I return on {day}."));
+        .map(|d| d.with_timezone(&user_tz()).format("%A, %-d %B").to_string());
+    let returning = end.map_or_else(|| "I don’t have a confirmed return date. I’ll get back to you once I’m available.".into(), |day| format!("I’ll reply when I return on {day}."));
     let body = match index {
         0 => "I’m out of the office and will reply when I return.".into(),
         1 => format!("I’m out of the office. {returning}"),
@@ -34,6 +34,22 @@ pub fn message_template(index: usize, destination: &Value) -> Option<(&'static s
 
 /// The name of the script Stalwart manages for VacationResponse (Bulwark VACATION_SCRIPT_NAME).
 pub const VACATION_SCRIPT_NAME: &str = "vacation";
+pub const MANAGED_SCRIPT_NAME: &str = "managed";
+
+/// Newer Stalwart uses the reserved document 0 (encoded as `a`) for its managed rules.
+pub fn is_vacation_script(script: &Value) -> bool {
+    script["name"] == VACATION_SCRIPT_NAME || (script["name"] == MANAGED_SCRIPT_NAME && script["id"] == "a")
+}
+
+pub fn active_vacation_script(scripts: &[Value]) -> Option<&str> {
+    scripts.iter().find(|s| is_vacation_script(s) && s["isActive"] == true)?.get("name")?.as_str()
+}
+
+pub fn vacation_include(scripts: &[Value], target_text: Option<&str>) -> &'static str {
+    if active_vacation_script(scripts) == Some(MANAGED_SCRIPT_NAME)
+        || target_text.is_some_and(|text| text.lines().any(|line| line.trim() == r#"include :personal :optional "managed";"#))
+    { MANAGED_SCRIPT_NAME } else { VACATION_SCRIPT_NAME }
+}
 /// Stalwart refuses a subject of 512 bytes or more and a body of 2048 or more (vacation-settings.tsx).
 pub const SUBJECT_MAX: usize = 511;
 pub const BODY_MAX: usize = 2047;
@@ -119,7 +135,7 @@ pub struct Filters {
 
 /// The script Bulwark writes: the active one that is not the vacation script, else the first.
 pub fn target_script(scripts: &[Value]) -> Option<&Value> {
-    let filters = || scripts.iter().filter(|s| s["name"] != VACATION_SCRIPT_NAME);
+    let filters = || scripts.iter().filter(|s| !is_vacation_script(s));
     filters().find(|s| s["isActive"] == true).or_else(|| filters().next())
 }
 
@@ -139,7 +155,8 @@ pub fn read_filters(scripts: &[Value], target_text: Option<&str>, ext: &[String]
     let meta = parsed.as_ref().filter(|p| !p.locked).map(|p| &p.metadata);
     let forward = meta.and_then(|m| m.get("vacationForward")).filter(|f| sieve::valid_forward(f)).cloned();
     let audience = meta.and_then(|m| m.get("vacationAudience")).filter(|a| sieve::valid_audience(a)).cloned();
-    let vacation_script = scripts.iter().find(|s| s["name"] == VACATION_SCRIPT_NAME);
+    let include_name = vacation_include(scripts, target_text);
+    let vacation_script = scripts.iter().find(|s| is_vacation_script(s) && s["name"] == include_name);
     let filters_active = target.is_some_and(|t| t["isActive"] == true);
     let vacation_active = vacation_script.is_some_and(|s| s["isActive"] == true);
     Filters {
@@ -201,7 +218,7 @@ pub fn plan_sync(req: &SyncRequest, scripts: &[Value], target_text: Option<&str>
     let forwarding = next_forward.as_ref().is_some_and(|f| f["enabled"] == true);
     let target_active = target.is_some_and(|t| t["isActive"] == true);
     if req.enabled {
-        let vacation_active = scripts.iter().any(|s| s["name"] == VACATION_SCRIPT_NAME && s["isActive"] == true);
+        let vacation_active = active_vacation_script(scripts).is_some();
         let took_over = vacation_active && !target_active;
         let needs_filters = has_rules || forwarding || next_audience.is_some();
         if !changed && !(took_over && needs_filters) { return Ok(Plan::Nothing); }
@@ -215,7 +232,7 @@ pub fn plan_sync(req: &SyncRequest, scripts: &[Value], target_text: Option<&str>
     match &next_forward { Some(f) => m["vacationForward"] = f.clone(), None => { m.as_object_mut().map(|o| o.remove("vacationForward")); } }
     match &next_audience { Some(a) => m["vacationAudience"] = a.clone(), None => { m.as_object_mut().map(|o| o.remove("vacationAudience")); } }
     let external = readable.map(|p| p.external.clone()).unwrap_or_default();
-    let content = sieve::generate_meta(&m, &external, ext);
+    let content = sieve::generate_meta_with_vacation(&m, &external, ext, vacation_include(scripts, target_text));
     Ok(Plan::Write { target: target.and_then(|t| t["id"].as_str().map(String::from)), content, activate: req.enabled || forwarding || target_active })
 }
 

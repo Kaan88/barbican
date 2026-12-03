@@ -22,6 +22,7 @@ pub struct Editor {
     folders: Vec<(String, String)>,
     tags: Vec<crate::tags::TagDef>,
     extensions: Vec<String>,
+    pub(crate) state: String,
     pending: bool,
     message: String,
     scan: Option<(fx::Steps, String)>,
@@ -42,13 +43,25 @@ impl Editor {
             until: fx::local_day(&base["activeUntil"]),
             base, conditions, actions, folders, tags,
             extensions: k.sieve_ext.clone(),
+            state: k.filter_state.clone(),
             pending: false, message: String::new(), scan: None, token: Arc::new(()),
         }
     }
 
-    fn id(&self) -> Option<&str> { self.base["id"].as_str() }
+    pub(crate) fn id(&self) -> Option<&str> { self.base["id"].as_str() }
 
     fn build(&self) -> Result<Value, String> {
+        let (old_conditions, old_actions) = fx::editor_rows(&self.base, &self.folders);
+        if self.id().is_some() && self.conditions == old_conditions && self.actions == old_actions
+            && self.enabled == (self.base["enabled"] != false) && self.any == (self.base["matchType"] == "any")
+            && self.stop == (self.base["stopProcessing"] == true) && self.spam == (self.base["includeSpam"] == true)
+            && self.from == fx::local_day(&self.base["activeFrom"]) && self.until == fx::local_day(&self.base["activeUntil"])
+        {
+            let mut rule = self.base.clone();
+            let name = self.name.trim();
+            rule["name"] = json!(if name.is_empty() { "Rule" } else { name });
+            return Ok(rule);
+        }
         let mut rule = fx::build_rule(&self.base, self.id(), &self.name, self.any, &self.conditions,
             &self.actions, &self.folders, self.stop, self.spam, &self.from, &self.until)?;
         rule["enabled"] = json!(self.enabled);
@@ -59,6 +72,13 @@ impl Editor {
         let saved = rule["conditions"].as_array_mut().expect("built conditions");
         for (value, condition) in saved.iter_mut().zip(&self.conditions) {
             if let Some((_, raw)) = original.clone().find(|(old, _)| *old == condition) {
+                *value = raw.clone();
+            }
+        }
+        let original = old_actions.iter().zip(self.base["actions"].as_array().into_iter().flatten());
+        let saved = rule["actions"].as_array_mut().expect("built actions");
+        for (value, action) in saved.iter_mut().zip(&self.actions) {
+            if let Some((_, raw)) = original.clone().find(|(old, _)| *old == action) {
                 *value = raw.clone();
             }
         }
@@ -96,7 +116,8 @@ mod tests {
 
     #[test]
     fn the_editor_uses_the_advertised_actions_and_builds_every_entered_row() {
-        let mut k = Cache { filters_loaded: true, ..Cache::default() };
+        let mut k = Cache::default();
+        k.filters_loaded = true;
         assert!(press(&mut k, "new", vec![]).is_none());
         let mut shown = Vec::new();
         rows(&k, &mut shown);
@@ -159,13 +180,13 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
         for r in &k.rules {
             let Some(id) = r["id"].as_str() else { continue };
             let summary = fx::summary(r);
-            let help = if r["enabled"] == false { format!("Off · {summary}") } else { summary };
-            out.push(button(&format!("edit:{id}"), r["name"].as_str().unwrap_or("Rule"), &help, "Edit…"));
+            out.push(row("rule", id, r["name"].as_str().unwrap_or("Rule"), &summary, "", r["enabled"] != false));
+            out.push(button(&format!("edit:{id}"), "", "", "Edit rule…"));
         }
         out.push(button("new", "New rule", "Choose which incoming messages match and what to do with them.", "New rule…"));
         return;
     };
-    out.push(row("section", "", if e.id().is_some() { "Edit rule" } else { "New rule" }, "", "", false));
+    out.push(row("section", "server.rule.heading", if e.id().is_some() { "Edit rule" } else { "New rule" }, "", "", false));
     if !e.message.is_empty() {
         out.push(row("section", "", &e.message, "", "", false));
     }
@@ -208,10 +229,14 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
     for (i, a) in e.actions.iter().enumerate() {
         out.push(row("section", "", &format!("Action {}", i + 1), "", "", false));
         let offered = fx::offered_acts(&e.extensions, &a.kind);
-        let options: Vec<_> = offered.iter().map(|&n| fx::ACTS[n].1).collect();
-        let selected = offered.iter().position(|&n| fx::ACTS[n].0 == a.kind).unwrap_or(0);
+        let mut options: Vec<_> = offered.iter().map(|&n| fx::ACTS[n].1).collect();
+        let unknown = format!("Saved action ({})", a.kind);
+        let selected = offered.iter().position(|&n| fx::ACTS[n].0 == a.kind).unwrap_or_else(|| {
+            options.push(&unknown);
+            offered.len()
+        });
         out.push(choice(&format!("action.kind:{i}"), "Action", &options, selected));
-        match fx::ACTS[offered[selected]].2 {
+        match offered.get(selected).map(|&n| fx::ACTS[n].2).unwrap_or_default() {
             "folder" => {
                 let mut options = vec!["Choose a folder"];
                 options.extend(e.folders.iter().map(|f| f.1.as_str()));
@@ -323,39 +348,43 @@ pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option
     if k.demo { e.message = "Sign in to save or run rules.".into(); return None; }
 
     let token = e.token.clone();
-    let finish = move |cache: &Shared, result: &Result<(), String>, close: bool| {
+    let finish = move |cache: &Shared, result: Result<Option<String>, String>, close: bool| {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = k.rule_editor.as_mut().filter(|e| Arc::ptr_eq(&e.token, &token)) {
             if result.is_ok() && close { k.rule_editor = None; }
             else {
                 e.pending = false;
-                if let Err(err) = result { e.message = err.clone(); }
+                match &result {
+                    Ok(Some(state)) => { e.state = state.clone(); e.message.clear(); }
+                    Err(err) => e.message = err.clone(),
+                    _ => {}
+                }
             }
         }
+        result.map(|_| ())
     };
     let base = e.base.clone();
+    let state = e.state.clone();
     let job: Job = match key {
         "save" => {
             let rule = match e.build() { Ok(r) => r, Err(err) => { e.message = err; return None; } };
             Box::new(move |c, cache| {
-                let result = server::update_rules(c, cache, &base, |rules| fx::with_rule(rules, rule, base["id"].as_str()));
-                finish(cache, &result, true);
-                result
+                let result = server::update_rules(c, cache, &state, &base, |rules| fx::with_rule(rules, rule, base["id"].as_str()));
+                finish(cache, result.map(Some), true)
             })
         }
         "up" | "down" => {
             let dir = if key == "up" { -1 } else { 1 };
             Box::new(move |c, cache| {
-                let result = server::update_rules(c, cache, &base, |rules| fx::moved(rules, base["id"].as_str().unwrap_or_default(), dir));
-                finish(cache, &result, false);
-                result
+                let result = server::update_rules(c, cache, &state, &base, |rules| fx::moved(rules, base["id"].as_str().unwrap_or_default(), dir));
+                finish(cache, result.map(Some), false)
             })
         }
         "scan" => {
             let token = e.token.clone();
             Box::new(move |c, cache| {
                 let scan = fx::scan_inbox(c, &base);
-                let result = scan.as_ref().map(|_| ()).map_err(Clone::clone);
+                let result = scan.as_ref().map(|_| None).map_err(Clone::clone);
                 if let Ok((steps, state)) = scan {
                     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(e) = k.rule_editor.as_mut().filter(|e| Arc::ptr_eq(&e.token, &token)) {
@@ -363,8 +392,7 @@ pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option
                         e.scan = Some((steps, state));
                     }
                 }
-                finish(cache, &result, false);
-                result
+                finish(cache, result, false)
             })
         }
         "apply" => {
@@ -378,9 +406,8 @@ pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option
                     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(e) = k.rule_editor.as_mut().filter(|e| Arc::ptr_eq(&e.token, &token)) { e.message = message.clone(); }
                 }
-                let result = if matches!(applied, fx::Applied::Done(_)) { Ok(()) } else { Err(message) };
-                finish(cache, &result, false);
-                result
+                let result = if matches!(applied, fx::Applied::Done(_)) { Ok(None) } else { Err(message) };
+                finish(cache, result, false)
             })
         }
         _ => return None,

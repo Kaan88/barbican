@@ -46,6 +46,8 @@ mod contacts;
 mod contacts_x;
 mod filters_x;
 mod rule_settings;
+#[cfg(test)]
+mod settings_live_tests;
 mod contact_merge;
 mod vcard;
 mod ctxmenu;

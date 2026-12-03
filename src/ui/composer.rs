@@ -682,7 +682,7 @@ impl Composer {
         self.open_override();
         self.sub_address_edit = true;
         if let Some(ov) = &mut self.over {
-            let mut field = FramedField::new().with_placeholder("Sub-address tag");
+            let mut field = FramedField::new().with_undo().with_placeholder("Sub-address tag");
             field.field_mut().set_text(&compose::sub_tag());
             ov[1].0 = field;
         }

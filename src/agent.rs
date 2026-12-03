@@ -351,7 +351,7 @@ fn exec(name: &str, a: &Value, c: &Client, ctx: &Ctx, host: &dyn Host) -> Result
             let text = String::from_utf8_lossy(&c.download(s(active, "blobId"), "script.sieve", "application/sieve")?).to_string();
             Ok(format!("Active script \"{}\":\n{text}", s(active, "name")))
         }
-        "add_filter_rule" | "remove_filter_rule" => {
+        "add_filter_rule" | "remove_filter_rule" => crate::vacation::serialized(c, || {
             let script = crate::server_settings::read_filter_script(c)?;
             let p = crate::sieve::parse(&script.text);
             if p.locked { return Err("The filter script looks edited by hand (Bulwark would not rewrite it either); change it in the script editor.".into()); }
@@ -374,7 +374,7 @@ fn exec(name: &str, a: &Value, c: &Client, ctx: &Ctx, host: &dyn Host) -> Result
             }
             script.save_rules(c, &p, &rules)?;
             Ok(if name == "add_filter_rule" { "Rule added.".into() } else { "Rule removed.".into() })
-        }
+        }),
         "change_setting" => {
             let key = s(a, "key").to_string();
             if key.is_empty() || key.starts_with("ai.") || key.starts_with("admin") { return Err("That setting can't be changed by the assistant.".into()); }

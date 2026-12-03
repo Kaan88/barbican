@@ -47,6 +47,7 @@ pub struct Cache {
     pub vac_reply_dirty: bool,
     pub vac_forward_dirty: bool,
     pub vac_template: usize,
+    vac_message: Option<Value>,
     pub vac_audience_dirty: Option<Option<Value>>,
     /// The filters script still has to follow the reply (its last write failed).
     pub vac_sync_dirty: bool,
@@ -90,6 +91,7 @@ pub struct Cache {
     pub rules: Vec<Value>,
     pub rules_locked: bool,
     pub filters_loaded: bool,
+    pub filter_state: String,
     pub rule_editor: Option<crate::rule_settings::Editor>,
     pub sieve_ext: Vec<String>,
     pub calendars: Vec<Value>,
@@ -402,15 +404,17 @@ pub(crate) fn sel(key: &str, label: &str, opts: &[&str], idx: i32) -> SettingRow
 
 /// Validate, upload and activate a Sieve script (shared by the rule editor and the raw editor).
 pub fn save_raw_script(c: &Client, text: &str, before: &str) -> Result<(), String> {
-    let script = read_filter_script(c)?;
-    if script.text != before { return Err("The script changed on the server. Reopen it to see the latest version.".into()); }
-    if standalone_vacation(&script.scripts) {
-        return Err("Turn off automatic replies before replacing the Sieve script with raw text.".into());
-    }
-    save_script_at(c, text, &script.scripts, Some(&script.state))
+    crate::vacation::serialized(c, || {
+        let script = read_filter_script(c)?;
+        if script.text != before { return Err("The script changed on the server. Reopen it to see the latest version.".into()); }
+        if standalone_vacation(&script.scripts) {
+            return Err("Turn off automatic replies before replacing the Sieve script with raw text.".into());
+        }
+        save_script_at(c, text, &script.scripts, &script.state).map(|_| ())
+    })
 }
 
-pub(crate) fn save_script_at(c: &Client, text: &str, scripts: &[Value], state: Option<&str>) -> Result<(), String> {
+fn save_script_at(c: &Client, text: &str, scripts: &[Value], state: &str) -> Result<String, String> {
     let acc = c.account_for("urn:ietf:params:jmap:sieve");
     let (blob, _) = c.upload_to(&acc, text.as_bytes().to_vec(), "application/sieve")?;
     let v = c.call(json!([["SieveScript/validate", {"accountId": acc, "blobId": blob}, "v"]]))?;
@@ -424,14 +428,14 @@ pub(crate) fn save_script_at(c: &Client, text: &str, scripts: &[Value], state: O
         Some(id) => json!({"accountId": acc, "update": { id.clone(): {"blobId": blob} }, "onSuccessActivateScript": id}),
         None => json!({"accountId": acc, "create": {"n": {"name": "mdmail", "blobId": blob}}, "onSuccessActivateScript": "#n"}),
     };
-    if let Some(state) = state { args["ifInState"] = json!(state); }
+    args["ifInState"] = json!(state);
     let r = c.call(json!([["SieveScript/set", args, "s"]]))?;
     if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
     let saved = match updating {
         Some(id) => r[0][1]["updated"].get(&id).is_some(),
         None => r[0][1]["created"]["n"]["id"].is_string(),
     };
-    if saved { Ok(()) } else {
+    if saved { r[0][1]["newState"].as_str().filter(|s| !s.is_empty()).map(String::from).ok_or_else(|| "The server saved the script but did not report its new state. Reopen the rule.".into()) } else {
         Err(format!("Not saved: {}", crate::jmap::set_error(r[0][1]["notUpdated"].as_object().and_then(|o| o.values().next())
             .or(r[0][1]["notCreated"].as_object().and_then(|o| o.values().next())).unwrap_or(&Value::Null))))
     }
@@ -498,6 +502,7 @@ pub fn set_account(cache: &Shared, key: &str) {
     k.account = key.to_string();
     k.mailboxes.clear();
     k.filters_loaded = false;
+    k.filter_state.clear();
     k.rule_editor = None;
     k.rules.clear();
     k.scripts.clear();
@@ -513,6 +518,7 @@ fn store_mailboxes(cache: &Shared, account: &str, boxes: Vec<Value>) {
 
 fn clear_vacation(k: &mut Cache) {
     k.vac_epoch += 1;
+    k.vac_message = None;
     k.vac_account.clear();
     k.vacation = None;
     k.vac_filters = None;
@@ -572,11 +578,11 @@ pub(crate) struct FilterScript {
 }
 
 fn standalone_vacation(scripts: &[Value]) -> bool {
-    scripts.iter().any(|s| s["name"] == crate::vacation::VACATION_SCRIPT_NAME && s["isActive"] == true)
+    crate::vacation::active_vacation_script(scripts).is_some()
 }
 
 impl FilterScript {
-    pub(crate) fn save_rules(&self, c: &Client, parsed: &crate::sieve::Parsed, rules: &[Value]) -> Result<(), String> {
+    pub(crate) fn save_rules(&self, c: &Client, parsed: &crate::sieve::Parsed, rules: &[Value]) -> Result<String, String> {
         let mut metadata = crate::sieve::with_rules(&parsed.metadata, rules);
         if standalone_vacation(&self.scripts) {
             if !self.extensions.iter().any(|ext| ext == "include") {
@@ -584,8 +590,9 @@ impl FilterScript {
             }
             metadata["includeVacation"] = json!(true);
         }
-        let text = crate::sieve::generate_meta(&metadata, &parsed.external, &self.extensions);
-        save_script_at(c, &text, &self.scripts, Some(&self.state))
+        let include = crate::vacation::vacation_include(&self.scripts, Some(&self.text));
+        let text = crate::sieve::generate_meta_with_vacation(&metadata, &parsed.external, &self.extensions, include);
+        save_script_at(c, &text, &self.scripts, &self.state)
     }
 }
 
@@ -595,7 +602,7 @@ pub(crate) fn read_filter_script(c: &Client) -> Result<FilterScript, String> {
     let reply = r.first().ok_or("The server did not return its rules.")?;
     if reply[0] == "error" { return Err(crate::jmap::method_error(&reply[1])); }
     let scripts = reply[1]["list"].as_array().ok_or("The server did not return its rules.")?.clone();
-    let state = reply[1]["state"].as_str().ok_or("The server did not return the filter state.")?.to_string();
+    let state = reply[1]["state"].as_str().filter(|s| !s.is_empty()).ok_or("The server did not return the filter state.")?.to_string();
     let text = match crate::vacation::target_script(&scripts) {
         Some(active) => {
             let blob = active["blobId"].as_str().ok_or("The server did not return the script contents.")?;
@@ -612,10 +619,11 @@ pub(crate) fn read_filter_script(c: &Client) -> Result<FilterScript, String> {
 
 /// Refresh the script before a structured write. Keep the other client's changes, including
 /// vacation metadata and hand-written blocks. An edit to this same rule needs a fresh review.
-pub(crate) fn update_rules(c: &Client, cache: &Shared, base: &Value, change: impl FnOnce(&[Value]) -> Vec<Value>) -> Result<(), String> {
+pub(crate) fn update_rules(c: &Client, cache: &Shared, state: &str, base: &Value, change: impl FnOnce(&[Value]) -> Vec<Value>) -> Result<String, String> {
     if cache.lock().unwrap_or_else(|e| e.into_inner()).account != c.state_key() { return Err("The account changed.".into()); }
     crate::vacation::serialized(c, || {
         let script = read_filter_script(c)?;
+        if script.state != state { return Err("The script changed on the server. Reopen the rule to see the latest version.".into()); }
         let parsed = crate::sieve::parse(&script.text);
         if parsed.locked { return Err("The script changed and its rules can no longer be edited here.".into()); }
         let rules = parsed.metadata["rules"].as_array().ok_or("The script has no editable rules.")?;
@@ -625,7 +633,7 @@ pub(crate) fn update_rules(c: &Client, cache: &Shared, base: &Value, change: imp
             }
         }
         let changed = change(rules);
-        if changed == *rules { return Ok(()); }
+        if changed == *rules { return Ok(script.state); }
         script.save_rules(c, &parsed, &changed)
     })
 }
@@ -693,20 +701,21 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 Ok(())
             })?,
             "filters" => {
-                let FilterScript { scripts, text, extensions, .. } = read_filter_script(c)?;
+                let FilterScript { scripts, state, text, extensions } = read_filter_script(c)?;
                 let p = crate::sieve::parse(&text);
+                // The rule editor needs mailbox paths. A failed load must not leave it using
+                // an empty list that looks like a finished folder lookup.
+                let boxes = c.mailboxes()?;
                 let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if k.account != key { return Ok(()); }
                 k.filters_loaded = true;
+                k.filter_state = state;
                 k.sieve_ext = extensions;
                 k.scripts = scripts;
                 k.rules = p.metadata["rules"].as_array().cloned().unwrap_or_default();
                 k.rules_locked = p.locked;
                 k.script_text = text;
-                drop(k);
-                // folders for the rule editor's move / copy targets
-                let boxes = c.mailboxes().unwrap_or_default();
-                store_mailboxes(cache, &c.state_key(), boxes);
+                k.mailboxes = boxes;
             }
             "organize" => store_mailboxes(cache, &c.state_key(), c.mailboxes()?),
             "recover" => {
@@ -827,6 +836,7 @@ pub fn offline_rows(part: &str) -> Option<Vec<SettingRow>> {
 /// settings the caller holds: nothing here takes their lock again.
 pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Option<Vec<SettingRow>> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if tab == "vacation" && k.rule_editor.is_some() { return Some(vec![]); }
     // The demo shows read-only snapshots of empty Rules and Recovery.
     if k.demo {
         match tab {
@@ -864,6 +874,8 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("value", "", "Edit these rules in Bulwark", "Bulwark would treat this script as edited by hand (unknown version or options, or a date it cannot read). The script below still works.", "", false));
             } else if k.filters_loaded || k.demo || k.rule_editor.is_some() {
                 crate::rule_settings::rows(&k, &mut out);
+            } else if !k.error.is_empty() {
+                out.push(row("button", "server.rule.reload", "Rules and folders", "Read the rules and available folders again.", "Retry", false));
             }
             if k.rule_editor.is_some() { return Some(out); }
             out.push(row("section", "", "Script", "The Sieve script the server runs (advanced).", "", false));
@@ -1063,6 +1075,20 @@ pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&
     }
     if let Some(field) = key.strip_prefix("server.vacation.") { return edit_vacation(field, value, &mut k, cache.clone()); }
     if let Some(field) = key.strip_prefix("server.rule.") {
+        if let Some(id) = field.strip_prefix("toggle:") {
+            if !k.filters_loaded || k.rules_locked { return None; }
+            let id = id.to_string();
+            let base = k.rules.iter().find(|r| r["id"] == id)?.clone();
+            let state = k.filter_state.clone();
+            let enabled = value.as_bool()?;
+            drop(k);
+            let cache = cache.clone();
+            return Some(Box::new(move |c| update_rules(c, &cache, &state, &base, |rules| {
+                let mut rule = base.clone();
+                rule["enabled"] = json!(enabled);
+                crate::filters_x::with_rule(rules, rule, Some(&id))
+            }).map(|_| ())));
+        }
         if let Some(editor) = &mut k.rule_editor { crate::rule_settings::edit(editor, field, value); }
         return None;
     }
@@ -1326,6 +1352,25 @@ pub fn confirmed_delete(key: &str, cache: &Shared) -> Option<crate::security::Jo
     button_impl(key, cache, true)
 }
 
+pub fn rule_delete_state(key: &str, k: &Cache) -> Option<String> {
+    let id = key.strip_prefix("server.rule.delete:")?;
+    Some(k.rule_editor.as_ref().filter(|e| e.id() == Some(id))
+        .map(|e| &e.state).unwrap_or(&k.filter_state).clone())
+}
+
+pub fn confirmed_rule_delete(key: &str, cache: &Shared, state: String) -> Option<crate::security::Job> {
+    let id = key.strip_prefix("server.rule.delete:")?.to_string();
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if k.rules_locked || !k.filters_loaded { return None; }
+    let base = k.rules.iter().find(|r| r["id"] == id)?.clone();
+    Some(Box::new(move |c, cache| {
+        update_rules(c, cache, &state, &base, |rules| rules.iter().filter(|r| r["id"] != id).cloned().collect())?;
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if k.rule_editor.as_ref().is_some_and(|e| e.id() == Some(&id)) { k.rule_editor = None; }
+        Ok(())
+    }))
+}
+
 /// Button actions on server pages; a returned job reloads the page after the write.
 pub fn button(key: &str, cache: &Shared) -> Option<crate::security::Job> {
     button_impl(key, cache, false)
@@ -1335,15 +1380,21 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
     if key == "server.vacation.useTemplate" {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         if !vac_current(&k) { return None; }
-        let Some(v) = &k.vacation else { return None; };
+        let v = k.vacation.as_ref()?;
         let (subject, body) = crate::vacation::message_template(k.vac_template, v)?;
-        let mut next = v.clone();
-        next["subject"] = json!(subject);
-        next["textBody"] = json!(body);
-        next["htmlBody"] = Value::Null;
-        k.vacation = Some(next);
-        k.vac_src = 1;
-        k.vac_reply_dirty = true;
+        let (text, html) = crate::vacation::parts_from_text(&body);
+        k.vac_message = Some(json!({"subject": subject, "textBody": text, "htmlBody": html}));
+        return None;
+    }
+    if key == "server.vacation.discardMessage" {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).vac_message = None;
+        return None;
+    }
+    if key == "server.vacation.saveMessage" {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = save_vacation_message(&mut k) {
+            return Some(Box::new(move |_, _| Err(err)));
+        }
         return Some(Box::new(vacation_run));
     }
     if key == "server.vacation.retry" {
@@ -1406,15 +1457,6 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
     if let Some(field) = key.strip_prefix("server.rule.") {
         let tags = if field == "new" || field.starts_with("edit:") { crate::tags::defs() } else { vec![] };
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = field.strip_prefix("delete:") {
-            if !confirmed || k.rules_locked || !k.filters_loaded { return None; }
-            let base = k.rules.iter().find(|r| r["id"] == id)?.clone();
-            return Some(Box::new(move |c, cache| {
-                update_rules(c, cache, &base, |rules| rules.iter().filter(|r| r["id"] != base["id"]).cloned().collect())?;
-                cache.lock().unwrap_or_else(|e| e.into_inner()).rule_editor = None;
-                Ok(())
-            }));
-        }
         return crate::rule_settings::press(&mut k, field, tags);
     }
     // the New template form opens on this page only (nothing goes to the server)
@@ -1527,9 +1569,14 @@ fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>, block_on: bool) -> Vec<Set
     }
     out.push(row("section", "", "Message", "", "", false));
     vacation_template_rows(k, v, &mut out);
-    out.push(row("text", "server.vacation.subject", "Subject", "Leave empty to reuse the original subject.", v["subject"].as_str().unwrap_or(""), false));
-    out.push(row("textarea", "server.vacation.textBody", "Message", "Plain text. Editing it replaces the formatted version.", v["textBody"].as_str().unwrap_or(""), false));
-    out.push(row("textarea", "server.vacation.htmlBody", "Message (HTML)", "The formatted version recipients see. Only basic formatting and http, https and mailto links are kept; the plain text is made from it.", v["htmlBody"].as_str().unwrap_or(""), false));
+    let msg = k.vac_message.as_ref().unwrap_or(v);
+    out.push(row("text", "server.vacation.subject", "Subject", "Leave empty to reuse the original subject.", msg["subject"].as_str().unwrap_or(""), false));
+    out.push(row("textarea", "server.vacation.textBody", "Message", "Plain text. Editing it replaces the formatted version.", msg["textBody"].as_str().unwrap_or(""), false));
+    out.push(row("textarea", "server.vacation.htmlBody", "Message (HTML)", "The formatted version recipients see. Only basic formatting and http, https and mailto links are kept. The plain text is made from it.", msg["htmlBody"].as_str().unwrap_or(""), false));
+    if k.vac_message.is_some() {
+        out.push(row("button", "server.vacation.saveMessage", "Unsaved message", "Save to replace the reply on your mail server.", "Save message", false));
+        out.push(row("button", "server.vacation.discardMessage", "", "", "Discard edits", false));
+    }
     if f.forward_available {
         out.push(row("section", "", "Forward while away", "Sends a copy of incoming mail to another address while the reply is on.", "", false));
         out.push(row("toggle", "server.vacation.forwardEnabled", "Forward messages", "", "", k.fwd_enabled));
@@ -1555,9 +1602,44 @@ fn vacation_template_rows(k: &Cache, v: &Value, out: &mut Vec<SettingRow>) {
         if k.demo {
             out.push(row("section", "", "Template preview", &format!("{subject} · {body}"), "", false));
         } else {
-            out.push(row("button", "server.vacation.useTemplate", "Replace the saved subject and message", &body, "Use template", false));
+            out.push(row("button", "server.vacation.useTemplate", "Fill the subject and message", &body, "Use template", false));
         }
     }
+}
+
+fn edit_vacation_message(k: &mut Cache, field: &str, text: &str) {
+    if !vac_current(k) { return; }
+    let Some(v) = k.vacation.as_ref() else { return };
+    let msg = k.vac_message.get_or_insert_with(|| json!({
+        "subject": v["subject"], "textBody": v["textBody"], "htmlBody": v["htmlBody"],
+    }));
+    msg[field] = json!(text);
+    match field {
+        "textBody" => {
+            let (_, html) = crate::vacation::parts_from_text(text);
+            msg["htmlBody"] = json!(html);
+        }
+        "htmlBody" if text.trim().is_empty() => msg["htmlBody"] = Value::Null,
+        "htmlBody" => {
+            let (plain, html) = crate::vacation::parts_from_html(text);
+            msg["textBody"] = json!(plain);
+            msg["htmlBody"] = json!(html);
+        }
+        _ => {}
+    }
+}
+
+fn save_vacation_message(k: &mut Cache) -> Result<(), String> {
+    if !vac_current(k) { return Err("The reply is still loading.".into()); }
+    let Some(msg) = k.vac_message.as_ref() else { return Err("There is no unsaved message.".into()); };
+    let v = k.vacation.as_mut().ok_or("The reply is still loading.")?;
+    let (text, html) = body_parts(msg, 0);
+    crate::vacation::check_message(v["isEnabled"] == true, msg["subject"].as_str().unwrap_or(""), &text, html.as_deref())?;
+    for field in ["subject", "textBody", "htmlBody"] { v[field] = msg[field].clone(); }
+    k.vac_src = 0;
+    k.vac_reply_dirty = true;
+    k.vac_message = None;
+    Ok(())
 }
 
 /// The reply as the calendar block reads it.
@@ -1859,6 +1941,10 @@ fn wait_again(k: &mut Cache, plan: &RunPlan, reply: bool) {
 /// the whole cache.
 fn edit_vacation(field: &str, value: &Value, k: &mut Cache, shared: Shared) -> Option<EditJob> {
     use crate::vacation as vac;
+    if matches!(field, "subject" | "textBody" | "htmlBody") {
+        edit_vacation_message(k, field, value.as_str().unwrap_or_default());
+        return None;
+    }
     // every job runs the waiting write first: it replaces the debounce timer of a write still
     // waiting (typing, then a switch within the delay), which would then never run
     if field == "block" {
@@ -2956,5 +3042,109 @@ mod tests {
         assert_eq!(debounce_delay(D::from_millis(900), D::ZERO), D::from_millis(900));
         assert_eq!(debounce_delay(D::from_millis(900), D::from_millis(4500)), D::from_millis(500));
         assert_eq!(debounce_delay(D::from_millis(900), D::from_secs(7)), D::ZERO);
+    }
+
+    fn filter_server(log: &Log, script: &str, standalone: bool, include: bool) -> Client {
+        let text = script.to_string();
+        let mut c = fake_with("A", &[SIEVE_CAP], log, move |method, args| match method {
+            "SieveScript/get" => {
+                let mut list = vec![json!({"id":"rules", "name":"rules", "blobId":"old", "isActive":!standalone}),
+                    json!({"id":"inactive", "name":"saved backup", "blobId":"other", "isActive":false})];
+                if standalone { list.push(json!({"id":"vac", "name":"vacation", "blobId":"vac-blob", "isActive":true})); }
+                json!({"state":"1", "list":list})
+            }
+            "blob/download" => { assert_eq!(args["blobId"], "old"); json!({"text":text}) }
+            "blob/upload" => json!({"blobId":"new"}),
+            "SieveScript/validate" => json!({}),
+            "SieveScript/set" => {
+                assert_eq!(args["ifInState"], "1");
+                assert_eq!(args["onSuccessActivateScript"], "rules");
+                assert_eq!(args["update"], json!({"rules":{"blobId":"new"}}));
+                json!({"updated":{"rules":null}, "newState":"2"})
+            }
+            _ => panic!("unexpected method {method}"),
+        });
+        if include {
+            c.session["capabilities"][SIEVE_CAP]["sieveExtensions"] = json!(["include", "envelope", "copy", "date", "relational", "spamtestplus"]);
+        }
+        c
+    }
+
+    #[test]
+    fn renaming_a_rule_preserves_the_rest_of_the_script_and_sends_its_state() {
+        let rule = json!({"id":"a", "name":"Old rule name", "enabled":true, "matchType":"all",
+            "conditions":[{"field":"header","headerName":"List-Id","comparator":"contains","value":"invoices"}],
+            "actions":[{"type":"mark_read"}]});
+        let extra = json!({"id":"b", "name":"Another rule", "enabled":false, "conditions":[], "actions":[]});
+        let meta = json!({"version":1, "rules":[rule.clone(), extra], "includeVacation":true,
+            "vacationForward":{"enabled":true,"to":"forward@example.test","keepCopy":true},
+            "vacationAudience":{"only":"external","domains":["example.test"]}});
+        let ext = ["include", "envelope", "copy", "date", "relational", "spamtestplus"].map(String::from);
+        let handwritten = "require [\"reject\"];\nif header :is \"Subject\" \"Example\" {\nreject text:\nrequire this line in the reply\n.\n;\n}";
+        let original = crate::sieve::generate_meta(&meta, handwritten, &ext);
+        let log = Log::default();
+        let c = filter_server(&log, &original, false, true);
+        let cache = Arc::new(Mutex::new(Cache { account: c.state_key(), ..Cache::default() }));
+        let state = update_rules(&c, &cache, "1", &rule, |rules| {
+            let mut rules = rules.to_vec();
+            rules[0]["name"] = json!("New rule name");
+            rules
+        }).unwrap();
+        assert_eq!(state, "2");
+        let log = log.lock().unwrap();
+        let uploaded = log.iter().find(|(name, _)| name == "blob/upload").unwrap().1["text"].as_str().unwrap();
+        assert_eq!(uploaded, original.replace("Old rule name", "New rule name"));
+        assert!(uploaded.contains("require this line in the reply\n.\n"));
+    }
+
+    #[test]
+    fn a_structured_save_includes_an_active_standalone_reply_or_refuses_to_replace_it() {
+        for include in [true, false] {
+            let log = Log::default();
+            let c = filter_server(&log, "keep;", true, include);
+            let script = read_filter_script(&c).unwrap();
+            let parsed = crate::sieve::parse(&script.text);
+            let result = script.save_rules(&c, &parsed, &[]);
+            let log = log.lock().unwrap();
+            if include {
+                assert_eq!(result.as_deref(), Ok("2"));
+                let uploaded = log.iter().find(|(name, _)| name == "blob/upload").unwrap().1["text"].as_str().unwrap();
+                assert!(uploaded.contains(r#"include :personal :optional "vacation";"#));
+            } else {
+                assert!(result.unwrap_err().contains("cannot combine"));
+                assert!(log.iter().all(|(m, _)| m != "SieveScript/set" && m != "blob/upload"));
+            }
+        }
+    }
+
+    #[test]
+    fn stale_rule_and_raw_saves_and_raw_save_over_vacation_send_no_writes() {
+        let log = Log::default();
+        let c = filter_server(&log, "keep;", true, true);
+        let cache = Arc::new(Mutex::new(Cache { account: c.state_key(), ..Cache::default() }));
+        assert!(update_rules(&c, &cache, "old-state", &Value::Null, |_| panic!("stale rule changed")).unwrap_err().contains("changed"));
+        assert!(save_raw_script(&c, "stop;", "discard;").unwrap_err().contains("changed"));
+        assert!(save_raw_script(&c, "stop;", "keep;").unwrap_err().contains("automatic replies"));
+        assert!(log.lock().unwrap().iter().all(|(m, _)| m != "SieveScript/set" && m != "blob/upload"));
+    }
+
+    #[test]
+    fn using_a_vacation_template_is_a_draft_even_when_the_reply_is_running() {
+        for on in [false, true] {
+            let mut k = vac_cache(on, "Saved reply");
+            k.vacation.as_mut().unwrap()["htmlBody"] = json!("<p><b>Saved reply</b></p>");
+            let old = k.vacation.clone();
+            let cache = Arc::new(Mutex::new(k));
+            assert!(button("server.vacation.useTemplate", &cache).is_none());
+            let mut k = cache.lock().unwrap();
+            assert_eq!(k.vacation, old);
+            assert!(take_run_plan(&mut k).unwrap().is_none());
+            assert!(k.vac_message.as_ref().unwrap()["textBody"].as_str().unwrap().contains("Thank you"));
+            save_vacation_message(&mut k).unwrap();
+            let plan = take_run_plan(&mut k).unwrap().unwrap();
+            assert!(!plan.patch.contains_key("isEnabled"));
+            assert!(plan.patch["textBody"].as_str().unwrap().contains("Thank you"));
+            assert!(plan.patch["htmlBody"].is_string());
+        }
     }
 }

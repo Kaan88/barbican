@@ -26,32 +26,40 @@ pub fn ask_before_open() -> bool {
     crate::settings::str_pref("protocolOpenMode", "active-session") == "new-tab"
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CalendarStatus { Unknown, Unregistered, Registered }
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static CALENDAR_STATUS: AtomicU8 = AtomicU8::new(0);
+
+pub fn calendar_status() -> CalendarStatus {
+    match CALENDAR_STATUS.load(Ordering::Relaxed) {
+        1 => CalendarStatus::Unregistered,
+        2 => CalendarStatus::Registered,
+        _ => CalendarStatus::Unknown,
+    }
+}
+
+pub fn refresh_calendar_status() {
+    #[cfg(windows)]
+    let registered = registry::Registration::new("Software").registered();
+    #[cfg(not(windows))]
+    let registered = crate::mailto::desktop_dir().is_ok_and(|dir| dir.join("mdmail-calendar.desktop").is_file());
+    CALENDAR_STATUS.store(if registered { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+pub fn open_calendar_defaults() {
+    #[cfg(windows)]
+    crate::oauth::open_browser("ms-settings:defaultapps?registeredAppUser=mdmail%20Calendar");
+}
+
 pub fn register_calendar() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     #[cfg(windows)] {
-        const APP: &str = r"HKCU\Software\mdmail\Calendar";
-        const URL: &str = "mdmail.Url.webcal";
-        const FILE: &str = "mdmail.File.Calendar";
-        let mut values = Vec::new();
-        for (id, title, protocol) in [(URL, "mdmail calendar link", true), (FILE, "iCalendar file in mdmail", false)] {
-            let class = format!(r"HKCU\Software\Classes\{id}");
-            values.push((class.clone(), String::new(), title.into()));
-            if protocol { values.push((class.clone(), "URL Protocol".into(), String::new())); }
-            values.push((format!(r"{class}\DefaultIcon"), String::new(), format!("\"{}\",0", exe.display())));
-            values.push((format!(r"{class}\shell\open\command"), String::new(), format!("\"{}\" \"%1\"", exe.display())));
-        }
-        let cap = format!(r"{APP}\Capabilities");
-        values.push((cap.clone(), "ApplicationName".into(), "mdmail Calendar".into()));
-        values.push((cap.clone(), "ApplicationDescription".into(), "Open calendars in mdmail".into()));
-        for scheme in ["webcal", "webcals"] {
-            values.push((format!(r"{cap}\URLAssociations"), scheme.into(), URL.into()));
-        }
-        for ext in [".ics", ".ical", ".ifb", ".icalendar"] {
-            values.push((format!(r"{cap}\FileAssociations"), ext.into(), FILE.into()));
-        }
-        values.push((r"HKCU\Software\RegisteredApplications".into(), "mdmail Calendar".into(), r"Software\mdmail\Calendar\Capabilities".into()));
-        crate::mailto::write_windows_registration(values)?;
-        crate::oauth::open_browser("ms-settings:defaultapps?registeredAppUser=mdmail%20Calendar");
+        registry::Registration::new("Software").register(&exe)?;
+        refresh_calendar_status();
+        open_calendar_defaults();
         Ok("Choose mdmail Calendar for webcal links and .ics files in Windows Default apps.".into())
     }
     #[cfg(not(windows))] {
@@ -61,9 +69,111 @@ pub fn register_calendar() -> Result<String, String> {
             .replace("x-scheme-handler/mailto;", "x-scheme-handler/webcal;x-scheme-handler/webcals;text/calendar;");
         std::fs::write(dir.join("mdmail-calendar.desktop"), entry).map_err(|e| e.to_string())?;
         let _ = std::process::Command::new("update-desktop-database").arg(&dir).status();
-        let status = std::process::Command::new("xdg-mime").args(["default", "mdmail-calendar.desktop", "x-scheme-handler/webcal", "x-scheme-handler/webcals", "text/calendar"]).status().map_err(|e| e.to_string())?;
-        if status.success() { Ok("mdmail now opens calendar links and .ics files.".into()) }
-        else { Err("mdmail Calendar was registered, but xdg-mime could not set it as the default.".into()) }
+        refresh_calendar_status();
+        Ok("mdmail Calendar is available in your desktop's default apps settings.".into())
+    }
+}
+
+pub fn unregister_calendar() -> Result<String, String> {
+    #[cfg(windows)]
+    let result = registry::Registration::new("Software").remove();
+    #[cfg(not(windows))]
+    let result = crate::mailto::desktop_dir().and_then(|dir| {
+        match std::fs::remove_file(dir.join("mdmail-calendar.desktop")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let _ = std::process::Command::new("update-desktop-database").arg(dir).status();
+        Ok(())
+    });
+    refresh_calendar_status();
+    result.map(|()| "Calendar link registration removed.".into())
+}
+
+#[cfg(windows)]
+mod registry {
+    use std::path::Path;
+
+    const URL: &str = "mdmail.Url.webcal";
+    const FILE: &str = "mdmail.File.Calendar";
+    const APP: &str = "mdmail Calendar";
+    const CAPS: &str = r"mdmail\Calendar\Capabilities";
+
+    pub struct Registration<'a>(&'a str);
+
+    impl<'a> Registration<'a> {
+        pub fn new(root: &'a str) -> Self { Self(root) }
+
+        fn key(&self, relative: &str) -> String { format!(r"{}\{relative}", self.0) }
+        fn class(&self, id: &str) -> String { self.key(&format!(r"Classes\{id}")) }
+
+        pub fn registered(&self) -> bool {
+            use crate::platform::win::read_string;
+            let caps = self.key(CAPS);
+            read_string(&self.key("RegisteredApplications"), Some(APP)).as_deref() == Some(caps.as_str())
+                && [URL, FILE].iter().all(|id| read_string(&format!(r"{}\shell\open\command", self.class(id)), None).is_some())
+        }
+
+        pub fn register(&self, exe: &Path) -> Result<(), String> {
+            use crate::platform::win::set_string_in;
+            let write = |key: &str, name: &str, value: &str| set_string_in(key, name, Some(value));
+            for (id, title) in [(URL, "mdmail calendar link"), (FILE, "iCalendar file in mdmail")] {
+                let class = self.class(id);
+                write(&class, "", title)?;
+                if id == URL { write(&class, "URL Protocol", "")?; }
+                write(&format!(r"{class}\DefaultIcon"), "", &format!("\"{}\",0", exe.display()))?;
+                write(&format!(r"{class}\shell\open\command"), "", &format!("\"{}\" \"%1\"", exe.display()))?;
+            }
+            let caps = self.key(CAPS);
+            write(&caps, "ApplicationName", APP)?;
+            write(&caps, "ApplicationDescription", "Open calendars in mdmail")?;
+            for scheme in ["webcal", "webcals"] { write(&format!(r"{caps}\URLAssociations"), scheme, URL)?; }
+            for ext in [".ics", ".ical", ".ifb", ".icalendar"] { write(&format!(r"{caps}\FileAssociations"), ext, FILE)?; }
+            write(&self.key("RegisteredApplications"), APP, &caps)
+        }
+
+        pub fn remove(&self) -> Result<(), String> {
+            use crate::platform::win::{delete_registry_tree, set_string_in};
+            let results = [
+                set_string_in(&self.key("RegisteredApplications"), APP, None),
+                delete_registry_tree(&self.key(CAPS)),
+                delete_registry_tree(&self.class(URL)),
+                delete_registry_tree(&self.class(FILE)),
+            ];
+            results.into_iter().collect()
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "uses a random temporary HKCU subkey"]
+    fn calendar_registration_round_trip_in_scratch_hkcu() {
+        use crate::platform::win::{delete_registry_tree, read_string, set_string_in};
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes).unwrap();
+        let id = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let root = format!(r"Software\mdmail-test-{id}");
+        struct Cleanup(String);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = delete_registry_tree(&self.0); } }
+        let _cleanup = Cleanup(root.clone());
+        let r = Registration::new(&root);
+        assert!(!r.registered());
+        let applications = r.key("RegisteredApplications");
+        set_string_in(&applications, "Unrelated test application", Some("unchanged")).unwrap();
+        r.register(Path::new(r"C:\Temp\mdmail-test.exe")).unwrap();
+        assert!(r.registered());
+        assert_eq!(read_string(&format!(r"{}\URLAssociations", r.key(CAPS)), Some("webcal")).as_deref(), Some(URL));
+        assert_eq!(read_string(&format!(r"{}\FileAssociations", r.key(CAPS)), Some(".ics")).as_deref(), Some(FILE));
+        r.remove().unwrap();
+        assert!(!r.registered());
+        assert!(read_string(&applications, Some(APP)).is_none());
+        assert!(read_string(&r.key(CAPS), Some("ApplicationName")).is_none());
+        assert!(read_string(&r.class(URL), None).is_none() && read_string(&r.class(FILE), None).is_none());
+        assert_eq!(read_string(&applications, Some("Unrelated test application")).as_deref(), Some("unchanged"));
+        r.remove().unwrap();
+        delete_registry_tree(&root).unwrap();
+        assert!(read_string(&applications, Some("Unrelated test application")).is_none());
     }
 }
 
