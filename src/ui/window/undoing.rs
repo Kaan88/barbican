@@ -130,6 +130,12 @@ impl Shell {
     fn undo_mail(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, u: MailUndo) {
         self.hide_undo_mail_toast(seq);
         self.rx.last = format!("undo {} {}", u.action, u.ids().join(","));
+        if let Some(role) = conversation_restore_role(&u) {
+            if let Session::Live { client, user } = &self.session {
+                self.undo_conversation_move(cx, &u, role, client.clone(), user.clone());
+                return;
+            }
+        }
         let sent = if undo::moves(&u.action) {
             self.undo_move(cx, &u)
         } else {
@@ -151,6 +157,40 @@ impl Shell {
             self.status = if u.action == "phish" && !self.demo {
                 "Restoring message. The phishing report was already sent.".into()
             } else { "Action undone".into() };
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Wait for the server's current memberships before restoring conversation moves.
+    fn undo_conversation_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo, role: &'static str, client: Arc<jmap::Client>, user: String) {
+        use super::reader_actions::{pool_login, queue_restore, undo_groups, RestoreGuard};
+        let loaded = mail::mailboxes().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect::<Vec<_>>();
+        let inbox = mail::role_folder("inbox");
+        let groups = undo_groups(u, &loaded, inbox.as_deref());
+        let progress = Arc::new(std::sync::Mutex::new((groups.len(), 0, Vec::new())));
+        let active = client.clone();
+        let done = move |result| {
+            let (active, progress) = (active.clone(), progress.clone());
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&active) { return; }
+                let mut progress = progress.lock().unwrap_or_else(|e| e.into_inner());
+                match result {
+                    Ok(skipped) => progress.1 += skipped,
+                    Err(error) => progress.2.push(error),
+                }
+                progress.0 -= 1;
+                if progress.0 != 0 { return; }
+                sh.status = conversation_undo_status(role, progress.1, &progress.2);
+                sh.reload_folders();
+                sh.sync_list();
+                cx.request_redraw_all();
+            });
+        };
+        self.status = "Restoring messages…".into();
+        for (ids, patches) in groups {
+            if let Err(error) = queue_restore(crate::writeq::global(), &client, &user, &ids, patches, RestoreGuard::InFolder(role), pool_login, done.clone()) {
+                done(Err(error));
+            }
         }
         cx.request_redraw_all();
     }
@@ -188,11 +228,13 @@ impl Shell {
             // nothing to send: the rows put back are not on the server either
             if patches.is_empty() { mail::unkeep(&ids); self.mlist.rebuild(mail::list_rows()); continue; }
             let (c, restored, kept_before) = (session.clone(), ids.clone(), u.kept.clone());
-            let queued = super::reader_actions::queue_restore(crate::writeq::global(), &session, &user, &ids, patches, phish, super::reader_actions::pool_login, move |res| {
+            use super::reader_actions::RestoreGuard;
+            let guard = if phish { RestoreGuard::Phishing } else { RestoreGuard::None };
+            let queued = super::reader_actions::queue_restore(crate::writeq::global(), &session, &user, &ids, patches, guard, super::reader_actions::pool_login, move |res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     match res {
-                        Ok(()) => {
+                        Ok(_) => {
                             if phish {
                                 crate::bodycache::with(|b| for id in &restored { b.remove(&c.state_key(), id); });
                                 sh.clear_phishing_mark(cx, &restored);
@@ -252,6 +294,23 @@ impl Shell {
             _ => "usage: undo [list|toast]".into(),
         }
     }
+}
+
+fn conversation_restore_role(u: &MailUndo) -> Option<&'static str> {
+    if !u.rows.iter().any(|(_, m)| m.get("__scopedRestore").is_some()) { return None; }
+    match u.action.as_str() { "delete" => Some("trash"), "spam" => Some("junk"), _ => None }
+}
+
+fn conversation_undo_status(role: &str, skipped: usize, errors: &[String]) -> String {
+    let mut status = if errors.is_empty() { "Action undone".into() } else { undo_error(&errors.join("; ")) };
+    if skipped > 0 {
+        let noun = if skipped == 1 { "message" } else { "messages" };
+        let folder = if role == "trash" { "Trash" } else { "Junk" };
+        let skipped = format!("Skipped {skipped} {noun} no longer in {folder}");
+        if errors.is_empty() { return skipped; }
+        status.push_str(&format!(" · {skipped}"));
+    }
+    status
 }
 
 /// How soon a second Ctrl+Z skips the entry the first one refused.

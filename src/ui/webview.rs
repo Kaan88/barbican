@@ -190,7 +190,11 @@ pub fn accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(KeyName
 }
 
 /// File previews own horizontal navigation even when WebView2 has the keyboard.
-pub fn file_accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(KeyName, Mods)> {
+pub fn file_accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool, app_undo: bool) -> Option<(KeyName, Mods)> {
+    let mods = Mods { ctrl, shift, alt, ..Mods::default() };
+    if app_undo && vk == 0x5A && preview_undo_key(&KeyName::Char('z'), mods) {
+        return Some((KeyName::Char('z'), mods));
+    }
     if !ctrl && !shift && !alt {
         match vk {
             0x25 => return Some((KeyName::Left, Mods::default())),
@@ -199,6 +203,10 @@ pub fn file_accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(Ke
         }
     }
     accel_key(vk, ctrl, shift, alt)
+}
+
+pub fn preview_undo_key(name: &KeyName, mods: Mods) -> bool {
+    matches!(name, KeyName::Char('z' | 'Z')) && mods.ctrl && !mods.shift && !mods.alt
 }
 
 /// How the view is placed in a frame.
@@ -305,16 +313,17 @@ mod imp {
     const FILE_ORIGIN: &str = "https://mdmail-file.localhost";
 
     #[derive(Clone)]
-    enum FileSurface { Empty, Document, Pdf(Arc<Vec<u8>>) }
+    enum FileSurface { Empty, Clearing, ClearFailed, Document, Pdf(Arc<Vec<u8>>) }
 
     struct FileContent {
         generation: u64,
         surface: FileSurface,
         url: String,
+        navigation: Option<u64>,
     }
 
     impl Default for FileContent {
-        fn default() -> Self { Self { generation: 0, surface: FileSurface::Empty, url: String::new() } }
+        fn default() -> Self { Self { generation: 0, surface: FileSurface::Empty, url: String::new(), navigation: None } }
     }
 
     type FileView = Mutex<FileContent>;
@@ -323,8 +332,38 @@ mod imp {
         fn tag(&self) -> u32 { super::file_tag(self.generation) }
         fn document(&self) -> bool { matches!(self.surface, FileSurface::Document) }
         fn allows_navigation(&self, url: &str) -> bool {
-            if matches!(self.surface, FileSurface::Empty) { url == "about:blank" } else { url == self.url }
+            if self.url.is_empty() { url == "about:blank" } else { url == self.url }
         }
+
+        fn navigation_started(&mut self, url: &str, id: u64) {
+            if url == self.url { self.navigation = Some(id); }
+        }
+
+        /// Only the currently requested navigation may unblock placement or report a failure.
+        fn navigation_finished(&mut self, id: u64, success: bool) -> Option<bool> {
+            if self.navigation != Some(id) { return None; }
+            self.navigation = None;
+            let clearing = matches!(self.surface, FileSurface::Clearing);
+            if clearing { self.surface = if success { FileSurface::Empty } else { FileSurface::ClearFailed }; }
+            Some(clearing)
+        }
+    }
+
+    #[test]
+    fn clearing_a_file_waits_for_its_own_navigation() {
+        let mut file = FileContent { surface: FileSurface::Clearing, url: "clear".into(), ..FileContent::default() };
+        file.navigation_started("clear", 2);
+        file.navigation_started("old-preview", 1);
+        assert_eq!(file.navigation_finished(1, true), None);
+        assert!(matches!(file.surface, FileSurface::Clearing));
+        assert!(!file.allows_navigation("new-preview"));
+        assert_eq!(file.navigation_finished(2, true), Some(true));
+        assert!(matches!(file.surface, FileSurface::Empty));
+        file.url = "new-preview".into();
+        file.surface = FileSurface::Document;
+        file.navigation_started("new-preview", 3);
+        assert_eq!(file.navigation_finished(2, false), None);
+        assert_eq!(file.navigation_finished(3, true), Some(false));
     }
 
     fn content(file: &FileView) -> std::sync::MutexGuard<'_, FileContent> {
@@ -352,7 +391,10 @@ mod imp {
                     .header("Cache-Control", "no-store")
                     .header("Content-Security-Policy", "default-src 'none'; script-src 'none'; form-action 'none'; base-uri 'none'")
                     .body(Cow::Owned(bytes.as_ref().clone())).unwrap(),
-                FileSurface::Empty => {}
+                FileSurface::Clearing | FileSurface::Empty => return Response::builder().status(200)
+                    .header("Content-Type", "text/html; charset=utf-8").header("Cache-Control", "no-store")
+                    .body(Cow::Borrowed(b"<!doctype html><title></title>" as &[u8])).unwrap(),
+                FileSurface::ClearFailed => {}
             }
         }
         Response::builder().status(404).body(Cow::Borrowed(&[] as &[u8])).unwrap()
@@ -373,6 +415,7 @@ mod imp {
         /// A card page's links are off (its message was reported as phishing).
         links_off: Rc<Cell<bool>>,
         file: Option<Arc<FileView>>,
+        file_undo: Rc<Cell<bool>>,
     }
 
     /// The page's restrictions: frames stay in their srcdoc, no downloads, no default context menu.
@@ -456,35 +499,34 @@ mod imp {
                 core.AddWebResourceRequestedFilter(filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
             }
             core.add_WebResourceRequested(&resources, &mut token)?;
-            let pending = Rc::new(Cell::new(None));
-            let started = pending.clone();
             let nav_file = file.clone();
             let nav = NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut uri = PWSTR::null();
                 args.Uri(&mut uri)?;
-                let file = content(&nav_file);
-                if take_pwstr(uri) == file.url {
-                    let mut id = 0;
-                    args.NavigationId(&mut id)?;
-                    started.set(Some((id, file.tag())));
-                }
+                let mut id = 0;
+                args.NavigationId(&mut id)?;
+                content(&nav_file).navigation_started(&take_pwstr(uri), id);
                 Ok(())
             }));
             core.add_NavigationStarting(&nav, &mut token)?;
+            let completed_file = file.clone();
             let complete = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut id = 0;
                 let mut ok = BOOL(0);
                 args.NavigationId(&mut id)?;
                 args.IsSuccess(&mut ok)?;
-                if let Some((_, tag)) = pending.get().filter(|(nav, _)| *nav == id) {
-                    pending.set(None);
-                    if !ok.as_bool() {
-                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
-                        args.WebErrorStatus(&mut status)?;
-                        send_from(tag, WebEvent::FileNavigationFailed(format!("Preview navigation failed (WebView2 status {})", status.0)));
-                    }
+                let mut file = content(&completed_file);
+                let Some(cleared) = file.navigation_finished(id, ok.as_bool()) else { return Ok(()) };
+                let tag = file.tag();
+                drop(file);
+                if cleared {
+                    post::hop(|_, cx| cx.request_redraw_all());
+                } else if !ok.as_bool() {
+                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                    args.WebErrorStatus(&mut status)?;
+                    send_from(tag, WebEvent::FileNavigationFailed(format!("Preview navigation failed (WebView2 status {})", status.0)));
                 }
                 Ok(())
             }));
@@ -521,6 +563,8 @@ mod imp {
             let popup_file = file.clone();
             let popup_ready = locked.clone();
             let key_file = file.clone();
+            let file_undo = Rc::new(Cell::new(false));
+            let app_undo = file_undo.clone();
             let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
             let builder = WebViewBuilder::new_with_web_context(&mut ctx);
             let builder = if let Some(content) = file.clone() {
@@ -587,8 +631,10 @@ mod imp {
                     args.VirtualKey(&mut vk)?;
                 }
                 if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN { return Ok(()); }
-                let map = if key_file.is_some() { super::file_accel_key } else { super::accel_key };
-                if let Some((name, mods)) = map(vk, held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU)) {
+                let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
+                let key = if key_file.is_some() { super::file_accel_key(vk, ctrl, shift, alt, app_undo.get()) }
+                    else { super::accel_key(vk, ctrl, shift, alt) };
+                if let Some((name, mods)) = key {
                     let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                     // SAFETY: as above.
                     unsafe { args.PhysicalKeyStatus(&mut status)?; args.SetHandled(true)?; }
@@ -607,15 +653,25 @@ mod imp {
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
             let id = cx.register_child_with_bounds(raw, adapter.clone()).map_err(|e| format!("{e:?}"))?;
-            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, locked, pending: Vec::new(), seq: 0, previews: 0, tag, links_off, file })
+            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, locked, pending: Vec::new(), seq: 0, previews: 0, tag, links_off, file, file_undo })
         }
 
+        pub fn set_file_undo(&self, enabled: bool) { self.file_undo.set(enabled); }
+
         pub fn file_visible(&self) -> bool { self._adapter.visible.get() }
+
+        pub fn file_clear_ready(&self) -> bool {
+            self.file.as_ref().is_some_and(|file| !matches!(content(file).surface, FileSurface::Clearing | FileSurface::ClearFailed))
+        }
+
+        pub fn file_clear_failed(&self) -> bool {
+            self.file.as_ref().is_some_and(|file| matches!(content(file).surface, FileSurface::ClearFailed))
+        }
 
         pub fn show_file(&mut self, generation: u64, html: Option<&str>, pdf: Option<Vec<u8>>) -> Result<(), String> {
             let Some(file) = &self.file else { return Err("Missing Files view.".into()) };
             let document = html.is_some();
-            if !self.file_visible() { return Err("The Files view has not been shown.".into()); }
+            if !self.file_visible() || !self.file_clear_ready() { return Err("The Files view is not ready.".into()); }
             // SAFETY: COM calls stay on the UI thread that owns the WebView.
             unsafe {
                 let settings = self.view.webview().Settings().map_err(|e| e.to_string())?;
@@ -627,7 +683,7 @@ mod imp {
             let surface = if document { FileSurface::Document } else {
                 FileSurface::Pdf(Arc::new(pdf.ok_or("There is no PDF data.")?))
             };
-            *content(file) = FileContent { generation, surface, url: url.clone() };
+            *content(file) = FileContent { generation, surface, url: url.clone(), navigation: None };
             self.pending.clear();
             self.locked.set(false);
             self.view.load_url(&url).map_err(|e| e.to_string())?;
@@ -637,13 +693,17 @@ mod imp {
 
         pub fn clear_file(&mut self) {
             let Some(file) = &self.file else { return };
-            if matches!(content(file).surface, FileSurface::Empty) { return; }
+            if matches!(content(file).surface, FileSurface::Empty | FileSurface::Clearing | FileSurface::ClearFailed) { return; }
             self.focus(false);
-            *content(file) = FileContent::default();
+            self.seq += 1;
+            // Keep the child hidden until this blank document commits. A new preview cannot
+            // supersede it or expose the previous document while its own navigation starts.
+            let url = format!("{FILE_ORIGIN}/clear-{}.html", self.seq);
+            *content(file) = FileContent { surface: FileSurface::Clearing, url: url.clone(), ..FileContent::default() };
             self.pending.clear();
             self.locked.set(false);
             unsafe { let _ = self.view.webview().Stop(); }
-            let _ = self.view.load_url("about:blank");
+            if self.view.load_url(&url).is_err() { content(file).surface = FileSurface::ClearFailed; }
         }
 
         fn run(&mut self, js: String) {
@@ -872,7 +932,10 @@ impl MailWeb {
     pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_file(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn clear_file(&mut self) {}
+    pub fn set_file_undo(&self, _enabled: bool) {}
     pub fn file_visible(&self) -> bool { false }
+    pub fn file_clear_ready(&self) -> bool { false }
+    pub fn file_clear_failed(&self) -> bool { false }
     pub fn show_file(&mut self, _generation: u64, _html: Option<&str>, _pdf: Option<Vec<u8>>) -> Result<(), String> { Err("no HTML view".into()) }
     pub fn shell_loaded(&mut self) {}
     pub fn conv(&mut self, _on: bool) {}
@@ -898,6 +961,13 @@ impl MailWeb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_accelerator_claims_ctrl_z_only_for_an_app_undo() {
+        assert!(file_accel_key(0x5A, true, false, false, false).is_none());
+        assert!(matches!(file_accel_key(0x5A, true, false, false, true), Some((KeyName::Char('z'), _))));
+        assert!(file_accel_key(0x5A, true, true, false, true).is_none());
+    }
 
     #[test]
     fn a_frame_may_only_load_its_srcdoc() {

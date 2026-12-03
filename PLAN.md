@@ -2204,3 +2204,11 @@ Pin 6b3433c -> 752c30ad7e76eae036e7d16e0ea6ff2f0ed0c655 (main: #180 K-undo, #181
 - Closed dropdowns pass Ctrl+Enter, Escape, Tab, F6 and window shortcuts through. Arrow keys and ordinary typing cannot change a closed dropdown or reach calendar navigation.
 - The merged `cargo test --locked` run passed 2,076 unit tests and two integration tests, with 30 ignored.
 - The background demo checked both directions out of the task pane, saving a note while tabbing out, keeping the chosen repeat focused, Ctrl+Enter, F6, and the event editor’s modal Tab cycle in both themes.
+
+## v32-lows
+
+- Keep the active and parked draft IDs available to cleanup workers. A retry reads the current protections before reading a draft and again before destroying it. Incremental quote tracking verifies the inserted text and falls back to tracking the actual change.
+- Undo only folds an unlisted message into a row when the current filter can match it. Shared row controls check every cached conversation member. Conversation Delete and Spam Undo check current Trash or Junk memberships in the account write queue, guard the restore with the Email state, and report skipped messages.
+- Escape closes an open calendar list and keeps the dropdown focused. Files previews show global toasts and give Ctrl+Z to the latest app action while its Undo is offered. The WebView stays hidden until the previous preview's blank navigation completes.
+- Pending Share and CalendarEvent notice acknowledgements are saved with notification history and retried when the matching login connects.
+- Loopback Stalwart verified protected draft retirement, Delete and Spam Undo after a later move, and restart during a notice acknowledgement retry. Both fixture accounts matched their original object IDs after cleanup. Background light and dark review images are in `../review/img/v32-lows/`.

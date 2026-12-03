@@ -111,7 +111,6 @@ impl Shell {
         self.leave_settings();
         self.view = RailItem::Files;
         self.search.clear();
-        self.status.clear();
         if self.files.page.is_none() { self.files.page = Some(Page::new(false)); }
         if let Some(p) = self.files.page.as_mut() { p.query.clear(); }
         self.files_load(!crate::livesync::push_supported(crate::livesync::View::Files));
@@ -491,6 +490,15 @@ impl Shell {
         !self.files.undo.is_empty() && !self.files.loading
             && self.files.undo_until.is_some_and(|t| t > std::time::Instant::now())
             && self.files.page.as_ref().is_some_and(|p| p.busy.is_none())
+    }
+
+    fn files_undo_at(&self) -> Option<std::time::Instant> {
+        self.files.undo_until.filter(|_| self.files_can_undo()).map(|until| until - Timer::FilesUndo.delay())
+    }
+
+    pub(super) fn refresh_files_preview_undo(&self) {
+        let app_undo = self.files_has_preview() && !self.popups().any() && self.preview_undo_is_latest(self.files_undo_at());
+        if let Some(web) = &self.files.preview_web { web.set_file_undo(app_undo); }
     }
 
     fn files_undo(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -897,6 +905,7 @@ impl Shell {
         if self.view != RailItem::Files || self.signed_out() { return false; }
         if matches!(event, Event::PointerMove { .. } | Event::PointerLeave) { self.files.retired_undo = None; }
         if !self.popups().any() {
+            if self.files_has_preview() && self.preview_toast_event(cx, event) { return true; }
             if self.files_status_event(cx, event) { return true; }
             if self.files_preview_event(cx, event) { return true; }
         } else {
@@ -997,10 +1006,10 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(super) fn draw_files_overlays(&mut self, p: &mut Painter, f: &Frame) {
+    pub(super) fn draw_files_overlays(&mut self, p: &mut Painter, f: &Frame, toast_height: f32) {
         if self.view == RailItem::Files && !self.signed_out() {
             self.draw_upload_question(p, f);
-            self.draw_files_preview(p, f);
+            self.draw_files_preview(p, f, toast_height);
             self.draw_files_status(p, f);
         }
     }
@@ -1139,12 +1148,22 @@ impl Shell {
         p.frame(Rect::new(r.x, r.y, r.w, 1.0), 0.0, pal.line, pal.line);
     }
 
+    pub(super) fn files_toast_offset(&self) -> f32 {
+        if !self.files_has_preview() { return 0.0; }
+        let status = if self.files_can_undo() { FILES_STATUS_INSET - 16.0 } else { 0.0 };
+        let gallery = self.files.preview.as_ref().map_or(0.0, FilePreview::gallery_height);
+        status.max(gallery - 20.0)
+    }
+
     fn draw_files_status(&mut self, p: &mut Painter, f: &Frame) {
         self.files.undo_rect = None;
         self.files.status_close_rect = None;
         let undo = self.files_can_undo();
         if self.status.is_empty() && !undo { return; }
-        let label = if undo && self.status.is_empty() { "Items moved to Trash" } else { self.status.as_str() };
+        let label = if self.files_has_preview() {
+            if !undo { return; }
+            "Items moved to Trash"
+        } else if undo && self.status.is_empty() { "Items moved to Trash" } else { self.status.as_str() };
         let pal = self.col.pal;
         let m = self.m;
         let trailing = if undo { 62.0 } else { 32.0 };

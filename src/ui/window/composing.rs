@@ -401,6 +401,7 @@ impl Shell {
         if let Some(id) = m["id"].as_str().and_then(|d| self.parked_with_draft(d)) { return self.resume(cx, id); }
         if self.composer.as_ref().is_some_and(|_| compose::snapshot().draft_id() == m["id"].as_str()) { return cx.request_redraw_all(); }
         if self.composer_busy(cx) { return; }
+        if let Some(id) = m["id"].as_str() { self.protect_draft(id); }
         let (o, _) = compose::start_draft(m);
         self.open_composer(cx, "Draft", "", o, true);
         if let Some(k) = self.composer.as_mut() {
@@ -424,6 +425,7 @@ impl Shell {
         self.leave_settings();
         self.view = RailItem::Mail;
         self.composer = Some(c);
+        self.refresh_protected_drafts();
         self.style_scan();
         self.menu = None;
         self.rx.draft = None;
@@ -729,6 +731,7 @@ impl Shell {
     fn composer_gone(&mut self, cx: &mut Cx<'_, Msg>) {
         // sent, discarded, or saved and closed: nothing of it needs recovering
         if let Some(k) = self.composer.take() { if !k.recovery.is_empty() { self.recovery_done(&k.recovery); } }
+        self.refresh_protected_drafts();
         self.timers.cancel(Timer::Autosave);
         self.timers.cancel(Timer::SendWait);
         crate::autosave::reset();
@@ -849,13 +852,12 @@ impl Shell {
             // Printable keys and committed text replace the current selection. Other editing
             // commands, including undo and IME composition, can touch a different range.
             let typed = match event {
-                Event::Text(text) => !text.is_empty(),
-                Event::Key(key) => mdshared_ui::keys::types_text(key.mods)
-                    && key.text.as_ref().is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control)),
-                _ => false,
-            };
-            let replacement = (typed && focused == Some(CPart::Body) && !k.body.menu_open() && k.body.preedit().is_none())
-                .then(|| k.body_replacement(k.body.selection()));
+                Event::Text(text) => Some(text.as_str()),
+                Event::Key(key) if mdshared_ui::keys::types_text(key.mods) => key.text.as_deref(),
+                _ => None,
+            }.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
+            let replacement = typed.filter(|_| focused == Some(CPart::Body) && !k.body.menu_open() && k.body.preedit().is_none())
+                .map(|text| (k.body_replacement(k.body.selection()), text));
             let body_edit = if focused == Some(CPart::Body) && k.marker_text_input(event) {
                 AreaOutcome::Edited
             } else if !on_pill {
@@ -865,7 +867,7 @@ impl Shell {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                 AreaOutcome::Edited => {
                     k.body_dirty = true;
-                    if let Some(edit) = replacement { k.track_replacement(edit); } else { k.track_quote(); }
+                    if let Some((edit, text)) = replacement { k.track_replacement(edit, text); } else { k.track_quote(); }
                     k.note.clear();
                     k.discard_armed = None;
                     self.refresh_composer_mentions();
@@ -1743,6 +1745,7 @@ impl Shell {
                         crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
                     }
                 }
+                self.refresh_protected_drafts();
                 // no draft came back: save one now, or a Close would keep nothing
                 if draft.is_none() { self.compose_save(cx, false); }
             }
@@ -1781,7 +1784,7 @@ impl Shell {
                 k.saved_without_from = o.from.is_empty();
                 let gen = crate::autosave::begin_save(key);
                 if close { k.busy = Some("Saving\u{2026}"); }
-                let protected = self.draft_ids_in_use();
+                let protected = self.dock.protected_drafts.clone();
                 match &self.session {
                     Session::Live { client, .. } => {
                         let c = client.clone();
@@ -1815,7 +1818,7 @@ impl Shell {
         let queued = crate::autosave::finish(gen, ok.then_some(key));
         // the server holds what the recovery store keeps: its entry goes now, not at the next tick
         // (a crash in between would offer back a draft that is already in Drafts)
-        if ok { self.recovery_saved(key); }
+        if ok { self.refresh_protected_drafts(); self.recovery_saved(key); }
         if let Some(k) = self.composer.as_mut() {
             if close && k.busy == Some("Saving\u{2026}") { k.busy = None; }
             match &r {

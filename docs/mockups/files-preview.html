@@ -48,5 +48,15 @@ h.dataset.theme=t;var tb=document.getElementById('mk-theme');tb.setAttribute('ar
 tb.onclick=function(){t=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=t;wr('bb-theme',t);tb.setAttribute('aria-pressed',t==='dark')};
 })();
 </script>
+<script>
+if (location.search.startsWith('?files-preview-toast')) {
+  const toast = document.createElement('div');
+  toast.className = 'toasts';
+  toast.style.left = '60%';
+  toast.style.bottom = '92px';
+  toast.innerHTML = '<div class="toast"><span class="spinner"></span><span>Message sent.</span><span class="link">Undo</span><span class="muted small">5 s</span></div>';
+  document.querySelector('.backdrop').append(toast);
+}
+</script>
 </body>
 </html>

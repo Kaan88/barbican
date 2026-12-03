@@ -43,6 +43,7 @@ pub(super) enum DockHit { Chip(u64), Close(u64), Restore, Discard }
 #[derive(Default)]
 pub(super) struct Dock {
     pub slots: Vec<Slot>,
+    pub(super) protected_drafts: Arc<jmap::ProtectedDrafts>,
     seq: u64,
     hits: Vec<(DockHit, Rect)>,
     hover: Option<DockHit>,
@@ -154,14 +155,19 @@ impl Shell {
         true
     }
 
-    pub(super) fn draft_ids_in_use(&self) -> Vec<String> {
+    pub(super) fn protect_draft(&self, id: &str) {
+        self.dock.protected_drafts.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+    }
+
+    pub(super) fn refresh_protected_drafts(&self) {
         let active = self.composer.as_ref().and_then(|_| compose::snapshot().draft_id().map(String::from));
-        active.into_iter().chain(self.dock.slots.iter().filter_map(|s| s.state.draft_id().map(String::from))).collect()
+        let mut protected = self.dock.protected_drafts.lock().unwrap_or_else(|e| e.into_inner());
+        *protected = active.into_iter().chain(self.dock.slots.iter().filter_map(|s| s.state.draft_id().map(String::from))).collect();
     }
 
     /// Saves parked draft `id` to the server (over its earlier draft, if it has one).
     fn park_save(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
-        let protected = self.draft_ids_in_use();
+        let protected = self.dock.protected_drafts.clone();
         let offline = !matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let Some(s) = self.dock.slot(id) else { return };
         if offline { s.save = Save::Failed("Not connected".into()); s.then = Then::Stay; return cx.request_redraw_all(); }
@@ -220,6 +226,7 @@ impl Shell {
             }
             parked::Next::Stay => { if let Some(s) = self.dock.slot(id) { if s.then == Then::Resume { s.then = Then::Stay; } } }
         }
+        self.refresh_protected_drafts();
         if self.dock.switch_wait {
             if failed { self.dock.switch_wait = false; self.status = parked::switch_note(true).into(); }
             else if self.dock.unsaved() == 0 { self.dock.switch_wait = false; self.status = "Drafts saved: you can switch accounts or sign out now.".into(); }
@@ -491,7 +498,7 @@ impl Shell {
     fn dock_close(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
         let Some(s) = self.dock.slot(id) else { return };
         match parked::on_close(&s.save, &mut s.then) {
-            Step::Now => { self.rec_remove_slot(id); self.dock.slots.retain(|s| s.id != id); self.status = "Draft saved.".into(); }
+            Step::Now => { self.rec_remove_slot(id); self.dock.slots.retain(|s| s.id != id); self.refresh_protected_drafts(); self.status = "Draft saved.".into(); }
             Step::Later => {}
             Step::SaveFirst => self.park_save(cx, id),
         }

@@ -2,7 +2,7 @@
 mock = "cal-tasks"
 demo = "mockups"
 theme = "light"
-steps = ["cal open", "cal view tasks", "cal select t2", "sleep 0.6", "cal tp due 2026-11-25 12:30", "sleep 0.3", "click 1215 251", "key Down", "key Enter", 'cal tp state ?? "time":"12:45"', "click 1215 251"]
+steps = ["cal open", "cal view tasks", "cal select t2", "sleep 0.6", "cal tp due 2026-11-25 12:30", "sleep 0.3", "click 1215 251", "key Escape", "key w", 'cal tp state ?? "time":"12:30"', "key Enter", "key Down", "key Enter", 'cal tp state ?? "time":"12:45"', "click 1215 251"]
 
 [[probe]]
 id = "CAL.panel-left"
