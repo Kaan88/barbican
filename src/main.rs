@@ -63,6 +63,7 @@ mod masked;
 mod subaddr;
 mod jmap;
 mod mailview;
+mod code_preview;
 mod msgload;
 mod rte;
 mod mail;
@@ -942,13 +943,13 @@ mod search_scope_tests {
     }
 }
 
-/// The process's `WEBVIEW2_*` variables to drop before any WebView2 starts: all of them outside
-/// the automation mode (a test profile). From the user's environment they would reach every page
+/// The process's `WEBVIEW2_*` variables to drop before any WebView2 starts: all of them unless
+/// `keep` (the automation mode on a throwaway, non-default profile). From the user's environment they would reach every page
 /// this app shows: `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=...` opens a
 /// debugging port onto the mail on screen; others choose the browser binary, its data folder or a
 /// script debugger. The automation mode keeps them (`tools/cdp_bodymenu.py` drives the page so).
-fn webview_env_to_clear(names: impl Iterator<Item = std::ffi::OsString>, automation: bool) -> Vec<std::ffi::OsString> {
-    if automation { return Vec::new(); }
+fn webview_env_to_clear(names: impl Iterator<Item = std::ffi::OsString>, keep: bool) -> Vec<std::ffi::OsString> {
+    if keep { return Vec::new(); }
     names.filter(|n| n.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_")).collect()
 }
 
@@ -965,9 +966,17 @@ fn main() -> std::io::Result<()> {
     }
     let _claude_cleanup = ClaudeCleanup;
     // before anything (and any thread) starts: no WebView2 switch from the user's environment
-    for name in webview_env_to_clear(std::env::vars_os().map(|(k, _)| k), automation::enabled()) {
+    // (kept only for the automation mode on a throwaway profile: the tools drive the page so)
+    let keep = automation::enabled() && !profile::is_default(profile::current());
+    for name in webview_env_to_clear(std::env::vars_os().map(|(k, _)| k), keep) {
         // SAFETY: nothing else runs yet in this process (no thread is started before this point)
         unsafe { std::env::remove_var(&name); }
+    }
+    // WebView2 policies (the registry, not this process) can also set its switches: said in the
+    // start log, without their values
+    #[cfg(windows)]
+    for (root, n) in platform::win::webview2_policy_overrides() {
+        restore::log(&format!("webview2: {n} policy setting(s) under {root}\\Software\\Policies\\Microsoft\\Edge\\WebView2 apply to mdmail's message view"));
     }
     // an update the user approved ("Install next time") installs before anything else (only when
     // no other mdmail runs: the installer would replace it while it is open). first_instance()

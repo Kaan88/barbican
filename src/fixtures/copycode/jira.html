@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, "Fira Sans", "Droid Sans", "Helvetica Neue", sans-serif; font-size: 14px; color: #172B4D; line-height: 20px; margin: 0; }
+.panel { margin: 9px 0; border: 1px solid #ccc; border-radius: 3px; }
+.code.panel .codeContent { background: #f5f5f5; padding: 9px 12px; }
+pre.code-java, pre.code-bash { margin: 0; font-family: "SFMono-Medium", "SF Mono", "Segoe UI Mono", "Roboto Mono", "Ubuntu Mono", Menlo, Consolas, Courier, monospace; font-size: 12px; line-height: 1.33; white-space: pre-wrap; word-wrap: break-word; }
+.code-keyword { color: #000091; }
+.code-quote { color: #009100; }
+.code-comment { color: #808080; }
+</style>
+</head>
+<body>
+<p><b>Ada Fernwood</b> commented on <a href="https://jira.example.com/browse/OPS-12">OPS-12</a>:</p>
+<p>Run this on the box:</p>
+<div class="code panel"><div class="codeContent panelContent">
+<pre class="code-bash"><code>sudo systemctl restart worker
+journalctl -u worker --since "10 min ago"</code></pre>
+</div></div>
+<div class="code panel"><div class="codeContent panelContent">
+<pre class="code-java"><code><span class="code-keyword">public</span> <span class="code-keyword">void</span> run() {
+    <span class="code-comment">// retry twice</span>
+    log.info(<span class="code-quote">"started"</span>);
+}</code></pre>
+</div></div>
+</body>
+</html>

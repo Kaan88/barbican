@@ -320,7 +320,9 @@ mod row_source_tests {
             let pw = std::env::var(var).expect("the loopback test password");
             let mut c = jmap::Client::connect(URL, user, &pw, "").expect("loopback sign-in");
             for key in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
-                if let Some(path) = c.session[key].as_str().and_then(|u| u.strip_prefix("http://localhost:18090/")) { c.session[key] = json!(format!("{URL}/{path}")); }
+                // the server advertises itself by name (http://localhost:18090, or https://localhost when it was
+                // started without its public URL): connect only to the loopback listener
+                if let Some(path) = c.session[key].as_str().and_then(|u| u.strip_prefix("http://localhost:18090/").or_else(|| u.strip_prefix("https://localhost/"))) { c.session[key] = json!(format!("{URL}/{path}")); }
             }
             c.set_live_session(c.session.clone());
             Arc::new(c)
@@ -377,13 +379,17 @@ mod row_source_tests {
         let mut alice_tagged: Vec<String> = import(&alice, &a_inbox, 1);
         let mut bob_tagged: Vec<String> = Vec::new();
         let mut bid = String::new();
+        // at most 700 of bob's (Stalwart counts made messages against its quota of 1000 temporary
+        // blobs, and the receipt below needs one): when the counters are further apart than that,
+        // the run goes on without a collision and says so
         for _ in 0..400 {
+            if bob_tagged.len() >= 700 { break; }
             let (a_top, b_top) = (num(alice_tagged.last().unwrap()).unwrap(), bob_tagged.last().and_then(|i| num(i)).unwrap_or(0));
             if let Some(same) = bob_tagged.iter().find(|b| alice_tagged.contains(b)) { bid = same.clone(); break; }
             if b_top < a_top {
                 // documents (the low half) apart: a batch while far, then one by one
                 let gap = ((a_top & 0xffff_ffff).saturating_sub(b_top & 0xffff_ffff)) as usize;
-                bob_tagged.extend(import(&bob, &inbox, if gap > 40 { (gap - 20).min(200) } else { 1 }));
+                bob_tagged.extend(import(&bob, &inbox, if gap > 40 { (gap - 20).min(200).min(700 - bob_tagged.len()).max(1) } else { 1 }));
             } else {
                 alice_tagged.extend(import(&alice, &a_inbox, 1));
             }
@@ -512,7 +518,7 @@ mod row_source_tests {
         d.missing_attachments = Some("plan.txt: the other account did not answer".into());
         let draft = alice.save_draft(&d, None, &Default::default()).expect("draft saved");
         let back = alice.email_body(&draft).unwrap();
-        assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some("plan.txt: the other account did not answer"));
+        assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some(crate::compose::MISSING_AGAIN));
         eprintln!("PASS a draft keeps its missing-attachments mark on the server");
 
         drop(_clean);
@@ -704,17 +710,95 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// A message's Copy code button: the text that showed in the block goes to the clipboard,
-    /// and the toast shows its start, its end and its line count (`reader::code_copy`). `off`:
-    /// how much of it was scrolled off screen; `why`: the page refused it (text cut off by its box).
-    pub(super) fn copy_code_block(&mut self, cx: &mut Cx<'_, Msg>, text: &str, off: usize, why: &str) {
-        let res = if why.is_empty() { reader::code_copy(text, off) } else { Err(reader::code_refused(why)) };
-        self.status = match res {
-            Ok((toast, copy)) => if crate::platform::copy_text(&copy) { toast } else { "Could not copy the code.".into() },
-            Err(why) => why,
-        };
-        self.rx.last = format!("copy code {} off {off} {why}", text.len());
+    /// A message's Copy code button (`card`: in that conversation card's page): the code block's
+    /// whole text is shown in the preview (`ui/code_dialog.rs`) and nothing is copied until Copy
+    /// there. `why`: the page posted no text ("size": too long to post).
+    pub(super) fn copy_code_block(&mut self, cx: &mut Cx<'_, Msg>, text: String, why: &str, card: Option<String>) {
+        // one preview at a time: another block's text while one is up is not taken
+        if self.rx.code.is_some() { return; }
+        self.rx.last = format!("copy code {} {why}", text.len());
+        let res = if why.is_empty() { crate::code_preview::preview(text) } else { Err(crate::code_preview::too_long()) };
+        match res {
+            Ok(p) => {
+                // the keys go to the dialog, never to the page under it (as for the body's menu;
+                // a background window never moves native focus, `body_page_focus`); the page gets
+                // the keyboard back after if it had it
+                let back = self.rx.web_focus;
+                let page = card.clone().map_or(crate::ui::body_menu::BodyPage::Reader, crate::ui::body_menu::BodyPage::Card);
+                let show = self.body_page_show(&page);
+                self.body_page_focus(&page, false);
+                self.focus.focus(Fid::Reader);
+                let mut d = crate::ui::code_dialog::CodeDialog::new(p, back, card);
+                d.show = show;
+                self.rx.code = Some(d);
+                self.popup_opened(cx);
+            }
+            Err(why) => self.status = why,
+        }
         cx.request_redraw_all();
+    }
+
+    /// Copy or Cancel in Copy code's preview: Copy writes the previewed text as it is (byte for
+    /// byte, `platform::copy_exact`) and says how many lines; the page gets the keyboard back if
+    /// it had it.
+    fn code_answer(&mut self, cx: &mut Cx<'_, Msg>, answer: crate::ui::code_dialog::Answer) {
+        let Some(d) = self.rx.code.take() else { return };
+        if answer == crate::ui::code_dialog::Answer::Copy {
+            self.status = if crate::platform::copy_exact(&d.preview.text) { d.preview.copied() } else { "Could not copy the code.".into() };
+        }
+        self.rx.last = format!("copy code {answer:?} {}", d.preview.text.len());
+        // the keyboard back to the page only when it had it, the reader still has the window's
+        // focus and that very page (its show) is still the one on screen
+        if d.back_to_page && self.focus.focused() == Some(Fid::Reader) {
+            let page = d.card.clone().map_or(crate::ui::body_menu::BodyPage::Reader, crate::ui::body_menu::BodyPage::Card);
+            let now = self.body_page_show(&page);
+            if now.is_some() && now == d.show { self.body_page_focus(&page, true); }
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn code_command_key(&mut self, cx: &mut Cx<'_, Msg>, name: KeyName, mods: Mods) -> String {
+        self.code_event(cx, &Event::Key(KeyPress { name: Some(name), mods, text: None, repeat: false }));
+        format!("ok open={} {}", self.rx.code.is_some(), self.status)
+    }
+
+    /// Input while Copy code's preview is up: it takes all of it.
+    pub(super) fn code_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(d) = self.rx.code.as_mut() else { return false };
+        if matches!(event, Event::Focus(false)) {
+            d.invalidate_frames();
+            cx.request_redraw_all();
+            return false;
+        }
+        if matches!(event, Event::PressLost { button: Button::Left }) {
+            d.lose_press();
+            cx.request_redraw_all();
+            return true;
+        }
+        if !matches!(event, Event::Key(_) | Event::PointerMove { .. } | Event::Press { .. }
+            | Event::Release { .. } | Event::Wheel { .. } | Event::Text(_)) { return false; }
+        let native = d.native_input.take();
+        let automation = native.is_none() && self.background;
+        if native.is_none() && !automation { return true; }
+        let input = native.unwrap_or_else(|| crate::ui::code_dialog::InputTime::new(cx.now(), None));
+        if !d.fresh(input) {
+            if matches!(event, Event::Release { button: Button::Left, .. }) { d.lose_press(); }
+            if matches!(event, Event::Key(_) | Event::Press { .. }) { cx.request_redraw_all(); }
+            return true;
+        }
+        let answer = match event {
+            Event::Key(k) => k.name.as_ref().and_then(|name| d.key(name, k.mods, k.repeat, input,
+                automation || crate::ui::code_dialog::native_keyboard(cx.window()))),
+            Event::PointerMove { x, y } => { if d.pointer(*x, *y, input) { cx.request_redraw_all(); } return true; }
+            Event::Press { x, y, button, clicks } => { d.press(*x, *y, *button, *clicks, input); None }
+            Event::Release { x, y, button } => d.release(*x, *y, *button, input),
+            Event::Wheel { dx, dy, .. } => { d.wheel(*dx, *dy); None }
+            Event::Text(_) => None,
+            _ => return false,
+        };
+        if let Some(a) = answer { self.code_answer(cx, a); }
+        cx.request_redraw_all();
+        true
     }
 
     fn phish_rows(&self, ids: &[String]) -> Vec<(String, Option<Value>, Vec<String>)> {

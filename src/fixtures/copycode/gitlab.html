@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+body { margin: 0; background-color: #fafafa; font-family: "GitLab Sans", -apple-system, "Segoe UI", Roboto, "Noto Sans", Ubuntu, Cantarell, "Helvetica Neue", sans-serif; font-size: 14px; line-height: 1.4; color: #333238; }
+table.wrapper { width: 100%; border-collapse: collapse; }
+td.content { background-color: #ffffff; padding: 18px 25px; border: 1px solid #ededed; }
+pre { margin: 12px 0; padding: 8px 12px; font-size: 13px; line-height: 1.6; color: #333238; background-color: #fbfafd; border: 1px solid #dcdcde; border-radius: 4px; overflow-x: auto; font-family: "GitLab Mono", "JetBrains Mono", "Menlo", "DejaVu Sans Mono", "Liberation Mono", "Consolas", "Ubuntu Mono", "Courier New", "andale mono", "lucida console", monospace; }
+pre code { padding: 0; background: none; font-size: inherit; color: inherit; font-family: inherit; }
+.code .line { display: inline; }
+.code .k { color: #a626a4; }
+.code .s { color: #50a14f; }
+.code .c { color: #737278; }
+.code .nf { color: #4078f2; }
+</style>
+</head>
+<body>
+<table class="wrapper"><tr><td class="content">
+<p>Pipeline #1234 failed for <b>main</b>. The job log ends with:</p>
+<pre class="code highlight"><code><span class="line">$ bundle exec rspec spec/models</span>
+<span class="line">Failures:</span>
+<span class="line">  1) User validates email</span></code></pre>
+<p>Suggested fix:</p>
+<pre class="code highlight js-syntax-highlight"><code><span class="line"><span class="k">def</span> <span class="nf">valid_email?</span>(address)</span>
+<span class="line">  <span class="c"># a plain check</span></span>
+<span class="line">  address.include?(<span class="s">"@"</span>)</span>
+<span class="line"><span class="k">end</span></span></code></pre>
+</td></tr></table>
+</body>
+</html>

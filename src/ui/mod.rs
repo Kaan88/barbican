@@ -27,6 +27,7 @@ pub mod composer;
 mod composer_dialog;
 mod composer_spell;
 mod confirm;
+pub mod code_dialog;
 pub mod contacts_page;
 pub mod files_page;
 pub mod calendar_page;

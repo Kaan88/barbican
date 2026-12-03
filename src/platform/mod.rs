@@ -271,7 +271,62 @@ pub fn utf16z(text: &str) -> Vec<u16> { text.encode_utf16().chain(std::iter::onc
 /// `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` (0) and
 /// `CanUploadToCloudClipboard` (0) formats. Elsewhere it is the plain clipboard (a history there
 /// is the desktop's own).
-pub fn copy_secret(text: &str) -> bool {
+pub fn copy_secret(text: &str) -> bool { set_clipboard(text, true) }
+
+/// Text to the clipboard exactly as given (Copy code's preview, v32-copycode): set as
+/// CF_UNICODETEXT through the Win32 clipboard, not piped through `clip.exe` (which reads its input
+/// in a code page and could change it). Refused (false) for text holding a NUL: the clipboard's
+/// text ends at the first one. Elsewhere it is the plain clipboard.
+pub fn copy_exact(text: &str) -> bool {
+    if text.contains('\0') { return false; }
+    #[cfg(windows)]
+    { set_clipboard(text, false) }
+    #[cfg(not(windows))]
+    { copy_text(text) }
+}
+
+/// The clipboard's Unicode text (tests: what Copy code wrote, read back).
+#[cfg(all(windows, test))]
+pub fn clipboard_text() -> Option<String> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalSize(mem: *mut c_void) -> usize;
+    }
+    unsafe {
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 { opened = true; break; }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        if !opened { return None; }
+        let h = GetClipboardData(13);
+        let mut out = None;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let units = std::slice::from_raw_parts(p, GlobalSize(h) / 2);
+                let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
+                out = String::from_utf16(&units[..end]).ok();
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+/// Sets `text` as the clipboard's Unicode text; `private`: also the formats that keep it out of
+/// clipboard history, the cloud clipboard and clipboard monitors.
+fn set_clipboard(text: &str, private: bool) -> bool {
     #[cfg(windows)]
     {
         use std::ffi::c_void;
@@ -324,7 +379,7 @@ pub fn copy_secret(text: &str) -> bool {
                 // the clipboard owns the block once it is set; on failure it is ours to free
                 if SetClipboardData(CF_UNICODETEXT, h).is_null() { GlobalFree(h); } else { ok = true; }
             }
-            if ok {
+            if ok && private {
                 for (name, value) in [("ExcludeClipboardContentFromMonitorProcessing", 1u32), ("CanIncludeInClipboardHistory", 0), ("CanUploadToCloudClipboard", 0)] {
                     let n: Vec<u16> = utf16z(name);
                     let f = RegisterClipboardFormatW(n.as_ptr());
@@ -341,6 +396,7 @@ pub fn copy_secret(text: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
+        let _ = private;
         copy_text(text)
     }
 }
