@@ -118,6 +118,10 @@ impl View {
         false
     }
 
+    fn handles_escape(&self, prompt: &TextArea) -> bool {
+        !prompt.menu_open() && (self.focus != Some(Hit::Prompt) || prompt.preedit().is_none())
+    }
+
     pub(super) fn escape(&mut self, pending: bool) -> bool {
         let dismissed_confirmation = self.close_confirmation.is_some();
         self.offer_close(None);
@@ -1034,7 +1038,8 @@ impl Shell {
             return has_keyboard;
         }
         if self.ai_menu_event(cx, event) { return true; }
-        if has_keyboard && !self.ai.prompt.menu_open() && matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)) {
+        if has_keyboard && self.ai.view.handles_escape(&self.ai.prompt)
+            && matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)) {
             if matches!(event, Event::Key(k) if !k.repeat) {
                 if self.ai.view.escape(self.ai.log.pending.is_some()) {
                     self.ai_hide(cx);
@@ -1245,6 +1250,31 @@ mod tests {
         assert_eq!(view.finish_drag(false), None);
         view.grip = Some(Grip { offset: 4.0, width: Some(510.0) });
         assert_eq!(view.finish_drag(true), Some(510.0));
+    }
+
+    #[test]
+    fn escape_goes_to_the_text_area_during_preedit_and_keeps_prompt_focus() {
+        let mut view = View { focus: Some(Hit::Prompt), ime: true, ..Default::default() };
+        let mut prompt = TextArea::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let area = Area::new(Rect::new(0.0, 0.0, 200.0, 50.0), Face::Ui, 13.0, 1.0);
+        let now = Instant::now();
+        prompt.set_text("Draft question");
+        assert!(view.handles_escape(&prompt)); // IME enabled, but no composition
+        let preedit = Event::Preedit(mdshared_ui::textfield::Preedit::new("か".into(), Some((0, 3))));
+        prompt.route(&mut gfx, area, true, Mods::default(), now, &preedit);
+        assert!(prompt.preedit().is_some());
+        assert!(!view.handles_escape(&prompt));
+        let escape = Event::Key(KeyPress { name: Some(KeyName::Escape), mods: Mods::default(), text: None, repeat: false });
+        assert!(prompt.route(&mut gfx, area, true, Mods::default(), now, &escape).0.taken());
+
+        // The input method reports that Escape cancelled the composition.
+        prompt.route(&mut gfx, area, true, Mods::default(), now, &Event::Preedit(None));
+        assert_eq!(view.focus, Some(Hit::Prompt));
+        assert_eq!(prompt.text(), "Draft question");
+        assert!(view.handles_escape(&prompt));
+        assert!(!view.escape(false));
+        assert_eq!(view.focus, Some(Hit::Transcript));
     }
 
     #[test]

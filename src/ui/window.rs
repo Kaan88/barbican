@@ -691,8 +691,7 @@ impl Shell {
             self.status = format!("{name} is not signed in here any more; add it again.");
             return;
         };
-        self.ai.reset();
-        self.ai.open = false;
+        if self.ai.open { self.ai_suspend(cx); }
         app::before_switch(&self.srv);
         self.switching = true;
         self.switch_then = then;
@@ -1106,6 +1105,7 @@ impl Shell {
         if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
         self.mlist.replace(Vec::new());
+        self.ai.supersede_navigation();
         self.close_reader(cx);
         self.reading = false;
         self.land_first_page(cx, load, demo_list);
@@ -1356,7 +1356,7 @@ impl Shell {
     /// Nothing open (another list, a selection of several): the pending loads and the delayed
     /// mark are dropped.
     fn close_reader(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.reader.guard.current().is_some() { self.ai_message_changed(cx); }
+        if self.reader.guard.current().is_some() { self.ai_context_changed(cx); }
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
         self.reader.many_unread = self.sel_unread();
@@ -1423,7 +1423,7 @@ impl Shell {
     }
 
     fn open_message_with_policy(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool) {
-        if self.reader.guard.current() != Some(id) { self.ai_message_changed(cx); }
+        if self.reader.guard.current() != Some(id) { self.ai_context_changed(cx); }
         // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
@@ -2565,8 +2565,13 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
-        // Navigating away or opening a composer hides the dock just as its Close button does.
-        if self.ai.open && !self.ai_visible() { self.ai_hide(cx); }
+        if self.ai.open && !self.ai_visible() {
+            if self.view != RailItem::Mail && self.composer.is_none() && !self.signed_out() {
+                self.ai_suspend(cx);
+            } else {
+                self.ai_hide(cx);
+            }
+        }
         self.refresh_files_preview_undo();
         self.load_copy_children(cx);
         // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)

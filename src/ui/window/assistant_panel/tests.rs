@@ -156,7 +156,7 @@ fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_appr
         name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
     });
     let mut panel = Panel::default();
-    for (change, cancels) in [(Panel::hide as fn(&mut Panel), true), (Panel::message_changed, false), (Panel::reset, true)] {
+    for (change, cancels) in [(Panel::hide as fn(&mut Panel), true), (Panel::context_changed, false), (Panel::reset, true)] {
         panel.open = true;
         let run = Run::new(None, None);
         let (cancel, approval_scope) = (run.cancel.clone(), run.approval_scope.clone());
@@ -228,17 +228,47 @@ fn a_reader_switch_blocks_queued_navigation_but_an_assistant_move_does_not() {
     panel.run = Some(Run::new(None, None));
     assert!(panel.run.as_mut().unwrap().begin_navigation());
 
-    panel.message_changed();
+    panel.context_changed();
     let run = panel.run.as_mut().unwrap();
     assert!(run.approval_scope.is_cancelled());
     run.end_navigation();
     assert!(run.begin_navigation());
     run.end_navigation();
 
-    panel.message_changed();
+    panel.context_changed();
     let run = panel.run.as_mut().unwrap();
     assert!(!run.begin_navigation());
     assert!(!run.cancel.is_cancelled());
+}
+
+#[test]
+fn changing_lists_supersedes_navigation_even_without_a_message_context() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.run = Some(Run::new(None, None));
+
+    panel.supersede_navigation();
+    assert!(!panel.run.as_mut().unwrap().begin_navigation());
+    assert!(panel.accepts_approval());
+}
+
+#[test]
+fn navigation_away_suspends_the_old_context_until_the_account_session_ends() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    let run = Run::new(None, None);
+    let cancel = run.cancel.clone();
+    panel.run = Some(run);
+    panel.suspend();
+    assert!(!panel.open);
+    assert!(!panel.accepts_approval());
+    assert!(!panel.run.as_mut().unwrap().begin_navigation());
+    assert!(!cancel.is_cancelled());
+
+    panel.reset();
+    assert!(cancel.is_cancelled());
+    assert!(panel.run.is_none());
+    assert!(panel.log.rows.is_empty());
 }
 
 #[test]

@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Assistant navigation becomes a transcript link if you switch folders with an empty reader or leave Mail. Escape cancels IME composition in the assistant prompt while keeping focus there.
+
 - Selecting a passage in another message invalidates old assistant approvals. Escape leaves the prompt, closing with an approval shows an inline confirmation, and navigation requested after a reader switch becomes an Open link.
 
 - The assistant preserves read-only replies when you change messages, verifies draft targets across accounts, joins the F6 pane cycle, and streams long code and email previews without reshaping completed lines.

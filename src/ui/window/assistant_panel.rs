@@ -136,19 +136,29 @@ impl Panel {
         self.view.hide();
     }
 
-    fn message_changed(&mut self) {
-        self.deny_approvals();
-        if let Some(run) = self.run.as_mut() {
-            if run.navigation == NavigationScope::Current { run.navigation = NavigationScope::Superseded; }
-            run.passage_subject = None;
+    pub(super) fn supersede_navigation(&mut self) {
+        if let Some(run) = self.run.as_mut().filter(|r| r.navigation == NavigationScope::Current) {
+            run.navigation = NavigationScope::Superseded;
         }
+    }
+
+    fn context_changed(&mut self) {
+        self.deny_approvals();
+        self.supersede_navigation();
+        if let Some(run) = self.run.as_mut() { run.passage_subject = None; }
         self.selection = None;
         self.view.invalidate_geometry();
     }
 
+    fn suspend(&mut self) {
+        self.context_changed();
+        self.open = false;
+        self.view.hide();
+    }
+
     fn set_passage(&mut self, passage: Passage) {
         if self.run.as_ref().is_some_and(|run| !run.matches_passage(&passage)) {
-            self.message_changed();
+            self.context_changed();
         }
         self.selection = Some(passage);
     }
@@ -518,8 +528,17 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    pub(super) fn ai_suspend(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai.suspend();
+        self.ai_clear_focus(cx);
+    }
+
     pub(super) fn ai_hide(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai.hide();
+        self.ai_clear_focus(cx);
+    }
+
+    fn ai_clear_focus(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai_release_focus();
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
         cx.set_ime_focus(None);
@@ -554,8 +573,8 @@ impl Shell {
         cx.set_ime_focus(None);
     }
 
-    pub(super) fn ai_message_changed(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.ai.message_changed();
+    pub(super) fn ai_context_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai.context_changed();
         self.ai_redraw(cx);
     }
 
@@ -623,6 +642,8 @@ impl Shell {
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
                 "close_confirmation": self.ai.log.pending.is_some() && self.ai.view.close_confirmation == self.ai.log.pending,
                 "dock_focused": self.ai_has_keyboard() && self.ai.view.focus == Some(Hit::Transcript),
+                "navigation_links": self.ai.log.rows.iter().filter(|entry| matches!(&entry.row,
+                    Row::Step { result, .. } if result.navigation.is_some())).count(),
                 "width": self.frame(cx).assistant.w,
                 "input_lines": self.ai.prompt.text().split('\n').count(),
                 "menu": self.ai.view.menu.is_some(),
@@ -755,6 +776,13 @@ The project review is on Thursday.".into()),
         }, cancel) {
             host.emit(AnswerEvent::Text("The demo recorded your approval.".into()));
         }
+    } else if prompt == "open the address book." {
+        // Give the background probe a chance to navigate before the fake tool returns.
+        std::thread::sleep(Duration::from_millis(750));
+        let ctx = tools::Ctx::new(&config::Settings::default(), host.clone(), Arc::new(tools::mail::MailStore::new(vec![], vec![])), cancel.clone());
+        let call = ai::ToolCall { id: "demo".into(), name: "open_address_book".into(), args: json!({}), invalid: false };
+        let result = tools::run_tool(&call, &ctx).unwrap_or_else(tools::Outcome::error);
+        host.emit(AnswerEvent::Step { call, result });
     } else if prompt.contains("tag") {
         let settings = config::Settings { actions: config::Actions::Ask, ..Default::default() };
         let ctx = tools::Ctx::new(&settings, host.clone(), Arc::new(tools::mail::MailStore::new(vec![], vec![])), cancel.clone());

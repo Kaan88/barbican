@@ -249,6 +249,9 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   resolved. A close request during approval shows a confirmation line before denying the action.
 - Navigation dispatched after a reader switch is offered as a transcript link. Message links use
   the tool’s verified login, account and email ID, with the subject fetched in that account.
+- Folder navigation also supersedes the run with an empty reader. Leaving Mail or starting an
+  account switch suspends the dock and revokes navigation. A completed account switch clears
+  its predecessor’s transcript. Escape stays in the prompt during IME composition.
 - The core owns conversation history, the frozen system prompt and the once-per-message context.
   Account changes and Stop cancel pending approvals. The window uses only connected sessions,
   and the open-message tool does not automatically mark the message as read. Showing folders
