@@ -127,28 +127,56 @@ impl Shell {
         }
     }
 
+    pub(super) fn mark_query_read(&mut self, cx: &mut Cx<'_, Msg>, account: Option<&str>, filter: Value) {
+        let Session::Live { client, user } = &self.session else { return };
+        if let Some(account) = account {
+            if let Err(error) = crate::shared_mail::check_read_filter(client, user, account, &filter) {
+                self.status = error.into();
+                return cx.request_redraw_all();
+            }
+        }
+        let session = client.clone();
+        let account_is_shared = account.is_some();
+        let scoped = account.map(|a| Arc::new(client.scoped(a)));
+        let writer = scoped.as_ref().unwrap_or(client);
+        self.status = "Marking as read\u{2026}".into();
+        crate::writeq::other(crate::writeq::global(), writer, move |c| {
+            if account_is_shared { crate::shared_mail::mark_read_by_query(c, filter) }
+            else { crate::ctxmenu::mark_read_by_query(c, filter) }
+        }, move |res| {
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&session) { return; }
+                sh.status = match res {
+                    Ok(n) => marked_note(n),
+                    Err(e) => format!("Could not mark them as read: {e}"),
+                };
+                if account_is_shared { sh.shared_refresh(false); }
+                sh.reload_folders_from(false);
+                sh.reload_list();
+                cx.request_redraw_all();
+            });
+        });
+        cx.request_redraw_all();
+    }
+
+    fn mark_all_read_allowed(&self) -> bool {
+        let filter = mail::list_filter();
+        if let (Session::Live { client, user }, Some(account)) = (&self.session, filter["__sharedAccount"].as_str()) {
+            return crate::shared_mail::check_read_filter(client, user, account, &filter["filter"]).is_ok();
+        }
+        self.shared_action_error(&mail::list_ids(), "read", self.open.as_deref().unwrap_or(mail::CONV)).is_none()
+    }
+
     /// Everything the list's filter finds is marked read (on the server, past the loaded rows),
     /// then the list and the counts are fetched again.
     pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
         let filter = mail::list_filter();
         let virtual_list = filter["unified"] == true || filter["scheduled"] == true;
         match &self.session {
-            Session::Live { client, .. } if !virtual_list => {
-                let c = client.clone();
-                self.status = "Marking as read\u{2026}".into();
-                // in the account's write lane, in order with the marks made before and after it
-                crate::writeq::other(crate::writeq::global(), client, move |c| crate::ctxmenu::mark_read_by_query(c, filter), move |res| {
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        sh.status = match res {
-                            Ok(n) => marked_note(n),
-                            Err(e) => format!("Could not mark them as read: {e}"),
-                        };
-                        sh.reload_folders();
-                        sh.reload_list();
-                        cx.request_redraw_all();
-                    });
-                });
+            Session::Live { .. } if !virtual_list => {
+                if let Some(account) = filter["__sharedAccount"].as_str() {
+                    self.mark_query_read(cx, Some(account), filter["filter"].clone());
+                } else { self.mark_query_read(cx, None, filter); }
             }
             // the demo, and the virtual lists (no one query finds them): the loaded rows
             _ => {
@@ -181,14 +209,17 @@ impl Shell {
                 if self.searching.is_some() { items.push(Item::new(Pick::Do(reading::Cmd::Refresh), "Refresh").icon(icons::RELOAD)); }
                 items.extend(vec![
                     Item::new(Pick::Do(reading::Cmd::SelectAll), all).icon(icons::CHECK).hint("Ctrl+A"),
-                    Item::new(Pick::Do(reading::Cmd::MarkAllRead), "Mark all as read").icon(icons::UNREAD),
+                    Item::new(Pick::Do(reading::Cmd::MarkAllRead), "Mark all as read").icon(icons::UNREAD).enabled(self.mark_all_read_allowed()),
                 ]);
                 self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
                 self.head_menu = Some(part);
             }
             HeadPart::SelMore => {
                 let ids = self.targets(true);
-                let mut items: Vec<Item<Pick>> = self.sel_hidden.iter().map(|a| Item::new(Pick::Do(self.sel_cmd(*a, &ids)), a.label()).icon(a.icon())).collect();
+                let mut items: Vec<Item<Pick>> = self.sel_hidden.iter().map(|a| {
+                    let cmd = self.sel_cmd(*a, &ids);
+                    Item::new(Pick::Do(cmd.clone()), a.label()).icon(a.icon()).enabled(self.selection_action_allowed(&cmd, &ids))
+                }).collect();
                 // as the list's own menu: only once a report address is set (Settings > Security)
                 if self.demo || crate::phish::setup_cached().is_some() {
                     items.push(Item::new(Pick::Do(reading::Cmd::Phish), "Report phishing…").icon(icons::SHIELD));
@@ -220,16 +251,30 @@ impl Shell {
     /// The mail command of a selection bar action on `ids`.
     fn sel_cmd(&self, a: SelAct, ids: &[String]) -> reading::Cmd {
         use reading::Cmd;
-        let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
-        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
         match a {
             SelAct::Archive => Cmd::Mail("archive".into()),
             SelAct::Delete => Cmd::Mail("delete".into()),
-            SelAct::Read => Cmd::Mail(if unread { "read!" } else { "unread!" }.into()),
-            SelAct::Spam => Cmd::Mail(if junk { "notspam" } else { "spam" }.into()),
+            SelAct::Read => {
+                let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
+                Cmd::Mail(if unread { "read!" } else { "unread!" }.into())
+            }
+            SelAct::Spam => {
+                let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+                Cmd::Mail(if junk { "notspam" } else { "spam" }.into())
+            }
             SelAct::Move => Cmd::Move,
             SelAct::Tag => Cmd::Tag,
         }
+    }
+
+    fn selection_action_allowed(&self, cmd: &reading::Cmd, ids: &[String]) -> bool {
+        let action = match cmd {
+            reading::Cmd::Mail(action) => action.as_str(),
+            reading::Cmd::Move => "move",
+            reading::Cmd::Tag => "tag",
+            _ => return true,
+        };
+        self.shared_action_error(ids, action, self.open.as_deref().unwrap_or(mail::CONV)).is_none()
     }
 
     /// The head's part under the pointer.
@@ -337,8 +382,17 @@ impl Shell {
         let slots = ((room / (BTN + SEL_GAP)).floor().max(0.0)) as usize;
         let shown = slots.saturating_sub(1).min(SelAct::ALL.len());
         self.sel_hidden = SelAct::ALL[shown..].to_vec();
+        let ids = self.targets(true);
+        let has_shared = ids.iter().any(|id| crate::shared_mail::is_shared(id));
         for a in &SelAct::ALL[..shown] {
-            self.icon_button(p, Rect::new(x, by, BTN, BTN), HeadPart::Sel(*a), a.icon());
+            let r = Rect::new(x, by, BTN, BTN);
+            let part = HeadPart::Sel(*a);
+            if !has_shared || self.selection_action_allowed(&self.sel_cmd(*a, &ids), &ids) {
+                self.icon_button(p, r, part, a.icon());
+            } else {
+                p.icon(a.icon(), m.icon, r.cx(), r.cy(), pal.faint);
+                self.head_geo.push((part, r));
+            }
             x += BTN + SEL_GAP;
         }
         if slots >= 1 {

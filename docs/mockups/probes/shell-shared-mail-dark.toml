@@ -1,0 +1,29 @@
+mock = "shell-sidebar-expanded"
+theme = "dark"
+demo = "mockups"
+steps = ["fold off", "head on", "shared-demo", "open 0", "tree ?? Studio", "wheel 150 620 0 -360", "sleep 0.3"]
+
+[[probe]]
+id = "shared.sidebar-divider"
+pkg = "V32"
+kind = "edge"
+axis = "x"
+line = 550
+from = 270
+to = 301
+token = "--line"
+ctol = 3
+expect = 284
+tol = 1
+
+[[probe]]
+id = "shared.compose-alignment"
+pkg = "V32"
+kind = "edge"
+axis = "y"
+line = 110
+from = 40
+to = 140
+token = "--accent"
+expect = 94
+tol = 2

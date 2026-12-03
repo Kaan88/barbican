@@ -534,6 +534,7 @@ pub struct Look {
     pub avatar_hot: Option<usize>,
     pub button_hot: Option<RowAction>,
     pub button_focus: Option<usize>,
+    pub blocked_buttons: Vec<RowAction>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -674,11 +675,12 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                     .map(|(_, rect)| rect.x - 4.0).fold(f32::INFINITY, f32::min);
                 draw_row(p, cols, m, r, row, st, sender_look, right, controls.code_rect(r, m, row), controls.more);
                 for (action, rect) in parts {
-                    if (hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More) {
+                    let blocked = hot && look.blocked_buttons.contains(&action);
+                    if !blocked && ((hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More)) {
                         p.rbox(rect, 4.0, if hot && look.button_hot == Some(action) { pal.press } else { pal.popup });
                     }
                     if action == RowAction::More && look.button_focus == Some(i) { mdshared_ui::focus::draw_ring(p, &pal, rect, 4.0); }
-                    let ink = if action == RowAction::Star && row.flagged { [0xc2, 0x8a, 0x00] } else { pal.muted };
+                    let ink = if blocked { pal.faint } else if action == RowAction::Star && row.flagged { [0xc2, 0x8a, 0x00] } else { pal.muted };
                     p.icon(action.icon(), 14.0, rect.cx(), rect.cy(), ink);
                 }
             }
