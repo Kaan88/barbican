@@ -1012,7 +1012,7 @@ impl Shell {
         self.want_search_snippets();
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
-            if self.mlist.index_of(&id).is_none() && !self.reading { self.close_reader(cx); }
+            if mail::email(&id).is_none() && !self.reading { self.close_reader(cx); }
         }
         cx.request_redraw_all();
     }
@@ -1025,8 +1025,8 @@ impl Shell {
             (Session::Demo { account }, Some(src)) => {
                 let n = mail::page_size();
                 let page = match src {
-                    DemoList::Folder(id) => demo::page(*account, id, m.pos(), n, self.demo_now),
-                    DemoList::Search(hits) => demo::search_page(*account, hits, m.pos(), n, self.demo_now),
+                    DemoList::Folder(id) => demo::page(*account, id, m.pos(), n, self.demo_now, mail::list_collapsed()),
+                    DemoList::Search(hits) => demo::search_page(*account, hits, m.pos(), n, self.demo_now, mail::list_collapsed()),
                 };
                 self.more_landed(cx, &m, Ok(page));
             }
@@ -1097,7 +1097,7 @@ impl Shell {
         let c = client.clone();
         let Some(job) = mail::start_reload() else { return };
         std::thread::spawn(move || {
-            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first);
+            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 mail::reload_landed(&c, &job, res);
@@ -1116,7 +1116,7 @@ impl Shell {
         self.reload_folders_from(true);
         let Some(job) = mail::start_reload() else { return self.writes_stale.landed(true) };
         std::thread::spawn(move || {
-            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first);
+            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.writes_stale.landed(res.is_ok());

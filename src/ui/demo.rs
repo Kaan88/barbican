@@ -121,7 +121,7 @@ pub fn mailboxes(account: usize) -> Vec<Value> {
             "parentId": if parent.is_empty() { Value::Null } else { json!(mailbox_id(account, parent)) },
             "role": if role.is_empty() { Value::Null } else { json!(role) },
             "sortOrder": i,
-            "totalEmails": n,
+            "totalEmails": total(account, &id),
             "unreadEmails": unread,
             "totalThreads": n,
             "unreadThreads": unread,
@@ -134,6 +134,7 @@ pub fn mailboxes(account: usize) -> Vec<Value> {
 
 /// How many messages a folder holds.
 pub fn total(account: usize, mailbox: &str) -> usize {
+    if account == 0 && is_mock_inbox(mailbox) { return super::demo_mock::ROWS.iter().map(|r| r.thread).sum(); }
     tree_of(account).iter().find(|s| mailbox_id(account, s.0) == mailbox).map(|s| s.4).unwrap_or(0)
 }
 
@@ -206,7 +207,11 @@ fn gap_secs(n: usize) -> i64 { (2 * 365 * 24 * 3600 / n.max(1) as i64).clamp(600
 /// Message `k` (0 is the newest) of a folder, as Email/get returns it, received relative to
 /// `now` (seconds since the epoch).
 pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
-    if account == 0 && is_mock_inbox(mailbox) && k < super::demo_mock::ROWS.len() { return super::demo_mock::message(k, mailbox, now); }
+    if account == 0 && is_mock_inbox(mailbox) {
+        let n = super::demo_mock::ROWS.len();
+        if k < n { return super::demo_mock::message(k, mailbox, now); }
+        if let Some(reply) = super::demo_mock::replies(mailbox, now).nth(k - n) { return reply; }
+    }
     let role = role_of(account, mailbox);
     let n = total(account, mailbox);
     let gap = gap_secs(n);
@@ -313,8 +318,11 @@ pub fn body(id: &str, now: i64) -> Option<Value> {
     let (mailbox, k) = id.rsplit_once("-m")?;
     let k: usize = k.parse().ok()?;
     let account: usize = mailbox.strip_prefix('a')?.split('-').next()?.parse().ok()?;
+    if account == 0 && is_mock_inbox(mailbox) {
+        return if k < super::demo_mock::ROWS.len() { Some(super::demo_mock::body(k, mailbox, now)) }
+            else { super::demo_mock::thread_body(id, now) };
+    }
     if k >= total(account, mailbox) { return None; }
-    if account == 0 && is_mock_inbox(mailbox) { return Some(super::demo_mock::body(k, mailbox, now)); }
     let mut m = message(account, mailbox, k, now);
     let r = seed(account, mailbox, k, 3);
     let from = m["from"][0]["name"].as_str().unwrap_or("").split(' ').next().unwrap_or("").to_string();
@@ -556,7 +564,8 @@ fn search_terms(account: usize, p: &crate::gsearch::Parsed, now: i64, folder: Op
 }
 
 /// A page of search results (`search`), as `page` makes one of a folder.
-pub fn search_page(account: usize, hits: &[(String, usize)], pos: usize, n: usize, now: i64) -> ListPage {
+pub fn search_page(account: usize, hits: &[(String, usize)], pos: usize, n: usize, now: i64, collapse: bool) -> ListPage {
+    if collapse { return conversation_page(account, hits.iter().map(|(id, k)| message(account, id, *k, now)), pos, n); }
     let emails: Vec<Value> = hits.iter().skip(pos).take(n).map(|(id, k)| message(account, id, *k, now)).collect();
     let mut threads: HashMap<String, usize> = HashMap::new();
     for m in &emails {
@@ -568,15 +577,29 @@ pub fn search_page(account: usize, hits: &[(String, usize)], pos: usize, n: usiz
 /// A page of a folder's list, newest first, as the server path's first page arrives
 /// (`mail::fetch_list`): `n` messages from `pos`, the folder's total, and each conversation's
 /// size among them.
-pub fn page(account: usize, mailbox: &str, pos: usize, n: usize, now: i64) -> ListPage {
+pub fn page(account: usize, mailbox: &str, pos: usize, n: usize, now: i64, collapse: bool) -> ListPage {
     let total = total(account, mailbox);
+    if collapse { return conversation_page(account, (0..total).map(|k| message(account, mailbox, k, now)), pos, n); }
+    if account == 0 && is_mock_inbox(mailbox) {
+        let mut all: Vec<_> = (0..total).map(|k| message(account, mailbox, k, now)).collect();
+        all.sort_by_key(|m| std::cmp::Reverse(crate::thread_rows::timestamp(m)));
+        return ListPage { emails: all.into_iter().skip(pos).take(n).collect(), total, threads: super::demo_mock::thread_sizes(mailbox), ..Default::default() };
+    }
     let emails: Vec<Value> = (pos..(pos + n).min(total)).map(|k| message(account, mailbox, k, now)).collect();
     let mut threads: HashMap<String, usize> = HashMap::new();
     for m in &emails {
         *threads.entry(m["threadId"].as_str().unwrap_or("").to_string()).or_default() += 1;
     }
-    if account == 0 && is_mock_inbox(mailbox) { threads = super::demo_mock::thread_sizes(mailbox); }
     ListPage { emails, total, threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false }
+}
+
+fn conversation_page(account: usize, emails: impl Iterator<Item = Value>, pos: usize, n: usize) -> ListPage {
+    let me = ACCOUNTS[account.min(ACCOUNTS.len() - 1)].1;
+    let rows = crate::thread_rows::collapse(emails.collect(), me);
+    let total = rows.len();
+    let emails: Vec<_> = rows.into_iter().skip(pos).take(n).collect();
+    let threads = emails.iter().filter_map(|m| Some((crate::thread_rows::key(m)?.to_string(), crate::thread_rows::members(m).count()))).collect();
+    ListPage { emails, total, threads, ..Default::default() }
 }
 
 /// The account's Inbox id.
@@ -695,7 +718,7 @@ mod tests {
     #[test]
     fn messages_are_newest_first_over_many_dates() {
         let inbox = inbox(0);
-        let p = page(0, &inbox, 0, 1800, NOW);
+        let p = page(0, &inbox, 0, 1800, NOW, false);
         assert_eq!(p.emails.len(), 1800);
         assert_eq!(p.total, 1800);
         let times: Vec<i64> = p.emails.iter().map(|m| chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str().unwrap()).unwrap().timestamp()).collect();
@@ -705,9 +728,9 @@ mod tests {
         assert!((NOW - times.last().unwrap()) / 86_400 > 365, "the oldest is over a year old");
         // the same message every time it is asked for
         assert_eq!(message(0, &inbox, 7, NOW), p.emails[7]);
-        assert_eq!(page(0, &inbox, 50, 50, NOW).emails[0], p.emails[50]);
+        assert_eq!(page(0, &inbox, 50, 50, NOW, false).emails[0], p.emails[50]);
         // a page past the end is short
-        assert_eq!(page(0, &inbox, 1790, 50, NOW).emails.len(), 10);
+        assert_eq!(page(0, &inbox, 1790, 50, NOW, false).emails.len(), 10);
     }
 
     #[test]
@@ -754,7 +777,7 @@ mod tests {
     fn a_search_finds_across_the_folders_newest_first() {
         let hits = search(0, "invoice", NOW, None);
         assert!(!hits.is_empty());
-        let p = search_page(0, &hits, 0, 20, NOW);
+        let p = search_page(0, &hits, 0, 20, NOW, false);
         assert_eq!(p.total, hits.len());
         for m in &p.emails {
             let hay = format!("{} {} {} {}", m["subject"], m["preview"], m["from"][0]["name"], m["from"][0]["email"]).to_lowercase();

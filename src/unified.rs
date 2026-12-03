@@ -413,38 +413,85 @@ fn inbox_of(list: &[Value]) -> Option<&Value> {
 type SourcePage = (Vec<Value>, usize, HashMap<String, usize>, i64);
 
 /// One page of a source's inbox (optionally narrowed by a text search).
-fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize) -> Result<SourcePage, String> {
+fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, collapse: bool) -> Result<SourcePage, String> {
     let boxes = mailboxes_of(&src.client, &src.account)?;
     let inbox = inbox_of(&boxes).ok_or_else(|| format!("{}: no inbox", src.user))?;
     let unread = inbox["unreadEmails"].as_i64().unwrap_or(0);
     let inbox_id = inbox["id"].as_str().unwrap_or("").to_string();
     let filter = match text {
-        Some(t) => json!({"operator": "AND", "conditions": [{"inMailbox": inbox_id}, {"text": t}]}),
+        Some(t) => {
+            let mut conditions = crate::gsearch::mail_conditions(&crate::gsearch::parse(t));
+            conditions.insert(0, json!({"inMailbox": inbox_id}));
+            json!({"operator": "AND", "conditions": conditions})
+        }
         None => json!({"inMailbox": inbox_id}),
     };
-    let r = src.client.call(json!([
+    let (mut emails, total, threads) = if collapse {
+        // Re-read the source's loaded prefix on paging. A raw offset by displayed
+        // row count would split long threads and repeat them on the next page.
+        source_conversations(&src.client, &src.account, &filter, position + limit)?
+    } else {
+        let r = src.client.call(json!([
         ["Email/query", {"accountId": src.account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
             "position": position, "limit": limit, "calculateTotal": true}, "0"],
         ["Email/get", {"accountId": src.account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
             "properties": crate::jmap::email_list_properties()}, "1"],
         ["Thread/get", {"accountId": src.account, "#ids": {"resultOf": "1", "name": "Email/get", "path": "/list/*/threadId"}}, "2"]
     ]))?;
-    let total = r[0][1]["total"].as_u64().unwrap_or(0) as usize;
-    let mut emails = r[1][1]["list"].as_array().cloned().unwrap_or_default();
+        (r[1][1]["list"].as_array().cloned().unwrap_or_default(),
+            r[0][1]["total"].as_u64().unwrap_or(0) as usize,
+            r[2][1]["list"].as_array().cloned().unwrap_or_default())
+    };
     let shared = src.shared.then_some(src.account.as_str());
-    let threads = r[2][1]["list"].as_array().map(|l| l.iter().filter_map(|t| {
+    let threads = threads.iter().filter_map(|t| {
         Some((row_id(&src.user, shared, t["id"].as_str()?), t["emailIds"].as_array()?.len()))
-    }).collect()).unwrap_or_default();
+    }).collect();
     let key = src.key();
     let host = crate::avatars::host_of(&src.client.base);
     for m in &mut emails {
         let roles = roles_in(&boxes, m);
         crate::auth::prepare_sender_row(m, &host, &roles, false);
         tag_row(m, &src.user, shared, &key);
+        if let Some(others) = m["__threadMembers"].as_array_mut() {
+            for other in others { tag_row(other, &src.user, shared, &key); }
+        }
     }
     // the rows' folders are this account's: their roles and move targets are read from here
     remember_boxes(&key, boxes);
     Ok((emails, total, threads, unread))
+}
+
+/// Read enough messages for a page of conversations. Grouping is local to this
+/// JMAP account. The count query needs no Email/get and supplies the exact total.
+fn source_conversations(c: &Client, account: &str, filter: &Value, limit: usize) -> Result<(Vec<Value>, usize, Vec<Value>), String> {
+    let r = c.call(json!([["Email/query", {"accountId": account, "filter": filter,
+        "collapseThreads": true, "limit": 0, "calculateTotal": true}, "count"]]))?;
+    let total = r[0][1]["total"].as_u64().ok_or("The server did not return a conversation count.")? as usize;
+    let mut rows = vec![];
+    let mut seen = HashSet::new();
+    let mut pos = 0;
+    while rows.len() < total.min(limit) {
+        let r = c.call(json!([
+            ["Email/query", {"accountId": account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
+                "position": pos, "limit": limit.min(c.max_get()).max(1)}, "0"],
+            ["Email/get", {"accountId": account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
+                "properties": crate::jmap::email_list_properties()}, "1"]
+        ]))?;
+        let ids = r[0][1]["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if ids.is_empty() { break; }
+        pos += ids.len();
+        let mut page = r[1][1]["list"].as_array().cloned().unwrap_or_default();
+        // Group in the query's chronological order so an older pinned reply
+        // cannot take the lead.
+        let order: HashMap<_, _> = ids.iter().enumerate().filter_map(|(i, v)| Some((v.as_str()?, i))).collect();
+        page.sort_by_key(|m| order.get(m["id"].as_str().unwrap_or("")).copied().unwrap_or(usize::MAX));
+        rows.extend(page.into_iter().filter(|m| crate::thread_rows::key(m).is_none_or(|t| seen.insert(t.to_string())))
+            .take(total.min(limit) - rows.len()));
+    }
+    let tids: Vec<_> = seen.into_iter().map(Value::from).collect();
+    let threads = c.get_all("Thread/get", account, &tids, None)?;
+    c.fill_conversations(account, filter, &mut rows, &threads)?;
+    Ok((rows, total, threads))
 }
 
 /// Give a fetched message its unified row id (the server id stays in `__id`) and source.
@@ -467,7 +514,7 @@ fn ts(m: &Value) -> i64 {
 pub fn merge_sorted(list: &mut Vec<Value>) {
     let mut seen = HashSet::new();
     list.retain(|m| seen.insert((m["__src"].as_str().unwrap_or("").to_string(), m["id"].as_str().unwrap_or("").to_string())));
-    list.sort_by_key(|m| (m["keywords"]["$pinned"] != true, std::cmp::Reverse(ts(m))));
+    list.sort_by_key(|m| (!crate::thread_rows::any_keyword(m, "$pinned"), std::cmp::Reverse(ts(m))));
 }
 
 /// Per-source counts of loaded rows: the position of each source's next page.
@@ -483,14 +530,14 @@ pub type Page = (Vec<Value>, usize, HashMap<String, usize>);
 
 /// One merged page: each source from `pos[key]` (0 when absent), `limit[key]` messages
 /// (`default_limit` when absent). Returns (emails, summed total, thread sizes).
-pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize) -> Result<Page, String> {
+pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool) -> Result<Page, String> {
     let srcs = sources();
     if srcs.is_empty() { return Err("No account is connected.".into()); }
     let handles: Vec<_> = srcs.into_iter().map(|s| {
         let p = pos.get(&s.key()).copied().unwrap_or(0);
         let l = limit.get(&s.key()).copied().unwrap_or(default_limit).max(1);
         let text = text.clone();
-        std::thread::spawn(move || (s.key(), source_page(&s, text.as_deref(), p, l)))
+        std::thread::spawn(move || (s.key(), source_page(&s, text.as_deref(), p, l, collapse)))
     }).collect();
     let (mut all, mut total, mut threads, mut errs) = (vec![], 0, HashMap::new(), vec![]);
     let mut counts = HashMap::new();

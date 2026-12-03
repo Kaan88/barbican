@@ -116,7 +116,7 @@ impl Shell {
     }
 
     /// The list shown again from the top (a tab, refresh in the demo).
-    fn relist(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(super) fn relist(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.searching.is_some() {
             self.searching = None;
             self.run_search(cx, false);

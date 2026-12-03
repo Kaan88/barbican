@@ -274,7 +274,9 @@ impl Shell {
         Some(match part {
             HeadPart::Name => {
                 let (total, _) = mail::list_counts();
-                if total == 1 { "1 message".to_string() } else { format!("{} messages", fmt_count(total)) }
+                let noun = if mail::list_collapsed() { "conversation" } else { "message" };
+                let suffix = if total == 1 { "" } else { "s" };
+                format!("{} {noun}{suffix}", fmt_count(total))
             }
             HeadPart::Refresh => tip::keyed("Refresh", Cmd::Refresh),
             HeadPart::Sel(a) => {

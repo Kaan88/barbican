@@ -154,8 +154,7 @@ impl Shell {
     /// account on screen. True when every account's part was sent.
     fn undo_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo) -> bool {
         let phish = u.action == "phish";
-        let listed: Vec<_> = u.rows.iter().filter(|(index, _)| *index != usize::MAX).cloned().collect();
-        if mail::restore_rows(u.generation, &listed) {
+        if mail::restore_rows(u.generation, &u.rows) {
             self.mlist.rebuild(mail::list_rows());
             // the rows came back above what the list kept in view: the first of them shows
             if let Some(r) = u.ids().first().and_then(|id| self.mlist.index_of(id)) { self.mlist.reveal(r); }

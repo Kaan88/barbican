@@ -63,7 +63,7 @@ pub enum Ask {
     SettingsReset,
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
-    Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<String> },
+    Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<String>, conversations: Option<usize> },
     Phish { ids: Vec<String>, address: String, omitted: String },
     BlockSender { id: String, sender: String, rule: Value },
     ReplaceContact { name: String, address: String },
@@ -541,8 +541,13 @@ impl Shell {
                 "Only messages saved in this file will be moved.".into(),
                 if *action == "archive" { "Archive" } else { "Move to Trash" },
             ),
-            Ask::Mail { ids, action, permanent, .. } => {
-                let what = if ids.len() == 1 { "this message".into() } else { format!("{} messages", ids.len()) };
+            Ask::Mail { ids, action, permanent, conversations, .. } => {
+                let what = match conversations {
+                    Some(1) => "this conversation".into(),
+                    Some(n) => format!("{n} conversations"),
+                    None if ids.len() == 1 => "this message".into(),
+                    None => format!("{} messages", ids.len()),
+                };
                 if !permanent.is_empty() && permanent.len() != ids.len() {
                     (format!("Delete {} for good and move {} to Trash?", permanent.len(), ids.len() - permanent.len()),
                         "Messages deleted for good cannot be restored.".into(), "Delete messages")
@@ -617,7 +622,7 @@ impl Shell {
             Ask::Phish { ids, address, .. } => self.report_phishing(cx, ids, &address),
             Ask::BlockSender { id, rule, .. } => self.save_reader_rule(cx, &id, rule),
             Ask::ReplaceContact { name, address } => self.open_sender_contact(&name, &address),
-            Ask::Mail { ids, action, generation, card, permanent } => {
+            Ask::Mail { ids, action, generation, card, permanent, .. } => {
                 let ids = (generation == mail::list_generation())
                     .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::email(id).is_some() })).flatten();
                 let folder = if card { mail::CONV } else { self.open.as_deref().unwrap_or_default() };

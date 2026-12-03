@@ -31,6 +31,131 @@ struct Cleanup<'a> {
     extra: Vec<Box<dyn FnOnce() + 'a>>,
 }
 
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_conversation_rows() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    use crate::{mail, thread_rows, ui::actions, undo};
+
+    let alice = Arc::new(connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD"));
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let tag = format!("v32thread{}", chrono::Utc::now().timestamp_millis());
+    struct ExactCleanup<'a> { client: &'a Client, ids: Vec<String> }
+    impl Drop for ExactCleanup<'_> {
+        fn drop(&mut self) {
+            if !self.ids.is_empty() {
+                assert_eq!(self.client.destroy(&self.ids).expect("clean up test messages"), self.ids.len());
+                eprintln!("Cleaned all {} fixtures by id", self.ids.len());
+            }
+        }
+    }
+    let mut cleanup = ExactCleanup { client: &alice, ids: vec![] };
+    let roles = alice.role_ids().unwrap();
+    let (inbox, sent, trash) = (&roles["inbox"], &roles["sent"], &roles["trash"]);
+    let mut create = |i: u32, folder: &str, reply: bool, subject: &str, own: bool, seen: bool, starred: bool| {
+        let (sender, receiver) = if own { (&alice.username, &bob.username) } else { (&bob.username, &alice.username) };
+        let mut keywords = serde_json::Map::new();
+        if seen { keywords.insert("$seen".into(), json!(true)); }
+        if starred { keywords.insert("$flagged".into(), json!(true)); }
+        let mut m = json!({
+            "mailboxIds": {folder: true}, "keywords": keywords,
+            "from": [{"email": sender}], "to": [{"email": receiver}], "messageId": [format!("{tag}.{i}@barbican.test")],
+            "subject": subject, "receivedAt": format!("2026-12-03T10:00:{i:02}Z"),
+            "bodyStructure": {"partId": "t", "type": "text/plain"}, "bodyValues": {"t": {"value": "Local conversation fixture."}}
+        });
+        if reply {
+            m["inReplyTo"] = json!([format!("{tag}.01@barbican.test")]);
+            m["references"] = m["inReplyTo"].clone();
+        } else if i == 1 {
+            m["messageId"] = json!([format!("{tag}.01@barbican.test")]);
+        }
+        let r = alice.call(json!([["Email/set", {"accountId": alice.account, "create": {"fixture": m}}, "c"]])).unwrap();
+        let id = r[0][1]["created"]["fixture"]["id"].as_str().unwrap_or_else(|| panic!("fixture create: {}", r[0][1])).to_string();
+        cleanup.ids.push(id.clone());
+        id
+    };
+    let subject = format!("{tag} reply plan");
+    let root = create(1, inbox, false, &subject, false, false, false);
+    let sent_id = create(2, sent, true, &format!("Re: {subject}"), true, true, false);
+    let second = create(3, inbox, true, &format!("Re: {subject}"), false, true, true);
+    let different = create(4, inbox, false, &format!("{tag} independent fixture"), false, true, false);
+    let read = |ids: &[String]| alice.get_all("Email/get", &alice.account, &ids.iter().cloned().map(Value::from).collect::<Vec<_>>(),
+        Some(&json!(["id", "mailboxIds", "keywords", "threadId"]))).unwrap();
+    let tid = read(std::slice::from_ref(&root))[0]["threadId"].clone();
+    let filter = json!({"inMailbox": inbox});
+    let page = alice.list_page(filter.clone(), 0, None, 50, true).unwrap();
+    let row = |emails: &[Value]| -> Value {
+        let found: Vec<_> = emails.iter().filter(|m| m["threadId"] == tid).collect();
+        assert_eq!(found.len(), 1);
+        found[0].clone()
+    };
+    let find = |m: &Value| thread_rows::members(m).map(|m| m["id"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(row(&page.emails)["id"], second);
+    assert_eq!(find(&row(&page.emails)), [root.clone(), second.clone()].into_iter().collect());
+    assert!(thread_rows::unread(&row(&page.emails)));
+    assert_eq!(page.threads[tid.as_str().unwrap()], 3);
+    let sent_page = alice.list_page(json!({"inMailbox": sent}), 0, None, 50, true).unwrap();
+    assert_eq!(find(&row(&sent_page.emails)), [sent_id.clone()].into_iter().collect());
+    assert_eq!(alice.list_page(filter.clone(), 0, None, 50, false).unwrap().emails.iter().filter(|m| m["threadId"] == tid).count(), 2);
+    eprintln!("PASS Inbox collapses two replies, Sent has its own row, and per-message mode shows two Inbox rows");
+
+    let (send, events) = mpsc::channel();
+    let listener = alice.clone();
+    std::thread::spawn(move || {
+        let _ = listener.watch(&["Email", "Thread"], &mut |event| {
+            let stop = matches!(&event, jmap::PushEvent::State(v) if crate::livesync::pushed_types(v, &listener.account).contains("Email"));
+            send.send(event).is_ok() && !stop
+        });
+    });
+    assert_eq!(events.recv_timeout(Duration::from_secs(10)).unwrap(), jmap::PushEvent::Open);
+    let reply = create(5, inbox, true, &format!("Re: {subject}"), false, false, false);
+    loop {
+        if let jmap::PushEvent::State(v) = events.recv_timeout(Duration::from_secs(20)).unwrap() {
+            if crate::livesync::pushed_types(&v, &alice.account).contains("Email") { break; }
+        }
+    }
+    let mut rows = page.emails;
+    let mut total = page.total;
+    let mut sizes = page.threads;
+    let delta = alice.list_delta(&filter, page.query_state.as_deref().unwrap(), page.email_state.as_deref().unwrap(),
+        page.thread_state.as_deref().unwrap(), true, &rows).unwrap().expect("collapsed queryChanges");
+    jmap::apply_list_delta(&mut rows, &mut total, &mut sizes, &delta);
+    assert_eq!(row(&rows)["id"], reply);
+    assert_eq!(sizes[tid.as_str().unwrap()], 4);
+    assert_eq!(total, page.total);
+    eprintln!("PASS SSE Email push plus collapsed Email/queryChanges replaced the representative without adding a row");
+
+    mail::install_mailboxes(&alice.account, &alice.state_key(), alice.mailboxes().unwrap());
+    let load = mail::start_list(filter);
+    let before = read(&[root.clone(), second.clone(), reply.clone(), sent_id.clone(), different.clone()]);
+    for action in ["star".to_string(), format!("move:{sent}"), "delete".into()] {
+        mail::list_landed_local(load.generation, jmap::ListPage { total, emails: rows.clone(), threads: sizes.clone(), ..Default::default() });
+        let ids = mail::action_ids(std::slice::from_ref(&reply));
+        assert_eq!(ids.iter().cloned().collect::<std::collections::BTreeSet<_>>(), [root.clone(), second.clone(), reply.clone()].into_iter().collect());
+        let planned = actions::run_resolved(&ids, &action, inbox, "", &ids);
+        mail::apply_remote(&alice, &planned.plan).unwrap();
+        mail::settle(&planned.revert, true);
+        let after = read(&before.iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+        for m in &after {
+            let prior = before.iter().find(|p| p["id"] == m["id"]).unwrap();
+            if m["id"] == different || m["id"] == sent_id { assert_eq!(m, prior); }
+            else if action == "star" { assert_eq!(m["keywords"]["$flagged"], true); }
+            else {
+                let target = if action == "delete" { trash } else { sent };
+                assert_eq!(m["mailboxIds"], json!({target: true}));
+            }
+        }
+        let u = planned.undo.expect("one Undo for the row");
+        let patches: Vec<_> = u.rows.iter().map(|(_, m)| (m["id"].as_str().unwrap().to_string(), undo::restore_patch(m, &u.action, u.read_after))).collect();
+        assert_eq!(patches.len(), 3);
+        assert_eq!(alice.update("Email/set", &alice.account, patches).unwrap().0, 3);
+        let restored = read(&before.iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+        assert_eq!(restored, before);
+        eprintln!("PASS {action} touched only Inbox members of the conversation; Undo restored each original state");
+    }
+}
+
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         for f in self.extra.drain(..).rev() { f(); }

@@ -244,6 +244,10 @@ impl Shell {
             "toolbarPosition" => self.toolbar = ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             "spam.showClean" => self.refresh_banners(),
             "sidebarAccountHead" => self.show_head = settings::Settings::load().bool("sidebarAccountHead", false),
+            "disableThreading" => {
+                self.close_reader(cx);
+                self.relist(cx);
+            }
             // Reading > Inbox type: the folder shown is listed again in its new shape
             "mvInboxType" | "mvUnreadSectionSize" => {
                 if let Some(id) = self.open.clone().filter(|_| self.searching.is_none()) { self.open_folder(cx, &id); }

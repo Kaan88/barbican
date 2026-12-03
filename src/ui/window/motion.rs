@@ -236,7 +236,7 @@ impl Shell {
         let due = self.fx.list_skel.is_some();
         let list = if loading { if due { 1 } else { 0 } } else if empty { 3 } else { 2 };
         let mut h = DefaultHasher::new();
-        for r in &self.mlist.rows { r.id.hash(&mut h); }
+        for r in &self.mlist.rows { r.list_key().hash(&mut h); }
         let mut s = DefaultHasher::new();
         self.mlist.scroll().to_bits().hash(&mut s);
         self.tree_scroll.to_bits().hash(&mut s);
@@ -391,7 +391,7 @@ impl Shell {
         let mut clamped = false;
         let replaced = self.mlist.take_replaced();
         if self.fx.last.as_ref().is_none_or(|l| l.ids != keys.ids) {
-            let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
+            let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.list_key()).collect();
             let heads = self.mlist.row_heads();
             let was_rows = self.fx.last.as_ref().is_some_and(|l| l.list == 2) && keys.list == 2;
             let plan = if was_rows && !replaced && self.list_shown() { removal_plan(&self.fx.ids, &ids, &self.fx.heads, &heads, self.fx.top.as_deref(), self.mlist.row_h(), self.mlist.head_h()) } else { None };
@@ -431,7 +431,7 @@ impl Shell {
                 self.mlist.set_ghosts(self.fx.ghosts.iter().filter(|(k, _)| self.fx.gaps.iter().any(|(g, _)| g == k)).cloned().collect());
             }
         } else if self.mlist.has_gaps() { self.mlist.set_gaps(Vec::new()); self.mlist.set_ghosts(Vec::new()); }
-        self.fx.top = self.mlist.visible_rows().first().and_then(|&r| self.mlist.rows.get(r)).map(|r| r.id.clone());
+        self.fx.top = self.mlist.visible_rows().first().and_then(|&r| self.mlist.rows.get(r)).map(|r| r.list_key());
         let Some(last) = self.fx.last.replace(keys.clone()) else { return };
         // the admin dashboard's tip going to another bar, chart or card (or away) fades as the
         // shell's popups do; inside one chart it follows the pointer without a fade

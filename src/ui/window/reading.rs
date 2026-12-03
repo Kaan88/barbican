@@ -403,12 +403,14 @@ impl Shell {
     /// The conversation of `id` among the loaded rows (the demo; the server path fetches it).
     pub(super) fn listed_thread(&self, id: &str) -> Vec<Value> {
         let Some(t) = mail::email(id).and_then(|m| m["threadId"].as_str().map(String::from)) else { return Vec::new() };
-        let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str()).collect();
+        let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str())
+            .flat_map(|m| crate::thread_rows::members(&m).cloned().collect::<Vec<_>>()).collect();
         // the mockups' own six-message conversation (demo only)
         if demo::mockups() { v.extend(crate::ui::demo_mock::thread_extra(&t, self.demo_now)); }
         // the demo's replies sent into it, less what was deleted from a card
         v.extend(self.demo_out.thread.iter().filter(|m| m["threadId"] == t.as_str()).cloned());
-        v.retain(|m| !m["id"].as_str().is_some_and(|i| self.demo_out.gone.contains(i)));
+        let mut seen = HashSet::new();
+        v.retain(|m| m["id"].as_str().is_some_and(|i| !self.demo_out.gone.contains(i) && seen.insert(i.to_string())));
         v
     }
 
@@ -662,12 +664,16 @@ impl Shell {
     /// Returns true once the action was applied locally, rather than waiting for a confirmation.
     pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool) -> bool {
         if ids.is_empty() { return false; }
+        let from_rows = folder != mail::CONV && !confirmed;
+        let conversations = (from_rows && mail::all_conversation_rows(&ids)).then_some(ids.len());
+        let action = if from_rows { mail::resolve_row_toggle(&ids, action) } else { mail::resolve_toggle(&ids, action) };
+        let ids = if from_rows { mail::action_ids(&ids) } else { ids };
         // every account's rows are written through their own login, to their own account, in that
         // account's write lane (`write_client`; a unified row's bare id is some other message in
         // any other account). A login that is not connected here, or a move to a folder of
         // another account: refused before anything changes, never sent.
-        let asked = action.to_string();
-        let action = match self.write_plan(&ids, action) {
+        let asked = action.clone();
+        let action = match self.write_plan(&ids, &action) {
             Ok(a) => a,
             Err(why) => {
                 self.status = why;
@@ -688,14 +694,12 @@ impl Shell {
             .flat_map(|(_, ids)| ids.iter().cloned()).collect();
         if !confirmed && (!permanent.is_empty() || mail::ordinary_action_asks(action, ids.len())) {
             // the action as asked: the answer comes back through here and is checked again
-            self.ask_open(super::folder_menu::Ask::Mail { ids, action: asked, generation: mail::list_generation(), card: folder == mail::CONV, permanent });
+            self.ask_open(super::folder_menu::Ask::Mail { ids, action: asked, generation: mail::list_generation(), card: folder == mail::CONV, permanent, conversations });
             cx.request_redraw_all();
             return false;
         }
         if groups.len() > 1 {
             // star / read flip once, from the whole selection, for every group alike
-            let resolved = mail::resolve_toggle(&ids, action);
-            let action = resolved.as_str();
             // one question for the whole selection, then every group unasked; the next message
             // to open is worked out from the whole selection
             let groups = actions::group_actions(groups, action);
@@ -723,7 +727,7 @@ impl Shell {
             cx.request_redraw_all();
             return true;
         }
-        let mut p = actions::run_confirmed(&ids, action, &folder, &open, &ids);
+        let mut p = actions::run_resolved(&ids, action, &folder, &open, &ids);
         self.status.clear();
         let seq = self.record_undo(p.undo.take());
         self.applied(cx, p, &ids, &open, seq);
