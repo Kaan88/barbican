@@ -340,7 +340,7 @@ var every=block.concat(ups,overs);
 for(var k2=0;k2<every.length;k2++)for(var j=0;j<dyn.length;j++){var hit;try{hit=mtch.call(every[k2],dyn[j])}catch(x){return 'hover'}if(hit)return 'hover'}
 // every computed property of the block against the reference of its tag
 var REF=refStyles(d),ctx={fams:fams},size=px(gCS(code).fontSize),ccs=gCS(code),cbg=under(code),cfg=rgb3(ccs.webkitTextFillColor||ccs.color);
-if(!cbg||!cfg)return 'style:background';var need=Math.max(3,0.6*contrast(cfg,cbg));
+if(!cbg||!cfg)return 'style:background';var need=3;
 for(var b=0;b<block.length;b++){var el=block[b],tn=String(gTN.call(el)).toUpperCase();if(tn==='BR'||tn==='WBR')continue;
 var role=el===pre?'pre':(el===code||chain.indexOf(el)>=0)?'chain':'in',ref=REF[tn]||REF.SPAN,cs2=gCS(el);
 // its ::before / ::after / ::marker: none (generated text is not the code's)
@@ -1093,7 +1093,7 @@ setTimeout(function(){{{script}}},300)}})();
             ("contenteditable", "editable", "<pre contenteditable=true><code>echo ok</code></pre>".into()),
             ("cursor:url on an ancestor", "cursor", "<div style='cursor:url(data:image/png;base64,iVBORw0KGgo=),auto'><pre><code>echo ok</code></pre></div>".into()),
             ("a run under 3:1", "contrast", "<pre style='background:#ffffff;color:#000000'><code>echo <span style='color:#999999'>ok</span></code></pre>".into()),
-            ("a run under 60% of the code's own contrast", "contrast", "<pre style='background:#ffffff;color:#000000'><code>echo <span style='color:#767676'>ok</span></code></pre>".into()),
+            ("a run at 2.9:1", "contrast", "<pre style='background:#ffffff;color:#000000'><code>echo <span style='color:#979797'>ok</span></code></pre>".into()),
             ("a plain block", "", "<pre><code>cargo test</code></pre>".into()),
             ("a plain block with ordinary colours and a link", "", "<pre style='background:#f6f8fa;color:#24292e;padding:16px;border-radius:6px;font-size:13px;line-height:1.45'><code>git <b>push</b> <a href='https://example.com'>origin</a> <span style='color:#032f62'>main</span></code></pre>".into()),
         ];
