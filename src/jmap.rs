@@ -1808,11 +1808,10 @@ impl Client {
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
         let mut email = self.build_email(o, &ident, drafts, true)?;
         // a reply whose answered message's attachments were not copied in: the mark goes with the
-        // draft (one line, at most 200 characters), so a draft opened again still asks before Send
-        if let Some(why) = o.missing_attachments.as_deref() {
-            let line: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
-            email[format!("header:{MISSING_HEADER}:asText")] = json!(if line.trim().is_empty() { "yes".to_string() } else { line });
-        }
+        // draft, so a draft opened again still asks before Send. Only "1": the reason (a file name,
+        // an account) stays on this machine and is said again when the draft opens
+        if o.missing_attachments.is_some() { email[format!("header:{MISSING_HEADER}:asText")] = json!("1"); }
+        // the old draft goes only once the new one is in (`retire_draft` below), not in this call
         let args = json!({"accountId": self.account, "create": {"d": email}});
         let r = self.call(json!([["Email/set", args, "e"]]))?;
         let id = created_id(&r[0][1], "d")?;
@@ -3004,10 +3003,11 @@ mod tests {
         let calls = seen.lock().unwrap().clone();
         let set = calls.iter().find(|x| x[0] == "Email/set").expect("the draft written");
         let email = &set[1]["create"]["d"];
-        assert_eq!(email[format!("header:{MISSING_HEADER}:asText")], "plan.pdf: no  answer", "one line");
+        assert_eq!(email[format!("header:{MISSING_HEADER}:asText")], "1", "only that it is there: the reason stays here");
+        assert!(!email.to_string().contains("plan.pdf"), "no file name leaves the machine");
         // what reading the draft back gives
-        let back = json!({"headers": [{"name": "Subject", "value": "Re: plan"}, {"name": MISSING_HEADER, "value": " plan.pdf: no  answer"}]});
-        assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some("plan.pdf: no  answer"));
+        let back = json!({"headers": [{"name": "Subject", "value": "Re: plan"}, {"name": MISSING_HEADER, "value": " 1"}]});
+        assert_eq!(crate::compose::missing_mark(&back).as_deref(), Some(crate::compose::MISSING_AGAIN));
         assert_eq!(crate::compose::missing_mark(&json!({"headers": [{"name": "Subject", "value": "x"}]})), None);
         // a send's message: no mark
         let sent = build_email_object(&o, &json!({"id": "i1", "email": "ann@example.test"}), "dr", true, "ann@example.test").unwrap();

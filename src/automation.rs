@@ -47,7 +47,16 @@ pub fn save_file(name: &str, filter: &str, exts: &[&str]) -> Option<std::path::P
 }
 
 pub fn enabled() -> bool {
-    std::env::var("MDMAIL_AUTOMATION").is_ok_and(|v| v == "1")
+    explicitly_enabled(std::env::var("MDMAIL_AUTOMATION").ok().as_deref())
+}
+
+fn explicitly_enabled(value: Option<&str>) -> bool { value == Some("1") }
+
+#[cfg(test)]
+#[test]
+fn copy_code_automation_requires_the_explicit_automation_gate() {
+    for value in [None, Some(""), Some("0"), Some("true"), Some(" 1")] { assert!(!explicitly_enabled(value)); }
+    assert!(explicitly_enabled(Some("1")));
 }
 
 /// How long a client waits for a command's answer before it reads "timeout".

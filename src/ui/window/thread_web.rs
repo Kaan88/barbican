@@ -896,6 +896,7 @@ impl Shell {
 
     /// What card page `tag` said.
     pub(crate) fn card_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, ev: WebEvent) {
+        if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.tag == tag) else { return };
         match ev {
             WebEvent::FileNavigationFailed(_) => {}
@@ -925,8 +926,8 @@ impl Shell {
             WebEvent::Body(hit) => {
                 if let Some(id) = w.owner.clone() { self.body_hit(cx, crate::ui::body_menu::BodyPage::Card(id), hit); }
             }
-            WebEvent::CopyCode(n, text, off, why) => {
-                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { self.copy_code_block(cx, &text, off, &why); }
+            WebEvent::CopyCode(n, text, why) => {
+                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { let card = w.owner.clone(); self.copy_code_block(cx, text, &why, card); }
             }
             // a key from the card's page goes the way the reader's page's keys go (its repeat flag
             // too); Shift+F10 then opens the menu in this card's page
