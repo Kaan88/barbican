@@ -33,11 +33,14 @@ struct Scrollbar {
     horizontal: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Grip { offset: f32, width: Option<f32> }
+
 #[derive(Default)]
 pub(super) struct View {
     pub focus: Option<Hit>,
     pub pressed: Option<Hit>,
-    pub approval_focus: Option<usize>,
+    approval_painted: HashMap<usize, Instant>,
     pub menu: Option<menu::Menu<Choice>>,
     menu_press: bool,
     hit_rects: Vec<(Hit, Rect)>,
@@ -53,7 +56,7 @@ pub(super) struct View {
     input: Option<Area>,
     pub caret: Option<Rect>,
     body: Rect,
-    grip: Option<f32>,
+    grip: Option<Grip>,
     ime: bool,
     style: Option<(f32, f32, f32, Palette, bool)>,
     copied: Option<(Hit, Instant)>,
@@ -71,13 +74,61 @@ impl View {
         self.bar_drag = None;
         self.ime = false;
         self.caret = None;
-        self.approval_focus = None;
+
     }
 
     pub fn cancel_draft_load(&mut self) { self.draft_load = None; }
 
-    pub fn clear_log(&mut self) {
+    pub fn invalidate_geometry(&mut self) {
+        self.pressed = None;
+        self.hit_rects.clear();
+        self.links.clear();
+        self.text.clear();
+        self.bars.clear();
+        self.input = None;
+        self.caret = None;
+        self.context = None;
+        self.selection_tip = None;
+        self.selecting = false;
+        self.bar_drag = None;
+        self.menu = None;
+    }
+
+    pub fn hide(&mut self) {
         self.blur();
+        self.invalidate_geometry();
+        self.cancel_draft_load();
+        self.grip = None;
+    }
+
+    pub fn drag_width(&self) -> Option<f32> { self.grip.and_then(|g| g.width) }
+
+    fn finish_drag(&mut self, released: bool) -> Option<f32> {
+        self.grip.take().and_then(|g| g.width.filter(|_| released))
+    }
+
+    fn approval_ready(&self, hit: Hit, now: Instant, guard_time: Duration) -> bool {
+        match hit {
+            Hit::Approve(i) | Hit::Skip(i) => self.approval_painted.get(&i)
+                .is_some_and(|since| now.saturating_duration_since(*since) >= guard_time),
+            _ => true,
+        }
+    }
+
+    fn keyboard_action(&self, now: Instant, guard_time: Duration) -> Option<Hit> {
+        self.focus.filter(|hit| *hit != Hit::Prompt && self.rect(*hit).is_some()
+            && self.approval_ready(*hit, now, guard_time))
+    }
+
+    fn press_hit(&mut self, hit: Option<Hit>, clicks: u32, now: Instant, guard_time: Duration) {
+        self.pressed = hit.filter(|h| clicks == 1 && self.approval_ready(*h, now, guard_time));
+        if hit.is_some_and(|h| !self.approval_ready(h, now, guard_time)) { return; }
+        self.focus = hit.or(Some(Hit::Transcript));
+    }
+
+    pub fn clear_log(&mut self) {
+        self.hide();
+        self.approval_painted.clear();
         self.selected = None;
         self.offsets.clear();
         self.copied = None;
@@ -454,7 +505,12 @@ impl Shell {
                 for (i, entry) in log.rows.iter_mut().enumerate().skip(first) {
                     let failure = paint.view.draft_failure.as_ref().filter(|(row, ..)| *row == i)
                         .map(|(_, n, action, message)| (*n, *action, message.as_str()));
-                    let page = entry.page.get_or_insert_with(|| render::row(paint.p, pal, i, &entry.row, width, size, hc, failure));
+                    let page = if let Some(page) = &mut entry.page {
+                        render::update_answer(paint.p, pal, i, page, &entry.row, width, size, hc, failure);
+                        page
+                    } else {
+                        entry.page.insert(render::row(paint.p, pal, i, &entry.row, width, size, hc, failure))
+                    };
                     entry.top = y;
                     y += page.height + log::GAP;
                 }
@@ -470,18 +526,16 @@ impl Shell {
                 let failed = matches!(&entry.row, Row::Step { result, .. } if result.is_error);
                 if let Some(page) = &entry.page {
                     paint.items(&page.items, i, 0, (body.x + 12.0, y), body, failed);
+                    if y + page.height > body.y && matches!(&entry.row, Row::Approval { card, .. } if card.reply.is_some()) {
+                        paint.view.approval_painted.entry(i).or_insert(paint.now);
+                    }
                 }
             }
             if typing && (paint.view.typing_visible || self.background || !cx.anim().animates()) {
                 paint.p.text(Face::Semibold, size + 2.0, body.x + 12.0, body.y + log.end - log.scroll + 5.0, "…", pal.muted, 40.0);
             }
             paint.scrollbar(body, extent, log.scroll, false, ScrollId::Log);
-            if let Some(i) = paint.view.approval_focus.take() {
-                if let Some(r) = paint.view.rect(Hit::Approve(i)) {
-                    paint.view.focus = Some(Hit::Approve(i));
-                    paint.view.ring(paint.p, &pal, Hit::Approve(i), r);
-                }
-            }
+
         }
         paint.p.restore(log_clip);
         paint.p.restore(clip);
@@ -643,6 +697,7 @@ impl Shell {
     }
 
     fn ai_click(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit) {
+        if !self.ai.view.approval_ready(hit, cx.now(), mdshared_ui::platform::double_click_time()) { return; }
         match hit {
             Hit::Prompt => self.ai.view.focus = Some(Hit::Prompt),
             Hit::Transcript => {}
@@ -671,7 +726,7 @@ impl Shell {
             Hit::Skip(i) | Hit::Approve(i) => {
                 self.ai.log.answer(i, matches!(hit, Hit::Approve(_)));
                 self.ai.view.focus = Some(Hit::Prompt);
-                self.ai.view.approval_focus = self.ai.log.pending;
+
                 self.ai_wake(cx);
             }
             Hit::Step(i) => self.ai.log.toggle(i),
@@ -703,25 +758,42 @@ impl Shell {
             return;
         }
         if self.ai.view.draft_load.is_some() { return; }
-        let all = action == DraftAction::ReplyAll;
+        let kind = match action {
+            DraftAction::Forward => crate::ui::actions::Kind::Forward,
+            DraftAction::ReplyAll => crate::ui::actions::Kind::ReplyAll,
+            _ => crate::ui::actions::Kind::Reply,
+        };
         let result = match (action, reply) {
-            (DraftAction::New, _) => self.assistant_draft_card(cx, &text, None, false),
-            (_, Some(ReplyTarget::Open(id, message))) => self.assistant_draft_card(cx, &text, Some((&id, &message)), all),
-            (_, Some(ReplyTarget::LookedUp(id))) => {
-                let Session::Live { client, .. } = &self.session else { return; };
-                if client.account != id.account || Login::id_for(client) != id.login {
-                    return self.ai_draft_error(row, n, action, "The reply target is in another account.".into());
-                }
-                let client = client.clone();
+            (DraftAction::New, _) => self.assistant_draft_card(cx, &text, None, kind),
+            (_, Some(target)) => {
+                let id = target.message;
+                let sources = self.ai_sources();
+                let Some((user, client)) = sources.iter().find(|(_, client)| Login::id_for(client) == id.login) else {
+                    return self.ai_draft_error(row, n, action, "The original account is unavailable.".into());
+                };
+                let shared = (client.account != id.account).then_some(id.account.as_str());
+                let source_row = if shared.is_none() && sources.first().is_some_and(|(active, _)| active == user) {
+                    id.id.clone()
+                } else {
+                    crate::unified::row_id(user, shared, &id.id)
+                };
+                let (user, client) = (user.clone(), client.clone());
+                let generation = app::session_gen();
                 let token = Arc::new(());
                 self.ai.view.draft_load = Some(token.clone());
                 std::thread::spawn(move || {
-                    let message = client.email_body(&id.id);
+                    let message = client.scoped(&id.account).email_body(&id.id).and_then(|m| {
+                        if m["id"] == id.id { Ok(m) } else { Err("The original message is unavailable.".into()) }
+                    });
                     post::hop(move |sh, cx| {
                         if !sh.ai.view.draft_load.as_ref().is_some_and(|current| Arc::ptr_eq(current, &token)) { return; }
                         sh.ai.view.draft_load = None;
-                        if !sh.ai_visible() || !sh.is_live(&client) { return; }
-                        let result = message.and_then(|m| sh.assistant_draft_card(cx, &text, Some((&id.id, &m)), all));
+                        if !sh.ai_visible() || !app::is_current(generation) { return; }
+                        let result = if crate::unified::cached_client(&user).is_some_and(|current| Arc::ptr_eq(&client, &current)) {
+                            message.and_then(|m| sh.assistant_draft_card(cx, &text, Some((&source_row, &m)), kind))
+                        } else {
+                            Err("The original account is unavailable.".into())
+                        };
                         if let Err(error) = result { sh.ai_draft_error(row, n, action, error); }
                         sh.ai_redraw(cx);
                     });
@@ -803,7 +875,9 @@ impl Shell {
         let Some(name) = k.name.as_ref() else { return false; };
         if *name == KeyName::Tab && !k.mods.ctrl && !k.mods.alt {
             let v = &mut self.ai.view;
-            let mut order = v.hit_rects.iter().map(|(h, _)| *h).collect::<Vec<_>>();
+            let guard_time = mdshared_ui::platform::double_click_time();
+            let mut order = v.hit_rects.iter().map(|(h, _)| *h)
+                .filter(|h| v.approval_ready(*h, cx.now(), guard_time)).collect::<Vec<_>>();
             // Header and transcript are drawn around the composer; tab in reading order.
             order.sort_by(|a, b| {
                 let ar = v.rect(*a).unwrap_or_default();
@@ -825,9 +899,11 @@ impl Shell {
                 return true;
             }
         }
-        if !k.repeat && button::key(name, k.mods) && self.ai.view.focus.is_some_and(|hit| hit != Hit::Prompt && self.ai.view.rect(hit).is_some()) {
-            self.ai_click(cx, self.ai.view.focus.unwrap());
-            return true;
+        if !k.repeat && button::key(name, k.mods) {
+            if let Some(hit) = self.ai.view.keyboard_action(cx.now(), mdshared_ui::platform::double_click_time()) {
+                self.ai_click(cx, hit);
+                return true;
+            }
         }
         if self.ai.view.focus == Some(Hit::Prompt) { return false; }
         let delta = match name {
@@ -851,6 +927,10 @@ impl Shell {
             || self.side.dragging() || self.list.dragging() { return false; }
         if self.ai_menu_event(cx, event) { return true; }
         let f = self.frame(cx);
+        if self.ai.view.input.is_none() {
+            return matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_))
+                || matches!(event, Event::Press { x, y, .. } | Event::Release { x, y, .. } if f.assistant.contains(*x, *y));
+        }
         let pointer = self.pointer;
         let has_keyboard = self.ai.view.focus.is_some();
         let command_focus = self.ai.view.focus == Some(Hit::Prompt);
@@ -897,20 +977,24 @@ impl Shell {
                 if clicks == 2 {
                     self.saved.assistant_width = Some(layout::ASSISTANT_DEFAULT);
                     self.save_layout(cx);
-                } else { self.ai.view.grip = Some(x - f.assistant.x); }
+                } else { self.ai.view.grip = Some(Grip { offset: x - f.assistant.x, width: None }); }
                 cx.request_redraw_all();
             }
             Event::PointerMove { x, .. } if resizing => {
-                let wanted = layout::assistant_width(f.assistant.right() - x + self.ai.view.grip.unwrap_or_default());
-                if self.saved.assistant_width != Some(wanted) {
-                    self.saved.assistant_width = Some(wanted);
+                let grip = self.ai.view.grip.as_mut().unwrap();
+                let wanted = layout::assistant_width(f.assistant.right() - x + grip.offset);
+                if grip.width != Some(wanted) {
+                    grip.width = Some(wanted);
                     cx.request_redraw_all();
                 }
                 cx.set_cursor(Cursor::ResizeEw);
             }
             Event::Release { button: Button::Left, .. } | Event::PressLost { button: Button::Left } if resizing => {
-                self.ai.view.grip = None;
-                self.save_layout(cx);
+                let released = matches!(event, Event::Release { .. });
+                if let Some(width) = self.ai.view.finish_drag(released) {
+                    self.saved.assistant_width = Some(width);
+                    self.save_layout(cx);
+                }
                 cx.request_redraw_all();
             }
             Event::PointerMove { x, y } if f.assistant_grip.contains(x, y) => cx.set_cursor(Cursor::ResizeEw),
@@ -936,8 +1020,7 @@ impl Shell {
                     self.ai_drag_bar(bar, pointer - grab);
                 } else {
                     let hit = self.ai.view.hit(x, y);
-                    self.ai.view.pressed = hit.filter(|_| clicks == 1);
-                    self.ai.view.focus = hit.or(Some(Hit::Transcript));
+                    self.ai.view.press_hit(hit, clicks, cx.now(), mdshared_ui::platform::double_click_time());
                     self.ai.view.selected = None;
                     if hit.is_none() || matches!(hit, Some(Hit::Link(_))) { self.ai_select(x, y, clicks); }
                 }
@@ -991,6 +1074,7 @@ impl Shell {
                 return false;
             }
             Event::Focus(false) | Event::PressLost { .. } => {
+                if self.ai.view.grip.take().is_some() { cx.request_redraw_all(); }
                 self.ai.view.pressed = None;
                 self.ai.view.selecting = false;
                 self.ai.view.bar_drag = None;
@@ -1006,6 +1090,43 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_approval_cannot_inherit_focus_or_a_held_press() {
+        let now = Instant::now();
+        let guard = Duration::from_millis(500);
+        let confirm = Hit::Approve(2);
+        let mut view = View { focus: Some(Hit::Prompt), ..View::default() };
+        view.add(confirm, Rect::new(10.0, 10.0, 40.0, 20.0), true);
+        view.press_hit(Some(confirm), 1, now, guard);
+        view.approval_painted.insert(2, now + Duration::from_millis(10));
+        assert_eq!(view.focus, Some(Hit::Prompt));
+        assert!(view.pressed.is_none());
+        view.press_hit(Some(confirm), 1, now + guard, guard);
+        assert_eq!(view.focus, Some(Hit::Prompt));
+        assert!(view.pressed.is_none());
+        assert_eq!(view.keyboard_action(now + guard * 2, guard), None);
+        view.focus = Some(confirm); // explicit Tab navigation
+        assert_eq!(view.keyboard_action(now + guard, guard), None);
+        assert_eq!(view.keyboard_action(now + guard * 2, guard), Some(confirm));
+        assert!(view.pressed.is_none()); // holding through the grace period never arms a click
+        view.press_hit(Some(confirm), 1, now + guard * 2, guard);
+        assert_eq!(view.pressed, Some(confirm));
+    }
+
+    #[test]
+    fn hiding_or_losing_a_splitter_grab_cannot_commit_the_trial_width() {
+        let mut view = View { grip: Some(Grip { offset: 2.0, width: Some(525.0) }), ..View::default() };
+        view.add(Hit::Send, Rect::new(0.0, 0.0, 40.0, 20.0), true);
+        view.hide();
+        assert_eq!(view.hit(3.0, 3.0), None);
+        assert_eq!(view.drag_width(), None);
+        assert_eq!(view.finish_drag(true), None);
+        view.grip = Some(Grip { offset: 4.0, width: Some(510.0) });
+        assert_eq!(view.finish_drag(false), None);
+        view.grip = Some(Grip { offset: 4.0, width: Some(510.0) });
+        assert_eq!(view.finish_drag(true), Some(510.0));
+    }
 
     #[test]
     fn enter_routes_send_newline_repeat_and_ime() {

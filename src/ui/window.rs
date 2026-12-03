@@ -534,7 +534,7 @@ impl Shell {
             f.list_grip = Rect::default();
         }
         if self.ai_visible() {
-            let width = self.saved.assistant_width.unwrap_or(layout::ASSISTANT_DEFAULT);
+            let width = self.ai.preferred_width(self.saved.assistant_width);
             let other = if self.pane_off { self.m.reader_min } else { self.m.list_min + self.m.reader_min };
             let (mail, grip, panel) = layout::assistant_frame(f.content, width, other);
             f.assistant = panel;
@@ -641,6 +641,7 @@ impl Shell {
     }
 
     fn switch_demo(&mut self, cx: &mut Cx<'_, Msg>, account: usize) {
+        self.ai.reset();
         let Some(a) = demo::accounts().into_iter().nth(account) else { return };
         self.drop_composer(cx);
         self.session = Session::Demo { account };
@@ -1354,7 +1355,8 @@ impl Shell {
 
     /// Nothing open (another list, a selection of several): the pending loads and the delayed
     /// mark are dropped.
-    fn close_reader(&mut self, _cx: &mut Cx<'_, Msg>) {
+    fn close_reader(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.reader.guard.current().is_some() { self.ai_message_changed(cx); }
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
         self.reader.many_unread = self.sel_unread();
@@ -1421,6 +1423,7 @@ impl Shell {
     }
 
     fn open_message_with_policy(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool) {
+        if self.reader.guard.current() != Some(id) { self.ai_message_changed(cx); }
         // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
@@ -2567,6 +2570,8 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Navigating away or opening a composer hides the dock just as its Close button does.
+        if self.ai.open && !self.ai_visible() { self.ai_hide(cx); }
         self.refresh_files_preview_undo();
         self.load_copy_children(cx);
         // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)

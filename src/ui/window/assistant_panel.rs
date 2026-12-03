@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DraftAction { Reply, ReplyAll, New, Copy }
+enum DraftAction { Reply, ReplyAll, Forward, New, Copy }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
@@ -40,7 +40,6 @@ pub(super) struct Panel {
     run: Option<Run>,
     conversation: Option<Conversation>,
     reply: Option<ReplyTarget>,
-    last_lookup: Option<MessageId>,
     selection: Option<Passage>,
     view: view::View,
 }
@@ -60,7 +59,7 @@ impl Default for Panel {
             prompt: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus)
                 .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.assistant"),
             settings: config::Settings::default(), providers: vec![], preferred: None,
-            log: Log::default(), run: None, conversation: None, reply: None, last_lookup: None, selection: None,
+            log: Log::default(), run: None, conversation: None, reply: None, selection: None,
             view: view::View::default(),
         }
     }
@@ -75,6 +74,10 @@ impl Panel {
         self.settings = settings;
     }
 
+    pub(super) fn preferred_width(&self, saved: Option<f32>) -> f32 {
+        self.view.drag_width().or(saved).unwrap_or(layout::ASSISTANT_DEFAULT)
+    }
+
     fn provider(&self) -> Option<config::Provider> {
         config::pick_provider(&self.settings, self.preferred.as_deref())
     }
@@ -83,6 +86,19 @@ impl Panel {
         if let Some(run) = &self.run { run.cancel.cancel(); }
         while let Some(i) = self.log.pending { self.log.answer(i, false); }
         self.view.pressed = None;
+    }
+
+    fn hide(&mut self) {
+        self.stop();
+        self.open = false;
+        self.view.hide();
+    }
+
+    fn message_changed(&mut self) {
+        self.stop();
+        self.selection = None;
+        self.view.invalidate_geometry();
+        self.view.cancel_draft_load();
     }
 
     pub(super) fn reset(&mut self) {
@@ -95,7 +111,6 @@ impl Panel {
         self.run = None;
         self.conversation = None;
         self.reply = None;
-        self.last_lookup = None;
         self.log = Log::default();
         self.prompt.set_text("");
         self.view.clear_log();
@@ -103,26 +118,20 @@ impl Panel {
     }
 
     fn event(&mut self, event: AnswerEvent) {
-        let previous = self.log.pending;
-        if let AnswerEvent::Step { call, result } = &event {
-            if !result.is_error {
-                let argument = if call.name == "read_message" { "id" } else { "replyTo" };
-                if let Ok(id) = tools::mail::one_message(&call.args, argument) {
-                    self.last_lookup = Some(id.clone());
-                    if !matches!(self.reply, Some(ReplyTarget::Open(..))) { self.reply = Some(ReplyTarget::LookedUp(id)); }
-                }
+        let event = match event {
+            AnswerEvent::Approval(mut card) if !self.open || self.run.as_ref().is_some_and(|r| r.cancel.is_cancelled()) => {
+                if let Some(reply) = card.reply.take() { let _ = reply.send(false); }
+                return;
+            }
+            event => event,
+        };
+        if let AnswerEvent::Step { result, .. } = &event {
+            if let Some(target) = &result.draft_target {
+                self.reply = Some(target.clone());
             }
         }
         self.log.event(event, self.reply.as_ref());
-        if self.log.pending != previous {
-            if let Some(i) = self.log.pending {
-                self.open = true;
-                self.prompt.close_menu();
-                self.view.menu = None;
-                self.view.pressed = None;
-                self.view.approval_focus = Some(i);
-            }
-        }
+
     }
 }
 
@@ -158,7 +167,7 @@ fn step_label(name: &str) -> &str {
 
 fn visible_text(text: &str) -> String {
     static TOOL_TAGS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let escaped = TOOL_TAGS.get_or_init(|| regex::Regex::new(r"(?i)(<\s*)\\(/\s*(?:attachment|all-headers)\b)").unwrap());
+    let escaped = TOOL_TAGS.get_or_init(|| regex::Regex::new(r"(?i)(<\s*)\\(/\s*(?:attachment|all-headers))").unwrap());
     escaped.replace_all(&context::restore_tags(text), "$1$2").into_owned()
 }
 
@@ -276,12 +285,8 @@ impl UiHost {
         post::hop(move |shell, cx| {
             let batch = std::mem::take(&mut *events.lock().unwrap_or_else(|e| e.into_inner()));
             if !app::is_current(generation) || !shell.ai_matches(&id) { return; }
-            let was_open = shell.ai.open;
-            for event in batch {
-                if matches!(event, AnswerEvent::Approval(_)) && shell.ai.run.as_ref().is_some_and(|r| r.cancel.is_cancelled()) { continue; }
-                shell.ai.event(event);
-            }
-            if was_open == shell.ai.open { shell.ai_redraw(cx); } else { cx.request_redraw_all(); }
+            for event in batch { shell.ai.event(event); }
+            shell.ai_redraw(cx);
         })
     }
 
@@ -326,6 +331,7 @@ fn approval_event(description: &str, opts: tools::Approve<'_>) -> (AnswerEvent, 
 
 impl tools::Host for UiHost {
     fn approve(&self, description: &str, opts: tools::Approve<'_>, signal: &Cancel) -> bool {
+        if self.cancel.is_cancelled() || signal.is_cancelled() || !app::is_current(self.generation) { return false; }
         let (event, reply) = approval_event(description, opts);
         if !self.emit(event) { return false; }
         reply.is_none_or(|rx| self.wait(rx, signal).unwrap_or(false))
@@ -399,11 +405,14 @@ impl Shell {
     }
 
     pub(super) fn ai_hide(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.ai.open = false;
-        self.ai.view.blur();
-        self.ai.view.cancel_draft_load();
+        self.ai.hide();
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
         cx.set_ime_focus(None);
+    }
+
+    pub(super) fn ai_message_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai.message_changed();
+        self.ai_redraw(cx);
     }
 
     fn ai_open(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -421,6 +430,7 @@ impl Shell {
         self.menu = None;
         self.ai.configure(settings);
         self.ai.open = true;
+        self.ai.view.invalidate_geometry();
         self.ai.view.focus = Some(Hit::Prompt);
         self.ai.view.pressed = None;
         if self.ai.run.is_some() { self.ai_wake(cx); }
@@ -512,11 +522,16 @@ impl Shell {
             .or_else(|| self.reader.head.as_ref().map(|h| h.subject.clone())).unwrap_or_default();
         let selection = passage.map(|p| p.text.clone()).unwrap_or_default();
         let message = passage.and_then(|p| p.message.as_ref()).or(self.rx.msg.as_ref());
-        self.ai.reply = visible.as_deref().and_then(|row| {
-            let own = mail::shared_account(row).is_none()
-                && mail::owner(row).is_none_or(|owner| sources.first().is_some_and(|(user, _)| owner == *user));
-            message.filter(|m| own && m["id"] == crate::unified::real_id(row)).map(|m| ReplyTarget::Open(row.to_owned(), m.clone()))
-        }).or_else(|| self.ai.last_lookup.clone().map(ReplyTarget::LookedUp));
+        let opened = visible.as_deref().and_then(|row| {
+            let (user, shared, real) = crate::unified::parse_row(row).or_else(|| Some((sources.first()?.0.as_str(), None, row)))?;
+            let (_, client) = sources.iter().find(|(name, _)| name == user)?;
+            let id = MessageId { login: Login::id_for(client), account: shared.unwrap_or(&client.account).into(), id: real.into() };
+            Some((id, client))
+        });
+        if let Some((id, client)) = &opened {
+            self.ai.reply = message.and_then(|m| ReplyTarget::verified(id.clone(), m, &client.scoped(&id.account), false));
+        }
+        let opened = opened.map(|(id, _)| id);
         let conversation = self.ai.conversation.take();
         let id = Arc::new(());
         let cancel = Cancel::new();
@@ -540,11 +555,6 @@ impl Shell {
                 ai_finished(id, generation, conversation);
                 return;
             }
-            let opened = visible.as_deref().and_then(|row| {
-                let (origin, shared, real) = crate::unified::parse_row(row).unwrap_or((&sources[0].0, None, row));
-                let (_, client) = sources.iter().find(|(user, _)| user == origin)?;
-                Some(MessageId { login: Login::id_for(client), account: shared.unwrap_or(&client.account).into(), id: real.into() })
-            });
             let identity = sources[0].1.username.clone();
             let mut convo = conversation.unwrap_or_else(|| Conversation::new(settings.clone(), &identity));
             convo.settings.effort = settings.effort;

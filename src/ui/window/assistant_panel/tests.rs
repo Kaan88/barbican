@@ -11,7 +11,10 @@ fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
     });
     let reply = reply.unwrap();
     let mut panel = Panel::default();
+    panel.open = true;
+    panel.view.focus = Some(Hit::Prompt);
     panel.event(event);
+    assert_eq!(panel.view.focus, Some(Hit::Prompt));
     let index = panel.log.pending.unwrap();
     let mut bitmap = mdshared_text::Bitmap::new(430, 430);
     let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -47,6 +50,7 @@ fn stopping_skips_pending_approval_without_rewriting_it() {
         always: true, danger: true,
     });
     let mut panel = Panel::default();
+    panel.open = true;
     panel.event(event);
     let (next, next_reply) = approval_event("Delete another message", tools::Approve {
         name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
@@ -112,6 +116,7 @@ fn fake_provider_streams_through_the_panel_and_waits_at_a_real_tool_gate() {
         Conversation::new(settings, "Demo").send(&provider, &ctx, "Add a tag", None, "", |event| tx.send(event).unwrap()).unwrap();
     });
     let mut panel = Panel::default();
+    panel.open = true;
     panel.log.push(Row::User { text: "Add a tag".into(), passage: String::new() });
     while panel.log.pending.is_none() {
         panel.event(rx.recv_timeout(Duration::from_secs(5)).unwrap());
@@ -142,4 +147,75 @@ fn answer_tags_are_restored_as_literal_text() {
     let blocks = render::blocks(r"<\/text> <\/ATTACHMENT> < \/ all-headers> <b>hello</b>");
     let [Block::Paragraph(inlines)] = blocks.as_slice() else { panic!("expected a paragraph"); };
     assert!(matches!(inlines.as_slice(), [Inline::Text(s)] if s == "</text> </ATTACHMENT> < / all-headers> <b>hello</b>"));
+}
+
+
+#[test]
+fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_approvals() {
+    let card = || approval_event("Delete permanently", tools::Approve {
+        name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
+    });
+    let mut panel = Panel::default();
+    for change in [Panel::hide, Panel::message_changed, Panel::reset] {
+        panel.open = true;
+        let id = Arc::new(());
+        let cancel = Cancel::new();
+        panel.run = Some(Run { id, cancel: cancel.clone() });
+        let (pending, reply) = card();
+        panel.event(pending);
+        assert!(panel.log.pending.is_some());
+        let (late, late_reply) = card();
+        change(&mut panel);
+        assert_eq!(reply.unwrap().try_recv(), Ok(false));
+        assert!(cancel.is_cancelled());
+        assert!(panel.log.pending.is_none());
+        let open = panel.open;
+        panel.event(late);
+        assert_eq!(late_reply.unwrap().try_recv(), Ok(false));
+        assert_eq!(panel.open, open);
+        if !open && panel.run.is_some() {
+            panel.open = true;
+            let (queued, queued_reply) = card();
+            panel.event(queued);
+            assert_eq!(queued_reply.unwrap().try_recv(), Ok(false));
+            assert!(panel.log.pending.is_none());
+        }
+    }
+}
+
+#[test]
+fn verified_tool_target_binds_the_draft_and_supplies_its_visible_metadata() {
+    let target = |name: &str, forward| ReplyTarget {
+        message: MessageId { login: "login".into(), account: "a".into(), id: name.into() },
+        subject: format!("Subject {name}"), sender: "Verified sender".into(), account_name: "Verified account".into(), forward,
+    };
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.reply = Some(target("reader", false));
+    let call = ai::ToolCall { name: "read_message".into(), id: "read".into(),
+        args: json!({"id": {"login":"login","account":"a","id":"model-argument"}}), invalid: false };
+    let verified = target("verified", true);
+    let mut result = tools::Outcome::ok("Verified original");
+    result.draft_target = Some(verified.clone());
+    panel.event(AnswerEvent::Step { call, result });
+    panel.event(AnswerEvent::Text("~~~email\nHere is the draft.\n~~~".into()));
+    panel.reply = Some(target("new-reader", false));
+    let row = &panel.log.rows[1].row;
+    assert!(matches!(row, Row::Answer { reply: Some(t), .. } if t == &verified));
+    let mut bitmap = mdshared_text::Bitmap::new(430, 330);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let page = render::row(&mut p, mdshared_ui::theme::LIGHT, 1, row, 356.0, 13.0, false, None);
+    use render::Shape;
+    assert!(page.items.iter().any(|i| matches!(&i.shape, Shape::Text(t)
+        if t.text == "Forward to: Subject verified\nFrom: Verified sender\nAccount: Verified account")));
+    assert!(page.items.iter().any(|i| matches!(i.shape, Shape::Control { hit: Hit::Draft(1, 0, DraftAction::Forward), .. })));
+}
+
+#[test]
+fn tool_tag_restoration_includes_prefixes_in_literal_code() {
+    let escaped = r"<\/attachment_backup>";
+    let fenced = format!("~~~text\n{escaped}\n~~~");
+    assert!(matches!(render::blocks(&fenced).as_slice(), [ai::markdown::Block::Code { text, .. }]
+        if text == "</attachment_backup>"));
 }

@@ -221,6 +221,16 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
   streamed segments, step disclosure and approval payloads. The loopback fake-provider test
   confirms that a real tool approval pauses the next turn and the write until the panel replies.
   Mockshot compares chat and approval in both themes on a background demo profile.
+
+### Review fixes
+- Approval cards preserve focus and wait for fresh keyboard or pointer input after the system
+  double-click interval. Closing the panel, changing messages or switching accounts denies pending
+  approvals. Closing also clears stale hit geometry and discards an unfinished splitter drag.
+- Reply and forward cards show the verified original’s subject, sender and account. Send approvals
+  enumerate the actual prepared MIME parts, including inline-image sizes and the HTML alternative.
+- Streaming keeps the parsed and shaped prefix of a segment. The renderer restores the same
+  tag prefixes the core escapes, including inside code fences. Effort migration copies the legacy
+  provider key and its origin binding before writing the v2 settings object.
 - The core owns conversation history, the frozen system prompt and the once-per-message context.
   Account changes and Stop cancel pending approvals. The window uses only connected sessions,
   and the open-message tool does not automatically mark the message as read. Showing folders

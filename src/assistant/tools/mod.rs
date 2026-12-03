@@ -355,15 +355,17 @@ pub struct Outcome {
     pub is_error: bool,
     /// Search step metadata for the host, never put into the provider's tool history.
     pub found: Vec<mail::FoundMessage>,
+    /// Verified compose context for the host, never serialized into provider history.
+    pub draft_target: Option<mail::DraftTarget>,
 }
 
 impl Outcome {
     pub fn ok(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: false, found: Vec::new() }
+        Outcome { content: text.into(), is_error: false, found: Vec::new(), draft_target: None }
     }
 
     pub fn error(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: true, found: Vec::new() }
+        Outcome { content: text.into(), is_error: true, found: Vec::new(), draft_target: None }
     }
 }
 

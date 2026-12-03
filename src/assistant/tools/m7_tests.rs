@@ -105,3 +105,21 @@ fn reply_defaults_are_resolved_before_send_approval() {
     assert!(body.contains("bob@example.test") && body.contains("Re: Invoice 42") && body.contains("Yes."));
     assert_eq!(s.calls("Email/set")[0]["create"]["d"]["to"][0]["email"], "bob@example.test");
 }
+
+
+#[test]
+fn verified_forward_target_comes_from_the_fetched_original() {
+    let store = drafts();
+    let host = Arc::new(fake::TestHost::new(true));
+    let ctx = context(&store, Actions::Ask, host);
+    let out = run(&ctx, "save_draft", json!({
+        "forward": fake::message("M2"), "to": ["review@example.test"], "body": "For your review."
+    })).unwrap();
+    let target = out.draft_target.unwrap();
+    assert_eq!(target.message.id, "M2");
+    assert_eq!(target.message.account, "a");
+    assert_eq!(target.subject, "Invoice 42");
+    assert!(target.sender.contains("bob@example.test"));
+    assert!(!target.account_name.is_empty());
+    assert!(target.forward);
+}

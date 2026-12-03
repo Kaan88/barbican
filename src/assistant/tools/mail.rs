@@ -383,6 +383,29 @@ pub struct FoundMessage {
     pub header: Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftTarget {
+    pub message: MessageId,
+    pub subject: String,
+    pub sender: String,
+    pub account_name: String,
+    pub forward: bool,
+}
+
+impl DraftTarget {
+    pub fn verified(message: MessageId, original: &Value, client: &Client, forward: bool) -> Option<Self> {
+        if original["id"] != message.id || client.account != message.account { return None; }
+        let name = client.session["accounts"][&message.account]["name"].as_str()
+            .filter(|s| !s.trim().is_empty()).unwrap_or(&client.username);
+        Some(Self {
+            message, forward,
+            subject: original["subject"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)").into(),
+            sender: context::addresses(&original["from"]).join(", "),
+            account_name: name.into(),
+        })
+    }
+}
+
 impl MessageId {
     pub fn message(&self) -> MessageRef<'_> {
         MessageRef { login: &self.login, account: &self.account, id: &self.id }
@@ -1121,9 +1144,11 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let raw = bool_arg(a, "raw") == Some(true);
     let headers = bool_arg(a, "headers") == Some(true);
     if raw {
-        let m = message_get(ctx, &t, &id, json!({"properties": ["id", "blobId"]}))?;
+        let m = message_get(ctx, &t, &id, json!({"properties": ["id", "blobId", "subject", "from"]}))?;
         let blob = m["blobId"].as_str().filter(|s| !s.is_empty()).ok_or("This message has no source to download.")?;
-        return Ok(Outcome::ok(t.download(ctx, blob, "message.eml", "message/rfc822")?.output(MAX_RESULT, false)));
+        let mut result = Outcome::ok(t.download(ctx, blob, "message.eml", "message/rfc822")?.output(MAX_RESULT, false));
+        result.draft_target = DraftTarget::verified(id, &m, &t.client, false);
+        return Ok(result);
     }
     let mut props: Vec<&str> = context::EMAIL_PROPERTIES.to_vec();
     props.push("mailboxIds");
@@ -1143,7 +1168,9 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         out.push('\n');
         out.push_str(&all_headers(&m));
     }
-    Ok(Outcome::ok(out))
+    let mut result = Outcome::ok(out);
+    result.draft_target = DraftTarget::verified(id, &m, &t.client, false);
+    Ok(result)
 }
 
 pub(super) fn read_thread(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -1879,7 +1906,10 @@ mod tests {
         assert_eq!(o.content, "Return-Path: <ann@example.test>\r\nSubject: Lunch on Thursday\r\n\r\nHi,\r\nlunch on Thursday?\r\n");
         assert!(!o.content.contains("<email"));
         assert_eq!(f.call("read_message", json!({"id": fake::message("M1"), "raw": true, "headers": true})), o);
-        assert_eq!(f.store.calls("Email/get").last().unwrap()["properties"], json!(["id", "blobId"]));
+        assert_eq!(f.store.calls("Email/get").last().unwrap()["properties"], json!(["id", "blobId", "subject", "from"]));
+        let target = o.draft_target.unwrap();
+        assert_eq!(target.message.id, "M1");
+        assert_eq!(target.subject, "Lunch on Thursday");
     }
 
     #[test]

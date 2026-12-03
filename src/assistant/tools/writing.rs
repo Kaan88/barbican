@@ -163,21 +163,15 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         .into_iter().filter(|(s, _)| !s.is_empty()).map(|(s, prefix)| format!("{prefix}{s}")).collect::<Vec<_>>().join(", ");
     let to = if recipients.is_empty() { String::new() } else { format!(" to {recipients}") };
     let mut description = format!("{verb} {label}{subject}{to} from {}", message.from);
-    let mut details = format!("From: {}\nSubject: {}\nTo: {}\nCc: {}\nBcc: {bcc}\n", message.from, message.subject, message.to, message.cc);
-    if !message.attachments.is_empty() {
-        let names = message.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
-        details.push_str(&format!("Attachments: {names}\n"));
-    }
-    details.push('\n');
-    details.push_str(&message.text);
-
     let mut calls = vec![];
+    let mut details = None;
     if intent == Intent::Open {
         description.push_str(" in the composer (not sent)");
     } else {
         let roles = t.send(ctx, false, || t.client.role_ids())?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
         let email = jmap::build_email_object(&message, &ident, drafts, true, &t.client.username)?;
+        details = Some(prepared_details(&email, &message, &extra));
         calls.push(json!(["Email/set", {"accountId": t.account, "create": {"d": email}}, "e"]));
         if intent == Intent::Send {
             let sent = roles.get("sent").ok_or("No Sent folder.")?;
@@ -206,6 +200,37 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     Ok(description)
 }
 
+/// Walk the prepared MIME tree. JMAP creation takes blob ids, so resolve each emitted
+/// blob's size from the attachments that supplied those ids to the builder.
+fn prepared_details(email: &Value, outgoing: &jmap::Outgoing, extra: &[String]) -> String {
+    use std::fmt::Write;
+    let addresses = |key: &str| crate::assistant::context::addresses(&email[key]).join(", ");
+    let bcc = [addresses("bcc")].into_iter().filter(|s| !s.is_empty())
+        .chain(extra.iter().cloned()).collect::<Vec<_>>().join(", ");
+    let mut detail = format!("From: {}\nSubject: {}\nTo: {}\nCc: {}\nBcc: {bcc}\n",
+        addresses("from"), str_arg(email, "subject"), addresses("to"), addresses("cc"));
+    fn parts(part: &Value, email: &Value, outgoing: &jmap::Outgoing, detail: &mut String) {
+        use std::fmt::Write;
+        if let Some(children) = part["subParts"].as_array() {
+            for child in children { parts(child, email, outgoing, detail); }
+        } else if let Some(blob) = part["blobId"].as_str() {
+            let disposition = if part["disposition"] == "inline" { "Inline image" } else { "Attachment" };
+            let size = outgoing.attachments.iter().chain(outgoing.inline.iter().map(|(_, a)| a))
+                .find(|a| a.blob_id == blob).map(|a| a.size);
+            let count = size.map_or_else(|| "size unknown".into(), |bytes| format!("{bytes} bytes"));
+            let _ = writeln!(detail, "{disposition}: {} ({}, {count})", str_arg(part, "name"), str_arg(part, "type"));
+        } else if let Some(id) = part["partId"].as_str() {
+            let bytes = str_arg(&email["bodyValues"][id], "value").len();
+            let label = if part["type"] == "text/html" { "HTML body" } else { "Plain-text body" };
+            let _ = writeln!(detail, "{label} ({bytes} bytes)");
+        }
+    }
+    parts(&email["bodyStructure"], email, outgoing, &mut detail);
+    // The builder gives the plain-text alternative the part id "t".
+    let _ = write!(detail, "\n{}", str_arg(&email["bodyValues"]["t"], "value"));
+    detail
+}
+
 fn details(a: &Value) -> Option<String> { a["_prepared"]["details"].as_str().map(str::to_owned) }
 
 fn target(a: &Value, ctx: &Ctx) -> Result<Target, String> {
@@ -215,10 +240,18 @@ fn target(a: &Value, ctx: &Ctx) -> Result<Target, String> {
     Ok(t)
 }
 
+fn with_draft_target(mut result: Outcome, a: &Value, t: &Target) -> Outcome {
+    let forward = a["replyTo"].is_null() && !a["forward"].is_null();
+    if let Ok(id) = one_message(a, if forward { "forward" } else { "replyTo" }) {
+        result.draft_target = mail::DraftTarget::verified(id, &a["_prepared"]["original"], &t.client, forward);
+    }
+    result
+}
+
 fn open(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = target(a, ctx)?;
     t.send(ctx, true, || ctx.host.compose(a))?;
-    Ok(Outcome::ok("Open in the composer. The user will review and send it."))
+    Ok(with_draft_target(Outcome::ok("Open in the composer. The user will review and send it."), a, &t))
 }
 
 fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
@@ -239,7 +272,7 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
         Ok(&r[1])
     };
     jmap::created_id(response("e", "Email/set")?, "d")?;
-    if !send { return Ok(Outcome::ok("Saved to Drafts.")); }
+    if !send { return Ok(with_draft_target(Outcome::ok("Saved to Drafts."), a, &t)); }
     let result = response("s", "EmailSubmission/set").and_then(|r| jmap::created_id(r, "s"));
     if let Err(e) = result {
         return Err(format!("Sending was not confirmed. The message was saved to Drafts before submission. Check Drafts and Sent before retrying. {e}"));
@@ -250,8 +283,33 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
         let flag = if p["forwarding"] == true { "$forwarded" } else { "$answered" };
         let _ = mail::update(ctx, &t, &[id.to_owned()], &json!({(format!("keywords/{flag}")): true}));
     }
-    Ok(Outcome::ok("Sent."))
+    Ok(with_draft_target(Outcome::ok("Sent."), a, &t))
 }
 
 fn save(a: &Value, ctx: &Ctx) -> Result<Outcome, String> { execute(a, ctx, false) }
 fn send(a: &Value, ctx: &Ctx) -> Result<Outcome, String> { execute(a, ctx, true) }
+
+
+#[cfg(test)]
+#[test]
+fn send_card_enumerates_only_the_parts_in_the_prepared_message() {
+    let attachment = |blob_id: &str, name: &str, mime: &str, size| jmap::Attachment {
+        blob_id: blob_id.into(), name: name.into(), mime: mime.into(), size,
+    };
+    let outgoing = jmap::Outgoing {
+        text: "Body".into(), html: Some(r#"<p>Body</p><img src="cid:used@example.test">"#.into()),
+        inline: vec![
+            ("used@example.test".into(), attachment("img", "inline.png", "image/png", 1537)),
+            ("unused@example.test".into(), attachment("orphan", "unused.png", "image/png", 27)),
+        ],
+        attachments: vec![attachment("doc", "agenda.pdf", "application/pdf", 4096)],
+        ..Default::default()
+    };
+    let email = jmap::build_email_object(&outgoing, &json!({"email": "sender@example.test"}), "drafts", true, "sender@example.test").unwrap();
+    let details = prepared_details(&email, &outgoing, &[]);
+    assert!(details.contains("Plain-text body (4 bytes)\nHTML body ("));
+    assert!(details.contains("Inline image: inline.png (image/png, 1537 bytes)"));
+    assert!(details.contains("Attachment: agenda.pdf (application/pdf, 4096 bytes)"));
+    assert!(!details.contains("unused.png"));
+    assert!(details.ends_with("\n\nBody"));
+}

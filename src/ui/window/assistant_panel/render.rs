@@ -105,13 +105,23 @@ pub(super) struct Item {
     pub shape: Shape,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Prefix {
+    bytes: usize,
+    shapes: usize,
+    height: f32,
+    drafts: usize,
+}
+
 pub(super) struct Page {
     pub items: Vec<Item>,
     pub height: f32,
+    prefix: Prefix,
+    answer_len: usize,
 }
 
 impl Page {
-    fn new() -> Self { Self { items: vec![], height: 0.0 } }
+    fn new() -> Self { Self { items: vec![], height: 0.0, prefix: Prefix::default(), answer_len: 0 } }
 
     fn push(&mut self, rect: Rect, shape: Shape) {
         self.items.push(Item { rect, shape });
@@ -135,7 +145,7 @@ struct Flow<'a, 'p> {
     row: usize,
     high_contrast: bool,
     draft_count: usize,
-    has_reply: bool,
+    reply: Option<&'a ReplyTarget>,
     draft_failure: Option<(usize, DraftAction, &'a str)>,
 }
 
@@ -257,15 +267,29 @@ impl Flow<'_, '_> {
     fn draft(&mut self, page: &mut Page, x: f32, y: f32, w: f32, text: &str) {
         let n = self.draft_count;
         self.draft_count += 1;
-        self.text(page, x + 10.0, y + 8.0, w - 20.0, text, self.font(self.size, self.pal.text));
+        let first_item = page.items.len();
+        let mut body_y = y + 8.0;
+        if let Some(target) = self.reply {
+            let action = if target.forward { "Forward" } else { "Reply" };
+            let sender = if target.sender.is_empty() { "(unknown sender)" } else { &target.sender };
+            let label = format!("{action} to: {}\nFrom: {sender}\nAccount: {}", target.subject, target.account_name);
+            self.text(page, x + 10.0, body_y, w - 20.0, &label, self.font(self.size - 1.0, self.pal.muted));
+            body_y = page.height + 8.0;
+        }
+        self.text(page, x + 10.0, body_y, w - 20.0, text, self.font(self.size, self.pal.text));
         let split = page.height + 8.0;
         let mut top = split + 6.0;
         let mut left = x + 8.0;
         for (action, title, primary) in [
             (DraftAction::Reply, "Open as reply", true), (DraftAction::ReplyAll, "Reply all", false),
-            (DraftAction::New, "New message", !self.has_reply), (DraftAction::Copy, "Copy", false),
+            (DraftAction::Forward, "Open as forward", true),
+            (DraftAction::New, "New message", self.reply.is_none()), (DraftAction::Copy, "Copy", false),
         ] {
-            if matches!(action, DraftAction::Reply | DraftAction::ReplyAll) && !self.has_reply { continue; }
+            match action {
+                DraftAction::Reply | DraftAction::ReplyAll if !self.reply.is_some_and(|t| !t.forward) => continue,
+                DraftAction::Forward if !self.reply.is_some_and(|t| t.forward) => continue,
+                _ => {}
+            }
             let failure = self.draft_failure.filter(|(which, button, _)| *which == n && *button == action);
             let label = failure.map_or_else(|| title.to_owned(), |(_, _, msg)| format!("Failed: {msg}"));
             let kind = if primary { button::Kind::Primary } else { button::Kind::Subtle };
@@ -275,7 +299,9 @@ impl Flow<'_, '_> {
             left += width + 4.0;
         }
         page.push(Rect::new(x + 1.0, split, w - 2.0, 1.0), Shape::Fill(self.pal.line));
-        page.background(Rect::new(x, y, w, page.height - y + 6.0), 8.0, self.pal.field, self.pal.line);
+        let rect = Rect::new(x, y, w, page.height - y + 6.0);
+        page.items.insert(first_item, Item { rect, shape: Shape::Frame { radius: 8.0, fill: self.pal.field, line: self.pal.line } });
+        page.height = rect.bottom();
     }
 
     fn approval(&mut self, page: &mut Page, w: f32, card: &Approval, approved: Option<bool>, automatic: bool) {
@@ -316,6 +342,39 @@ fn step_argument(v: &Value) -> String {
 
 pub(super) fn blocks(text: &str) -> Vec<Block> { markdown::parse(&visible_text(text)) }
 
+// Match the line breaks that the Markdown parser normalizes.
+fn after_lines(text: &str, lines: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut breaks = bytes.iter().enumerate().filter_map(|(i, byte)| match byte {
+        b'\n' => Some(i + 1),
+        b'\r' if bytes.get(i + 1) != Some(&b'\n') => Some(i + 1),
+        _ => None,
+    });
+    lines.checked_sub(1).and_then(|n| breaks.nth(n)).unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn update_answer(p: &mut Painter, pal: Palette, i: usize, page: &mut Page, row: &Row,
+    w: f32, size: f32, hc: bool, draft_failure: Option<(usize, DraftAction, &str)>) {
+    let Row::Answer { text, reply } = row else { return; };
+    if page.answer_len == text.len() { return; }
+    let start = page.prefix;
+    page.items.truncate(start.shapes);
+    page.height = start.height;
+    let tail = &text[start.bytes..];
+    let (blocks, stable_lines, stable_blocks) = markdown::parse_committed(&visible_text(tail));
+    let stable_bytes = start.bytes + after_lines(tail, stable_lines);
+    let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: start.drafts, reply: reply.as_ref(), draft_failure };
+    for (n, block) in blocks.iter().enumerate() {
+        let top = if page.items.is_empty() { 0.0 } else { page.height + 8.0 };
+        flow.blocks(page, 0.0, top, w, std::slice::from_ref(block));
+        if n + 1 == stable_blocks {
+            page.prefix = Prefix { bytes: stable_bytes, shapes: page.items.len(), height: page.height, drafts: flow.draft_count };
+        }
+    }
+    page.answer_len = text.len();
+}
+
 pub(super) fn draft_text(text: &str, index: usize) -> Option<String> {
     fn gather(blocks: Vec<Block>, drafts: &mut Vec<String>) {
         for block in blocks {
@@ -335,11 +394,14 @@ pub(super) fn draft_text(text: &str, index: usize) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, size: f32, hc: bool,
     draft_failure: Option<(usize, DraftAction, &str)>) -> Page {
-    let has_reply = matches!(row, Row::Answer { reply: Some(_), .. });
-    let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: 0, has_reply, draft_failure };
+    let mut page = Page::new();
+    if matches!(row, Row::Answer { .. }) {
+        update_answer(p, pal, i, &mut page, row, w, size, hc, draft_failure);
+        return page;
+    }
+    let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: 0, reply: None, draft_failure };
     let font = flow.font(size, pal.text);
     let small = flow.font(size - 1.0, pal.muted);
-    let mut page = Page::new();
     match row {
         Row::User { text, passage } => {
             let max = w * 0.88;
@@ -358,7 +420,7 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
             page.height += 6.0;
             page.items.insert(0, Item { rect: Rect::new(x, 0.0, width, page.height), shape: Shape::Bubble });
         }
-        Row::Answer { text, .. } => flow.blocks(&mut page, 0.0, 0.0, w, &blocks(text)),
+        Row::Answer { .. } => unreachable!("answer rows have an incremental layout"),
         Row::Step { call, result, expanded } => {
             let name = step_label(&call.name);
             let mut label = if call.name == "search_mail" && !result.is_error { format!("{name} · {} found", result.found.len()) } else { name.into() };
@@ -395,4 +457,31 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
         Row::Copy { .. } => page.control(Rect::new(0.0, 0.0, 64.0, 23.0), Hit::Copy(i), "Copy", button::Kind::Subtle, true),
     }
     page
+}
+
+
+#[cfg(test)]
+#[test]
+fn chunk_append_preserves_shaped_prefix_and_extends_only_the_open_block() {
+    let mut bitmap = mdshared_text::Bitmap::new(420, 380);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let pal = mdshared_ui::theme::LIGHT;
+    let first = "Finished paragraph.\r\n\r\n~~~rust\r\nlet value =";
+    let mut row = Row::Answer { text: first.into(), reply: None };
+    let mut page = row_page(&mut p, &row);
+    assert_eq!(page.prefix.shapes, 1);
+    assert_eq!(page.prefix.bytes, "Finished paragraph.\r\n\r\n".len());
+    let Shape::Text(prefix) = &mut page.items[0].shape else { panic!("plain paragraph"); };
+    prefix.text = "retained shape".into();
+    let Row::Answer { text, .. } = &mut row else { unreachable!() };
+    text.push_str(" 42;\r\n~~~\r\n\r\nNext block.");
+    update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, None);
+    assert!(matches!(&page.items[0].shape, Shape::Text(t) if t.text == "retained shape"));
+    assert!(page.prefix.shapes > 1);
+    assert_eq!(page.height, row_page(&mut p, &row).height);
+
+    fn row_page(p: &mut Painter, answer: &Row) -> Page {
+        self::row(p, mdshared_ui::theme::LIGHT, 0, answer, 356.0, 13.0, false, None)
+    }
 }

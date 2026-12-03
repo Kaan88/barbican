@@ -3,11 +3,7 @@ use super::*;
 
 pub(super) const GAP: f32 = 12.0;
 
-#[derive(Clone)]
-pub(super) enum ReplyTarget {
-    Open(String, Arc<Value>),
-    LookedUp(MessageId),
-}
+pub(super) type ReplyTarget = tools::mail::DraftTarget;
 
 pub(super) enum Row {
     User { text: String, passage: String },
@@ -45,6 +41,10 @@ impl Log {
 
     fn changed(&mut self, i: usize) {
         self.rows[i].page = None;
+        self.mark_dirty(i);
+    }
+
+    fn mark_dirty(&mut self, i: usize) {
         self.dirty = Some(self.dirty.map_or(i, |old| old.min(i)));
     }
 
@@ -54,7 +54,7 @@ impl Log {
             AnswerEvent::Text(text) => {
                 if let Some(i) = self.streaming {
                     if let Row::Answer { text: old, .. } = &mut self.rows[i].row { old.push_str(&text); }
-                    self.changed(i);
+                    self.mark_dirty(i);
                 } else {
                     self.streaming = Some(self.push(Row::Answer { text, reply: reply.cloned() }));
                 }

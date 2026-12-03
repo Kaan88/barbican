@@ -440,12 +440,11 @@ impl Settings {
         }
     }
 
-    /// Saves the panel's live effort choice without rewriting the provider keys.
+    /// Saves the panel's effort choice, migrating a legacy key before creating the v2 object.
     pub(crate) fn save_effort(&mut self, effort: &str) -> Result<(), String> {
         let mut file = read_file()?;
         if !file.is_object() { file = json!({}); }
-        if !file["assistant"].is_object() { file["assistant"] = self.to_value(); }
-        file["assistant"]["effort"] = json!(effort);
+        set_effort_value(&mut file, effort)?;
         write_file(&file)?;
         self.effort = effort.into();
         Ok(())
@@ -476,6 +475,27 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+fn set_effort_value(file: &mut Value, effort: &str) -> Result<(), String> {
+    if !file["assistant"].is_object() {
+        let legacy = read_entry(OLD_SECRET);
+        let settings = migrate(file, legacy.as_ref().map_or("", |(key, _)| key.as_str()));
+        if let Some((key, stored_origin)) = legacy {
+            let (slot, base) = if settings.default_provider == Kind::Anthropic {
+                (ANTHROPIC_SECRET, &settings.anthropic_base_url)
+            } else {
+                (OPENAI_SECRET, &settings.openai_base_url)
+            };
+            let origin = stored_origin.unwrap_or_else(|| origin_of(base));
+            if !write_entry(slot, &key, &origin) {
+                return Err(format!("The key could not be migrated in {}.", crate::platform::keystore_name()));
+            }
+        }
+        file["assistant"] = settings.to_value();
+    }
+    file["assistant"]["effort"] = json!(effort);
+    Ok(())
 }
 
 /// Whether the settings' key for `kind` may go to `base_url`, read from the keystore: refused
@@ -1153,6 +1173,22 @@ mod tests {
         for name in [OLD_SECRET, OPENAI_SECRET, ANTHROPIC_SECRET] {
             crate::secrets::delete(name);
         }
+    }
+
+    #[test]
+    fn changing_panel_effort_migrates_the_legacy_anthropic_key_before_creating_v2() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        let mut file = json!({"provider": 1, "base": "https://gateway.example.test"});
+        assert!(write_entry(OLD_SECRET, "sk-stored-effort", "https://approved.example.test"));
+        set_effort_value(&mut file, "high").unwrap();
+        let settings = Settings::load_from(&file, &crate::secrets::get);
+        assert_eq!(settings.default_provider, Kind::Anthropic);
+        assert_eq!(settings.anthropic_key, "sk-stored-effort");
+        assert_eq!(settings.effort, "high");
+        assert_eq!(origin_in_store(ANTHROPIC_SECRET).as_deref(), Some("https://approved.example.test"));
+        assert!(key_check(&settings, Kind::Anthropic, "https://gateway.example.test").is_err());
+        clean_store();
     }
 
     fn origin_in_store(name: &str) -> Option<String> {

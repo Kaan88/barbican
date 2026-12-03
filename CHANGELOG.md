@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Assistant approvals require fresh input and are denied when you close the panel or change messages. Draft cards identify the original message, and send approvals list the prepared inline images and attachments.
+
 - The AI assistant now docks beside your message and remembers its width. Its transcript streams Markdown, tool steps, approval details, and drafts you can open in the composer.
 
 - Conversation Undo preserves folders added after Delete or Spam. Files previews recover from a stalled WebView, and restored drafts are protected before their saves start.
