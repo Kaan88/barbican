@@ -143,6 +143,16 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
 - Fake JMAP covers folder writes, read marking, default reply recipients, identity selection,
   draft and submission payloads, and refusal to write when the user skips or actions are off.
 
+### M8 — contacts and mailing lists
+
+- Eight tools use JMAP address books and JSContact cards. Contact and group ids include the
+  login and account. Contact updates patch only the named properties, and get_contact adds
+  a vCard 4.0 rendering. Mailing list members use the contact UIDs on JSContact group cards.
+- Writes pin the selected account and record before presenting approval. Contact deletion
+  always asks. Versions from ContactCard/get protect contact updates and membership edits.
+- The assistant suite passed 197 tests, including fake-server book selection, vCard export,
+  unrelated-field preservation, group add/remove and action refusal.
+
 ## Slint removal
 
 Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable

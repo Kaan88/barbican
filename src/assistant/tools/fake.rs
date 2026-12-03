@@ -18,6 +18,7 @@ pub struct Account {
     pub mailboxes: Vec<Value>,
     pub emails: Vec<Value>,
     pub identities: Vec<Value>,
+    pub objects: HashMap<String, Vec<Value>>,
 }
 
 #[derive(Default)]
@@ -192,6 +193,11 @@ impl Store {
         self
     }
 
+    pub fn object(self, account: &str, kind: &str, value: Value) -> Store {
+        self.inner.lock().unwrap().account_mut(account).objects.entry(kind.into()).or_default().push(value);
+        self
+    }
+
     pub fn blob(self, id: &str, text: &str) -> Store {
         self.inner.lock().unwrap().blobs.insert(id.into(), text.into());
         self
@@ -212,17 +218,27 @@ impl Store {
         let state = self.inner.clone();
         let hook = self.hook.clone();
         let account = account.to_string();
+        let mut using = vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"];
         let accounts: Map<String, Value> = self.inner.lock().unwrap().accounts.iter().map(|a| {
             let mut caps = json!({"urn:ietf:params:jmap:mail": {}});
             if !a.identities.is_empty() {
                 caps["urn:ietf:params:jmap:submission"] = json!({});
+            }
+            for (kind, cap) in [
+                ("AddressBook", "urn:ietf:params:jmap:contacts"),
+                ("Calendar", "urn:ietf:params:jmap:calendars"),
+            ] {
+                if a.objects.contains_key(kind) {
+                    caps[cap] = json!({});
+                    if !using.contains(&cap) { using.push(cap); }
+                }
             }
             (a.id.clone(), json!({"name": a.name, "accountCapabilities": caps}))
         }).collect();
         let mut client = crate::jmap::Client::fake(
             "https://mail.example.test",
             account.as_str(),
-            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
+            &using,
             move |calls| {
                 let f = hook.lock().unwrap().clone();
                 if let Some(f) = f {
@@ -373,6 +389,24 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 json!([name, set_rows(&mut acc.mailboxes, args, "mb"), id])
             }
             "EmailSubmission/set" => json!([name, {"accountId": account, "created": {"s": {"id": "submission1"}}}, id]),
+            "AddressBook/get" | "ContactCard/get" => {
+                let kind = name.split_once('/').unwrap().0;
+                let acc = state.account_mut(&account);
+                let rows = acc.objects.entry(kind.into()).or_default();
+                let list: Vec<_> = rows.iter().filter(|v| args["ids"].as_array().is_none_or(|ids| ids.contains(&v["id"]))).collect();
+                json!([name, {"accountId": account, "state": "s1", "list": list}, id])
+            }
+            "ContactCard/query" => {
+                let rows = state.account_mut(&account).objects.entry("ContactCard".into()).or_default();
+                let position = args["position"].as_u64().unwrap_or(0) as usize;
+                let limit = args["limit"].as_u64().unwrap_or(5000) as usize;
+                let ids: Vec<_> = rows.iter().skip(position).take(limit).map(|r| &r["id"]).collect();
+                json!([name, {"accountId": account, "position": position, "total": rows.len(), "ids": ids}, id])
+            }
+            "ContactCard/set" => {
+                let rows = state.account_mut(&account).objects.entry("ContactCard".into()).or_default();
+                json!([name, set_rows(rows, args, "ct"), id])
+            }
             "blob/download" => {
                 let text = state.blobs.get(args["blobId"].as_str().unwrap_or("")).cloned();
                 json!([name, {"text": text}, id])
