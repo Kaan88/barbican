@@ -630,6 +630,7 @@ impl Shell {
             let over_rects = [k.parts_rect(CPart::OverName), k.parts_rect(CPart::OverAddr)];
             if let Some(ov) = k.over.as_mut() {
                 for (i, part) in [CPart::OverName, CPart::OverAddr].into_iter().enumerate() {
+                    if k.sub_address_edit && part == CPart::OverName { continue; }
                     let r = over_rects[i];
                     let (ff, input) = &mut ov[i];
                     match ff.on_event_pass(cx, input, r, focused == Some(part), event) {
@@ -987,6 +988,12 @@ impl Shell {
             items.push(Item::new(Pick::From(composer::FROM_NEW_MASKED), "New masked address\u{2026}").icon(icons::PLUS).enabled(!self.comp.masked_making).into());
         }
         items.push(Item::new(Pick::From(composer::FROM_OVERRIDE), "Send from another address\u{2026}").icon(icons::EDIT).sep().into());
+        if k.is_some_and(|k| k.from_override.is_none() && crate::reader::valid_email(&compose::from_address(k.from_index as i32))) {
+            items.push(Item::new(Pick::From(composer::FROM_SUB_ADDRESS), "Use a sub-address…").icon(icons::TAG).into());
+            if !compose::sub_tag().is_empty() {
+                items.push(Item::new(Pick::From(composer::FROM_CLEAR_SUB_ADDRESS), "Clear sub-address tag").into());
+            }
+        }
         items.push(Item::new(Pick::From(composer::FROM_EDIT_IDS), "Edit addresses and signatures").icon(icons::GEAR).into());
         items
     }
@@ -996,6 +1003,11 @@ impl Shell {
     pub(super) fn compose_from(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         match i {
             composer::FROM_NONE => {}
+            composer::FROM_SUB_ADDRESS => {
+                if let Some(k) = self.composer.as_mut() { k.open_sub_address(); }
+                self.focus.focus(Fid::Comp(CPart::OverAddr));
+            }
+            composer::FROM_CLEAR_SUB_ADDRESS => crate::subaddr::clear_tag(),
             composer::FROM_OVERRIDE => return self.composer_act(cx, CPart::Override),
             composer::FROM_NEW_MASKED => return self.new_masked(cx),
             composer::FROM_EDIT_IDS => {

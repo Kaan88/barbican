@@ -233,9 +233,9 @@ impl Shell {
             LinkAct::Browser(u) => { self.rx.links.push(format!("browser {u}")); crate::oauth::open_browser(&u); }
             LinkAct::Compose(u) => {
                 self.rx.links.push(format!("compose {u}"));
-                let m = crate::mailto::parse(&u).unwrap_or_default();
-                self.compose_new(cx, &m.to.join(", "), &m.cc.join(", "), &m.bcc.join(", "), &m.subject, &m.body);
+                self.choose_protocol(cx, u);
             }
+            LinkAct::Calendar(u) => self.choose_protocol(cx, u),
             LinkAct::Refuse => {
                 self.rx.links.push(format!("refused {url}"));
                 if off { self.status = "The links of this message are turned off.".into(); }
@@ -831,6 +831,8 @@ impl Shell {
         let cur: Vec<String> = self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default();
         let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
         match t {
+            Tool::Reply => self.compose(cx, Kind::primary_reply(), false),
+            Tool::ReplyAll => self.compose(cx, Kind::alternate_reply(), false),
             Tool::Move => self.open_picker(cx, false),
             Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.tag_menu(cx, false, (r.x, r.bottom())); }
             Tool::More => { let r = self.reader.tool_rect(Tool::More).unwrap_or_default(); self.more_menu(cx, (r.right(), r.bottom())); }
@@ -1850,8 +1852,14 @@ impl Shell {
                 self.act(cx, ids, action);
                 format!("ok {}", self.rx.last)
             }
-            "tool" => {
-                let t = match rest { "reply" => Tool::Reply, "reply-all" => Tool::ReplyAll, "forward" => Tool::Forward, "archive" => Tool::Archive, "delete" => Tool::Delete,
+            "tool" | "reader-tool" if matches!(rest, "reply" | "reply-all") => {
+                let kind = if rest == "reply-all" { Kind::ReplyAll } else { Kind::Reply };
+                self.compose(cx, kind, false);
+                format!("ok {}", self.rx.last)
+            }
+            "quick-reply" => { self.quick_reply(cx); "ok".into() }
+            "tool" | "reader-tool" => {
+                let t = match rest { "primary-reply" => Tool::Reply, "alternate-reply" => Tool::ReplyAll, "forward" => Tool::Forward, "archive" => Tool::Archive, "delete" => Tool::Delete,
                     "spam" => Tool::Spam, "move" => Tool::Move, "tag" => Tool::Tag, "unread" => Tool::Unread, "star" => Tool::Star, "more" => Tool::More, _ => return Some("usage: tool reply|reply-all|forward|archive|delete|spam|move|tag|unread|star|more".into()) };
                 self.reader_tool(cx, t);
                 format!("ok {}", self.rx.last)

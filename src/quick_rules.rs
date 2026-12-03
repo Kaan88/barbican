@@ -227,25 +227,16 @@ pub fn plan(p: &crate::sieve::Parsed, candidate: &Value) -> Result<Result<(Vec<V
 
 /// Read the active script, apply the rule and save it back (as the rule editor does).
 pub fn save(c: &crate::jmap::Client, candidate: &Value) -> Result<String, String> {
-    let sacc = c.account_for("urn:ietf:params:jmap:sieve");
-    let r = c.call(json!([["SieveScript/get", {"accountId": sacc, "ids": null, "properties": ["id", "name", "blobId", "isActive"]}, "s"]]))?;
-    let reply = r.first().ok_or("The server did not return its rules.")?;
-    if reply[0] == "error" { return Err(crate::jmap::method_error(&reply[1])); }
-    let scripts = reply[1]["list"].as_array().ok_or("The server did not return its rules.")?;
-    let text = match scripts.iter().find(|x| x["isActive"] == true).or(scripts.first()).and_then(|x| x["blobId"].as_str()) {
-        Some(b) => String::from_utf8_lossy(&c.download_from(&sacc, b, "script.sieve", "application/sieve")?).to_string(),
-        None => String::new(),
-    };
-    let p = crate::sieve::parse(&text);
-    let (rules, msg) = match plan(&p, candidate)? {
-        Err(covered) => return Ok(covered),
-        Ok(x) => x,
-    };
-    let ext: Vec<String> = c.session["capabilities"]["urn:ietf:params:jmap:sieve"]["sieveExtensions"].as_array()
-        .or(c.session["accounts"][&sacc]["accountCapabilities"]["urn:ietf:params:jmap:sieve"]["sieveExtensions"].as_array())
-        .map(|x| x.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
-    crate::server_settings::save_script(c, &crate::sieve::generate_meta(&crate::sieve::with_rules(&p.metadata, &rules), &p.external, &ext), scripts)?;
-    Ok(msg)
+    crate::vacation::serialized(c, || {
+        let script = crate::server_settings::read_filter_script(c)?;
+        let p = crate::sieve::parse(&script.text);
+        let (rules, msg) = match plan(&p, candidate)? {
+            Err(covered) => return Ok(covered),
+            Ok(x) => x,
+        };
+        script.save_rules(c, &p, &rules)?;
+        Ok(msg)
+    })
 }
 
 #[cfg(test)]

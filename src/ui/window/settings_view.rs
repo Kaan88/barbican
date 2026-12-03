@@ -25,6 +25,8 @@ impl Shell {
                 email: demo::accounts().get(*account).map(|a| a.email.clone()).unwrap_or_default(),
                 server: "Demo".into(),
                 auth: "None".into(),
+                username: demo::accounts().get(*account).map(|a| a.email.clone()).unwrap_or_default(),
+                kind: "Demo".into(),
             }),
             _ => (false, settings::Account::from_client(None)),
         };
@@ -93,13 +95,19 @@ impl Shell {
     /// A server row's change: written by `server_settings::edit` on the job worker, or kept in
     /// the page's cache until a button sends it.
     fn settings_server_edit(&mut self, key: &str, value: Value) {
+        if self.demo && (key.starts_with("server.rule.") || key == "server.vacation.template") {
+            if let Some(p) = &mut self.settings_page {
+                if let Some(cache) = &p.srv { crate::server_settings::edit(key, &value, cache); }
+                p.load();
+            }
+            return;
+        }
         if key == "server.sieve.text" {
-            let Some(save) = self.settings_page.as_ref().and_then(|p| p.lines.as_ref()).and_then(|l| l.saving.clone()) else { return };
+            let Some((save, before)) = self.settings_page.as_ref().and_then(|p| p.lines.as_ref()).and_then(|l| Some((l.saving.clone()?, l.script_before.clone()?))) else { return };
             let text = value.as_str().unwrap_or_default().to_string();
             let saved = text.clone();
-            self.settings_server_job(Box::new(move |c, cache| {
-                let scripts = cache.lock().unwrap_or_else(|e| e.into_inner()).scripts.clone();
-                crate::server_settings::save_script(c, &text, &scripts)
+            self.settings_server_job(Box::new(move |c, _| {
+                crate::server_settings::save_raw_script(c, &text, &before)
             }), Some((saved, save)));
             return;
         }
@@ -116,6 +124,15 @@ impl Shell {
         let Some(tab) = self.settings_page.as_ref().map(|p| p.tab_id().to_string()) else { return };
         if tab == self.settings_server_tab { return; }
         self.settings_server_tab = tab.clone();
+        if tab == "general" && self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
+            std::thread::spawn(|| {
+                crate::protocol_links::refresh_calendar_status();
+                post::hop(|sh, cx| {
+                    if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "general") { p.load(); }
+                    cx.request_redraw_all();
+                });
+            });
+        }
         let Session::Live { client, .. } = &self.session else { return };
         let parts = sp::server_parts(&tab);
         if parts.is_empty() { return; }
@@ -180,6 +197,9 @@ impl Shell {
     }
 
     fn settings_act(&mut self, cx: &mut Cx<'_, Msg>, a: Act) {
+        // A text field's last change precedes the button or choice that left it.
+        let more = self.settings_page.as_mut().map(|p| p.take_deferred()).unwrap_or_default();
+        for pending in more { self.settings_act(cx, pending); }
         match a {
             Act::Server(key, value) => self.settings_server_edit(&key, value),
             Act::None | Act::Unused => {}
@@ -194,9 +214,6 @@ impl Shell {
             Act::Button(key) => self.settings_button(cx, &key),
             Act::IdentMenu { key, anchor, flags } => self.open_ident_menu(cx, &key, anchor, &flags),
         }
-        // what the page did meanwhile (text typed on a row left by this change)
-        let more = self.settings_page.as_mut().map(|p| p.take_deferred()).unwrap_or_default();
-        for a in more { self.settings_act(cx, a); }
         self.settings_server_load();
         cx.request_redraw_all();
     }
@@ -233,7 +250,12 @@ impl Shell {
                 self.system_dark = crate::platform::system_dark();
                 self.set_theme(cx);
             }
-            "density" => self.mlist.set_row_h(mail::row_height(&settings::Settings::load())),
+            "density" | "fontSize" | "mailTextScale" => {
+                let prefs = settings::Settings::load();
+                self.m.apply_readability(&prefs);
+                self.mlist.set_row_scale(self.m.text_scale);
+                self.mlist.set_row_h(mail::row_height(&prefs));
+            }
             "mailLayout" => {
                 // as the automation's `pane`: the reader closes, and opens again beside the list
                 self.pane_off = settings::str_pref("mailLayout", "split") == "focus";
@@ -268,7 +290,7 @@ impl Shell {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
             if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e; }
         }
-        for key in ["theme", "accent", "density", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
+        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition"] { self.settings_applied(cx, key); }
         // the same page, read again (open_settings keeps it)
         if self.settings_page.is_some() { self.open_settings(); }
     }
@@ -279,10 +301,14 @@ impl Shell {
         self.status = "Every setting is back to its default.".into();
     }
 
-    pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64) {
+    pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, rule_state: Option<String>) {
         let cache = self.settings_page.as_ref().and_then(|p| p.srv.as_ref());
         if let Some(cache) = cache.filter(|c| self.view == RailItem::Settings && c.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch) {
-            if let Some(job) = crate::server_settings::confirmed_delete(key, cache) {
+            let job = match rule_state {
+                Some(state) => crate::server_settings::confirmed_rule_delete(key, cache, state),
+                None => crate::server_settings::confirmed_delete(key, cache),
+            };
+            if let Some(job) = job {
                 self.settings_server_job(job, None);
                 return;
             }
@@ -294,13 +320,24 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
-            k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
-            "signout" => { self.leave_settings(); self.sign_out(cx); }
-            // Composing > Edit signatures: a signature is edited with its address
-            "signatures.open" => {
-                if let Some(p) = self.settings_page.as_mut() { p.open_id("account"); }
+            "server.rule.reload" => {
+                self.settings_server_tab.clear();
                 self.settings_server_load();
             }
+            k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
+                let Some(page) = self.settings_page.as_mut() else { return };
+                if page.waits_for_key(k) { self.status = sp::SERVER_WAIT.into(); return; }
+                let Some(cache) = &page.srv else { return };
+                let job = crate::server_settings::button(k, cache);
+                if k == "server.rule.new" || k.starts_with("server.rule.edit:") {
+                    page.find.field_mut().set_text("");
+                    page.search("");
+                }
+                page.load();
+                if let Some(job) = job { self.settings_server_job(job, None); }
+            }
+            k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
+            "signout" => { self.leave_settings(); self.sign_out(cx); }
             "a11y.reset" => {
                 // Settings::set saves the prefs and returns before the assistant's config
                 settings::with_live(|s| s.set(key, Value::Null, &mut crate::ai::Config::default()));
@@ -363,6 +400,30 @@ impl Shell {
             // Contacts > Import / Export: the vCard file flows of the Contacts view
             "contacts.import" => { self.open_contacts(); self.contacts_import_pick(); }
             "contacts.export" => { self.open_contacts(); self.contacts_export(cx, None); }
+            "mailapp.calendar.defaults" => {
+                if self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
+                    crate::protocol_links::open_calendar_defaults();
+                }
+            }
+            "mailapp.calendar" | "mailapp.calendar.remove" => {
+                if self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
+                    let remove = key.ends_with(".remove");
+                    self.status = if remove { "Removing registration…" } else { "Registering calendar links…" }.into();
+                    std::thread::spawn(move || {
+                        static REGISTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                        let _guard = REGISTER.lock().unwrap_or_else(|e| e.into_inner());
+                        let result = if remove { crate::protocol_links::unregister_calendar() }
+                            else { crate::protocol_links::register_calendar() };
+                        post::hop(move |sh, cx| {
+                            sh.status = result.unwrap_or_else(|e| e);
+                            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "general") { p.load(); }
+                            cx.request_redraw_all();
+                        });
+                    });
+                } else {
+                    self.status = "Calendar link registration is unavailable in this session.".into();
+                }
+            }
             // Composing > Default mail app
             "mailapp.register" | "mailapp.unregister" => {
                 let r = if key == "mailapp.register" { crate::mailto::register_default() } else { crate::mailto::unregister() };
@@ -383,15 +444,15 @@ impl Shell {
                 }
             }
             k if k.starts_with("server.") => {
-                let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_server());
+                let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_key(k));
                 // Demo snapshots can show the confirmation even though there is no live write.
                 let prompt = self.settings_page.as_ref().filter(|_| !waiting || matches!(self.session, Session::Demo { .. })).and_then(|p| p.srv.as_ref()).and_then(|cache| {
                     let (title, body) = crate::server_settings::delete_prompt(k, cache)?;
-                    let epoch = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
-                    Some((title, body, epoch))
+                    let st = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    Some((title, body, st.sec.epoch, crate::server_settings::rule_delete_state(k, &st)))
                 });
-                if let Some((title, body, epoch)) = prompt {
-                    self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(), title, body, epoch });
+                if let Some((title, body, epoch, rule_state)) = prompt {
+                    self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(), title, body, epoch, rule_state });
                 } else if waiting {
                     self.status = sp::SERVER_WAIT.into();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
@@ -552,6 +613,7 @@ impl Shell {
                 // F6 and the window's own shortcuts are not the page's
                 if matches!(name, KeyName::F(_)) { return false; }
                 if name == KeyName::Escape && !self.status.is_empty() { self.status.clear(); cx.request_redraw_all(); return true; }
+                if k.repeat && page.repeats_activation(&name) { return true; }
                 page.key(&name, k.mods, k.text.as_deref())
             }
             Event::Text(ref t) if self.focus.focused() == Some(Fid::Settings) => {
@@ -659,8 +721,8 @@ impl Shell {
                 let idx = n.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == n));
                 let Some(r) = idx.and_then(|i| page.rows.get(i)).cloned() else { return "error no such row".into() };
                 let value = match (r.kind.as_str(), v) {
-                    ("toggle", "on") => mdshared_ui::settings::Value::Bool(true),
-                    ("toggle", "off") => mdshared_ui::settings::Value::Bool(false),
+                    ("toggle" | "rule", "on") => mdshared_ui::settings::Value::Bool(true),
+                    ("toggle" | "rule", "off") => mdshared_ui::settings::Value::Bool(false),
                     ("select", i) => match i.parse() { Ok(i) => mdshared_ui::settings::Value::Choice(i), Err(_) => return "error a choice index".into() },
                     ("text" | "password", t) => mdshared_ui::settings::Value::Text(t.to_string()),
                     _ => return "error not a settable row".into(),
@@ -689,9 +751,11 @@ impl Shell {
                 self.settings_act(cx, b);
                 format!("ok {}", self.status)
             }
-            // more N: the overflow menu of address row N
+            // More accepts the address row number or its key, like press.
             "more" => {
-                let Some(i) = arg.parse::<usize>().ok() else { return "usage: settings more N".into() };
+                let Some(i) = arg.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
+                    return "usage: settings more N|KEY".into();
+                };
                 let a = page.open_identity_menu(i);
                 if a == Act::None { return "error no overflow menu on that row".into(); }
                 self.settings_act(cx, a);

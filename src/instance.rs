@@ -25,6 +25,10 @@ pub fn mailto_arg(args: &[String]) -> Option<String> {
     args.iter().map(|a| a.trim().trim_matches('"').to_string()).find(|a| crate::mailto::parse(a).is_some())
 }
 
+pub fn launch_arg(args: &[String]) -> Option<String> {
+    args.iter().map(|a| a.trim().trim_matches('"')).find(|a| crate::protocol_links::accepts(a)).map(String::from)
+}
+
 /// Where a running instance listens: port, the token a client proves itself with, and the
 /// greeting the server proves itself with.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,7 +86,7 @@ pub fn read_request(stream: impl Read, token: &str) -> Option<String> {
     r.read_line(&mut url).ok()?;
     if t.trim() != token { return None; }
     let url = url.trim().to_string();
-    crate::mailto::parse(&url).is_some().then_some(url)
+    crate::protocol_links::accepts(&url).then_some(url)
 }
 
 /// Connections handled at once; more are closed straight away.

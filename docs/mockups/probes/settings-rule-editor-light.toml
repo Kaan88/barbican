@@ -1,0 +1,12 @@
+mock = "settings-rule-editor"
+theme = "light"
+demo = "mockups"
+steps = ["settings open", "settings tab rules", "sleep 0.6", "settings press server.rule.new", "settings set server.rule.name Invoices", "settings set server.rule.condition.field:0 4", "settings set server.rule.condition.header:0 List-Id", "settings set server.rule.condition.value:0 billing", "settings rows ?? Header name", "sleep 0.6"]
+
+[[probe]]
+id = "rule-editor.page-fill"
+pkg = "S"
+kind = "color"
+at = [1190, 608]
+token = "--page"
+tol = 3
