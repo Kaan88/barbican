@@ -1,0 +1,259 @@
+//! Raw JMAP and window navigation tools (5.10–5.11).
+use super::mail::{self, str_arg, str_list_arg, BlobText, Login, Target};
+use super::{cap, json as pretty, obj, records, str_, str_list, Ctx, Outcome, Risk, RiskOf, Tool, MAX_RESULT};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+pub(super) fn tools() -> Vec<Tool> {
+    let p = || str_("");
+    let account = || str_("JMAP account name, email or server key from jmap_accounts. The first login is used if omitted.");
+    let read = |name, description, parameters, run| Tool {
+        name, description, parameters, risk: RiskOf::Fixed(Risk::Read), describe: None,
+        details: None, confirm_label: None, run: Some(run), timeout_ms: None,
+    };
+    let ui = |name, description, parameters, run| Tool {
+        risk: RiskOf::Fixed(Risk::Ui),
+        ..read(name, description, parameters, run)
+    };
+    vec![
+        ui("open_message", "Show a message in mdmail's reader.",
+            obj(json!({"id": mail::ref_schema(), "where": {"type": "string", "enum": ["tab", "window"]}}), &["id"]), open_message),
+        ui("show_folder", "Show a folder in the user's mail view.",
+            obj(json!({"folder": str_("Folder name, path or id from list_folders.")}), &["folder"]), show_folder),
+        ui("open_address_book", "Open mdmail's Contacts view.", obj(json!({}), &[]), open_address_book),
+        read("jmap_accounts", "List JMAP login keys, account ids, capabilities and limits. Use before jmap_request.",
+            obj(json!({}), &[]), accounts),
+        Tool {
+            risk: RiskOf::PerCall(jmap_risk), describe: Some(describe_jmap),
+            details: Some(|a| Some(cap(&pretty(&a["calls"]), 4000))),
+            confirm_label: Some(|a| Some(if a["calls"].as_array().is_some_and(|calls| calls.iter().any(sends)) { "Send" } else { "Do it" }.into())),
+            timeout_ms: Some(90_000),
+            ..read("jmap_request", "Run JMAP method calls in one request, including ResultReferences. Changes follow the action setting. Sending or destroying always requires a click.",
+                obj(json!({"account": account(), "calls": {"type": "array", "items": obj(json!({
+                    "name": str_("JMAP method, for example Mailbox/get."),
+                    "args": {"type": "object"}, "callId": p()
+                }), &["name"])}, "using": str_list("Extra capability URNs.")}), &["calls"]), request)
+        },
+        read("jmap_download", "Download a JMAP blob as text.",
+            obj(json!({"account": account(), "blobId": p(), "accountId": p(), "type": p()}), &["blobId"]), download),
+        Tool {
+            risk: RiskOf::Fixed(Risk::Change), describe: Some(describe_upload),
+            details: Some(|a| Some(cap(str_arg(a, "text"), 4000))), timeout_ms: Some(90_000),
+            ..read("jmap_upload", "Upload text as a JMAP blob and get its blobId for a later request.",
+                obj(json!({"account": account(), "text": p(), "type": p(), "accountId": p()}), &["text"]), upload)
+        },
+    ]
+}
+
+fn open_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let msg = mail::one_message(a, "id")?;
+    let target = mail::resolve(&*ctx.mail, msg.message())?;
+    target.send(ctx, false, || ctx.host.open_message(msg.message()))?;
+    Ok(Outcome::ok("Opened in the reader."))
+}
+
+fn show_folder(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let folders = ctx.folders.get(ctx)?;
+    let f = mail::folder_or_throw(&folders, str_arg(a, "folder"))?;
+    let t = mail::target_of(&*ctx.mail, &f.login, &f.account)?;
+    t.send(ctx, false, || ctx.host.show_folder(&f.login, &f.account, &f.id))?;
+    Ok(Outcome::ok(format!("Showing {}.", f.path)))
+}
+
+fn open_address_book(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    ctx.checkpoint()?;
+    ctx.host.open_contacts()?;
+    Ok(Outcome::ok("Opened Contacts."))
+}
+
+fn identities(t: &Target, ctx: &Ctx) -> Result<Vec<Value>, String> {
+    if !t.client.has("urn:ietf:params:jmap:submission") { return Ok(vec![]); }
+    t.send(ctx, false, || t.client.identities())
+}
+
+fn login_label(t: &Target) -> String {
+    mail::account_name(&t.client, &t.account)
+}
+
+fn accounts(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let mut out = vec![];
+    for login in ctx.mail.logins() {
+        let t = Target::for_account(login.clone(), &login.client.account);
+        let client = &t.client;
+        let all: Vec<_> = client.session["accounts"].as_object().into_iter().flatten().map(|(id, account)| {
+            let caps: Vec<_> = account["accountCapabilities"].as_object().into_iter().flat_map(|a| a.keys()).collect();
+            json!({"id": id, "name": account["name"], "isPersonal": account["isPersonal"], "isReadOnly": account["isReadOnly"], "capabilities": caps})
+        }).collect();
+        let emails: Vec<_> = identities(&t, ctx).unwrap_or_default().into_iter().filter_map(|i| i["email"].as_str().map(str::to_owned)).collect();
+        out.push(json!({
+            "server": login.id, "accountId": t.account, "name": login_label(&t), "username": client.username,
+            "emails": emails, "capabilities": client.caps, "primaryAccounts": client.session["primaryAccounts"],
+            "jmapAccounts": all, "limits": {
+                "maxCallsInRequest": client.max_calls(), "maxObjectsInGet": client.max_get(), "maxObjectsInSet": client.max_set()
+            }
+        }));
+    }
+    Ok(Outcome::ok(pretty(&json!(out))))
+}
+
+fn find_login(ctx: &Ctx, spec: &str) -> Result<Arc<Login>, String> {
+    let logins = ctx.mail.logins();
+    if logins.is_empty() { return Err("There is no JMAP account in mdmail.".into()); }
+    let spec = spec.trim();
+    if let Some(login) = logins.iter().find(|l| spec.is_empty() || l.id == spec || l.client.username.eq_ignore_ascii_case(spec)
+        || l.client.session["accounts"].as_object().is_some_and(|a| a.iter().any(|(id, x)| {
+            id == spec || str_arg(x, "name").eq_ignore_ascii_case(spec)
+        }))) {
+        return Ok(login.clone());
+    }
+    for login in logins {
+        let t = Target::for_account(login.clone(), &login.client.account);
+        if identities(&t, ctx)?.iter().any(|i| str_arg(i, "email").eq_ignore_ascii_case(spec)) {
+            return Ok(login);
+        }
+    }
+    Err(format!("No JMAP account matches \"{spec}\"."))
+}
+
+fn select(a: &Value, ctx: &Ctx) -> Result<Target, String> {
+    let login = find_login(ctx, str_arg(a, "account"))?;
+    let account = str_arg(a, "accountId").trim();
+    let account = if account.is_empty() { login.client.account.as_str() } else { account };
+    if account != login.client.account && login.client.session["accounts"].get(account).is_none() {
+        return Err(format!("No JMAP account with id \"{account}\" on that login."));
+    }
+    Ok(Target::for_account(login.clone(), account))
+}
+
+fn pinned(a: &Value, ctx: &Ctx) -> Result<Target, String> {
+    let p = &a["_target"];
+    let login = ctx.mail.logins().into_iter().find(|l| l.id == str_arg(p, "login")).ok_or(super::LOGGED_OUT)?;
+    let t = Target::for_account(login, str_arg(p, "account"));
+    if p["generation"].as_u64() != Some(t.generation()) { return Err(super::LOGGED_OUT.into()); }
+    Ok(t)
+}
+
+fn sends(call: &Value) -> bool {
+    str_arg(call, "name") == "EmailSubmission/set" || call["args"]["sendSchedulingMessages"] == true
+}
+
+fn truthy(v: &Value) -> bool {
+    if let Some(values) = v.as_array() { return !values.is_empty(); }
+    if let Some(value) = v.as_str() { return !value.is_empty(); }
+    if let Some(value) = v.as_f64() { return value != 0.0; }
+    *v != false && !v.is_null()
+}
+
+pub(super) fn jmap_risk(a: &Value) -> Risk {
+    let mut risk = Risk::Read;
+    for call in a["calls"].as_array().into_iter().flatten() {
+        let name = str_arg(call, "name");
+        let method = name.rsplit_once('/').map_or("", |(_, method)| method);
+        let args = &call["args"];
+        if sends(call) || name == "Email/import" || matches!(method, "destroy" | "delete" | "purge")
+            || ["destroy", "#destroy", "onDestroyRemoveEmails", "onSuccessDestroyOriginal", "onSuccessDestroyEmail",
+                "#onSuccessDestroyEmail"].iter().any(|k| truthy(&args[*k])) {
+            return Risk::Confirm;
+        }
+        if !matches!(method, "get" | "query" | "changes" | "queryChanges" | "parse" | "lookup" | "validate" | "getAvailability" | "echo") {
+            risk = Risk::Change;
+        }
+    }
+    risk
+}
+
+fn normalized_calls(a: &Value, maximum: usize) -> Result<Value, String> {
+    let calls = a["calls"].as_array().filter(|c| !c.is_empty()).ok_or("Give at least one JMAP call.")?;
+    if calls.len() > maximum { return Err(format!("This server accepts at most {maximum} calls in one request.")); }
+    let mut ids = HashSet::new();
+    let calls = calls.iter().enumerate().map(|(i, c)| {
+        let name = str_arg(c, "name");
+        if !name.split_once('/').is_some_and(|(kind, verb)| !kind.is_empty() && !verb.is_empty() && !verb.contains('/'))
+            || name.chars().any(char::is_whitespace) {
+            return Err("Give each JMAP call a valid method name.".into());
+        }
+        let args = match c.get("args") {
+            None => json!({}),
+            Some(a) if a.is_object() => a.clone(),
+            _ => return Err("JMAP call args must be an object.".into())
+        };
+        let id = match c.get("callId") {
+            None => format!("c{i}"),
+            Some(id) => id.as_str().filter(|s| !s.is_empty()).ok_or("Give callId as a nonempty string.")?.to_owned(),
+        };
+        if !ids.insert(id.clone()) { return Err(format!("Duplicate JMAP call id {id}.")); }
+        Ok(json!([name, args, id]))
+    }).collect::<Result<Vec<_>, String>>()?;
+    Ok(json!(calls))
+}
+
+fn describe_jmap(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let t = select(a, ctx)?;
+    normalized_calls(a, t.client.max_calls())?;
+    let count = |v: &Value| v.as_array().map(Vec::len).or_else(|| v.as_object().map(|o| o.len())).unwrap_or(0);
+    let calls = a["calls"].as_array().ok_or("Give JMAP calls.")?;
+    let names: Vec<_> = calls.iter().map(|call| {
+        let name = str_arg(call, "name");
+        let args = &call["args"];
+        if name.ends_with("/set") {
+            format!("{name} (create {}, update {}, destroy {})", count(&args["create"]), count(&args["update"]),
+                count(&args["destroy"]) + usize::from(truthy(&args["#destroy"])))
+        } else { name.to_owned() }
+    }).collect();
+    let warning = if calls.iter().any(sends) { " — this SENDS mail" } else { "" };
+    let description = format!("JMAP on {}: {}{warning}", login_label(&t), names.join(", "));
+    a["_target"] = records::pin(&t);
+    Ok(description)
+}
+
+fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let write = jmap_risk(a).is_action();
+    let t = if write { pinned(a, ctx)? } else { select(a, ctx)? };
+    let calls = normalized_calls(a, t.client.max_calls())?;
+    let mut using = t.client.caps.clone();
+    for capability in str_list_arg(a, "using") {
+        if !using.contains(&capability) { using.push(capability); }
+    }
+    let r = t.send(ctx, write, || t.client.assistant_request(&using, &calls))?;
+    Ok(Outcome::ok(pretty(&json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]}))))
+}
+
+fn mime<'a>(a: &'a Value, fallback: &'a str) -> &'a str {
+    a["type"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(fallback)
+}
+
+fn describe_upload(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let text = a["text"].as_str().ok_or("Give text to upload.")?;
+    let t = select(a, ctx)?;
+    let description = format!("Upload {} characters ({}) to {}", text.chars().count(), mime(a, "text/plain"), login_label(&t));
+    a["_target"] = records::pin(&t);
+    Ok(description)
+}
+
+fn upload(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let t = pinned(a, ctx)?;
+    let typ = mime(a, "text/plain");
+    let data = str_arg(a, "text").as_bytes().to_vec();
+    let (blob, size) = t.send(ctx, true, || t.client.upload_to(&t.account, data, typ))?;
+    Ok(Outcome::ok(pretty(&json!({"accountId": t.account, "blobId": blob, "type": typ, "size": size}))))
+}
+
+fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let t = select(a, ctx)?;
+    let blob = a["blobId"].as_str().filter(|i| !i.is_empty()).ok_or("Give the blob id.")?;
+    let typ = mime(a, "application/octet-stream");
+    let mut body = BlobText::new(ctx);
+    let (size, content_type) = t.send(ctx, false, || t.client.download_to_with_type(&t.account, blob, "", typ, &mut body))?;
+    let (prefix, chars) = body.into_parts();
+    let mut budget = MAX_RESULT.saturating_sub(pretty(&json!({
+        "size": size, "text": "", "contentType": content_type, "truncated": false
+    })).chars().count());
+    let text: String = prefix.chars().take_while(|c| {
+        // JSON escaping can grow one character to as many as six.
+        let n = match c { '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2, '\0'..='\u{1f}' => 6, _ => 1 };
+        if let Some(remainder) = budget.checked_sub(n) { budget = remainder; true } else { false }
+    }).collect();
+    let truncated = text.chars().count() < chars;
+    Ok(Outcome::ok(pretty(&json!({"contentType": content_type, "size": size, "text": text, "truncated": truncated}))))
+}

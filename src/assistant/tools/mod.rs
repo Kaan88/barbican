@@ -17,6 +17,7 @@ pub mod mail;
 mod folders;
 mod contacts;
 mod calendar;
+mod jmap;
 mod records;
 mod writing;
 
@@ -28,6 +29,8 @@ mod m7_tests;
 mod m8_tests;
 #[cfg(test)]
 mod m9_tests;
+#[cfg(test)]
+mod m10_tests;
 
 /// `Stopped by the user.`: what a call left after Stop got back (2.0).
 pub const STOPPED: &str = "Stopped by the user.";
@@ -491,6 +494,7 @@ pub fn all() -> &'static [Tool] {
         tools.extend(writing::tools());
         tools.extend(contacts::tools());
         tools.extend(calendar::tools());
+        tools.extend(jmap::tools());
         tools
     })
 }
@@ -1210,12 +1214,9 @@ mod tests {
     fn a_full_worker_bound_waits_and_honours_the_deadline_and_stop() {
         let workers = Workers::new(1);
         let ctx = ctx(&settings(true, Actions::Ask), Arc::new(TestHost::new(true))).with_workers(workers.clone());
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let held = wait_for_work(&ctx, Some(50), move |_| {
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-        }).unwrap();
-        assert!(matches!(held, Wait::TimedOut { wrote: false }));
-        assert_eq!(workers.live(), 1, "the stuck worker keeps its slot");
+        // Reserve the slot before testing the saturated path. Other tests cover a worker
+        // retaining its slot after timeout. A 50 ms race to start one made this test flaky.
+        let held = workers.enter(|| false).unwrap();
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let r2 = ran.clone();
         let next = wait_for_work(&ctx, Some(100), move |_| r2.store(true, std::sync::atomic::Ordering::SeqCst)).unwrap();
@@ -1226,7 +1227,7 @@ mod tests {
         c.signal = stopped;
         assert!(matches!(wait_for_work(&c, None, |_| ()).unwrap(), Wait::Stopped { wrote: false }));
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "no second worker started");
-        release_tx.send(()).unwrap();
+        drop(held);
         eventually("the slot frees", || workers.live() == 0);
         assert!(matches!(wait_for_work(&ctx, Some(1000), |_| 7).unwrap(), Wait::Done(7, false)));
     }

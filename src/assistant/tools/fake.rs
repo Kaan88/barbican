@@ -286,6 +286,8 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
         let id = &call[2];
         let account = args["accountId"].as_str().unwrap_or("").to_string();
         let response = match name {
+            "Core/echo" => json!([name, args, id]),
+            "Email/import" => json!([name, {"accountId": account}, id]),
             "Email/query" => {
                 let acc = state.accounts.iter().find(|a| a.id == account).cloned().unwrap_or_default();
                 let mut ids: Vec<Value> = acc
@@ -412,6 +414,11 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
             "blob/download" => {
                 let text = state.blobs.get(args["blobId"].as_str().unwrap_or("")).cloned();
                 json!([name, {"text": text}, id])
+            }
+            "blob/upload" => {
+                let blob = format!("upload{}", state.blobs.len());
+                state.blobs.insert(blob.clone(), args["text"].as_str().unwrap_or("").to_string());
+                json!([name, {"blobId": blob}, id])
             }
             other => panic!("fake: the method {other} is not implemented"),
         };

@@ -1,0 +1,122 @@
+use super::{fake, run_tool, Approve, Ctx, Host, Risk};
+use crate::assistant::{config::{Actions, Settings}, context::MessageRef, Cancel, ToolCall};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+fn call(ctx: &Ctx, name: &str, args: Value) -> String {
+    run_tool(&ToolCall { id: "test".into(), name: name.into(), args, invalid: false }, ctx).unwrap().content
+}
+
+fn context(s: &fake::Store, actions: Actions, host: Arc<dyn Host>) -> Ctx {
+    let mut settings = Settings::default();
+    settings.actions = actions;
+    Ctx::new(&settings, host, Arc::new(fake::mail(s, vec![])), Cancel::new())
+}
+
+#[test]
+fn jmap_classification_and_no_approval_no_write() {
+    use super::jmap::jmap_risk;
+    assert_eq!(super::all().len(), 43);
+    for (method, args, risk) in [
+        ("Mailbox/get", json!({}), Risk::Read),
+        ("Email/changes", json!({}), Risk::Read),
+        ("Core/echo", json!({}), Risk::Read),
+        ("Mailbox/set", json!({"update": {}, "destroy": []}), Risk::Change),
+        ("Email/set", json!({"destroy": ["M1"]}), Risk::Confirm),
+        ("Email/set", json!({"#destroy": {"resultOf": "q", "name": "Email/query", "path": "/ids"}}), Risk::Confirm),
+        ("Email/copy", json!({"onSuccessDestroyOriginal": true}), Risk::Confirm),
+        ("CalendarEvent/set", json!({"sendSchedulingMessages": true}), Risk::Confirm),
+        ("Mailbox/set", json!({"onDestroyRemoveEmails": true}), Risk::Confirm),
+        ("EmailSubmission/set", json!({}), Risk::Confirm),
+        ("Email/import", json!({}), Risk::Confirm),
+    ] {
+        let args = json!({"calls": [{"name": method, "args": args}]});
+        assert_eq!(jmap_risk(&args), risk, "{method}");
+        let store = fake::store();
+        let h = Arc::new(fake::TestHost::new(false));
+        let ctx = context(&store, Actions::Ask, h.clone());
+        if risk.is_action() {
+            assert!(call(&ctx, "jmap_request", args.clone()).contains("skipped"));
+            assert_eq!(h.asked()[0].danger, risk == Risk::Confirm);
+            assert!(store.requests().is_empty());
+        }
+        let ctx = context(&store, Actions::Off, h);
+        if risk.is_action() {
+            assert!(call(&ctx, "jmap_request", args).contains("switched off"));
+            assert!(store.requests().is_empty());
+        }
+    }
+}
+
+#[test]
+fn raw_requests_preserve_call_ids_references_and_method_responses() {
+    let s = fake::store();
+    let host = Arc::new(fake::TestHost::new(true));
+    let ctx = context(&s, Actions::Ask, host.clone());
+    let account: Value = serde_json::from_str(&call(&ctx, "jmap_accounts", json!({}))).unwrap();
+    assert_eq!(account[0]["server"], "l1");
+    assert_eq!(account[0]["jmapAccounts"][0]["id"], "a");
+    assert_eq!(account[0]["emails"], json!(["ann@example.test"]));
+    let reads = call(&ctx, "jmap_request", json!({"account": "l1", "calls": [
+        {"name": "Core/echo", "callId": "q", "args": {"x": "test"}},
+        {"name": "Mailbox/get", "args": {"accountId": "a", "#ids": {"resultOf": "q", "name": "Core/echo", "path": "/x"}}}
+    ]}));
+    let r: Value = serde_json::from_str(&reads).unwrap();
+    assert_eq!(r["responses"][0], json!(["Core/echo", {"x": "test"}, "q"]));
+    assert_eq!(s.calls("Mailbox/get").last().unwrap()["#ids"]["resultOf"], "q");
+    assert!(host.asked().is_empty());
+    call(&ctx, "jmap_request", json!({"account": "ann@example.test", "calls": [
+        {"name": "EmailSubmission/set", "args": {"accountId": "a", "create": {"s": {"emailId": "M1"}}}}
+    ]}));
+    assert_eq!(host.asked()[0].confirm_label.as_deref(), Some("Send"));
+    assert!(host.asked()[0].description.contains("SENDS") && host.asked()[0].always);
+    assert_eq!(s.calls("EmailSubmission/set").len(), 1);
+}
+
+#[test]
+fn upload_needs_approval_and_download_keeps_truncated_json_valid() {
+    let store = fake::store().blob("large", &"\0".repeat(75_000));
+    let h = Arc::new(fake::TestHost::new(false));
+    let ctx = context(&store, Actions::Ask, h);
+    assert!(call(&ctx, "jmap_upload", json!({"text": "skipped"})).contains("skipped"));
+    assert!(store.calls("blob/upload").is_empty());
+    let h = Arc::new(fake::TestHost::new(true));
+    let ctx = context(&store, Actions::Ask, h);
+    let upload: Value = serde_json::from_str(&call(&ctx, "jmap_upload", json!({"text": "test"}))).unwrap();
+    let small: Value = serde_json::from_str(&call(&ctx, "jmap_download", json!({"blobId": upload["blobId"], "type": "text/plain"}))).unwrap();
+    assert_eq!(small, json!({"text": "test", "size": 4, "truncated": false, "contentType": "text/plain"}));
+    let big: Value = serde_json::from_str(&call(&ctx, "jmap_download", json!({"blobId": "large"}))).unwrap();
+    assert_eq!(big["size"], 75_000);
+    assert_eq!(big["truncated"], true);
+}
+
+#[derive(Default)]
+struct Window(Mutex<Vec<String>>);
+
+impl Host for Window {
+    fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { panic!("a navigation tool never asks") }
+    fn open_message(&self, m: MessageRef<'_>) -> Result<(), String> {
+        self.0.lock().unwrap().push(format!("{}/{}/{}", m.login, m.account, m.id));
+        Ok(())
+    }
+    fn show_folder(&self, login: &str, account: &str, id: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(format!("{login}/{account}/{id}"));
+        Ok(())
+    }
+    fn open_contacts(&self) -> Result<(), String> {
+        self.0.lock().unwrap().push("contacts".into());
+        Ok(())
+    }
+}
+
+#[test]
+fn window_tools_call_only_the_host() {
+    let s = fake::store();
+    let h = Arc::new(Window::default());
+    let c = context(&s, Actions::Off, h.clone());
+    call(&c, "open_message", json!({"id": fake::message("M1"), "where": "window"}));
+    call(&c, "show_folder", json!({"folder": "/Inbox/Clients"}));
+    call(&c, "open_address_book", json!({}));
+    assert_eq!(*h.0.lock().unwrap(), ["l1/a/M1", "l1/a/work", "contacts"]);
+    assert!(s.calls("Email/set").is_empty());
+}

@@ -440,7 +440,7 @@ impl Target {
 }
 
 /// Count the omitted characters without keeping a full source or attachment in memory.
-struct BlobText<'a> {
+pub(super) struct BlobText<'a> {
     ctx: &'a Ctx,
     prefix: String,
     chars: usize,
@@ -449,7 +449,7 @@ struct BlobText<'a> {
 }
 
 impl<'a> BlobText<'a> {
-    fn new(ctx: &'a Ctx) -> Self {
+    pub(super) fn new(ctx: &'a Ctx) -> Self {
         Self { ctx, prefix: String::new(), chars: 0, pending: [0; 4], pending_len: 0 }
     }
 
@@ -458,6 +458,11 @@ impl<'a> BlobText<'a> {
             self.prefix.extend(text.chars().take(MAX_RESULT - self.chars));
         }
         self.chars = self.chars.saturating_add(text.chars().count());
+    }
+
+    pub(super) fn into_parts(mut self) -> (String, usize) {
+        if self.pending_len != 0 { self.push("\u{fffd}"); }
+        (self.prefix, self.chars)
     }
 
     fn output(self, budget: usize, neutralise: bool) -> String {

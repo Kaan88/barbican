@@ -164,6 +164,17 @@ The merged main has not had a full test run: the low-memory guard stopped it twi
 - The assistant suite passed 200 tests. Calendar cases cover dates, time zones, occurrence
   expansion, task completion, series changes and skipped writes using fake JMAP only.
 
+### M10 — raw JMAP and window tools
+
+- Seven tools complete the 43-tool registry. Raw JMAP uses the selected login, sends a single
+  capability-bearing request with intact result references, and returns method responses and
+  created ids. Uploads take approval in Ask. Blob downloads keep bounded text and indicate
+  truncation. Navigation goes through the Host interface.
+- Raw submission, import and destroy require approval in both action modes. The classifier
+  also catches result-referenced destruction, destructive copy and calendar scheduling mail.
+- The assistant suite passed 204 tests. Raw risk and approval, blob upload and download, and
+  all three window routes used fake JMAP and a recording Host.
+
 ## Slint removal
 
 Done in the working tree (worktree `v10-no-slint`, not committed), then fixed after the Fable

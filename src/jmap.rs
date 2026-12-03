@@ -449,8 +449,13 @@ impl Client {
 
     /// `post`, telling the HTTP status of a request the server turned down (`status`).
     fn post_inner(&self, using: &Value, calls: &Value, status: &mut Option<u16>) -> R<Vec<Value>> {
+        self.post_full(using, calls, status)?["methodResponses"].as_array().cloned()
+            .ok_or_else(|| "Bad JMAP response".into())
+    }
+
+    fn post_full(&self, using: &Value, calls: &Value, status: &mut Option<u16>) -> R<Value> {
         #[cfg(test)]
-        if let Some(f) = &self.fake { let _ = using; return f(calls); }
+        if let Some(f) = &self.fake { let _ = using; return f(calls).map(|r| json!({"methodResponses": r})); }
         let body = serde_json::to_vec(&json!({ "using": using, "methodCalls": calls })).map_err(e)?;
         let max = self.limit("maxSizeRequest", 10_000_000);
         if body.len() > max {
@@ -499,7 +504,17 @@ impl Client {
         if let (Some(now), Some(known)) = (v["sessionState"].as_str(), known) {
             if now != known { let _ = self.refresh_session_as(false); }
         }
-        v["methodResponses"].as_array().cloned().ok_or_else(|| "Bad JMAP response".into())
+        if !v["methodResponses"].is_array() { return Err("Bad JMAP response".into()); }
+        Ok(v)
+    }
+
+    /// One request with result references resolved by the server, keeping its createdIds.
+    pub(crate) fn assistant_request(&self, using: &[String], calls: &Value) -> R<Value> {
+        let mut status = None;
+        self.post_full(&json!(using), calls, &mut status).map_err(|e| {
+            if status == Some(401) { format!("{e} (Open this account in mdmail and sign in, then try again.)") }
+            else { e }
+        })
     }
 
     /// Send method calls; returns the raw `methodResponses`. Method-level
@@ -1229,14 +1244,19 @@ impl Client {
     /// Download a blob straight into `out` (a zip being written), never holding it whole in
     /// memory; returns the bytes written. A write error (a cancel) stops the download.
     pub fn download_to(&self, account: &str, blob_id: &str, name: &str, mime: &str, out: &mut dyn std::io::Write) -> R<u64> {
+        self.download_to_with_type(account, blob_id, name, mime, out).map(|(size, _)| size)
+    }
+
+    pub(crate) fn download_to_with_type(&self, account: &str, blob_id: &str, name: &str, mime: &str, out: &mut dyn std::io::Write) -> R<(u64, String)> {
         #[cfg(test)]
         if self.fake.is_some() {
             let b = self.download_from(account, blob_id, name, mime)?;
             out.write_all(&b).map_err(|x| x.to_string())?;
-            return Ok(b.len() as u64);
+            return Ok((b.len() as u64, mime.to_owned()));
         }
         let mut resp = self.download_response(account, blob_id, name, mime)?;
-        std::io::copy(&mut resp, out).map_err(|x| x.to_string())
+        let mime = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or(mime).to_owned();
+        std::io::copy(&mut resp, out).map(|size| (size, mime)).map_err(e)
     }
 
     /// Stop reading a contact photo or mail export as soon as its size cap is exceeded.
@@ -1291,6 +1311,14 @@ impl Client {
     pub fn upload_to(&self, account: &str, data: Vec<u8>, mime: &str) -> R<(String, usize)> {
         if data.len() > self.max_upload() {
             return Err(format!("The file is larger than the server allows ({} MB).", self.max_upload() / 1_000_000));
+        }
+        #[cfg(test)]
+        if let Some(f) = &self.fake {
+            let size = data.len();
+            let text = String::from_utf8(data).map_err(e)?;
+            let r = f(&json!([["blob/upload", {"accountId": account, "type": mime, "text": text}, "u"]]))?;
+            let id = r.first().and_then(|x| x[1]["blobId"].as_str()).ok_or("No blobId in upload response")?;
+            return Ok((id.to_owned(), size));
         }
         let t = self.url_template("uploadUrl").ok_or("The server has no upload URL.")?;
         let url = t.replace("{accountId}", &pct(account));
