@@ -318,10 +318,9 @@ impl OpenAi {
         let mut retried = false;
         loop {
             let use_tools = !tools.is_empty() && !no_tools(&self.no_tools_key());
-            let mut body = request_body(&self.model, system, history, use_tools.then_some(tools));
-            redactor.check_protocol(&body)?;
-            redactor.outgoing_body(&mut body);
-            let mut req = client.post(&url).header("content-type", "application/json").body(body.to_string());
+            let body = request_body(&self.model, system, history, use_tools.then_some(tools));
+            let body = redactor.publish(body)?;
+            let mut req = client.post(&url).header("content-type", "application/json").body(body);
             if !key.is_empty() {
                 // bearer_auth marks the header as sensitive
                 req = req.bearer_auth(key);

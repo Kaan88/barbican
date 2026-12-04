@@ -34,12 +34,14 @@ fn raw_requests_preserve_call_ids_references_and_method_responses() {
 
 #[test]
 fn download_keeps_truncated_json_valid() {
-    let store = fake::store().blob("large", &"\0".repeat(75_000)).blob("small", "test");
+    let small = "Subject: Test\r\n\r\ntest\r\n";
+    let large = format!("Subject: Test\r\n\r\n{}", "\"".repeat(75_000));
+    let store = fake::store().blob("large", &large).blob("small", small);
     let ctx = context(&store, Actions::Off, Arc::new(fake::TestHost::new(false)));
-    let small: Value = serde_json::from_str(&call(&ctx, "jmap_download", json!({"blobId": "small", "type": "text/plain"}))).unwrap();
-    assert_eq!(small, json!({"text": "test", "size": 4, "truncated": false, "contentType": "text/plain"}));
-    let big: Value = serde_json::from_str(&call(&ctx, "jmap_download", json!({"blobId": "large", "type": "text/plain"}))).unwrap();
-    assert_eq!(big["size"], 75_000);
+    let small_reply: Value = serde_json::from_str(&call(&ctx, "jmap_download", json!({"blobId": "small"}))).unwrap();
+    assert_eq!(small_reply, json!({"text": small, "size": small.len(), "truncated": false, "contentType": "message/rfc822"}));
+    let big: Value = serde_json::from_str(&call(&ctx, "jmap_download", json!({"blobId":"large"}))).unwrap();
+    assert_eq!(big["size"], large.len());
     assert_eq!(big["truncated"], true);
 }
 
@@ -177,27 +179,40 @@ fn named_masked_address_creation_asks_even_in_automatic_mode() {
 }
 
 #[test]
-fn download_scrubs_structured_secrets_and_configured_keys_before_truncation() {
-    let small = json!({"a":{"private_key":"fake-attachment-private-key", "verificationCode":"fake-verification"},
-        "account-az9":"visible az9"});
-    let mut large = small.clone();
-    large["z"] = json!("x".repeat(75_000));
-    let large = large.to_string();
-    let store = fake::store().blob("download-json", &small.to_string()).blob("large-json", &large);
+fn message_downloads_hide_the_same_attachment_that_the_named_reader_scrubs() {
+    use base64::Engine;
+    let key = "synthetic-mime-credential-J95";
+    let attachment = json!({"private_key_pem":"hidden-private-material", "ordinary":format!("fixture {key}")}).to_string();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&attachment);
+    let source = format!(concat!(
+        "From: A <a@example.test>\r\nSubject: Test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=outer\r\n\r\n",
+        "--outer\r\nContent-Type: multipart/alternative; boundary=inner\r\n\r\n",
+        "--inner\r\nContent-Type: text/plain\r\n\r\nVisible plain text {}\r\n",
+        "--inner\r\nContent-Type: text/html\r\n\r\n<p>Visible HTML</p>\r\n--inner--\r\n",
+        "--outer\r\nContent-Type: application/json\r\nContent-Disposition: attachment; filename=fixture.json\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        "--outer\r\nContent-Type: text/plain; name=inline.txt\r\nContent-Disposition: inline\r\n\r\nHidden inline attachment\r\n--outer--\r\n"
+    ), key, encoded);
+    let store = fake::store().blob("blobmime-fixture", &source).blob("json-fixture", &attachment)
+        .email("a", fake::email("mime-fixture", "inbox", "a@example.test", "b@example.test", "Test",
+            "2026-11-30T00:00:00Z", "", &[json!({"name":"fixture.json","partId":"2","blobId":"json-fixture","type":"application/json"})]));
     let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
-    Arc::make_mut(&mut ctx.settings).openai_key = "az9".into();
-    let raw = call(&ctx, "jmap_download", json!({"blobId":"download-json", "type":"application/json"}));
-    let result: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(result["truncated"], false);
-    let text: Value = serde_json::from_str(result["text"].as_str().unwrap()).unwrap();
-    assert_eq!(text, json!({"a":{}, "account-[redacted key]":"visible [redacted key]"}));
-    let raw = call(&ctx, "jmap_download", json!({"blobId":"large-json", "type":"application/json"}));
-    let result: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(result["size"], large.len());
-    assert_eq!(result["truncated"], true);
-    let text = result["text"].as_str().unwrap();
-    assert!(text.starts_with(r#"{"a":{},"#) && text.contains(r#""z":"xxx"#), "{text}");
-    assert!(!text.contains("fake-") && !text.contains("az9"));
+    Arc::make_mut(&mut ctx.settings).openai_key = key.into();
+    let raw = call(&ctx, "read_message", json!({"id":fake::message("mime-fixture"),"raw":true}));
+    let download = call(&ctx, "jmap_download", json!({"blobId":"blobmime-fixture","type":"text/plain"}));
+    let value: Value = serde_json::from_str(&download).unwrap();
+    assert_eq!(value["text"], raw);
+    for forbidden in [key, &encoded, "hidden-private-material", "Hidden inline attachment"] {
+        assert!(!raw.contains(forbidden), "{raw}");
+    }
+    assert!(raw.contains("Visible plain text [redacted key]") && raw.contains("<p>Visible HTML</p>"), "{raw}");
+    assert!(raw.contains(&format!("fixture.json · application/json · {} bytes", attachment.len())), "{raw}");
+    assert!(raw.contains("inline.txt · text/plain"), "{raw}");
+    let named = call(&ctx, "read_attachment", json!({"id":fake::message("mime-fixture"),"name":"fixture.json"}));
+    assert!(named.contains("fixture [redacted key]") && !named.contains("hidden-private-material") && !named.contains(key), "{named}");
+    let direct = run_tool(&ToolCall { id:"test".into(), name:"jmap_download".into(),
+        args:json!({"blobId":"json-fixture","type":"application/json"}), invalid:false }, &ctx);
+    assert!(direct.unwrap_err().contains("Use read_attachment"));
 }
 
 #[test]
@@ -243,7 +258,7 @@ fn raw_jmap_rejects_blob_body_access_before_dispatch() {
 fn sensitive_stems_are_scrubbed_in_data_and_refused_in_references() {
     let fields = ["private_key_pem", "PRIVATE_KEY_PKCS8", "privateKeyBase64", "privATE-KEY-Bytes", "usersecretV2",
         "PASSWORDHash", "legacy-passwd-value", "session-token-value", "actual_API_key_value", "apiKeyV4",
-        "CredentialStoreId", "publicPEMBytes", "verify-verification_code_text"];
+        "CredentialStoreId", "publicPEMBytes", "verify-verification_code_text", "keys/production", "keys.production"];
     let store = fake::store();
     let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
     for field in fields {
@@ -257,7 +272,7 @@ fn sensitive_stems_are_scrubbed_in_data_and_refused_in_references() {
     for field in fields {
         let output = call(&ctx, "jmap_request", json!({"calls":[
             {"name":"Core/echo","callId":"q"},
-            {"name":"Mailbox/get","args":{"#ids":{"resultOf":"q","name":"Core/echo","path":format!("/items/*/{field}")}}}
+            {"name":"Mailbox/get","args":{"#ids":{"resultOf":"q","name":"Core/echo","path":format!("/items/*/{}", field.replace('/', "~1"))}}}
         ]}));
         assert!(output.contains("result references cannot select"), "{field}: {output}");
     }
@@ -267,14 +282,15 @@ fn sensitive_stems_are_scrubbed_in_data_and_refused_in_references() {
 #[test]
 fn raw_download_accepts_exactly_sixteen_mib_and_refuses_one_more_byte() {
     let limit = 16 * 1024 * 1024;
-    let text = "v".repeat(limit);
+    let header = "Subject: Limit\r\n\r\n";
+    let text = format!("{header}{}", "v".repeat(limit - header.len()));
     let store = fake::store().blob("at-limit", &text).blob("over-limit", &(text + "x"));
     let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
     let output = call(&ctx, "jmap_download", json!({"blobId":"at-limit","type":"text/plain"}));
     let value: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(value["size"], limit);
     assert_eq!(value["truncated"], true);
-    assert!(value["text"].as_str().unwrap().starts_with("vvvv"));
+    assert!(value["text"].as_str().unwrap().starts_with("Subject: Limit\r\n\r\nvvvv"));
     let over = run_tool(&ToolCall { id:"test".into(), name:"jmap_download".into(),
         args: json!({"blobId":"over-limit","type":"text/plain"}), invalid:false }, &ctx);
     assert!(over.unwrap_err().contains("too large to inspect safely"));

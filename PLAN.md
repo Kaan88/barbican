@@ -2601,6 +2601,16 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Fetched origin/main at `3b9f75a`, already in the lane. Windows passed 2,366 unit tests and two integration tests, with 46 ignored. The release built with zero warnings. All 50 probes passed across 14 light and dark background captures with no foreground activation. Composites and the report are under `../review/img/v34-aisafety/round4/`.
 
 
+### Shared redaction, MIME previews and reversible folder deletion
+
+- Provider request payloads and Assistant transcript text use the same redaction boundary. Transcript rows also scrub activity details, selected passages, approval details and reply labels before display.
+- Raw message reads and raw JMAP downloads return MIME previews with decoded headers, plain text and HTML. Attachment payloads stay out of the preview. The named attachment reader inspects JSON using the declared part type or filename and reads INI as text.
+- Each card control needs two verified samples of its own rectangle. A failed or off-screen present clears armed controls.
+- Folder deletion moves reviewed messages to Trash and offers one Undo. The folder is removed only when it is empty and its path still matches the review. Undo restores surviving original folders or falls back to Inbox.
+- Fetched origin/main at `3b9f75a`, already included in the lane. Windows passed 2,369 unit tests and both integration tests, with 46 ignored. The release built with zero warnings.
+- The first light drawer capture briefly activated on the interactive desktop. The complete rerun launched and verified mdmail on an unswitched private Windows desktop. All 52 probes passed across 14 light and dark captures with no foreground activation. Both reports are under `../review/img/v34-aisafety/round5/`, with the verified composites in `verified/`.
+
+
 ## v34-datasafe
 
 - Calendar journals a successor UID and the intended split under the login’s profile before creating the successor. Recovery checks the UID at sign-in and on a calendar reload. The original is truncated only after the successor is confirmed and under the calendar state precondition. A concurrent edit to the original’s schedule leaves the split pending for review.

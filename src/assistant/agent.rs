@@ -26,17 +26,6 @@ pub trait Sink {
     fn step(&mut self, call: &ToolCall, result: &Outcome);
 }
 
-pub(super) fn display_step(redactor: &super::redact::Redactor, call: &ToolCall, outcome: &Outcome) -> (ToolCall, Outcome) {
-    let mut call = call.clone();
-    redactor.scrub(&mut call.args, &|_| false, true);
-    let mut display = outcome.clone();
-    display.content = redactor.outgoing_text(&display.content);
-    for found in &mut display.found { redactor.scrub(&mut found.header, &|_| false, true); }
-    if let Some((_, label)) = &mut display.navigation { *label = redactor.outgoing(label); }
-    if let Some(change) = &mut display.mail_change { change.summary = redactor.outgoing(&change.summary); }
-    (call, display)
-}
-
 /// A sink that throws everything away.
 pub struct NoSink;
 
@@ -89,8 +78,7 @@ pub fn run(
                     Err(message) => Outcome::error(tools::cap(&format!("{FAILED}{message}"), tools::MAX_RESULT)),
                 }
             };
-            let (display_call, display_outcome) = display_step(&redactor, call, &outcome);
-            sink.step(&display_call, &display_outcome);
+            sink.step(call, &outcome);
             results.push(ToolResult {
                 id: call.id.clone(),
                 name: call.name.clone(),

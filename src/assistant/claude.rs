@@ -605,7 +605,7 @@ fn run_with_path(path: &Path, workspace: &Workspace, settings: &Settings, provid
     tools_ctx: Option<&Ctx>, cancel: &Cancel, sink: &mut dyn Sink) -> Result<ChatOutcome, ProviderError> {
     let redactor = settings.provider_redactor();
     settings.validate_provider(provider, &redactor)?;
-    let system = redactor.outgoing(system);
+    let system = redactor.outgoing_text(system);
     let persistence = workspace.project.is_some() || cfg!(test);
     let (mut text, mut resume) = prompt(history, persistence, &redactor)?;
     if resume.as_deref().is_some_and(|session| redactor.contains_key(session)) {
@@ -624,7 +624,7 @@ fn run_with_path(path: &Path, workspace: &Workspace, settings: &Settings, provid
         #[cfg(test)]
         if let Some(home) = &workspace.home { cmd.env("HOME", home).env("USERPROFILE", home); }
         let mut observed = Observed { sink, text: false };
-        let result = run_child(&mut cmd, redactor.outgoing(&text), server.as_ref(), cancel, rx, &mut observed);
+        let result = run_child(&mut cmd, redactor.outgoing_text(&text), server.as_ref(), cancel, rx, &mut observed);
         let used_tool = server.as_ref().map(|s| s.used_tool.clone());
         let result = result.map_err(|mut e| {
             if let Some(server) = &server { e.message = e.message.replace(&server.token, "[redacted]"); }

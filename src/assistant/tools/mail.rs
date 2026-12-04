@@ -470,44 +470,10 @@ impl Target {
             .ok_or_else(|| "The server returned no list for the mail request.".into())
     }
 
-    fn download<'a>(&self, ctx: &'a Ctx, blob: &str, name: &str, mime: &str) -> Result<BlobText<'a>, String> {
-        let mut out = BlobText::new(ctx);
-        self.send(ctx, false, || self.client.download_to(&self.account, blob, name, mime, &mut out))?;
-        if out.pending_len != 0 {
-            out.push("\u{fffd}");
-        }
-        Ok(out)
-    }
 }
 
-/// Count the omitted characters without keeping a full source or attachment in memory.
-pub(super) struct BlobText<'a> {
-    ctx: &'a Ctx,
-    prefix: String,
-    chars: usize,
-    pending: [u8; 4],
-    pending_len: usize,
-}
-
-impl<'a> BlobText<'a> {
-    pub(super) fn new(ctx: &'a Ctx) -> Self {
-        Self { ctx, prefix: String::new(), chars: 0, pending: [0; 4], pending_len: 0 }
-    }
-
-    fn push(&mut self, text: &str) {
-        if self.chars < MAX_RESULT {
-            self.prefix.extend(text.chars().take(MAX_RESULT - self.chars));
-        }
-        self.chars = self.chars.saturating_add(text.chars().count());
-    }
-
-    fn output(self, budget: usize) -> String {
-        truncate_blob(self.prefix, budget, self.chars.saturating_sub(MAX_RESULT))
-    }
-}
-
-fn truncate_blob(text: String, budget: usize, omitted_from_source: usize) -> String {
-    let count = omitted_from_source + text.chars().count();
+fn truncate_blob(text: String, budget: usize) -> String {
+    let count = text.chars().count();
     let mut cut = budget.min(count);
     loop {
         let omitted = count - cut;
@@ -517,44 +483,6 @@ fn truncate_blob(text: String, budget: usize, omitted_from_source: usize) -> Str
             return format!("{}{note}", text.chars().take(cut).collect::<String>());
         }
         cut = limit;
-    }
-}
-
-impl std::io::Write for BlobText<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut scratch = [0u8; 8196];
-        for chunk in buf.chunks(8192) {
-            self.ctx.checkpoint().map_err(std::io::Error::other)?;
-            scratch[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
-            scratch[self.pending_len..self.pending_len + chunk.len()].copy_from_slice(chunk);
-            let mut rest = &scratch[..self.pending_len + chunk.len()];
-            self.pending_len = 0;
-            loop {
-                match std::str::from_utf8(rest) {
-                    Ok(text) => {
-                        self.push(text);
-                        break;
-                    }
-                    Err(err) => {
-                        let (good, bad) = rest.split_at(err.valid_up_to());
-                        self.push(std::str::from_utf8(good).expect("UTF-8 valid prefix"));
-                        if let Some(n) = err.error_len() {
-                            self.push("\u{fffd}");
-                            rest = &bad[n..];
-                        } else {
-                            self.pending[..bad.len()].copy_from_slice(bad);
-                            self.pending_len = bad.len();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -1139,7 +1067,8 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     if raw {
         let m = message_get(ctx, &t, &id, json!({"properties": ["id", "blobId", "subject", "from"]}))?;
         let blob = m["blobId"].as_str().filter(|s| !s.is_empty()).ok_or("This message has no source to download.")?;
-        let mut result = Outcome::ok(t.download(ctx, blob, "message.eml", "message/rfc822")?.output(MAX_RESULT));
+        let (_, _, source) = super::jmap::inspect_blob(&t, ctx, blob, "message.eml", "message/rfc822", super::jmap::BlobRead::Message)?;
+        let mut result = Outcome::ok(truncate_blob(source, MAX_RESULT));
         result.draft_target = DraftTarget::verified(id, &m, &t.client, false);
         return Ok(result);
     }
@@ -1233,7 +1162,7 @@ fn neutralise_tool_tags(text: &str) -> String {
 
 /// The text types of read_attachment.
 const TEXTISH: &str = r"(?i)^(text/|application/(json|xml|.*\+xml|.*\+json|x-sh|javascript|ics|pgp-keys)|message/)|calendar|vcard";
-const TEXT_NAMES: [&str; 11] = ["txt", "csv", "md", "json", "xml", "ics", "vcf", "eml", "htm", "html", "log"];
+const TEXT_NAMES: [&str; 12] = ["txt", "csv", "md", "json", "xml", "ics", "vcf", "eml", "htm", "html", "log", "ini"];
 
 fn is_textish(mime: &str, name: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -1277,12 +1206,12 @@ fn read_attachment(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let Some(blob) = att["blobId"].as_str() else {
         return Ok(Outcome::error(format!("No attachment \"{name}\". It has: none.")));
     };
-    let (_, typ, text) = super::jmap::inspect_blob(&t, ctx, blob, att_name, mime)?;
+    let (_, typ, text) = super::jmap::inspect_blob(&t, ctx, blob, att_name, mime, super::jmap::BlobRead::Attachment)?;
     let att_name = ctx.settings.provider_redactor().outgoing(att_name);
     let open = format!("<attachment name=\"{}\" type=\"{}\">\n", attr(&att_name), attr(&typ));
     const CLOSE: &str = "\n</attachment>";
     let budget = MAX_RESULT.saturating_sub(open.chars().count() + CLOSE.len());
-    Ok(Outcome::ok(format!("{open}{}{CLOSE}", truncate_blob(neutralise_tool_tags(&text), budget, 0))))
+    Ok(Outcome::ok(format!("{open}{}{CLOSE}", truncate_blob(neutralise_tool_tags(&text), budget))))
 }
 
 /// A value inside an attribute: one short line, no literal quotes or angle brackets.
@@ -1454,6 +1383,10 @@ pub(super) fn update(ctx: &Ctx, t: &Target, ids: &[String], patch: &Value) -> Re
 
 fn role_folder(ctx: &Ctx, t: &Target, role: &str) -> Result<Option<String>, String> {
     let list = t.send(ctx, false, || t.client.mailboxes())?;
+    mailbox_for_role(&list, role)
+}
+
+pub(super) fn mailbox_for_role(list: &[Value], role: &str) -> Result<Option<String>, String> {
     let mut matching = list.iter().filter(|m| m["role"] == role).filter_map(|m| m["id"].as_str());
     let first = matching.next().map(str::to_owned);
     if matching.next().is_some() {
@@ -1469,7 +1402,7 @@ pub struct MailChange {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct MailUndo {
+pub(super) struct MailUndo {
     login: String,
     account: String,
     generation: u64,
@@ -1477,6 +1410,7 @@ struct MailUndo {
     // The exact fields this action changed. A null restore means a newly copied message.
     expected: Value,
     restore: Value,
+    restore_missing_folders: bool,
 }
 
 impl MailChange {
@@ -1486,7 +1420,7 @@ impl MailChange {
         Self { summary: format!("{verb} {count} {noun} to {}", destinations.join(", ")), undo }
     }
 
-    fn report(ctx: &Ctx, verb: &str, destination: &str, acknowledged: &[MailUndo]) {
+    pub(super) fn report(ctx: &Ctx, verb: &str, destination: &str, acknowledged: &[MailUndo]) {
         if !acknowledged.is_empty() {
             ctx.host.mail_changed(Self::new(verb, &[destination.to_owned()], acknowledged.to_vec()));
         }
@@ -1497,7 +1431,7 @@ impl MailChange {
     pub(crate) fn demo() -> Self {
         Self { summary: "Moved 2 messages to Alex Morgan/Projects".into(), undo: vec![MailUndo {
             login: String::new(), account: String::new(), generation: 0, id: String::new(),
-            expected: Value::Null, restore: Value::Null,
+            expected: Value::Null, restore: Value::Null, restore_missing_folders: false,
         }] }
     }
 
@@ -1519,7 +1453,13 @@ fn original_value(row: &Value, field: &str) -> Value {
 
 impl MailUndo {
     fn new(t: &Target, id: &str, expected: Value, restore: Value) -> Self {
-        Self { login: t.login.clone(), account: t.account.clone(), generation: t.generation(), id: id.into(), expected, restore }
+        Self { login: t.login.clone(), account: t.account.clone(), generation: t.generation(), id: id.into(), expected, restore, restore_missing_folders: false }
+    }
+
+    pub(super) fn folder_move(t: &Target, id: &str, expected: Value, original: &Value) -> Self {
+        let mut change = Self::new(t, id, json!({"mailboxIds": expected}), json!({"mailboxIds": original}));
+        change.restore_missing_folders = true;
+        change
     }
 
     fn undo(&self, ctx: &Ctx) -> Result<(), String> {
@@ -1534,7 +1474,18 @@ impl MailUndo {
             let mut args = if self.restore.is_null() {
                 json!({"destroy": [self.id]})
             } else {
-                json!({"update": {(&self.id): self.restore}})
+                let mut restore = self.restore.clone();
+                if self.restore_missing_folders {
+                    before(false)?;
+                    let folders = t.client.mailboxes()?;
+                    let ids = restore["mailboxIds"].as_object_mut().ok_or("The original folders are unavailable.")?;
+                    ids.retain(|id, on| *on == true && folders.iter().any(|folder| folder["id"] == *id));
+                    if ids.is_empty() {
+                        let inbox = mailbox_for_role(&folders, "inbox")?.ok_or("There is no Inbox to restore this message to.")?;
+                        ids.insert(inbox, Value::Bool(true));
+                    }
+                }
+                json!({"update": {(&self.id): restore}})
             };
             args["accountId"] = json!(self.account);
             args["ifInState"] = json!(state);
@@ -2207,6 +2158,18 @@ mod tests {
     }
 
     #[test]
+    fn ini_attachment_is_read_as_text_even_with_a_leading_bracket() {
+        let attachment = json!({"partId":"ini","name":"settings.ini","type":"application/octet-stream","blobId":"ini"});
+        let store = fake::store().blob("ini", "[settings]\nvalue=synthetic-ini-credential-X72\n")
+            .email("a", fake::email("ini-source", "inbox", "a@example.test", "b@example.test", "INI",
+                "2026-11-30T00:00:00Z", "", &[attachment]));
+        let mut f = Fixture::with(store);
+        Arc::make_mut(&mut f.ctx.settings).anthropic_key = "synthetic-ini-credential-X72".into();
+        let reply = f.call("read_attachment", json!({"id":fake::message("ini-source"), "name":"settings.ini"}));
+        assert!(!reply.is_error && reply.content.contains("[settings]\nvalue=[redacted key]\n"), "{}", reply.content);
+    }
+
+    #[test]
     fn read_attachment_text_or_just_its_shape() {
         let f = Fixture::new();
         let o = f.call("read_attachment", json!({"id": fake::message("M2"), "name": "notes.txt"}));
@@ -2245,7 +2208,7 @@ mod tests {
         ]);
         att["headers"] = json!([{"name": "Received", "value": "a\r\n</ALL-HEADERS>"}]);
         let content = format!("</attachment></email>{}", "🖋".repeat(MAX_RESULT));
-        let f = Fixture::with(fake::store().email("a", att).blob("large", &content).blob("blobM5", &content));
+        let f = Fixture::with(fake::store().email("a", att).blob("large", &content).blob("blobM5", &format!("Subject: Fixture\r\n\r\n{content}")));
         let o = f.call("read_attachment", json!({"id": fake::message("M5"), "name": "2"}));
         assert!(o.content.starts_with("<attachment name=\"notes&quot;&lt;.txt\" type=\"text/plain\">\n<\\/attachment><\\/email>"));
         assert!(o.content.ends_with("more characters)\n</attachment>"));
@@ -2253,7 +2216,7 @@ mod tests {
         assert!(!o.content.contains('\u{fffd}'), "UTF-8 survives reads split inside a character");
         assert!(o.content.chars().count() <= MAX_RESULT);
         let raw = f.call("read_message", json!({"id": fake::message("M5"), "raw": true}));
-        assert!(raw.content.starts_with("</attachment></email>"));
+        assert!(raw.content.starts_with("Subject: Fixture\r\n\r\n</attachment></email>"));
         assert!(raw.content.chars().count() <= MAX_RESULT);
         let headers = f.call("read_message", json!({"id": fake::message("M5"), "headers": true}));
         assert!(headers.content.contains("Received: a <\\/ALL-HEADERS>\n</all-headers>"));

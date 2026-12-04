@@ -77,8 +77,8 @@ const review = {
   },
   "review-folder": {
     prompt: "Delete the reviewed folder.",
-    description: "Delete the folder Projects, including “Q3 report”, and the 2 reviewed messages. New mail will keep the folder from being deleted.",
-    details: "Reviewed folders\n/Projects\n/Projects/Q3 report\n\nReviewed message IDs\nreview1\nreview2",
+    description: "Move the 2 reviewed messages to Trash, then delete the folder Projects, including “Q3 report”, if empty. New mail will keep the folder from being deleted.",
+    details: "Reviewed folders\n/Projects\n/Projects/Q3 report\n\nUndo restores messages to their original folders if they still exist, or to Inbox.\n\nReviewed message IDs\nreview1\nreview2",
     button: "Delete folder"
   },
   "review-masked": {

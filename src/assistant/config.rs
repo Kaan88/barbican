@@ -339,7 +339,7 @@ impl Settings {
         super::redact::Redactor::new([self.openai_key.as_str(), self.anthropic_key.as_str()])
     }
 
-    pub(super) fn provider_redactor(&self) -> super::redact::Redactor {
+    pub(crate) fn provider_redactor(&self) -> super::redact::Redactor {
         let saved = configured_keys();
         super::redact::Redactor::new(saved.iter().map(String::as_str)
             .chain([self.openai_key.as_str(), self.anthropic_key.as_str()]))

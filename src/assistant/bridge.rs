@@ -65,28 +65,23 @@ impl Server {
                         let (expected, tools, ctx, step) = (expected.clone(), tools.clone(), ctx.clone(), step.clone());
                         let (used, handling, serial) = (used.clone(), handling.clone(), serial.clone());
                         if let Ok(worker) = std::thread::Builder::new().name("assistant-mcp-peer".into()).spawn(move || {
-                            let _ = connection(socket, &expected, |rpc| {
-                                let redactor = ctx.settings.provider_redactor();
-                                let mut response = dispatch(rpc, &tools, |call| {
+                            let redactor = ctx.settings.provider_redactor();
+                            let _ = connection(socket, &expected, &redactor, |rpc| {
+                                // A rewritten RPC identifier cannot be correlated by the client.
+                                if redactor.contains_in_json(&rpc["id"]) {
+                                    return error(&Value::Null, -32600, "The RPC identifier contains a configured key.");
+                                }
+                                dispatch(rpc, &tools, |call| {
                                     let _serial = serial.lock().unwrap_or_else(|e| e.into_inner());
                                     used.store(true, Ordering::Release);
                                     handling.store(true, Ordering::Release);
                                     let result = tools::run_tool(&call, &ctx).unwrap_or_else(|message| {
                                         Outcome::error(tools::cap(&format!("Failed: {message}"), tools::MAX_RESULT))
                                     });
-                                    let _ = step.send(super::agent::display_step(&redactor, &call, &result));
+                                    let _ = step.send((call, result.clone()));
                                     handling.store(false, Ordering::Release);
                                     result
-                                });
-                                if let Err(problem) = redactor.check_protocol(&response) {
-                                    return error(&rpc["id"], -32603, &problem.message);
-                                }
-                                if let Some(result) = response.get_mut("result") {
-                                    redactor.outgoing_body(result);
-                                } else if let Some(error) = response.get_mut("error") {
-                                    redactor.outgoing_body(error);
-                                }
-                                response
+                                })
                             });
                         }) { workers.push(worker); }
                     }
@@ -108,7 +103,8 @@ impl Drop for Server {
 }
 
 /// Accept exactly one bounded request on a connection, even after the token has matched.
-fn connection(mut socket: TcpStream, token: &str, dispatch: impl FnOnce(&Value) -> Value) -> io::Result<()> {
+fn connection(mut socket: TcpStream, token: &str, redactor: &super::redact::Redactor,
+    dispatch: impl FnOnce(&Value) -> Value) -> io::Result<()> {
     socket.set_nonblocking(false)?;
     socket.set_write_timeout(Some(HANDSHAKE))?;
     let wire = request_frame(&socket)?.and_then(|frame| serde_json::from_slice::<Value>(&frame).ok());
@@ -116,7 +112,10 @@ fn connection(mut socket: TcpStream, token: &str, dispatch: impl FnOnce(&Value) 
         Some(req) if req["token"].as_str().is_some_and(|t| same_token(token, t)) => dispatch(&req["rpc"]),
         _ => json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32603, "message": "The MCP bridge token was refused."}}),
     };
-    write_line(&mut socket, &response)
+    let response = redactor.publish(response).map_err(|_| io::Error::other("The provider protocol could not be sent safely."))?;
+    socket.write_all(response.as_bytes())?;
+    socket.write_all(b"\n")?;
+    socket.flush()
 }
 
 fn request_frame(mut socket: &TcpStream) -> io::Result<Option<Vec<u8>>> {
@@ -205,16 +204,13 @@ fn serve(mut input: impl BufRead, mut output: impl Write, port: u16, token: &str
             Err(_) => error(&Value::Null, -32700, "Parse error"),
             Ok(rpc) => {
                 if rpc["jsonrpc"] != "2.0" || !rpc["method"].is_string() {
-                    error(&rpc["id"], -32600, "Invalid Request")
+                    error(&Value::Null, -32600, "Invalid Request")
                 } else if rpc.get("id").is_none() {
                     continue; // MCP notifications have no response or side effects.
                 } else {
                     match exchange(port, &json!({"token": token, "rpc": rpc})) {
-                        Ok(mut reply) => {
-                            reply["id"] = rpc["id"].clone();
-                            reply
-                        }
-                        Err(_) => error(&rpc["id"], -32603, "Host connection closed"),
+                        Ok(reply) => reply,
+                        Err(_) => error(&Value::Null, -32603, "Host connection closed"),
                     }
                 }
             }

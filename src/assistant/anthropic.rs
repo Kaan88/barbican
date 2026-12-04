@@ -390,10 +390,9 @@ impl Anthropic {
         });
         let mut effort = self.effort.as_str();
         loop {
-            let mut body = request_body(&self.model, system, history, tools, strip_thinking, effort);
-            redactor.check_protocol(&body)?;
-            redactor.outgoing_body(&mut body);
-            let req = client.post(&url).headers(headers.clone()).header("content-type", "application/json").body(body.to_string());
+            let body = request_body(&self.model, system, history, tools, strip_thinking, effort);
+            let body = redactor.publish(body)?;
+            let req = client.post(&url).headers(headers.clone()).header("content-type", "application/json").body(body);
             match self.request(req, cancel, on_text).await {
                 Err(e) if e.status == Some(400) => {
                     let m = e.message.chars().take(505).collect::<String>().to_lowercase();

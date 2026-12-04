@@ -36,7 +36,7 @@ pub(super) fn tools() -> Vec<Tool> {
                 obj(json!({"account": account(), "accountId": p(), "description": p(), "website": p()}), &[]),
                 create_masked)
         },
-        read("jmap_download", "Download a JMAP blob as text.",
+        read("jmap_download", "Preview a whole mail message by blob ID, with attachment placeholders. Use read_attachment to read attachment text.",
             obj(json!({"account": account(), "blobId": p(), "accountId": p(), "type": p()}), &["blobId"]), download),
     ]
 }
@@ -214,7 +214,12 @@ fn check_method(name: &str) -> Result<(), String> {
 }
 
 fn secret_field(field: &str) -> bool {
-    let normalized = normalized_field(field);
+    let decoded = field.replace("~1", "/").replace("~0", "~");
+    sensitive_name(&decoded) || decoded.split(['/', '.']).any(sensitive_name)
+}
+
+fn sensitive_name(name: &str) -> bool {
+    let normalized = normalized_field(name);
     ["privatekey", "secret", "password", "passwd", "token", "apikey", "credential", "pem", "verificationcode",
         "passphrase", "otp", "authorization", "recoverycode", "backupcode", "bearer"]
         .iter().any(|stem| normalized.contains(stem))
@@ -224,9 +229,7 @@ fn secret_field(field: &str) -> bool {
 fn sensitive_reference(args: &Value) -> bool {
     match args {
         Value::Object(fields) => fields.iter().any(|(field, value)| {
-            (field.starts_with('#') && value["path"].as_str().is_some_and(|path| {
-                path.split('/').any(|part| secret_field(&part.replace("~1", "/").replace("~0", "~")))
-            })) || sensitive_reference(value)
+            (field.starts_with('#') && value["path"].as_str().is_some_and(secret_field)) || sensitive_reference(value)
         }),
         Value::Array(values) => values.iter().any(sensitive_reference),
         _ => false,
@@ -345,23 +348,79 @@ impl std::io::Write for InspectableBlob<'_> {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
-pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &str) -> Result<(u64, String, String), String> {
+#[derive(Clone, Copy)]
+pub(super) enum BlobRead { Message, Attachment }
+
+fn message_preview(bytes: &[u8]) -> Result<String, String> {
+    use mail_parser::{HeaderForm, MessageParser, MessagePart};
+    use std::fmt::Write;
+
+    fn append_part(out: &mut String, part: MessagePart<'_>) {
+        let headers = part.headers();
+        if part.has_problems() || headers.all("Content-Type").count() > 1
+            || (headers.get("Content-Type").is_some() && part.content_type().is_none()) {
+            out.push_str("[MIME part could not be inspected]\r\n");
+            return;
+        }
+        let declared_type = part.content_type();
+        let mime = declared_type.and_then(|typ| Some(format!("{}/{}", typ.ctype(), typ.subtype()?)));
+        let mime = mime.as_deref().unwrap_or(if part.is_text() { "text/plain" } else { "application/octet-stream" });
+        let attachment = part.is_attachment() || part.attachment_name().is_some() || part.is_message();
+        if !attachment && part.is_multipart() {
+            for child in part.children() { append_part(out, child); }
+        } else if !attachment && (mime.eq_ignore_ascii_case("text/plain") || mime.eq_ignore_ascii_case("text/html"))
+            && (part.in_text_body() || part.in_html_body()) {
+            if let Some(text) = part.text() {
+                out.push_str(&text);
+                if !text.ends_with('\n') { out.push_str("\r\n"); }
+            }
+        } else {
+            let name = part.attachment_name().unwrap_or("(unnamed)");
+            let line = super::super::context::one_line;
+            let _ = write!(out, "[Attachment: {} · {} · {} bytes]\r\n", line(name), line(mime), part.decoded_len());
+        }
+    }
+
+    let message = MessageParser::new().parse(bytes).ok_or("This blob is not a mail message. Use read_attachment for attachment text.")?;
+    let root = message.root_part();
+    let headers = root.headers();
+    if !["From", "To", "Subject", "Date", "Message-ID", "MIME-Version"].iter().any(|field| headers.get(*field).is_some()) {
+        return Err("This blob is not a mail message. Use read_attachment for attachment text.".into());
+    }
+    let mut out = String::new();
+    for header in headers {
+        let name = header.raw_name();
+        if secret_field(name) { continue; }
+        let value = header.parse_as(HeaderForm::Text);
+        if let Some(value) = value.value().as_text() {
+            let _ = write!(out, "{name}: {}\r\n", super::super::context::one_line(value));
+        }
+    }
+    out.push_str("\r\n");
+    append_part(&mut out, root);
+    Ok(out)
+}
+
+pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &str, read: BlobRead) -> Result<(u64, String, String), String> {
     let mut body = InspectableBlob { ctx, bytes: Vec::new() };
     let (size, content_type) = t.send(ctx, false, || t.client.download_to_with_type(&t.account, blob, name, typ, &mut body))?;
     let redactor = ctx.settings.provider_redactor();
-    let is_json = |typ: &str| {
-        let mime = typ.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-        mime.ends_with("/json") || mime.ends_with("+json")
-    };
-    let source = String::from_utf8_lossy(&body.bytes);
-    let json_text = source.strip_prefix('\u{feff}').unwrap_or(&source);
-    let inspected = if is_json(&content_type) || is_json(typ) || name.to_ascii_lowercase().ends_with(".json")
-        || json_text.trim_start().starts_with(['{', '[']) {
-        let mut value: Value = serde_json::from_str(json_text).map_err(|_| "The attachment looks like JSON but could not be inspected.")?;
-        redactor.scrub(&mut value, &secret_field, true);
-        value.to_string()
+    let mime = |typ: &str| typ.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let types = [mime(typ), mime(&content_type)];
+    let inspected = if matches!(read, BlobRead::Message) || name.to_ascii_lowercase().ends_with(".eml")
+        || types.iter().any(|typ| matches!(typ.as_str(), "message/rfc822" | "message/global")) {
+        redactor.outgoing_text(&message_preview(&body.bytes)?)
     } else {
-        redactor.outgoing(&source)
+        let source = String::from_utf8_lossy(&body.bytes);
+        let part_type = &types[0];
+        if part_type.ends_with("/json") || part_type.ends_with("+json") || name.to_ascii_lowercase().ends_with(".json") {
+            let json_text = source.strip_prefix('\u{feff}').unwrap_or(&source);
+            let mut value: Value = serde_json::from_str(json_text).map_err(|_| "The JSON attachment could not be inspected.")?;
+            redactor.scrub(&mut value, &secret_field, true);
+            value.to_string()
+        } else {
+            redactor.outgoing(&source)
+        }
     };
     Ok((size, redactor.outgoing(&content_type), inspected))
 }
@@ -369,7 +428,7 @@ pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &
 fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = select(a, ctx)?;
     let blob = a["blobId"].as_str().filter(|i| !i.is_empty()).ok_or("Give the blob id.")?;
-    let (size, content_type, inspected) = inspect_blob(&t, ctx, blob, "", mime(a, "application/octet-stream"))?;
+    let (size, content_type, inspected) = inspect_blob(&t, ctx, blob, "", mime(a, "message/rfc822"), BlobRead::Message)?;
     let chars = inspected.chars().count();
     let mut budget = MAX_RESULT.saturating_sub(pretty(&json!({
         "size": size, "text": "", "contentType": content_type, "truncated": false

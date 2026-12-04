@@ -1,5 +1,6 @@
 //! Event-backed transcript. Row indices stay stable for pending replies and selection.
 use super::*;
+use crate::assistant::redact::Redactor;
 
 pub(super) const GAP: f32 = 12.0;
 
@@ -15,6 +16,51 @@ pub(super) enum Row {
     Copy { start: usize },
 }
 
+fn redact_draft(target: &mut ReplyTarget, redact: &impl Fn(&str) -> String) {
+    target.subject = redact(&target.subject);
+    target.sender = redact(&target.sender);
+    target.account_name = redact(&target.account_name);
+}
+
+impl Row {
+    fn redact(&mut self, redactor: &Redactor) {
+        let safe = |text: &str| redactor.outgoing_text(text);
+        let redact_optional = |text: &mut Option<String>| {
+            if let Some(text) = text { *text = safe(text); }
+        };
+        match self {
+            Row::User { text, passage } => { *text = safe(text); *passage = safe(passage); }
+            Row::Answer { text, reply } => {
+                *text = safe(text);
+                if let Some(target) = reply { redact_draft(target, &safe); }
+            }
+            Row::Step { call, result, undo_status, .. } => {
+                call.id = safe(&call.id);
+                if tools::find(&call.name).is_none() { call.name = safe(&call.name); }
+                redactor.redact_data(&mut call.args);
+                result.content = safe(&result.content);
+                for found in &mut result.found { redactor.redact_data(&mut found.header); }
+                if let Some((_, label)) = &mut result.navigation { *label = safe(label); }
+                if let Some(target) = &mut result.draft_target { redact_draft(target, &safe); }
+                if let Some(change) = &mut result.mail_change { change.summary = safe(&change.summary); }
+                redact_optional(undo_status);
+            }
+            Row::MailTransfer { change, undo_status } => {
+                change.summary = safe(&change.summary);
+                redact_optional(undo_status);
+            }
+            Row::Approval { card, .. } => {
+                card.description = safe(&card.description);
+                card.confirm_label = safe(&card.confirm_label);
+                redact_optional(&mut card.details);
+                redact_optional(&mut card.html_links);
+            }
+            Row::Error(text) => *text = safe(text),
+            Row::Copy { .. } => {}
+        }
+    }
+}
+
 pub(super) struct Entry {
     pub row: Row,
     pub page: Option<super::render::Page>,
@@ -24,6 +70,7 @@ pub(super) struct Entry {
 #[derive(Default)]
 pub(super) struct Log {
     pub id: Arc<()>,
+    redactor: Redactor,
     pub rows: Vec<Entry>,
     pub streaming: Option<usize>,
     pub pending: Option<usize>,
@@ -35,7 +82,20 @@ pub(super) struct Log {
 }
 
 impl Log {
-    pub fn push(&mut self, row: Row) -> usize {
+    pub fn set_redactor(&mut self, redactor: Redactor) {
+        if self.redactor == redactor { return; }
+        self.redactor = redactor;
+        for entry in &mut self.rows {
+            entry.row.redact(&self.redactor);
+            entry.page = None;
+        }
+        if !self.rows.is_empty() { self.mark_dirty(0); }
+    }
+
+    pub fn safe_text(&self, text: &str) -> String { self.redactor.outgoing_text(text) }
+
+    pub fn push(&mut self, mut row: Row) -> usize {
+        row.redact(&self.redactor);
         let index = self.rows.len();
         self.rows.push(Entry { row, page: None, top: 0.0 });
         self.changed(index);
@@ -56,7 +116,10 @@ impl Log {
             AnswerEvent::Text(text) if text.is_empty() => {}
             AnswerEvent::Text(text) => {
                 if let Some(i) = self.streaming {
-                    if let Row::Answer { text: old, .. } = &mut self.rows[i].row { old.push_str(&text); }
+                    if let Row::Answer { text: old, .. } = &mut self.rows[i].row {
+                        old.push_str(&text);
+                        *old = self.redactor.outgoing_text(old);
+                    }
                     self.mark_dirty(i);
                 } else {
                     self.streaming = Some(self.push(Row::Answer { text, reply: reply.cloned() }));
@@ -112,7 +175,7 @@ impl Log {
             Row::Step { undo_status, .. } | Row::MailTransfer { undo_status, .. } => undo_status,
             _ => return,
         };
-        *undo_status = Some(status);
+        *undo_status = Some(self.redactor.outgoing_text(&status));
         self.changed(i);
     }
 

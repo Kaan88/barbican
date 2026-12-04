@@ -27,6 +27,15 @@ ctol = 3
 min = 2500
 
 [[probe]]
+id = "assistant.trash-undo-details"
+pkg = "M13"
+kind = "present"
+rect = [930, 408, 1245, 443]
+token = "--field"
+ctol = 3
+min = 5000
+
+[[probe]]
 id = "assistant.composer"
 pkg = "M13"
 kind = "color"

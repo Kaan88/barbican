@@ -107,6 +107,7 @@ impl Panel {
         if self.settings.default_provider != settings.default_provider || self.settings.claude_model != settings.claude_model {
             self.preferred = None;
         }
+        self.log.set_redactor(settings.provider_redactor());
         self.providers = config::available_providers(&settings);
         self.settings = settings;
     }
@@ -210,6 +211,7 @@ impl Panel {
         self.conversation = None;
         self.reply = None;
         self.log = Log::default();
+        self.log.set_redactor(self.settings.provider_redactor());
         self.prompt.set_text("");
         self.view.clear_log();
         self.view.focus = Some(Hit::Prompt);
@@ -944,8 +946,8 @@ The project review is on Thursday.".into()),
                 "Copy messages",
             ),
             "delete the reviewed folder." => (
-                "Delete the folder Projects, including “Q3 report”, and the 2 reviewed messages. New mail will keep the folder from being deleted.",
-                "delete_folder", Some("Reviewed folders\n/Projects\n/Projects/Q3 report\n\nReviewed message IDs\nreview1\nreview2".into()), "Delete folder",
+                "Move the 2 reviewed messages to Trash, then delete the folder Projects, including “Q3 report”, if empty. New mail will keep the folder from being deleted.",
+                "delete_folder", Some("Reviewed folders\n/Projects\n/Projects/Q3 report\n\nUndo restores messages to their original folders if they still exist, or to Inbox.\n\nReviewed message IDs\nreview1\nreview2".into()), "Delete folder",
             ),
             _ => ("Create an enabled masked address on Robin", "create_masked_address",
                 Some("Website: shop.example\nDescription: Shopping updates".into()), "Create address"),

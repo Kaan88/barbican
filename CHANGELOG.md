@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Redact Assistant transcript content at insertion and provider content before sending. Raw message previews omit attachment payloads. Folder deletion moves reviewed mail to Trash with one Undo, and approval buttons need their own verified screen samples.
+
 - Keep restored messages safe from an earlier Assistant approval and recheck folder paths between deletion batches. Disarm approval buttons when a frame fails to reach the screen. Use one secret scrubber for attachment reads and redact tool activity before it reaches the panel.
 
 - Live Assistant approvals require hardware input and a verified screen. Keep configured keys out of retained conversation turns, scrub JSON attachments before they reach the model, and require a new review when a folder's ancestry changes. Masked-address cards show the website and description separately.

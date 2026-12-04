@@ -14,7 +14,6 @@ struct CardFrame {
     rect: Rect,
     first: bool,
     since: Option<InputTime>,
-    stamp: Option<Instant>,
 }
 
 const RESET: &str = "M2.5 6a5.8 5.8 0 1 1 0 4M2.5 2.5V6H6";
@@ -82,7 +81,7 @@ pub(super) struct View {
     presented: Option<Rect>,
     pub(super) focus_after_draw: bool,
     card_painted: HashMap<Hit, CardFrame>,
-    card_sample: Option<(Instant, Option<FrameSample>)>,
+    card_samples: Vec<(Hit, Rect, Option<FrameSample>)>,
     covered: Vec<Rect>,
     pub menu: Option<menu::Menu<Choice>>,
     menu_press: bool,
@@ -155,6 +154,7 @@ impl View {
         self.pressed = None;
         self.hit_rects.clear();
         self.card_painted.clear();
+        self.card_samples.clear();
         self.links.clear();
         self.text.clear();
         self.bars.clear();
@@ -198,64 +198,57 @@ impl View {
 
     pub(super) fn presented_in(&self, panel: Rect) -> bool { self.presented == Some(panel) }
 
-    fn record_geometry(&mut self, panel: Rect, damage: Rect, stamp: Instant, covered: Vec<Rect>,
-        prompt_menu: bool) -> (bool, Option<Rect>) {
+    fn record_geometry(&mut self, panel: Rect, damage: Rect, covered: Vec<Rect>,
+        prompt_menu: bool) -> (bool, Vec<(Hit, Rect)>) {
         if !self.presented_in(panel) {
             self.pressed = None;
             self.card_painted.clear();
             self.presented = covers(damage, panel).then_some(panel);
         }
         self.covered = covered;
-        if !self.is_presented() { return (true, None); }
+        let mut samples = Vec::new();
+        if !self.is_presented() { return (true, samples); }
         let transcript_menu = self.menu.is_some() || prompt_menu;
-        let visible = |r| !self.covered.iter().any(|overlay| meets(*overlay, r));
+        let visible = |r| covers(panel, r) && !self.covered.iter().any(|overlay| meets(*overlay, r));
         self.card_painted.retain(|hit, frame| !transcript_menu && visible(frame.rect)
             && self.hit_rects.contains(&(*hit, frame.rect)));
         self.pressed = self.pressed.filter(|hit| self.rect(*hit).is_some_and(visible)
             && (!card_action(*hit) || self.card_painted.contains_key(hit)));
-        let (mut repaint, mut sample) = (false, None);
+        let mut repaint = false;
         for &(hit, rect) in &self.hit_rects {
             if transcript_menu || !card_action(hit) || !visible(rect) { continue; }
-            let frame = self.card_painted.entry(hit).or_insert(CardFrame { rect, first: false, since: None, stamp: None });
-            if covers(damage, rect) {
-                sample.get_or_insert(rect);
-                if frame.since.is_none() {
-                    if frame.stamp.is_some() { frame.first = false; }
-                    frame.stamp = Some(stamp);
-                }
-            } else if frame.since.is_none() && frame.stamp.is_none() {
-                repaint = true;
-            }
+            let frame = self.card_painted.entry(hit).or_insert(CardFrame { rect, first: false, since: None });
+            if covers(damage, rect) { samples.push((hit, rect)); }
+            else if frame.since.is_none() { repaint = true; }
         }
-        (repaint, sample)
+        (repaint, samples)
     }
 
-    fn card_presented(&mut self, visible: bool, sampled: Option<(Instant, bool)>, input: InputTime) -> bool {
-        if !visible || sampled.is_some_and(|(_, pixel_verified)| !pixel_verified) {
+    fn card_presented(&mut self, visible: bool, samples: impl IntoIterator<Item = (Hit, Rect, bool)>, input: InputTime) -> bool {
+        if !visible {
             self.card_painted.clear();
             self.pressed = self.pressed.filter(|hit| !card_action(*hit));
             return false;
         }
-        let Some((stamp, _)) = sampled else { return false };
         let mut next = false;
-        for frame in self.card_painted.values_mut().filter(|frame| frame.stamp == Some(stamp)) {
-            frame.stamp = None;
-            if frame.first { frame.since = Some(input); }
-            else { frame.first = true; next = true; }
+        for (hit, rect, verified) in samples {
+            let Some(frame) = self.card_painted.get_mut(&hit).filter(|frame| frame.rect == rect) else { continue; };
+            if !verified {
+                self.card_painted.remove(&hit);
+                if self.pressed == Some(hit) { self.pressed = None; }
+            } else if frame.since.is_none() {
+                if frame.first { frame.since = Some(input); }
+                else { frame.first = true; next = true; }
+            }
         }
         next
     }
 
     #[cfg(test)]
     fn record_draw(&mut self, panel: Rect, damage: Rect, now: Instant, covered: Vec<Rect>, prompt_menu: bool) -> bool {
-        let (repaint, sample) = self.record_geometry(panel, damage, now, covered, prompt_menu);
-        if sample.is_some() {
-            let input = InputTime::new(now, None);
-            self.card_presented(true, Some((now, true)), input);
-            let stamp = now + Duration::from_nanos(1);
-            self.record_geometry(panel, damage, stamp, self.covered.clone(), prompt_menu);
-            self.card_presented(true, Some((stamp, true)), input);
-        }
+        let (repaint, samples) = self.record_geometry(panel, damage, covered, prompt_menu);
+        let input = InputTime::new(now, None);
+        for _ in 0..2 { self.card_presented(true, samples.iter().map(|&(hit, rect)| (hit, rect, true)), input); }
         repaint
     }
 
@@ -665,8 +658,8 @@ impl Shell {
         let provider = self.ai.provider();
         let ai = &mut self.ai;
         let passage = ai.selection.as_ref().filter(|p| Some(p.reader_row.as_str()) == row);
-        let selection = passage.map(|p| p.text.as_str());
-        let subject = Panel::context_subject(passage, ai.run.as_ref(), subject);
+        let selection = passage.map(|p| ai.log.safe_text(&p.text));
+        let subject = Panel::context_subject(passage, ai.run.as_ref(), subject).map(|text| ai.log.safe_text(text));
         let log = &mut ai.log;
         let view = &mut ai.view;
         view.hit_rects.clear();
@@ -681,11 +674,11 @@ impl Shell {
         let panel = Rect::new(panel.x + 1.0, panel.y, panel.w - 1.0, panel.h);
         let clip = p.clip(panel);
         let mut paint = Paint { p, pal, view, pointer, size, busy, high_contrast: hc, now: cx.now() };
-        let mut log_top = paint.header(panel, provider.as_ref(), ai.providers.len() > 1, &ai.settings.effort, subject);
+        let mut log_top = paint.header(panel, provider.as_ref(), ai.providers.len() > 1, &ai.settings.effort, subject.as_deref());
         if log.pending.is_some() && paint.view.close_confirmation == log.pending {
             log_top = paint.close_question(panel, log_top);
         }
-        let log_bottom = paint.composer(panel, &mut ai.prompt, selection, subject.is_some(), provider.is_some(), hc,
+        let log_bottom = paint.composer(panel, &mut ai.prompt, selection.as_deref(), subject.is_some(), provider.is_some(), hc,
             cx.focused() || self.background);
         let body = Rect::new(panel.x, log_top, panel.w, (log_bottom - log_top).max(0.0));
         paint.view.body = body;
@@ -762,14 +755,13 @@ impl Shell {
     /// Record the controls after the shell has painted every layer above the assistant.
     pub(in crate::ui::window) fn finish_ai_frame(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame, damage: Rect, covered: Vec<Rect>) {
         let was_ready = self.ai_presented_in(f);
-        let stamp = Instant::now();
-        let (repaint, sample) = self.ai.view.record_geometry(f.assistant, damage, stamp, covered, self.ai.prompt.menu_open());
-        self.ai.view.card_sample = sample.map(|rect| {
-            let sample = (!self.demo_approval_automation()).then(|| {
-                FrameSample::paint_at(p, rect.x + 3.0, rect.cy(), cx.scale(), self.col.pal.field)
-            });
-            (stamp, sample)
-        });
+        let (repaint, samples) = self.ai.view.record_geometry(f.assistant, damage, covered, self.ai.prompt.menu_open());
+        let hardware = !self.demo_approval_automation();
+        self.ai.view.card_samples = samples.into_iter().map(|(hit, rect)| {
+            let sample = hardware.then(|| FrameSample::paint_at(p, rect.x + rect.w.min(6.0) / 2.0,
+                rect.cy(), cx.scale(), self.col.pal.field));
+            (hit, rect, sample)
+        }).collect();
         if repaint { cx.request_redraw(f.assistant); }
         if !self.ai_presented_in(f) { return; }
         if std::mem::take(&mut self.ai.view.focus_after_draw) {
@@ -784,15 +776,13 @@ impl Shell {
 
     pub(in crate::ui::window) fn ai_frame_presented(&mut self, cx: &mut Cx<'_, Msg>, report: &mdshared_ui::host::Presented) {
         let visible = report.ok && report.on_screen && !cx.hidden() && !cx.window().is_minimized().unwrap_or(false);
-        // A report applies even if damage avoided every card, so no pixel sample was queued.
-        let sampled = if report.repeat || !visible { None } else {
-            self.ai.view.card_sample.take().map(|(stamp, sample)| {
-                let verified = sample.as_ref().map_or_else(|| self.demo_approval_automation(), |sample| sample.verified(cx.window()));
-                (stamp, verified)
-            })
-        };
-        if !visible { self.ai.view.card_sample = None; }
-        if self.ai.view.card_presented(visible, sampled, InputTime::frame(Instant::now())) { self.ai_redraw(cx); }
+        if report.repeat && visible { return; }
+        let demo = self.demo_approval_automation();
+        let samples = std::mem::take(&mut self.ai.view.card_samples);
+        let verified = samples.into_iter().map(|(hit, rect, sample)| {
+            (hit, rect, sample.as_ref().map_or(demo, |sample| sample.verified(cx.window())))
+        });
+        if self.ai.view.card_presented(visible, verified, InputTime::frame(Instant::now())) { self.ai_redraw(cx); }
     }
 
     pub(in crate::ui::window) fn ai_cancel_press(&mut self) { self.ai.view.pressed = None; }
@@ -1095,7 +1085,7 @@ impl Shell {
     }
 
     fn ai_draft_error(&mut self, row: usize, n: usize, action: DraftAction, error: String) {
-        self.ai.view.draft_failure = Some((row, n, action, error));
+        self.ai.view.draft_failure = Some((row, n, action, self.ai.log.safe_text(&error)));
         self.ai.log.rows[row].page = None;
         self.ai.log.dirty = Some(self.ai.log.dirty.map_or(row, |old| old.min(row)));
     }
@@ -1451,16 +1441,16 @@ mod tests {
         let frame_tick = u32::MAX - 100;
         let later = now + guard * 4;
         let input = |tick| Some(InputTime::new(later, Some(tick)));
-        assert!(view.record_geometry(panel, panel, now, vec![], false).1.is_some());
+        assert!(!view.record_geometry(panel, panel, vec![], false).1.is_empty());
         assert_eq!(view.keyboard_action(&enter, input(1_000), guard), None);
-        assert!(!view.card_presented(true, Some((now, false)), InputTime::new(now, Some(frame_tick))));
+        assert!(!view.card_presented(true, [(hit, rect, false)], InputTime::new(now, Some(frame_tick))));
         let first = now + Duration::from_millis(10);
-        view.record_geometry(panel, panel, first, vec![], false);
-        assert!(view.card_presented(true, Some((first, true)), InputTime::new(first, Some(frame_tick - 10))));
+        view.record_geometry(panel, panel, vec![], false);
+        assert!(view.card_presented(true, [(hit, rect, true)], InputTime::new(first, Some(frame_tick - 10))));
         assert_eq!(view.keyboard_action(&enter, input(1_000), guard), None);
         let second = first + Duration::from_millis(10);
-        view.record_geometry(panel, panel, second, vec![], false);
-        assert!(!view.card_presented(true, Some((second, true)), InputTime::new(second, Some(frame_tick))));
+        view.record_geometry(panel, panel, vec![], false);
+        assert!(!view.card_presented(true, [(hit, rect, true)], InputTime::new(second, Some(frame_tick))));
         for tick in [frame_tick - 1, frame_tick, frame_tick.wrapping_add(599)] {
             assert_eq!(view.keyboard_action(&enter, input(tick), guard), None);
             view.press_hit(Some(hit), 1, input(tick), guard);
@@ -1501,6 +1491,31 @@ mod tests {
     }
 
     #[test]
+    fn a_visible_control_cannot_arm_approve_with_its_own_sample() {
+        let now = Instant::now();
+        let guard = Duration::from_millis(500);
+        let panel = Rect::new(0.0, 0.0, 280.0, 500.0);
+        let approve = Hit::Approve(0);
+        let skip = Hit::Skip(0);
+        let approve_rect = Rect::new(10.0, 200.0, 90.0, 26.0);
+        let skip_rect = Rect::new(110.0, 240.0, 90.0, 26.0);
+        let mut view = View { focus: Some(approve), ..View::default() };
+        view.add(approve, approve_rect, true);
+        view.add(skip, skip_rect, true);
+        for tick in [1000, 1100] {
+            let (_, samples) = view.record_geometry(panel, panel, vec![], false);
+            assert_eq!(samples.len(), 2);
+            view.card_presented(true, samples.into_iter().map(|(hit, rect)| (hit, rect, hit == skip)),
+                InputTime::new(now, Some(tick)));
+        }
+        let enter = activation_key(KeyName::Enter);
+        let hardware = Some(InputTime::new(now + Duration::from_secs(2), Some(3000)));
+        assert_eq!(view.keyboard_action(&enter, hardware, guard), None);
+        view.focus = Some(skip);
+        assert_eq!(view.keyboard_action(&enter, hardware, guard), Some(skip));
+    }
+
+    #[test]
     fn an_offscreen_present_disarms_a_focused_approval_even_without_a_sample() {
         let now = Instant::now();
         let guard = Duration::from_millis(500);
@@ -1526,9 +1541,9 @@ mod tests {
         assert_eq!(view.pressed, Some(approve));
 
         let offscreen = now + Duration::from_secs(3);
-        let (_, sample) = view.record_geometry(panel, Rect::new(0.0, 0.0, 20.0, 20.0), offscreen, vec![], false);
-        assert!(sample.is_none());
-        view.card_presented(false, None, InputTime::new(offscreen, Some(3000)));
+        let (_, sample) = view.record_geometry(panel, Rect::new(0.0, 0.0, 20.0, 20.0), vec![], false);
+        assert!(sample.is_empty());
+        view.card_presented(false, [], InputTime::new(offscreen, Some(3000)));
         assert_eq!(view.focus, Some(approve));
         assert_eq!(view.pressed, None);
         assert_eq!(view.keyboard_action(&enter, hardware(4), guard), None);
@@ -1536,14 +1551,12 @@ mod tests {
         assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         for (seconds, ready) in [(5, false), (6, true)] {
-            let at = now + Duration::from_secs(seconds);
-            assert!(view.record_geometry(panel, panel, at, vec![], false).1.is_some());
-            view.card_presented(true, Some((at, true)), hardware(seconds).unwrap());
+            assert!(!view.record_geometry(panel, panel, vec![], false).1.is_empty());
+            view.card_presented(true, [(approve, button, true)], hardware(seconds).unwrap());
             assert_eq!(view.keyboard_action(&enter, hardware(seconds + 1), guard), ready.then_some(approve));
         }
-        let at = now + Duration::from_secs(8);
-        assert!(view.record_geometry(panel, panel, at, vec![], false).1.is_some(), "repaint of an armed control is sampled");
-        view.card_presented(true, Some((at, false)), hardware(8).unwrap());
+        assert!(!view.record_geometry(panel, panel, vec![], false).1.is_empty(), "repaint of an armed control is sampled");
+        view.card_presented(true, [(approve, button, false)], hardware(8).unwrap());
         assert_eq!(view.keyboard_action(&enter, hardware(9), guard), None);
     }
 

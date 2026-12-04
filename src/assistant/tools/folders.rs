@@ -16,7 +16,7 @@ pub(super) fn tools() -> Vec<Tool> {
         ("move_folder", "Move a mail folder into another folder.",
             obj(json!({"folder": folder(), "destination": folder()}), &["folder", "destination"]),
             Risk::Confirm, describe_move, None, edit),
-        ("delete_folder", "Delete a mail folder and everything in it. The user is always asked first.",
+        ("delete_folder", "Move the reviewed messages to Trash and delete the folder if empty. The user is always asked first.",
             obj(json!({"folder": folder()}), &["folder"]),
             Risk::Confirm, describe_delete, Some(delete_label as fn(&Value) -> Option<String>), delete),
         ("mark_folder_read", "Mark every message in a folder as read.",
@@ -176,10 +176,7 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let root = format!("{}{}", f.account_name, reviewed_path(&chains[0]));
     a["_folderPaths"] = json!(chains.iter().map(|chain| reviewed_path(chain)).collect::<Vec<_>>());
     a["_folderChains"] = json!(chains);
-    let filters: Vec<_> = ids.iter().map(|id| json!({"inMailbox": id})).collect();
-    let filter = if filters.len() == 1 { filters[0].clone() }
-        else { json!({"operator": "OR", "conditions": filters}) };
-    let rows = t.send(ctx, false, || t.client.query_all("Email/query", &t.account, json!({"filter": filter})))?;
+    let rows = t.send(ctx, false, || t.client.query_all("Email/query", &t.account, json!({"filter": tree_filter(&ids)})))?;
     let mut messages: Vec<String> = serde_json::from_value(json!(rows)).map_err(|_| "The server returned invalid message IDs.")?;
     messages.sort_unstable();
     messages.dedup();
@@ -187,11 +184,23 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     if messages.iter().any(|(_, memberships)| !memberships.iter().any(|folder| ids.contains(folder))) {
         return Err("A message moved while preparing the approval. Review the folder and ask again.".into());
     }
+    if !messages.is_empty() {
+        a["_trash"] = json!(mail::mailbox_for_role(&boxes, "trash")?.ok_or("This account has no Trash folder.")?);
+        if mail::mailbox_for_role(&boxes, "inbox")?.is_none() {
+            return Err("This account has no Inbox to restore messages to after the folder is deleted.".into());
+        }
+    }
     a["_destroy"] = json!(ids);
     a["_messages"] = json!(messages);
     let count = messages.len();
     let noun = if count == 1 { "message" } else { "messages" };
-    Ok(format!("Delete the folder {root}{children} and the {count} reviewed {noun}. New mail will keep the folder from being deleted."))
+    Ok(format!("Move the {count} reviewed {noun} to Trash, then delete the folder {root}{children} if empty. New mail will keep the folder from being deleted."))
+}
+
+fn tree_filter(ids: &[String]) -> Value {
+    if ids.len() == 1 { return json!({"inMailbox": ids[0]}); }
+    let conditions: Vec<_> = ids.iter().map(|id| json!({"inMailbox": id})).collect();
+    json!({"operator": "OR", "conditions": conditions})
 }
 
 fn delete_details(a: &Value) -> Option<String> {
@@ -199,7 +208,7 @@ fn delete_details(a: &Value) -> Option<String> {
         .filter_map(Value::as_str).collect::<Vec<_>>().join("\n"));
     let messages = a["_messages"].as_array()?;
     if !messages.is_empty() {
-        details.push_str("\n\nReviewed message IDs\n");
+        details.push_str("\n\nUndo restores messages to their original folders if they still exist, or to Inbox.\n\nReviewed message IDs\n");
         details.push_str(&messages.iter().filter_map(|entry| entry[0].as_str()).map(super::super::context::one_line)
             .collect::<Vec<_>>().join("\n"));
     }
@@ -212,7 +221,9 @@ fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = target(ctx, &a["_folder"])?;
     let ids: Vec<String> = serde_json::from_value(a["_destroy"].clone()).map_err(|_| "Missing approved folders.")?;
     let messages = mail::approved_deletions(&a["_messages"])?;
-    t.guarded(ctx, |before| {
+    let trash = str_arg(a, "_trash");
+    let mut undo = Vec::new();
+    let result = t.guarded(ctx, |before| {
         let id = str_arg(&a["_folder"], "id");
         let checked_tree = |boxes: &[Value]| -> Option<Vec<String>> {
             let current = deletion_tree(boxes, id).ok()?;
@@ -221,23 +232,32 @@ fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             let chains = folder_chains(boxes, &ids)?;
             (json!(chains) == a["_folderChains"]).then_some(current)
         };
-        let check_paths = || {
+        let check_paths = || -> Result<(), String> {
             before(false)?;
-            checked_tree(&t.client.mailboxes()?).ok_or_else(|| {
-                "The folder paths changed after review. Review the folder and ask again before deleting. Only reviewed messages may have been processed.".to_owned()
-            })
+            let boxes = t.client.mailboxes()?;
+            checked_tree(&boxes).ok_or("The folder paths changed after review. Review the folder and ask again before deleting.")?;
+            if !messages.is_empty() && (mail::mailbox_for_role(&boxes, "trash")?.as_deref() != Some(trash)
+                || mail::mailbox_for_role(&boxes, "inbox")?.is_none()) {
+                return Err("The Trash or Inbox changed after review. Review the folder and ask again.".into());
+            }
+            Ok(())
         };
         for chunk in messages.chunks(t.client.max_get().min(t.client.max_set())) {
             check_paths()?;
-            remove_reviewed(&t, chunk, &ids, &|write| {
+            trash_reviewed(&t, chunk, &ids, trash, &|write| {
                 if write { check_paths()?; }
                 before(write)
-            })?;
+            }, &mut undo)?;
         }
         before(false)?;
         let (boxes, mut state) = t.client.mailboxes_with_state()?;
         let mut current = checked_tree(&boxes)
             .ok_or("The folder paths changed before removal. Review them and ask again. Only reviewed messages were processed.")?;
+        before(false)?;
+        let remaining = t.client.call(json!([["Email/query", {"accountId":t.account,"filter":tree_filter(&ids),"limit":1}, "empty"]]))?;
+        if !remaining[0][1]["ids"].as_array().is_some_and(Vec::is_empty) {
+            return Err("The folder still has mail and was kept. Only reviewed messages were moved to Trash.".into());
+        }
         current.reverse();
         for id in current {
             let mut args = json!({"accountId": t.account, "destroy": [id], "onDestroyRemoveEmails": false});
@@ -253,37 +273,39 @@ fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             check_set(result, &[id], true)?;
             state = result["newState"].as_str().map(str::to_owned);
         }
-        Ok(Outcome::ok("Folder deleted."))
-    })
+        Ok(Outcome::ok("Folder deleted. Reviewed messages were moved to Trash."))
+    });
+    mail::MailChange::report(ctx, "Moved", "Trash", &undo);
+    result
 }
 
-fn remove_reviewed(t: &Target, messages: &[(String, DeleteConfirmation)], folders: &[String],
-    before: &dyn Fn(bool) -> Result<(), String>) -> Result<(), String> {
-    let (destroy, detach): (Vec<_>, Vec<_>) = messages.iter().cloned()
-        .partition(|(_, confirmation)| confirmation.mailboxes().iter().all(|folder| folders.contains(folder)));
-    mail::check_confirmed_deletes(t.client.destroy_confirmed_batch(&destroy, before)?)?;
-    if detach.is_empty() { return Ok(()); }
-
-    let ids = detach.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+fn trash_reviewed(t: &Target, messages: &[(String, DeleteConfirmation)], folders: &[String], trash: &str,
+    before: &dyn Fn(bool) -> Result<(), String>, undo: &mut Vec<mail::MailUndo>) -> Result<(), String> {
+    let ids = messages.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
     before(false)?;
     let (state, rows) = t.client.email_snapshot(&ids, &["id", "mailboxIds"])?;
     let mut update = serde_json::Map::new();
-    for (id, confirmation) in detach {
-        let Some(row) = rows.iter().find(|row| row["id"] == id) else { continue };
+    let mut pending = Vec::new();
+    for (id, confirmation) in messages {
+        let Some(row) = rows.iter().find(|row| row["id"] == *id) else { continue };
         if !confirmation.matches_membership(row) {
             return Err("A message's folders changed after review. Review them and ask again.".into());
         }
-        let keep: serde_json::Map<_, _> = confirmation.mailboxes().iter().filter(|folder| !folders.contains(folder))
+        let mut keep: serde_json::Map<_, _> = confirmation.mailboxes().iter().filter(|folder| !folders.contains(folder))
             .map(|folder| (folder.clone(), Value::Bool(true))).collect();
-        update.insert(id, json!({"mailboxIds": keep}));
+        keep.insert(trash.into(), Value::Bool(true));
+        let keep = Value::Object(keep);
+        pending.push((id, mail::MailUndo::folder_move(t, id, keep.clone(), &row["mailboxIds"])));
+        update.insert(id.clone(), json!({"mailboxIds": keep}));
     }
     if update.is_empty() { return Ok(()); }
-
-    let updated: Vec<_> = update.keys().cloned().collect();
     before(true)?;
     let result = t.client.email_set_in_state(&state, json!({"update": update}))?
         .ok_or("The mailbox changed after review. Review the folder and ask again.")?;
-    check_set(&result, &updated, false)
+    for (id, entry) in pending {
+        if result["updated"].get(id).is_some() && result["notUpdated"].get(id).is_none() { undo.push(entry); }
+    }
+    check_set(&result, &update.keys().cloned().collect::<Vec<_>>(), false)
 }
 
 fn describe_read(a: &mut Value, ctx: &Ctx) -> Result<String, String> {

@@ -613,10 +613,13 @@ impl FrameSample {
     pub(crate) fn verified(&self, window: &winit::window::Window) -> bool {
         #[cfg(windows)]
         {
-            use windows::Win32::{Graphics::Gdi::{GetDC, GetPixel, ReleaseDC}, UI::WindowsAndMessaging::{IsIconic, IsWindowVisible}};
+            use windows::Win32::{Foundation::POINT, Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC},
+                UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, WindowFromPoint}};
             let Some(hwnd) = hwnd(window) else { return false };
             unsafe {
                 if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() { return false; }
+                let mut screen = POINT { x: self.pixel.0, y: self.pixel.1 };
+                if !ClientToScreen(hwnd, &mut screen).as_bool() || WindowFromPoint(screen) != hwnd { return false; }
                 let dc = GetDC(Some(hwnd));
                 if dc.is_invalid() { return false; }
                 let sample = GetPixel(dc, self.pixel.0, self.pixel.1).0;

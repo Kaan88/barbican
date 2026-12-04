@@ -44,7 +44,8 @@ impl Shape {
     }
 }
 
-pub(super) struct Redactor {
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct Redactor {
     keys: Vec<String>,
 }
 
@@ -155,8 +156,24 @@ impl Redactor {
         }
     }
 
+    /// Filter text and protocol bodies at the boundary before they are sent or displayed.
+    pub(super) fn publish(&self, mut payload: Value) -> Result<String, super::error::ProviderError> {
+        if payload.is_string() {
+            self.redact_data(&mut payload);
+            if let Value::String(text) = payload { return Ok(text); }
+            unreachable!();
+        }
+        self.check_protocol(&payload)?;
+        self.outgoing_body(&mut payload);
+        Ok(payload.to_string())
+    }
+
     pub(super) fn outgoing_body(&self, body: &mut serde_json::Value) -> bool {
         !self.keys.is_empty() && self.scrub_value(body, &|_| false, true, Shape::Protocol)
+    }
+
+    pub(crate) fn redact_data(&self, value: &mut Value) {
+        if !self.keys.is_empty() { self.scrub(value, &|_| false, true); }
     }
 
     pub(super) fn scrub(&self, value: &mut serde_json::Value, secret_field: &impl Fn(&str) -> bool, embedded_json: bool) -> bool {
@@ -164,10 +181,9 @@ impl Redactor {
     }
 
     /// Text may itself contain a JSON tool result or serialized tool arguments.
-    pub(super) fn outgoing_text(&self, text: &str) -> String {
-        let mut value = Value::String(text.into());
-        if !self.keys.is_empty() { self.scrub(&mut value, &|_| false, true); }
-        match value { Value::String(text) => text, _ => unreachable!() }
+    pub(crate) fn outgoing_text(&self, text: &str) -> String {
+        // Plain text has no fixed protocol tokens, so this branch cannot refuse it.
+        self.publish(Value::String(text.into())).unwrap_or_default()
     }
 
     fn scrub_value(&self, value: &mut Value, secret_field: &impl Fn(&str) -> bool, embedded_json: bool, shape: Shape) -> bool {

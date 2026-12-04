@@ -172,7 +172,7 @@ fn folder_delete_processes_only_reviewed_messages_and_keeps_new_mail() {
     impl Host for NewMail {
         fn approve(&self, description: &str, opts: Approve<'_>, _: &Cancel) -> bool {
             assert!(description.contains("2 reviewed messages"));
-            assert_eq!(opts.details.as_deref(), Some("Reviewed folders\n/Inbox/Clients\n\nReviewed message IDs\noriginal\nshared"));
+            assert_eq!(opts.details.as_deref(), Some("Reviewed folders\n/Inbox/Clients\n\nUndo restores messages to their original folders if they still exist, or to Inbox.\n\nReviewed message IDs\noriginal\nshared"));
             let late = fake::email("late", "work", "a@example.test", "b@example.test", "New mail", "2026-11-30T00:00:00Z", "", &[]);
             self.0.clone().email("a", late);
             true
@@ -185,13 +185,13 @@ fn folder_delete_processes_only_reviewed_messages_and_keeps_new_mail() {
     shared["mailboxIds"]["inbox"] = json!(true);
     let store = store.email("a", original).email("a", shared);
     let ctx = context(&store, Actions::Auto, Arc::new(NewMail(store.clone())));
-    assert!(run(&ctx, "delete_folder", json!({"folder":"Clients"})).unwrap_err().contains("New mail arrived"));
-    assert!(store.email_of("a", "original").is_null());
-    assert_eq!(store.email_of("a", "shared")["mailboxIds"], json!({"inbox":true}));
+    assert!(run(&ctx, "delete_folder", json!({"folder":"Clients"})).unwrap_err().contains("still has mail"));
+    assert_eq!(store.email_of("a", "original")["mailboxIds"], json!({"trash":true}));
+    assert_eq!(store.email_of("a", "shared")["mailboxIds"], json!({"inbox":true,"trash":true}));
     assert_eq!(store.email_of("a", "late")["mailboxIds"], json!({"work":true}));
     assert!(store.mailboxes("a").iter().any(|folder| folder["id"] == "work"));
-    assert_eq!(store.calls("Email/set")[0]["destroy"], json!(["original"]));
-    assert_eq!(store.calls("Mailbox/set")[0]["onDestroyRemoveEmails"], false);
+    assert!(store.calls("Email/set").iter().all(|args| args["destroy"].is_null()));
+    assert!(store.calls("Mailbox/set").is_empty());
 }
 
 #[test]
@@ -252,8 +252,57 @@ fn folder_delete_stops_if_the_path_changes_between_batches() {
     assert!(error.contains("folder paths changed") && error.contains("ask again"), "{error}");
     let writes = store.calls("Email/set");
     assert_eq!(writes.len(), 1);
-    assert_eq!(writes[0]["destroy"].as_array().unwrap().len(), batch_size);
+    assert!(writes[0]["destroy"].is_null());
+    assert_eq!(writes[0]["update"].as_object().unwrap().len(), batch_size);
     assert!(writes[0]["ifInState"].is_string());
     assert_eq!(store.email_of("a", &format!("reviewed-{batch_size:04}"))["mailboxIds"], json!({"work":true}));
     assert!(store.calls("Mailbox/set").iter().all(|args| args["destroy"].is_null()));
+}
+
+#[test]
+fn moving_the_folder_immediately_before_the_write_never_destroys_mail_and_offers_one_undo() {
+    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+    use super::mail::MailChange;
+    #[derive(Default)]
+    struct Review(Mutex<Vec<MailChange>>);
+    impl Host for Review {
+        fn approve(&self, description: &str, _: Approve<'_>, _: &Cancel) -> bool {
+            assert!(description.contains("to Trash"));
+            true
+        }
+        fn mail_changed(&self, change: MailChange) { self.0.lock().unwrap().push(change); }
+    }
+    let store = fake::store().mailbox("a", json!({"id":"projects","name":"Projects"}))
+        .email("a", fake::email("reviewed", "work", "a@example.test", "b@example.test", "Reviewed",
+            "2026-11-30T00:00:00Z", "", &[]));
+    let host = Arc::new(Review::default());
+    let ctx = context(&store, Actions::Auto, host.clone());
+    let observed = store.clone();
+    let moved = AtomicBool::new(false);
+    store.on_request(move |requests| {
+        if requests[0][0] == "Email/set" && !moved.swap(true, Ordering::SeqCst) {
+            observed.client("a").call(json!([["Mailbox/set", {"accountId":"a",
+                "update":{"work":{"parentId":"projects"}}}, "reparent"]])).unwrap();
+        }
+    });
+    let result = run(&ctx, "delete_folder", json!({"folder":"Clients"}));
+    store.on_request(|_| {});
+    assert!(result.unwrap_err().contains("changed before removal"));
+    let mailboxes = || store.email_of("a", "reviewed")["mailboxIds"].clone();
+    assert_eq!(mailboxes(), json!({"trash":true}));
+    assert!(store.calls("Mailbox/set").iter().all(|args| args["destroy"].is_null()));
+    let mut changes = std::mem::take(&mut *host.0.lock().unwrap());
+    assert_eq!(changes.len(), 1);
+    changes.remove(0).undo(&ctx).unwrap();
+    assert_eq!(mailboxes(), json!({"work":true}));
+
+    ctx.folders.clear();
+    run(&ctx, "delete_folder", json!({"folder":"Clients"})).unwrap();
+    assert!(!store.mailboxes("a").iter().any(|folder| folder["id"] == "work"));
+    assert_eq!(mailboxes(), json!({"trash":true}));
+    assert!(store.calls("Email/set").iter().all(|args| args["destroy"].is_null()));
+    let changes = host.0.lock().unwrap();
+    assert_eq!(changes.len(), 1);
+    changes[0].undo(&ctx).unwrap();
+    assert_eq!(mailboxes(), json!({"inbox":true}));
 }

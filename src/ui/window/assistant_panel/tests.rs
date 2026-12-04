@@ -142,35 +142,76 @@ fn fake_provider_streams_through_the_panel_and_waits_at_a_real_tool_gate() {
 }
 
 #[test]
-fn tool_results_and_arguments_are_redacted_before_the_activity_row() {
+fn provider_and_every_rendered_row_redact_credentials_from_mail_and_tool_activity() {
+    use render::{Item, Shape};
     const KEY: &str = "synthetic-activity-credential-B92";
-    let first = Reply::stream(200, vec![format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{
-        "tool_calls":[{"index":0,"id":"read-attachment","function":{
-            "name":"read_attachment","arguments":json!({"id":tools::fake::message("M2"),"name":KEY}).to_string()
-        }}]
-    }}]})).into_bytes()]);
-    let second = Reply::stream(200, vec![b"data: [DONE]\n\n".to_vec()]);
-    let server = FakeServer::start(vec![first, second]);
+    let stream = |deltas: &[Value]| {
+        let mut sse = String::new();
+        for delta in deltas { sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":delta}]}))); }
+        sse.push_str("data: [DONE]\n\n");
+        Reply::stream(200, vec![sse.into_bytes()])
+    };
+    let tool = |name, args: Value| json!({"tool_calls":[{"index":0,"id":name,"function":{"name":name,"arguments":args.to_string()}}]});
+    let id = tools::fake::message("review");
+    let server = FakeServer::start(vec![
+        stream(&[tool("read_message", json!({"id":id,"raw":true}))]),
+        stream(&[tool("read_attachment", json!({"id":id,"name":KEY}))]),
+        stream(&[json!({"content":format!("~~~email\nDraft says {}", &KEY[..14])}), json!({"content":format!("{}\n~~~", &KEY[14..])})]),
+    ]);
+    let subject = format!("Subject fixture {KEY}");
+    let selected = format!("Selected fixture {KEY}");
+    let source = format!("Subject: {subject}\r\n\r\nRaw source fixture {KEY}\r\n");
+    let store = tools::fake::store().blob("blobreview", &source)
+        .email("a", tools::fake::email("review", "inbox", "Ann <ann@example.test>", "b@example.test", &subject,
+            "2026-11-30T00:00:00Z", "", &[]));
     let settings = config::Settings { openai_base_url: format!("{}/v1", server.base), openai_model: "test".into(),
         anthropic_key: KEY.into(), ..Default::default() };
     let provider = config::pick_provider(&settings, Some("openai")).unwrap();
-    let mail = tools::fake::mail(&tools::fake::store(), vec![]);
+    let mail = tools::fake::mail(&store, vec![]);
     let ctx = tools::Ctx::new(&settings, Arc::new(tools::fake::TestHost::new(false)), Arc::new(mail), Cancel::new());
     let mut panel = Panel::default();
+    panel.configure(settings);
     panel.open = true;
-    Conversation::new("Reader").send(&provider, &ctx, "Read an attachment", None, "", |event| panel.event(event)).unwrap();
-    let index = panel.log.rows.iter().position(|entry| matches!(entry.row, Row::Step { .. })).unwrap();
-    let Row::Step { call, result, expanded, .. } = &mut panel.log.rows[index].row else { unreachable!() };
-    assert!(result.is_error);
-    assert!(result.content.contains("No attachment \"[redacted key]\""));
-    assert_eq!(call.args["name"], "[redacted key]");
-    *expanded = true;
+    panel.log.push(Row::User { text: format!("Label fixture {KEY}"), passage: selected.clone() });
+    let open = context::OpenMessage { message: context::MessageRef { login:"l1", account:"a", id:"review" }, subject:&subject };
+    Conversation::new("Reader").send(&provider, &ctx, "Review", Some(open), &selected, |event| panel.event(event)).unwrap();
+    let bodies: Vec<_> = server.requests().into_iter().map(|request| request.body).collect();
+    assert!(bodies.iter().all(|body| !body.contains(KEY)), "{bodies:?}");
+    for fixture in ["Selected fixture", "Subject fixture", "Raw source fixture", "No attachment"] {
+        assert!(bodies.iter().any(|body| body.contains(fixture)), "missing {fixture}");
+    }
+
+    fn rendered_text(items: &[Item], labels: &mut Vec<String>) {
+        for item in items {
+            match &item.shape {
+                Shape::Text(text) => {
+                    labels.push(text.text.clone());
+                    labels.extend(text.links.iter().map(|(_, url)| url.clone()));
+                }
+                Shape::Control { label, .. } => labels.push(label.clone()),
+                Shape::Scroll { children, .. } => rendered_text(children, labels),
+                _ => {}
+            }
+        }
+    }
+
     let mut bitmap = mdshared_text::Bitmap::new(430, 430);
     let mut gfx = mdshared_ui::gfx::Gfx::new();
     let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
-    let row = render::row(&mut painter, mdshared_ui::theme::LIGHT, index, &panel.log.rows[index].row, 356.0, 13.0, false, None);
-    assert!(row.items.iter().any(|item| matches!(&item.shape, render::Shape::Text(text)
-        if text.text.contains("No attachment") && text.text.contains("[redacted key]") && !text.text.contains(KEY))));
+    let mut labels = Vec::new();
+    for (index, entry) in panel.log.rows.iter_mut().enumerate() {
+        if let Row::Step { call, result, expanded, .. } = &mut entry.row {
+            assert!(!result.content.contains(KEY));
+            if result.is_error { assert_eq!(call.args["name"], "[redacted key]"); }
+            *expanded = true;
+        }
+        let page = render::row(&mut painter, mdshared_ui::theme::LIGHT, index, &entry.row, 356.0, 13.0, false, None);
+        rendered_text(&page.items, &mut labels);
+    }
+    assert!(labels.iter().all(|label| !label.contains(KEY)), "{labels:?}");
+    for fixture in ["Selected fixture", "Reply to: Subject fixture", "Draft says", "No attachment"] {
+        assert!(labels.iter().any(|label| label.contains(fixture) && label.contains("[redacted key]")), "missing {fixture}: {labels:?}");
+    }
 }
 
 #[test]
