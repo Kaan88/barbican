@@ -1,0 +1,32 @@
+# B6 sign-in (F/shell-sign-in): card 400 x 576.
+mock = "shell-sign-in"
+demo = "mockups"
+theme = "dark"
+steps = [
+  "signin review", "sleep 0.25", "click 510 440", "type demo", "key Enter", "sleep 1.1",
+  "signin-server ?? provider.example.net",
+  "signin-hint ?? Found provider.example.net from your email. Check it, then press Sign in.",
+]
+
+[[probe]]
+id = "B6.card-w"
+pkg = "B6"
+kind = "span"
+axis = "x"
+at = [640, 148]
+scan = [146, 150]
+token = "--popup"
+ctol = 2
+expect = 400
+tol = 6
+
+[[probe]]
+id = "B6.server-field-h"
+pkg = "B6"
+kind = "span"
+axis = "y"
+at = [760, 360]
+token = "--field"
+ctol = 1
+expect = 26
+tol = 2

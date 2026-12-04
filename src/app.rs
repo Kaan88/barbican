@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 
 static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 static ATTEMPT_GATE: Mutex<()> = Mutex::new(());
+// Low bit seals an attempt's credential commit. Cancel remains lock-free while the worker
+// waits for the vault, and loses only once the worker has permission to write.
 static ATTEMPT_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// The generation the session work about to start belongs to.
@@ -21,7 +23,26 @@ pub fn session_gen() -> u64 { SESSION_GEN.load(Ordering::SeqCst) }
 
 /// No sign-in or sign-out happened since `gen` was taken.
 pub fn is_current(gen: u64) -> bool { session_gen() == gen }
-pub fn is_attempt(gen: u64) -> bool { ATTEMPT_GEN.load(Ordering::SeqCst) == gen }
+pub fn attempt_generation() -> u64 { ATTEMPT_GEN.load(Ordering::SeqCst) >> 1 }
+pub fn is_attempt(gen: u64) -> bool { attempt_generation() == gen }
+
+fn seal_attempt(state: &AtomicU64, gen: u64) -> bool {
+    state.compare_exchange(gen << 1, (gen << 1) | 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
+fn cancel_attempt(state: &AtomicU64) -> bool {
+    state.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v & 1 == 0).then_some(v.wrapping_add(2))).is_ok()
+}
+
+#[test]
+fn cancellation_between_network_and_vault_commit_prevents_the_commit() {
+    let state = AtomicU64::new(4); // attempt 2, waiting for the vault
+    assert!(cancel_attempt(&state));
+    assert!(!seal_attempt(&state, 2));
+    assert!(seal_attempt(&state, 3));
+    assert!(!cancel_attempt(&state));
+    assert_eq!(state.load(Ordering::SeqCst) >> 1, 3);
+}
 
 /// Set while the account security page ends a session: the sign-out then keeps the saved sign-in
 /// (an app password still works), and the form is shown.
@@ -90,9 +111,11 @@ pub fn begin_session_for(mut c: jmap::Client, server: &str, user: &str,
     let mut descriptor = c.login_descriptor(server, user);
     if !restore::valid_username(&descriptor.user) { return Err("The JMAP session did not identify the signed-in principal.".into()); }
     let failed = |_| "The saved sign-in could not be updated. Check Manage accounts and try again.".to_owned();
+    let lock = oauth::RefreshLock::acquire().ok_or_else(|| failed(crate::login_store::Error::Read))?;
+    if !seal_attempt(&ATTEMPT_GEN, gen) { return Err("Sign-in cancelled.".into()); }
     let login = if let Some(previous) = restored {
         let id = oauth::LoginId::from_entry(previous);
-        oauth::activate_login(&id, &descriptor, true).map_err(failed)?
+        lock.activate_login(&id, &descriptor, true).map_err(failed)?
     } else {
         descriptor.key = repair.unwrap_or("").to_owned();
         let mut value = match entry {
@@ -110,12 +133,12 @@ pub fn begin_session_for(mut c: jmap::Client, server: &str, user: &str,
             }
         };
         if descriptor.kind == "password" && value["pass"].is_null() { value["authUser"] = Value::Null; }
-        oauth::save_login(&descriptor, &value).map_err(failed)?
+        lock.save_login(&descriptor, &value).map_err(failed)?
     };
     let mut notice = (login.kind == "oauth" && !user.is_empty() && user != login.user)
         .then(|| format!("The browser signed in as {}.", login.user));
     if restored.is_some() {
-        if let Some(warning) = oauth::flush_saved_tokens(&login.key) {
+        if let Some(warning) = lock.flush_saved_tokens(&login.key) {
             notice = Some(notice.map_or_else(|| warning.into(), |msg| format!("{msg} {warning}")));
         }
     }
@@ -281,18 +304,18 @@ pub fn before_switch() {
 
 /// Sign-in or switch work in flight (the browser wait of single sign-on among it) is let go: its
 /// result is dropped (`is_current`) and the single sign-on's wait ends.
-pub fn cancel_pending() { new_attempt(); }
+pub fn cancel_pending() -> bool { cancel_attempt(&ATTEMPT_GEN) }
 
 pub fn new_attempt() -> u64 {
-    let _gate = ATTEMPT_GATE.lock().unwrap();
-    ATTEMPT_GEN.fetch_add(1, Ordering::SeqCst) + 1
+    let previous = ATTEMPT_GEN.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some((v | 1).wrapping_add(1))).unwrap();
+    (previous >> 1).wrapping_add(1)
 }
 
 /// The session ended without a sign-out: the server turned its sign-in down. What it left on
 /// this computer stays (the user signs in again and keeps it); everything that runs for the
 /// session stops. The caller drops the client it holds (`Shared`).
 pub fn end_session_keep_data() {
-    cancel_pending();
+    new_attempt();
     SESSION_GEN.fetch_add(1, Ordering::SeqCst);
     stop_session_services();
 }
@@ -306,11 +329,21 @@ pub fn stop_session_services() {
     unified::clear();
 }
 
-/// Forget a secondary or disconnected login using local data alone.
+/// Forget a secondary login locally, then revoke its OAuth grant on a worker.
 pub fn remove_saved_login(id: &oauth::LoginId) -> Result<(), String> {
-    let result = oauth::forget_login(id);
+    let (result, saved) = oauth::forget_login_with_tokens(id);
     if let Some(issue) = removal_issue(&result) { return Err(issue.into()); }
-    if let Some(c) = unified::forget_login(id) { crate::writeq::global().forget(&crate::writeq::key(&c)); }
+    let client = unified::forget_login(id);
+    if let Some(c) = &client { crate::writeq::global().forget(&crate::writeq::key(c)); }
+    if id.kind == "oauth" {
+        let mut tokens = client.as_ref().and_then(|c| c.tokens());
+        if let (Some(live), Some(saved)) = (&mut tokens, &saved) { live.refresh.clone_from(&saved.refresh); }
+        if let Some(tokens) = tokens.or(saved) {
+            let base = jmap::normalize_base(&id.server);
+            let user = id.user.clone();
+            std::thread::spawn(move || oauth::revoke(&base, &user, &tokens));
+        }
+    }
     oauth::cleanup_login(id).then_some(()).ok_or_else(|| removal_issue(&oauth::LoginRemoval::Retry).unwrap().into())
 }
 
@@ -348,7 +381,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, expected: Option<&oa
         let client = g.take()?;
         *only = None;
         // under the session's lock: a sign-in finishing now sees the new generation and drops
-        ATTEMPT_GEN.fetch_add(1, Ordering::SeqCst);
+        new_attempt();
         SESSION_GEN.fetch_add(1, Ordering::SeqCst);
         admin::bind_session(None);
         (client, removal)
@@ -365,10 +398,10 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, expected: Option<&oa
     reminders::stop();
     if keep { settings_sync::leave(); } else { settings_sync::stop(); }
     if let Some(t) = client.tokens().filter(|_| removal.as_ref().is_none_or(|out| matches!(out, oauth::LoginRemoval::Complete(_)))) {
-        let base = client.base.clone();
+        let (base, user) = (client.base.clone(), client.username.clone());
         std::thread::spawn(move || {
             settings_sync::wait_flushes(std::time::Duration::from_secs(8));
-            oauth::revoke(&base, &t);
+            oauth::revoke(&base, &user, &t);
         });
     }
     crate::avatars::signed_out();

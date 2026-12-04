@@ -3,11 +3,11 @@ mock = "shell-sign-in"
 demo = "mockups"
 theme = "dark"
 steps = [
-  "signin", "sleep 0.8", "signin-server ?? mail.example.com",
+  "signin", "sleep 1.0", "signin-server ?? mail.example.com",
   "click 520 367", "key Ctrl+A", "type custom.example.org",
-  "click 520 307", "key Ctrl+A", "type robin@example.org", "sleep 0.8", "signin-server ?? custom.example.org",
+  "click 520 307", "key Ctrl+A", "type robin@example.org", "sleep 1.0", "signin-server ?? custom.example.org",
   "signin", "close-to-tray on", "window close", 'desk ?? "hidden":true',
-  "tray open", 'desk ?? "hidden":false', "sleep 0.8", "signin-server ?? mail.example.com",
+  "tray open", 'desk ?? "hidden":false', "sleep 1.0", "signin-server ?? mail.example.com",
 ]
 
 [[probe]]
