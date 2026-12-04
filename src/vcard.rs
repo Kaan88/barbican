@@ -659,13 +659,15 @@ fn params_str(p: &[String]) -> String { if p.is_empty() { String::new() } else {
 fn vals(c: &Value, k: &str) -> Vec<Value> { c[k].as_object().map(|o| o.values().cloned().collect()).unwrap_or_default() }
 
 /// Text of one address entry: its components or flat RFC 9553 / legacy fields.
+pub(crate) const STREET_KINDS: &[&str] = &["number", "name", "block", "building", "floor", "apartment", "room", "extension", "direction", "landmark", "postOfficeBox", "subdistrict", "district"];
+
 pub fn address_parts(a: &Value) -> (String, String, String, String, String) {
     let comp = |kinds: &[&str]| -> String {
         a["components"].as_array().map(|c| c.iter().filter(|x| x["kind"].as_str().is_some_and(|k| kinds.contains(&k))).filter_map(|x| x["value"].as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default()
     };
     let flat = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let or = |a: String, b: String| if a.is_empty() { b } else { a };
-    (or(flat("street"), comp(&["number", "name", "block", "building", "floor", "apartment", "room", "extension", "direction", "landmark", "postOfficeBox", "subdistrict", "district"])),
+    (or(flat("street"), comp(STREET_KINDS)),
      or(flat("locality"), comp(&["locality"])), or(flat("region"), comp(&["region"])), or(flat("postcode"), comp(&["postcode"])), or(flat("country"), comp(&["country"])))
 }
 

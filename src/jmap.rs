@@ -584,6 +584,11 @@ impl Client {
         self.session["primaryAccounts"][cap].as_str().map(String::from).unwrap_or_else(|| self.account.clone())
     }
 
+    pub fn current_primary_account(&self, cap: &str) -> String {
+        self.live.read().unwrap_or_else(|e| e.into_inner())["primaryAccounts"][cap].as_str()
+            .map(str::to_owned).unwrap_or_else(|| self.account_for(cap))
+    }
+
     /// A capability's account-level object (RFC 8620 §2 accountCapabilities), falling back to the
     /// session-level one. RFC 8621 puts the mail and submission limits (maxDelayedSend,
     /// submissionExtensions, maxMailboxesPerEmail, ...) at the account level.

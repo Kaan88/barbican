@@ -1003,6 +1003,8 @@ impl Shell {
                 if !sh.is_live(&source) { return; }
                 sh.writes_ok();
                 sh.contacts_activity_push(activity.as_ref());
+                // A sharing notice can revoke one calendar while the account still offers Calendar.
+                sh.calendar_activity_push(&source, activity.as_ref().filter(|_| !types.contains("ShareNotification")));
                 sh.push_types.extend(types);
                 sh.timers.arm(Timer::Push, cx.now());
             });

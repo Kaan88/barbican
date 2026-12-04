@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Contact saves preserve structured name and address components and patch individual fields. Activity groups push refreshes and waits for saved contact data, shared calendar previews clear when access changes, and personal sender photos use the login's Contacts account.
+
 - Contact activity refreshes on mail changes and clears cached results when access is revoked or a contact changes. Related-person edits preserve untouched fields, and vCard export includes every relationship type.
 
 - Contact activity follows the account that owns the address book. Paging keeps keyboard focus and drops stale replies, calendar links check the latest occurrence, and recovering a missing related contact keeps its UUID.

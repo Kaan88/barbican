@@ -2,6 +2,7 @@
 use super::*;
 use crate::{gsearch, jmap, phish, quick_rules};
 use base64::Engine;
+use std::collections::BTreeSet;
 
 const URL: &str = "http://127.0.0.1:18090";
 
@@ -33,6 +34,121 @@ fn refresh_loopback(c: &Client) -> Result<(), String> {
     Ok(())
 }
 
+fn fixture_snapshot(c: &Client) -> [BTreeSet<String>; 7] {
+    let contacts = crate::contacts::fetch(c).expect("contacts offered").expect("read contacts");
+    let ids = |list: Vec<Value>| list.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
+    let strings = |list: Vec<Value>| list.iter().map(|v| v.as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
+    [
+        strings(c.query_all("Email/query", &c.account, json!({})).unwrap()),
+        strings(c.query_all("EmailSubmission/query", &c.account, json!({})).unwrap()),
+        ids(c.mailboxes().unwrap()),
+        ids(contacts.cards),
+        ids(contacts.books),
+        ids(c.call(json!([["Calendar/get", {"accountId":c.account_for(crate::calendar::CAL),"ids":null}, "g"]]))
+            .unwrap()[0][1]["list"].as_array().unwrap().clone()),
+        strings(c.query_all("CalendarEvent/query", &c.account_for(crate::calendar::CAL), json!({})).unwrap()),
+    ]
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_contact_structured_fields_and_split_photo() {
+    use crate::{avatars, contacts, contacts_x};
+    struct Cards<'a>(Vec<(&'a Client, String)>);
+    impl Cards<'_> {
+        fn remove(&mut self) -> Result<(), String> {
+            while let Some((client, id)) = self.0.last() {
+                contacts::delete_card(client, id)?;
+                self.0.pop();
+            }
+            Ok(())
+        }
+    }
+    impl Drop for Cards<'_> {
+        fn drop(&mut self) {
+            if let Err(e) = self.remove() { eprintln!("Could not remove a created contact: {e}"); }
+        }
+    }
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let before = [fixture_snapshot(&alice), fixture_snapshot(&bob)];
+    let tag = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    let email = format!("v33photo{tag}@barbican.test");
+    let mut cleanup = Cards(Vec::new());
+    let create = |c: &Client, color: [u8; 3]| {
+        let account = c.account_for(contacts::CAP);
+        let books = contacts::fetch(c).unwrap().unwrap().books;
+        let book = contacts::default_book_in(&books).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb(color)))
+            .write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let photo = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.into_inner()));
+        let r = c.call(json!([["ContactCard/set", {"accountId":account,"create":{"fixture":{
+            "@type":"Card","version":"1.0","uid":contacts_x::new_uid(),"addressBookIds":{book:true},
+            "name":{"@type":"Name","full":"Ada Lovelace","isOrdered":true,"phoneticSystem":"ipa","components":[
+                {"@type":"NameComponent","kind":"given","value":"Ada"},
+                {"@type":"NameComponent","kind":"surname","value":"Lovelace","phonetic":"lʌvleɪs"}]},
+            "addresses":{"a":{"@type":"Address","isOrdered":true,"components":[
+                {"@type":"AddressComponent","kind":"number","value":"12"},
+                {"@type":"AddressComponent","kind":"name","value":"Main St"},
+                {"@type":"AddressComponent","kind":"apartment","value":"4B"},
+                {"@type":"AddressComponent","kind":"locality","value":"London"}]}},
+            "phones":{"p":{"@type":"Phone","number":"+1 555 0100","label":"Desk"}},
+            "emails":{"e":{"@type":"EmailAddress","address":email}},
+            "media":{"m":{"@type":"Media","kind":"photo","uri":photo,"mediaType":"image/png"}}
+        }}}, "create"]])).unwrap();
+        r[0][1]["created"]["fixture"]["id"].as_str().unwrap_or_else(|| panic!("create structured fixture: {}", r[0][1]["notCreated"])).to_owned()
+    };
+    let id = create(&alice, [250, 20, 25]);
+    cleanup.0.push((&alice, id.clone()));
+    let bob_id = create(&bob, [20, 35, 250]);
+    cleanup.0.push((&bob, bob_id));
+
+    let account = alice.account_for(contacts::CAP);
+    let read = || alice.get_all("ContactCard/get", &account, &[json!(id)], None).unwrap().remove(0);
+    let original = read();
+    assert_eq!(original["name"]["components"][1]["phonetic"], "lʌvleɪs");
+    assert_eq!(original["addresses"]["a"]["components"][2]["kind"], "apartment");
+    let (mut form, mut fields) = contacts_x::editor_of(Some(&original));
+    form.given = "Augusta".into();
+    fields.iter_mut().find(|f| f.section == "address").unwrap().b = "Paris".into();
+    fields.iter_mut().find(|f| f.section == "phone").unwrap().a = "+1 555 0101".into();
+    contacts::patch_card(&alice, &id, json!({"phones/p/label":"Office"})).unwrap();
+    contacts_x::save_contact(&alice, Some(&original), &form, &fields, &contacts_x::PhotoEdit::Unchanged, None).unwrap();
+    let saved = read();
+    assert_eq!(saved["name"]["components"][0]["value"], "Augusta");
+    assert_eq!(saved["name"]["components"][1], original["name"]["components"][1]);
+    let address = saved["addresses"]["a"]["components"].as_array().unwrap();
+    assert_eq!(address[..3], original["addresses"]["a"]["components"].as_array().unwrap()[..3]);
+    assert_eq!(address[3]["value"], "Paris");
+    assert_eq!(saved["phones"]["p"]["number"], "+1 555 0101");
+    assert_eq!(saved["phones"]["p"]["label"], "Office");
+
+    let mut loaded = contacts::fetch(&alice).unwrap().unwrap();
+    loaded.cards.extend(contacts::fetch(&bob).unwrap().unwrap().cards);
+    contacts::install(loaded.books, loaded.cards);
+    // This test server may use one primary ID for Mail and Contacts. Model a distinct Mail
+    // primary locally without directing any server request at a synthetic account.
+    let mail = if alice.account == account {
+        println!("Loopback Mail and Contacts share an ID. Using a distinct Mail ID for the local lookup only.");
+        alice.scoped("distinct-mail-fixture")
+    } else { alice.scoped(&alice.account) };
+    assert_ne!(mail.account, account);
+    let photo = avatars::sender_contact_photo(Some(&mail), None, &email).expect("personal photo under primary Contacts");
+    let shared = avatars::sender_contact_photo(Some(&mail), Some(&bob.account_for(contacts::CAP)), &email).expect("source-account photo");
+    let pixel = |c: &Client, photo: &avatars::ContactPhoto| {
+        let bytes = photo.bytes(Some(c)).expect("test photo");
+        image::load_from_memory(&bytes).unwrap().to_rgb8().get_pixel(0, 0).0
+    };
+    assert_eq!(pixel(&alice, &photo), [250, 20, 25]);
+    assert_eq!(pixel(&bob, &shared), [20, 35, 250]);
+    cleanup.remove().unwrap();
+    let after = [fixture_snapshot(&alice), fixture_snapshot(&bob)];
+    assert_eq!(before, after, "fixture IDs must be restored");
+    let counts = after.each_ref().map(|snapshot| snapshot.each_ref().map(BTreeSet::len));
+    println!("Fixture counts restored (mail, submissions, folders, cards, books, calendars, events): {counts:?}");
+}
+
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_contact_activity_opens_bobs_messages() {
@@ -40,26 +156,11 @@ fn live_contact_activity_opens_bobs_messages() {
     use crate::contacts_x::activity;
     use crate::ui::{contacts_page::{Act, Hit, Page}, metrics::{Colours, Metrics}};
     use mdshared_ui::gfx::{Gfx, Painter, Rect};
-    use std::collections::BTreeSet;
 
     let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
     let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
     let submissions = |c: &Client| c.query_all("EmailSubmission/query", &c.account, json!({})).unwrap();
-    let snapshot = |c: &Client| {
-        let contacts = contacts::fetch(c).expect("contacts offered").expect("read contacts");
-        let ids = |list: Vec<Value>| list.iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
-        let strings = |list: Vec<Value>| list.iter().map(|v| v.as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
-        [
-            strings(c.query_all("Email/query", &c.account, json!({})).unwrap()),
-            strings(submissions(c)),
-            ids(c.mailboxes().unwrap()),
-            ids(contacts.cards),
-            ids(contacts.books),
-            ids(c.call(json!([["Calendar/get", {"accountId":c.account_for(crate::calendar::CAL),"ids":null}, "g"]]))
-                .unwrap()[0][1]["list"].as_array().unwrap().clone()),
-            strings(c.query_all("CalendarEvent/query", &c.account_for(crate::calendar::CAL), json!({})).unwrap()),
-        ]
-    };
+    let snapshot = fixture_snapshot;
     let before = [snapshot(&alice), snapshot(&bob)];
     let tag = format!("v33activity{}", chrono::Utc::now().timestamp_nanos_opt().unwrap());
     let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };

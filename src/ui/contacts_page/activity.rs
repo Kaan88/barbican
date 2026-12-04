@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -27,10 +27,11 @@ struct Slot<T> {
     result: Option<T>,
     ticket: Option<Arc<()>>,
     fetched: Option<Instant>,
+    refresh: bool,
 }
 
 impl<T> Default for Slot<T> {
-    fn default() -> Self { Self { result: None, ticket: None, fetched: None } }
+    fn default() -> Self { Self { result: None, ticket: None, fetched: None, refresh: false } }
 }
 
 impl<T> Slot<T> {
@@ -45,9 +46,16 @@ impl<T> Slot<T> {
     fn land(&mut self, request: &Request, result: T) -> bool {
         if !self.ticket.as_ref().is_some_and(|ticket| request.ticket.ptr_eq(&Arc::downgrade(ticket))) { return false; }
         self.ticket = None;
+        if std::mem::take(&mut self.refresh) { return false; }
         self.result = Some(result);
         self.fetched = Some(Instant::now());
         true
+    }
+
+    fn invalidate(&mut self) {
+        self.result = None;
+        self.fetched = None;
+        self.refresh = self.ticket.is_some();
     }
 }
 
@@ -82,6 +90,15 @@ impl Activity {
 
     fn clear_mail(&mut self) {
         self.mail = Slot::default();
+        self.reset_mail_paging();
+    }
+
+    fn invalidate_mail(&mut self) {
+        self.mail.invalidate();
+        self.reset_mail_paging();
+    }
+
+    fn reset_mail_paging(&mut self) {
         self.cursor = Default::default();
         self.previous.clear();
         self.first_page = None;
@@ -117,7 +134,7 @@ pub(super) fn detail_action(hit: Hit) -> bool {
 
 impl Page {
     pub(super) fn sync_activity(&mut self) {
-        let key = self.detail.as_ref().filter(|d| !d.emails.is_empty()).and_then(|d| Some(ActivityKey {
+        let key = self.detail.as_ref().filter(|d| !d.emails.is_empty() && !self.activity_reload.contains_key(&d.id)).and_then(|d| Some(ActivityKey {
             account: d.account.clone(), contact: d.id.clone(), revision: contacts::card_revision(&d.id)?,
             addrs: timeline::addresses(&d.emails),
         }));
@@ -198,6 +215,21 @@ impl Page {
         }
     }
 
+    /// Until a subsequent read confirms this write, the installed card may still be the old one.
+    pub fn await_activity_reload(&mut self, id: &str) {
+        self.activity_write += 1;
+        self.activity_reload.insert(id.into(), self.activity_write);
+        self.evict_activity_for(id);
+    }
+
+    pub fn activity_reload_snapshot(&self) -> HashMap<String, u64> { self.activity_reload.clone() }
+
+    pub fn confirm_activity_reload(&mut self, started: &HashMap<String, u64>, read: impl Fn(&str) -> bool) {
+        self.activity_reload.retain(|id, write| started.get(id) != Some(write) || !read(id));
+    }
+
+    pub fn activity_account(&self) -> Option<&str> { self.activity.as_ref().map(|a| a.key.account.as_str()) }
+
     pub fn mail_wanted(&mut self) -> Option<(Request, timeline::Cursor)> {
         if !matches!(self.mode, Mode::View) { return None; }
         let a = self.activity.as_mut()?;
@@ -248,20 +280,20 @@ impl Page {
 
     pub fn invalidate_events(&mut self, accounts: Option<&HashSet<String>>) {
         for a in &mut self.activity_cache {
-            if accounts.is_none_or(|ids| ids.contains(&a.key.account)) { a.events = Slot::default(); }
+            if accounts.is_none_or(|ids| ids.contains(&a.key.account)) { a.events.invalidate(); }
         }
         if let Some(a) = self.activity.as_mut().filter(|a| accounts.is_none_or(|ids| ids.contains(&a.key.account))) {
-            a.events = Slot::default();
+            a.events.invalidate();
             self.hold_event_focus();
         }
     }
 
     pub fn invalidate_mail(&mut self, accounts: Option<&HashSet<String>>) {
         for a in &mut self.activity_cache {
-            if accounts.is_none_or(|ids| ids.contains(&a.key.account)) { a.clear_mail(); }
+            if accounts.is_none_or(|ids| ids.contains(&a.key.account)) { a.invalidate_mail(); }
         }
         if let Some(a) = self.activity.as_mut().filter(|a| accounts.is_none_or(|ids| ids.contains(&a.key.account))) {
-            a.clear_mail();
+            a.invalidate_mail();
             self.hold_mail_focus();
         }
     }
@@ -644,10 +676,11 @@ mod tests {
             "account-a":{"CalendarEvent":"2"},"account-b":{"Email":"9"}
         }}));
         p.invalidate_events(Some(&changed.calendar));
-        assert!(!first.current());
+        assert!(first.current());
         assert!(second.current());
         assert!(p.events_wanted().is_none());
         p.select("a");
+        assert!(p.events_wanted().is_none());
         p.events_loaded(&first, Ok(timeline::Upcoming::default()));
         assert!(p.events_wanted().is_some());
     }
@@ -718,10 +751,72 @@ mod tests {
         let (b, _) = p.mail_wanted().unwrap();
         let push = crate::livesync::activity_push_accounts(&json!({"changed":{"account-a":{"Email":"2"},"account-b":{"ContactCard":"1"}}}));
         p.activity_push(Some(&push));
-        assert!(!a.current());
+        assert!(a.current());
         assert!(b.current());
         p.select("a");
+        assert!(p.mail_wanted().is_none());
+        p.mail_loaded(&a, Ok(mail("Superseded", false)));
+        assert!(!p.activity_summary().contains("Superseded"));
         assert!(p.mail_wanted().is_some());
+    }
+
+    #[test]
+    fn a_push_burst_queues_one_refresh_per_activity_type() {
+        let mut p = page();
+        let (mail_request, _) = p.mail_wanted().unwrap();
+        let events_request = p.events_wanted().unwrap();
+        let affected = HashSet::from(["account-a".into()]);
+        for _ in 0..12 {
+            p.invalidate_mail(Some(&affected));
+            p.invalidate_events(Some(&affected));
+            assert!(mail_request.current() && events_request.current());
+            assert!(p.mail_wanted().is_none() && p.events_wanted().is_none());
+        }
+        p.mail_loaded(&mail_request, Ok(mail("Superseded", false)));
+        p.events_loaded(&events_request, Ok(timeline::Upcoming::default()));
+        let (mail_refresh, cursor) = p.mail_wanted().unwrap();
+        let events_refresh = p.events_wanted().unwrap();
+        assert_eq!(cursor.position, 0);
+        p.mail_loaded(&mail_refresh, Ok(mail("Refreshed", false)));
+        p.events_loaded(&events_refresh, Ok(timeline::Upcoming::default()));
+        assert!(p.activity_summary().contains("Refreshed"));
+        assert!(p.mail_wanted().is_none() && p.events_wanted().is_none());
+    }
+
+    #[test]
+    fn saved_and_deleted_cards_wait_for_a_read_after_the_write() {
+        let mut p = page();
+        let (before, _) = p.mail_wanted().unwrap();
+        let old_read = p.activity_reload_snapshot();
+        p.await_activity_reload("a");
+        assert!(!before.current());
+        p.confirm_activity_reload(&old_read, |_| true);
+        p.refresh();
+        assert!(p.mail_wanted().is_none() && p.events_wanted().is_none());
+        let save_read = p.activity_reload_snapshot();
+        p.confirm_activity_reload(&save_read, |_| false);
+        p.refresh();
+        assert!(p.mail_wanted().is_none());
+
+        let mut cards = contacts::cards();
+        cards.iter_mut().find(|c| c["id"] == "a").unwrap()["emails"]["e"]["address"] = json!("new@example.test");
+        contacts::install(vec![], cards.clone());
+        p.confirm_activity_reload(&save_read, |id| id == "a");
+        p.refresh();
+        let (after, _) = p.mail_wanted().unwrap();
+        assert_eq!(after.key.addrs, BTreeSet::from(["new@example.test".into()]));
+
+        p.await_activity_reload("a");
+        p.confirm_activity_reload(&save_read, |_| true);
+        p.refresh();
+        assert!(!after.current());
+        assert!(p.mail_wanted().is_none());
+        let delete_read = p.activity_reload_snapshot();
+        cards.retain(|c| c["id"] != "a");
+        contacts::install(vec![], cards);
+        p.confirm_activity_reload(&delete_read, |_| true);
+        p.refresh();
+        assert_eq!(p.activity_account(), Some("account-b"));
     }
 
     #[test]

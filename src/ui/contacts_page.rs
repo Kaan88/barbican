@@ -214,6 +214,8 @@ pub struct Page {
     want_photo: Option<(String, Value)>,
     activity: Option<activity::Activity>,
     activity_cache: Vec<activity::Activity>,
+    activity_reload: std::collections::HashMap<String, u64>,
+    activity_write: u64,
     activity_event_focus: Option<String>,
     reveal_activity_focus: bool,
     favs: std::collections::HashSet<String>,
@@ -249,7 +251,7 @@ impl Page {
             search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, activity: None, activity_cache: vec![], activity_event_focus: None, reveal_activity_focus: false, favs: Default::default(), dupes: vec![], folded: Default::default(),
-            hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
+            activity_reload: Default::default(), activity_write: 0, hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
         }

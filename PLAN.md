@@ -2410,3 +2410,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The contact editor patches only changed JSContact properties and entries. Export writes all enabled RELATED types. Preserving unknown properties in vCard import remains a separate follow-up.
 - Windows tests passed 2,219 unit tests and both integration tests, with 39 ignored. On loopback Stalwart, Alice's mail push invalidated the loaded timeline, a RELATED-only edit evicted the contact's pending activity, and saving preserved a concurrent phone change and every phone feature. Alice and Bob's fixture IDs and counts matched their starting snapshots after cleanup.
 - The release build emitted zero warnings. All 56 probes passed across 12 background light and dark mockshots. Review images are in `../review/img/v33-contacts/round-3/`.
+
+### v33-contacts third review round
+
+- Calendar checks the source grant before opening or displaying a contact event preview when the bulk calendar load is unavailable. Calendar pushes for that account clear the preview and its selection.
+- Contacts updates existing structured components in place and sends leaf patches for changed values. Mail and Calendar activity each allow one worker per account and one queued refresh. Activity waits for a successful source-account read started after the contact save or deletion.
+- Personal sender photos use the login's primary Contacts account. Shared mail rows still use their source account.
+- Windows tests passed 2,224 unit tests and both integration tests, with 40 ignored. The nested-quotes timing test passed. On loopback Stalwart, a city edit preserved the apartment component, a given-name edit preserved surname metadata, and a number edit preserved a concurrent phone label. Both logins supplied distinct stored photos for the same address. Since the fixture uses one primary ID for Mail and Contacts, the split ID was modeled in the local lookup. Cleanup restored the original fixture IDs and counts.
+- The release build emitted zero warnings. All 56 probes passed across 12 background light and dark screens, and both click-throughs passed. Review images are in `../review/img/v33-contacts/round-4/`.

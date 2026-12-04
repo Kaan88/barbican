@@ -21,6 +21,8 @@ pub(super) struct ContactsUi {
     /// A reload was asked while one ran.
     pub(super) again: bool,
     event_open_generation: u64,
+    mail_workers: HashSet<String>,
+    event_workers: HashSet<String>,
 }
 
 impl ContactsUi {
@@ -119,6 +121,7 @@ impl Shell {
                     let c = client.clone();
                     let view = crate::livesync::View::Contacts;
                     let gen = crate::livesync::begin_load(view);
+                    let writes = self.contacts.page.as_ref().map(Page::activity_reload_snapshot).unwrap_or_default();
                     std::thread::spawn(move || {
                         let res = contacts::fetch(&c);
                         post::hop(move |sh, cx| {
@@ -128,6 +131,11 @@ impl Shell {
                                 Some(Ok(f)) => {
                                     if crate::livesync::loaded(view, &c.state_key(), &f.states, f.complete(), gen) {
                                         sh.pim_reconnect_pending.insert(view);
+                                    }
+                                    if let Some(p) = sh.contacts.page.as_mut() {
+                                        p.confirm_activity_reload(&writes, |id| {
+                                            f.read_accounts.contains(&contacts::server_ref(&c, id).0)
+                                        });
                                     }
                                     contacts::set_client(Some(c.clone()));
                                     contacts::install(f.books, f.cards);
@@ -175,7 +183,10 @@ impl Shell {
     fn contacts_done(&mut self, cx: &mut Cx<'_, Msg>, said: String, select: Option<String>) {
         if let Some(p) = self.contacts.page.as_mut() {
             p.busy = None;
-            if let Some(id) = &select { p.evict_activity_for(id); }
+            if let Some(id) = &select {
+                if matches!(self.session, Session::Live { .. }) { p.await_activity_reload(id); }
+                else { p.evict_activity_for(id); }
+            }
         }
         self.status = said;
         if matches!(self.session, Session::Live { .. }) { self.contacts_load(true); } else { self.contacts_refresh(); }
@@ -332,19 +343,27 @@ impl Shell {
                 self.contacts_job("Saving\u{2026}");
                 let all_groups = contacts::groups();
                 std::thread::spawn(move || {
-                    let res = contacts_x::save_contact(&c, orig.as_ref(), &form, &fields, &photo, book).and_then(|new_id| {
-                        for (g, on) in &groups {
-                            let Some(gc) = all_groups.iter().find(|x| x["id"] == g.as_str()) else { continue };
-                            if contacts::server_ref(&c, g).0 != contacts::server_ref(&c, &new_id).0 { continue; }
-                            let uid = orig.as_ref().and_then(|o| o["uid"].as_str().map(String::from)).or_else(|| card_uid(&c, &new_id)).unwrap_or_else(|| new_id.clone());
-                            contacts::set_member(&c, gc, &uid, *on).or_else(|e| if *on { Err(e) } else { Ok(()) })?;
-                        }
-                        Ok(new_id)
+                    let res = contacts_x::save_contact(&c, orig.as_ref(), &form, &fields, &photo, book).map(|new_id| {
+                        let update_groups = || {
+                            for (g, on) in &groups {
+                                let Some(gc) = all_groups.iter().find(|x| x["id"] == g.as_str()) else { continue };
+                                if contacts::server_ref(&c, g).0 != contacts::server_ref(&c, &new_id).0 { continue; }
+                                let uid = orig.as_ref().and_then(|o| o["uid"].as_str().map(String::from)).or_else(|| card_uid(&c, &new_id)).unwrap_or_else(|| new_id.clone());
+                                contacts::set_member(&c, gc, &uid, *on).or_else(|e| if *on { Err(e) } else { Ok(()) })?;
+                            }
+                            Ok::<(), String>(())
+                        };
+                        let groups = update_groups();
+                        (new_id, groups)
                     });
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         match res {
-                            Ok(new_id) => { sh.contacts_close_editor(); sh.contacts_done(cx, said, Some(new_id)); }
+                            Ok((new_id, groups)) => {
+                                let said = groups.err().map_or(said.clone(), |e| format!("{said}. Could not update the groups: {e}"));
+                                sh.contacts_close_editor();
+                                sh.contacts_done(cx, said, Some(new_id));
+                            }
                             Err(e) => { if let Some(p) = sh.contacts.page.as_mut() { p.busy = None; } sh.status = format!("Could not save: {e}"); cx.request_redraw_all(); }
                         }
                     });
@@ -397,7 +416,7 @@ impl Shell {
                         if !sh.is_live(&c) { return; }
                         match res {
                             Ok(()) => {
-                                if let Some(p) = sh.contacts.page.as_mut() { p.evict_activity_for(&id); }
+                                if let Some(p) = sh.contacts.page.as_mut() { p.await_activity_reload(&id); }
                                 sh.contacts_done(cx, said, None);
                             }
                             Err(e) => sh.contacts_failed(cx, format!("Could not delete: {e}")),
@@ -716,17 +735,25 @@ fn demo_set(create: Vec<Value>, update: Vec<(String, Value)>, destroy: Vec<Strin
 
 fn apply_patch(card: &mut Value, patch: &Value) {
     let Some(o) = patch.as_object() else { return };
-    for (k, v) in o {
+    'patch: for (k, v) in o {
         let mut cur = &mut *card;
-        let parts: Vec<&str> = k.split('/').collect();
-        for (i, part) in parts.iter().enumerate() {
-            let part = part.replace("~1", "/").replace("~0", "~");
-            if i + 1 == parts.len() {
-                if let Some(m) = cur.as_object_mut() { if v.is_null() { m.remove(&part); } else { m.insert(part, v.clone()); } }
-            } else {
-                if !cur[&part].is_object() { cur[&part] = json!({}); }
-                cur = &mut cur[&part];
+        let mut parts = k.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let key = part.replace("~1", "/").replace("~0", "~");
+            if parts.peek().is_none() {
+                if let Some(m) = cur.as_object_mut() {
+                    if v.is_null() { m.remove(&key); } else { m.insert(key, v.clone()); }
+                }
+                continue 'patch;
             }
+            cur = match cur {
+                Value::Array(values) => match key.parse::<usize>().ok().and_then(|i| values.get_mut(i)) {
+                    Some(item) => item,
+                    None => continue 'patch,
+                },
+                Value::Object(map) => map.entry(key).or_insert_with(|| json!({})),
+                _ => continue 'patch,
+            };
         }
     }
 }
@@ -936,19 +963,21 @@ impl Shell {
         }
     }
 
-    /// Each contact can begin loading while another contact's request finishes.
+    /// Mail and Calendar load independently, with one worker per source account for each.
     fn contacts_activity(&mut self) {
         let (demo_day, demo_time) = self.cal_today();
         let live = self.live();
         let Some(page) = self.contacts.page.as_mut() else { return };
         page.maintain_cached_activity();
-        if let Some((request, cursor)) = page.mail_wanted() {
+        let Some(account) = page.activity_account().map(str::to_owned) else { return };
+        if let Some((request, cursor)) = (!self.contacts.mail_workers.contains(&account)).then(|| page.mail_wanted()).flatten() {
             if let Some(c) = live.clone() {
+                self.contacts.mail_workers.insert(account.clone());
                 std::thread::spawn(move || {
                     let result = activity::mail_page(&c, &request.key.account, &request.key.addrs, cursor, || request.current());
-                    if !request.current() { return; }
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
+                        sh.contacts.mail_workers.remove(&request.key.account);
                         if let Some(p) = sh.contacts.page.as_mut() { p.mail_loaded(&request, result); }
                         cx.request_redraw_all();
                     });
@@ -972,13 +1001,14 @@ impl Shell {
                 page.mail_loaded(&request, Ok(activity::MailPage { rows, next }));
             }
         }
-        if let Some(request) = page.events_wanted() {
+        if let Some(request) = (!self.contacts.event_workers.contains(&account)).then(|| page.events_wanted()).flatten() {
             if let Some(c) = live {
+                self.contacts.event_workers.insert(account);
                 std::thread::spawn(move || {
                     let result = activity::upcoming(&c, &request.key.account, &request.key.addrs, chrono::Utc::now(), || request.current());
-                    if !request.current() { return; }
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
+                        sh.contacts.event_workers.remove(&request.key.account);
                         if let Some(p) = sh.contacts.page.as_mut() { p.events_loaded(&request, result); }
                         cx.request_redraw_all();
                     });

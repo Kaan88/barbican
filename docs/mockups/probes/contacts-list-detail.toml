@@ -10,7 +10,11 @@ steps = [
     'shell ?? "reader_subject":"Q3 planning: draft agenda for Thursday"',
     "contacts open", "sleep 0.25",
     "click 942 704", "sleep 0.25", "cal state ?? e-q3|",
-    "contacts open", "sleep 0.25", "hover 1262 780",
+    "contacts open", "contacts select 2", "sleep 0.25",
+    "contacts select 0", "sleep 0.25",
+    "contacts activity ?? Mail page 1 | Q3 planning: draft agenda for Thursday",
+    "contacts activity ?? Upcoming events | Q3 planning",
+    "hover 1262 780",
 ]
 
 [[probe]]

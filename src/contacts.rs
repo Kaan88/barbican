@@ -270,6 +270,7 @@ pub struct Fetched {
     pub books: Vec<Value>,
     pub cards: Vec<Value>,
     pub states: Vec<(String, String, String)>,
+    pub read_accounts: Vec<String>,
     /// The server offers the directory (principals); hand to `contacts_x::set_has_principals` on
     /// the UI thread.
     pub has_principals: bool,
@@ -304,6 +305,7 @@ pub fn fetch(c: &Client) -> Option<Result<Fetched, String>> {
             match fetch_in(c, &account) {
                 Ok((books, cards, states)) => {
                     loaded = true;
+                    result.read_accounts.push(account.clone());
                     result.books.extend(books.into_iter().map(|v| namespace(v, &primary, &account)));
                     result.cards.extend(cards.into_iter().map(|v| namespace(v, &primary, &account)));
                     result.complete &= states.len() == 2;
