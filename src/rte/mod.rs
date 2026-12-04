@@ -83,33 +83,21 @@ pub fn ai_replace(text: &str, whole: bool) { with(|e| e.replace_text(text, whole
 /// Map a range in the composer's plain preview back into the rich document. Quote offsets
 /// are resolved by the composer, so only the prefix before the reply boundary is editable here.
 pub(crate) fn replace_projected(
-    doc: Doc, projected: &Doc, body: &str, range: std::ops::Range<usize>, text: &str,
-    keep_block_boundaries: bool,
+    doc: &Doc, projected: &Doc, body: &str, range: std::ops::Range<usize>, text: &str,
 ) -> Option<Doc> {
     let mut offset = 0;
     let mut start = None;
     let mut end = None;
-    for (index, part) in html::text_parts(projected) {
-        let part = quote::clean(&part);
+    for (index, raw_part) in html::text_parts(projected) {
+        let part = quote::clean(&raw_part);
         let block = &doc.blocks[index];
         let last = offset + part.len();
         let mapped = |point: usize| {
-            if !(offset..=last).contains(&point) || block.kind.is_atomic() || block.kind.is_cell() {
+            if !(offset..=last).contains(&point) || raw_part != part || block.kind.is_atomic() || block.kind.is_cell() {
                 return None;
             }
-            let raw = block.text();
-            let from = point - offset;
-            // A list marker, quote prefix or link target in the projection is not part
-            // of the body text, even at the outer boundary of a block.
-            let prefix = if (block.kind.is_list() || block.kind == Kind::Quote) && part != raw {
-                part.strip_suffix(&raw)?.len()
-            } else if part.starts_with(&raw) {
-                0
-            } else {
-                return None;
-            };
-            let byte = from.checked_sub(prefix)?;
-            raw.is_char_boundary(byte).then(|| Pos::new(index, byte))
+            let (byte, past_link) = html::projected_offset(projected, index, point - offset)?;
+            block.text().is_char_boundary(byte).then(|| (Pos::new(index, byte), past_link))
         };
         if body.get(offset..last) != Some(part.as_str()) { break; }
         start = start.or_else(|| mapped(range.start));
@@ -117,11 +105,12 @@ pub(crate) fn replace_projected(
         if start.is_some() && end.is_some() { break; }
         offset = last + 1;
     }
-    let (a, b) = (start?, end?);
-    if keep_block_boundaries && a.b != b.b { return None; }
-    if doc.blocks[a.b..=b.b].iter().any(|b| b.kind.is_atomic() || b.kind.is_cell()) { return None; }
-    let mut editor = Editor::new(doc);
-    editor.replace_suggestion(a, b, text);
+    let ((a, past_link), (b, _)) = (start?, end?);
+    let touched = &doc.blocks[a.b..=b.b];
+    if touched.iter().any(|b| b.kind.is_atomic() || b.kind.is_cell())
+        || (a.b != b.b && touched.iter().any(model::Block::has_body_formatting)) { return None; }
+    let mut editor = Editor::new(doc.clone());
+    editor.replace_suggestion(a, b, text, past_link);
     Some(editor.doc)
 }
 

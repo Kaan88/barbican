@@ -348,8 +348,8 @@ fn inline_style(m: &mut Marks, attrs: &[(String, String)]) {
     if let Some(s) = style_prop(attrs, "font-size").and_then(|s| css_size_px(&s)) { m.size = (s != 14).then_some(s); }
 }
 
-/// Editable hyperlinks use only schemes the mail client can send as ordinary links.
-pub(crate) fn safe_link(value: &str) -> bool {
+/// The composer link dialog only creates HTTP, HTTPS and mailto links.
+fn safe_edit_link(value: &str) -> bool {
     if value.is_empty() || value.len() > 2048 || value.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
         return false;
     }
@@ -362,15 +362,28 @@ pub(crate) fn safe_link(value: &str) -> bool {
     }
 }
 
+/// Existing HTML links can use relative addresses or schemes the link dialog cannot create.
+pub(crate) fn safe_html_link(value: &str) -> bool {
+    let scheme: String = value.chars().filter(|c| !c.is_whitespace() && !c.is_control())
+        .take_while(|c| !matches!(c, '/' | '?' | '#')).collect();
+    !value.trim().is_empty() && !scheme.split_once(':').is_some_and(|(name, _)| {
+        ["javascript", "data", "file", "vbscript"].iter().any(|bad| name.eq_ignore_ascii_case(bad))
+    })
+}
+
 pub(crate) fn link_url(value: &str) -> Option<String> {
     let value = value.trim();
-    let scheme = value.split_once(':').is_some_and(|(prefix, _)| {
+    let scheme = value.split_once(':').is_some_and(|(prefix, rest)| {
+        let port = rest.split(['/', '?', '#']).next().unwrap_or_default();
         prefix.starts_with(|c: char| c.is_ascii_alphabetic())
             && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
     });
-    if scheme { return safe_link(value).then(|| value.to_owned()); }
-    let url = if value.starts_with("//") { format!("https:{value}") } else { format!("https://{value}") };
-    safe_link(&url).then_some(url)
+    if scheme { return safe_edit_link(value).then(|| value.to_owned()); }
+    let url = if value.starts_with("//") { format!("https:{value}") }
+        else if value.contains('@') && !value.contains(['/', ':', '?', '#']) { format!("mailto:{value}") }
+        else { format!("https://{value}") };
+    safe_edit_link(&url).then_some(url)
 }
 
 fn image_from(attrs: &[(String, String)]) -> Option<ImageData> {
@@ -499,7 +512,7 @@ pub fn import(html: &str) -> Vec<Block> {
                     "a" => {
                         let href = attr(&attrs, "href").map(String::from);
                         b.push_marks(n, |m| {
-                            m.link = href.filter(|href| safe_link(href));
+                            m.link = href.filter(|href| safe_html_link(href));
                             // The exporter's default link paint is separate from explicit marks.
                             if attr(&attrs, "style") != Some("color:#2563eb;text-decoration:underline") {
                                 inline_style(m, &attrs);
@@ -648,7 +661,7 @@ pub fn runs_html(runs: &[Run], in_code: bool) -> String {
         if let Some(c) = &m.highlight { style.push_str(&format!("background-color:{c};")); }
         if let Some(s) = m.size { style.push_str(&format!("font-size:{s}px;")); }
         if !style.is_empty() { t = format!("<span style=\"{style}\">{t}</span>"); }
-        if let Some(l) = m.link.as_deref().filter(|link| safe_link(link)) {
+        if let Some(l) = m.link.as_deref().filter(|link| safe_html_link(link)) {
             let c = m.color.as_deref().unwrap_or(LINK_COLOR);
             t = format!("<a href=\"{}\" style=\"color:{c};text-decoration:underline\">{t}</a>", esc_attr(l));
         }
@@ -832,46 +845,80 @@ pub(crate) fn restore_signature_lines(doc: &mut Doc, (start, end): (usize, usize
     }
 }
 
+fn visit_run_text(mut runs: &[Run], mut write: impl FnMut(&str, bool)) {
+    while let Some((first, rest)) = runs.split_first() {
+        if let Some(link) = first.marks.link.as_ref().filter(|link| safe_html_link(link)) {
+            let count = 1 + rest.iter().take_while(|r| r.marks.link.as_ref() == Some(link)).count();
+            for run in &runs[..count] { write(&run.text, false); }
+            let visible = runs[..count].iter().map(|r| r.text.as_str()).collect::<String>();
+            if link.trim_start_matches("mailto:") != visible.trim() && !visible.contains(link.as_str()) {
+                write(&format!(" <{link}>"), true);
+            }
+            runs = &runs[count..];
+        } else {
+            write(&first.text, false);
+            runs = rest;
+        }
+    }
+}
+
+/// Share the projection with the offset mapper so link suffixes and padding after soft
+/// returns are counted as display text, never as bytes in the editor.
+fn block_text(doc: &Doc, index: usize, point: Option<usize>) -> (String, Option<(usize, bool)>) {
+    let block = &doc.blocks[index];
+    let (first, continuation) = match block.kind {
+        Kind::Quote => ("> ".to_owned(), "> ".to_owned()),
+        Kind::Bullet | Kind::Ordered => {
+            let pad = "   ".repeat(block.indent as usize);
+            let marker = if block.kind == Kind::Ordered { format!("{}. ", doc.ordinal(index)) } else { "- ".into() };
+            (format!("{pad}{marker}"), format!("{pad}  "))
+        }
+        _ => (String::new(), String::new()),
+    };
+    let mut text = first;
+    let mut raw = 0;
+    let mut mapped = None;
+    visit_run_text(&block.runs, |run, link_suffix| {
+        for line in run.split_inclusive('\n') {
+            let (start, end) = (text.len(), text.len() + line.len());
+            if let Some(at) = point.filter(|p| (start..=end).contains(p)) {
+                if link_suffix && at > start {
+                    mapped = Some((raw, true));
+                } else if !link_suffix && mapped.is_none() && line.is_char_boundary(at - start) {
+                    mapped = Some((raw + at - start, false));
+                }
+            }
+            if !link_suffix { raw += line.len(); }
+            text.push_str(line);
+            if line.ends_with('\n') { text.push_str(&continuation); }
+        }
+    });
+    if mapped.is_none() && point == Some(text.len()) { mapped = Some((raw, false)); }
+    (text, mapped)
+}
+
+pub(crate) fn projected_offset(doc: &Doc, index: usize, point: usize) -> Option<(usize, bool)> {
+    block_text(doc, index, Some(point)).1
+}
+
 /// Text projected by each editable block or atomic group, indexed into the source document.
 pub(crate) fn text_parts(doc: &Doc) -> Vec<(usize, String)> {
     let bl = &doc.blocks;
     let mut out = vec![];
-    let runs_text = |runs: &[Run]| -> String {
-        let mut result = String::new();
-        let mut remaining = runs;
-        while let Some((first, rest)) = remaining.split_first() {
-            let Some(link) = first.marks.link.as_ref().filter(|link| safe_link(link)) else {
-                result.push_str(&first.text);
-                remaining = rest;
-                continue;
-            };
-            let count = 1 + rest.iter().take_while(|r| r.marks.link.as_ref() == Some(link)).count();
-            let start = result.len();
-            for run in &remaining[..count] { result.push_str(&run.text); }
-            let visible = &result[start..];
-            if link.trim_start_matches("mailto:") != visible.trim() && !visible.contains(link.as_str()) {
-                result.push_str(&format!(" <{link}>"));
-            }
-            remaining = &remaining[count..];
-        }
-        result
-    };
     let mut i = 0;
     while i < bl.len() {
         let b = &bl[i];
         let part = match &b.kind {
-            Kind::Para | Kind::Code | Kind::Heading(_) => runs_text(&b.runs),
-            Kind::Quote => runs_text(&b.runs).split('\n').map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"),
-            Kind::Bullet | Kind::Ordered => {
-                let pad = "   ".repeat(b.indent as usize);
-                let marker = if b.kind == Kind::Ordered { format!("{}. ", doc.ordinal(i)) } else { "- ".into() };
-                let t = runs_text(&b.runs).replace('\n', &format!("\n{pad}  "));
-                format!("{pad}{marker}{t}")
-            }
+            Kind::Para | Kind::Code | Kind::Heading(_) | Kind::Quote | Kind::Bullet | Kind::Ordered =>
+                block_text(doc, i, None).0,
             Kind::Cell { .. } => {
                 let r = doc.table_range(i).unwrap_or(i..i + 1);
                 let table = doc.table_grid(&r).into_iter().map(|row| {
-                    row.iter().map(|c| runs_text(&c.runs).replace('\n', " ")).collect::<Vec<_>>().join(" | ")
+                    row.iter().map(|c| {
+                        let mut text = String::new();
+                        visit_run_text(&c.runs, |s, _| text.push_str(s));
+                        text.replace('\n', " ")
+                    }).collect::<Vec<_>>().join(" | ")
                 }).collect::<Vec<_>>().join("\n");
                 out.push((i, table));
                 i = r.end;
@@ -968,20 +1015,29 @@ mod tests {
     }
 
     #[test]
-    fn import_and_export_keep_only_web_and_mail_links() {
-        for href in ["javascript:alert(1)", "data:text/plain,hello", "file:///unsafe", "tel:+15550100", "#hidden"] {
+    fn html_and_draft_round_trip_existing_links_without_dangerous_schemes() {
+        for href in ["javascript:alert(1)", "JavA\tScript:alert(1)", "data:text/plain,hello", "file:///unsafe", "vbscript:bad"] {
             let html = format!("<p><a href=\"{href}\">Text</a></p>");
             assert!(import(&html)[0].runs[0].marks.link.is_none(), "{href}");
+            assert!(!clean_draft_html(&html).contains("href="), "{href}");
             let mut block = Block::para("Text");
             block.runs[0].marks.link = Some(href.into());
             let doc = Doc { blocks: vec![block] };
             assert!(!export(&doc).contains("href="), "{href}");
             assert_eq!(to_text(&doc), "Text");
         }
-        for href in ["http://example.test", "https://example.test/a", "mailto:demo@example.test"] {
+        for href in ["http://example.test", "https://example.test/a?x=1&amp;y=2", "mailto:demo@example.test",
+            "tel:+15550100", "./contact", "#anchor", "cid:contact-card"] {
             let html = format!("<a href=\"{href}\">Text</a>");
-            assert_eq!(import(&html)[0].runs[0].marks.link.as_deref(), Some(href));
+            let blocks = import(&html);
+            assert_eq!(blocks[0].runs[0].marks.link.as_deref(), Some(decode_entities(href).as_str()));
+            let exported = export(&Doc { blocks: blocks.clone() });
+            assert!(exported.contains(&format!("href=\"{href}\"")), "{exported}");
+            assert_eq!(import(&clean_draft_html(&exported)), blocks);
         }
+        let nested = clean_draft_html(r#"<a href="java&amp;#115;cript:bad">Text</a>"#);
+        assert!(!nested.contains("href"));
+        assert!(!clean_draft_html(r#"<a href="java&#115;cript:bad">Text</a>"#).contains("href"));
     }
 
     #[test]
@@ -1320,7 +1376,7 @@ fn fwd_close() -> String { format!("<!--/bb-fwd:{}-->", mark_token()) }
 
 /// A saved draft's HTML cleaned (as [`clean_quoted_html`]) with this installation's marks kept.
 pub fn clean_draft_html(h: &str) -> String {
-    super::sanitize::quoted_with(h, &[open_mark(), fwd_open(), fwd_close()]).trim().to_string()
+    super::sanitize::draft(h, &[open_mark(), fwd_open(), fwd_close()]).trim().to_string()
 }
 
 /// `h` without the marks only a draft carries (a sent message has no use for them): every

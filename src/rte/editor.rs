@@ -871,16 +871,22 @@ impl Editor {
 
     /// Applies a reviewable plain-text suggestion without interpreting it as markup or typing
     /// shortcuts. Preserve the surrounding runs, the first block's style, and common marks.
-    pub(crate) fn replace_suggestion(&mut self, a: Pos, b: Pos, text: &str) {
+    pub(crate) fn replace_suggestion(&mut self, a: Pos, b: Pos, text: &str, past_link: bool) {
         self.select(a, b);
-        self.edit_text(self.sel, text, EditKind::Other);
+        self.replace_text_range(self.sel, text, EditKind::Other, past_link);
     }
 
     /// Apply plain input (typing, deletion, paste or an IME commit) as one document edit.
     /// The history records the real selection, including when a deletion supplies a larger range.
     pub(crate) fn edit_text(&mut self, range: Sel, text: &str, kind: EditKind) {
+        self.replace_text_range(range, text, kind, false);
+        self.normalize_indent();
+    }
+
+    fn replace_text_range(&mut self, range: Sel, text: &str, kind: EditKind, past_link: bool) {
         let before = std::mem::replace(&mut self.sel, range);
-        let marks = self.current_marks();
+        let mut marks = self.current_marks();
+        if past_link { marks.link = None; }
         self.sel = before;
         self.checkpoint(kind);
         self.sel = range;
@@ -900,7 +906,6 @@ impl Editor {
         self.sel = Sel::caret(at);
         self.stored = if self.doc.blocks[at.b].is_empty() { Some(marks) } else { None };
         self.goal_x = None;
-        self.normalize_indent();
     }
 
     pub fn toggle_quoted(&mut self, b: usize) {
@@ -959,6 +964,16 @@ mod tests {
         e.set_caret(Pos::new(0, 0));
         assert!(e.undo(), "moving the caret does not discard an actual edit");
         assert_eq!(e.doc.blocks[0].text(), "Word");
+    }
+
+    #[test]
+    fn projected_plain_edit_does_not_normalize_unrelated_lists() {
+        let mut bullet = Block::with_text(Kind::Bullet, "Nested import", Marks::default());
+        bullet.indent = 3;
+        let mut editor = Editor::new(Doc { blocks: vec![Block::para("Before"), bullet.clone()] });
+        editor.replace_suggestion(Pos::new(0, 0), Pos::new(0, 0), "Edit ", false);
+        assert_eq!(editor.doc.blocks[0].text(), "Edit Before");
+        assert_eq!(editor.doc.blocks[1], bullet);
     }
 
     #[test]

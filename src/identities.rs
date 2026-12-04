@@ -620,6 +620,16 @@ mod tests {
     }
 
     #[test]
+    fn a_formatted_signature_keeps_existing_phone_relative_and_cid_links() {
+        for href in ["tel:+15550100", "contact/card", "cid:card@example.test"] {
+            let html = format!(r#"<p><a href="{href}">Contact</a></p>"#);
+            let cleaned = clean_signature_html(&html);
+            assert!(cleaned.contains(&format!(r#"href="{href}""#)), "{cleaned}");
+            assert_eq!(clean_signature_html(&cleaned), cleaned);
+        }
+    }
+
+    #[test]
     fn editing_the_name_leaves_the_signatures_as_they_are() {
         // a formatted signature the editor model cannot hold (a picture in a table) and a
         // hand-written text version: a name change sends neither

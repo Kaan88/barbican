@@ -117,12 +117,7 @@ fn has_draft_formatting(doc: &crate::rte::model::Doc) -> bool {
 }
 
 fn has_body_formatting(doc: &crate::rte::model::Doc) -> bool {
-    use crate::rte::model::{Kind, Marks};
-    doc.blocks.iter().any(|b| {
-        !matches!(b.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
-            || b.align != Default::default()
-            || b.runs.iter().any(|r| r.marks != Marks::default())
-    })
+    doc.blocks.iter().any(crate::rte::model::Block::has_body_formatting)
 }
 
 fn opt_in_body(doc: &crate::rte::model::Doc, enabled: bool) -> Option<Box<RichBody>> {
@@ -988,7 +983,7 @@ impl Composer {
                 return;
             }
         }
-        let mut signature = None;
+        let mut unmapped = None;
         if let Some(old) = self.rich_body_text.take() {
             let body = self.body.text();
             if body == old {
@@ -999,8 +994,7 @@ impl Composer {
             let (start, end, after) = crate::rte::quote::edit_region(&old, body);
             let before = crate::rte::doc();
             let projected = self.writing_projection(&before, &old);
-            let formatted = has_body_formatting(&before);
-            if let Some(doc) = crate::rte::replace_projected(before, &projected, &old, start..end, &body[start..after], formatted) {
+            if let Some(doc) = crate::rte::replace_projected(&before, &projected, &old, start..end, &body[start..after]) {
                 let (visible, quote) = crate::rte::quote::QuoteView::lift(&self.writing_projection(&doc, body));
                 if visible.trim_end_matches('\n') == body.trim_end_matches('\n') {
                     self.quote = quote;
@@ -1011,21 +1005,7 @@ impl Composer {
                     return;
                 }
             }
-            if formatted {
-                // This projection includes list markers and link targets which are not body text.
-                let (_, quote) = crate::rte::quote::QuoteView::lift(&projected);
-                self.quote = quote;
-                self.set_textarea_body(&old);
-                self.body.set_caret(start);
-                self.rich_body_text = Some(old);
-                self.track_quote();
-                self.body_dirty = false;
-                self.note = "This edit could not keep the draft’s formatting. The original text was kept.".into();
-                self.note_error = true;
-                return;
-            }
-            signature = crate::rte::quote::signature_bytes(&projected, &old)
-                .map(|span| crate::rte::quote::shift_signature(span, (start, end, after)));
+            unmapped = Some((before, projected, old, (start, end, after)));
         }
         if self.quote.as_ref().is_some_and(|q| !q.alive(self.body.text())) { self.quote = None; }
         let mut doc = match &self.quote {
@@ -1034,10 +1014,18 @@ impl Composer {
         };
         self.images_dirty.set(true);
         self.restore_inline_blocks(&mut doc);
-        if let Some(span) = signature.filter(|span| !span.is_empty()) {
-            let projected = self.writing_projection(&doc, self.body.text());
-            crate::rte::quote::mark_signature_bytes(&mut doc, &projected, self.body.text(), span);
-            self.rich_body_text = Some(self.body.text().into());
+        if let Some((before, old_projection, old, edit)) = unmapped {
+            let body = self.body.text();
+            let projected = self.writing_projection(&doc, body);
+            if let Some(span) = crate::rte::quote::signature_bytes(&old_projection, &old) {
+                let span = crate::rte::quote::shift_signature(span, edit);
+                if !span.is_empty() { crate::rte::quote::mark_signature_bytes(&mut doc, &projected, body, span); }
+            }
+            if crate::rte::quote::restore_unchanged_formatting(&mut doc, &projected, body, &before, &old_projection, &old, edit) {
+                self.note = "Your text was kept. Formatting was removed from the edited part of the draft.".into();
+                self.note_error = true;
+            }
+            self.rich_body_text = has_draft_formatting(&doc).then(|| body.into());
         }
         crate::rte::set_doc(doc);
         if let Some(q) = self.quote.as_mut() { q.track(self.body.text()); }
@@ -1216,8 +1204,7 @@ impl Composer {
         if target.range.is_empty() && !target.original.is_empty() && !target.original.starts_with('\n') {
             text.push_str("\n\n");
         }
-        let Some(doc) = crate::rte::replace_projected(before.clone(), &projected, &target.original, target.range.clone(), &text,
-            has_body_formatting(&before)) else { return false };
+        let Some(doc) = crate::rte::replace_projected(&before, &projected, &target.original, target.range.clone(), &text) else { return false };
         let (new, quote) = QuoteView::lift(&self.writing_projection(&doc, &target.original));
         if new == target.original { return true; }
         let prefix = &target.original[..target.range.start];
@@ -2696,46 +2683,122 @@ mod tests {
     }
 
     #[test]
-    fn plain_fallback_keeps_formats_and_refuses_to_store_synthetic_marks() {
+    fn plain_fallback_keeps_edits_and_limits_formatting_loss() {
+        use crate::rte::{html, model::Doc};
+        use mdshared_ui::textarea::MenuAction;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        let original = Doc { blocks: html::import(r#"<h2>Özet</h2><ol><li>Bir</li><li>İki</li></ol><p><a href="https://example.test/plan">Plan</a></p>"#) };
+        for (source, replaced, unaffected) in [("1. ", "Item ", 0), ("<https://example.test/plan>", " (edited)", 0), ("Özet\n1. B", "Joined b", 3)] {
+            compose::reset();
+            crate::rte::set_doc(original.clone());
+            let mut c = Composer::new_with_editor("Draft", "", &compose::Opening::default(), false);
+            let projection = c.body.text().to_string();
+            let start = projection.find(source).unwrap();
+            assert!(c.body.replace_range(start..start + source.len(), replaced));
+            let edited = c.body.text().to_string();
+            c.body_dirty = true;
+            c.sync_body();
+            assert_eq!(c.body.text(), edited);
+            assert_eq!(compose::outgoing(&c.form()).text, edited);
+            assert!(crate::rte::doc().blocks.contains(&original.blocks[unaffected]));
+            assert!(c.note.contains("Formatting was removed"));
+            assert!(!c.body_dirty);
+            assert!(c.body_menu_action(MenuAction::Undo));
+            assert_eq!(c.body.text(), projection);
+        }
+    }
+
+    #[test]
+    fn plain_default_keeps_multiline_edits_and_undo_with_an_html_signature() {
+        use crate::rte::model::Doc;
+        use mdshared_ui::textarea::MenuAction;
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("signatureSeparatorEnabled", json!(false));
+        for (range, edit, expected) in [
+            (5..6, "", "FirstSecond"),
+            (3..9, "", "Firond"),
+            (3..9, " NEW\nTEXT ", "Fir NEW\nTEXT ond"),
+        ] {
+            compose::reset();
+            crate::rte::set_doc(Doc::from_text("First\nSecond\n\n"));
+            let (sender, _) = compose::set_identities("robin@example.test", "", &[json!({
+                "email": "robin@example.test",
+                "htmlSignature": r#"<p><b>Robin</b> <a href="https://example.test/contact">Contact</a></p>"#
+            })], &compose::ReplyFrom::default());
+            assert!(compose::apply_signature(sender as i32));
+            let original_sig = crate::rte::doc().blocks.into_iter().find(|b| b.signature).unwrap();
+            let mut c = Composer::new_with_editor("New", "", &compose::Opening::default(), false);
+            let original = c.body.text().to_string();
+            assert!(!c.rich_body_active());
+            assert!(c.body.replace_range(range, edit));
+            c.body_dirty = true;
+            // Send calls sync directly even when no autosave tick has run.
+            c.sync_body();
+            assert!(c.body.text().starts_with(expected));
+            assert_eq!(compose::outgoing(&c.form()).text, c.body.text());
+            assert!(crate::rte::doc().blocks.contains(&original_sig));
+            assert!(c.note.is_empty());
+            assert!(c.body_menu_action(MenuAction::Undo));
+            c.body_dirty = true;
+            c.sync_body();
+            assert_eq!(c.body.text(), original);
+            assert!(crate::rte::doc().blocks.contains(&original_sig));
+        }
+    }
+
+    #[test]
+    fn signature_only_formatting_keeps_send_autosave_and_reopen_plain() {
         use crate::rte::{html, model::Doc};
         use serde_json::json;
         let _prefs = crate::settings::CacheScope::new();
-        crate::settings::set_pref("plainTextMode", json!(false));
-        let doc = Doc { blocks: html::import("<h2>Özet</h2><ol><li>Bir</li></ol><p><a href=\"https://example.test/plan\">Plan</a></p>") };
-        let draft = json!({"id": "local-draft", "htmlBody": [{"partId": "h", "type": "text/html"}],
-            "bodyValues": {"h": {"value": html::export(&doc)}}});
-        let (opening, _) = compose::start_draft(&draft);
-        let mut c = Composer::new_with_editor("Draft", "", &opening, false);
-        assert!(!c.rich_body_active());
-        assert!(c.body.replace_range(0.."Özet".len(), "Summary"));
-        c.body_dirty = true;
-        c.sync_body();
-        let clean = crate::rte::doc();
-        assert_eq!(clean.blocks[0].text(), "Summary");
-        assert_eq!(clean.blocks[0].kind, doc.blocks[0].kind);
-        assert_eq!(clean.blocks[1..], doc.blocks[1..]);
-        let projection = c.body.text().to_string();
-        for synthetic in ["1. ", "<https://example.test/plan>"] {
-            let start = projection.find(synthetic).unwrap();
-            assert!(c.body.replace_range(start..start + synthetic.len(), "edited marker"));
+        for plain_pref in [false, true] {
+            crate::settings::set_pref("plainTextMode", json!(plain_pref));
+            compose::reset();
+            let mut doc = Doc { blocks: html::import(r#"<p>Body</p><p><b>Robin</b> <a href="tel:+15550100">Phone</a></p>"#) };
+            doc.blocks[1].signature = true;
+            crate::rte::set_doc(doc);
+            let c = Composer::new_with_editor("New", "", &compose::Opening::default(), false);
+            let sent = compose::outgoing(&c.form());
+            let saved = compose::outgoing(&c.saved_form());
+            assert_eq!(sent.text, saved.text);
+            assert!(sent.html.is_none() && saved.html.is_none());
+            assert_eq!(saved.draft_signature, Some((1, 2)));
+            let draft = json!({
+                "id": "draft", "textBody": [{"partId": "t", "type": "text/plain"}],
+                "bodyValues": {"t": {"value": saved.text.clone()}},
+                (format!("header:{}:asText", crate::jmap::SIGNATURE_HEADER)): "1-2"
+            });
+            let (opening, _) = compose::start_draft(&draft);
+            let reopened = Composer::new_with_editor("Draft", "", &opening, false);
+            assert!(reopened.form().plain && reopened.saved_form().plain);
+            assert_eq!(compose::outgoing(&reopened.form()).text, saved.text);
+        }
+    }
+
+    #[test]
+    fn plain_fallback_maps_typing_after_link_targets_and_soft_returns() {
+        use crate::rte::{html, model::Doc};
+        compose::reset();
+        let original = Doc { blocks: html::import(r#"<p>First</p><p>Second</p><ul><li>Baş<br>ışık</li></ul><p><a href="https://example.test/plan">Plan</a></p>"#) };
+        crate::rte::set_doc(original.clone());
+        let mut c = Composer::new_with_editor("Draft", "", &compose::Opening::default(), false);
+        for (after, text) in [("First", ""), ("ışık", " ek"), ("<https://example.test/plan>", " extra")] {
+            let end = c.body.text().find(after).unwrap() + after.len();
+            assert!(c.body.replace_range(end..end + usize::from(text.is_empty()), text));
             c.body_dirty = true;
             c.sync_body();
-            assert_eq!(crate::rte::doc(), clean);
-            assert_eq!(c.body.text(), projection);
-            assert!(c.note.contains("original text was kept"));
-            assert!(!c.body_dirty);
+            assert!(c.note.is_empty());
+            assert_eq!(crate::rte::to_text(), c.body.text());
         }
-        // Joining the heading to another formatted block would discard a block style.
-        let cross_block = projection.find("Summary").unwrap()..projection.find("Bir").unwrap() + 1;
-        assert!(c.body.replace_range(cross_block, "Joined"));
-        c.body_dirty = true;
-        c.sync_body();
-        assert_eq!(crate::rte::doc(), clean);
-        assert_eq!(c.body.text(), projection);
-        assert_eq!(compose::outgoing(&c.saved_form()).html, Some(html::export(&clean)));
-        crate::settings::set_pref("plainTextMode", json!(true));
-        assert!(c.form().plain);
-        assert_eq!(compose::outgoing(&c.saved_form()).html, Some(html::export(&clean)));
+        let doc = crate::rte::doc();
+        assert_eq!(doc.blocks[0].text(), "FirstSecond");
+        assert_eq!(doc.blocks[1].text(), "Baş\nışık ek");
+        assert_eq!(doc.blocks[1].kind, original.blocks[2].kind);
+        assert_eq!(doc.blocks[2].runs[0], original.blocks[3].runs[0]);
+        assert_eq!(doc.blocks[2].runs[1].text, " extra");
+        assert!(doc.blocks[2].runs[1].marks.link.is_none());
     }
 
     #[test]

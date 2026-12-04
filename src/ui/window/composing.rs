@@ -1114,13 +1114,12 @@ impl Shell {
 
     /// The rich body's shortcuts take priority over window chords such as Ctrl+K.
     pub(super) fn composer_format_key(&mut self, cx: &mut Cx<'_, Msg>, key: &KeyPress) -> bool {
-        if self.view != RailItem::Mail || self.focus.focused() != Some(Fid::Comp(CPart::Body))
-            || !self.composer.as_ref().is_some_and(|c| c.format_allowed() && !c.body_composing() && c.busy.is_none()) {
+        if self.view != RailItem::Mail || self.focus.focused() != Some(Fid::Comp(CPart::Body)) {
             return false;
         }
-        let in_list = self.composer.as_ref().is_some_and(|c| c.ghost_shown().is_none() &&
-            c.format_editor().is_some_and(|e| e.focus_block().kind.is_list()));
-        let Some(command) = Format::shortcut(key, in_list) else { return false; };
+        let Some(c) = self.composer.as_ref().filter(|c| !c.body_composing() && c.busy.is_none()) else { return false; };
+        let Some(editor) = c.format_editor() else { return false; };
+        let Some(command) = Format::enabled_shortcut(key, editor, c.ghost_shown().is_none()) else { return false; };
         if !key.repeat { self.composer_act(cx, CPart::Format(command)); }
         true
     }

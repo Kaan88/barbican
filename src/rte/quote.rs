@@ -195,6 +195,54 @@ fn visible_blocks(doc: &Doc, text: &str) -> Vec<(usize, std::ops::Range<usize>)>
     out
 }
 
+/// A plain edit can change generated text or join formatted blocks. Keep the original
+/// blocks that still occupy complete paragraphs outside that edit.
+pub(crate) fn restore_unchanged_formatting(
+    doc: &mut Doc, projected: &Doc, body: &str, before: &Doc, old_projection: &Doc, old: &str,
+    (start, end, after): (usize, usize, usize),
+) -> bool {
+    let current = visible_blocks(projected, body);
+    let mut restore = Vec::new();
+    let mut lost_formatting = false;
+    for (index, span) in visible_blocks(old_projection, old) {
+        let block = &before.blocks[index];
+        if !block.signature && !block.has_body_formatting() { continue; }
+        let shifted = if span.end <= start { Some(span.clone()) }
+            else if span.start >= end { Some(span.start + after - end..span.end + after - end) }
+            else { None };
+        let range = shifted.and_then(|wanted| {
+            let first = current.partition_point(|(_, part)| part.start < wanted.start);
+            let last = first + current[first..].partition_point(|(_, part)| part.end < wanted.end);
+            let (a, first_span) = current.get(first)?;
+            let (b, last_span) = current.get(last)?;
+            if first_span.start != wanted.start || last_span.end != wanted.end
+                || body.get(wanted) != old.get(span) { return None; }
+            let after_last = doc.table_range(*b).map_or(b + 1, |r| r.end);
+            Some(*a..after_last)
+        });
+        if let Some(range) = range {
+            let end = before.table_range(index).map_or(index + 1, |r| r.end);
+            restore.push((range, index..end));
+        } else {
+            lost_formatting |= block.has_body_formatting();
+        }
+    }
+    let mut shift = 0;
+    for (range, original) in restore {
+        let first = range.start.saturating_add_signed(shift);
+        let last = range.end.saturating_add_signed(shift);
+        let old_len = doc.blocks.len();
+        let items = before.blocks[original.clone()].iter().cloned();
+        let plain = doc.blocks.splice(first..last, items).collect::<Vec<_>>();
+        if doc.blocks[first].kind == Kind::Ordered && doc.ordinal(first) != before.ordinal(original.start) {
+            lost_formatting |= doc.blocks[first].has_body_formatting();
+            doc.blocks.splice(first..first + original.len(), plain);
+        }
+        shift += doc.blocks.len() as isize - old_len as isize;
+    }
+    lost_formatting
+}
+
 pub(crate) fn signature_bytes(doc: &Doc, text: &str) -> Option<std::ops::Range<usize>> {
     if !doc.blocks.iter().any(|block| block.signature) { return None; }
     let mut blocks = visible_blocks(doc, text).into_iter().filter(|(i, _)| doc.blocks[*i].signature);

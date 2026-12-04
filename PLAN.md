@@ -2930,8 +2930,9 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 ### Formatting review follow-up
 
 - Backspace at the start of a heading, quote, or list item removes one level of formatting. Tab and Shift+Tab adjust list nesting. Ctrl+Shift+F1 through F3 apply the three heading levels, F4 clears formatting, and F5 restores body style with the same modifiers.
-- With `MDMAIL_RICH_COMPOSE=1`, Drafts and crash recovery reopen formatted bodies the rich surface supports. Saved drafts retain HTML even when sending in plain text is preferred. The plain surface keeps the original formatted document when an edit touches generated markers or crosses block boundaries.
-- List normalization preserves nesting through Enter and text edits. Indent carries descendants, headings retain their three sizes and empty line, and table cells keep heading text in the cell. Clear Formatting retains links, moving the caret drops unapplied mark history, and the link dialog uses field timers. The editable HTML path accepts HTTP, HTTPS, and mailto links.
+- With `MDMAIL_RICH_COMPOSE=1`, Drafts and crash recovery reopen formatted bodies the rich surface supports. Saved drafts with authored formatting retain HTML even when sending in plain text is preferred.
+- List normalization preserves nesting through Enter and rich text edits. Indent carries descendants, headings retain their three sizes and empty line, and table cells keep heading text in the cell. Clear Formatting retains links, moving the caret drops unapplied mark history, and the link dialog uses field timers.
+- In the plain composer, HTML signatures leave ordinary body edits and the send/save format unchanged. The editor maps positions after displayed link targets and through soft returns. If an edit cannot keep its formatting, it retains the typed text and Undo, preserves unaffected blocks where possible, and shows a note. Disabled list shortcuts leave Tab available for focus navigation. Existing safe signature and draft links survive import and export. The link editor creates HTTP, HTTPS and mailto links, and accepts bare hosts with ports and email addresses.
 
 ## v35-rich1
 

@@ -128,6 +128,11 @@ impl Format {
         }
     }
 
+    pub fn enabled_shortcut(key: &KeyPress, editor: &Editor, list_shortcuts: bool) -> Option<Self> {
+        Self::shortcut(key, list_shortcuts && editor.focus_block().kind.is_list())
+            .filter(|command| command.enabled(editor))
+    }
+
     fn active(self, editor: &Editor, marks: &Marks) -> bool {
         match self {
             Self::Mark(m) => m.get(marks),
@@ -497,7 +502,10 @@ mod tests {
             assert_eq!(link_url(bad), None, "{bad}");
         }
         assert_eq!(link_url(" mailto:contact@example.test "), Some("mailto:contact@example.test".into()));
-        assert_eq!(link_url("contact@example.test"), None);
+        assert_eq!(link_url("contact@example.test"), Some("mailto:contact@example.test".into()));
+        assert_eq!(link_url("example.test:8443"), Some("https://example.test:8443".into()));
+        assert_eq!(link_url("localhost:8040/path"), Some("https://localhost:8040/path".into()));
+        assert_eq!(link_url("example.test:70000"), None);
         assert_eq!(link_url("//example.test"), Some("https://example.test".into()));
         assert_eq!(link_url("example.test/path?next=https://other.test"), Some("https://example.test/path?next=https://other.test".into()));
         assert_eq!(link_url("tel:+15550100"), None);
@@ -530,6 +538,20 @@ mod tests {
         for ch in ['[', ']', '\\', '²', 'ı'] {
             assert_eq!(Format::shortcut(&key(KeyName::Char(ch), true, false, true), false), None);
         }
+    }
+
+    #[test]
+    fn disabled_list_shortcuts_leave_tab_available_for_focus_navigation() {
+        let mut editor = Editor::new(Doc { blocks: crate::rte::html::import("<ul><li>First</li><li>Second</li></ul>") });
+        let tab = KeyPress { name: Some(KeyName::Tab), mods: Mods::default(), text: None, repeat: false };
+        assert_eq!(Format::enabled_shortcut(&tab, &editor, true), None);
+        editor.set_caret(editor.doc.end());
+        assert_eq!(Format::enabled_shortcut(&tab, &editor, true), Some(Format::Indent));
+        assert_eq!(Format::enabled_shortcut(&tab, &editor, false), None);
+        let shift_tab = KeyPress { mods: Mods { shift: true, ..Mods::default() }, ..tab };
+        assert_eq!(Format::enabled_shortcut(&shift_tab, &editor, true), Some(Format::Outdent));
+        editor.set_block(Kind::Para);
+        assert_eq!(Format::enabled_shortcut(&shift_tab, &editor, true), None);
     }
 
     #[test]

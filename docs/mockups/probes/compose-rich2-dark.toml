@@ -19,6 +19,8 @@ steps = [
   "key Ctrl+K", "sleep 0.2", "click 494 495", 'composer state ?? "link":null',
   "key Ctrl+Z", "composer outgoing ?? https://example.test/revised",
   "key Ctrl+Shift+U", "composer outgoing ?? <ul",
+  "key Tab", 'composer state ?? "focus":"Some(Comp(Send))"',
+  "key Shift+Tab", 'composer state ?? "focus":"Some(Comp(Body))"',
   "key End", "key Enter", "type Details",
   "key Tab", "composer outgoing ?? <ul",
   "key Shift+Tab", "key Ctrl+Z", "key Ctrl+Y",
