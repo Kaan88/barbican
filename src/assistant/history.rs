@@ -74,11 +74,30 @@ pub struct ToolDef {
 }
 
 impl Entry {
+    pub(super) fn check_numeric(&self, redactor: &Redactor) -> Result<(), super::ProviderError> {
+        if !redactor.has_keys() { return Ok(()); }
+        let check_text = |text: &str| redactor.check_numeric(&Value::String(text.into()));
+        match self {
+            Self::User { text } => check_text(text)?,
+            Self::Assistant(turn) => {
+                check_text(&turn.text)?;
+                for call in &turn.tool_calls { redactor.check_numeric(&call.args)?; }
+                if let Raw::Anthropic { content } = &turn.raw {
+                    for block in content { redactor.check_numeric(block)?; }
+                }
+            }
+            Self::Tool { results } => {
+                for result in results { check_text(&result.content)?; }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn redact(&mut self, redactor: &Redactor) {
         match self {
-            Self::User { text } => *text = redactor.outgoing_text(text),
+            Self::User { text } => *text = redactor.scrub_text(text),
             Self::Assistant(turn) => {
-                turn.text = redactor.outgoing_text(&turn.text);
+                turn.text = redactor.scrub_text(&turn.text);
                 for call in &mut turn.tool_calls {
                     redact_tool_identity(redactor, &mut call.id, &mut call.name);
                     redactor.scrub(&mut call.args, &|_| false, true);
@@ -100,7 +119,7 @@ impl Entry {
             Self::Tool { results } => {
                 for result in results {
                     redact_tool_identity(redactor, &mut result.id, &mut result.name);
-                    result.content = redactor.outgoing_text(&result.content);
+                    result.content = redactor.scrub_text(&result.content);
                 }
             }
         }

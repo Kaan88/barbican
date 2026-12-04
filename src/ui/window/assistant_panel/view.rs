@@ -329,6 +329,31 @@ fn covers(outer: Rect, inner: Rect) -> bool {
         && outer.right() >= inner.right() - eps && outer.bottom() >= inner.bottom() - eps
 }
 
+fn card_on_screen(rect: Rect, scale: f32, origin: (i32, i32), size: (u32, u32),
+    monitors: impl IntoIterator<Item = (i32, i32, u32, u32)>) -> bool {
+    let scaled = |v: f32| f64::from(v) * f64::from(scale);
+    let (left, top, right, bottom) = (scaled(rect.x).floor(), scaled(rect.y).floor(),
+        scaled(rect.right()).ceil(), scaled(rect.bottom()).ceil());
+    if !(0.0 <= left && left < right && right <= f64::from(size.0)
+        && 0.0 <= top && top < bottom && bottom <= f64::from(size.1)) { return false; }
+    let (x, y) = (i64::from(origin.0), i64::from(origin.1));
+    let (left, top, right, bottom) = (left as i64 + x, top as i64 + y, right as i64 + x, bottom as i64 + y);
+    monitors.into_iter().any(|(x, y, w, h)| {
+        let (x, y) = (i64::from(x), i64::from(y));
+        left >= x && top >= y && right <= x + i64::from(w) && bottom <= y + i64::from(h)
+    })
+}
+
+fn window_card_on_screen(window: &winit::window::Window, rect: Rect, scale: f32) -> bool {
+    let Ok(origin) = window.inner_position() else { return false; };
+    let size = window.inner_size();
+    card_on_screen(rect, scale, (origin.x, origin.y), (size.width, size.height), window.available_monitors().map(|monitor| {
+        let origin = monitor.position();
+        let size = monitor.size();
+        (origin.x, origin.y, size.width, size.height)
+    }))
+}
+
 fn intersection(a: Rect, b: Rect) -> Rect {
     let (x, y) = (a.x.max(b.x), a.y.max(b.y));
     Rect::new(x, y, (a.right().min(b.right()) - x).max(0.0), (a.bottom().min(b.bottom()) - y).max(0.0))
@@ -780,9 +805,17 @@ impl Shell {
         let demo = self.demo_approval_automation();
         let samples = std::mem::take(&mut self.ai.view.card_samples);
         let verified = samples.into_iter().map(|(hit, rect, sample)| {
-            (hit, rect, sample.as_ref().map_or(demo, |sample| sample.verified(cx.window())))
+            let verified = window_card_on_screen(cx.window(), rect, cx.scale())
+                && sample.as_ref().map_or(demo, |sample| sample.verified(cx.window()));
+            (hit, rect, verified)
         });
         if self.ai.view.card_presented(visible, verified, InputTime::frame(Instant::now())) { self.ai_redraw(cx); }
+    }
+
+    pub(in crate::ui::window) fn ai_window_moved(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai.view.card_samples.clear();
+        self.ai.view.card_presented(false, [], InputTime::frame(Instant::now()));
+        if self.ai.open { self.ai_redraw(cx); }
     }
 
     pub(in crate::ui::window) fn ai_cancel_press(&mut self) { self.ai.view.pressed = None; }
@@ -936,6 +969,37 @@ impl Shell {
         } else if let Some(prompt) = item.prompt { self.ai_send_text(cx, item.label, prompt); }
     }
 
+    pub(in crate::ui::window) fn ai_reconcile_transfers(&mut self, cx: &mut Cx<'_, Msg>) {
+        let log = &mut self.ai.log;
+        let log_id = log.id.clone();
+        let mut checking = Vec::new();
+        for (&i, mail) in &log.undo_mail {
+            let Some(log::Entry { row: Row::MailTransfer { change, .. }, .. }) = log.rows.get(i) else { continue; };
+            if change.needs_reconcile() && log.reconciling.insert(i) { checking.push((i, mail.clone(), change.clone())); }
+        }
+        if checking.is_empty() { return; }
+        let proxy = cx.proxy();
+        std::thread::spawn(move || {
+            struct ReconcileHost;
+            impl Host for ReconcileHost {
+                fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { false }
+            }
+            for (i, mail, mut change) in checking {
+                let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(ReconcileHost), mail, Cancel::new());
+                let resolved = change.reconcile(&ctx).is_ok();
+                let log_id = log_id.clone();
+                proxy.send(Msg::Run(Box::new(move |sh, cx| {
+                    if !Arc::ptr_eq(&sh.ai.log.id, &log_id) { return; }
+                    sh.ai.log.reconciling.remove(&i);
+                    if resolved {
+                        sh.ai.log.reconcile_transfer(i, change);
+                        sh.ai_redraw(cx);
+                    }
+                })));
+            }
+        });
+    }
+
     fn ai_undo_mail(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let change = match self.ai.log.rows.get(i).map(|entry| &entry.row) {
             Some(Row::Step { result, undo_status: None, .. }) => result.mail_change.as_ref(),
@@ -969,6 +1033,7 @@ impl Shell {
 
     fn ai_click(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit) {
         if !self.ai_input_visible(cx) || !self.ai.view.action_ready(hit, self.ai.input, card_delay()) { return; }
+        if card_action(hit) && !self.ai.view.rect(hit).is_some_and(|rect| window_card_on_screen(cx.window(), rect, cx.scale())) { return; }
         match hit {
             Hit::Prompt => self.ai.view.focus = Some(Hit::Prompt),
             Hit::Transcript => {}
@@ -1488,6 +1553,29 @@ mod tests {
         assert!(view.pressed.is_none()); // holding through the grace period never arms a click
         view.press_hit(Some(confirm), 1, Some(InputTime::new(now + guard * 2, None)), guard);
         assert_eq!(view.pressed, Some(confirm));
+    }
+
+    #[test]
+    fn a_point_on_screen_cannot_arm_an_approval_that_extends_past_the_client_or_monitor() {
+        let now = Instant::now();
+        let panel = Rect::new(0.0, 0.0, 280.0, 500.0);
+        let button = Rect::new(70.0, 20.0, 20.0, 16.0);
+        let monitor = [(-100, 0, 100, 80), (10, 0, 100, 80)];
+        let fit = |client_width, offset| card_on_screen(button, 1.25, offset, (client_width, 120), monitor);
+        let approve = Hit::Approve(0);
+        let mut view = View { focus: Some(approve), ..View::default() };
+        view.add(approve, button, true);
+        // The left-side sample can still fit when the right edge clips or crosses a monitor gap.
+        for (client_width, origin) in [(105, (-125, 0)), (120, (-100, 0))] {
+            for _ in 0..2 {
+                assert_eq!(view.record_geometry(panel, panel, vec![], false).1, vec![(approve, button)]);
+                view.card_presented(true, [(approve, button, fit(client_width, origin))], InputTime::new(now, None));
+            }
+            assert!(!fit(client_width, origin));
+            assert_eq!(view.keyboard_action(&activation_key(KeyName::Enter),
+                Some(InputTime::new(now + Duration::from_secs(2), None)), Duration::from_millis(500)), None);
+        }
+        assert!(fit(120, (-125, 0)));
     }
 
     #[test]

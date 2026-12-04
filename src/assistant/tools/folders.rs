@@ -223,6 +223,7 @@ fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let messages = mail::approved_deletions(&a["_messages"])?;
     let trash = str_arg(a, "_trash");
     let mut undo = Vec::new();
+    let mut uncertain = Vec::new();
     let result = t.guarded(ctx, |before| {
         let id = str_arg(&a["_folder"], "id");
         let checked_tree = |boxes: &[Value]| -> Option<Vec<String>> {
@@ -247,7 +248,7 @@ fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             trash_reviewed(&t, chunk, &ids, trash, &|write| {
                 if write { check_paths()?; }
                 before(write)
-            }, &mut undo)?;
+            }, &mut undo, &mut uncertain)?;
         }
         before(false)?;
         let (boxes, mut state) = t.client.mailboxes_with_state()?;
@@ -275,17 +276,17 @@ fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         }
         Ok(Outcome::ok("Folder deleted. Reviewed messages were moved to Trash."))
     });
-    mail::MailChange::report(ctx, "Moved", "Trash", &undo);
+    mail::MailChange::report_folder_move(ctx, undo, uncertain);
     result
 }
 
 fn trash_reviewed(t: &Target, messages: &[(String, DeleteConfirmation)], folders: &[String], trash: &str,
-    before: &dyn Fn(bool) -> Result<(), String>, undo: &mut Vec<mail::MailUndo>) -> Result<(), String> {
+    before: &dyn Fn(bool) -> Result<(), String>, undo: &mut Vec<mail::MailUndo>, uncertain: &mut Vec<mail::MailUndo>) -> Result<(), String> {
     let ids = messages.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
     before(false)?;
     let (state, rows) = t.client.email_snapshot(&ids, &["id", "mailboxIds"])?;
     let mut update = serde_json::Map::new();
-    let mut pending = Vec::new();
+    let mut prepared = Vec::new();
     for (id, confirmation) in messages {
         let Some(row) = rows.iter().find(|row| row["id"] == *id) else { continue };
         if !confirmation.matches_membership(row) {
@@ -295,15 +296,24 @@ fn trash_reviewed(t: &Target, messages: &[(String, DeleteConfirmation)], folders
             .map(|folder| (folder.clone(), Value::Bool(true))).collect();
         keep.insert(trash.into(), Value::Bool(true));
         let keep = Value::Object(keep);
-        pending.push((id, mail::MailUndo::folder_move(t, id, keep.clone(), &row["mailboxIds"])));
+        prepared.push(mail::MailUndo::folder_move(t, id, keep.clone(), &row["mailboxIds"]));
         update.insert(id.clone(), json!({"mailboxIds": keep}));
     }
     if update.is_empty() { return Ok(()); }
     before(true)?;
-    let result = t.client.email_set_in_state(&state, json!({"update": update}))?
-        .ok_or("The mailbox changed after review. Review the folder and ask again.")?;
-    for (id, entry) in pending {
-        if result["updated"].get(id).is_some() && result["notUpdated"].get(id).is_none() { undo.push(entry); }
+    // Preserve the exact restore and expected memberships before handing the batch to the transport.
+    uncertain.extend(prepared);
+    let reply = t.client.email_set_in_state(&state, json!({"update": update}))
+        .map_err(|_| "The server did not confirm the Trash move. The folder was kept. Checking which messages moved.")?;
+    let Some(result) = reply else {
+        uncertain.clear();
+        return Err("The mailbox changed after review. Review the folder and ask again.".into());
+    };
+    for entry in std::mem::take(uncertain) {
+        let id = entry.id();
+        if result["notUpdated"].get(id).is_some() { continue; }
+        if result["updated"].get(id).is_some() { undo.push(entry); }
+        else { uncertain.push(entry); }
     }
     check_set(&result, &update.keys().cloned().collect::<Vec<_>>(), false)
 }

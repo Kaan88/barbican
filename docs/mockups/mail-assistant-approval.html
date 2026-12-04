@@ -100,6 +100,15 @@ if (scenario) {
   if (scenario.details) details.textContent = scenario.details;
   else details.remove();
 }
+if (location.search.includes("review-key-refused")) {
+  document.querySelector(".assistant-user").textContent = "Send the message with a key.";
+  document.querySelector(".assistant-answer").remove();
+  const card = document.querySelector(".assistant-card");
+  card.textContent = "This message contains one of your AI keys. Open it in the composer to send it yourself.";
+  card.style.background = "var(--page)";
+  document.querySelector(".assistant-submit").title = "Send";
+  document.querySelector(".assistant-submit").innerHTML = '<svg viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg>';
+}
 const theme = location.hash === "#dark" ? "dark" : "light";
 document.documentElement.dataset.theme = theme;
 document.querySelector("iframe").src = "mail-3pane.html?assistant=open#" + theme;

@@ -959,6 +959,7 @@ pub fn chat(
 ) -> Result<ChatOutcome, ProviderError> {
     let redactor = s.provider_redactor();
     s.validate_provider(p, &redactor)?;
+    for entry in history { entry.check_numeric(&redactor)?; }
     key_check(s, p.kind, &p.base_url).map_err(|e| super::http::display_error(e, &redactor))?;
     match p.kind {
         Kind::Anthropic => {

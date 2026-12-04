@@ -1164,7 +1164,7 @@ fn neutralise_tool_tags(text: &str) -> String {
 const TEXTISH: &str = r"(?i)^(text/|application/(json|xml|.*\+xml|.*\+json|x-sh|javascript|ics|pgp-keys)|message/)|calendar|vcard";
 const TEXT_NAMES: [&str; 12] = ["txt", "csv", "md", "json", "xml", "ics", "vcf", "eml", "htm", "html", "log", "ini"];
 
-fn is_textish(mime: &str, name: &str) -> bool {
+pub(super) fn is_textish(mime: &str, name: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     if RE.get_or_init(|| regex::Regex::new(TEXTISH).unwrap()).is_match(mime) {
         return true;
@@ -1399,6 +1399,7 @@ pub(super) fn mailbox_for_role(list: &[Value], role: &str) -> Result<Option<Stri
 pub struct MailChange {
     pub summary: String,
     undo: Vec<MailUndo>,
+    pending: Vec<MailUndo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1417,7 +1418,7 @@ impl MailChange {
     fn new(verb: &str, destinations: &[String], undo: Vec<MailUndo>) -> Self {
         let count = undo.len();
         let noun = if count == 1 { "message" } else { "messages" };
-        Self { summary: format!("{verb} {count} {noun} to {}", destinations.join(", ")), undo }
+        Self { summary: format!("{verb} {count} {noun} to {}", destinations.join(", ")), undo, pending: Vec::new() }
     }
 
     pub(super) fn report(ctx: &Ctx, verb: &str, destination: &str, acknowledged: &[MailUndo]) {
@@ -1426,16 +1427,56 @@ impl MailChange {
         }
     }
 
-    pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
+    pub(super) fn report_folder_move(ctx: &Ctx, undo: Vec<MailUndo>, pending: Vec<MailUndo>) {
+        if undo.is_empty() && pending.is_empty() { return; }
+        let mut change = Self::new("Moved", &["Trash".into()], undo);
+        change.pending = pending;
+        if change.needs_reconcile() && change.reconcile(ctx).is_err() {
+            change.summary = "Checking which messages moved to Trash".into();
+        }
+        ctx.host.mail_changed(change);
+    }
+
+    pub fn needs_reconcile(&self) -> bool { !self.pending.is_empty() }
+
+    /// One uncertain batch belongs to a single login and account. Reconnect only reads it.
+    pub fn reconcile(&mut self, ctx: &Ctx) -> Result<(), String> {
+        let Some(first) = self.pending.first() else { return Ok(()); };
+        let t = target_of(ctx.mail.as_ref(), &first.login, &first.account)?;
+        if first.generation != t.generation() { return Err(LOGGED_OUT.into()); }
+        let ids = self.pending.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>();
+        let rows = t.guarded(ctx, |before| {
+            let mut rows = Vec::new();
+            for chunk in ids.chunks(t.client.max_get()) {
+                before(false)?;
+                rows.extend(t.client.email_snapshot(chunk, &["id", "mailboxIds"])?.1);
+            }
+            Ok(rows)
+        })?;
+        let mut matched = Vec::new();
+        for entry in std::mem::take(&mut self.pending) {
+            if rows.iter().any(|row| row["id"] == entry.id && row["mailboxIds"] == entry.expected["mailboxIds"]) {
+                matched.push(entry);
+            }
+        }
+        self.undo.extend(matched);
+        let undo = std::mem::take(&mut self.undo);
+        *self = Self::new("Moved", &["Trash".into()], undo);
+        if self.undo.is_empty() { self.summary = "No reviewed messages moved to Trash".into(); }
+        Ok(())
+    }
+
+    pub fn can_undo(&self) -> bool { self.pending.is_empty() && !self.undo.is_empty() }
 
     pub(crate) fn demo() -> Self {
         Self { summary: "Moved 2 messages to Alex Morgan/Projects".into(), undo: vec![MailUndo {
             login: String::new(), account: String::new(), generation: 0, id: String::new(),
             expected: Value::Null, restore: Value::Null, restore_missing_folders: false,
-        }] }
+        }], pending: Vec::new() }
     }
 
     pub fn undo(&self, ctx: &Ctx) -> Result<(), String> {
+        if self.needs_reconcile() { return Err("Wait until the Trash move has been checked.".into()); }
         let mut failed = 0;
         for change in &self.undo {
             if change.undo(ctx).is_err() { failed += 1; }
@@ -1452,6 +1493,8 @@ fn original_value(row: &Value, field: &str) -> Value {
 }
 
 impl MailUndo {
+    pub(super) fn id(&self) -> &str { &self.id }
+
     fn new(t: &Target, id: &str, expected: Value, restore: Value) -> Self {
         Self { login: t.login.clone(), account: t.account.clone(), generation: t.generation(), id: id.into(), expected, restore, restore_missing_folders: false }
     }

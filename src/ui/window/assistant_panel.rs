@@ -465,12 +465,17 @@ fn approval_event(description: &str, opts: tools::Approve<'_>) -> (AnswerEvent, 
 }
 
 impl tools::Host for UiHost {
+    fn refuse(&self, message: &str) { self.emit(AnswerEvent::Error(message.into())); }
+
     fn mail_changed(&self, change: tools::mail::MailChange) {
         let Some(mail) = self.undo_source.clone() else { return; };
         let log_id = self.log_id.clone();
         let generation = self.generation;
         post::hop(move |sh, cx| {
-            if app::is_current(generation) && sh.ai.record_transfer(&log_id, change, mail) { sh.ai_redraw(cx); }
+            if app::is_current(generation) && sh.ai.record_transfer(&log_id, change, mail) {
+                sh.ai_reconcile_transfers(cx);
+                sh.ai_redraw(cx);
+            }
         });
     }
 
@@ -676,6 +681,7 @@ impl Shell {
     }
 
     fn ai_reveal(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai_reconcile_transfers(cx);
         if self.frame(cx).assistant.w <= 0.0 {
             self.status = "Widen the window to show the assistant.".into();
             return cx.request_redraw_all();
@@ -922,7 +928,9 @@ fn ai_finished(id: Arc<()>, generation: u64, conversation: Option<Conversation>)
 /// All state lives in the demo profile and no provider is contacted.
 fn demo_answer(host: Arc<UiHost>, text: &str, cancel: &Cancel) {
     let prompt = text.to_ascii_lowercase();
-    if prompt.contains("send an email") {
+    if prompt == "send the message with a key." {
+        host.refuse(tools::OUTGOING_KEY);
+    } else if prompt.contains("send an email") {
         host.emit(AnswerEvent::Text("I prepared the review update. Please check the recipients and text below.".into()));
         if host.approve("Send the review update", tools::Approve {
             name: "send_message",

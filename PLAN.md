@@ -2611,6 +2611,16 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The first light drawer capture briefly activated on the interactive desktop. The complete rerun launched and verified mdmail on an unswitched private Windows desktop. All 52 probes passed across 14 light and dark captures with no foreground activation. Both reports are under `../review/img/v34-aisafety/round5/`, with the verified composites in `verified/`.
 
 
+### Outgoing key refusals and Trash recovery
+
+- The assistant checks the exact prepared send or draft, including the envelope and text attachments. A configured key produces a composer-only refusal card with no approval button. The check runs again before submitting the prepared message.
+- Folder deletion records the expected and original memberships before each Trash batch. After a lost reply, a fresh read confirms which messages moved. Reconnection can finish that check and the transcript offers one Undo for the confirmed moves.
+- Composer writing help redacts the accumulated preview and final answer, including keys that span stream chunks.
+- Every approval control must fit inside the client area and one monitor. Provider publication refuses JSON numbers that match a configured key, including on replay after switching providers.
+- Fetched origin/main at `3b9f75a`, already included in the lane. The final Windows run passed 2,374 unit tests and two integration tests, with 46 ignored. The release built with zero warnings.
+- All 62 probes passed across 18 light and dark captures. The launcher placed every mdmail window on an unswitched private Windows desktop before startup, and no probe window took focus. The report and composites are under `../review/img/v34-aisafety/round6/verified/`.
+
+
 ## v34-datasafe
 
 - Calendar journals a successor UID and the intended split under the login’s profile before creating the successor. Recovery checks the UID at sign-in and on a calendar reload. The original is truncated only after the successor is confirmed and under the calendar state precondition. A concurrent edit to the original’s schedule leaves the split pending for review.

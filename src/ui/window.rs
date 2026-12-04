@@ -1837,6 +1837,7 @@ impl Shell {
         let reconnect = types.contains("Reconnect");
         if r.identities { self.catch_up_pim(cx, View::Identities); }
         if reconnect {
+            self.ai_reconcile_transfers(cx);
             if r.contacts { self.catch_up_pim(cx, View::Contacts); }
             if r.files { self.catch_up_pim(cx, View::Files); }
             if r.calendar { self.catch_up_pim(cx, View::Calendar); }
@@ -4607,6 +4608,7 @@ impl App for Shell {
         }
         // the host reduces no move: the window's place is saved after one
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
+            self.ai_window_moved(cx);
             self.timers.arm(Timer::SaveLayout, cx.now());
             self.after(cx);
         }

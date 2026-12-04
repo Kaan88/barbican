@@ -64,7 +64,8 @@ impl Input {
 
 #[derive(Default)]
 struct Stream {
-    pending: String,
+    accumulated: String,
+    preview: Option<String>,
     result: Option<Result<String, String>>,
 }
 
@@ -198,10 +199,15 @@ impl Popup {
         self.running = Some(Running { cancel: cancel.clone(), stream: stream.clone() });
         self.blink_from = Instant::now();
         let started = std::thread::Builder::new().name("mdmail-writing".into()).spawn(move || {
+            let redactor = settings.provider_redactor();
             let result = config::complete(&settings, &provider, prompts::COMPOSE_SYSTEM, &prompt, &cancel, &mut |chunk| {
-                stream.lock().unwrap_or_else(|e| e.into_inner()).pending.push_str(chunk);
-            }).map(|raw| prompts::clean_result(&raw)).map_err(|e| e.message);
-            stream.lock().unwrap_or_else(|e| e.into_inner()).result = Some(result);
+                let mut stream = stream.lock().unwrap_or_else(|e| e.into_inner());
+                stream.accumulated.push_str(chunk);
+                stream.preview = Some(redactor.outgoing_text(&stream.accumulated));
+            }).map(|raw| redactor.outgoing_text(&prompts::clean_result(&raw))).map_err(|e| redactor.outgoing_text(&e.message));
+            let mut stream = stream.lock().unwrap_or_else(|e| e.into_inner());
+            stream.accumulated.clear();
+            stream.result = Some(result);
         });
         if let Err(e) = started {
             self.running = None;
@@ -213,12 +219,12 @@ impl Popup {
 
     pub fn tick(&mut self) {
         let Some(run) = &self.running else { return };
-        let (chunk, result) = {
+        let (preview, result) = {
             let mut stream = run.stream.lock().unwrap_or_else(|e| e.into_inner());
-            (std::mem::take(&mut stream.pending), stream.result.take())
+            (stream.preview.take(), stream.result.take())
         };
-        let changed = !chunk.is_empty() || result.is_some();
-        self.answer.push_str(&chunk);
+        let changed = preview.is_some() || result.is_some();
+        if let Some(preview) = preview { self.answer = preview; }
         if let Some(result) = result {
             self.running = None;
             match result {
@@ -513,6 +519,34 @@ mod tests {
         finish(&mut outside);
         assert_eq!(outside.error, "Provider tests require a loopback address.");
         assert!(!outside.can_replace());
+    }
+
+    #[test]
+    fn split_key_echo_is_redacted_in_the_joined_preview_and_the_final_answer() {
+        let key = "synthetic-writing-credential-R31";
+        let sse = |text| format!("data: {}\n\n", serde_json::json!({"choices":[{"delta":{"content":text}}]})).into_bytes();
+        let server = FakeServer::start(vec![Reply::stream(200, vec![
+            sse(&format!("<text>Echo {}", &key[..16])), sse(&format!("{}</text>", &key[16..])), b"data: [DONE]\n\n".to_vec(),
+        ]).with_gap(240)]);
+        let settings = config::Settings { openai_base_url: server.base.clone(), openai_model: "fake".into(),
+            anthropic_key: key.into(), ..Default::default() };
+        let mut popup = Popup::new(target(), settings, false);
+        popup.start(Job::Rewrite { how: "Make it shorter.".into() });
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut saw_first = false;
+        let mut saw_joined = false;
+        while popup.running() && Instant::now() < until {
+            popup.tick();
+            if popup.running() {
+                saw_first |= popup.output.text().contains("Echo ") && !popup.output.text().contains("[redacted key]");
+                saw_joined |= popup.output.text().contains("[redacted key]");
+            }
+            assert!(!popup.output.text().contains(key));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_first && saw_joined);
+        assert_eq!(popup.result(), "Echo [redacted key]");
+        assert_eq!(popup.output.text(), popup.result());
     }
 
     #[test]

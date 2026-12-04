@@ -605,6 +605,7 @@ fn run_with_path(path: &Path, workspace: &Workspace, settings: &Settings, provid
     tools_ctx: Option<&Ctx>, cancel: &Cancel, sink: &mut dyn Sink) -> Result<ChatOutcome, ProviderError> {
     let redactor = settings.provider_redactor();
     settings.validate_provider(provider, &redactor)?;
+    for entry in history { entry.check_numeric(&redactor)?; }
     let system = redactor.outgoing_text(system);
     let persistence = workspace.project.is_some() || cfg!(test);
     let (mut text, mut resume) = prompt(history, persistence, &redactor)?;

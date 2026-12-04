@@ -1,0 +1,25 @@
+mock = "mail-assistant-approval"
+theme = "light"
+demo = "mockups"
+steps = [
+  "open 0", "sleep 3.0", "assistant open", "sleep 0.5",
+  "assistant send Send the message with a key.", "sleep 0.6",
+  "assistant state ?? \"approval\":false", "assistant state ?? \"busy\":false", "assistant state ?? \"rows\":2"
+]
+
+[[probe]]
+id = "assistant.refusal"
+pkg = "M13"
+kind = "present"
+rect = [910, 199, 1270, 285]
+token = "--danger"
+ctol = 3
+min = 240
+
+[[probe]]
+id = "assistant.composer"
+pkg = "M13"
+kind = "color"
+at = [1130, 743]
+token = "--field"
+tol = 3

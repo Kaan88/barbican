@@ -77,7 +77,7 @@ impl Conversation {
                 if ctx.signal.is_cancelled() { ProviderError::aborted() } else { ProviderError::new(e) }
             })?;
         if ctx.signal.is_cancelled() { return Err(ProviderError::aborted()); }
-        let turn = redactor.outgoing_text(&turn);
+        let turn = redactor.scrub_text(&turn);
         self.sent = sent;
         self.used_memory |= ctx.settings.memory;
         let notes = if ctx.settings.memory {
@@ -100,7 +100,12 @@ impl Conversation {
         }
         let result = if let Some(path) = claude_path {
             self.claude.run_authorized(&path, settings, provider, &system, &self.history, Some(ctx), &ctx.signal, &mut Events(emit))
-                .map(|answer| self.history.push(Entry::Assistant(answer.turn).redacted(&redactor)))
+                .and_then(|answer| {
+                    let turn = Entry::Assistant(answer.turn);
+                    turn.check_numeric(&redactor)?;
+                    self.history.push(turn.redacted(&redactor));
+                    Ok(())
+                })
         } else {
             agent::run(provider, &system, &mut self.history, ctx, &mut Events(emit))
         };
@@ -175,6 +180,41 @@ mod tests {
         assert!(!requests[2].body.contains("Most actions run at once"));
         let body: Value = serde_json::from_str(&requests[4].body).unwrap();
         assert!(body["tools"].as_array().is_none_or(|tools| tools.iter().all(|tool| tool["function"]["name"] != "create_tag")));
+    }
+
+    #[test]
+    fn switching_providers_refuses_a_number_in_retained_tool_arguments_that_matches_a_configured_key() {
+        use serde_json::json;
+        const KEY: &str = "826492513970";
+        let argument = json!({"fixture":826492513970u64});
+        let asks = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"read","function":{
+            "name":"list_folders","arguments":argument.to_string()
+        }}]}}]});
+        let done = || Reply::stream(200, vec![b"data: [DONE]\n\n".to_vec()]);
+        let first = FakeServer::start(vec![Reply::stream(200, vec![format!("data: {asks}\n\ndata: [DONE]\n\n").into_bytes()]), done()]);
+        let second = FakeServer::start(vec![done()]);
+        let openai = Provider { id:"openai".into(), kind:Kind::OpenAi, label:"Test", title:None,
+            model:"m".into(), base_url:format!("{}/v1", first.base) };
+        let anthropic = Provider { id:"anthropic".into(), kind:Kind::Anthropic, label:"Test", title:None,
+            model:"m".into(), base_url:format!("{}/v1", second.base) };
+        let s = Settings::default();
+        let store = jmap::store();
+        let mail = Arc::new(jmap::mail(&store, vec![]));
+        let host = Arc::new(jmap::TestHost::new(false));
+        let mut conversation = Conversation::new("Reader");
+        let first_ctx = Ctx::new(&s, host.clone(), mail.clone(), Cancel::new());
+        conversation.send(&openai, &first_ctx, "List folders", None, "", |_| {}).unwrap();
+        assert!(first.requests()[1].body.contains(KEY), "the fixture was ordinary data on the first turn");
+
+        let next = Ctx::new(&Settings { openai_key:KEY.into(), anthropic_key:"synthetic-replacement-Z64".into(),
+            anthropic_base_url:anthropic.base_url.clone(), ..s }, host, mail, Cancel::new());
+        let error = conversation.send(&anthropic, &next, "Continue", None, "", |_| {}).unwrap_err();
+        assert!(error.message.contains("A JSON number matches a configured API key"), "{}", error.message);
+        assert!(second.requests().is_empty());
+        let redactor = next.settings.provider_redactor();
+        for body in [json!({"input":argument}), json!({"arguments":argument.to_string()})] {
+            assert!(redactor.publish(body).is_err());
+        }
     }
 
     #[test]

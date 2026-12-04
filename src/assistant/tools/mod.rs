@@ -21,6 +21,7 @@ mod jmap;
 mod records;
 mod extras;
 mod writing;
+pub(crate) use writing::OUTGOING_KEY;
 
 #[cfg(test)]
 pub(crate) mod fake;
@@ -266,6 +267,8 @@ pub trait Host: Send + Sync + 'static {
     /// `approve(description, opts)`: true = do it. With `always: false` the panel shows a `Did:`
     /// card and answers true at once. On Stop the host must dismiss the card and release its wait.
     fn approve(&self, description: &str, opts: Approve<'_>, signal: &Cancel) -> bool;
+    /// A rejected action gets a transcript card with no approval controls.
+    fn refuse(&self, message: &str) {}
     /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
     fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.

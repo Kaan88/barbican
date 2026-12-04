@@ -88,6 +88,72 @@ fn no_identity(from: &str) -> String {
     else { format!("No identity with the address {from}. Use list_accounts.") }
 }
 
+pub(crate) const OUTGOING_KEY: &str =
+    "This message contains one of your AI keys. Open it in the composer to send it yourself.";
+
+const REVIEW_ATTACHMENT: &str = "An outgoing text attachment could not be checked. Open the message in the composer to review it.";
+
+fn check_outgoing(ctx: &Ctx, t: &Target, calls: &[Value], details: Option<&str>, links: Option<&str>) -> Result<(), String> {
+    let redactor = ctx.settings.provider_redactor();
+    if !redactor.has_keys() { return Ok(()); }
+    let blocked = || {
+        ctx.host.refuse(OUTGOING_KEY);
+        OUTGOING_KEY.to_owned()
+    };
+    if calls.iter().any(|call| redactor.contains_in_json(call))
+        || details.into_iter().chain(links).any(|text| redactor.outgoing_text(text) != text) {
+        return Err(blocked());
+    }
+
+    let mut parts = vec![&calls[0][1]["create"]["d"]["bodyStructure"]];
+    while let Some(part) = parts.pop() {
+        if let Some(children) = part["subParts"].as_array() { parts.extend(children); }
+        let Some(blob) = part["blobId"].as_str() else { continue; };
+        let mime = str_arg(part, "type");
+        let name = str_arg(part, "name");
+        if !mail::is_textish(mime, name) && !mime.eq_ignore_ascii_case("image/svg+xml") { continue; }
+        let bytes = t.send(ctx, false, || t.client.download_capped(&t.account, blob, mime, super::jmap::BLOB_INSPECT_LIMIT))
+            .map_err(|_| REVIEW_ATTACHMENT)?;
+        if attachment_has_key(&redactor, &bytes, mime, name)? { return Err(blocked()); }
+    }
+    Ok(())
+}
+
+fn attachment_has_key(redactor: &crate::assistant::redact::Redactor, bytes: &[u8], mime: &str, name: &str) -> Result<bool, &'static str> {
+    let has_key = |text: &str| redactor.contains_in_json(&Value::String(text.into()));
+    let has_bytes = |bytes: &[u8]| {
+        if let Some((big_endian, body)) = bytes.strip_prefix(&[0xfe, 0xff]).map(|b| (true, b))
+            .or_else(|| bytes.strip_prefix(&[0xff, 0xfe]).map(|b| (false, b))) {
+            let words = body.chunks_exact(2).map(|pair| {
+                let pair = [pair[0], pair[1]];
+                if big_endian { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) }
+            }).collect::<Vec<_>>();
+            has_key(&String::from_utf16_lossy(&words))
+        } else { has_key(&String::from_utf8_lossy(bytes)) }
+    };
+    if has_bytes(bytes) { return Ok(true); }
+    if mime.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html"))
+        || name.to_ascii_lowercase().ends_with(".html") {
+        if has_key(&mail_parser::decoders::html::html_to_text(&String::from_utf8_lossy(bytes))) { return Ok(true); }
+    }
+    let is_message = mime.to_ascii_lowercase().starts_with("message/") || name.to_ascii_lowercase().ends_with(".eml");
+    if !is_message { return Ok(false); }
+    let message = mail_parser::MessageParser::new().parse(bytes).ok_or(REVIEW_ATTACHMENT)?;
+    for part in message.parts() {
+        if part.headers().into_iter().any(|header| {
+            let decoded = header.parse_as(mail_parser::HeaderForm::Text);
+            decoded.value().as_text().is_some_and(has_key)
+        }) { return Ok(true); }
+        if part.has_problems() { return Err(REVIEW_ATTACHMENT); }
+        if !part.is_multipart() && !part.is_message() {
+            let (decoded, problems) = part.decoded_checked();
+            if has_bytes(&decoded) { return Ok(true); }
+            if !problems.is_empty() { return Err(REVIEW_ATTACHMENT); }
+        }
+    }
+    Ok(false)
+}
+
 fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     use compose::ComposeKind as Kind;
     if intent == Intent::Send && !a["body"].is_string() {
@@ -191,6 +257,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
                 }}
             }, "s"]));
         }
+        check_outgoing(ctx, &t, &calls, details.as_deref(), links.as_deref())?;
     }
     a["_prepared"] = json!({
         "login": t.login, "account": t.account, "generation": t.generation(),
@@ -271,6 +338,8 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
     let t = target(a, ctx)?;
     let p = &a["_prepared"];
     let count = if send { 2 } else { 1 };
+    let calls = p["calls"].as_array().filter(|calls| calls.len() == count).ok_or("Missing the reviewed message.")?;
+    check_outgoing(ctx, &t, calls, p["details"].as_str(), p["htmlLinks"].as_str())?;
     if t.client.max_calls() < count { return Err("The server cannot accept the complete mail request.".into()); }
     let using: Vec<&str> = t.client.caps.iter().map(String::as_str).collect();
     let responses = t.send(ctx, true, || t.client.request_using(&using, p["calls"].clone()))

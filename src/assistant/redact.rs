@@ -123,6 +123,8 @@ impl Redactor {
         }
     }
 
+    pub(super) fn has_keys(&self) -> bool { !self.keys.is_empty() }
+
     fn is_key(&self, text: &str) -> bool { self.keys.iter().any(|key| key == text) }
 
     pub(super) fn check_protocol(&self, value: &serde_json::Value) -> Result<(), super::error::ProviderError> {
@@ -150,18 +152,34 @@ impl Redactor {
         match value {
             Value::Object(fields) => fields.iter().any(|(key, value)| self.contains_key(key) || self.contains_in_json(value)),
             Value::Array(values) => values.iter().any(|value| self.contains_in_json(value)),
-            Value::String(text) => self.contains_key(text) || (text.trim_start().starts_with(['{', '['])
-                && serde_json::from_str(text).is_ok_and(|nested| self.contains_in_json(&nested))),
+            Value::String(text) => self.contains_key(text) || embedded_data(text).is_some_and(|nested| self.contains_in_json(&nested)),
+            Value::Number(number) => self.is_key(&number.to_string()),
             _ => false,
         }
     }
 
+    fn numeric_key(&self, value: &Value, embedded: bool) -> bool {
+        match value {
+            Value::Number(number) => self.is_key(&number.to_string()),
+            Value::Array(items) => items.iter().any(|item| self.numeric_key(item, embedded)),
+            Value::Object(fields) => fields.values().any(|item| self.numeric_key(item, embedded)),
+            Value::String(text) if embedded => embedded_data(text).is_some_and(|data| self.numeric_key(&data, false)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn check_numeric(&self, value: &Value) -> Result<(), super::error::ProviderError> {
+        if self.has_keys() && self.numeric_key(value, true) {
+            return Err(super::error::ProviderError::new("A JSON number matches a configured API key. Start a new chat before retrying."));
+        }
+        Ok(())
+    }
+
     /// Filter text and protocol bodies at the boundary before they are sent or displayed.
     pub(super) fn publish(&self, mut payload: Value) -> Result<String, super::error::ProviderError> {
-        if payload.is_string() {
-            self.redact_data(&mut payload);
-            if let Value::String(text) = payload { return Ok(text); }
-            unreachable!();
+        self.check_numeric(&payload)?;
+        if let Value::String(text) = payload {
+            return Ok(self.scrub_text(&text));
         }
         self.check_protocol(&payload)?;
         self.outgoing_body(&mut payload);
@@ -173,7 +191,10 @@ impl Redactor {
     }
 
     pub(crate) fn redact_data(&self, value: &mut Value) {
-        if !self.keys.is_empty() { self.scrub(value, &|_| false, true); }
+        if self.has_keys() {
+            if self.numeric_key(value, true) { *value = Value::String("[redacted key]".into()); }
+            else { self.scrub(value, &|_| false, true); }
+        }
     }
 
     pub(super) fn scrub(&self, value: &mut serde_json::Value, secret_field: &impl Fn(&str) -> bool, embedded_json: bool) -> bool {
@@ -182,8 +203,14 @@ impl Redactor {
 
     /// Text may itself contain a JSON tool result or serialized tool arguments.
     pub(crate) fn outgoing_text(&self, text: &str) -> String {
-        // Plain text has no fixed protocol tokens, so this branch cannot refuse it.
-        self.publish(Value::String(text.into())).unwrap_or_default()
+        self.publish(Value::String(text.into())).unwrap_or_else(|_| "[redacted key]".into())
+    }
+
+    /// Retain numeric data for the provider boundary to reject during replay.
+    pub(super) fn scrub_text(&self, text: &str) -> String {
+        let mut value = Value::String(text.into());
+        if self.has_keys() { self.scrub(&mut value, &|_| false, true); }
+        match value { Value::String(safe) => safe, _ => unreachable!() }
     }
 
     fn scrub_value(&self, value: &mut Value, secret_field: &impl Fn(&str) -> bool, embedded_json: bool, shape: Shape) -> bool {
@@ -256,6 +283,11 @@ impl Redactor {
         }
         self.text(text)
     }
+}
+
+fn embedded_data(text: &str) -> Option<Value> {
+    let text = text.trim();
+    if text.starts_with(['{', '[']) { serde_json::from_str(text).ok() } else { None }
 }
 
 #[cfg(test)]

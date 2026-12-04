@@ -39,11 +39,13 @@ impl State {
 /// Called with every request the transport gets, before the fake answers it and outside its
 /// lock: a test can block there (a request waiting in the transport) or sign a login out.
 pub type Hook = Arc<dyn Fn(&Value) + Send + Sync>;
+type ReplyHook = Arc<dyn Fn(&Value, Vec<Value>) -> Result<Vec<Value>, String> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct Store {
     inner: Arc<Mutex<State>>,
     hook: Arc<Mutex<Option<Hook>>>,
+    reply_hook: Arc<Mutex<Option<ReplyHook>>>,
 }
 
 fn lower(v: &Value) -> String {
@@ -208,6 +210,10 @@ impl Store {
         *self.hook.lock().unwrap() = Some(Arc::new(f));
     }
 
+    pub fn on_reply(&self, f: impl Fn(&Value, Vec<Value>) -> Result<Vec<Value>, String> + Send + Sync + 'static) {
+        *self.reply_hook.lock().unwrap() = Some(Arc::new(f));
+    }
+
     pub fn deny_write(self, account: &str, id: &str) -> Store {
         self.inner.lock().unwrap().denied.insert((account.into(), id.into()));
         self
@@ -217,6 +223,7 @@ impl Store {
     pub fn client(&self, account: &str) -> crate::jmap::Client {
         let state = self.inner.clone();
         let hook = self.hook.clone();
+        let reply_hook = self.reply_hook.clone();
         let account = account.to_string();
         let mut using = vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"];
         let accounts: Map<String, Value> = self.inner.lock().unwrap().accounts.iter().map(|a| {
@@ -245,7 +252,9 @@ impl Store {
                 if let Some(f) = f {
                     f(calls);
                 }
-                answer(&state, calls)
+                let reply = answer(&state, calls)?;
+                let after = reply_hook.lock().unwrap().clone();
+                if let Some(after) = after { after(calls, reply) } else { Ok(reply) }
             },
         );
         client.session["accounts"] = Value::Object(accounts);
@@ -513,13 +522,14 @@ pub struct Asked {
 pub struct TestHost {
     pub answer: bool,
     pub asked: Mutex<Vec<Asked>>,
+    pub refused: Mutex<Vec<String>>,
     /// Stop pressed while the card is up (the Stop-cancels-every-card path).
     pub cancel_on_approve: Option<Cancel>,
 }
 
 impl TestHost {
     pub fn new(answer: bool) -> TestHost {
-        TestHost { answer, asked: Mutex::new(Vec::new()), cancel_on_approve: None }
+        TestHost { answer, asked: Mutex::new(Vec::new()), refused: Mutex::new(Vec::new()), cancel_on_approve: None }
     }
 
     pub fn asked(&self) -> Vec<Asked> {
@@ -528,6 +538,8 @@ impl TestHost {
 }
 
 impl Host for TestHost {
+    fn refuse(&self, message: &str) { self.refused.lock().unwrap().push(message.to_owned()); }
+
     fn approve(&self, description: &str, opts: Approve<'_>, _: &Cancel) -> bool {
         self.asked.lock().unwrap().push(Asked {
             description: description.to_string(),
