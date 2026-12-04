@@ -143,7 +143,7 @@ pub struct Row {
 
 /// An editor row and the event alert it was read from (id and row as read): a row left as it
 /// was keeps that alert, under its id.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EdRow { pub row: Row, pub source: Option<(String, Row)> }
 
 pub fn offset_ms(s: &str) -> Option<i64> { recurrence::duration_secs(s).map(|x| x * 1000) }

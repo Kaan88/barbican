@@ -157,6 +157,26 @@ pub struct Rx {
     pub cards: super::thread_web::Pool,
 }
 
+impl Rx {
+    fn eml_export_source(&self) -> Option<(Arc<Value>, String)> {
+        Some((self.msg.clone()?, self.shown_row.clone()?))
+    }
+}
+
+#[test]
+fn eml_export_trash_keeps_the_unified_row_when_email_ids_collide() {
+    let a = Arc::new(jmap::Client::fake("https://export-a.test", "acct", &[], |_| panic!("no requests")));
+    let b = Arc::new(jmap::Client::fake("https://export-b.test", "acct", &[], |_| panic!("no requests")));
+    let row = crate::unified::row_id(b.login_key(), Some("shared"), "m1");
+    let rx = Rx { shown_row: Some(row), msg: Some(Arc::new(json!({"id":"m1"}))), ..Default::default() };
+    let (message, target) = rx.eml_export_source().unwrap();
+    assert_eq!(message["id"], "m1");
+    assert_eq!(crate::dlnames::post_export_action("trash"), Some("delete"));
+    let owner = super::reader_actions::owner_of(&a, a.login_key(), &[target], |login| (login == b.login_key()).then(|| b.clone())).unwrap();
+    assert_eq!(owner.login_key(), b.login_key());
+    assert_eq!(owner.account, "shared");
+}
+
 /// Where the picker's parts are.
 struct PickerGeo { panel: Rect, list: Rect, rows: Vec<(usize, Rect)>, cancel: Rect, ok: Rect, field: Rect }
 
@@ -452,13 +472,12 @@ impl Shell {
                 post::hop(move |sh, cx| { if crate::reader::invite_loaded(r) { sh.refresh_banners(); cx.request_redraw_all(); } });
             });
         }
-        if let (Some(m), Session::Live { client, .. }) = (f.auto_receipt, &self.session) {
-            let c = client.clone();
+        if let Some((c, m)) = f.auto_receipt {
             let id = m["id"].as_str().unwrap_or("").to_string();
-            crate::mdn::mark_sent(&id);
+            crate::mdn::mark_sent(&c, &id);
             // only the active login's own messages ("Always send" is its setting): its client is
             // both the sender and the message's account
-            std::thread::spawn(move || { if crate::mdn::send(&c, &c, &m, true).is_err() { crate::mdn::unmark_sent(&id); } });
+            std::thread::spawn(move || { if crate::mdn::send(&c, &c, &m, true).is_err() { crate::mdn::unmark_sent(&c, &id); } });
         }
     }
 
@@ -624,12 +643,13 @@ impl Shell {
             return;
         };
         let (mut m, id, done) = (crate::reader::open_message(), id.to_string(), done.to_string());
-        // the message carries its list row's id: what a receipt is remembered by (its account)
         m["id"] = json!(id);
+        let receipt_owner = matches!(b, Banner::Receipt).then(|| owner.state_key());
         crate::reader::set_banner_step(&id, b, Step::Busy);
         std::thread::spawn(move || {
             let res = work(&login, &owner, &m);
             post::hop(move |sh, cx| {
+                if receipt_owner.is_some_and(|scope| sh.row_client(&id).is_none_or(|client| client.state_key() != scope)) { return; }
                 let ok = res.is_ok();
                 if ok && matches!(b, Banner::Unsubscribe) { sh.status = done.clone(); }
                 let s = match res { Ok(()) => Step::Done(done), Err(e) => Step::Failed(e) };
@@ -1994,8 +2014,9 @@ impl Shell {
     /// the file name settings), then archives or deletes it as Settings > Files > After export
     /// says (`dlnames::post_export`); a failed or cancelled save does neither.
     pub(super) fn save_eml(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(m) = self.rx.msg.clone() else { return };
-        let Some(id) = m["id"].as_str().map(String::from) else { return };
+        let Some((m, id)) = self.rx.eml_export_source() else { return };
+        let source = self.row_client(&id);
+        let folder = self.open.clone().unwrap_or_default();
         let name = crate::dlnames::eml_save_name(&m);
         let Some(path) = crate::automation::save_file(&name, "Email message", &["eml"]) else { self.rx.last = "save cancelled".into(); return };
         let shown = path.display().to_string();
@@ -2009,7 +2030,7 @@ impl Shell {
                     sh.status = format!("Saved {}", shown);
                     if let Some(a) = crate::dlnames::post_export().filter(|_| same) {
                         sh.rx.last.push_str(&format!(" then {a}"));
-                        sh.act(cx, vec![id], a, false);
+                        sh.act_in(cx, vec![id], a, &folder, false, false);
                     }
                 }
                 Err(e) => { sh.rx.last = format!("save failed: {e}"); sh.status = format!("The message could not be saved as a file: {e}"); }
@@ -2018,7 +2039,9 @@ impl Shell {
         };
         match &self.session {
             Session::Live { .. } => {
-                let Some(c) = self.reader_client() else { return done(self, cx, Err("that account is not connected".into())) };
+                let Some(c) = source else {
+                    return done(self, cx, Err("that account is not connected".into()));
+                };
                 let blob = m["blobId"].as_str().unwrap_or("").to_string();
                 let to = path.clone();
                 let raw = crate::reader::source_raw();

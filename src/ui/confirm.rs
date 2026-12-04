@@ -25,20 +25,21 @@ impl Choice {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SaveChoice { #[default] Cancel, Discard, Save }
+
+impl SaveChoice {
+    pub fn step(self, backwards: bool) -> Self {
+        let choices = [Self::Cancel, Self::Discard, Self::Save];
+        let at = choices.iter().position(|choice| *choice == self).unwrap();
+        choices[(at + if backwards { 2 } else { 1 }) % choices.len()]
+    }
+}
+
 /// Returns the Cancel and action hit rectangles, in that order.
 pub fn draw(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, body: &str,
     action: &str, hover: Option<bool>, pressed: bool, focused: Choice) -> (Rect, Rect) {
-    p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
-    let height = 76.0 + 20.0 * body.lines().count() as f32 + overlay::DIALOG_FOOTER;
-    let c = overlay::dialog_card(420.0, height, win.w, win.h);
-    let card = Rect::new(c.x + win.x, c.y + win.y, c.w, c.h);
-    let foot = super::elevation::dialog_card(p, pal, card);
-    let width = card.w - 2.0 * overlay::DIALOG_PAD;
-    let x = card.x + overlay::DIALOG_PAD;
-    p.text(Face::Semibold, 17.0, x, card.y + 34.0, title, pal.text, width);
-    for (i, line) in body.lines().enumerate() {
-        p.text(Face::Ui, font, x, card.y + 66.0 + 20.0 * i as f32, line, pal.muted, width);
-    }
+    let foot = draw_card(p, pal, win, font, title, body);
     let y = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
     let aw = overlay::dialog_button_w(p, action);
     let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - aw, y, aw, 32.0);
@@ -53,6 +54,38 @@ pub fn draw(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, b
     }
     focus::draw_ring(p, pal, if focused == Choice::Action { ok } else { cancel }, 6.0);
     (cancel, ok)
+}
+
+fn draw_card(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, body: &str) -> Rect {
+    p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+    let height = 76.0 + 20.0 * body.lines().count() as f32 + overlay::DIALOG_FOOTER;
+    let c = overlay::dialog_card(420.0, height, win.w, win.h);
+    let card = Rect::new(c.x + win.x, c.y + win.y, c.w, c.h);
+    let foot = super::elevation::dialog_card(p, pal, card);
+    let width = card.w - 2.0 * overlay::DIALOG_PAD;
+    let x = card.x + overlay::DIALOG_PAD;
+    p.text(Face::Semibold, 17.0, x, card.y + 34.0, title, pal.text, width);
+    for (i, line) in body.lines().enumerate() {
+        p.text(Face::Ui, font, x, card.y + 66.0 + 20.0 * i as f32, line, pal.muted, width);
+    }
+    foot
+}
+
+pub fn draw_save(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, body: &str,
+    hover: Option<SaveChoice>, focused: SaveChoice) -> [(SaveChoice, Rect); 3] {
+    use SaveChoice::{Cancel, Discard, Save};
+    let foot = draw_card(p, pal, win, font, title, body);
+    let y = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
+    let mut right = foot.right() - overlay::DIALOG_PAD;
+    [(Save, "Save", button::Kind::Primary), (Discard, "Discard", button::Kind::Destructive), (Cancel, "Cancel", button::Kind::Secondary)]
+        .map(|(choice, label, kind)| {
+            let w = overlay::dialog_button_w(p, label);
+            let rect = Rect::new(right - w, y, w, 32.0);
+            right = rect.x - 8.0;
+            button::draw(p, pal, rect, label, kind, button::Look { hovered: hover == Some(choice), ..Default::default() });
+            if focused == choice { focus::draw_ring(p, pal, rect, 6.0); }
+            (choice, rect)
+        })
 }
 
 #[cfg(test)]
