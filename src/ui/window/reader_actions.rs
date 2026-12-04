@@ -1152,13 +1152,13 @@ impl Shell {
         if self.contacts.page.as_ref().is_some_and(|p| p.editing()) {
             self.ask_open(Ask::ReplaceContact { name, address });
         } else {
-            self.open_sender_contact(&name, &address);
+            self.open_sender_contact(cx, &name, &address);
         }
         cx.request_redraw_all();
     }
 
-    pub(super) fn open_sender_contact(&mut self, name: &str, address: &str) {
-        self.open_contacts();
+    pub(super) fn open_sender_contact(&mut self, cx: &mut Cx<'_, Msg>, name: &str, address: &str) {
+        self.open_contacts(cx);
         if let Some(page) = self.contacts.page.as_mut() { page.start_new_for(name, address); }
     }
 }

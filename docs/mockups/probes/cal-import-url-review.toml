@@ -1,0 +1,31 @@
+mock = "cal-import"
+demo = "mockups"
+theme = "light"
+steps = ["cal open", "cal view week", "cal more", "sleep 0.3", "click 1180 143", "cal dialog ?? import-url", "cal dialog url https://calendar.example.org/team-offsite.ics", "key Enter", "sleep 0.6", 'cal dialog ?? "kind":"import"', 'cal dialog ?? "events":4', 'cal dialog ?? "file":"the web calendar"']
+
+[[probe]]
+id = "DLG.card"
+pkg = "DLG"
+kind = "color"
+at = [640, 200]
+token = "--popup"
+tol = 3
+
+[[probe]]
+id = "DLG.primary"
+pkg = "DLG"
+kind = "present"
+rect = [640, 560, 920, 700]
+token = "--accent"
+ctol = 6
+min = 600
+
+# G-004: the four events each ticked, and Keep the reminders ticked
+[[probe]]
+id = "IMP.ticks"
+pkg = "IMP"
+kind = "present"
+rect = [380, 250, 480, 520]
+token = "--accent"
+ctol = 6
+min = 600

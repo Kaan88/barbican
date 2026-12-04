@@ -288,7 +288,7 @@ impl Shell {
         let f = k.saved_form();
         crate::autosave::start(s.key, compose::cheap_key(&f), saved);
         self.leave_settings();
-        self.view = RailItem::Mail;
+        self.set_view(cx, RailItem::Mail);
         self.composer = Some(k);
         self.menu = None;
         self.rx.draft = None;

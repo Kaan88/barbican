@@ -476,8 +476,13 @@ pub fn occurrences_in(events: &[Value], from: NaiveDate, to: NaiveDate) -> Vec<O
 /// `cp` the calendar prefs, both read by the caller, so a worker can run this and the recurrence
 /// results (RRULE, EXDATE, overrides, time zones) stay identical.
 pub fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate) -> Vec<Occ> {
+    expand_with_limit(events, people, cp, from, to).0
+}
+
+pub fn expand_with_limit(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate) -> (Vec<Occ>, bool) {
     let (f, t) = (from.and_hms_opt(0, 0, 0).unwrap(), to.and_hms_opt(0, 0, 0).unwrap());
     let mut occ = vec![];
+    let mut limited = false;
     for e in events {
         if is_task(e) {
             if !(cp.tasks && cp.tasks_on_calendar) { continue; }
@@ -501,7 +506,9 @@ pub fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate
         let title = e["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(no title)").to_string();
         let location = location_of(e);
         let calendar = first_calendar(e);
-        for o in recurrence::occurrences(e, zf, zt) {
+        let (occurrences, bounded) = recurrence::occurrences_with_limit(e, zf, zt);
+        limited |= bounded;
+        for o in occurrences {
             let (s, en) = if all_day { (o.start, o.end) } else { (recurrence::zone_to_local(o.start, zone), recurrence::zone_to_local(o.end, zone)) };
             if !(s < t && en > f) && !(s == en && s >= f && s < t) { continue; }
             let p = o.patch.as_ref();
@@ -520,7 +527,7 @@ pub fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate
         occ.extend(crate::cal_extra::birthdays_in(people, from, to));
     }
     occ.sort_by_key(|o| (o.start, !o.all_day));
-    occ
+    (occ, limited)
 }
 
 /// The last day an occurrence shows on (its start day when it ends where it starts).
@@ -973,6 +980,25 @@ pub fn participation_in(e: &Value, mine: &[String]) -> Option<(String, String)> 
 pub fn participant_email(p: &Value) -> String {
     p["calendarAddress"].as_str().or(p["sendTo"]["imip"].as_str()).or(p["email"].as_str())
         .map(|a| a.trim().trim_start_matches("mailto:").trim_start_matches("MAILTO:").to_string()).unwrap_or_default()
+}
+
+/// Applies CalendarEvent/set or JSCalendar recurrence-override patch paths.
+pub fn apply_event_patch(target: &mut Value, patch: &serde_json::Map<String, Value>) {
+    for (key, value) in patch {
+        let mut parts = key.split('/').peekable();
+        let mut current = &mut *target;
+        while let Some(part) = parts.next() {
+            let part = part.replace("~1", "/").replace("~0", "~");
+            if parts.peek().is_some() {
+                if !current[&part].is_object() { current[&part] = json!({}); }
+                current = &mut current[&part];
+            } else if value.is_null() {
+                if let Some(object) = current.as_object_mut() { object.remove(&part); }
+            } else {
+                current[&part] = value.clone();
+            }
+        }
+    }
 }
 
 /// Answer an invitation in the loaded copy of the events (`events`, the view's raw events), so

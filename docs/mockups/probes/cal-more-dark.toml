@@ -17,7 +17,7 @@ ctol = 3
 expect = 40
 tol = 1
 
-# the More menu hangs under the More button at the head's right, four rows
+# the More menu hangs under the More button at the head's right, five rows
 [[probe]]
 id = "MORE.menu"
 pkg = "MORE"
@@ -26,3 +26,12 @@ rect = [1180, 100, 1250, 200]
 token = "--popup"
 ctol = 2
 min = 3000
+
+[[probe]]
+id = "MORE.fifth-row"
+pkg = "MORE"
+kind = "present"
+rect = [1160, 219, 1250, 245]
+token = "--popup"
+ctol = 3
+min = 900

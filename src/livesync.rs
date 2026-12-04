@@ -374,6 +374,25 @@ pub fn pushed_types(change: &Value, account: &str) -> HashSet<String> {
     out
 }
 
+#[derive(Default)]
+pub struct ActivityPush {
+    pub mail: HashSet<String>,
+    pub calendar: HashSet<String>,
+}
+
+pub fn activity_push_accounts(change: &Value) -> ActivityPush {
+    let mut pushed = ActivityPush::default();
+    for (account, types) in change["changed"].as_object().into_iter().flatten() {
+        if ["Email", "Thread", "Mailbox"].iter().any(|ty| types.get(ty).is_some()) {
+            pushed.mail.insert(account.clone());
+        }
+        if ["Calendar", "CalendarEvent"].iter().any(|ty| types.get(ty).is_some()) {
+            pushed.calendar.insert(account.clone());
+        }
+    }
+    pushed
+}
+
 /// Sign-out: every view forgets its states, deltas stop, the session and its identities and
 /// notifications go.
 pub fn forget_all() {

@@ -2,23 +2,36 @@
 //! wall clock, overrides and exclusions, time-zone conversion to the user's clock, rule
 //! building for the custom recurrence editor and Bulwark's English summary
 //! (components/calendar/recurrence-editor.tsx `buildRecurrenceSummary`, lib/recurrence-rule.ts).
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Weekday};
+use chrono::{Datelike, Duration, Local, Months, NaiveDate, NaiveDateTime, Offset, TimeZone, Weekday};
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const DAYS: [&str; 7] = ["mo", "tu", "we", "th", "fr", "sa", "su"];
 const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const DAY_LONG: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
+pub(crate) const MAX_RULES: usize = 8;
+pub(crate) const MAX_OVERRIDES: usize = 512;
+pub(crate) const MAX_SELECTOR_ENTRIES: usize = 366;
+pub(crate) const SELECTORS: [&str; 4] = ["byDay", "byMonthDay", "byMonth", "bySetPosition"];
+const MAX_STARTS_IN_WINDOW: usize = 4096;
+
+/// JSCalendar 2.0 uses one recurrence rule. Older servers return an array of rules.
+pub fn rules(event: &Value) -> &[Value] {
+    if let Some(rules) = event["recurrenceRules"].as_array().filter(|a| !a.is_empty()) { return rules; }
+    event.get("recurrenceRule").filter(|r| r.is_object()).map(std::slice::from_ref).unwrap_or_default()
+}
+
 pub fn weekday_of(s: &str) -> Option<Weekday> {
-    DAYS.iter().position(|d| d.eq_ignore_ascii_case(s)).map(|i| Weekday::try_from(i as u8).unwrap())
+    DAYS.iter().position(|d| d.eq_ignore_ascii_case(s)).and_then(|i| Weekday::try_from(i as u8).ok())
 }
 
 /// A LocalDateTime ("YYYY-MM-DDTHH:MM:SS", maybe with a trailing Z or fraction).
 pub fn parse_local(s: &str) -> Option<NaiveDateTime> {
     let s = s.trim().trim_end_matches('Z');
-    NaiveDateTime::parse_from_str(&s[..s.len().min(19)], "%Y-%m-%dT%H:%M:%S").ok()
-        .or_else(|| NaiveDate::parse_from_str(&s[..s.len().min(10)], "%Y-%m-%d").ok().map(|d| d.and_hms_opt(0, 0, 0).unwrap()))
+    s.get(..s.len().min(19)).and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok())
+        .or_else(|| s.get(..s.len().min(10)).and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()).and_then(|d| d.and_hms_opt(0, 0, 0)))
 }
 
 pub fn fmt_local(t: NaiveDateTime) -> String { t.format("%Y-%m-%dT%H:%M:%S").to_string() }
@@ -37,10 +50,11 @@ pub fn duration_secs(s: &str) -> Option<i64> {
                 let n: i64 = num.parse().ok()?;
                 num.clear();
                 any = true;
-                total += match (ch, in_time) {
-                    ('W', false) => n * 7 * 86400, ('D', false) => n * 86400, ('H', true) => n * 3600,
-                    ('M', true) => n * 60, ('S', true) => n, _ => return None,
+                let scale = match (ch, in_time) {
+                    ('W', false) => 7 * 86400, ('D', false) => 86400, ('H', true) => 3600,
+                    ('M', true) => 60, ('S', true) => 1, _ => return None,
                 };
+                total = total.checked_add(n.checked_mul(scale)?)?;
             }
         }
     }
@@ -74,15 +88,15 @@ pub fn zone_to_local(wall: NaiveDateTime, zone: Option<&str>) -> NaiveDateTime {
         chrono::LocalResult::Single(t) => t.naive_utc(),
         chrono::LocalResult::Ambiguous(a, _) => a.naive_utc(),
         // a time skipped by a DST change: the hour after it
-        chrono::LocalResult::None => z.from_local_datetime(&(wall + Duration::hours(1))).earliest().map(|t| t.naive_utc()).unwrap_or(wall),
+        chrono::LocalResult::None => wall.checked_add_signed(Duration::hours(1)).and_then(|t| z.from_local_datetime(&t).earliest()).map(|t| t.naive_utc()).unwrap_or(wall),
     };
-    Local.from_utc_datetime(&utc).naive_local()
+    utc.checked_add_offset(Local.offset_from_utc_datetime(&utc)).unwrap_or(wall)
 }
 
 /// A wall clock in `zone` as a UTC instant (milliseconds); floating times are on the local clock.
 pub fn zone_to_utc_ms(wall: NaiveDateTime, zone: Option<&str>) -> i64 {
     match zone.and_then(tz_of) {
-        Some(z) => z.from_local_datetime(&wall).earliest().or_else(|| z.from_local_datetime(&(wall + Duration::hours(1))).earliest())
+        Some(z) => z.from_local_datetime(&wall).earliest().or_else(|| wall.checked_add_signed(Duration::hours(1)).and_then(|t| z.from_local_datetime(&t).earliest()))
             .map(|t| t.timestamp_millis()).unwrap_or_else(|| wall.and_utc().timestamp_millis()),
         None => Local.from_local_datetime(&wall).earliest().map(|t| t.timestamp_millis()).unwrap_or_else(|| wall.and_utc().timestamp_millis()),
     }
@@ -92,7 +106,7 @@ pub fn zone_to_utc_ms(wall: NaiveDateTime, zone: Option<&str>) -> i64 {
 pub fn local_to_zone(local: NaiveDateTime, zone: Option<&str>) -> NaiveDateTime {
     let Some(z) = zone.and_then(tz_of) else { return local };
     match Local.from_local_datetime(&local).earliest() {
-        Some(t) => t.with_timezone(&z).naive_local(),
+        Some(t) => t.naive_utc().checked_add_offset(t.with_timezone(&z).offset().fix()).unwrap_or(local),
         None => local,
     }
 }
@@ -138,11 +152,11 @@ impl Rule {
         Rule {
             freq: r["frequency"].as_str().unwrap_or("weekly").to_lowercase(),
             interval: r["interval"].as_i64().unwrap_or(1).max(1),
-            by_day: r["byDay"].as_array().map(|a| a.iter().filter_map(|d| Some((weekday_of(d["day"].as_str()?)?, d["nthOfPeriod"].as_i64().filter(|n| *n != 0)))).collect()).unwrap_or_default(),
-            by_month_day: r["byMonthDay"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default(),
+            by_day: r["byDay"].as_array().map(|a| a.iter().take(MAX_SELECTOR_ENTRIES).filter_map(|d| Some((weekday_of(d["day"].as_str()?)?, d["nthOfPeriod"].as_i64().filter(|n| *n != 0)))).collect()).unwrap_or_default(),
+            by_month_day: r["byMonthDay"].as_array().map(|a| a.iter().take(MAX_SELECTOR_ENTRIES).filter_map(|x| x.as_i64()).collect()).unwrap_or_default(),
             // byMonth is a list of strings ("3", "3L" for a leap month)
-            by_month: r["byMonth"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim_end_matches('L').to_string()).or(x.as_u64().map(|n| n.to_string())).and_then(|s| s.parse().ok())).filter(|m| (1..=12).contains(m)).collect()).unwrap_or_default(),
-            by_set_pos: r["bySetPosition"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default(),
+            by_month: r["byMonth"].as_array().map(|a| a.iter().take(MAX_SELECTOR_ENTRIES).filter_map(|x| x.as_str().map(|s| s.trim_end_matches('L').to_string()).or(x.as_u64().map(|n| n.to_string())).and_then(|s| s.parse().ok())).filter(|m| (1..=12).contains(m)).collect()).unwrap_or_default(),
+            by_set_pos: r["bySetPosition"].as_array().map(|a| a.iter().take(MAX_SELECTOR_ENTRIES).filter_map(|x| x.as_i64()).collect()).unwrap_or_default(),
             count: r["count"].as_i64().filter(|c| *c > 0),
             until: r["until"].as_str().and_then(parse_local),
             first_dow: r["firstDayOfWeek"].as_str().and_then(weekday_of).unwrap_or(Weekday::Mon),
@@ -195,7 +209,7 @@ impl Rule {
         }
         if self.freq == "monthly" || self.freq == "yearly" {
             if self.freq == "yearly" {
-                if let Some(m) = self.by_month.first() { s += &format!(" in {}", MONTHS[(*m as usize - 1).min(11)]); }
+                if let Some(month) = self.by_month.first().and_then(|m| m.checked_sub(1)).and_then(|i| MONTHS.get(i as usize)) { s += &format!(" in {month}"); }
             }
             if let Some((d, nth)) = self.nth_day() {
                 s += &format!(" on the {} {}", nth_label(nth), DAY_LONG[d.num_days_from_monday() as usize]);
@@ -227,14 +241,15 @@ fn nth_label(n: i64) -> String {
 /// out and parts at their default are the same, by-lists in any order.
 pub fn same_rules(a: &Value, b: &Value) -> bool {
     let norm = |v: &Value| -> Vec<String> {
-        let mut out: Vec<String> = v.as_array().map(|a| a.iter().map(|r| {
+        let rules = if v.is_object() { std::slice::from_ref(v) } else { v.as_array().map(Vec::as_slice).unwrap_or_default() };
+        let mut out: Vec<String> = rules.iter().map(|r| {
             let mut r = Rule::parse(r);
             r.by_day.sort_by_key(|(d, n)| (d.num_days_from_monday(), *n));
             r.by_month_day.sort();
             r.by_month.sort();
             r.by_set_pos.sort();
             format!("{:?}", r)
-        }).collect()).unwrap_or_default();
+        }).collect();
         out.sort();
         out
     };
@@ -242,8 +257,7 @@ pub fn same_rules(a: &Value, b: &Value) -> bool {
 }
 
 fn days_in_month(y: i32, m: u32) -> u32 {
-    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    (NaiveDate::from_ymd_opt(ny, nm, 1).unwrap() - NaiveDate::from_ymd_opt(y, m, 1).unwrap()).num_days() as u32
+    (28..=31).rev().find(|d| NaiveDate::from_ymd_opt(y, m, *d).is_some()).unwrap_or(0)
 }
 
 /// Days of month `m` the rule's byDay / byMonthDay give (or the start's day when neither is set).
@@ -261,8 +275,8 @@ fn month_days(r: &Rule, y: i32, m: u32, start_day: u32) -> Vec<NaiveDate> {
         for &(w, nth) in &r.by_day {
             let all: Vec<NaiveDate> = (1..=dim).filter_map(date).filter(|d| d.weekday() == w).collect();
             match nth {
-                Some(n) if n > 0 => out.extend(all.get(n as usize - 1).copied()),
-                Some(n) if n < 0 => out.extend(all.len().checked_sub((-n) as usize).and_then(|i| all.get(i)).copied()),
+                Some(n) if n > 0 => out.extend(usize::try_from(n - 1).ok().and_then(|i| all.get(i)).copied()),
+                Some(n) if n < 0 => out.extend(usize::try_from(n.unsigned_abs()).ok().and_then(|n| all.len().checked_sub(n)).and_then(|i| all.get(i)).copied()),
                 _ => out.extend(all),
             }
         }
@@ -291,18 +305,40 @@ fn apply_set_pos(mut v: Vec<NaiveDateTime>, pos: &[i64]) -> Vec<NaiveDateTime> {
 /// Occurrence starts (wall clock of the event's zone) of one rule from `start`, up to `to`
 /// (exclusive). The start itself is always the first occurrence (RFC 5545 §3.8.5.3; COUNT counts it).
 pub fn rule_starts(start: NaiveDateTime, r: &Rule, to: NaiveDateTime, max: usize) -> Vec<NaiveDateTime> {
+    rule_starts_in(start, r, start, to, max).0
+}
+
+pub(crate) fn has_rule_start(start: NaiveDateTime, rule: &Rule, at: NaiveDateTime) -> bool {
+    at >= start && at.checked_add_signed(Duration::nanoseconds(1))
+        .is_some_and(|end| !rule_starts_in(start, rule, at, end, 1).0.is_empty())
+}
+
+fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: NaiveDateTime, max: usize) -> (Vec<NaiveDateTime>, bool) {
+    let mut out = Vec::new();
+    if start >= to || from >= to || max == 0 { return (out, false); }
+    if start >= from { out.push(start); }
+    if r.count == Some(1) { return (out, false); }
     let t = start.time();
-    let mut out = vec![start];
     let mut n = 1i64;
-    if r.count == Some(1) { return out; }
-    let mut period = 0i64;
-    let mut guard = 0usize;
-    'outer: loop {
-        guard += 1;
-        if guard > 20_000 || out.len() >= max { break; }
+    let interval = r.interval.max(1);
+    let past = |d| d >= to || r.until.is_some_and(|u| d > u);
+    // COUNT needs the occurrences before the requested window. Other rules can seek to it.
+    let age = from.signed_duration_since(start);
+    let years = i64::from(from.year()) - i64::from(start.year());
+    let elapsed = match r.freq.as_str() {
+        "minutely" => age.num_minutes(), "hourly" => age.num_hours(), "daily" => age.num_days(),
+        "weekly" => age.num_weeks(), "monthly" => years * 12 + i64::from(from.month()) - i64::from(start.month()),
+        "yearly" => years, _ => 0,
+    };
+    let first = if r.count.is_some() { 0 } else { (elapsed / interval - 1).max(0) };
+    'outer: for offset in 0..=20_000 {
+        if offset == 20_000 { return (out, true); }
+        let Some(period) = first.checked_add(offset) else { break };
+        let Some(step) = period.checked_mul(interval) else { break };
         let cands: Vec<NaiveDateTime> = match r.freq.as_str() {
             "daily" => {
-                let d = start.date() + Duration::days(period * r.interval);
+                let Some(d) = Duration::try_days(step).and_then(|dt| start.date().checked_add_signed(dt)) else { break };
+                if past(d.and_time(t)) { break; }
                 let ok = (r.by_day.is_empty() || r.by_day.iter().any(|(w, _)| *w == d.weekday()))
                     && (r.by_month.is_empty() || r.by_month.contains(&d.month()))
                     && (r.by_month_day.is_empty() || r.by_month_day.iter().any(|&md| md == d.day() as i64 || md == d.day() as i64 - days_in_month(d.year(), d.month()) as i64 - 1));
@@ -310,31 +346,36 @@ pub fn rule_starts(start: NaiveDateTime, r: &Rule, to: NaiveDateTime, max: usize
             }
             "weekly" => {
                 let off = (start.date().weekday().num_days_from_monday() + 7 - r.first_dow.num_days_from_monday()) % 7;
-                let ws = start.date() - Duration::days(off as i64) + Duration::weeks(period * r.interval);
+                let base = i64::from(start.date().num_days_from_ce()) - i64::from(off);
+                let Some(ws) = step.checked_mul(7).and_then(|n| n.checked_add(base)) else { break };
+                if ws > i64::from(to.date().num_days_from_ce()) || r.until.is_some_and(|u| ws > i64::from(u.date().num_days_from_ce())) { break; }
                 let days: Vec<Weekday> = if r.by_day.is_empty() { vec![start.weekday()] } else { r.by_day.iter().map(|(w, _)| *w).collect() };
-                let v: Vec<NaiveDateTime> = (0..7).map(|i| ws + Duration::days(i)).filter(|d| days.contains(&d.weekday()))
+                let v: Vec<NaiveDateTime> = (0..7).filter_map(|i| i32::try_from(ws + i).ok().and_then(NaiveDate::from_num_days_from_ce_opt)).filter(|d| days.contains(&d.weekday()))
                     .filter(|d| r.by_month.is_empty() || r.by_month.contains(&d.month())).map(|d| d.and_time(t)).collect();
                 apply_set_pos(v, &r.by_set_pos)
             }
             "monthly" => {
-                let m0 = start.month0() as i64 + period * r.interval;
-                let (y, m) = (start.year() + m0.div_euclid(12) as i32, (m0.rem_euclid(12) + 1) as u32);
+                let Some(month) = u32::try_from(step).ok().and_then(|n| start.date().with_day(1)?.checked_add_months(Months::new(n))) else { break };
+                if past(month.and_time(t)) { break; }
+                let (y, m) = (month.year(), month.month());
                 if !r.by_month.is_empty() && !r.by_month.contains(&m) { vec![] } else {
                     apply_set_pos(month_days(r, y, m, start.day()).into_iter().map(|d| d.and_time(t)).collect(), &r.by_set_pos)
                 }
             }
             "yearly" => {
-                let y = start.year() + (period * r.interval) as i32;
+                let Some(year) = i32::try_from(step).ok().and_then(|n| start.year().checked_add(n)).and_then(|y| NaiveDate::from_ymd_opt(y, 1, 1)) else { break };
+                if past(year.and_time(t)) { break; }
+                let y = year.year();
                 let months: Vec<u32> = if r.by_month.is_empty() { vec![start.month()] } else { r.by_month.clone() };
                 let mut v: Vec<NaiveDateTime> = vec![];
                 if r.by_month.is_empty() && r.by_month_day.is_empty() && r.by_day.iter().any(|(_, n)| n.is_some()) {
                     // nth weekday of the year
-                    let all: Vec<NaiveDate> = NaiveDate::from_ymd_opt(y, 1, 1).unwrap().iter_days().take_while(|d| d.year() == y).collect();
+                    let all: Vec<NaiveDate> = year.iter_days().take_while(|d| d.year() == y).collect();
                     for &(w, nth) in &r.by_day {
                         let ds: Vec<&NaiveDate> = all.iter().filter(|d| d.weekday() == w).collect();
                         if let Some(n) = nth {
                             let i = if n > 0 { n - 1 } else { ds.len() as i64 + n };
-                            if let Some(d) = (i >= 0).then(|| ds.get(i as usize)).flatten() { v.push(d.and_time(t)); }
+                            if let Some(d) = usize::try_from(i).ok().and_then(|i| ds.get(i)) { v.push(d.and_time(t)); }
                         }
                     }
                 } else {
@@ -342,25 +383,25 @@ pub fn rule_starts(start: NaiveDateTime, r: &Rule, to: NaiveDateTime, max: usize
                 }
                 apply_set_pos(v, &r.by_set_pos)
             }
-            "hourly" => vec![start + Duration::hours(period * r.interval)],
-            "minutely" => vec![start + Duration::minutes(period * r.interval)],
+            "hourly" | "minutely" => {
+                let advance = if r.freq == "hourly" { Duration::try_hours(step) } else { Duration::try_minutes(step) };
+                let Some(d) = advance.and_then(|dt| start.checked_add_signed(dt)) else { break };
+                vec![d]
+            }
             _ => break,
         };
-        // a period that starts after `to` ends the expansion
-        let period_past = cands.first().is_some_and(|c| *c >= to);
         for c in cands {
             if c <= start { continue; }
-            if r.until.is_some_and(|u| c > u) || c >= to { break 'outer; }
-            if r.count.is_some_and(|k| n >= k) { break 'outer; }
+            if past(c) || r.count.is_some_and(|k| n >= k) { break 'outer; }
             n += 1;
-            out.push(c);
+            if c >= from {
+                if out.len() >= max { return (out, true); }
+                out.push(c);
+            }
         }
-        if period_past || r.count.is_some_and(|k| n >= k) { break; }
-        // runaway: no candidate for very long (a rule that never matches)
-        if period > 50_000 { break; }
-        period += 1;
+        if r.count.is_some_and(|k| n >= k) { break; }
     }
-    out
+    (out, false)
 }
 
 /// One occurrence of an event: its start and end on the event's own clock, its recurrence id
@@ -375,51 +416,60 @@ pub struct Occurrence {
 
 /// The event's duration, an all-day event at least one day.
 pub fn event_duration(e: &Value) -> Duration {
-    let secs = duration_secs(e["duration"].as_str().unwrap_or("")).unwrap_or(if e["showWithoutTime"] == true { 86400 } else { 3600 });
-    let secs = if secs <= 0 && e["showWithoutTime"] == true { 86400 } else { secs.max(0) };
-    Duration::seconds(secs)
+    let all_day = e["showWithoutTime"] == true;
+    let default = if all_day { Duration::days(1) } else { Duration::hours(1) };
+    let duration = e["duration"].as_str().and_then(duration_secs).and_then(Duration::try_seconds).unwrap_or(default);
+    if all_day && duration <= Duration::zero() { default } else { duration.max(Duration::zero()) }
 }
 
 /// The occurrences of `e` whose wall-clock span overlaps [from, to) (wall clock of the event's
 /// zone). Excluded overrides are left out, overrides that move an occurrence are applied and
 /// override dates no rule gives are added.
 pub fn occurrences(e: &Value, from: NaiveDateTime, to: NaiveDateTime) -> Vec<Occurrence> {
-    let Some(start) = e["start"].as_str().and_then(parse_local) else { return vec![] };
+    occurrences_with_limit(e, from, to).0
+}
+
+pub(crate) fn occurrences_with_limit(e: &Value, from: NaiveDateTime, to: NaiveDateTime) -> (Vec<Occurrence>, bool) {
+    let Some(start) = e["start"].as_str().and_then(parse_local) else { return (vec![], false) };
     let dur = event_duration(e);
-    let rules: Vec<Rule> = e["recurrenceRules"].as_array().map(|a| a.iter().map(Rule::parse).collect()).unwrap_or_default();
-    let overrides = e["recurrenceOverrides"].as_object();
-    if rules.is_empty() && overrides.is_none_or(|o| o.is_empty()) {
-        return if start < to && start + dur > from { vec![Occurrence { start, end: start + dur, rid: None, patch: None }] } else { vec![] };
-    }
-    let mut starts: Vec<NaiveDateTime> = vec![];
-    for r in &rules { starts.extend(rule_starts(start, r, to, 100_000)); }
-    if rules.is_empty() { starts.push(start); }
-    // excluded rules (RFC 8984 excludedRecurrenceRules)
-    let excl: Vec<NaiveDateTime> = e["excludedRecurrenceRules"].as_array().map(|a| a.iter().flat_map(|r| rule_starts(start, &Rule::parse(r), to, 100_000)).collect()).unwrap_or_default();
-    starts.retain(|s| !excl.contains(s));
-    let mut keyed: Vec<(NaiveDateTime, Option<Value>)> = vec![];
-    let ovr: Vec<(NaiveDateTime, &Value)> = overrides.map(|o| o.iter().filter_map(|(k, v)| parse_local(k).map(|t| (t, v))).collect()).unwrap_or_default();
-    starts.sort();
-    starts.dedup();
-    for s in starts {
-        let patch = ovr.iter().find(|(k, _)| *k == s).map(|(_, v)| (*v).clone());
-        keyed.push((s, patch));
-    }
-    // RDATE-like override keys no rule gives
-    for (k, v) in &ovr {
-        if !keyed.iter().any(|(s, _)| s == k) && *k < to { keyed.push((*k, Some((*v).clone()))); }
-    }
-    let mut out = vec![];
-    for (rid, patch) in keyed {
-        if patch.as_ref().is_some_and(|p| p["excluded"] == true) { continue; }
-        let s = patch.as_ref().and_then(|p| p["start"].as_str()).and_then(parse_local).unwrap_or(rid);
-        let d = patch.as_ref().and_then(|p| p["duration"].as_str()).and_then(duration_secs).map(Duration::seconds).unwrap_or(dur);
-        if s < to && s + d > from {
-            out.push(Occurrence { start: s, end: s + d, rid: Some(fmt_local(rid)), patch });
+    let rules = rules(e);
+    let excluded = e["excludedRecurrenceRules"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut limited = rules.len() + excluded.len() > MAX_RULES;
+    let mut overrides = HashMap::new();
+    if let Some(raw) = e["recurrenceOverrides"].as_object() {
+        limited |= raw.len() > MAX_OVERRIDES;
+        for (key, value) in raw.iter().take(MAX_OVERRIDES) {
+            if let Some(date) = parse_local(key) { overrides.entry(date).or_insert(value); }
         }
     }
+    let overlap = |s, end| s < to && (end > from || (s == end && s >= from));
+    if rules.is_empty() && excluded.is_empty() && overrides.is_empty() {
+        return (start.checked_add_signed(dur).filter(|end| overlap(start, *end))
+            .map(|end| Occurrence { start, end, rid: None, patch: None }).into_iter().collect(), limited);
+    }
+    let lower = from.checked_sub_signed(dur).unwrap_or(NaiveDateTime::MIN);
+    let mut expand = |rule: &Value| {
+        limited |= SELECTORS.iter().any(|key| rule.get(*key).and_then(Value::as_array).is_some_and(|s| s.len() > MAX_SELECTOR_ENTRIES));
+        let (starts, bounded) = rule_starts_in(start, &Rule::parse(rule), lower, to, MAX_STARTS_IN_WINDOW);
+        limited |= bounded;
+        starts
+    };
+    let mut starts: BTreeSet<_> = rules.iter().take(MAX_RULES).flat_map(&mut expand).collect();
+    if rules.is_empty() { starts.insert(start); }
+    let excl: HashSet<_> = excluded.iter().take(MAX_RULES.saturating_sub(rules.len())).flat_map(expand).collect();
+    starts.retain(|s| !excl.contains(s));
+    // An override can add an occurrence or move one into the window from a distant date.
+    starts.extend(overrides.keys().copied());
+    let mut out: Vec<_> = starts.into_iter().filter_map(|rid| {
+        let patch = overrides.get(&rid).copied();
+        if patch.is_some_and(|p| p["excluded"] == true) { return None; }
+        let s = patch.and_then(|p| p["start"].as_str()).and_then(parse_local).unwrap_or(rid);
+        let d = patch.and_then(|p| p["duration"].as_str()).and_then(duration_secs).and_then(Duration::try_seconds).unwrap_or(dur).max(Duration::zero());
+        let end = s.checked_add_signed(d)?;
+        overlap(s, end).then(|| Occurrence { start: s, end, rid: Some(fmt_local(rid)), patch: patch.cloned() })
+    }).collect();
     out.sort_by_key(|o| o.start);
-    out
+    (out, limited)
 }
 
 /// How many occurrences of `rule` from `series_start` come before `split` (Bulwark
@@ -434,6 +484,59 @@ pub fn occurrences_before(series_start: NaiveDateTime, rule: &Rule, split: Naive
 mod tests {
     use super::*;
     fn dt(s: &str) -> NaiveDateTime { parse_local(s).unwrap() }
+
+    #[test]
+    fn empty_periods_and_extreme_interval_end_at_the_requested_bound() {
+        let start = dt("2040-02-29T09:00:00");
+        for frequency in ["yearly", "monthly", "weekly", "daily", "hourly", "minutely"] {
+            let r = Rule::parse(&json!({"frequency": frequency, "interval": i64::MAX, "byMonth": ["2"]}));
+            assert_eq!(rule_starts(start, &r, dt("2041-03-01T00:00:00"), 100), [start]);
+        }
+        let r = Rule::parse(&json!({"frequency": "yearly", "interval": 1000003}));
+        assert_eq!(rule_starts(start, &r, dt("2041-03-01T00:00:00"), 100), [start]);
+        let never = Rule::parse(&json!({"frequency":"monthly", "byDay":[{"day":"tu", "nthOfPeriod":i64::MIN}]}));
+        assert_eq!(rule_starts(start, &never, dt("2040-04-01T00:00:00"), 100), [start]);
+        assert!(rule_starts(start, &r, start, 100).is_empty());
+        assert!(rule_starts(start, &r, dt("2041-03-01T00:00:00"), 0).is_empty());
+        assert!(parse_local("abcdefghijklmnopqrşü").is_none());
+        assert!(duration_secs("P9223372036854775807W").is_none());
+        assert!(duration_secs("PT9223372036854775807S1S").is_none());
+    }
+
+    #[test]
+    fn recent_windows_seek_old_series_and_include_moved_overrides_once() {
+        let e = json!({"start":"2000-01-01T10:00:00", "duration":"PT1H", "recurrenceRules":[{"frequency":"minutely"}],
+            "recurrenceOverrides": {"2040-02-29T10:00:00":{"excluded":true}, "2099-01-01T10:00:00":{"start":"2040-02-29T10:01:00", "title":"Moved"}}});
+        let got = occurrences(&e, dt("2040-02-29T10:00:00"), dt("2040-02-29T10:03:00"));
+        assert!(got.iter().all(|o| o.rid.as_deref() != Some("2040-02-29T10:00:00")));
+        assert_eq!(got.iter().filter(|o| o.patch.as_ref().is_some_and(|p| p["title"] == "Moved")).count(), 1);
+        assert!(got.iter().any(|o| o.rid.as_deref() == Some("2040-02-29T10:02:00")));
+    }
+
+    #[test]
+    fn a_jscalendar_2_rule_expands_in_the_calendar_window() {
+        let event = json!({"start":"2040-02-29T00:00:00", "duration":"P1D", "showWithoutTime":true,
+            "recurrenceRule":{"frequency":"yearly", "interval":65535}});
+        let leap = occurrences(&event, dt("2040-02-27T00:00:00"), dt("2040-03-05T00:00:00"));
+        assert_eq!(leap.len(), 1);
+        assert_eq!(leap[0].rid.as_deref(), Some("2040-02-29T00:00:00"));
+        assert!(occurrences(&event, dt("2041-02-27T00:00:00"), dt("2041-03-05T00:00:00")).is_empty());
+    }
+
+    #[test]
+    fn minutely_calendar_expansion_reports_a_truncated_window() {
+        let event = json!({"id":"dense", "start":"2026-12-01T00:00:00", "duration":"PT1M",
+            "recurrenceRule":{"frequency":"minutely"}});
+        let start = dt("2026-12-01T00:00:00");
+        let (got, limited) = occurrences_with_limit(&event, start, dt("2026-12-02T00:00:00"));
+        assert_eq!(got.len(), 1440);
+        assert!(!limited);
+        let (got, limited) = occurrences_with_limit(&event, start, dt("2026-12-06T00:00:00"));
+        assert_eq!(got.len(), MAX_STARTS_IN_WINDOW);
+        assert!(limited);
+        let cp = crate::calendar::cal_prefs_of(&crate::settings::Settings::with_prefs(Default::default()));
+        assert!(crate::calendar::expand_with_limit(&[event], &[], &cp, start.date(), dt("2026-12-06T00:00:00").date()).1);
+    }
 
     #[test]
     fn durations_round_trip() {
