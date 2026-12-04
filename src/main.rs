@@ -62,6 +62,7 @@ mod identities;
 mod masked;
 mod subaddr;
 mod jmap;
+mod jmap_discovery;
 mod mail_operations;
 mod mailview;
 mod code_preview;

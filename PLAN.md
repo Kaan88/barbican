@@ -2796,3 +2796,10 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - A confirmed save whose recovery record cannot be deleted records the server draft ID alongside the local recovery file. The mark identifies the saved revision, so recovery skips it immediately, and startup retries deleting them without touching unsaved records.
 - Tray Open and Quit apply immediately, including when a hidden sign-in form has a mailto waiting. New Message and Check Mail still wait for the account transition.
 - Draft saves compute missing attachment metadata from the files present in that revision. The warning clears only after the server confirms a save with the replacement, and removing it before saving keeps the original warning.
+
+## v34-discover
+
+- A blank Server field looks up the email domain's JMAP SRV records on Windows. It tries their HTTPS targets and ports by priority and weight, then tries the domain, mail subdomain and jmap subdomain. Each HTTPS probe gets a two-second deadline and uses the existing same-origin redirect rule.
+- The form debounces address edits, ignores outdated lookups, and shows the winning address in the editable Server field. Password and browser sign-in share discovery and wait for the discovered address to be presented. An explicit server goes directly to sign-in. If all candidates fail, the form asks for a server address.
+- Tests use a fake resolver, a fake prober and a Windows DNS record fixture. The private-desktop sign-in mockups use a demo server and an isolated profile. Review images are under `../review/img/v34-discover/`.
+- Windows passed 2,407 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All four light and dark mockshot probes passed. Background interaction also verified that editing the email preserves a typed server and that the form shows discovery after tray reopen.

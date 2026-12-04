@@ -24,6 +24,8 @@ pub enum Timer {
     DpiLayout,
     /// The search field's text sent after typing stops (U4b runs the search).
     Search,
+    /// Start sign-in discovery after the email or server field settles.
+    SigninDiscovery,
     /// A server-setting write held back while edits keep coming (`server_settings::debounce_delay`).
     ServerWrite,
     /// The open composer's autosave tick (`autosave::TICK`).
@@ -71,7 +73,7 @@ pub enum Timer {
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
 impl Timer {
-    pub const ALL: [Timer; 24] = [Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 25] = [Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -81,6 +83,7 @@ impl Timer {
             Timer::SaveLayout => "mdmail.save-layout",
             Timer::DpiLayout => "mdmail.dpi-layout",
             Timer::Search => "mdmail.search",
+            Timer::SigninDiscovery => "mdmail.signin-discovery",
             Timer::ServerWrite => "mdmail.server-write",
             Timer::Autosave => "mdmail.autosave",
             Timer::Reminders => "mdmail.reminders",
@@ -112,6 +115,7 @@ impl Timer {
             Timer::SaveLayout => Duration::from_millis(500),
             Timer::DpiLayout => Duration::from_millis(60),
             Timer::Search => Duration::from_millis(300),
+            Timer::SigninDiscovery => Duration::from_millis(450),
             Timer::ServerWrite => Duration::from_millis(900),
             Timer::Autosave => crate::autosave::TICK,
             Timer::Reminders => Duration::from_secs(60),
@@ -143,7 +147,7 @@ impl Timer {
     pub fn policy(self) -> Policy {
         match self {
             Timer::Push => Policy::Coalesce,
-            Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
+            Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::SigninDiscovery | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave | Timer::Notices => Policy::Repeat,
             Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult => Policy::Once,
         }
