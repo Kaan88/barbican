@@ -7,6 +7,18 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Contact edits stop when a structured field changed elsewhere, keeping the editor open, and a newer Contacts refresh takes precedence over an older post-save read.
+
+- Contact saves refresh and guard structured values against concurrent edits, preserve full-only streets when adding a city, and offer Retry if the saved card cannot be read. Shared event previews stay read-only until calendar rights are known, and sender photos respect current Contacts access.
+
+- Contact saves preserve structured name and address components and patch individual fields. Activity groups push refreshes and waits for saved contact data, shared calendar previews clear when access changes, and personal sender photos use the login's Contacts account.
+
+- Contact activity refreshes on mail changes and clears cached results when access is revoked or a contact changes. Related-person edits preserve untouched fields, and vCard export includes every relationship type.
+
+- Contact activity follows the account that owns the address book. Paging keeps keyboard focus and drops stale replies, calendar links check the latest occurrence, and recovering a missing related contact keeps its UUID.
+
+- Contact details show paged mail and upcoming events you can open directly. Related people link to contacts in the same address book, with a chooser for duplicate names and a Create contact action for missing people.
+
 - Calendar automatically checks uncertain imports before offering Retry. Moving a series split preserves exceptions on dates that still recur and reports how many were dropped.
 
 - Calendar series splits keep future cancellations and overrides. Import reviews support paging and a draggable scrollbar, and wait for confirmation of uncertain writes. With Tasks off, the assistant uses its calendar tools for events.

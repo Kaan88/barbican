@@ -862,7 +862,14 @@ impl Page {
     /// Whether the list of task `id` takes changes.
     fn task_writable(&self, id: &str) -> bool { self.tasks.iter().find(|t| t.id == id).is_none_or(|t| self.writable(&t.form.list)) }
 
-    pub fn writable(&self, cal: &str) -> bool { self.cals.iter().find(|c| c.id == cal).is_none_or(|c| c.writable) }
+    pub fn writable(&self, cal: &str) -> bool { self.cals.iter().any(|c| c.id == cal && c.writable) }
+
+    pub fn close_event_editor(&mut self, base: &str) -> bool {
+        if self.editor.as_ref().and_then(Editor::event_id) != Some(base) { return false; }
+        self.editor = None;
+        self.ask = None;
+        true
+    }
 
     /// Whether a dialog (the editor or a question) has the keyboard and the pointer.
     pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() }

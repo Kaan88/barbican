@@ -82,17 +82,23 @@ fn framed(ph: &str) -> FramedField { FramedField::new().with_undo().with_placeho
 impl Editor {
     pub fn new(card: Option<&Value>) -> Editor {
         let (form, fields) = contacts_x::editor_of(card);
-        let books: Vec<(String, String)> = crate::contacts::books().iter().filter_map(|b| Some((b["id"].as_str()?.to_string(), b["name"].as_str().unwrap_or("Address book").to_string()))).collect();
+        let account = card.map(crate::contacts::source).map(str::to_owned).or_else(crate::contacts::account).unwrap_or_default();
+        let client = crate::contacts::client();
+        let writable: Vec<_> = crate::contacts::books().into_iter().filter(|b| {
+            crate::contacts::source(b) == account && crate::contacts::writable_book(client.as_deref(), b)
+        }).collect();
+        let books = book_choices(&writable);
         let groups = match card.and_then(|c| c["id"].as_str()) {
             Some(id) => crate::contacts::groups_for(id).into_iter().map(|(i, n, on)| (i, n, on, on)).collect(),
-            None => crate::contacts::groups_for("").into_iter().map(|(i, n, _)| (i, n, false, false)).collect(),
+            None => crate::contacts::groups().into_iter().filter(|g| crate::contacts::source(g) == account)
+                .filter_map(|g| Some((g["id"].as_str()?.into(), crate::contacts::display_name(&g), false, false))).collect(),
         };
         let name = [form.given.as_str(), form.surname.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let has_photo = card.is_some_and(|c| c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo")));
         let mut e = Editor {
             orig: card.cloned(), fields, notes: crate::ui::caret::style(TextArea::with_text(&form.notes)).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.contact-notes"),
             form, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
-            book: crate::contacts::default_book(), books, groups, error: None, scroll: 0.0, area: Rect::default(), content_h: 0.0,
+            book: crate::contacts::default_book_in(&writable), books, groups, error: None, scroll: 0.0, area: Rect::default(), content_h: 0.0,
             initials: String::new(), name_for_tile: name,
         };
         e.build_inputs();
@@ -101,6 +107,31 @@ impl Editor {
     }
 
     pub fn is_new(&self) -> bool { self.orig.is_none() }
+
+    pub fn for_related(source: &Value, preferred: Option<&str>, key: &str) -> Option<Self> {
+        let client = crate::contacts::client();
+        let account = crate::contacts::source(source);
+        let books: Vec<_> = crate::contacts::books().into_iter().filter(|b| {
+            crate::contacts::source(b) == account && crate::contacts::writable_book(client.as_deref(), b)
+                && b["id"].as_str().is_some_and(|id| source["addressBookIds"][id] == true)
+        }).collect();
+        let book = preferred.filter(|id| books.iter().any(|b| b["id"] == *id)).map(str::to_owned)
+            .or_else(|| crate::contacts::default_book_in(&books))?;
+        let mut editor = Self::new(None);
+        editor.book = Some(book);
+        editor.books = book_choices(&books);
+        editor.groups = crate::contacts::groups().into_iter().filter(|g| crate::contacts::source(g) == account)
+            .filter_map(|g| Some((g["id"].as_str()?.into(), crate::contacts::display_name(&g), false, false))).collect();
+        editor.form.referenced_uid = contacts_x::referenced_uid(key);
+        let name = key.trim();
+        let lowered = name.to_ascii_lowercase();
+        let (name, email) = if lowered.starts_with("mailto:") { ("", name[7..].trim()) }
+            else if name.contains(':') { ("", "") }
+            else if name.contains('@') { ("", name) }
+            else { (name, "") };
+        editor.prefill(name, email);
+        Some(editor)
+    }
 
     /// Fills a new contact's first email row and first name (the message body's "Add to
     /// contacts": the address of a mail link and the name shown with it).
@@ -491,4 +522,8 @@ impl Editor {
         let f = &self.fields[i];
         contacts_x::kinds_for(f).0.into_iter().enumerate().map(|(k, l)| (l, MenuCmd::Kind(i, k as i32), k as i32 == f.kind)).collect()
     }
+}
+
+fn book_choices(books: &[Value]) -> Vec<(String, String)> {
+    books.iter().filter_map(|b| Some((b["id"].as_str()?.into(), b["name"].as_str().unwrap_or("Address book").into()))).collect()
 }

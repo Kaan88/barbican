@@ -998,11 +998,14 @@ impl Shell {
         }
         let c = client.clone();
         let source = Arc::downgrade(&client);
-        app::watch_push(client, move |types| {
+        app::watch_push(client, move |types, activity| {
             let Some(source) = source.upgrade() else { return };
             post::hop(move |sh, cx| {
                 if !sh.is_live(&source) { return; }
                 sh.writes_ok();
+                sh.contacts_activity_push(activity.as_ref());
+                // A sharing notice can revoke one calendar while the account still offers Calendar.
+                sh.calendar_activity_push(&source, activity.as_ref().filter(|_| !types.contains("ShareNotification")));
                 sh.push_types.extend(types);
                 sh.timers.arm(Timer::Push, cx.now());
             });
@@ -1626,6 +1629,7 @@ impl Shell {
             if self.allow_full_pim_catch_up(view, cx.now()) { self.full_pim_catch_up(cx, view); }
             return;
         }
+        let contacts_refresh = (view == Contacts).then(crate::contacts::begin_refresh);
         std::thread::spawn(move || {
             let Some(result) = sync::run_deltas(view, &client) else { return };
             post::hop(move |sh, cx| {
@@ -1639,7 +1643,7 @@ impl Shell {
                     if next.apply {
                         match view {
                             Calendar => sh.apply_calendar_push(cx, &client, &ds),
-                            Contacts => sh.apply_contacts_push(&ds),
+                            Contacts => sh.apply_contacts_push(ds, contacts_refresh.expect("contacts refresh generation")),
                             Files => sh.apply_files_push(&ds),
                             Identities => if let Some(ids) = sync::apply_identities(&client, &ds) {
                                 sh.install_sender_identities(cx, &client, &ids);

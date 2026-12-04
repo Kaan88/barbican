@@ -4,18 +4,86 @@ use crate::jmap::Client;
 use crate::ui_types::Color;
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+pub const CAP: &str = "urn:ietf:params:jmap:contacts";
+
+/// The account and server id behind a Contacts view id.
+pub fn server_ref(c: &Client, id: &str) -> (String, String) {
+    let (account, raw) = crate::calendar::split_ns(id);
+    (account.unwrap_or_else(|| c.account_for(CAP)), raw)
+}
+
+pub fn source(value: &Value) -> &str { value["_acc"].as_str().unwrap_or("") }
+
+pub fn raw_id(value: &Value) -> &str {
+    value["_rid"].as_str().or_else(|| value["id"].as_str()).unwrap_or("")
+}
+
+fn namespace(mut value: Value, primary: &str, account: &str) -> Value {
+    let id = raw_id(&value).to_owned();
+    value["_acc"] = json!(account);
+    value["_rid"] = json!(id);
+    value["id"] = json!(crate::calendar::ns(primary, account, &id));
+    if let Some(books) = value["addressBookIds"].as_object() {
+        value["addressBookIds"] = Value::Object(books.iter().map(|(id, on)| {
+            (crate::calendar::ns(primary, account, id), on.clone())
+        }).collect());
+    }
+    value
+}
+
+pub fn writable_book(client: Option<&Client>, book: &Value) -> bool {
+    !client.is_some_and(|c| c.account_read_only(source(book)) == Some(true))
+        && (book["myRights"]["mayWrite"] == true || (client.is_none() && !book["myRights"].is_object()))
+}
+
+/// Recheck the exact destination account and book before creating a card.
+pub fn create_book(c: &Client, account: &str, selected: Option<&str>) -> Result<String, String> {
+    if c.account_read_only(account) == Some(true) { return Err("That account is read-only.".into()); }
+    let ids = selected.map_or(Value::Null, |id| json!([id]));
+    let r = c.call(json!([["AddressBook/get", {"accountId":account,"ids":ids,"properties":["id","isDefault","myRights"]}, "g"]]))?;
+    let list = r.first().filter(|r| r[0] == "AddressBook/get" && r[1]["accountId"] == account)
+        .and_then(|r| r[1]["list"].as_array()).ok_or("Could not verify the address book.")?;
+    let books: Vec<_> = list.iter().filter(|b| b["myRights"]["mayWrite"] == true
+        && selected.is_none_or(|id| b["id"] == id)).cloned().collect();
+    default_book_in(&books).ok_or_else(|| "Choose a writable address book.".into())
+}
 
 #[derive(Default)]
 struct State {
     cards: Vec<Value>,
-    photos: HashMap<String, crate::avatars::ContactPhoto>,
+    photos: HashMap<(String, String), crate::avatars::ContactPhoto>,
+    revisions: HashMap<String, u64>,
+    next_revision: u64,
+    next_refresh: u64,
+    card_refresh: HashMap<String, u64>,
     groups: Vec<Value>,
     books: Vec<Value>,
     query: String,
     /// Sidebar selection (Bulwark ContactCategory): "" all, "book:ID", "group:ID", "kw:NAME", "uncat".
     filter: String,
+}
+
+pub fn begin_refresh() -> u64 {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.next_refresh += 1;
+        s.next_refresh
+    })
+}
+
+pub fn reset_refreshes() { ST.with(|s| s.borrow_mut().card_refresh.clear()); }
+
+pub fn refresh_is_newer(id: &str, generation: u64) -> bool {
+    ST.with(|s| s.borrow().card_refresh.get(id).is_none_or(|last| generation > *last))
+}
+
+fn accept_refresh(id: &str, generation: u64) -> bool {
+    if !refresh_is_newer(id, generation) { return false; }
+    ST.with(|s| s.borrow_mut().card_refresh.insert(id.into(), generation));
+    true
 }
 
 thread_local! {
@@ -70,10 +138,12 @@ pub fn current_filter() -> String { ST.with(|s| s.borrow().filter.clone()) }
 pub fn client() -> Option<Arc<Client>> { CLIENT.with(|c| c.borrow().clone()) }
 pub fn set_client(c: Option<Arc<Client>>) { CLIENT.with(|x| *x.borrow_mut() = c); }
 
-pub fn sender_photo(email: &str) -> Option<crate::avatars::ContactPhoto> {
-    let key = crate::trust::sender_key(email);
+pub fn sender_photo(account: &str, email: &str) -> Option<crate::avatars::ContactPhoto> {
+    let key = (account.to_owned(), crate::trust::sender_key(email));
     ST.with(|s| s.borrow().photos.get(&key).cloned())
 }
+
+pub fn card_revision(id: &str) -> Option<u64> { ST.with(|s| s.borrow().revisions.get(id).copied()) }
 
 /// The cards the list shows (filter and search applied).
 pub fn shown_cards() -> Vec<Value> {
@@ -91,7 +161,9 @@ pub fn shown_cards() -> Vec<Value> {
 /// The default address book: the loaded books' on the UI thread; off it (where nothing is loaded)
 /// the server is asked.
 pub fn default_book_for(c: &Client) -> Option<String> {
-    default_book().or_else(|| server_default_book(c))
+    let acc = c.account_for(CAP);
+    default_book_in(&books().into_iter().filter(|b| source(b).is_empty() || source(b) == acc).collect::<Vec<_>>())
+        .or_else(|| server_default_book(c))
 }
 
 fn server_default_book(c: &Client) -> Option<String> {
@@ -158,33 +230,103 @@ pub fn install(books: Vec<Value>, mut cards: Vec<Value>) {
     groups.sort_by_key(|x| full_name(x).to_lowercase());
     cards.retain(|x| x["kind"].as_str() != Some("group"));
     cards.sort_by_key(|x| full_name(x).to_lowercase());
-    let scope = client().map(|c| format!("{}|{}|{}", c.base, c.username, c.account_for("urn:ietf:params:jmap:contacts"))).unwrap_or_default();
+    let client = client();
     let mut photos = HashMap::new();
     for card in &cards {
         let Some(media) = crate::contacts_x::photo_entry(card).filter(|p| {
             p["uri"].as_str().and_then(crate::vcard::parse_data_uri).is_some() || p["blobId"].is_string()
         }) else { continue };
-        let photo = crate::avatars::ContactPhoto::new(&scope, media);
+        let account = source(card);
+        let scope = client.as_ref().map(|c| format!("{}|{}|{account}", c.base, c.username)).unwrap_or_default();
+        let mut media = media.clone();
+        if !account.is_empty() { media["_acc"] = json!(account); }
+        let photo = crate::avatars::ContactPhoto::new(&scope, &media);
         for email in all(card, "emails", "address") {
-            photos.entry(crate::trust::sender_key(&email)).or_insert_with(|| photo.clone());
+            photos.entry((account.to_owned(), crate::trust::sender_key(&email))).or_insert_with(|| photo.clone());
         }
     }
-    ST.with(|s| { let mut s = s.borrow_mut(); s.books = books; s.cards = cards; s.groups = groups; s.photos = photos; });
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.next_revision = s.next_revision.wrapping_add(1);
+        let previous: HashMap<_, _> = s.cards.iter().filter_map(|c| Some((c["id"].as_str()?, c))).collect();
+        let revisions = cards.iter().filter_map(|card| {
+            let id = card["id"].as_str()?;
+            let revision = if previous.get(id) == Some(&card) {
+                s.revisions.get(id).copied().unwrap_or(s.next_revision)
+            } else { s.next_revision };
+            Some((id.to_owned(), revision))
+        }).collect();
+        s.revisions = revisions;
+        s.books = books;
+        s.cards = cards;
+        s.groups = groups;
+        s.photos = photos;
+    });
+}
+
+/// Install the full snapshot without replacing individual cards read more recently.
+pub fn install_bulk(books: Vec<Value>, mut incoming: Vec<Value>, generation: u64) -> HashSet<String> {
+    let mut installed = HashSet::new();
+    incoming.retain(|c| c["id"].as_str().is_some_and(|id| {
+        accept_refresh(id, generation) && installed.insert(id.to_owned())
+    }));
+    incoming.extend(cards().into_iter().chain(groups()).filter(|c| c["id"].as_str().is_some_and(|id| {
+        // Record removals too, so an older targeted response cannot resurrect a card.
+        !installed.contains(id) && !accept_refresh(id, generation)
+    })));
+    install(books, incoming);
+    installed
 }
 
 /// Apply AddressBook and ContactCard deltas to the books and to every card (groups included).
-fn apply_deltas(books: &mut Vec<Value>, all: &mut Vec<Value>, ds: &[crate::livesync::Applied]) {
+fn apply_deltas(books: &mut Vec<Value>, all: &mut Vec<Value>, primary: &str, ds: &[crate::livesync::Applied]) {
     for (ty, acc, _, d) in ds {
-        let ident = |x: &Value| (acc.clone(), x["id"].as_str().unwrap_or("").to_string());
-        crate::livesync::apply(if ty == "AddressBook" { &mut *books } else { &mut *all }, acc, d, ident, |v| v);
+        let ident = |x: &Value| {
+            let a = source(x);
+            (if a.is_empty() { primary } else { a }.to_owned(), raw_id(x).to_owned())
+        };
+        crate::livesync::apply(if ty == "AddressBook" { &mut *books } else { &mut *all }, acc, d, ident, |v| namespace(v, primary, acc));
     }
 }
 
 /// Live update (livesync): apply the deltas to the held books and cards.
-pub fn apply_live(ds: &[crate::livesync::Applied]) {
+pub fn apply_live(mut ds: Vec<crate::livesync::Applied>, generation: u64) {
     let (mut books, mut all) = ST.with(|s| { let s = s.borrow(); (s.books.clone(), s.cards.iter().chain(s.groups.iter()).cloned().collect::<Vec<_>>()) });
-    apply_deltas(&mut books, &mut all, ds);
+    let primary = account().unwrap_or_default();
+    for (ty, account, _, delta) in &mut ds {
+        if ty != "ContactCard" { continue; }
+        let accept = |id: &str| accept_refresh(&crate::calendar::ns(&primary, account, id), generation);
+        delta.destroyed.retain(|id| accept(id));
+        delta.fetched.retain(|card| card["id"].as_str().is_some_and(accept));
+    }
+    apply_deltas(&mut books, &mut all, &primary, &ds);
     install(books, all);
+}
+
+/// Read one card and the state it was read at, in its owning account.
+pub fn read_card(c: &Client, account: &str, id: &str) -> Result<(Option<Value>, String), String> {
+    let responses = c.call(json!([["ContactCard/get", {"accountId": account, "ids": [id]}, "g"]]))?;
+    let response = responses.first().ok_or("No contact response.")?;
+    if response[0] == "error" { return Err(crate::jmap::method_error(&response[1])); }
+    let data = &response[1];
+    let state = data["state"].as_str().ok_or("No contact state returned.")?;
+    if response[0] != "ContactCard/get" || data["accountId"] != account { return Err("Unexpected contact response.".into()); }
+    if let Some(card) = data["list"].as_array().into_iter().flatten().find(|card| card["id"] == id) {
+        return Ok((Some(namespace(card.clone(), &c.account_for(CAP), account)), state.into()));
+    }
+    if data["notFound"].as_array().is_some_and(|ids| ids.iter().any(|missing| missing == id)) {
+        return Ok((None, state.into()));
+    }
+    Err("The server did not return the contact.".into())
+}
+
+pub fn install_read_card(id: &str, card: Option<Value>, generation: u64) {
+    if !accept_refresh(id, generation) { return; }
+    let mut all = cards();
+    all.extend(groups());
+    all.retain(|c| c["id"] != id);
+    all.extend(card);
+    install(books(), all);
 }
 
 /// The account the address books were loaded from.
@@ -200,31 +342,66 @@ pub struct Fetched {
     /// The server offers the directory (principals); hand to `contacts_x::set_has_principals` on
     /// the UI thread.
     pub has_principals: bool,
+    complete: bool,
 }
 
 impl Fetched {
     /// Both states recorded: only then can push keep the view fresh.
-    pub fn complete(&self) -> bool { self.states.len() == 2 }
+    pub fn complete(&self) -> bool { self.complete }
 }
 
 /// Read the address books and every card. None when the account has no contacts.
 pub fn fetch(c: &Client) -> Option<Result<Fetched, String>> {
-    if !c.has("urn:ietf:params:jmap:contacts") { return None; }
-    let acc = c.account_for("urn:ietf:params:jmap:contacts");
-    let mut states: Vec<(String, String, String)> = vec![];
-    Some((|| {
-        // Stalwart leaves shareWith and myRights out by default (Bulwark client.ts:613 ADDRESS_BOOK_PROPERTIES)
-        let r = c.call(json!([["AddressBook/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "description", "sortOrder", "isDefault", "isSubscribed", "shareWith", "myRights"]}, "a"]]))?;
-        let books = r[0][1]["list"].as_array().cloned().unwrap_or_default();
-        // live updates (livesync): the states the view is read at, the cards' before the read
-        if let (Some(bs), Some(cs)) = (r[0][1]["state"].as_str(), crate::livesync::state_of(c, "ContactCard", &acc)) {
-            states = vec![("AddressBook".into(), acc.clone(), bs.into()), ("ContactCard".into(), acc.clone(), cs)];
+    if !c.has(CAP) { return None; }
+    let primary = c.account_for(CAP);
+    let session = c.session_snapshot();
+    let mut accounts = vec![];
+    if let Some(all) = session["accounts"].as_object() {
+        if session["primaryAccounts"][CAP] == primary || all[&primary]["accountCapabilities"].get(CAP).is_some() {
+            accounts.push(primary.clone());
         }
-        // every card, paged past the server's query cap, fetched in maxObjectsInGet chunks
-        let ids = c.query_all("ContactCard/query", &acc, json!({}))?;
-        let cards = c.get_all("ContactCard/get", &acc, &ids, None)?;
-        Ok(Fetched { books, cards, states, has_principals: c.has("urn:ietf:params:jmap:principals") })
+        accounts.extend(all.iter().filter(|(id, a)| **id != primary && a["accountCapabilities"].get(CAP).is_some()).map(|(id, _)| id.clone()));
+    } else {
+        accounts.push(primary.clone());
+    }
+    if accounts.is_empty() { return None; }
+    Some((|| {
+        let mut result = Fetched { complete: true, has_principals: c.has("urn:ietf:params:jmap:principals"), ..Fetched::default() };
+        let mut failure = None;
+        let mut loaded = false;
+        for account in accounts {
+            match fetch_in(c, &account) {
+                Ok((books, cards, states)) => {
+                    loaded = true;
+                    result.books.extend(books.into_iter().map(|v| namespace(v, &primary, &account)));
+                    result.cards.extend(cards.into_iter().map(|v| namespace(v, &primary, &account)));
+                    result.complete &= states.len() == 2;
+                    result.states.extend(states);
+                }
+                Err(error) => {
+                    result.complete = false;
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        if loaded { Ok(result) } else { Err(failure.unwrap_or_else(|| "Could not load the address books.".into())) }
     })())
+}
+
+fn fetch_in(c: &Client, acc: &str) -> Result<(Vec<Value>, Vec<Value>, Vec<crate::livesync::Step>), String> {
+    let mut states = vec![];
+    // Stalwart leaves shareWith and myRights out by default.
+    let r = c.call(json!([["AddressBook/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "description", "sortOrder", "isDefault", "isSubscribed", "shareWith", "myRights"]}, "a"]]))?;
+    let response = r.first().filter(|r| r[0] == "AddressBook/get" && r[1]["accountId"] == acc)
+        .ok_or("Unexpected address book response.")?;
+    let books = response[1]["list"].as_array().cloned().unwrap_or_default();
+    // Keep the states from before the cards were read so push can catch up.
+    if let (Some(bs), Some(cs)) = (response[1]["state"].as_str(), crate::livesync::state_of(c, "ContactCard", acc)) {
+        states = vec![("AddressBook".into(), acc.into(), bs.into()), ("ContactCard".into(), acc.into(), cs)];
+    }
+    let ids = c.query_all("ContactCard/query", acc, json!({}))?;
+    let cards = c.get_all("ContactCard/get", acc, &ids, None)?;
+    Ok((books, cards, states))
 }
 
 /// Whether a dropped load must also take the view's client back: only when the client it set is
@@ -236,9 +413,10 @@ pub fn drop_client(same_client: bool, login_is_current: bool) -> bool { same_cli
 fn bare(k: &str) -> &str { k.strip_prefix("urn:uuid:").unwrap_or(k) }
 
 /// Whether `card` is a member of `group` (members keyed by uid, bare or urn:uuid:, or by id; Bulwark).
-fn is_member(group: &Value, card: &Value) -> bool {
+pub fn is_member(group: &Value, card: &Value) -> bool {
+    if source(group) != source(card) { return false; }
     let uid = card["uid"].as_str().map(bare).unwrap_or("");
-    let id = card["id"].as_str().unwrap_or("");
+    let id = raw_id(card);
     group["members"].as_object().is_some_and(|m| m.iter().any(|(k, v)| *v == Value::Bool(true) && (bare(k) == id || (!uid.is_empty() && bare(k) == uid))))
 }
 
@@ -469,16 +647,21 @@ pub fn card_from_detail(d: &ContactDetail) -> Result<Value, String> {
 /// Save a card from `card_from_detail`: update `id`, or create it (empty `id`) in `chosen_book`,
 /// else the default book, else a new "Contacts" book (a fresh account has none).
 pub fn save_card(c: &Client, id: &str, mut card: Value, chosen_book: Option<String>) -> Result<(), String> {
-    let acc = c.account_for("urn:ietf:params:jmap:contacts");
     if !id.is_empty() {
-        return c.update("ContactCard/set", &acc, vec![(id.to_string(), card)]).and_then(|(_, bad)| if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) });
+        let (acc, id) = server_ref(c, id);
+        return c.update("ContactCard/set", &acc, vec![(id, card)]).and_then(|(_, bad)| if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) });
     }
     // the local list may not be loaded yet: ask the server before creating a book
-    let book = match chosen_book.or_else(default_book).or_else(|| server_default_book(c)) {
-        Some(b) => b,
-        None => c.call(json!([["AddressBook/set", {"accountId": acc, "create": {"b": {"name": "Contacts"}}, "onSuccessSetIsDefault": "#b"}, "a"]]))
+    let chosen = chosen_book.or_else(|| default_book_for(c));
+    let (acc, book) = match chosen {
+        Some(b) => server_ref(c, &b),
+        None => {
+            let acc = c.account_for(CAP);
+            let book = c.call(json!([["AddressBook/set", {"accountId": acc, "create": {"b": {"name": "Contacts"}}, "onSuccessSetIsDefault": "#b"}, "a"]]))
             .and_then(|r| r[0][1]["created"]["b"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["b"])))
-            .map_err(|e| format!("No address book: {e}"))?,
+            .map_err(|e| format!("No address book: {e}"))?;
+            (acc, book)
+        }
     };
     let obj = card.as_object_mut().ok_or("Not a card")?;
     obj.retain(|_, v| !v.is_null());
@@ -491,8 +674,8 @@ pub fn save_card(c: &Client, id: &str, mut card: Value, chosen_book: Option<Stri
 
 pub fn delete_card(c: &Client, id: &str) -> Result<(), String> {
     if id.is_empty() { return Ok(()); }
-    let acc = c.account_for("urn:ietf:params:jmap:contacts");
-    c.call(json!([["ContactCard/set", {"accountId": acc, "destroy": [id]}, "d"]])).map(|_| ())
+    let (acc, id) = server_ref(c, id);
+    card_set_in(c, &acc, json!({"destroy": [id]}))
 }
 
 // ---------------- groups & categories (context menus, sidebar) ----------------
@@ -502,7 +685,8 @@ pub fn groups_for(contact: &str) -> Vec<(String, String, bool)> {
     ST.with(|s| {
         let s = s.borrow();
         let card = s.cards.iter().find(|c| c["id"] == contact);
-        s.groups.iter().map(|g| (g["id"].as_str().unwrap_or("").to_string(), full_name(g), card.is_some_and(|c| is_member(g, c)))).collect()
+        s.groups.iter().filter(|g| card.is_none_or(|c| source(c) == source(g)))
+            .map(|g| (g["id"].as_str().unwrap_or("").to_string(), full_name(g), card.is_some_and(|c| is_member(g, c)))).collect()
     })
 }
 
@@ -528,7 +712,10 @@ pub fn book_info(id: &str) -> Option<(String, bool)> {
 
 /// The loaded books' default (the one marked default, else the first). UI thread.
 pub fn default_book() -> Option<String> {
-    ST.with(|s| default_book_in(&s.borrow().books))
+    let account = account();
+    ST.with(|s| default_book_in(&s.borrow().books.iter().filter(|b| {
+        account.as_ref().is_none_or(|a| source(b) == a)
+    }).cloned().collect::<Vec<_>>()))
 }
 
 /// The default of `books`: the one marked default, else the first.
@@ -544,8 +731,7 @@ fn with_keyword<'a>(cards: &'a [Value], k: &str) -> Vec<&'a Value> {
 fn ptr(k: &str) -> String { k.replace('~', "~0").replace('/', "~1") }
 
 /// A ContactCard/set call; the first refused create, update or destroy is the error.
-pub fn card_set(c: &Client, args: Value) -> Result<(), String> {
-    let acc = c.account_for("urn:ietf:params:jmap:contacts");
+fn card_set_in(c: &Client, acc: &str, args: Value) -> Result<(), String> {
     let mut a = args;
     a["accountId"] = json!(acc);
     let r = c.call(json!([["ContactCard/set", a, "s"]]))?;
@@ -556,13 +742,19 @@ pub fn card_set(c: &Client, args: Value) -> Result<(), String> {
     Ok(())
 }
 
+pub fn patch_card(c: &Client, id: &str, patch: Value) -> Result<(), String> {
+    let (acc, id) = server_ref(c, id);
+    card_set_in(c, &acc, json!({"update": {id: patch}}))
+}
+
 /// New group (JSContact Card of kind "group") in address book `book` (the default one:
 /// [`default_book`] on the UI thread, or [`default_book_for`]), optionally with a first member.
 pub fn create_group(c: &Client, book: Option<&str>, name: &str, first_member: Option<String>) -> Result<(), String> {
     let book = book.ok_or("No address book to put the group in")?;
+    let (acc, book) = server_ref(c, book);
     let mut g = json!({"@type": "Card", "version": "1.0", "kind": "group", "name": {"full": name}, "addressBookIds": { book: true }, "members": {}});
     if let Some(m) = first_member { g["members"][m] = json!(true); }
-    card_set(c, json!({"create": {"g": g}}))
+    card_set_in(c, &acc, json!({"create": {"g": g}}))
 }
 
 /// The patch adding `uid` to `group` or taking it out (removing drops the key the group actually
@@ -582,7 +774,7 @@ pub fn member_patch(group: &Value, uid: &str, on: bool) -> Option<Value> {
 pub fn set_member(c: &Client, group: &Value, uid: &str, on: bool) -> Result<(), String> {
     let id = group["id"].as_str().ok_or("No such group")?;
     let patch = member_patch(group, uid, on).ok_or("The contact is not in this group")?;
-    card_set(c, json!({"update": { id: patch }}))
+    patch_card(c, id, patch)
 }
 
 /// The card's whole keywords map with `set` added and `clear` taken off; Stalwart refuses a
@@ -599,7 +791,7 @@ pub fn keywords_with(card: &Value, set: &[&str], clear: &[&str]) -> Value {
 pub fn set_keyword(c: &Client, card: &Value, k: &str, on: bool) -> Result<(), String> {
     let id = card["id"].as_str().ok_or("No such contact")?;
     let kw = if on { keywords_with(card, &[k], &[]) } else { keywords_with(card, &[], &[k]) };
-    card_set(c, json!({"update": { id: {"keywords": kw} }}))
+    patch_card(c, id, json!({"keywords": kw}))
 }
 
 /// The update renaming category `old` to `new` on every card of `cards` that has it; `None`
@@ -624,13 +816,29 @@ pub fn delete_keyword_update(cards: &[Value], k: &str) -> Option<Value> {
 /// Rename a category on every contact of `cards` (the loaded ones: [`cards`] on the UI thread)
 /// that has it (Bulwark renameKeyword). The list's filter follows with [`keyword_renamed`].
 pub fn rename_keyword(c: &Client, cards: &[Value], old: &str, new: &str) -> Result<(), String> {
-    match rename_keyword_update(cards, old, new) { Some(u) => card_set(c, json!({"update": u})), None => Ok(()) }
+    if let Some(u) = rename_keyword_update(cards, old, new) { patch_cards(c, u)?; }
+    Ok(())
 }
 
 /// Take a category off every contact of `cards` that has it (Bulwark deleteCategory). The list's
 /// filter follows with [`keyword_deleted`].
 pub fn delete_keyword(c: &Client, cards: &[Value], k: &str) -> Result<(), String> {
-    match delete_keyword_update(cards, k) { Some(u) => card_set(c, json!({"update": u})), None => Ok(()) }
+    if let Some(u) = delete_keyword_update(cards, k) { patch_cards(c, u)?; }
+    Ok(())
+}
+
+fn patch_cards(c: &Client, update: Value) -> Result<(), String> {
+    let mut batches: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
+    for (id, patch) in update.as_object().into_iter().flatten() {
+        let (account, id) = server_ref(c, id);
+        batches.entry(account).or_default().insert(id, patch.clone());
+    }
+    for (account, batch) in batches {
+        for chunk in batch.into_iter().collect::<Vec<_>>().chunks(c.max_set()) {
+            card_set_in(c, &account, json!({"update": chunk.iter().cloned().collect::<serde_json::Map<_, _>>()}))?;
+        }
+    }
+    Ok(())
 }
 
 /// A category was renamed: a list filtered by it follows (UI thread).
@@ -659,6 +867,59 @@ mod live_tests {
     use crate::livesync::Delta;
 
     #[test]
+    fn contacts_loads_primary_and_shared_books_and_deltas_keep_colliding_ids_separate() {
+        let mut c = Client::fake("https://mail.example.test", "A", &[CAP], |calls| {
+            Ok(calls.as_array().unwrap().iter().map(|call| {
+                let account = call[1]["accountId"].as_str().unwrap();
+                assert!(matches!(account, "B" | "C"));
+                let mut body = json!({"accountId":account,"state":"s"});
+                match call[0].as_str().unwrap() {
+                    "ContactCard/query" => { body["ids"] = json!(["same"]); body["total"] = json!(1); }
+                    "ContactCard/get" => {
+                        body["list"] = if call[1]["ids"] == json!([]) { json!([]) } else {
+                            json!([{"id":"same","name":{"full":account},"addressBookIds":{"book":true}}])
+                        };
+                    }
+                    "AddressBook/get" => { body["list"] = json!([{"id":"book","myRights":{"mayWrite":true}}]); }
+                    _ => panic!("unexpected method"),
+                }
+                json!([call[0],body,call[2]])
+            }).collect())
+        });
+        c.session["primaryAccounts"][CAP] = json!("B");
+        c.session["accounts"] = json!({"A":{"accountCapabilities":{}},"B":{"accountCapabilities":{CAP:{}}},"C":{"accountCapabilities":{CAP:{}}}});
+        c.set_live_session(c.session.clone());
+        let mut loaded = fetch(&c).unwrap().unwrap();
+        assert!(loaded.complete());
+        assert_eq!(loaded.states.len(), 4);
+        assert_eq!(loaded.cards[0]["id"], "same");
+        assert_eq!(loaded.cards[1]["id"], "C~same");
+        assert_eq!(loaded.cards[1]["addressBookIds"], json!({"C~book":true}));
+        assert_eq!(loaded.books[1]["id"], "C~book");
+        assert_eq!(source(&loaded.cards[1]), "C");
+        let delta = ("ContactCard".into(), "C".into(), "s".into(), Delta {
+            destroyed: vec!["same".into()], fetched: vec![], state: "t".into(),
+        });
+        apply_deltas(&mut loaded.books, &mut loaded.cards, "B", &[delta]);
+        assert_eq!(loaded.cards.len(), 1);
+        assert_eq!(source(&loaded.cards[0]), "B");
+    }
+
+    #[test]
+    fn a_book_that_lost_write_access_is_rejected_before_contact_set() {
+        let c = Client::fake("https://mail.example.test", "A", &[CAP], |calls| {
+            let call = &calls[0];
+            assert_eq!(call[0], "AddressBook/get");
+            assert_eq!(call[1]["accountId"], "B");
+            assert_eq!(call[1]["ids"], json!(["book"]));
+            Ok(vec![json!(["AddressBook/get", {"accountId":"B","list":[{"id":"book","myRights":{"mayWrite":false}}]}, "g"])])
+        });
+        let form = crate::contacts_x::Form { given: "Contact".into(), ..Default::default() };
+        let error = crate::contacts_x::save_contact(&c, None, &form, &[], &crate::contacts_x::PhotoEdit::Unchanged, Some("B~book".into())).unwrap_err();
+        assert!(error.contains("writable address book"));
+    }
+
+    #[test]
     fn live_deltas_update_books_cards_and_groups() {
         let mut books = vec![json!({"id": "b1", "name": "Personal"}), json!({"id": "b2", "name": "Old"})];
         let mut all = vec![json!({"id": "k1", "name": {"full": "Ann"}, "emails": {"e": {"address": "a@example.test"}}}), json!({"id": "g1", "kind": "group", "name": {"full": "Team"}})];
@@ -666,7 +927,7 @@ mod live_tests {
             ("AddressBook".to_string(), "A".to_string(), "s".to_string(), Delta { destroyed: vec!["b2".into()], fetched: vec![json!({"id": "b3", "name": "Work"})], state: "t".into() }),
             ("ContactCard".to_string(), "A".to_string(), "s".to_string(), Delta { destroyed: vec!["g1".into()], fetched: vec![json!({"id": "k1", "name": {"full": "Ann B"}}), json!({"id": "k2", "name": {"full": "Cy"}})], state: "t".into() }),
         ];
-        apply_deltas(&mut books, &mut all, &ds);
+        apply_deltas(&mut books, &mut all, "A", &ds);
         assert_eq!(books.iter().map(|b| b["id"].as_str().unwrap()).collect::<Vec<_>>(), ["b1", "b3"]);
         assert_eq!(all.iter().map(|c| full_name(c)).collect::<Vec<_>>(), ["Ann B", "Cy"]);
         assert!(all[0].get("emails").is_none(), "an updated card is replaced whole");
