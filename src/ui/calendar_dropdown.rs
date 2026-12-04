@@ -220,4 +220,29 @@ mod tests {
         assert!(finished(false, false, true, &release, &InputOutcome::Redraw));
         assert!(!finished(false, false, true, &release, &InputOutcome::Unused));
     }
+
+    #[test]
+    fn tab_order_wraps_in_both_directions_and_handles_a_missing_stop() {
+        let stops = [Stop::Field(1), Stop::Dropdown(2), Stop::Field(3)];
+        assert!(matches!(next_stop(&stops, Stop::Field(1), false), Stop::Dropdown(2)));
+        assert!(matches!(next_stop(&stops, Stop::Dropdown(2), false), Stop::Field(3)));
+        assert!(matches!(next_stop(&stops, Stop::Field(3), false), Stop::Field(1)));
+        assert!(matches!(next_stop(&stops, Stop::Field(1), true), Stop::Field(3)));
+        assert!(matches!(next_stop(&stops, Stop::Field(9), true), Stop::Field(3)));
+        assert!(matches!(next_stop(&stops, Stop::Field(9), false), Stop::Field(1)));
+    }
+
+    #[test]
+    fn tab_closes_an_open_list_without_committing_its_highlight() {
+        let rect = Rect::new(10.0, 10.0, 160.0, 28.0);
+        for mods in [Mods::default(), Mods { shift: true, ..Mods::default() }] {
+            let mut drop = Drop::new((), rect, vec![("One".into(), None), ("Two".into(), None)], 0);
+            assert!(drop.widget.open_menu(rect).is_some());
+            drop.widget.key(rect, &KeyName::Down, Mods::default());
+            assert_eq!(drop.widget.menu().unwrap().hover, Some(1));
+            assert!(matches!(drop.widget.key(rect, &KeyName::Tab, mods), dropdown::Outcome::Closed));
+            assert_eq!(drop.widget.selected(), Some(0));
+            assert!(!drop.is_open());
+        }
+    }
 }

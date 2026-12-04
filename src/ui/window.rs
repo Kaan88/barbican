@@ -2686,11 +2686,6 @@ impl Shell {
             Pick::Body(c) => return self.body_chose(cx, c),
             Pick::Edit(a) => return self.settings_edit(cx, a),
             Pick::Admin(i) => return self.admin_range(cx, i),
-            Pick::Ident(key, asks) => {
-                self.settings_button(cx, &key);
-                if asks { self.status = "Open the menu and choose Delete again to delete this address.".into(); }
-                return cx.request_redraw_all();
-            }
         };
         match a {
             Acct::Switch(i) if self.accounts.get(i).is_some_and(|a| a.needs_attention) => self.manage_accounts(cx),
@@ -4539,6 +4534,7 @@ impl App for Shell {
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
+        self.settings_dismiss_external_popup(cx, &event);
         if matches!(event, Event::Focus(false)) {
             if let Some(composer) = self.composer.as_mut() { composer.seal_body_edit(); }
         }

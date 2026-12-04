@@ -20,6 +20,7 @@ use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::settings::{ControlPress, Form, LayoutPreview, Outcome, Row, RowControls, Slot, Style, ThemeCard, ThemePreview, Value as FormValue, INLINE_COLUMN_W};
 use mdshared_ui::theme::Palette;
+use mdshared_ui::menu::{Item, MarkedItem};
 use serde_json::{json, Value};
 
 /// The shaped text route of a pointer event: its time, the window's Gfx and the scale.
@@ -83,6 +84,29 @@ fn assistant_feedback_ink(pal: &Palette, ok: Option<bool>) -> mdshared_ui::gfx::
     }
 }
 
+fn identity_items(flags: &[String]) -> Vec<MarkedItem<()>> {
+    use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_SET_PRIMARY};
+    let has = |f: &str| flags.iter().any(|x| x == f);
+    let mut items = Vec::new();
+    if has(IDENT_SET_PRIMARY) {
+        items.push(Item::new((), "Set as primary").icon(crate::ui::icons::STAR).into());
+    }
+    items.push(Item::new((), if has(IDENT_ARMED) { "Click again to delete" } else { "Delete" })
+        .icon(crate::ui::icons::DELETE).enabled(has(IDENT_DELETE)).danger());
+    items
+}
+
+fn identity_action(row: &SettingRow, item: usize) -> Act {
+    use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_SET_PRIMARY};
+    let Some(id) = row.key.strip_prefix("server.ident.edit:") else { return Act::None };
+    let has = |f: &str| row.options.iter().any(|x| x == f);
+    if item == 0 && has(IDENT_SET_PRIMARY) {
+        Act::IdentAction { key: format!("server.ident.primary:{id}"), asks: false }
+    } else if item == usize::from(has(IDENT_SET_PRIMARY)) && has(IDENT_DELETE) {
+        Act::IdentAction { key: format!("server.ident.delete:{id}"), asks: !has(IDENT_ARMED) }
+    } else { Act::None }
+}
+
 /// What a change or a press asks of the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
@@ -98,9 +122,8 @@ pub enum Act {
     Applied(String),
     /// A key the page does not use: the window's shortcuts may have it.
     Unused,
-    /// An address row's overflow button: the window opens its menu at `anchor`. `key` is the row's
-    /// Edit key (`server.ident.edit:ID`), `flags` what the menu offers (`server_settings::IDENT_*`).
-    IdentMenu { key: String, anchor: Rect, flags: Vec<String> },
+    /// An address action and whether deletion needs a second confirmation.
+    IdentAction { key: String, asks: bool },
     /// A change on a server-backed page (`server_settings::edit`): the window writes it.
     Server(String, Value),
 }
@@ -436,6 +459,13 @@ impl Page {
     /// Whether a dropdown's menu or a colour picker is open (the form says; only the menu's fade reads it).
     pub fn dropdown_open(&self) -> bool { self.form.popup_open() }
 
+    /// Dismiss a form popup without choosing an item or moving focus.
+    pub fn dismiss_popup(&mut self) -> bool {
+        if !self.form.popup_open() { return false; }
+        let _ = self.form.key(&KeyName::Escape, Mods::default(), None);
+        !self.form.popup_open()
+    }
+
     fn title_of(&self, id: &str) -> String { self.tabs.iter().find(|t| t.id == id).map(|t| t.label.clone()).unwrap_or_default() }
 
     /// The search field's text changed: the list keeps the pages with a match (in the page's
@@ -692,8 +722,8 @@ impl Page {
                 self.form.describe_group(&row.label, " ");
             }
             // an address: Edit, the Primary pill and the overflow button, drawn and stepped
-            // through by the form (`RowControls`); the overflow opens the window's own menu
-            // (`more_reported`). Every other action row has its mark taken off: marks are kept by
+            // through by the form (`RowControls`), including the overflow menu. Other action
+            // rows have their mark taken off: marks are kept by
             // id through `set_rows`
             if form_row(r as u32, row).is_some_and(|f| matches!(f, Row::Action { .. })) {
                 let has = |f: &str| row.options.iter().any(|x| x == f);
@@ -701,7 +731,7 @@ impl Page {
                 if row.kind == "identity" {
                     c = c.button(row.text.clone());
                     if has(crate::server_settings::IDENT_PRIMARY) { c = c.pill("Primary"); }
-                    if has(crate::server_settings::IDENT_MORE) { c = c.more_reported(); }
+                    if has(crate::server_settings::IDENT_MORE) { c = c.more_items_full(identity_items(&row.options)); }
                 }
                 self.form.show_with_controls(r as u32, c);
             }
@@ -932,10 +962,10 @@ impl Page {
                         Act::Redraw
                     }
                     "button" | "memory-note" => Act::Button(r.key.clone()),
-                    // an address's Edit, or its overflow button (the window's menu under it)
+                    // An address's Edit button or chosen overflow action.
                     "identity" => match self.form.take_control_press() {
                         Some(ControlPress { slot: Slot::Button, .. }) => Act::Button(r.key.clone()),
-                        Some(ControlPress { slot: Slot::More, .. }) => self.identity_menu(id as usize),
+                        Some(ControlPress { slot: Slot::More, item: Some(item), .. }) => identity_action(r, item),
                         _ => Act::None,
                     },
                     _ => Act::None,
@@ -1226,17 +1256,11 @@ impl Page {
         }
     }
 
-    /// The overflow menu of address row `i` (where its button was drawn).
-    fn identity_menu(&self, i: usize) -> Act {
-        let Some(r) = self.rows.get(i) else { return Act::None };
-        let anchor = self.form_index(i).map(|f| self.form.slot_rect(f, Slot::More)).unwrap_or_default();
-        Act::IdentMenu { key: r.key.clone(), anchor, flags: r.options.clone() }
-    }
-
     /// The overflow menu of address row `i`, for the automation (`settings more N`).
-    pub fn open_identity_menu(&self, i: usize) -> Act {
+    pub fn open_identity_menu(&mut self, i: usize) -> Act {
         match self.rows.get(i) {
-            Some(r) if r.kind == "identity" && r.options.iter().any(|f| f == crate::server_settings::IDENT_MORE) => self.identity_menu(i),
+            Some(r) if r.kind == "identity" && r.options.iter().any(|f| f == crate::server_settings::IDENT_MORE)
+                && self.form.open_more(i as u32) => Act::Redraw,
             _ => Act::None,
         }
     }
@@ -1602,6 +1626,71 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn identity_overflow_keyboard_actions_and_confirmation() {
+        use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_MORE, IDENT_SET_PRIMARY};
+        let mut page = Page::new(false, settings::Account::default());
+        page.rows = vec![SettingRow { kind: "identity".into(), key: "server.ident.edit:alias".into(),
+            label: "Alias".into(), text: "Edit".into(),
+            options: [IDENT_MORE, IDENT_SET_PRIMARY, IDENT_DELETE].into_iter().map(str::to_string).collect(),
+            ..Default::default() }];
+        page.form.set_rows(vec![form_row(0, &page.rows[0]).unwrap()]);
+        page.decorate();
+        let mut bmp = mdshared_text::Bitmap::new(1000, 700);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 1000.0, 700.0), true);
+        assert!(page.form.focus_row(0));
+        let plain = Mods::default();
+        page.form.key(&KeyName::Tab, plain, None);
+        page.form.key(&KeyName::Tab, plain, None);
+        assert_eq!(page.form.focus_slot(), Some((0, Slot::More)));
+        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::Redraw);
+        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::IdentAction { key: "server.ident.primary:alias".into(), asks: false });
+        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::Redraw);
+        page.key(&KeyName::Down, plain, None);
+        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::IdentAction { key: "server.ident.delete:alias".into(), asks: true });
+        page.rows[0].options.push(IDENT_ARMED.into());
+        assert_eq!(identity_action(&page.rows[0], 1), Act::IdentAction { key: "server.ident.delete:alias".into(), asks: false });
+        page.rows[0].options.retain(|v| v != IDENT_DELETE);
+        assert_eq!(identity_action(&page.rows[0], 1), Act::None);
+    }
+
+    #[test]
+    fn identity_overflow_pointer_escape_and_focus_after_reload() {
+        let mut page = Page::new(false, settings::Account::default());
+        page.srv = Some(crate::server_settings::demo_identities());
+        assert!(page.open_id("account"));
+        let i = page.rows.iter().position(|r| r.key == "server.ident.edit:i2").unwrap();
+        let fi = page.form_index(i).unwrap();
+        let mut bmp = mdshared_text::Bitmap::new(1280, 1600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let bounds = Rect::new(0.0, 0.0, 1280.0, 1600.0);
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, bounds, true);
+        let more = page.form.slot_rect(fi, Slot::More);
+        assert_eq!(page.press(more.cx(), more.cy(), Mods::default(), 1), Act::Redraw);
+        assert_eq!(page.release(more.cx(), more.cy()), Act::Redraw);
+        assert!(page.dropdown_open());
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, bounds, true);
+        let mut menu = mdshared_ui::menu::Menu::new_marked(identity_items(&page.rows[i].options), more.right(), more.bottom() + 4.0, true);
+        menu.place_in(&mut Painter::new(&mut bmp, &mut gfx, 1.0), bounds);
+        let first = menu.row_rect(0);
+        page.press(first.cx(), first.cy(), Mods::default(), 1);
+        assert_eq!(page.release(first.cx(), first.cy()), Act::IdentAction { key: "server.ident.primary:i2".into(), asks: false });
+        assert_eq!(page.form.focus_slot(), Some((i as u32, Slot::More)));
+        page.load();
+        assert_eq!(page.form.focus_slot(), Some((i as u32, Slot::More)));
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, bounds, true);
+        assert_eq!(page.open_identity_menu(i), Act::Redraw);
+        assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
+        assert!(!page.dropdown_open());
+        assert_eq!(page.form.focus_slot(), Some((i as u32, Slot::More)));
+        assert_eq!(page.open_identity_menu(i), Act::Redraw);
+        assert!(page.dismiss_popup());
+        assert!(!page.dropdown_open());
+    }
 
     /// v32-flicker: the nav row's hover fade over the frosted side pane, as the screen shows it:
     /// drawn by the toolkit's painter on chrome marked for the backdrop (`frost::mark`), taken off
