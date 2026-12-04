@@ -701,7 +701,7 @@ mod imp {
                     }
                     let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
                     let (allow, link) = super::navigation(&url, lock.get(), off);
-                    if let Some(u) = link { send_from(if tag & FILES_TAG != 0 { tag } else { 0 }, WebEvent::Link(u)); }
+                    if let Some(u) = link { send_from(tag, WebEvent::Link(u)); }
                     allow
                 })
                 .with_new_window_req_handler(move |url, _| {
@@ -709,7 +709,7 @@ mod imp {
                     if let Some(file) = &popup_file {
                         let file = content(file);
                         if file.document() && popup_ready.get() { send_from(file.tag(), WebEvent::Link(url)); }
-                    } else { send_from(0, WebEvent::Link(url)); }
+                    } else { send_from(tag, WebEvent::Link(url)); }
                     NewWindowResponse::Deny
                 })
                 .build_as_child(cx.window())

@@ -12,6 +12,9 @@ pub const CONTACTS: &str = "M3.5 1.5h9a.5 .5 0 0 1 .5 .5v12a.5 .5 0 0 1-.5 .5h-9
 pub const FOLDER: &str = "M1.5 4a1 1 0 0 1 1-1h3.2l1.5 1.5h6.3a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z";
 /// invented
 pub const BELL: &str = "M4 11V7.5a4 4 0 0 1 8 0V11l1.2 1.5H2.8zM6.5 14h3";
+pub const SPARKLE: &str = "M8 2l1.2 3.1 3.1 1.2-3.1 1.2L8 10.7 6.8 7.5 3.7 6.3l3.1-1.2z M12.7 10l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z";
+/// The toolkit's sidebar outline with the divider on the right.
+pub const SIDEBAR_RIGHT: &str = "M2 2.5h12a.5 .5 0 0 1 .5 .5v10a.5 .5 0 0 1-.5 .5H2a.5 .5 0 0 1-.5-.5V3a.5 .5 0 0 1 .5-.5zM10.5 2.5v11";
 pub const HEART: &str = "M8 13.5L2.8 8.4a3 3 0 0 1 4.3-4.3L8 5l.9-.9a3 3 0 0 1 4.3 4.3z";
 pub const FLAG: &str = "M4 14V2.5h8l-1.5 2.8L12 8H4";
 pub const BRIEFCASE: &str = "M2 5h12v8H2zM6 5V3h4v2M2 8.5h12M7 8.5v1h2v-1";

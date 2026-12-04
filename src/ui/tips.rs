@@ -24,6 +24,9 @@ pub const DELAY: Duration = Duration::from_millis(400);
 
 /// What separates the name from the key in a tip's text (`tip` greys the key).
 pub const KEY_GAP: &str = "  ";
+pub const ASSISTANT_KEY: &str = "Ctrl+Shift+Y";
+
+pub fn assistant() -> String { text("Assistant", Some(ASSISTANT_KEY.into())) }
 
 /// A command a tooltip names a key for: the sheet's row it is (tab, label) and, for a row of
 /// several keys that belong to different buttons, which of them.
@@ -140,6 +143,7 @@ pub fn rail(item: RailItem, unread: i64) -> String {
         RailItem::Contacts => keyed("Contacts", Cmd::GoApp(2)),
         RailItem::Files => keyed("Files", Cmd::GoApp(3)),
         RailItem::Admin => "Stalwart admin".into(),
+        RailItem::Assistant => assistant(),
         RailItem::Notifications => "Notifications".into(),
         RailItem::Settings => "Settings".into(),
         RailItem::Account => "Accounts".into(),

@@ -1,0 +1,22 @@
+mock = "mail-3pane"
+theme = "light"
+demo = "mockups"
+steps = ["open 0"]
+
+[[probe]]
+id = "assistant.rail-absent"
+pkg = "V33"
+kind = "absent"
+rect = [6, 624, 46, 664]
+token = "--muted"
+ctol = 8
+max = 0
+
+[[probe]]
+id = "assistant.notifications-position"
+pkg = "V33"
+kind = "present"
+rect = [18, 677, 35, 695]
+token = "--muted"
+ctol = 8
+min = 9

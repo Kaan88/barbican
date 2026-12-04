@@ -717,24 +717,32 @@ const OLD_OPENAI_MODEL: &str = "gpt-4o-mini";
 ///
 /// The key keeps the origin its entry is bound to (never one from the file): see [`key_check`].
 pub fn migrate(old: &Value, old_key: &str) -> Settings {
+    let key = old_key.trim();
+    let mut s = migrate_fields(old, !key.is_empty());
+    match s.default_provider {
+        Kind::OpenAi => s.openai_key = key.into(),
+        Kind::Anthropic => s.anthropic_key = key.into(),
+        Kind::Claude => {}
+    }
+    s
+}
+
+fn migrate_fields(old: &Value, legacy_key_present: bool) -> Settings {
     let mut s = Settings::default();
     let o = old.as_object().cloned().unwrap_or_default();
     let provider = o.get("provider").and_then(Value::as_i64).unwrap_or(0).clamp(0, 1);
-    let key = old_key.trim().to_string();
     let base = |d: &str| text(&o, "base", d);
     let model = |d: &str| Some(text(&o, "model", d)).filter(|m| !m.trim().is_empty()).unwrap_or_else(|| d.to_string());
     if provider == 1 {
         s.default_provider = Kind::Anthropic;
         s.anthropic_base_url = trim_url(&base(DEFAULT_ANTHROPIC_URL));
         s.anthropic_model = model(DEFAULT_ANTHROPIC_MODEL);
-        s.anthropic_key = key;
     } else {
         s.default_provider = Kind::OpenAi;
         let url = trim_url(&base(OLD_OPENAI_URL));
-        if !key.is_empty() || url != OLD_OPENAI_URL {
+        if legacy_key_present || url != OLD_OPENAI_URL {
             s.openai_base_url = url;
             s.openai_model = model(OLD_OPENAI_MODEL);
-            s.openai_key = key;
         }
     }
     s.actions = match o.get("actions").and_then(Value::as_i64).unwrap_or(1) {
@@ -798,6 +806,14 @@ fn chosen_claude(s: &Settings) -> String {
     Some(s.claude_model.trim()).filter(|m| !m.is_empty()).unwrap_or(DEFAULT_CLAUDE_MODEL).to_string()
 }
 
+fn provider_enabled(s: &Settings, kind: Kind, has_key: impl FnOnce() -> bool) -> bool {
+    match kind {
+        Kind::OpenAi => !trim_url(&s.openai_base_url).is_empty() && !s.openai_model.trim().is_empty(),
+        Kind::Anthropic => !trim_url(&s.anthropic_base_url).is_empty() && has_key(),
+        Kind::Claude => s.claude_local,
+    }
+}
+
 /// `availableProviders(s)`: the providers filled in enough to use, in menu order.
 /// * OpenAI-compatible: an address and a model (the key is optional). One entry.
 /// * Anthropic: an address and a key. One entry per visible model.
@@ -805,7 +821,7 @@ fn chosen_claude(s: &Settings) -> String {
 pub fn available_providers(s: &Settings) -> Vec<Provider> {
     let mut list = Vec::new();
     let openai_url = trim_url(&s.openai_base_url);
-    if !openai_url.is_empty() && !s.openai_model.trim().is_empty() {
+    if provider_enabled(s, Kind::OpenAi, || false) {
         list.push(Provider {
             id: "openai".into(),
             kind: Kind::OpenAi,
@@ -816,7 +832,7 @@ pub fn available_providers(s: &Settings) -> Vec<Provider> {
         });
     }
     let anthropic_url = trim_url(&s.anthropic_base_url);
-    if !anthropic_url.is_empty() && !s.anthropic_key.trim().is_empty() {
+    if provider_enabled(s, Kind::Anthropic, || !s.anthropic_key.trim().is_empty()) {
         let known: Vec<String> = anthropic_models(s).into_iter().map(|m| m.id).collect();
         for model in visible_models(s, "anthropic", &known, &chosen_anthropic(s)) {
             list.push(Provider {
@@ -829,7 +845,7 @@ pub fn available_providers(s: &Settings) -> Vec<Provider> {
             });
         }
     }
-    if s.claude_local {
+    if provider_enabled(s, Kind::Claude, || false) {
         let known: Vec<String> = CLAUDE_MODELS.iter().map(|(id, _)| id.to_string()).collect();
         for model in visible_models(s, "claude", &known, &chosen_claude(s)) {
             list.push(Provider {
@@ -843,6 +859,25 @@ pub fn available_providers(s: &Settings) -> Vec<Provider> {
         }
     }
     list
+}
+
+/// Visibility uses the same enabled slots as Settings Test and the provider picker.
+/// Only credential presence is needed here. The request path still checks the key's origin.
+pub(crate) fn assistant_configured() -> bool {
+    configured_from(&read_file().unwrap_or_default(), crate::secrets::exists)
+}
+
+fn configured_from(file: &Value, key_exists: impl Fn(&str) -> bool) -> bool {
+    if let Some(value) = file.get("assistant").filter(|a| a.is_object()) {
+        let s = Settings::from_value(value, "", "");
+        return !s.hidden && (provider_enabled(&s, Kind::OpenAi, || false)
+            || provider_enabled(&s, Kind::Anthropic, || key_exists(ANTHROPIC_SECRET))
+            || (provider_enabled(&s, Kind::Claude, || false) && super::claude::find(&s.claude_path).is_ok()));
+    }
+    if file["hidden"].as_bool() == Some(true) { return false; }
+    let key_present = key_exists(OLD_SECRET);
+    let s = migrate_fields(file, key_present);
+    provider_enabled(&s, s.default_provider, || key_present)
 }
 
 /// `pickProvider(s, preferred)`: the entry for `preferred` (a menu id, or a bare kind such as an
@@ -1159,6 +1194,52 @@ mod tests {
     }
 
     #[test]
+    fn assistant_rail_uses_saved_key_presence_and_respects_hidden() {
+        use crate::secrets::{self, testkit::Fake};
+        let store = Fake::default();
+        let key_exists = |slot: &str| secrets::contains(&store, "default", slot);
+        let mut file = json!({"assistant": {}});
+        assert!(!configured_from(&file, key_exists));
+        let name = secrets::target("default", ANTHROPIC_SECRET);
+        store.new.borrow_mut().insert(name.clone(), "unbound fixture".into());
+        assert!(configured_from(&file, key_exists));
+        assert_eq!(store.new.borrow().get(&name).map(String::as_str), Some("unbound fixture"));
+        file["assistant"]["hidden"] = json!(true);
+        assert!(!configured_from(&file, |_| panic!("hidden settings queried the store")));
+        store.new.borrow_mut().remove(&name);
+        assert!(!configured_from(&json!({"assistant": {}}), key_exists));
+
+        store.old.borrow_mut().insert(OLD_SECRET.into(), "legacy fixture".into());
+        assert!(configured_from(&json!({}), key_exists));
+        assert!(store.new.borrow().is_empty());
+        assert_eq!(store.old.borrow().get(OLD_SECRET).map(String::as_str), Some("legacy fixture"));
+    }
+
+    #[test]
+    fn keyless_openai_compatible_slots_follow_the_picker_on_lan_hostnames() {
+        let none = |_: &str| false;
+        let mut settings = Settings { openai_base_url: "http://ollama.lan:11434/v1".into(), openai_model: "qwen".into(), ..Settings::default() };
+        assert!(configured_from(&json!({"assistant": settings.to_value()}), |_| panic!("keyless slot queried the store")));
+        assert_eq!(pick_provider(&settings, None).unwrap().kind, Kind::OpenAi);
+        settings.openai_model.clear();
+        assert!(!configured_from(&json!({"assistant": settings.to_value()}), none));
+        assert!(pick_provider(&settings, None).is_none());
+    }
+
+    #[test]
+    fn assistant_rail_accepts_a_configured_claude_executable() {
+        let scratch = crate::assistant::claude::TestScratch::new();
+        let mut claude = Settings {
+            claude_local: true,
+            claude_path: scratch.fake_cli().to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        assert!(configured_from(&json!({"assistant": claude.to_value()}), |_| false));
+        claude.claude_path.clear();
+        assert!(!configured_from(&json!({"assistant": claude.to_value()}), |_| false));
+    }
+
+    #[test]
     fn providers_per_slot() {
         let s = Settings { openai_base_url: "http://localhost:11434/v1/".into(), openai_model: " qwen3 ".into(), ..Settings::default() };
         let list = available_providers(&s);
@@ -1260,6 +1341,7 @@ mod tests {
         let server = FakeServer::start(vec![Reply::stream(200, vec![answer.as_bytes().to_vec()]), Reply::stream(200, vec![b"data: [DONE]\n\n".to_vec()]), Reply::json(401, r#"{"error":{"message":"bad key"}}"#)]);
         let s = Settings { openai_base_url: format!("{}/v1", server.base), openai_model: "m1".into(), ..Settings::default() };
         assert_eq!(test_connection(&s, Kind::OpenAi, &Cancel::new()), ("Works (m1 said: OK, this connection works fine and the a).".into(), true));
+        assert_eq!(server.requests()[0].header("authorization"), None, "the Settings test also accepts a keyless service");
         let body: Value = serde_json::from_str(&server.requests()[0].body).unwrap();
         assert_eq!(body["messages"], json!([{"role": "system", "content": TEST_SYSTEM}, {"role": "user", "content": TEST_PROMPT}]));
         assert!(body.get("tools").is_none());
