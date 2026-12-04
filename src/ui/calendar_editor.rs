@@ -249,6 +249,8 @@ fn plain(label: &str, text: &str) -> FramedField {
 }
 
 impl Editor {
+    pub fn event_id(&self) -> Option<&str> { self.event.as_ref()?.get("id")?.as_str() }
+
     fn base(cals: &[Value], me: Vec<String>) -> Editor {
         let list: Vec<(String, String, Rgb)> = cals.iter().filter(|c| ce::writable(c, false) && c["_shared"] != true || (c["_shared"] == true && ce::writable(c, false)))
             .map(|c| (c["id"].as_str().unwrap_or("").to_string(), ce::calendar_label(c), super::calendar_page::color_of(cals, c["id"].as_str().unwrap_or("")))).collect();

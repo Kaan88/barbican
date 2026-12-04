@@ -659,13 +659,15 @@ fn params_str(p: &[String]) -> String { if p.is_empty() { String::new() } else {
 fn vals(c: &Value, k: &str) -> Vec<Value> { c[k].as_object().map(|o| o.values().cloned().collect()).unwrap_or_default() }
 
 /// Text of one address entry: its components or flat RFC 9553 / legacy fields.
+pub(crate) const STREET_KINDS: &[&str] = &["number", "name", "block", "building", "floor", "apartment", "room", "extension", "direction", "landmark", "postOfficeBox", "subdistrict", "district"];
+
 pub fn address_parts(a: &Value) -> (String, String, String, String, String) {
     let comp = |kinds: &[&str]| -> String {
         a["components"].as_array().map(|c| c.iter().filter(|x| x["kind"].as_str().is_some_and(|k| kinds.contains(&k))).filter_map(|x| x["value"].as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default()
     };
     let flat = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let or = |a: String, b: String| if a.is_empty() { b } else { a };
-    (or(flat("street"), comp(&["number", "name", "block", "building", "floor", "apartment", "room", "extension", "direction", "landmark", "postOfficeBox", "subdistrict", "district"])),
+    (or(flat("street"), comp(STREET_KINDS)),
      or(flat("locality"), comp(&["locality"])), or(flat("region"), comp(&["region"])), or(flat("postcode"), comp(&["postcode"])), or(flat("country"), comp(&["country"])))
 }
 
@@ -764,7 +766,10 @@ fn one(c: &Value) -> String {
         for (uri, rel) in r {
             let mut p = vec![];
             if !has_scheme(uri) { p.push("VALUE=text".to_string()); }
-            if let Some(t) = rel["relation"].as_object().and_then(|o| o.iter().find(|(_, v)| **v == true).map(|(k, _)| k.clone())) { p.push(format!("TYPE={t}")); }
+            let types: Vec<_> = rel["relation"].as_object().into_iter().flatten()
+                .filter(|(k, v)| **v == true && !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                .map(|(k, _)| k.as_str()).collect();
+            if !types.is_empty() { p.push(format!("TYPE={}", types.join(","))); }
             l.push(format!("RELATED{}:{}", params_str(&p), if has_scheme(uri) { uri.clone() } else { encode_value(uri) }));
         }
     }
@@ -826,6 +831,15 @@ pub fn detect_duplicates(existing: &[Value], incoming: &[Value]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn export_related_keeps_every_enabled_type() {
+        let out = super::generate(&[serde_json::json!({
+            "name":{"full":"Person"},
+            "relatedTo":{"Example":{"relation":{"parent":true,"friend":true,"colleague":false}}}
+        })]);
+        assert!(out.contains("RELATED;VALUE=text;TYPE=parent,friend:Example\r\n"), "{out}");
+    }
+
     use super::*;
 
     #[test]

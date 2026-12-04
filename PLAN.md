@@ -2387,3 +2387,48 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Re-checked the 98 open rows at main `cb34cd1` against Rust call sites and the catalogue's Bulwark references and lane notes. Before, 181 done, 54 partial, 39 missing, 5 unverified and 65 wont-do. After, 255 done, 23 partial, 1 missing, 0 unverified and 65 wont-do. Rows already done or wont-do were kept. Confirmed the existing conversation grouping row against the collapsed-query code and the demo.
 - Dumped all 15 Settings pages with the current debug build in mockups mode on a throwaway profile. The window stayed in the background. The provider rows were demo fixtures. No Credential Manager or real Claude CLI access.
 - Updated the active backlog in ROADMAP.md and GAPS.md. The coordinator's briefs folder holds the remaining lanes in priority order. The catalogue and privacy checks passed. No code or build inputs changed, so cargo test was skipped.
+
+## v33-contacts (2026-12-04)
+
+- G-011 adds recent mail and upcoming events to the contact detail. Mail pages show up to five results from the active mail account and check every saved contact address against From, To, Cc and Bcc. Each page reads at most 75 envelopes, excludes drafts and offers a reload if the query changes while paging. The reader opens the exact message ID.
+- Upcoming events follow Bulwark's five-result, one-year window. The calendar query filters by participant where supported and reads up to 500 candidates. Rows link to the matching occurrence. Related people resolve by UID, address or full name within the active Contacts account and the source contact's address books. Duplicate matches offer a chooser and missing names offer a prefilled contact editor.
+- The Windows test suite passed 2,201 unit tests and both integration tests, with 39 ignored. The loopback test ran separately. It used Alice's existing Bob contact, clicked two delivered messages through the painted contact page and loaded both in the reader, and verified the temporary calendar event's activity link. Cleanup restored the same fixture IDs. Counts in order of mail, submissions, mailboxes, cards, address books, calendars and events were Alice `[12, 31, 6, 3, 1, 1, 0]` and Bob `[7, 42, 5, 2, 1, 1, 0]`.
+- The release build emitted zero warnings. All 12 light and dark mockshot probes passed. Background mockshots and the paging, reader, event and related-person interaction captures are in `../review/img/v33-contacts/`. The lane uses the pinned toolkit.
+
+### v33-contacts review round
+
+- Contacts loads advertised shared address books and tracks each card's source account. Activity, reader and calendar navigation, related lookup and contact writes use that account. Mail and Calendar sections stay empty when the source account lacks the corresponding capability.
+- Activity caches the last selections for 45 seconds. Separate request tickets prevent stale pages from replacing the preview and let another contact load independently. Keyboard paging holds focus on the header while loading and moves it to the first result or a paging control. Calendar pushes invalidate the affected accounts and opening an event checks the latest occurrence.
+- The related-person editor filters writable books and rechecks the chosen book before saving. Recovering a missing UUID keeps that UID. Edits patch only changed relation entries and retain untouched relation types and name metadata.
+- Full Windows tests passed 2,211 unit tests and both integration tests, with 39 ignored. The deeply nested quotes timing test passed. Local Stalwart exposed no shared address book, so the live check used separate Alice and Bob logins. Bob-only mail stayed out of Alice's contact activity. The test confirmed both delivered messages, event revalidation, UID recovery and preservation of the untouched relation and name. Cleanup restored the same fixture IDs and counts as the first round.
+- The release build emitted zero warnings. All 26 probes passed across eight background light and dark mockshots. Review images and interaction captures are in `../review/img/v33-contacts/round-2/`.
+
+### v33-contacts second review round
+
+- Activity checks current account grants before showing cached results. Mail and calendar pushes invalidate the named accounts. Results expire 45 seconds after fetch, and a changed or deleted card drops its previous activity and requests. Calendar refreshes restore keyboard focus by occurrence ID or hold it on the section heading.
+- A revalidated shared occurrence can open while the rest of Calendar loads or when the primary load fails. Sender photos are indexed by source account and email address.
+- The contact editor patches only changed JSContact properties and entries. Export writes all enabled RELATED types. Preserving unknown properties in vCard import remains a separate follow-up.
+- Windows tests passed 2,219 unit tests and both integration tests, with 39 ignored. On loopback Stalwart, Alice's mail push invalidated the loaded timeline, a RELATED-only edit evicted the contact's pending activity, and saving preserved a concurrent phone change and every phone feature. Alice and Bob's fixture IDs and counts matched their starting snapshots after cleanup.
+- The release build emitted zero warnings. All 56 probes passed across 12 background light and dark mockshots. Review images are in `../review/img/v33-contacts/round-3/`.
+
+### v33-contacts third review round
+
+- Calendar checks the source grant before opening or displaying a contact event preview when the bulk calendar load is unavailable. Calendar pushes for that account clear the preview and its selection.
+- Contacts updates existing structured components in place and sends leaf patches for changed values. Mail and Calendar activity each allow one worker per account and one queued refresh. Activity waits for a successful source-account read started after the contact save or deletion.
+- Personal sender photos use the login's primary Contacts account. Shared mail rows still use their source account.
+- Windows tests passed 2,224 unit tests and both integration tests, with 40 ignored. The nested-quotes timing test passed. On loopback Stalwart, a city edit preserved the apartment component, a given-name edit preserved surname metadata, and a number edit preserved a concurrent phone label. Both logins supplied distinct stored photos for the same address. Since the fixture uses one primary ID for Mail and Contacts, the split ID was modeled in the local lookup. Cleanup restored the original fixture IDs and counts.
+- The release build emitted zero warnings. All 56 probes passed across 12 background light and dark screens, and both click-throughs passed. Review images are in `../review/img/v33-contacts/round-4/`.
+
+### v33-contacts fourth review round
+
+- Cold event previews require calendar metadata before offering edits. Revoking their source grant clears the preview and closes a matching editor. Sender photos require the chosen account's current Contacts grant.
+- Contact saves replace affected arrays from a fresh ContactCard read, preserving concurrent changes to the other components. The write uses `ifInState` and retries one state mismatch. Map entries still use field paths, and adding a city carries forward the street shown for a full-only address.
+- A written contact stays closed to edits until its targeted read completes. A failed read shows an inline error and Retry for that contact.
+- Windows tests passed 2,226 unit tests and both integration tests, with 40 ignored. The Alice loopback save preserved a concurrently updated surname component and phone label, kept the apartment, and retained the full-only street after adding a city. The request log showed whole arrays at `name/components`, `addresses/a/components` and `addresses/only/components`, a leaf at `phones/p/number`, and the state precondition. Cleanup restored the starting fixture IDs and counts.
+- The release build emitted zero warnings. All 64 probes passed across 14 background light and dark screens. The contact save round-trip and the activity and related-person click-throughs passed in both themes. Review images are in `../review/img/v33-contacts/round-5/`.
+
+### v33-contacts fifth review round
+
+- Contact saves retry one state mismatch only while the affected array properties still match the editor's starting card. A conflict leaves the draft visible. Tests cover an unrelated state change and the deletion of one of two same-named organization units.
+- Contact reads take a generation at start. A newer bulk read that returns the card unlocks it and supersedes an older targeted read. An older bulk read cannot unlock a card after a newer write.
+- Windows tests passed 2,228 unit tests and both integration tests after a composer interop test passed on rerun. The Alice loopback save rejected a concurrent array change, succeeded after reopening the card, and restored fixture IDs and counts.

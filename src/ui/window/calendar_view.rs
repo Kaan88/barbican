@@ -33,6 +33,8 @@ pub(super) struct CalUi {
     /// A reload was asked for while one ran.
     pub(super) again: bool,
     search_event: Option<String>,
+    /// A validated contact event can be displayed while the bulk Calendar load is unavailable.
+    contact_preview: Option<ContactPreview>,
     pending_import: Option<std::path::PathBuf>,
     /// Demo ids of events made by the editor.
     demo_seq: u32,
@@ -46,6 +48,20 @@ pub(super) struct CalUi {
 impl CalUi {
     /// A dialog of the page (the editor or a question) has the keyboard.
     pub fn modal(&self) -> bool { self.page.as_ref().is_some_and(|p| p.modal()) }
+
+    fn has_events(&self) -> bool { self.loaded || self.contact_preview.is_some() }
+}
+
+struct ContactPreview {
+    account: String,
+    base: String,
+}
+
+impl ContactPreview {
+    fn allowed(session: &Value, account: &str) -> bool {
+        let supports = crate::contacts_x::activity::account_supports;
+        supports(session, calendar::CAL, account) && supports(session, crate::contacts::CAP, account)
+    }
 }
 
 /// What a write does once the server (or the demo) has it.
@@ -66,22 +82,7 @@ enum Op {
     EventPatch(String, serde_json::Map<String, Value>),
 }
 
-/// JSON-pointer style patches as a CalendarEvent/set update (`a/b/c`: nested, null removes),
-/// applied to an event the demo holds.
-fn apply_patch(target: &mut Value, patch: &serde_json::Map<String, Value>) {
-    for (k, v) in patch {
-        let parts: Vec<&str> = k.split('/').collect();
-        let mut cur = &mut *target;
-        for (i, part) in parts.iter().enumerate() {
-            if i + 1 == parts.len() {
-                if v.is_null() { if let Some(o) = cur.as_object_mut() { o.remove(*part); } } else { cur[*part] = v.clone(); }
-            } else {
-                if !cur[*part].is_object() { cur[*part] = json!({}); }
-                cur = &mut cur[*part];
-            }
-        }
-    }
-}
+use crate::calendar::apply_event_patch as apply_patch;
 
 /// What a scoped save of an occurrence does, as steps on the events the demo holds (the same
 /// steps `cal_editor::save_scoped` takes against a server).
@@ -228,14 +229,89 @@ impl Shell {
         self.select_global_event();
     }
 
+    pub(super) fn open_validated_contact_event(&mut self, c: &jmap::Client, row: crate::contacts_x::activity::EventRow, event: Value) {
+        if c.is_rejected() || !ContactPreview::allowed(&c.session_snapshot(), &row.account) {
+            self.status = "That calendar event is no longer available.".into();
+            return;
+        }
+        self.open_calendar();
+        self.show_contact_occurrence(&c.account_for(calendar::CAL), row, event);
+    }
+
+    fn show_contact_occurrence(&mut self, primary: &str, row: crate::contacts_x::activity::EventRow, mut event: Value) {
+        if let Some(page) = self.cal.page.as_mut() {
+            if page.editor.is_some() { self.status = "Save or close the event you are editing first.".into(); return; }
+            page.anchor = row.day;
+            page.set_view(cp::View::Day);
+        }
+        calendar::namespace_event(&mut event, primary, &row.account);
+        let id = calendar::ns(primary, &row.account, &row.id);
+        self.cal.search_event = None;
+        self.clear_contact_preview();
+        self.cal.contact_preview = (!self.cal.loaded).then(|| ContactPreview {
+            account: row.account, base: calendar::base_id(&id).into(),
+        });
+        if let Some(old) = self.cal.events.iter_mut().find(|e| e["id"] == event["id"]) { *old = event; }
+        else { self.cal.events.push(event); }
+        self.cal_sync();
+        if !self.select_calendar_occurrence(&id, true) { self.status = "That occurrence is no longer available.".into(); }
+    }
+
+    fn clear_contact_preview(&mut self) -> bool {
+        let Some(preview) = self.cal.contact_preview.take() else { return false };
+        self.cal.events.retain(|event| event["id"] != preview.base);
+        if let Some(page) = self.cal.page.as_mut() {
+            page.close_event_editor(&preview.base);
+            if page.sel.as_deref().map(calendar::base_id) == Some(preview.base.as_str()) {
+                page.sel = None;
+                page.details = None;
+            }
+            page.unpeek();
+            page.close_ctx();
+        }
+        true
+    }
+
+    fn invalidate_contact_preview(&mut self, session: &Value, changed: Option<&HashSet<String>>) -> bool {
+        let invalid = self.cal.contact_preview.as_ref().is_some_and(|p| {
+            !ContactPreview::allowed(session, &p.account) || changed.is_none_or(|ids| ids.contains(&p.account))
+        });
+        invalid && self.clear_contact_preview()
+    }
+
+    fn check_contact_preview_grant(&mut self) -> bool {
+        let Session::Live { client, .. } = &self.session else { return false };
+        let editor = self.cal.page.as_ref().and_then(|p| p.editor.as_ref()).and_then(Editor::event_id);
+        let shared = editor.and_then(|id| id.split_once('~').map(|(account, _)| (id, account)));
+        if self.cal.contact_preview.is_none() && shared.is_none() { return false; }
+        let snapshot = if client.is_rejected() { Value::Null } else { client.session_snapshot() };
+        let closed = if let Some((id, _)) = shared.filter(|(_, a)| !jmap::account_supports(&snapshot, calendar::CAL, a)) {
+            let id = id.to_owned();
+            self.cal.page.as_mut().is_some_and(|p| p.close_event_editor(&id))
+        } else { false };
+        let revoked = self.cal.contact_preview.as_ref().is_some_and(|p| !ContactPreview::allowed(&snapshot, &p.account));
+        (revoked && self.clear_contact_preview()) || closed
+    }
+
+    pub(super) fn calendar_activity_push(&mut self, c: &jmap::Client, push: Option<&crate::livesync::ActivityPush>) {
+        let snapshot = if c.is_rejected() { Value::Null } else { c.session_snapshot() };
+        if self.invalidate_contact_preview(&snapshot, push.map(|p| &p.calendar)) || self.check_contact_preview_grant() { self.cal_sync(); }
+    }
+
     fn select_global_event(&mut self) {
         if self.view != RailItem::Calendar || !self.cal.loaded { return; }
         let Some(id) = self.cal.search_event.take() else { return };
-        let occurrence = self.cal.page.as_ref().and_then(|p| p.occs.iter().find(|o| o.base == id).map(|o| o.id.clone()));
-        if let Some(id) = occurrence {
-            let details = self.cal_details(&id);
-            if let Some(page) = self.cal.page.as_mut() { page.sel = Some(id); page.details = details; }
-        } else if let Err(error) = self.cal_open_editor(&id) { self.status = error; }
+        if !self.select_calendar_occurrence(&id, false) {
+            if let Err(error) = self.cal_open_editor(calendar::base_id(&id)) { self.status = error; }
+        }
+    }
+
+    fn select_calendar_occurrence(&mut self, id: &str, exact: bool) -> bool {
+        let occurrence = self.cal.page.as_ref().and_then(|p| p.occs.iter().find(|o| o.id == id || (!exact && o.base == id)).map(|o| o.id.clone()));
+        let Some(id) = occurrence else { return false };
+        let details = self.cal_details(&id);
+        if let Some(page) = self.cal.page.as_mut() { page.sel = Some(id); page.details = details; }
+        true
     }
 
     /// Something outside the Calendar screen changed the calendar (an invitation's banner): the
@@ -284,15 +360,20 @@ impl Shell {
                             if !sh.is_live(&c) { return; }
                             sh.cal.loading = false;
                             match res {
-                                Ok(l) => {
+                                Ok(mut l) => {
                                     if crate::livesync::loaded(view, &c.state_key(), &l.states, l.complete, gen) {
                                         sh.pim_reconnect_pending.insert(view);
                                     }
+                                    let session = c.session_snapshot();
+                                    let primary = c.account_for(calendar::CAL);
+                                    l.events.retain(|e| e["_acc"].as_str().is_none_or(|account| account == primary ||
+                                        crate::contacts_x::activity::account_supports(&session, calendar::CAL, account)));
                                     sh.cal.cals = l.cals;
                                     sh.cal.events = l.events;
                                     sh.cal.subs = subs;
                                     sh.cal.sub_recs = recs;
                                     sh.cal.loaded = true;
+                                    sh.cal.contact_preview = None;
                                     sh.cal.error = None;
                                 }
                                 Err(e) => {
@@ -340,10 +421,12 @@ impl Shell {
 
     /// The page takes the held calendars and events: the sidebar's list and the occurrences.
     fn cal_sync(&mut self) {
-        let note = if self.cal.no_calendar { Some("This server has no calendar. Calendar needs a server with JMAP calendars, such as Stalwart.".to_string()) }
+        self.check_contact_preview_grant();
+        let note = if self.cal.contact_preview.is_some() { None }
+            else if self.cal.no_calendar { Some("This server has no calendar. Calendar needs a server with JMAP calendars, such as Stalwart.".to_string()) }
             else if let Some(e) = self.cal.error.clone().filter(|_| !self.cal.loaded) { Some(format!("Could not load the calendar: {e}")) }
             else { None };
-        let loading = !self.cal.no_calendar && !self.cal.loaded && !(self.cal.error.is_some());
+        let loading = !self.cal.no_calendar && !self.cal.has_events() && self.cal.error.is_none();
         if self.cal.prefs.is_none() || self.cal.loaded { self.cal.prefs = Some(calendar::cal_prefs()); }
         let prefs = self.cal.prefs.clone().unwrap_or_else(calendar::cal_prefs);
         let (today, now) = self.cal_today();
@@ -378,11 +461,12 @@ impl Shell {
         // the mockups' grid shows events only
         if demo::mockups() { cpf.tasks_on_calendar = false; }
         let me = self.cal_me();
+        let has_events = self.cal.has_events();
         let Some(page) = self.cal.page.as_mut() else { return };
         // the user's answers to invitations and the events' own colours (the menu and the views)
         page.rsvp_of = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)?.1))).collect();
         page.ev_colors = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::event_color(e).map(|c| [c.red(), c.green(), c.blue()])?))).collect();
-        if !self.cal.loaded { page.occs.clear(); page.agenda.clear(); page.tasks.clear(); return; }
+        if !has_events { page.occs.clear(); page.agenda.clear(); page.tasks.clear(); return; }
         let (from, to) = page.range();
         let people = if cpf.birthdays { cal_extra::people() } else { Default::default() };
         page.occs = calendar::expand(&self.cal.events, &people[..], &cpf, from, to);
@@ -438,6 +522,9 @@ impl Shell {
 
     /// Opens the editor on an occurrence (a plain event: its own times).
     fn cal_open_editor(&mut self, id: &str) -> Result<(), String> {
+        if let (Some((account, _)), Some(client)) = (id.split_once('~'), self.cal_live()) {
+            if client.current_granted_account(calendar::CAL, Some(account)).is_none() { return Err("That calendar is no longer available.".into()); }
+        }
         let (master, occ) = self.cal_event(id).ok_or("That event is gone.")?;
         let cal = calendar::first_calendar(&master);
         if !self.cal.page.as_ref().is_some_and(|p| p.writable(&cal)) { return Err("This calendar is read-only.".into()); }
@@ -1051,6 +1138,7 @@ impl Shell {
     /// The Calendar screen's events; false for what is not its.
     pub(super) fn calendar_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if !self.cal_on() { return false; }
+        if self.check_contact_preview_grant() { self.cal_sync(); cx.request_redraw_all(); }
         let f = self.frame(cx);
         let side = if self.folded() { f.content } else { f.side };
         let area = Rect::new(side.x, f.content.y, f.content.right() - side.x, f.content.h);
@@ -1177,6 +1265,7 @@ impl Shell {
 
     /// The Calendar screen in the content area (and its sidebar).
     pub(super) fn draw_calendar(&mut self, p: &mut Painter, f: &Frame, focused: bool) {
+        if self.check_contact_preview_grant() { self.cal_sync(); }
         let cols = self.col;
         let m = self.m;
         let on = focused && self.focus.is_focused(Fid::Calendar);
@@ -1386,6 +1475,66 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
+    fn cold_shared_preview() -> Shell {
+        let mut shell = Shell::new(false);
+        let day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        shell.view = RailItem::Calendar;
+        shell.cal.page = Some(Page::new(day, day.and_hms_opt(9, 0, 0).unwrap()));
+        shell.cal.error = Some("Primary Calendar/get denied".into());
+        let row = crate::contacts_x::activity::EventRow {
+            account: "shared".into(), id: "event".into(), day, title: "Shared event".into(), date: String::new(),
+        };
+        let event = json!({"id":"event","title":"Shared event","start":"2026-12-10T10:00:00",
+            "duration":"PT1H","calendarIds":{"shared-calendar":true}});
+        shell.show_contact_occurrence("primary", row, event);
+        shell
+    }
+
+    #[test]
+    fn shared_contact_event_opens_when_the_primary_calendar_load_failed() {
+        let mut shell = cold_shared_preview();
+        assert!(!shell.cal.loaded);
+        assert!(shell.cal.error.is_some());
+        let page = shell.cal.page.as_ref().unwrap();
+        assert_eq!(page.sel.as_deref(), Some("shared~event"));
+        assert_eq!(page.details.as_ref().unwrap().title, "Shared event");
+        assert!(!page.details.as_ref().unwrap().editable);
+        assert!(page.note.is_none());
+        assert_eq!(shell.cal_open_editor("shared~event"), Err("This calendar is read-only.".into()));
+        assert!(shell.cal.page.as_ref().unwrap().editor.is_none());
+    }
+
+    #[test]
+    fn cold_contact_preview_is_removed_on_share_revocation_or_source_push() {
+        let granted = json!({"accounts":{"shared":{"accountCapabilities":{(calendar::CAL):{},(crate::contacts::CAP):{}}}}});
+        let revoked = json!({"accounts":{"shared":{"accountCapabilities":{(crate::contacts::CAP):{}}}}});
+        let unrelated = HashSet::from(["primary".into()]);
+        let mut shell = cold_shared_preview();
+        let client = Arc::new(jmap::Client::fake("https://mail.example.test", "primary", &[calendar::CAL],
+            |_| panic!("preview grant check should be local")));
+        client.set_live_session(granted.clone());
+        shell.session = Session::Live { client: client.clone(), user: "alice@example.test".into() };
+        let other = crate::livesync::ActivityPush { calendar: unrelated, ..Default::default() };
+        shell.calendar_activity_push(&client, Some(&other));
+        assert!(shell.cal_event("shared~event").is_some());
+        let (event, _) = shell.cal_event("shared~event").unwrap();
+        shell.cal.page.as_mut().unwrap().editor = Some(Editor::edit(event, "shared~event".into(), None, &[], vec![]));
+        client.set_live_session(revoked);
+        shell.cal_sync();
+        let page = shell.cal.page.as_ref().unwrap();
+        assert!(page.sel.is_none() && page.details.is_none() && page.occs.is_empty());
+        assert!(page.editor.is_none());
+        assert!(page.note.is_some());
+        assert!(shell.cal_event("shared~event").is_none());
+
+        let mut shell = cold_shared_preview();
+        client.set_live_session(granted);
+        let push = crate::livesync::ActivityPush { calendar: HashSet::from(["shared".into()]), ..Default::default() };
+        shell.calendar_activity_push(&client, Some(&push));
+        assert!(shell.cal_event("shared~event").is_none());
+        assert!(!shell.cal.has_events());
+    }
+
     use super::*;
 
     /// Against the local Stalwart (alice and bob): the paths the calendar hookups call, on events
