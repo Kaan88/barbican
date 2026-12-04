@@ -201,6 +201,13 @@ enum Session {
     SignIn(String),
 }
 
+/// Only the forms survive a rejected session. Account lists and permissions are read again.
+struct RejectedEditors {
+    view: RailItem,
+    contact: Option<Box<super::contacts_page::editor::Editor>>,
+    event: Option<Box<super::calendar_editor::Editor>>,
+}
+
 /// An account in the switcher.
 #[derive(Clone, Debug, PartialEq)]
 struct Account {
@@ -355,6 +362,7 @@ pub struct Shell {
     cal: calendar_view::CalUi,
     /// The Contacts view (v27).
     contacts: contacts_view::ContactsUi,
+    rejected_editors: HashMap<String, RejectedEditors>,
     /// The Stalwart admin view (v29, `window/admin_view.rs`).
     admin: admin_view::AdminUi,
     /// The sidebar's account head (setting `sidebarAccountHead`, off by default: accounts switch
@@ -545,6 +553,7 @@ impl Shell {
             files: Default::default(),
             cal: Default::default(),
             contacts: Default::default(),
+            rejected_editors: HashMap::new(),
             admin: Default::default(),
             show_head: crate::settings::Settings::load().bool(HEAD_KEY, false),
             storage: None,
@@ -811,6 +820,7 @@ impl Shell {
         self.prefetch_startup();
         // drafts the last run left unsaved for this account are offered at the dock
         self.recovery_offer(cx);
+        self.show_restored_editors(cx, &login);
     }
 
     fn begin_account_transition(&mut self, cx: &mut Cx<'_, Msg>, status: String) -> Option<u64> {
@@ -1148,11 +1158,62 @@ impl Shell {
         self.end_rejected_session(cx);
     }
 
+    fn suspend_rejected_editors(&mut self) {
+        let login = match &self.session {
+            Session::Live { client } => client.login_key().to_owned(),
+            Session::Demo { account } => self.demo_login(*account),
+            _ => return,
+        };
+        let contact = self.contacts.page.as_mut().and_then(super::contacts_page::Page::take_unsaved_editor);
+        let event = self.cal.page.as_mut().and_then(|page| {
+            if !page.editor.as_ref().is_some_and(|editor| editor.has_unsaved_changes()) { return None; }
+            page.cancel_ask();
+            let mut editor = page.editor.take()?;
+            editor.busy = false;
+            Some(Box::new(editor))
+        });
+        if contact.is_some() || event.is_some() {
+            self.rejected_editors.insert(login, RejectedEditors { view: self.view, contact, event });
+        }
+    }
+
+    fn restore_rejected_editors(&mut self, login: &str) -> Option<RailItem> {
+        let Some(saved) = self.rejected_editors.remove(login) else {
+            if !self.rejected_editors.is_empty() {
+                self.status = "Unsaved contact or event changes are waiting in the original account.".into();
+            }
+            return None;
+        };
+        let view = if saved.event.is_some() && (saved.view == RailItem::Calendar || saved.contact.is_none()) {
+            RailItem::Calendar
+        } else { RailItem::Contacts };
+        if let Some(contact) = saved.contact {
+            self.contacts.page.get_or_insert_with(super::contacts_page::Page::new).restore_editor(contact);
+        }
+        if let Some(event) = saved.event {
+            if self.cal.page.is_none() { self.cal.page = Some(self.cal_new_page()); }
+            if let Some(page) = self.cal.page.as_mut() { page.editor = Some(*event); }
+        }
+        Some(view)
+    }
+
+    fn show_restored_editors(&mut self, cx: &mut Cx<'_, Msg>, login: &str) {
+        let Some(view) = self.restore_rejected_editors(login) else { return };
+        let status = std::mem::take(&mut self.status);
+        match view {
+            RailItem::Calendar => self.open_calendar(),
+            RailItem::Contacts => self.open_contacts(cx),
+            _ => {}
+        }
+        self.status = status;
+    }
+
     fn end_rejected_session(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.write_open_composer_recovery() {
             self.status = format!("The server turned the saved sign-in down. {}", crate::recovery::WRITE_FAILED);
             return cx.request_redraw_all();
         }
+        self.suspend_rejected_editors();
         {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(&self.session, Session::Live { client } if g.as_ref().is_some_and(|c| Arc::ptr_eq(client, c))) { *g = None; }
@@ -1247,7 +1308,11 @@ impl Shell {
             };
             let ok = res.is_ok();
             self.signin.landed(res);
-            if ok { self.ov.adding = false; self.start_demo(cx); self.focus.focus(Fid::List); }
+            if ok {
+                self.ov.adding = false;
+                self.start_demo(cx);
+                if self.view == RailItem::Mail { self.focus.focus(Fid::List); }
+            }
             cx.request_redraw_all();
             return;
         }
@@ -1303,7 +1368,7 @@ impl Shell {
                 if sh.signin.attempt != id || !app::is_attempt(gen) { return; }
                 sh.signin.landed_for(id, Ok(()));
                 sh.commit_account_view(cx, session, load, saved);
-                sh.focus.focus(Fid::List);
+                if sh.view == RailItem::Mail { sh.focus.focus(Fid::List); }
                 cx.request_redraw_all();
             });
         });
@@ -1313,8 +1378,10 @@ impl Shell {
         let then = self.finish_account_transition();
         self.account_left(cx);
         self.settings_page = None;
+        let login = session.login.key.clone();
         self.session_up(cx, session, load, saved);
         if let Some(message) = then { self.open_here(cx, message, true); }
+        self.show_restored_editors(cx, &login);
     }
 
     /// A restored session is up (UI thread): its folders, the accounts, live updates.
@@ -3209,6 +3276,10 @@ impl Shell {
             "screenshot" => "usage: screenshot PATH".into(),
             "shell" => self.describe(cx).to_string(),
             "fixture-push-rejected" if self.demo => { self.end_rejected_session(cx); "ok".into() }
+            "fixture-sign-in" if self.demo && matches!(self.session, Session::SignIn(_)) => {
+                self.start_demo(cx);
+                "ok".into()
+            }
             // says `rest` on the status line, so as a toast (the toasts' probes)
             "toast" if !rest.is_empty() => { self.status = rest.into(); cx.request_redraw_all(); "ok".into() }
             "toast" => "usage: toast TEXT".into(),
@@ -4281,7 +4352,10 @@ fn restore_worker(v: Value, source: Option<crate::secrets::Source>, gen: u64, la
         match result {
             Ok((session, load, saved)) => {
                 sh.commit_account_view(cx, session, load, saved);
-                if let Some(note) = crate::fresh_start::take_notice(&crate::config_dir()) { sh.status = note; }
+                if let Some(note) = crate::fresh_start::take_notice(&crate::config_dir()) {
+                    if sh.status.is_empty() { sh.status = note; }
+                    else { sh.status.push_str(&format!(" {note}")); }
+                }
             }
             Err(failure) => fail(sh, cx, failure),
         }
@@ -5255,6 +5329,57 @@ mod light_page_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rejected_session_restores_both_dirty_forms_only_to_the_same_login() {
+        use super::*;
+        let alice = Arc::new(jmap::Client::fake("https://mx.example.test", "alice", &[], |_| unreachable!()));
+        let bob = Arc::new(jmap::Client::fake("https://mx.example.test", "bob", &[], |_| unreachable!()));
+        for same_login in [true, false] {
+            let mut sh = Shell::new(true);
+            sh.session = Session::Live { client: alice.clone() };
+            sh.view = RailItem::Calendar;
+            let mut contact = super::super::contacts_page::Page::new();
+            contact.start_new_for("Unsaved contact", "guest@example.test");
+            sh.contacts.page = Some(contact);
+            let (_, now) = sh.cal_today();
+            let mut calendar = sh.cal_new_page();
+            let mut event = super::super::calendar_editor::Editor::new_event(now, now + chrono::Duration::hours(1), false,
+                &[], vec![], "Etc/UTC".into(), None);
+            event.set_title("Unsaved event");
+            event.busy = true;
+            calendar.editor = Some(event);
+            sh.cal.page = Some(calendar);
+            sh.suspend_rejected_editors();
+            sh.cal_reset();
+            sh.contacts_reset();
+            sh.session = Session::SignIn("Sign in again".into());
+            assert!(sh.cal.page.as_ref().unwrap().editor.is_none());
+            assert!(!sh.contacts.page.as_ref().unwrap().editing());
+
+            let login = if same_login { &alice } else { &bob };
+            sh.session = Session::Live { client: login.clone() };
+            let view = sh.restore_rejected_editors(login.login_key());
+            if !same_login {
+                assert!(view.is_none());
+                assert!(sh.cal.page.as_ref().unwrap().editor.is_none());
+                assert!(!sh.contacts.page.as_ref().unwrap().editing());
+                assert!(sh.status.contains("waiting in the original account"));
+                assert!(sh.rejected_editors.contains_key(alice.login_key()));
+                sh.session = Session::Live { client: alice.clone() };
+                assert!(matches!(sh.restore_rejected_editors(alice.login_key()), Some(RailItem::Calendar)));
+            } else {
+                assert!(matches!(view, Some(RailItem::Calendar)));
+            }
+            assert!(sh.rejected_editors.is_empty());
+            let editor = sh.cal.page.as_ref().unwrap().editor.as_ref().unwrap();
+            assert_eq!(editor.form().title, "Unsaved event");
+            assert!(!editor.busy);
+            let super::super::contacts_page::Act::Save(job) = sh.contacts.page.as_mut().unwrap().save() else { panic!("expected the restored contact"); };
+            assert_eq!(job.form.given, "Unsaved contact");
+        }
+
+    }
+
     #[test]
     fn a_plain_composer_keeps_ime_while_its_menu_or_busy_state_owns_input() {
         use super::*;

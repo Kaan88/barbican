@@ -2970,3 +2970,50 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 ### Merge of ab3ed96f
 
 - Kept the sign-in review and saved-account lifecycle notes alongside the Assistant safety work and the previous merge record.
+
+## v35-mailfix — Interrupted mail, guarded Undo, and calendar splits
+
+- Record the Email or EmailSubmission state before a mail operation. A known pre-dispatch rejection allows retry. Draft creation reconciles by Message-ID and Drafts membership, using a changed state or two minutes between confirmed absences. Submission reconciliation requires a successful query and a changed submission state before treating a still-draft copy as unsent. Restore follows the same rules.
+- Keep the only send copy as the composer's draft. When there is an original, remove an unchanged temporary copy only after checking both drafts against the same fresh Email state. Retry queued old-draft retirements after a replacement is acknowledged.
+- Undo plain Delete and Archive against the exact memberships recorded by the forward write, including dated Archive folders. Retry the conditional Undo after a state conflict and count messages that moved in the meantime.
+- Compare a calendar split successor by the written event fields and normalized recurrence. Clear the split journal when the create was definitely refused. Require a full match before removing a successor.
+- In the loopback create/read probe, Stalwart added `created`, `updated`, `version`, `id`, `isDraft`, `isOrigin`, `mayInviteSelf`, `mayInviteOthers`, `hideAttendees`, `metadata`, and `privateMetadata`. Finish split succeeded after the create reply was discarded. Keep original also passed, and Alice and Bob's calendar and event IDs matched their starting snapshots.
+- Full suite passed 2,290 tests. Three additional loopback tests passed and restored Alice and Bob, including a held submission with a dropped acknowledgement. The release build produced no warnings.
+- All 12 mockshot probes passed across eight light and dark captures on unswitched private desktops. No app window came to the foreground. See `../review/img/v35-mailfix/report.md`.
+
+### Editor and settings follow-up
+
+- Merge origin/main at `cee42bc` in the same commit as the review fixes.
+- Keep unsaved event and contact editors in memory when the server rejects push, and restore them after the same login signs in. A pending Calendar scope offers Discard or Cancel before an account change.
+- Keep first-occurrence calendar exceptions only where they do not overlap the editor's patch. Read contact group references in pages before merging, and keep only known retired settings in the opaque sync data.
+- The merged suite passed 2,310 tests. The loopback calendar split passed and restored Alice and Bob's fixture data. The release built without warnings.
+- All 18 visual probes passed on eight private-desktop captures. The light and dark interaction probes also passed for scope cancellation and discard, same-login restoration, and the different-login discard note. See `../review/img/v35-mailfix/follow-up/`.
+
+### Merge at ab3ed96f
+
+- Keep main's sign-in worker and restore the editor view after the worker installs the account. Preserve the keyboard target in the restored contact or event editor.
+- The final merged suite passed 2,317 tests. Four loopback Stalwart checks passed and restored Alice and Bob's fixture data. With one object per get, the contact merge retained the referenced card and left the group unchanged. The release built with zero warnings.
+- All 26 visual probes passed across 12 private-desktop captures. Both editor interaction runs passed. See `../review/img/v35-mailfix/merge-ab3ed96f/`.
+
+### Merge at 2d79427b
+
+- Integrate the fetched Assistant follow-up alongside the verified sign-in and archive fixes.
+- The full suite passed 2,325 tests. Four loopback Stalwart checks passed and restored Alice and Bob's fixture data.
+- The release built with zero warnings. All 28 visual probes passed across 14 private-desktop captures, and both editor interaction runs passed. See `../review/img/v35-mailfix/merge-2d79427b/`.
+
+### Send recovery review follow-up
+
+- SMTP queuing can precede Stalwart's submission record, and Stalwart may already have read the Email before deletion. Stop automatic status checks after two minutes and keep uncertain deliveries in the journal. With a verified recovery entry, save a separate draft before conditionally removing the send copy, then query again. A missing record and copy still leave delivery unconfirmed. An explicit cancellation lets the composer reuse its draft.
+- A bare 503 stays ambiguous even with Retry-After. A refusal clears unscoped send journals. Scoped retries finish guarded cleanup before making another temporary copy. Draft creation requires a known write state, and the Drafts scan can reconcile a missing header index.
+- Keep Original can remove a split successor after a lost reply when only Stalwart's default properties differ. Rejected-session editor changes stay in memory under their login when another account signs in.
+- Merged fetched main at `ba68d78f`. The full suite passed 2,345 tests. Four loopback Stalwart checks passed and restored Alice and Bob, including stale submission and Email write conditions and both choices after a lost calendar create reply.
+- The release built without warnings. All 26 visual probes and both interaction runs passed on private desktops. See `../review/img/v35-mailfix/fable2/`.
+
+
+### Final send reconciliation review
+
+- An unconfirmed submit leaves the composer available for editing and parking. Reopening the saved draft retains its unresolved send. Sending another copy requires approval for that exact earlier operation. Unscoped actions can run again after reporting unconfirmed delivery.
+- Replay a pending create with the same payload, Message-ID and Email state. Resolve a state mismatch by looking for the original Message-ID. Older operations without a recorded payload remain lookup-only.
+- Adopt the recovery draft or retire its unchanged version when another copy is known to exist. If delivery raced removal of the send copy, warn that there may be no copy in Sent.
+- Fetched main at `ba68d78f`, already included in the branch. The full suite passed 2,348 tests. Six live Stalwart tests restored Alice and Bob, including parking and reopening after an unconfirmed submission. Stalwart rejected the late original create with `stateMismatch` after the replay committed. The live case covers a request arriving with stale state, while concurrently admitted requests still depend on the server's write isolation.
+- The release built with zero warnings. All eight light and dark probes passed on private desktops with no focus change. The resend probes checked that Enter cancels and the explicit action sends one copy. See `../review/img/v35-mailfix/fable3/`.

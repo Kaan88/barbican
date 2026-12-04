@@ -71,11 +71,19 @@ fn send_error(e: reqwest::Error) -> String {
 
 /// Send the request `build(url)` makes, following redirects as `next_url` allows. The client
 /// that `build` uses must not follow redirects itself. `idempotent`: no request body.
-pub fn send(first: &str, idempotent: bool, mut build: impl FnMut(&str) -> RequestBuilder) -> Result<Response, String> {
+pub fn send(first: &str, idempotent: bool, build: impl FnMut(&str) -> RequestBuilder) -> Result<Response, String> {
+    send_tracked(first, idempotent, &mut false, build)
+}
+
+pub(crate) fn send_tracked(first: &str, idempotent: bool, dispatched: &mut bool, mut build: impl FnMut(&str) -> RequestBuilder) -> Result<Response, String> {
     let mut url = Url::parse(first).map_err(|e| e.to_string())?;
     let mut hops = 0;
     loop {
-        let resp = build(url.as_str()).send().map_err(send_error)?;
+        let resp = build(url.as_str()).send().map_err(|error| {
+            *dispatched |= !error.is_connect() && !error.is_builder();
+            send_error(error)
+        })?;
+        *dispatched = true;
         let status = resp.status().as_u16();
         if !is_redirect(status) { return Ok(resp); }
         let location = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(String::from);

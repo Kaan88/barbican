@@ -60,6 +60,7 @@ pub enum Ask {
     Draft(u64),
     MaskedAddress(u64),
     SendWithoutRecovery { gen: u64, key: u64, at: Option<i64> },
+    RepeatUnconfirmedSend,
     Recovered(Vec<String>),
     RemoveLogin { login: crate::oauth::LoginId, count: usize },
     RemoveOldSignIns,
@@ -74,6 +75,7 @@ pub enum Ask {
     BlockSender { id: String, sender: String, rule: Value },
     ReplaceContact { name: String, address: String },
     SaveEditor(EditorKind),
+    DiscardCalendarScope,
     /// Turning Trash or Junk retention on for one account (its `state_key`, shown as `label`):
     /// deleting for good from then on. Asked only after the user's own act (the days set in
     /// Settings, the folder note's "Turn on"); Cancel is the default (`default_choice`).
@@ -647,6 +649,11 @@ impl Shell {
                 "Could not write the recovery copy on this device.".into(),
                 "Send anyway",
             ),
+            Ask::RepeatUnconfirmedSend => (
+                "Send another copy?".into(),
+                "This message may already have gone out without a copy in Sent.".into(),
+                "Send another copy",
+            ),
             Ask::AfterFolderExport { ids, action, .. } => (
                 if *action == "archive" { format!("Archive {} exported messages?", ids.len()) }
                 else { format!("Move {} exported messages to Trash?", ids.len()) },
@@ -682,6 +689,8 @@ impl Shell {
             Ask::SaveEditor(editor) => (
                 match editor { EditorKind::Contact => "Save changes to this contact?", EditorKind::Calendar => "Save changes to this event?" }.into(),
                 "Save or discard your changes before changing accounts.".into(), "Save"),
+            Ask::DiscardCalendarScope => ("Discard the pending calendar change?".into(),
+                "Cancel to return to the calendar question.".into(), "Discard"),
             Ask::Retention { label, role, days, .. } => { let (q, x) = crate::retention::question(role, *days, label); (q, x, "Turn on") }
         }
     }
@@ -693,6 +702,10 @@ impl Shell {
             use crate::ui::confirm::SaveChoice;
             return self.answer_editor_change(cx, editor, if yes { SaveChoice::Save } else { SaveChoice::Cancel });
         }
+        if matches!(a, Ask::DiscardCalendarScope) {
+            use crate::ui::confirm::SaveChoice;
+            return self.answer_editor_change(cx, EditorKind::Calendar, if yes { SaveChoice::Discard } else { SaveChoice::Cancel });
+        }
         // retention: yes is kept; no keeps nothing (nothing is deleted, the note offers it again)
         if matches!(a, Ask::Delete(_) | Ask::TagDelete(_) | Ask::Empty { .. } | Ask::FolderRole { .. } | Ask::AfterFolderExport { .. })
             && !same_folder_login(&self.fm.ask_login, &mail::view_login())
@@ -703,6 +716,7 @@ impl Shell {
         if let Ask::Retention { account, role, folder, days, revision, .. } = a {
             return self.retention_answer(cx, account, role, folder, days, revision, yes);
         }
+        if matches!(a, Ask::RepeatUnconfirmedSend) { return self.answer_repeat_send(cx, yes); }
         if !yes {
             if matches!(a, Ask::SendWithoutRecovery { .. }) { self.cancel_send_without_recovery(); }
             return cx.request_redraw_all();
@@ -792,7 +806,7 @@ impl Shell {
                     None => self.status = "The list changed. Check the selection and try again.".into(),
                 }
             }
-            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) => {}
+            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend => {}
         }
         cx.request_redraw_all();
     }

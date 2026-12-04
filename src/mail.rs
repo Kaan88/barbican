@@ -2317,7 +2317,7 @@ pub struct ApplyPlan {
     pub move_scope: Vec<(String, String)>,
     pub failures: Vec<(String, String)>,
     pub restore_patches: HashMap<String, Value>,
-    /// The mailbox the conversation action put each message in.
+    /// The destination folder or exact memberships the action gave each message.
     pub restore_destinations: HashMap<String, Value>,
     /// The server's ids of the messages.
     pub ids: Vec<String>,
@@ -2619,7 +2619,15 @@ pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> 
         p.failures = permanent_failures(client, p);
         return Ok(());
     }
-    if !p.expanded { return apply_remote(c, p); }
+    if !p.expanded {
+        if matches!(p.action.as_str(), "delete" | "archive") {
+            let (destinations, failures) = plain_move(c, p)?;
+            p.restore_destinations = destinations;
+            p.failures = failures;
+            return Ok(());
+        }
+        return apply_remote(c, p);
+    }
     if let Some((keyword, on)) = action_keyword(&p.action) {
         let path = crate::jmap::keyword_path(&keyword);
         let updates: Vec<_> = p.ids.iter().map(|id| (id.clone(), json!({path.clone(): if on { json!(true) } else { Value::Null }}))).collect();
@@ -2741,18 +2749,12 @@ pub fn apply_remote(c: &Client, p: &ApplyPlan) -> Result<(), String> {
         if failures.is_empty() { return Ok(()); }
         return Err(format!("Skipped {} messages. {}", failures.len(), failures[0].1));
     }
-    if let Some(acct) = &p.shared {
-        let action = match p.action.as_str() {
-            "delete" if p.read_after => "trash-read",
-            action => action,
-        };
-        return crate::unified::shared_apply(c, acct, ids, action);
+    if matches!(p.action.as_str(), "delete" | "archive") {
+        let (_, failures) = plain_move(c, p)?;
+        return if failures.is_empty() { Ok(()) } else { Err(failures.into_iter().map(|(_, error)| error).collect::<Vec<_>>().join("; ")) };
     }
+    if let Some(acct) = &p.shared { return crate::unified::shared_apply(c, acct, ids, &p.action); }
     match p.action.as_str() {
-        "delete" if p.read_after => { check(c.set_keyword(ids, "$seen", true)?)?; check(c.move_to_role(ids, "trash")?) }
-        "delete" => check(c.move_to_role(ids, "trash")?),
-        "archive" if !p.received.is_empty() => archive_dated(c, &p.received, &p.archive_mode),
-        "archive" => check(c.move_to_role(ids, "archive")?),
         "spam" => c.mark_spam(ids, true),
         "notspam" => c.mark_spam(ids, false),
         "star" => check(c.set_keyword(ids, "$flagged", true)?),
@@ -2844,13 +2846,33 @@ fn shared_trash_and_read_is_one_write_and_a_permanent_plan_only_destroys() {
     assert_eq!(apply_remote(&c, &plan), Ok(()));
 }
 
-/// Archive into year / month folders under the Archive folder, creating them as needed.
-fn archive_dated(c: &Client, received: &[(String, String)], mode: &str) -> Result<(), String> {
-    for (target, ids) in archive_targets(c, received, mode)? {
-        let (_, bad) = c.move_to(&ids, &target)?;
-        if !bad.is_empty() { return Err(bad.join("; ")); }
+fn plain_move(c: &Client, p: &ApplyPlan) -> Result<(HashMap<String, Value>, Vec<(String, String)>), String> {
+    let scoped = p.shared.as_deref().filter(|account| *account != c.account).map(|account| c.scoped(account));
+    let client = scoped.as_ref().unwrap_or(c);
+    let target_role = if p.action == "archive" { "archive" } else { "trash" };
+    let groups = if p.shared.is_none() && p.action == "archive" && !p.received.is_empty() {
+        archive_targets(client, &p.received, &p.archive_mode)?
+    } else {
+        let target = if p.shared.is_some() {
+            client.role_ids()?.remove(target_role).ok_or_else(|| format!("The shared account has no {target_role} folder."))?
+        } else { client.move_destination(target_role)? };
+        vec![(target, p.ids.clone())]
+    };
+    let mut destinations = HashMap::new();
+    let mut updates = Vec::new();
+    for (target, ids) in groups {
+        for id in ids {
+            let mut patch = json!({"mailboxIds": {target.as_str(): true}});
+            if p.read_after { patch["keywords/$seen"] = Value::Bool(true); }
+            destinations.insert(id.clone(), patch["mailboxIds"].clone());
+            updates.push((id, patch));
+        }
     }
-    Ok(())
+    let mut failures = client.email_set_report(&updates, &[]);
+    failures.extend(p.ids.iter().filter(|id| !destinations.contains_key(*id))
+        .map(|id| (id.clone(), "The destination folder could not be confirmed.".into())));
+    for (id, _) in &failures { destinations.remove(id); }
+    Ok((destinations, failures))
 }
 
 fn archive_targets(c: &Client, received: &[(String, String)], mode: &str) -> Result<Vec<(String, Vec<String>)>, String> {

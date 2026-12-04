@@ -465,26 +465,38 @@ impl Shell {
     }
 
     pub(super) fn guard_editor_change(&mut self, cx: &mut Cx<'_, Msg>, change: AccountChange) -> bool {
-        let contact = self.contacts.page.as_mut().filter(|page| page.editing());
-        let calendar = self.cal.page.as_ref().filter(|page| page.editor.is_some());
-        if self.dock.editor_change.is_some()
-            || contact.as_ref().is_some_and(|page| page.busy.is_some())
-            || calendar.is_some_and(|page| page.has_ask() || page.editor.as_ref().is_some_and(|editor| editor.busy))
-        {
-            self.status = "Finish saving your changes before changing accounts.".into();
-            cx.request_redraw_all();
-            return false;
+        match self.editor_change_prompt(change) {
+            Ok(None) => return true,
+            Ok(Some(ask)) => {
+                self.menu = None;
+                self.ask_open(ask);
+            }
+            Err(message) => self.status = message.into(),
         }
-        let editor = if contact.is_some_and(|page| page.has_unsaved_changes()) {
+        cx.request_redraw_all();
+        false
+    }
+
+    fn editor_change_prompt(&mut self, change: AccountChange) -> Result<Option<Ask>, &'static str> {
+        let contact = self.contacts.page.as_mut().filter(|page| page.editing());
+        let calendar = self.cal.page.as_ref();
+        let scope = calendar.is_some_and(|page| page.has_scope_question());
+        if (!scope && self.dock.editor_change.is_some())
+            || contact.as_ref().is_some_and(|page| page.busy.is_some())
+            || calendar.and_then(|page| page.editor.as_ref()).is_some_and(|editor| editor.busy)
+            || calendar.is_some_and(|page| page.editor.is_some() && page.has_ask() && !scope)
+        {
+            return Err("Finish saving your changes before changing accounts.");
+        }
+        let editor = if scope {
+            EditorKind::Calendar
+        } else if contact.is_some_and(|page| page.has_unsaved_changes()) {
             EditorKind::Contact
         } else if calendar.and_then(|page| page.editor.as_ref()).is_some_and(|editor| editor.has_unsaved_changes()) {
             EditorKind::Calendar
-        } else { return true; };
+        } else { return Ok(None); };
         self.dock.editor_change = Some(EditorChange { source: self.editor_change_source(), editor, change });
-        self.menu = None;
-        self.ask_open(Ask::SaveEditor(editor));
-        cx.request_redraw_all();
-        false
+        Ok(Some(if scope { Ask::DiscardCalendarScope } else { Ask::SaveEditor(editor) }))
     }
 
     fn editor_change_source(&self) -> String {
@@ -671,7 +683,11 @@ impl Shell {
     /// The composer went (sent, discarded, or saved and closed): its recovery entry goes.
     pub(super) fn recovery_done(&mut self, id: &str, account: Option<&str>) {
         if crate::recovery::remove_checked(id).is_ok() {
-            if let Session::Live { client, .. } = &self.session { client.in_account(account).acknowledge_mail_operation("draft", id); }
+            if let Session::Live { client, .. } = &self.session {
+                let client = client.in_account(account);
+                client.acknowledge_mail_operation("draft", id);
+                client.acknowledge_mail_operation("send", id);
+            }
         }
         if self.dock.rec_written.as_deref() == Some(id) { self.dock.rec_written = None; }
         self.dock.rec_key = 0;
@@ -1015,6 +1031,27 @@ fn toast_bottom(h: f32, dock_top: Option<f32>, footer_top: Option<f32>, least: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_with_a_calendar_save_scope_offers_discard_or_cancel() {
+        let mut shell = Shell::new(true);
+        let mut page = shell.cal_new_page();
+        let start = chrono::NaiveDate::from_ymd_opt(2040, 2, 7).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        let end = start + chrono::Duration::hours(1);
+        let event = json!({"id":"series","uid":"series","title":"Old","start":"2040-02-07T09:00:00",
+            "duration":"PT1H","recurrenceRule":{"frequency":"weekly"},"calendarIds":{"calendar":true}});
+        let mut editor = crate::ui::calendar_editor::Editor::edit(event, "series|2040-02-07T09:00:00".into(),
+            Some(("2040-02-07T09:00:00".into(), start, end)), &[json!({"id":"calendar","name":"Calendar"})], vec![]);
+        editor.set_title("Edited");
+        page.editor = Some(editor);
+        page.press_save();
+        assert!(page.has_scope_question());
+        shell.cal.page = Some(page);
+        assert!(matches!(shell.editor_change_prompt(AccountChange::Add), Ok(Some(Ask::DiscardCalendarScope))));
+        assert!(shell.cal.page.as_ref().unwrap().has_scope_question(), "Cancel can return to this question");
+        shell.cal.page.as_mut().unwrap().editor.as_mut().unwrap().busy = true;
+        assert!(shell.editor_change_prompt(AccountChange::Add).is_err(), "an in-flight save still blocks changing accounts");
+    }
 
     #[test]
     fn changing_only_an_editor_note_still_requires_an_account_switch_decision() {
