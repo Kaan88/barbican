@@ -21,7 +21,7 @@
 //!
 //! Several accounts: the preferences (and so the device's list) belong to the computer, the book to
 //! one account. The device's list is filed into a book only when the one account remembered here is
-//! the one being read and no other session is signed in (`sole_remembered`). When the setting is
+//! the one being read and no other session is signed in (`single_account`). When the setting is
 //! turned off, each address copied from a book is tagged with a hash of its account in
 //! `trustedSendersFrom` (the tag travels in settings exports, so it holds no server or user name), and a tagged address is only ever filed
 //! into that account's book; an address with no tag follows the one-account rule.
@@ -158,21 +158,6 @@ pub fn copy_with_tags(local: &mut Vec<String>, tags: &mut Map<String, Value>, bo
 pub fn account_tag(state_key: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(state_key.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect()
-}
-
-/// Whether the device's untagged list may be filed into this account's book: the one account
-/// remembered on this computer is this one, and no other session is signed in. "This one" is an
-/// exact (case-insensitive) match of the remembered `user` with one of `names` (what finish_login
-/// stored is what `login_of` returns) on the same server; an entry that names no server is not
-/// taken for the same server, and `ann` is not `ann@example.test`, nor `ann@a.test` `ann@b.test`.
-/// A session that is not remembered counts through `others`.
-pub fn sole_remembered(entries: &[Value], names: &[&str], server: &str, others: usize) -> bool {
-    if others != 0 || entries.len() != 1 { return false; }
-    let e = &entries[0];
-    let s = e["server"].as_str().unwrap_or("");
-    let user = e["user"].as_str().unwrap_or("");
-    let same_server = !s.is_empty() && crate::jmap::normalize_base(s).eq_ignore_ascii_case(&crate::jmap::normalize_base(server));
-    same_server && !user.is_empty() && names.iter().any(|n| n.eq_ignore_ascii_case(user))
 }
 
 /// Bulwark's v14 migration (settings-store.ts:2645-2649) for a settings file that is not
@@ -645,10 +630,10 @@ pub fn remove(c: &Client, entry: &str, gen: u64) -> Result<(), String> {
 /// on the worker (the workers here read shared statics and the live settings only).
 pub type Finished = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
-/// Whether the device's untagged list may be filed into `c`'s book (see [`sole_remembered`]).
+/// An unassigned device list can be filed only when its sole verified login is this one.
 fn single_account(c: &Client) -> bool {
-    let login = crate::unified::login_of(c);
-    sole_remembered(&crate::oauth::accounts(), &[c.username.as_str(), login.as_str()], &c.base, crate::unified::sessions_besides(c))
+    c.login.as_ref().is_some_and(|id| crate::oauth::login_keys().as_slice() == [id.key.as_str()]
+        && crate::unified::sessions_besides(c) == 0)
 }
 
 /// Clears `LOADING` when the worker ends, however it ends.
@@ -1081,32 +1066,6 @@ b@example.test".into());
         failed().push(("acct-A".into(), "x@example.test".into()));
         clear();
         assert!(failed().is_empty());
-    }
-
-    #[test]
-    fn the_untagged_list_is_filed_only_for_the_one_account_there_is() {
-        let a = json!({"user": "ann@example.test", "server": "https://mail.example.test/"});
-        let names = ["ANN@example.test", "ann@example.test"];
-        // A is the only remembered account and the session is A's
-        assert!(sole_remembered(std::slice::from_ref(&a), &names, "https://mail.example.test", 0));
-        // an extra session that is not remembered (B added without "remember", OAuth without a refresh token)
-        assert!(!sole_remembered(std::slice::from_ref(&a), &names, "https://mail.example.test", 1));
-        // B is the current session, but the one remembered account is A
-        assert!(!sole_remembered(std::slice::from_ref(&a), &["bob@example.test"], "https://mail.example.test", 0));
-        // same name on another server is another account
-        assert!(!sole_remembered(std::slice::from_ref(&a), &names, "https://other.example.test", 0));
-        // the same local part on another domain is another account (ann@a.test remembered, ann@b.test signed in)
-        let a2 = json!({"user": "ann@a.test", "server": "https://mail.example.test"});
-        assert!(!sole_remembered(std::slice::from_ref(&a2), &["ann@b.test"], "https://mail.example.test", 0));
-        assert!(sole_remembered(std::slice::from_ref(&a2), &["ann@A.test"], "https://mail.example.test", 0));
-        // a bare name is not a longer one
-        assert!(!sole_remembered(&[json!({"user": "ann", "server": "https://mail.example.test"})], &["ann@example.test"], "https://mail.example.test", 0));
-        // an entry that names no server is not the same server
-        assert!(!sole_remembered(&[json!({"user": "ann@example.test", "server": ""})], &names, "https://mail.example.test", 0));
-        assert!(!sole_remembered(&[json!({"user": "ann@example.test"})], &names, "https://mail.example.test", 0));
-        // two remembered, or none
-        assert!(!sole_remembered(&[a.clone(), json!({"user": "bob", "server": "https://mail.example.test"})], &names, "https://mail.example.test", 0));
-        assert!(!sole_remembered(&[], &names, "https://mail.example.test", 0));
     }
 
     #[test]

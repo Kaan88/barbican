@@ -10,6 +10,9 @@ use std::cell::RefCell;
 #[derive(Default, Clone)]
 struct State {
     attachments: Vec<Attachment>,
+    /// Prefix already in the opened or last confirmed draft. Only additions after it can
+    /// satisfy a missing part, including when a draft has several files of the same name.
+    saved_attachment_count: usize,
     draft_id: Option<String>,
     draft_account: Option<String>,
     answering: Option<String>,
@@ -30,6 +33,7 @@ struct State {
     reopened: bool,
     /// Bulwark's sub-address tag: From goes out as `user{delimiter}tag@domain` of the identity.
     sub_tag: String,
+    recovered_sub_address: Option<String>,
 }
 
 /// The composer's form fields: what the user edits around the body.
@@ -59,6 +63,7 @@ pub struct Fields {
     /// of the content (`content_key`), so the draft and the recovered copy are written again
     /// when it comes or goes.
     pub missing_attachments: Option<String>,
+    pub missing_files: Vec<(String, usize)>,
 }
 
 impl Fields {
@@ -447,9 +452,12 @@ pub(crate) fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, m
 /// signed-in login, to put its own first) and pick the one the message comes from. Returns
 /// the From position and, for a catch-all match or a re-opened draft's own sender, the From
 /// override as (name, email).
-pub fn set_identities(username: &str, base: &str, ids: &[Value], reply: &ReplyFrom) -> (usize, Option<(String, String)>) {
+pub fn set_identities(username: &str, _base: &str, ids: &[Value], reply: &ReplyFrom) -> (usize, Option<(String, String)>) {
     // the user's order: the login's own first, the default sender in front (Bulwark)
-    let ids = &crate::identities::ordered_for(ids, username, base)[..];
+    set_ordered_identities(&crate::identities::ordered(ids, username, None), reply)
+}
+
+pub fn set_ordered_identities(ids: &[Value], reply: &ReplyFrom) -> (usize, Option<(String, String)>) {
     let sigs: Vec<(String, String)> = ids.iter().map(|i| (i["textSignature"].as_str().unwrap_or("").to_string(), i["htmlSignature"].as_str().unwrap_or("").to_string())).collect();
     let list: Vec<String> = ids.iter().map(|i| {
         let (n, e) = (i["name"].as_str().unwrap_or(""), i["email"].as_str().unwrap_or(""));
@@ -473,6 +481,19 @@ pub fn from_list() -> Vec<String> {
     let (list, tag) = ST.with(|s| { let s = s.borrow(); (s.identities.clone(), s.sub_tag.clone()) });
     let delim = crate::identities::delimiter();
     list.iter().map(|x| with_tag(x, &tag, &delim)).collect()
+}
+
+/// From as shown on the draft, including the exact subaddress recovered from a local copy.
+pub fn shown_from(index: usize) -> String {
+    let recovered = ST.with(|s| s.borrow().recovered_sub_address.clone());
+    let label = from_list().get(index).cloned().unwrap_or_default();
+    match recovered {
+        Some(address) => match label.rsplit_once('<') {
+            Some((name, _)) => format!("{name}<{address}>"),
+            None => address,
+        },
+        None => label,
+    }
 }
 
 /// "Name <user@x>" with the address sub-addressed by `tag`.
@@ -521,7 +542,17 @@ pub fn identity_id_at(i: usize) -> String { ST.with(|s| s.borrow().identity_ids.
 
 /// Set (or with "" remove) the sub-address tag of the message being written.
 pub fn set_sub_tag(tag: &str) {
-    ST.with(|s| s.borrow_mut().sub_tag = tag.to_string());
+    ST.with(|s| {
+        let mut state = s.borrow_mut();
+        state.sub_tag = tag.to_owned();
+        state.recovered_sub_address = None;
+    });
+}
+
+/// The full From address kept with a recovered draft. It does not depend on whether identities
+/// have loaded yet or the delimiter changed since the draft was written.
+pub fn restore_sub_address(address: Option<String>) {
+    ST.with(|s| s.borrow_mut().recovered_sub_address = address);
 }
 
 /// The sub-address tag of the message being written.
@@ -670,7 +701,7 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
                     blob_id: a["blobId"].as_str().unwrap_or("").into(), name: a["name"].as_str().unwrap_or("attachment").into(),
                     mime: a["type"].as_str().unwrap_or("application/octet-stream").into(), size: a["size"].as_u64().unwrap_or(0) as usize,
                 }).collect();
-                ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = atts; s.quoted_inline = inline; s.forwarding = true; s.answering = m["id"].as_str().filter(|_| m["__jmap"].is_null()).map(String::from); });
+                ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = atts; s.saved_attachment_count = 0; s.quoted_inline = inline; s.forwarding = true; s.answering = m["id"].as_str().filter(|_| m["__jmap"].is_null()).map(String::from); });
             }
             ComposeKind::Reply | ComposeKind::ReplyAll => {
                 let fmt = |v: Vec<(String, String)>| -> Vec<String> { v.iter().map(|(n, e)| format_recipient(n, e)).collect() };
@@ -713,7 +744,7 @@ pub fn attach_original(m: &Value, name: &str) -> bool {
     let Some(blob) = m["blobId"].as_str().filter(|b| !b.is_empty()).map(String::from) else { return false };
     rte::set_doc(Doc { blocks: vec![Block::para("")] });
     let att = Attachment { blob_id: blob, name: name.into(), mime: "message/rfc822".into(), size: m["size"].as_u64().unwrap_or(0) as usize };
-    ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = vec![att]; s.quoted_inline.clear(); });
+    ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = vec![att]; s.saved_attachment_count = 0; s.quoted_inline.clear(); });
     true
 }
 
@@ -856,6 +887,7 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.attachments = plan.attachments;
+        s.saved_attachment_count = s.attachments.len();
         s.quoted_inline = quoted;
         s.reopened = true;
         s.draft_id = m["id"].as_str().map(String::from);
@@ -897,6 +929,9 @@ pub fn outgoing(f: &Fields) -> Outgoing {
         let s = s.borrow();
         let from = usize::try_from(f.from_index).ok().and_then(|i| s.identities.get(i)).cloned().unwrap_or_default();
         let from_email = from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').to_string()).unwrap_or(from);
+        let (missing_attachments, missing_files) = crate::recovery::draft_missing(
+            f.missing_attachments.as_deref(), &f.missing_files, &s.attachments[s.saved_attachment_count..],
+        );
         Outgoing {
             operation_scope: None,
             mail_account: s.draft_account.clone(),
@@ -917,7 +952,8 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             forwarding: s.forwarding,
             replaces_draft: s.draft_id.clone(),
             identity_id: usize::try_from(f.from_index).ok().and_then(|i| s.identity_ids.get(i)).cloned().filter(|x| !x.is_empty()),
-            missing_attachments: f.missing_attachments.clone(),
+            missing_attachments,
+            missing_files,
             draft_signature: rte::html::signature_lines(&rte::doc()),
             hold_seconds: 0,
             send_at: None,
@@ -929,11 +965,14 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             from_override: (f.from_custom && f.from_email.contains('@'))
                 .then(|| (f.from_name.trim().to_string(), f.from_email.trim().to_string())),
             // a typed sender replaces the tag (Bulwark: the helper is hidden with the override)
-            sub_address: (!s.sub_tag.is_empty() && !f.from_custom).then(|| {
-                let base = s.identities.get(f.from_index as usize).cloned().unwrap_or_default();
-                let base = base.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').trim().to_string()).unwrap_or(base);
-                crate::identities::generate_sub_address(&base, &s.sub_tag, &crate::identities::delimiter())
-            }).filter(|a| a.contains('@')),
+            sub_address: if f.from_custom { None } else {
+                s.recovered_sub_address.clone().or_else(|| {
+                    if s.sub_tag.is_empty() { return None; }
+                    let base = s.identities.get(f.from_index as usize).cloned().unwrap_or_default();
+                    let base = base.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').trim().to_string()).unwrap_or(base);
+                    Some(crate::identities::generate_sub_address(&base, &s.sub_tag, &crate::identities::delimiter()))
+                }).filter(|a| a.contains('@'))
+            },
         }
     })
 }
@@ -946,8 +985,8 @@ pub fn cheap_key(f: &Fields) -> u64 {
     (&f.to, &f.cc, &f.bcc, &f.subject).hash(&mut h);
     (f.from_index, f.plain, f.read_receipt, f.priority, f.classification).hash(&mut h);
     (f.from_custom, &f.from_name, &f.from_email).hash(&mut h);
-    ST.with(|s| s.borrow().sub_tag.clone()).hash(&mut h);
-    f.tag_on.hash(&mut h);
+    ST.with(|s| { let s = s.borrow(); (&s.sub_tag, &s.recovered_sub_address).hash(&mut h); });
+    (&f.tag_on, &f.missing_attachments, &f.missing_files).hash(&mut h);
     ST.with(|s| {
         let s = s.borrow();
         for attachment in &s.attachments { (&attachment.name, &attachment.mime, attachment.size, &attachment.blob_id).hash(&mut h); }
@@ -966,21 +1005,32 @@ pub fn content_key(f: &Fields) -> u64 {
     (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
     for attachment in &o.attachments { (&attachment.name, &attachment.mime, attachment.size, &attachment.blob_id).hash(&mut h); }
     for (cid, attachment) in &o.inline { (cid, &attachment.blob_id).hash(&mut h); }
-    (&o.keywords, o.read_receipt, o.priority, o.classification, &o.missing_attachments, o.draft_signature).hash(&mut h);
+    (&o.keywords, o.read_receipt, o.priority, o.classification, &o.missing_attachments, &o.missing_files, o.draft_signature).hash(&mut h);
     h.finish()
 }
 
 /// What a draft opened again says when its answered message's attachments were not copied in.
 pub const MISSING_AGAIN: &str = "the attachments of the message this answers were not copied into this account when it was written";
 
-/// The missing-attachments mark a saved draft keeps (`jmap::MISSING_HEADER`, "1"), as the reason
-/// the composer shows (`MISSING_AGAIN`); None when the draft has none.
+fn missing_header(m: &Value) -> Option<&str> {
+    m[format!("header:{}:asText", crate::jmap::MISSING_HEADER)].as_str()
+        .or_else(|| m["headers"].as_array()?.iter()
+            .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(crate::jmap::MISSING_HEADER)))?["value"].as_str())
+        .map(str::trim).filter(|value| !value.is_empty())
+}
+
+pub fn missing_files(m: &Value) -> Vec<(String, usize)> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let Some(encoded) = missing_header(m).and_then(|header| header.strip_prefix("v1:")) else { return Vec::new(); };
+    let encoded: String = encoded.split_ascii_whitespace().collect();
+    URL_SAFE_NO_PAD.decode(encoded).ok()
+        .and_then(|json| serde_json::from_slice(&json).ok()).unwrap_or_default()
+}
+
+/// The draft's missing-file warning. Older markers carry only a generic warning.
 pub fn missing_mark(m: &Value) -> Option<String> {
-    let direct = m[format!("header:{}:asText", crate::jmap::MISSING_HEADER)].as_str().map(String::from);
-    direct.or_else(|| m["headers"].as_array()?.iter().find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(crate::jmap::MISSING_HEADER)))
-        .and_then(|h| h["value"].as_str()).map(String::from))
-        .filter(|v| !v.trim().is_empty())
-        .map(|_| MISSING_AGAIN.to_string())
+    missing_header(m)?;
+    Some(crate::recovery::attachment_warning(&missing_files(m)).unwrap_or_else(|| MISSING_AGAIN.into()))
 }
 
 /// Upload files to attach (picked or dropped): the attachments made, and the error that stopped
@@ -1000,11 +1050,19 @@ pub fn upload_files(c: &Client, files: Vec<std::path::PathBuf>) -> (Vec<Attachme
 
 pub fn add_attachments(v: Vec<Attachment>) { ST.with(|s| s.borrow_mut().attachments.extend(v)); }
 
+pub fn confirm_saved_attachments() {
+    ST.with(|s| { let mut s = s.borrow_mut(); s.saved_attachment_count = s.attachments.len(); });
+}
+
 /// The answered message's parts that are blobs of its own account: the attachments a forward
 /// carries and the inline pictures of the quote. Taken out of the composer (they are put back by
 /// [`put_carried`] once they are blobs of the account that sends).
 pub fn take_carried() -> (Vec<Attachment>, Vec<(String, Attachment)>) {
-    ST.with(|s| { let mut s = s.borrow_mut(); (std::mem::take(&mut s.attachments), std::mem::take(&mut s.quoted_inline)) })
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.saved_attachment_count = 0;
+        (std::mem::take(&mut s.attachments), std::mem::take(&mut s.quoted_inline))
+    })
 }
 
 /// Parts of [`take_carried`] back in the composer, as blobs of the account that sends.
@@ -1033,7 +1091,13 @@ pub fn rename_attachment(i: usize, name: &str) {
 }
 
 pub fn remove_attachment(i: usize) {
-    ST.with(|s| { let mut s = s.borrow_mut(); if i < s.attachments.len() { s.attachments.remove(i); } });
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        if i < s.attachments.len() {
+            s.attachments.remove(i);
+            if i < s.saved_attachment_count { s.saved_attachment_count -= 1; }
+        }
+    });
 }
 
 fn raster_filename(name: &str) -> bool {
@@ -1528,6 +1592,19 @@ line two"), "{t:?}");
     }
 
     #[test]
+    fn editing_a_recovered_draft_keeps_the_saved_sub_address_without_identities() {
+        reset();
+        restore_sub_address(Some("ann+budget@example.test".into()));
+        let mut fields = Fields { subject: "Original".into(), ..Fields::default() };
+        assert_eq!(outgoing(&fields).sub_address.as_deref(), Some("ann+budget@example.test"));
+        fields.subject = "Edited".into();
+        assert_eq!(shown_from(0), "ann+budget@example.test");
+        assert_eq!(outgoing(&fields).sub_address.as_deref(), Some("ann+budget@example.test"));
+        fields.from_custom = true;
+        assert!(outgoing(&fields).sub_address.is_none());
+    }
+
+    #[test]
     fn the_from_list_shows_the_sub_address() {
         assert_eq!(with_tag("Ann <ann@example.test>", "shop", "+"), "Ann <ann+shop@example.test>");
         assert_eq!(with_tag("ann@example.test", "shop", "-"), "ann-shop@example.test");
@@ -2013,6 +2090,8 @@ impl Snapshot {
     /// Files that finished uploading after the composer was parked go into its state.
     pub fn add_attachments(&mut self, v: Vec<Attachment>) { self.0.attachments.extend(v); }
     pub fn attachment_count(&self) -> usize { self.0.attachments.len() }
+    pub fn added_attachments(&self) -> &[Attachment] { &self.0.attachments[self.0.saved_attachment_count..] }
+    pub fn confirm_saved_attachments(&mut self) { self.0.saved_attachment_count = self.0.attachments.len(); }
 }
 
 /// What a recovered draft (`recovery`) brings back of `compose`'s state: its threading, its
@@ -2043,6 +2122,7 @@ pub fn set_recovered(r: Recovered) {
         s.answering = r.answering;
         s.forwarding = r.forwarding;
         s.attachments = r.attachments;
+        s.saved_attachment_count = s.attachments.len();
         s.draft_id = r.draft_id;
         s.draft_account = r.draft_account;
         s.quoted_inline = r.quoted_inline;

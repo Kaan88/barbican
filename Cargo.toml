@@ -12,6 +12,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-t
 # the server's own reason phrase of an HTTP/1 error answer (src/assistant/http.rs); already in the
 # tree through reqwest with this feature
 hyper = { version = "1", default-features = false, features = ["http1"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
 chrono-tz = "0.10"

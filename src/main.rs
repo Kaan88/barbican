@@ -72,6 +72,8 @@ mod undo;
 mod unified;
 mod shared_mail;
 mod oauth;
+mod login_store;
+mod fresh_start;
 mod profile;
 mod redirect;
 mod retention;
@@ -646,12 +648,18 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
 
 pub(crate) type Shared = Arc<Mutex<Option<Arc<jmap::Client>>>>;
 
+pub fn account_data_dir() -> std::path::PathBuf { config_dir().join(fresh_start::DATA_DIR) }
+
+pub fn login_data_dir(login: &str) -> Option<std::path::PathBuf> {
+    login_store::valid_id(login).then(|| account_data_dir().join("local").join(login))
+}
+
 pub fn config_dir() -> std::path::PathBuf {
     platform::config_dir()
 }
 
 fn config_path() -> std::path::PathBuf {
-    config_dir().join("login.txt")
+    account_data_dir().join("login.txt")
 }
 
 pub fn html_to_text(h: &str) -> String {
@@ -776,7 +784,7 @@ pub fn set_own_addresses(addrs: Vec<String>) { MY_ADDRS.with(|a| *a.borrow_mut()
 /// addresses and the name on the mail screen.
 /// Returns them in the order shown (the first names the user).
 pub fn set_identities(c: &jmap::Client, list: &[Value]) -> Vec<Value> {
-    let ids = identities::ordered_for(list, &c.username, &c.base);
+    let ids = identities::ordered_for_client(list, c);
     let addrs: Vec<String> = ids.iter().filter_map(|i| i["email"].as_str().map(String::from)).collect();
     MY_ADDRS.with(|a| *a.borrow_mut() = addrs);
     ids
@@ -992,7 +1000,8 @@ fn main() -> std::io::Result<()> {
     let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
         Start::Window { demo } => {
-            if !demo { assistant::memory::remove_old_chats(); }
+            let _ = fresh_start::prepare(&config_dir());
+            let _ = recovery::prune_saved();
             ui::run(demo)
         },
         Start::DemoRefused => {

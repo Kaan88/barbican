@@ -2212,6 +2212,7 @@ dependencies = [
  "rfd",
  "rustls-pki-types",
  "rustls-webpki",
+ "serde",
  "serde_json",
  "sha1",
  "sha2",

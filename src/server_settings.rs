@@ -102,7 +102,7 @@ pub struct Cache {
     /// The account (`Client::state_key`) the identities, the identity form and the masked
     /// addresses belong to.
     pub owner: String,
-    /// Bulwark's account id of `owner` (the `preferredIdentityIds` key) and its login.
+    /// The LoginId-derived account scope of `owner` (the `preferredIdentityIds` key) and its login.
     pub owner_key: String,
     pub owner_user: String,
     /// The identities of `owner` were read (an empty list is then "no addresses yet").
@@ -197,11 +197,11 @@ fn reset_masked(k: &mut Cache) {
 
 /// Make `c`'s account the one the page holds; another account's identities, form and masked
 /// addresses are dropped first. Returns the owner to check the load's result against.
-pub fn claim(cache: &Shared, owner: &str, username: &str, server: &str) -> String {
+pub fn claim(cache: &Shared, owner: &str, username: &str, scope: &str) -> String {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     if k.owner != owner {
         k.owner = owner.to_string();
-        k.owner_key = crate::identities::account_key(username, server);
+        k.owner_key = scope.to_owned();
         k.owner_user = username.to_string();
         k.identities.clear();
         k.quota.clear();
@@ -214,6 +214,10 @@ pub fn claim(cache: &Shared, owner: &str, username: &str, server: &str) -> Strin
         reset_masked(&mut k);
     }
     owner.to_string()
+}
+
+pub fn claim_client(cache: &Shared, c: &Client) -> String {
+    claim(cache, &c.state_key(), &c.username, &c.account_scope())
 }
 
 /// The identities of the page in the user's order (the default sender first).
@@ -555,7 +559,7 @@ fn vac_dirty(k: &Cache) -> bool { k.vac_reply_dirty || k.vac_forward_dirty || k.
 /// Settings > Password & sign-in's masked addresses (Bulwark masked-email-settings.tsx): hidden
 /// on an account without them. Its result is dropped when the page changed account or was reset.
 fn load_masked(c: &Client, cache: &Shared) {
-    let owner = claim(cache, &c.state_key(), &c.username, &c.base);
+    let owner = claim_client(cache, c);
     let epoch = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
     // no management capability on this account: no section (Bulwark returns null)
     if crate::masked::context(c).is_none() {
@@ -791,7 +795,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 cache.lock().unwrap_or_else(|e| e.into_inner()).books = v;
             }
             "account" => {
-                let owner = claim(cache, &c.state_key(), &c.username, &c.base);
+                let owner = claim_client(cache, c);
                 // the storage line is a courtesy: a server without quotas, or one that refuses, keeps the page
                 let quota = c.quotas().unwrap_or_default();
                 let ids = c.identities()?;
@@ -803,7 +807,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 k.ids_loaded = true;
             }
             "composing" => {
-                let owner = claim(cache, &c.state_key(), &c.username, &c.base);
+                let owner = claim_client(cache, c);
                 let ids = c.identities()?;
                 // a failed load is an error on the page, not an empty list
                 let tpls = crate::templates::list(c)?;
@@ -1312,7 +1316,7 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         return Some(Some(Box::new(move |c: &Client, _| {
             if c.state_key() != owner { return Err(ACCOUNT_CHANGED.into()); }
             // per account, as Bulwark keys it (JMAP identity ids are the account's own)
-            let account = ids::account_key(&c.username, &c.base);
+            let account = c.account_scope();
             crate::settings::update_pref(ids::KEY_PREFERRED, |v| ids::encode_preferred(v, &account, &id));
             Ok(())
         })));
@@ -2305,7 +2309,7 @@ mod tests {
         assert!(!c.lock().unwrap_or_else(|e| e.into_inner()).id_busy);
         // switching account clears it as well
         c.lock().unwrap_or_else(|e| e.into_inner()).id_busy = true;
-        claim(&c, "B", "bob@example.test", "https://other.example.test");
+        claim(&c, "B", "bob@example.test", "account:B\nmail");
         assert!(!c.lock().unwrap_or_else(|e| e.into_inner()).id_busy);
     }
 
@@ -2343,8 +2347,8 @@ mod tests {
         assert!(button("server.ident.save", &c).is_some());
         let first = c.lock().unwrap_or_else(|e| e.into_inner()).id_gen;
         // to another account and back before the answer, then a new form and its own save
-        claim(&c, "B", "bob@example.test", "https://other.example.test");
-        claim(&c, "A", "ann@example.test", "https://mail.example.test");
+        claim(&c, "B", "bob@example.test", "account:B\nmail");
+        claim(&c, "A", "ann@example.test", "account:A\nmail");
         c.lock().unwrap_or_else(|e| e.into_inner()).identities = identities_page().lock().unwrap_or_else(|e| e.into_inner()).identities.clone();
         button("server.ident.new", &c);
         edit("server.ident.f.email", &json!("second@example.test"), &c);
@@ -2387,7 +2391,7 @@ mod tests {
         }
         assert!(rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).is_none());
         // the same account again, a new form; the old save answers only now
-        claim(&c, "A", "ann@example.test", "https://mail.example.test");
+        claim(&c, "A", "ann@example.test", "account:A\nmail");
         button("server.ident.new", &c);
         edit("server.ident.f.email", &json!("second@example.test"), &c);
         identity_done(&mut c.lock().unwrap_or_else(|e| e.into_inner()), "A", first, &Ok(()), true, None);
@@ -2419,13 +2423,13 @@ mod tests {
         edit("server.ident.f.email", &json!("typed@example.test"), &c);
         { let mut k = c.lock().unwrap_or_else(|e| e.into_inner()); k.masked = vec![crate::masked::Masked { id: "m1".into(), email: "m1@mask.example.test".into(), for_domain: None, description: None, enabled: true }]; (k.masked_state, k.masked_shown) = (1, true); }
         // the same account keeps everything
-        claim(&c, "A", "ann@example.test", "https://mail.example.test");
+        claim(&c, "A", "ann@example.test", "account:A\nmail");
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).id_form.is_some());
         // another account: the list, the form and the masked addresses go
-        claim(&c, "B", "bob@example.test", "https://other.example.test");
+        claim(&c, "B", "bob@example.test", "account:B\nmail");
         let k = c.lock().unwrap_or_else(|e| e.into_inner());
         assert!(k.identities.is_empty() && k.id_form.is_none() && k.masked.is_empty() && !k.masked_shown && !k.ids_loaded);
-        assert_eq!((k.owner.as_str(), k.owner_key.as_str()), ("B", "bob@example.test@other.example.test"));
+        assert_eq!((k.owner.as_str(), k.owner_key.as_str()), ("B", "account:B\nmail"));
         drop(k);
         // nothing of A's shows for B while B's list loads
         assert!(rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).is_none());

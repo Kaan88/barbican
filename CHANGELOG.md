@@ -7,6 +7,21 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Keep confirmed saves out of Recover drafts after a failed cleanup, make tray Open and Quit available during account changes, and clear missing-attachment warnings only after a save includes the replacement.
+
+- Keep missing attachment names in saved drafts and clear their recovery copies after confirmation. Retry transient keystore reads, scope attachment transfers and notice refreshes to the correct login, and queue tray commands during account switches.
+
+- Keep the current account intact when the next account's folders fail to load. Queue links and notifications across account switches, keep tags and settings edits with their login, and retain recovery attachment details and sender subaddresses.
+
+- Keep account switches cancellable until the new view is ready. Save open draft text before changing accounts, warn before discarding unsent settings, and keep folder mutes on this device.
+
+- Recover local drafts from removed accounts and keep unsent settings changes if sign-out cannot sync them. Keep notice history, search, Files, shared calendar colors and folder mutes attached to the login that owns them.
+
+- Start account storage fresh. Sign in again to each account. Previous account files are kept unchanged in a dated local backup, and device preferences carry forward. New logins and their data use separate login IDs and checked credential removal.
+
+- Sign in with a Stalwart username and an explicit server, or use a full email address for discovery. mdmail remembers a login after authentication and JMAP session loading succeed. Sign-out waits for draft saves and requires a verified account list before deleting shared data.
+
+- Manage accounts lists every saved login and can remove a broken entry without connecting to its server.
 - Keep Assistant Undo available until the server confirms each restore. Inspect text attachments using their declared charset, and show a separate refusal for oversized or unreadable attachments.
 
 - Inspect every Assistant send and draft attachment for configured AI keys, including binary and MIME-encoded attachments. Keep Undo for unconfirmed Trash moves and indicate that some messages may still be in their original folders.

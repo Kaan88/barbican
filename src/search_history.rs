@@ -12,16 +12,16 @@ pub const MAX_RECENT_IDLE: usize = 5;
 pub const MAX_RECENT_TYPING: usize = 3;
 pub const MAX_CONTACTS: usize = 5;
 
-fn path() -> PathBuf { crate::config_dir().join("search-history.json") }
+fn path(login: &str) -> Option<PathBuf> { Some(crate::login_data_dir(login)?.join("search-history.json")) }
 
-pub fn load() -> Vec<String> {
-    std::fs::read_to_string(path()).ok()
+pub fn load(login: &str) -> Vec<String> {
+    path(login).and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
         .unwrap_or_default()
 }
 
-fn save(v: &[String]) {
-    let p = path();
+fn save(login: &str, v: &[String]) {
+    let Some(p) = path(login) else { return; };
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     let _ = std::fs::write(p, serde_json::to_string(v).unwrap_or_default());
 }
@@ -36,16 +36,16 @@ pub fn with_added(list: &[String], q: &str) -> Vec<String> {
     v
 }
 
-pub fn add(q: &str) {
-    let cur = load();
+pub fn add(login: &str, q: &str) {
+    let cur = load(login);
     let next = with_added(&cur, q);
-    if next != cur { save(&next); }
+    if next != cur { save(login, &next); }
 }
 
-pub fn remove(q: &str) {
-    let mut v = load();
+pub fn remove(login: &str, q: &str) {
+    let mut v = load(login);
     v.retain(|x| x != q);
-    save(&v);
+    save(login, &v);
 }
 
 #[derive(Clone, Debug, PartialEq)]

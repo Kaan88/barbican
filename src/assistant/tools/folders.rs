@@ -8,7 +8,7 @@ pub(super) fn tools() -> Vec<Tool> {
     let folder = || str_("Folder name, path or id from list_folders.");
     let entries: [(_, _, _, _, _, _, fn(&Value, &Ctx) -> Result<Outcome, String>); 5] = [
         ("create_folder", "Create a folder under a folder or at the top of an account.",
-            obj(json!({"parent": str_("Parent folder path/name, or an account name."), "name": str_("")}), &["parent", "name"]),
+            obj(json!({"parent": str_("Parent folder path/name, or a Login ID from jmap_accounts for the root."), "name": str_("")}), &["parent", "name"]),
             Risk::Change, describe_create as fn(&mut Value, &Ctx) -> Result<String, String>, None, create),
         ("rename_folder", "Rename a mail folder.",
             obj(json!({"folder": folder(), "name": str_("New name.")}), &["folder", "name"]),
@@ -57,13 +57,10 @@ fn describe_create(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let (key, label) = if let Some(f) = mail::find_folder(&folders, parent) {
         (folder_key(f), label(f))
     } else {
-        let (l, account) = ctx.mail.logins().into_iter().find_map(|l| {
-            let account = mail::accounts_of(&l.client).into_iter().find(|id| {
-                !parent.is_empty() && mail::account_matches(&l, id, parent)
-            })?;
-            Some((l, account))
-        }).ok_or_else(|| format!("No folder or account called \"{parent}\"."))?;
-        let label = mail::account_name(&l.client, &account);
+        let l = ctx.mail.logins().into_iter().find(|login| login.id == parent)
+            .ok_or_else(|| format!("No folder or login called \"{parent}\"."))?;
+        let account = &l.client.account;
+        let label = mail::account_name(&l.client, account);
         (json!({"login": l.id, "account": account, "path": ""}), label)
     };
     a["_folder"] = key;

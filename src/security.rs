@@ -344,54 +344,18 @@ impl Totp {
 
 // ---------------------------------------------------------------- remembered sign-in
 
-/// The remembered password sign-in of this user on this server; `None` when the session was not
-/// remembered (then nothing is written or removed).
-pub fn remembered_password_entry(accounts: &[Value], user: &str, base: &str) -> Option<Value> {
-    let base = crate::jmap::normalize_base(base);
-    accounts.iter().find(|a| a["kind"] == "password" && a["user"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(user))
-        && crate::jmap::normalize_base(a["server"].as_str().unwrap_or("")).eq_ignore_ascii_case(&base)).cloned()
-}
-
-/// The entry as it is to be stored after a password change: only when it holds exactly the password
-/// that was just replaced (a remembered app password stays what it is).
-pub fn remembered_with_password(accounts: &[Value], user: &str, base: &str, old_password: &str, new_password: &str) -> Option<Value> {
-    let a = remembered_password_entry(accounts, user, base)?;
-    (a["pass"] == old_password).then(|| json!({"kind": "password", "server": a["server"], "user": a["user"], "pass": new_password}))
-}
-
-/// The remembered entry with its password emptied, when that password is exactly `typed` (a
-/// remembered app password is not the secret two-step sign-in makes useless, so it stays).
-pub fn cleared_password_entry(accounts: &[Value], user: &str, base: &str, typed: &str) -> Option<Value> {
-    let a = remembered_password_entry(accounts, user, base)?;
-    (a["pass"] == typed && !typed.is_empty()).then(|| json!({"kind": "password", "server": a["server"], "user": a["user"], "pass": ""}))
-}
-
 /// What a sign-in on the form stores, once it worked.
 #[derive(Debug, PartialEq)]
 pub enum FormEntry {
     /// Remember the sign-in (it becomes the startup session).
     Remember(Value),
-    /// Put the password back into the account's saved entry where it stands.
-    Repair(Value),
     Nothing,
 }
 
-/// With "remember" ticked and no code, the password is remembered (a code is single-use). A saved
-/// entry whose password was cleared when two-step sign-in was turned on is repaired even when
-/// "remember" is not ticked, by a password that signs in without a code (an app password, or
-/// two-step sign-in turned off since): the account stays in the switcher and could otherwise never
-/// sign in from there again. A sign-in with a code leaves it as it is (there is no password that
-/// works on its own to store).
-///
-/// A password typed with a code after it (Stalwart's `password$123456`) is not stored either: the
-/// code is single-use, so the stored value would fail and count as a bad login at every start.
-pub fn form_sign_in_entry(accounts: &[Value], server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> FormEntry {
-    if !totp.trim().is_empty() || pass.is_empty() || ends_with_code(pass) { return FormEntry::Nothing; }
-    if remember { return FormEntry::Remember(json!({"kind": "password", "server": server, "user": user, "pass": pass})); }
-    match remembered_password_entry(accounts, user, server) {
-        Some(a) if a["pass"].as_str().unwrap_or("").is_empty() => FormEntry::Repair(json!({"kind": "password", "server": a["server"], "user": a["user"], "pass": pass})),
-        _ => FormEntry::Nothing,
-    }
+/// Persist a successful password sign-in when Remember is selected and it works without a code.
+pub fn form_sign_in_entry(server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> FormEntry {
+    if !remember || !totp.trim().is_empty() || pass.is_empty() || ends_with_code(pass) { return FormEntry::Nothing; }
+    FormEntry::Remember(json!({"kind": "password", "server": server, "user": user, "pass": pass}))
 }
 
 /// Whether `pass` ends in `$` and a 6 to 8 digit code (how a code is sent with the password).
@@ -765,11 +729,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                     Followup::Switch => {
                         c.set_basic_password(&new);
                         // a remembered sign-in is rewritten only when it holds the password just replaced
-                        if let Some(user) = c.basic_user() {
-                            if let Some(v) = remembered_with_password(&crate::oauth::accounts(), &user, &c.base, &cur, &new) {
-                                crate::oauth::update_account(&v);
-                            }
-                        }
+                        crate::oauth::change_saved_password(c.login_key(), &cur, &new);
                         "Password changed.".to_string()
                     }
                     Followup::EndSession => {
@@ -933,10 +893,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
 /// Clear the remembered password of this account when it is the one typed in the two-step form
 /// (the account stays in the switcher; only the stale secret goes).
 fn clear_remembered_password(c: &Client, typed: &str) -> bool {
-    let Some(user) = c.basic_user() else { return false };
-    let Some(v) = cleared_password_entry(&crate::oauth::accounts(), &user, &c.base, typed) else { return false };
-    crate::oauth::update_account(&v);
-    true
+    c.basic_user().is_some() && !typed.is_empty() && crate::oauth::change_saved_password(c.login_key(), typed, "")
 }
 
 /// The sign-out's status line with the reason for it after it (a keychain warning stays in front).
@@ -1168,28 +1125,6 @@ mod tests {
     }
 
     #[test]
-    fn remembered_sign_in_is_rewritten_only_when_it_holds_the_replaced_password() {
-        let accounts = vec![
-            json!({"kind": "oauth", "server": "https://mail.example.test", "user": "ann@example.test"}),
-            json!({"kind": "password", "server": "mail.example.test", "user": "Ann@example.test", "pass": "old"}),
-        ];
-        let base = "https://mail.example.test";
-        let v = remembered_with_password(&accounts, "ann@example.test", base, "old", "new-pass").unwrap();
-        assert_eq!(v, json!({"kind": "password", "server": "mail.example.test", "user": "Ann@example.test", "pass": "new-pass"}));
-        // a remembered app password (not what was typed as the current password) stays
-        assert!(remembered_with_password(&accounts, "ann@example.test", base, "typed-other", "new-pass").is_none());
-        assert!(remembered_with_password(&accounts, "bob@example.test", base, "old", "x").is_none());
-        assert!(remembered_with_password(&accounts, "ann@example.test", "https://other.example.test", "old", "x").is_none());
-        assert!(remembered_with_password(&[], "ann@example.test", base, "old", "x").is_none());
-        // the entry the TOTP switch-on clears: only a password equal to the one typed, and it stays listed
-        assert_eq!(cleared_password_entry(&accounts, "ann@example.test", base, "old").unwrap(), json!({"kind": "password", "server": "mail.example.test", "user": "Ann@example.test", "pass": ""}));
-        assert!(cleared_password_entry(&accounts, "ann@example.test", base, "app-secret").is_none());
-        assert!(cleared_password_entry(&accounts, "ann@example.test", base, "").is_none());
-        assert_eq!(remembered_password_entry(&accounts, "ann@example.test", base).unwrap()["user"], "Ann@example.test");
-        assert!(remembered_password_entry(&accounts[..1], "ann@example.test", base).is_none(), "an oauth entry has no password");
-    }
-
-    #[test]
     fn session_follows_a_password_change_only_when_it_used_that_password() {
         assert_eq!(classify_session("old-pass", "old-pass", false), Followup::Switch);
         // two-step sign-in is on: the new password has no code to go with it
@@ -1224,28 +1159,15 @@ mod tests {
     }
 
     #[test]
-    fn a_cleared_saved_password_is_repaired_by_a_password_that_works_alone() {
+    fn a_form_password_is_only_stored_when_remembered_and_reusable() {
         let base = "https://mail.example.test";
-        let cleared = json!({"kind": "password", "server": "mail.example.test", "user": "Ann@example.test", "pass": ""});
-        let bob = json!({"kind": "password", "server": "mail.example.test", "user": "bob@example.test", "pass": "b"});
-        let accounts = [bob.clone(), cleared];
-        // not ticked: the cleared entry gets the password back, as stored (its server and user)
-        assert_eq!(form_sign_in_entry(&accounts, base, "ann@example.test", "app-pw", "", false),
-            FormEntry::Repair(json!({"kind": "password", "server": "mail.example.test", "user": "Ann@example.test", "pass": "app-pw"})));
-        // ticked: remembered as before
-        assert_eq!(form_sign_in_entry(&accounts, base, "ann@example.test", "pw", "", true),
-            FormEntry::Remember(json!({"kind": "password", "server": base, "user": "ann@example.test", "pass": "pw"})));
-        // with a code nothing works on its own, so nothing is stored
-        assert_eq!(form_sign_in_entry(&accounts, base, "ann@example.test", "pw", "123456", true), FormEntry::Nothing);
-        assert_eq!(form_sign_in_entry(&accounts, base, "ann@example.test", "pw", "123456", false), FormEntry::Nothing);
-        // not ticked: a saved password that is not cleared, another account, or no entry stays
-        assert_eq!(form_sign_in_entry(&accounts, base, "bob@example.test", "new", "", false), FormEntry::Nothing);
-        assert_eq!(form_sign_in_entry(&accounts, "https://other.example.test", "ann@example.test", "pw", "", false), FormEntry::Nothing);
-        assert_eq!(form_sign_in_entry(&[bob], base, "ann@example.test", "pw", "", false), FormEntry::Nothing);
-        // a code typed after the password is never stored, ticked or not
+        let user = "ann@example.test";
+        assert_eq!(form_sign_in_entry(base, user, "pw", "", true),
+            FormEntry::Remember(json!({"kind": "password", "server": base, "user": user, "pass": "pw"})));
+        assert_eq!(form_sign_in_entry(base, user, "pw", "", false), FormEntry::Nothing);
+        assert_eq!(form_sign_in_entry(base, user, "pw", "123456", true), FormEntry::Nothing);
         for p in ["pw$123456", "pw$1234567", "pw$12345678"] {
-            assert_eq!(form_sign_in_entry(&accounts, base, "ann@example.test", p, "", false), FormEntry::Nothing, "{p}");
-            assert_eq!(form_sign_in_entry(&accounts, base, "ann@example.test", p, "", true), FormEntry::Nothing, "{p}");
+            assert_eq!(form_sign_in_entry(base, user, p, "", true), FormEntry::Nothing);
         }
     }
 

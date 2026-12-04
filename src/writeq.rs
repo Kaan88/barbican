@@ -88,7 +88,9 @@ pub struct Queues {
 }
 
 /// The lane key of a client: its server and account.
-pub fn key(c: &crate::jmap::Client) -> String { format!("{}|{}", c.base, c.account) }
+pub fn key(c: &crate::jmap::Client) -> String {
+    c.account_scope()
+}
 
 pub fn global() -> &'static Queues {
     static Q: OnceLock<Queues> = OnceLock::new();

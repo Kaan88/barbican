@@ -292,8 +292,8 @@ fn visible_text(text: &str) -> String {
 type Sources = Vec<(String, Arc<jmap::Client>)>;
 
 fn row_identity<'a>(row: &str, sources: &'a Sources) -> Option<(MessageId, &'a jmap::Client)> {
-    let (user, shared, email) = crate::unified::parse_row(row).or_else(|| Some((sources.first()?.0.as_str(), None, row)))?;
-    let (_, client) = sources.iter().find(|(name, _)| name == user)?;
+    let (login, shared, email) = crate::unified::parse_row(row).or_else(|| Some((sources.first()?.0.as_str(), None, row)))?;
+    let (_, client) = sources.iter().find(|(id, _)| id == login)?;
     let id = MessageId { login: Login::id_for(client), account: shared.unwrap_or(&client.account).into(), id: email.into() };
     Some((id, client))
 }
@@ -310,9 +310,9 @@ struct AppMail {
 
 impl AppMail {
     fn new(generation: u64, sources: Sources) -> Self {
-        let list = sources.into_iter().map(|(user, c)| {
+        let list = sources.into_iter().map(|(key, c)| {
             let login = Arc::new(Login::new(c.scoped(&c.account)));
-            (user, c, login)
+            (key, c, login)
         }).collect();
         Self { generation, list }
     }
@@ -320,8 +320,8 @@ impl AppMail {
     fn active(&self) -> bool { app::is_current(self.generation) }
 
     fn memory_client(&self) -> Result<&jmap::Client, String> {
-        let (user, client, _) = self.list.first().ok_or(tools::LOGGED_OUT)?;
-        if !self.active() || client.is_rejected() || !crate::unified::cached_client(user).is_some_and(|c| Arc::ptr_eq(client, &c)) {
+        let (key, client, _) = self.list.first().ok_or(tools::LOGGED_OUT)?;
+        if !self.active() || client.is_rejected() || !crate::unified::cached_client(key).is_some_and(|c| Arc::ptr_eq(client, &c)) {
             return Err(tools::LOGGED_OUT.into());
         }
         Ok(client)
@@ -329,23 +329,28 @@ impl AppMail {
 }
 
 impl Mail for AppMail {
+    fn active_login(&self) -> Result<Arc<Login>, String> {
+        self.memory_client()?;
+        Ok(self.list[0].2.clone())
+    }
+
     fn logins(&self) -> Vec<Arc<Login>> {
-        if !self.active() { return vec![]; }
-        self.list.iter().filter_map(|(user, client, login)| {
-            (!client.is_rejected() && crate::unified::cached_client(user).is_some_and(|current| Arc::ptr_eq(client, &current)))
+        if self.memory_client().is_err() { return vec![]; }
+        self.list.iter().filter_map(|(key, client, login)| {
+            (!client.is_rejected() && crate::unified::cached_client(key).is_some_and(|current| Arc::ptr_eq(client, &current)))
                 .then(|| login.clone())
         }).collect()
     }
 
     fn memories(&self) -> Result<Vec<String>, String> {
         let c = self.memory_client()?;
-        let key = ai::memory::account_key(&c.base, &c.username);
+        let key = c.login_key().to_owned();
         ai::memory::Store::profile().notes(&key).map_err(|e| e.to_string())
     }
 
     fn remember(&self, note: &str) -> Result<(), String> {
         let c = self.memory_client()?;
-        let key = ai::memory::account_key(&c.base, &c.username);
+        let key = c.login_key().to_owned();
         ai::memory::Store::profile().add(&key, note).map_err(|e| e.to_string())
     }
 
@@ -372,17 +377,24 @@ impl Mail for AppMail {
         result
     }
 
-    fn tags(&self) -> Vec<crate::tags::TagDef> { crate::tags::defs() }
+    fn tags(&self) -> Vec<crate::tags::TagDef> {
+        self.memory_client().map_or_else(|_| Vec::new(), |client| crate::tags::defs_for(client.login_key()))
+    }
+
+    fn tags_for(&self, login: &str) -> Vec<crate::tags::TagDef> {
+        if !self.logins().iter().any(|entry| entry.id == login) { return Vec::new(); }
+        crate::tags::defs_for(login)
+    }
 
     fn create_tag(&self, name: &str, color: &str) -> Result<String, String> {
-        if !self.active() { return Err(tools::LOGGED_OUT.into()); }
+        let login = self.memory_client()?.login_key();
         let mut result = Err(tools::LOGGED_OUT.into());
         settings::with_live(|s| {
-            if !self.active() { return; }
-            let mut defs = crate::tags::parse(s.prefs.get("emailKeywords"));
+            if self.memory_client().is_err() { return; }
+            let mut defs = crate::tags::parse(crate::tags::value_for(s.prefs.get(crate::tags::KEY), login));
             result = tools::mail::new_tag(&mut defs, name, color);
             if result.is_ok() {
-                s.prefs.insert("emailKeywords".into(), crate::tags::to_value(&defs));
+                crate::tags::store(&mut s.prefs, login, crate::tags::to_value(&defs));
                 s.save();
             }
         });
@@ -828,10 +840,10 @@ impl Shell {
     }
 
     fn ai_sources(&self) -> Sources {
-        let Session::Live { client, user } = &self.session else { return vec![]; };
+        let Session::Live { client } = &self.session else { return vec![]; };
         let mut sources = crate::unified::connected_clients();
-        sources.retain(|(_, c)| !Arc::ptr_eq(c, client));
-        sources.insert(0, (user.clone(), client.clone()));
+        sources.retain(|(key, _)| key != client.login_key());
+        sources.insert(0, (client.login_key().to_owned(), client.clone()));
         sources
     }
 

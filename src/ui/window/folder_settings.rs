@@ -32,7 +32,8 @@ impl Shell {
         let prefs = settings::Settings::load();
         let scope = mail::folder_scope();
         let appearance = |key| folders::appearance_map(prefs.prefs.get(key), &scope).and_then(|v| v[id].as_str());
-        let f = Pick::Folder;
+        let login = mail::view_login();
+        let f = |command| Pick::Folder(login.clone(), command);
         let items = match kind {
             "folder.subscribe" => {
                 let on = boxes.iter().any(|m| m["id"] == id && m["isSubscribed"] == false);

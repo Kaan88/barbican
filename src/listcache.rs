@@ -101,9 +101,13 @@ impl ListCache {
     pub fn clear(&mut self) { self.entries.clear(); self.bytes = 0; self.inflight.clear(); self.epoch += 1; }
     pub fn len(&self) -> usize { self.entries.len() }
 
-    /// Every row of every cached page (the composer's style table reads the previews).
-    pub fn each_row(&self, mut f: impl FnMut(&Value)) {
-        for e in &self.entries { for r in &e.page.emails { f(r); } }
+    /// Rows in the selected login's cached pages, including its shared mailboxes.
+    pub fn each_login_row(&self, login: &str, mut f: impl FnMut(&Value)) {
+        for entry in &self.entries {
+            let Some((scope, _)) = entry.key.split_once('\u{1}') else { continue; };
+            if !crate::smart_compose::owns_cache_scope(scope, login) { continue; }
+            for row in &entry.page.emails { f(row); }
+        }
     }
     pub fn bytes(&self) -> usize { self.bytes }
     pub fn stats(&self) -> (u64, u64) { (self.hits, self.misses) }

@@ -16,13 +16,18 @@ pub fn target(profile: &str, name: &str) -> String {
     format!("mdmail/{profile}/{name}")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadError;
+
 /// A place secrets can be kept: the real store, or a fake in the tests.
 pub trait Backend {
     fn read(&self, target: &str) -> Option<String>;
+    fn read_checked(&self, target: &str) -> Result<Option<String>, ReadError> { Ok(self.read(target)) }
     fn write(&self, target: &str, value: &str) -> bool;
     fn remove(&self, target: &str);
     /// The 0.1.0 entry (service `Barbican`, user `name`).
     fn read_legacy(&self, name: &str) -> Option<String>;
+    fn read_legacy_checked(&self, name: &str) -> Result<Option<String>, ReadError> { Ok(self.read_legacy(name)) }
     fn remove_legacy(&self, name: &str);
 }
 
@@ -56,6 +61,18 @@ impl Source {
 /// A secret of `profile`; the default profile adopts a 0.1.0 entry when it has none of its own.
 pub fn load(b: &dyn Backend, profile: &str, name: &str) -> Option<String> {
     load_with_source(b, profile, name).0
+}
+
+/// Inspect the current and legacy keys without migrating either. Absence is distinct from
+/// an unavailable store. Conflicting copies cannot establish what the full inventory contains.
+pub fn load_checked(b: &dyn Backend, profile: &str, name: &str) -> Result<Option<String>, ReadError> {
+    let current = b.read_checked(&target(profile, name))?;
+    if !profile::is_default(profile) { return Ok(current); }
+    let legacy = b.read_legacy_checked(name)?;
+    match (&current, &legacy) {
+        (Some(a), Some(b)) if a != b => Err(ReadError),
+        _ => Ok(current.or(legacy)),
+    }
 }
 
 /// [`load`], and where the value came from.
@@ -92,14 +109,46 @@ pub fn forget(b: &dyn Backend, profile: &str, name: &str) {
 // A unit-test process keeps its secrets in memory: it never writes to (or leaves anything in)
 // the real Credential Manager / Secret Service.
 #[cfg(not(test))]
-pub(crate) fn store() -> &'static Os { &Os }
+pub(crate) fn store() -> &'static dyn Backend {
+    if crate::ui::demo::enabled() { &demo::Demo } else { &Os }
+}
 #[cfg(test)]
 pub(crate) fn store() -> &'static mem::Mem { &mem::Mem }
 
 pub fn get(name: &str) -> Option<String> { load(store(), profile::current(), name) }
+#[cfg(not(test))]
+pub(crate) fn exists(name: &str) -> bool {
+    let backend: &dyn Presence = if crate::ui::demo::enabled() { &demo::Demo } else { &Os };
+    contains(backend, profile::current(), name)
+}
+#[cfg(test)]
 pub(crate) fn exists(name: &str) -> bool { contains(store(), profile::current(), name) }
 pub fn set(name: &str, value: &str) -> bool { save(store(), profile::current(), name, value) }
 pub fn delete(name: &str) { forget(store(), profile::current(), name) }
+
+#[cfg(not(test))]
+mod demo {
+    use super::Backend;
+    use std::{collections::HashMap, sync::{Mutex, OnceLock}};
+
+    fn entries() -> &'static Mutex<HashMap<String, String>> {
+        static ENTRIES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        ENTRIES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) struct Demo;
+    impl super::Presence for Demo {
+        fn contains(&self, t: &str) -> bool { entries().lock().unwrap().contains_key(t) }
+        fn contains_legacy(&self, _: &str) -> bool { false }
+    }
+    impl Backend for Demo {
+        fn read(&self, t: &str) -> Option<String> { entries().lock().unwrap().get(t).cloned() }
+        fn write(&self, t: &str, v: &str) -> bool { entries().lock().unwrap().insert(t.into(), v.into()); true }
+        fn remove(&self, t: &str) { entries().lock().unwrap().remove(t); }
+        fn read_legacy(&self, _: &str) -> Option<String> { None }
+        fn remove_legacy(&self, _: &str) {}
+    }
+}
 
 #[cfg(test)]
 mod mem {
@@ -138,19 +187,33 @@ impl Presence for Os {
 }
 
 impl Backend for Os {
-    fn read(&self, target: &str) -> Option<String> { os::read(target) }
+    fn read(&self, target: &str) -> Option<String> { self.read_checked(target).ok().flatten() }
+    fn read_checked(&self, target: &str) -> Result<Option<String>, ReadError> { os::read(target) }
     fn write(&self, target: &str, value: &str) -> bool { os::write(target, value) }
     fn remove(&self, target: &str) { os::remove(target) }
     fn read_legacy(&self, name: &str) -> Option<String> {
-        keyring::Entry::new("Barbican", name).ok()?.get_password().ok()
+        self.read_legacy_checked(name).ok().flatten()
+    }
+    fn read_legacy_checked(&self, name: &str) -> Result<Option<String>, ReadError> {
+        keyring_read("Barbican", name)
     }
     fn remove_legacy(&self, name: &str) {
         if let Ok(e) = keyring::Entry::new("Barbican", name) { let _ = e.delete_credential(); }
     }
 }
 
+fn keyring_read(service: &str, name: &str) -> Result<Option<String>, ReadError> {
+    match keyring::Entry::new(service, name).and_then(|entry| entry.get_password()) {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err(ReadError),
+    }
+}
+
 #[cfg(windows)]
 mod os {
+    use super::ReadError;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
     use windows_sys::Win32::Security::Credentials::{
         CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
     };
@@ -197,14 +260,17 @@ mod os {
         assert!(listed_generic_target(b"    Target: LegacyGeneric:target=ai-api-key.Barbican\n", "ai-api-key.Barbican"));
     }
 
-    pub fn read(target: &str) -> Option<String> {
+    pub fn read(target: &str) -> Result<Option<String>, ReadError> {
         let t = wide(target);
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
-        if unsafe { CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) } == 0 || p.is_null() { return None; }
+        if unsafe { CredReadW(t.as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) } == 0 {
+            return if unsafe { GetLastError() } == ERROR_NOT_FOUND { Ok(None) } else { Err(ReadError) };
+        }
+        if p.is_null() { return Err(ReadError); }
         let out = unsafe {
             let c = &*p;
             let bytes = if c.CredentialBlob.is_null() { &[][..] } else { std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize) };
-            String::from_utf8(bytes.to_vec()).ok()
+            String::from_utf8(bytes.to_vec()).map(Some).map_err(|_| ReadError)
         };
         unsafe { CredFree(p as *const _) };
         out
@@ -242,6 +308,7 @@ mod os {
 
 #[cfg(not(windows))]
 mod os {
+    use super::ReadError;
     use std::collections::HashMap;
     use zbus::{blocking::{Connection, Proxy}, zvariant::OwnedObjectPath};
 
@@ -265,7 +332,7 @@ mod os {
     pub fn contains_legacy(name: &str) -> bool { listed("Barbican", name).unwrap_or(false) }
 
     fn entry(target: &str) -> Option<keyring::Entry> { keyring::Entry::new("mdmail", target).ok() }
-    pub fn read(target: &str) -> Option<String> { entry(target)?.get_password().ok() }
+    pub fn read(target: &str) -> Result<Option<String>, ReadError> { super::keyring_read("mdmail", target) }
     pub fn write(target: &str, value: &str) -> bool { entry(target).is_some_and(|e| e.set_password(value).is_ok()) }
     pub fn remove(target: &str) { if let Some(e) = entry(target) { let _ = e.delete_credential(); } }
 }
@@ -279,7 +346,12 @@ pub(crate) mod testkit {
     use std::collections::HashMap;
 
     #[derive(Default)]
-    pub struct Fake { pub new: RefCell<HashMap<String, String>>, pub old: RefCell<HashMap<String, String>>, pub fail_writes: Cell<bool> }
+    pub struct Fake {
+        pub new: RefCell<HashMap<String, String>>,
+        pub old: RefCell<HashMap<String, String>>,
+        pub fail_writes: Cell<bool>,
+        pub unreadable: Cell<Option<&'static str>>,
+    }
 
     impl super::Presence for Fake {
         fn contains(&self, t: &str) -> bool { self.new.borrow().contains_key(t) }
@@ -288,6 +360,10 @@ pub(crate) mod testkit {
 
     impl Backend for Fake {
         fn read(&self, t: &str) -> Option<String> { self.new.borrow().get(t).cloned() }
+        fn read_checked(&self, t: &str) -> Result<Option<String>, super::ReadError> {
+            if self.unreadable.get().is_some_and(|key| t.rsplit('/').next() == Some(key)) { return Err(super::ReadError); }
+            Ok(self.read(t))
+        }
         fn write(&self, t: &str, v: &str) -> bool {
             if self.fail_writes.get() { return false; }
             self.new.borrow_mut().insert(t.into(), v.into());
@@ -403,12 +479,12 @@ mod tests {
     fn real_store_round_trip() {
         let p = format!("test-{}", std::process::id());
         let (t, v) = (target(&p, "unit"), "a\u{e9}\u{4e2d} secret");
-        assert_eq!(os::read(&t), None);
+        assert_eq!(os::read(&t), Ok(None));
         assert!(os::write(&t, v));
-        assert_eq!(os::read(&t).as_deref(), Some(v));
+        assert_eq!(os::read(&t).unwrap().as_deref(), Some(v));
         assert!(os::write(&t, "second"));
-        assert_eq!(os::read(&t).as_deref(), Some("second"));
+        assert_eq!(os::read(&t).unwrap().as_deref(), Some("second"));
         os::remove(&t);
-        assert_eq!(os::read(&t), None);
+        assert_eq!(os::read(&t), Ok(None));
     }
 }

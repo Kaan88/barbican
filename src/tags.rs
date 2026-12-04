@@ -38,13 +38,42 @@ pub fn parse(v: Option<&Value>) -> Vec<TagDef> {
 }
 
 /// The tag definitions as last saved (read from the cached settings without copying them).
-pub fn defs() -> Vec<TagDef> { parse(crate::settings::snapshot().get("emailKeywords")) }
+pub const KEY: &str = "emailKeywords";
+
+pub fn value_for<'a>(value: Option<&'a Value>, login: &str) -> Option<&'a Value> {
+    value?.get(login).filter(|entry| entry.is_array())
+}
+
+pub fn defs_for(login: &str) -> Vec<TagDef> {
+    parse(value_for(crate::settings::snapshot().get(KEY), login))
+}
+
+pub fn defs() -> Vec<TagDef> { defs_for(&crate::mail::view_login()) }
+
+pub fn store(prefs: &mut serde_json::Map<String, Value>, login: &str, tags: Value) -> bool {
+    if login.is_empty() { return false; }
+    let mut all = prefs.get(KEY).and_then(Value::as_object).cloned().unwrap_or_default();
+    if tags.is_null() {
+        if all.remove(login).is_none() { return false; }
+    } else if all.get(login) == Some(&tags) {
+        return false;
+    } else {
+        all.insert(login.to_owned(), tags);
+    }
+    if all.is_empty() { prefs.remove(KEY); } else { prefs.insert(KEY.into(), Value::Object(all)); }
+    true
+}
 
 pub fn to_value(defs: &[TagDef]) -> Value {
     Value::Array(defs.iter().map(|d| json!({"id": d.id, "label": d.label, "color": d.color})).collect())
 }
 
-pub fn save(defs: &[TagDef]) { crate::settings::Settings::put("emailKeywords", Some(to_value(defs))); }
+pub fn save(defs: &[TagDef]) {
+    let login = crate::mail::view_login();
+    crate::settings::with_live(|s| {
+        if store(&mut s.prefs, &login, to_value(defs)) { s.save(); }
+    });
+}
 
 pub fn nested() -> bool { crate::settings::snapshot().get("nestedTags").and_then(|v| v.as_bool()).unwrap_or(false) }
 

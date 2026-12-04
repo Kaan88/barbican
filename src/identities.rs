@@ -106,10 +106,9 @@ pub fn encode_preferred(v: Option<&Value>, account: &str, id: &str) -> Value {
     Value::Object(o)
 }
 
-/// The identities of a client in the order it offers them (reads prefs.json).
-pub fn ordered_for(ids: &[Value], username: &str, server: &str) -> Vec<Value> {
-    let p = crate::settings::Settings::load();
-    ordered(ids, username, decode_preferred(p.prefs.get(KEY_PREFERRED), &account_key(username, server)).as_deref())
+pub fn ordered_for_client(ids: &[Value], c: &crate::jmap::Client) -> Vec<Value> {
+    let prefs = crate::settings::Settings::load();
+    ordered(ids, &c.username, decode_preferred(prefs.prefs.get(KEY_PREFERRED), &c.account_scope()).as_deref())
 }
 
 // ---------------- checks (lib/validation.ts) ----------------

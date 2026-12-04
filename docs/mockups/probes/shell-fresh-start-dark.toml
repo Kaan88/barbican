@@ -1,0 +1,18 @@
+# B6 sign-in (F/shell-sign-in): card 400 x 530.
+mock = "shell-sign-in"
+demo = "mockups"
+theme = "dark"
+first_start_fixture = true
+steps = ["shell ?? mdmail now stores accounts differently. Sign in again to each account. Your previous local data is in", "shell ?? legacy-backup-"]
+
+[[probe]]
+id = "B6.card-w"
+pkg = "B6"
+kind = "span"
+axis = "x"
+at = [640, 160]
+scan = [158, 162]
+token = "--popup"
+ctol = 2
+expect = 400
+tol = 6

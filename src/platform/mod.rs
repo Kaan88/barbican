@@ -81,12 +81,12 @@ pub fn data_dir() -> PathBuf {
 // so one profile's sign-out (which deletes them) can never reach another's. The default
 // profile keeps the names every earlier version used.
 
-/// The WebView user-data folder of a profile: `<data>/webview` (default, where 0.1.0 and 0.1.1
-/// put it) or `<data>/profiles/<profile>/webview`.
+/// The WebView user-data folder of a profile: `<data>/webview-v6` (default, where 0.1.0 and 0.1.1
+/// put it) or `<data>/profiles/<profile>/webview-v6`.
 pub fn webview_dir_for(profile: &str, data: &Path) -> PathBuf {
     match crate::profile::subdir(profile) {
-        Some(sub) => data.join(sub).join("webview"),
-        None => data.join("webview"),
+        Some(sub) => data.join(sub).join("webview-v6"),
+        None => data.join("webview-v6"),
     }
 }
 
@@ -647,22 +647,22 @@ mod tests {
     #[test]
     fn webview_temp_and_print_names_are_per_profile() {
         let (data, temp) = (Path::new("/d"), Path::new("/t"));
-        // the default profile keeps the names of 0.1.0 and 0.1.1
-        assert_eq!(webview_dir_for("default", data), data.join("webview"));
+        // Attachments and printing keep their names. The fresh account store starts a new WebView.
+        assert_eq!(webview_dir_for("default", data), data.join("webview-v6"));
         assert_eq!(temp_folder_for("default", temp), temp.join("mdmail"));
         assert_eq!(print_file_for("default", temp), temp.join("mdmail-print.html"));
         // any other profile has its own, none of them inside or equal to the default's
         let w = webview_dir_for("dev", data);
-        assert_eq!(w, data.join("profiles").join("dev").join("webview"));
+        assert_eq!(w, data.join("profiles").join("dev").join("webview-v6"));
         assert_ne!(w, webview_dir_for("default", data));
         assert_ne!(w, webview_dir_for("qa", data));
-        assert!(!w.starts_with(data.join("webview")) && !data.join("webview").starts_with(&w));
+        assert!(!w.starts_with(data.join("webview-v6")) && !data.join("webview-v6").starts_with(&w));
         assert_eq!(temp_folder_for("dev", temp), temp.join("mdmail-dev"));
         assert!(!temp_folder_for("dev", temp).starts_with(temp.join("mdmail")));
         assert_eq!(print_file_for("dev", temp), temp.join("mdmail-print-dev.html"));
         assert_ne!(print_file_for("dev", temp), print_file_for("qa", temp));
         // this process is a test profile: its own names
-        assert!(webview_dir().ends_with(Path::new("profiles").join(crate::profile::test_profile()).join("webview")));
+        assert!(webview_dir().ends_with(Path::new("profiles").join(crate::profile::test_profile()).join("webview-v6")));
         assert!(mail_temp_dir().ends_with(format!("mdmail-{}", crate::profile::test_profile())));
     }
 

@@ -52,7 +52,7 @@ pub(crate) fn restore_conversation_for_test(client: &Arc<jmap::Client>, plan: cr
     }).collect::<Vec<_>>();
     let ids = patches.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
     let (tx, rx) = std::sync::mpsc::channel();
-    reader_actions::queue_restore(crate::writeq::global(), client, &client.username, &ids, patches,
+    reader_actions::queue_restore(crate::writeq::global(), client, client.login_key(), &ids, patches,
         reader_actions::RestoreGuard::Conversation, |_| None, move |r| { let _ = tx.send(r); })?;
     rx.recv_timeout(Duration::from_secs(15)).map_err(|e| e.to_string())?
 }
@@ -190,7 +190,7 @@ enum Session {
     Demo { account: usize },
     /// A remembered session is being restored.
     Restoring,
-    Live { client: Arc<jmap::Client>, user: String },
+    Live { client: Arc<jmap::Client> },
     /// No session: the sign-in placeholder, with the restore's status line.
     SignIn(String),
 }
@@ -201,6 +201,17 @@ struct Account {
     name: String,
     email: String,
     unread: i64,
+    login: crate::oauth::LoginId,
+    needs_attention: bool,
+    demo_index: Option<usize>,
+}
+
+impl Account {
+    fn from_saved(saved: crate::oauth::SavedLogin) -> Self {
+        let email = saved.id.user.clone();
+        let name = if email.trim().is_empty() { "Unknown account".into() } else { email.clone() };
+        Self { name, email, unread: 0, login: saved.id, needs_attention: saved.needs_attention, demo_index: None }
+    }
 }
 
 pub struct Shell {
@@ -219,6 +230,7 @@ pub struct Shell {
     /// A switch to another live account is running on its worker (a second one waits), and the
     /// message to open once it lands.
     switching: bool,
+    switch_status: String,
     switch_then: Option<crate::notify::MailRef>,
     active: usize,
     shared: crate::Shared,
@@ -374,7 +386,7 @@ pub struct Shell {
     ov: overlays::Overlays,
     /// A mailto: link (the start's argument, or one a later launch handed over) waiting for a
     /// session to compose in (`system::mailto_arrived`).
-    mailto: Option<String>,
+    launches: std::collections::VecDeque<system::Launch>,
     /// When Trash and Junk retention last looked (`system::retention_check`).
     retention_at: Option<std::time::Instant>,
 }
@@ -418,6 +430,12 @@ fn search_step(text: &str, running: Option<&str>) -> SearchStep {
 enum OpenMode { Activate, LayoutPreview }
 
 impl Shell {
+    pub(crate) fn oauth_storage_warning(&mut self, cx: &mut Cx<'_, Msg>, key: &str, warning: &str) {
+        if self.accounts.iter().any(|account| account.login.key == key) {
+            self.status = warning.into();
+            cx.request_redraw_all();
+        }
+    }
     pub fn new(demo: bool) -> Shell {
         let mut m = Metrics { radius: Metrics::DEFAULT.radius * settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32 / 8.0, ..Metrics::DEFAULT };
         let prefs = settings::Settings::load();
@@ -442,6 +460,7 @@ impl Shell {
             assistant_configured: Self::read_assistant_configured(demo),
             accounts: Vec::new(),
             switching: false,
+            switch_status: String::new(),
             switch_then: None,
             active: 0,
             shared: Arc::new(std::sync::Mutex::new(None)),
@@ -535,7 +554,7 @@ impl Shell {
             other_reminders: HashMap::new(),
             rang: HashMap::new(),
             ov: Default::default(),
-            mailto: crate::instance::launch_arg(&std::env::args().skip(1).collect::<Vec<_>>()),
+            launches: crate::instance::launch_arg(&std::env::args().skip(1).collect::<Vec<_>>()).into_iter().map(system::Launch::Link).collect(),
             retention_at: None,
         }
     }
@@ -596,7 +615,7 @@ impl Shell {
         f
     }
 
-    fn signed_out(&self) -> bool { matches!(self.session, Session::SignIn(_)) }
+    fn signed_out(&self) -> bool { self.ov.adding || (matches!(self.session, Session::SignIn(_)) && self.view != RailItem::Settings) }
 
     /// The list pane's rows, under its head.
     fn list_body(&self, f: &Frame) -> Rect {
@@ -624,6 +643,8 @@ impl Shell {
         self.list_shown() && !self.reader_shown()
     }
 
+    /// The displayed account keeps its workers through a pending switch. Completion can
+    /// settle that account's busy flags until the view is replaced.
     /// The live session's client, when `c` is still it (a worker's answer for a session that
     /// ended or was replaced meanwhile is dropped).
     fn is_live(&self, c: &Arc<jmap::Client>) -> bool {
@@ -723,12 +744,41 @@ impl Shell {
     // ---------------- the session: demo and real ----------------
 
     fn start_demo(&mut self, cx: &mut Cx<'_, Msg>) {
+        let _ = crate::oauth::open_logins();
+        if let Some(note) = crate::fresh_start::take_notice(&crate::config_dir()) {
+            self.sign_in_needed(cx, note);
+            self.signin.error = false;
+            return;
+        }
+        if crate::oauth::remembered().is_some_and(|v| !crate::restore::can_restore(&v)) {
+            self.sign_in_needed(cx, "A saved account needs attention.".into());
+            self.manage_accounts(cx);
+            return;
+        }
+        crate::oauth::seed_demo_logins();
         self.demo_now = chrono::Utc::now().timestamp();
         if demo::mockups() { self.seed_centre(); }
         self.accounts = demo::accounts().into_iter().enumerate()
-            .map(|(i, a)| Account { name: a.name, email: a.email, unread: demo::inbox_unread(i) }).collect();
+            .map(|(i, a)| Account {
+                login: crate::oauth::LoginId::from_entry(&json!({"user":a.email,"server":"https://demo.example.invalid","kind":"password","loginId":format!("00000000-0000-4000-8000-{i:012x}")})),
+                name: a.name, email: a.email, unread: demo::inbox_unread(i), needs_attention: false, demo_index: Some(i),
+            }).collect();
+        for saved in crate::oauth::saved_logins() {
+            if let Some(row) = self.accounts.iter_mut().find(|a| a.login.descriptor_eq(&saved.id)) {
+                row.login = saved.id;
+            } else { self.accounts.push(Account::from_saved(saved)); }
+        }
         self.switch_demo(cx, 0);
-        self.mailto_pending(cx);
+        self.drain_launches(cx);
+    }
+
+    fn demo_login(&self, index: usize) -> String {
+        self.accounts.iter().find(|row| row.demo_index == Some(index))
+            .map_or_else(|| format!("00000000-0000-4000-8000-{index:012x}"), |row| row.login.key.clone())
+    }
+
+    fn demo_switch_error(&self, account: usize) -> bool {
+        self.demo && std::env::var("MDMAIL_DEMO_FAIL_SWITCH_ACCOUNT").ok().and_then(|value| value.parse().ok()) == Some(account)
     }
 
     fn switch_demo(&mut self, cx: &mut Cx<'_, Msg>, account: usize) {
@@ -736,12 +786,14 @@ impl Shell {
         let Some(a) = demo::accounts().into_iter().nth(account) else { return };
         self.drop_composer(cx);
         self.session = Session::Demo { account };
-        self.active = account;
+        self.active = self.accounts.iter().position(|row| row.demo_index == Some(account)).unwrap_or(usize::MAX);
         crate::set_own_addresses(vec![a.email.clone()]);
-        self.shared_install_demo(&a.email, account);
+        let login = self.rec_account();
+        self.shared_install_demo(&login, account);
         if demo::mockups() { self.contacts_load(false); }
         mail::forget_list();
         mail::install_mailboxes(&a.id, &a.scope, demo::mailboxes(account));
+        mail::set_view_login(&login);
         self.storage = Some(demo::mail_quota(account));
         self.tree.clear();
         self.open = None;
@@ -754,81 +806,191 @@ impl Shell {
         self.recovery_offer(cx);
     }
 
-    /// Start-up without the demo: restore the remembered session on a worker, then show its
-    /// folders; without one, the sign-in placeholder.
-    fn start_real(&mut self) {
+    fn begin_account_transition(&mut self, cx: &mut Cx<'_, Msg>, status: String) -> Option<u64> {
+        if !self.prepare_account_change(cx) { return None; }
+        self.leave_settings();
+        if self.ai.open { self.ai_suspend(cx); }
+        self.menu = None;
+        self.pressed = None;
+        self.switching = true;
+        self.switch_status = status;
+        cx.request_redraw_all();
+        Some(app::new_attempt())
+    }
+
+    fn account_transition_active(&self) -> bool { self.switching || self.signing_out }
+
+    fn transition_card(&self, size: (f32, f32)) -> (Rect, Rect) {
+        let card = mdshared_ui::overlay::dialog_card(420.0, 126.0, size.0, size.1);
+        let cancel = Rect::new(card.cx() - 50.0, card.bottom() - 51.0, 100.0, 32.0);
+        (card, cancel)
+    }
+
+    fn capture_shots(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect, w: f32, h: f32) {
+        // the automation channel's screenshots: a frame that drew the whole window
+        if !self.shots.is_empty() {
+            if damage.x <= 0.5 && damage.y <= 0.5 && damage.w >= w - 0.5 && damage.h >= h - 0.5 {
+                let (bw, bh) = (p.bmp.width, p.bmp.height);
+                for (path, reply) in std::mem::take(&mut self.shots) {
+                    let answer = match shot::write_png(&path, bw, bh, &p.bmp.pixels) {
+                        Ok(()) => format!("ok {} {bw}x{bh}", path.display()),
+                        Err(e) => format!("error {e}"),
+                    };
+                    let _ = reply.send(answer);
+                }
+                // spent: when it fires it is no longer ours (`Timers::fired`)
+                self.timers.cancel(Timer::Shot);
+                self.shots_done();
+                self.files_shot_done();
+                cx.request_redraw_all();
+            } else {
+                cx.request_redraw_all();
+            }
+        }
+    }
+
+    fn draw_account_transition(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        use mdshared_ui::controls::button;
+        let frame = self.frame(cx);
+        self.place_web(cx, &frame);
+        self.files_place_preview(cx, p.bmp, damage);
+        let pal = self.col.pal;
+        p.fill(damage, pal.page);
+        let (card, cancel) = self.transition_card(cx.size());
+        super::elevation::mid(p, card, 8.0, pal.dark);
+        p.frame(card, 8.0, pal.popup, pal.popup_line);
+        let label = if self.switching { self.switch_status.as_str() } else { self.status.as_str() };
+        p.text_center(Face::Semibold, 17.0, Rect::new(card.x + 16.0, card.y + 20.0, card.w - 32.0, 36.0), label, pal.text);
+        if self.switching {
+            button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look::default());
+            focus::draw_ring(p, &pal, cancel, 4.0);
+        }
+        let (w, h) = cx.size();
+        self.capture_shots(cx, p, damage, w, h);
+    }
+
+    fn finish_account_transition(&mut self) -> Option<crate::notify::MailRef> {
+        self.switching = false;
+        self.switch_status.clear();
+        self.switch_then.take()
+    }
+
+    fn cancel_account_transition(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.switching { return; }
+        app::cancel_pending();
+        self.finish_account_transition();
+        let message = "Account change cancelled.".to_owned();
+        if matches!(self.session, Session::Restoring) {
+            self.sign_in_needed(cx, message);
+        } else if self.ov.adding {
+            self.add_account_back(cx);
+            self.status = message;
+        } else if matches!(self.session, Session::SignIn(_)) {
+            self.signin.landed(Err(message));
+        } else {
+            self.status = message;
+        }
+        self.drain_launches(cx);
+        cx.request_redraw_all();
+    }
+
+    /// Start-up signs in only after its saved session and folders are ready.
+    fn start_real(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(gen) = self.begin_account_transition(cx, "Restoring account…".into()) else { return; };
         self.session = Session::Restoring;
-        let st = self.shared.clone();
-        std::thread::spawn(move || {
-            let (v, source) = match app::startup() {
-                app::Startup::Restore(v, source) => (v, source),
-                app::Startup::Unreadable(msg) => { post::hop(move |sh, cx| sh.sign_in_needed(cx, msg)); return; }
-                app::Startup::Form => { post::hop(|sh, cx| sh.sign_in_needed(cx, String::new())); return; }
-            };
-            restore_worker(&st, v, Some(source));
+        std::thread::spawn(move || match app::startup() {
+            app::Startup::Restore(v, source) => restore_worker(v, Some(source), gen, None),
+            startup => { post::hop(move |sh, cx| {
+                if !app::is_attempt(gen) { return; }
+                sh.finish_account_transition();
+                match startup {
+                    app::Startup::NeedsAttention => {
+                        sh.sign_in_needed(cx, "A saved account needs attention.".into());
+                        sh.manage_accounts(cx);
+                    }
+                    app::Startup::Unreadable(msg) => {
+                        sh.sign_in_needed(cx, msg);
+                        sh.signin.retry = true;
+                    }
+                    app::Startup::Form => {
+                        let note = crate::fresh_start::take_notice(&crate::config_dir()).unwrap_or_default();
+                        sh.sign_in_needed(cx, note);
+                        sh.signin.error = false;
+                    }
+                    app::Startup::Restore(..) => unreachable!(),
+                }
+            }); }
         });
     }
 
-    /// Another remembered account (the switcher's row `i`): its saved sign-in connects on a
-    /// worker while this session stays up (a failure keeps it), then the folders and the list
-    /// are the new account's.
-    fn switch_live(&mut self, cx: &mut Cx<'_, Msg>, i: usize, then: Option<crate::notify::MailRef>) {
-        if self.switching {
-            self.status = "Still switching accounts; wait for it to finish.".into();
-            return cx.request_redraw_all();
-        }
-        let Some(name) = self.accounts.get(i).map(|a| a.name.clone()) else { return };
-        let Some(v) = crate::oauth::accounts().into_iter().find(|a| a["user"].as_str() == Some(name.as_str())) else {
-            self.status = format!("{name} is not signed in here any more; add it again.");
+    /// All switches to an existing row, including notification clicks, use the same guard.
+    fn switch_account(&mut self, cx: &mut Cx<'_, Msg>, i: usize, then: Option<crate::notify::MailRef>) {
+        let Some(account) = self.accounts.get(i).cloned() else { return; };
+        let Some(gen) = self.begin_account_transition(cx, format!("Switching to {}…", account.name)) else { return; };
+        if self.demo {
+            let delay = Duration::from_millis(std::env::var("MDMAIL_DEMO_SWITCH_DELAY_MS")
+                .ok().and_then(|value| value.parse().ok()).unwrap_or(0));
+            let index = account.demo_index;
+            let finish = move |sh: &mut Shell, cx: &mut Cx<'_, Msg>| {
+                if !app::is_attempt(gen) { return; }
+                sh.finish_account_transition();
+                if let Some(index) = index {
+                    if sh.demo_switch_error(index) {
+                        sh.status = format!("Couldn't open {}: Mailbox/get failed (fixture)", account.name);
+                        cx.request_redraw_all();
+                        return;
+                    }
+                    sh.switch_demo(cx, index);
+                    if let Some(message) = then { sh.open_here(cx, message, true); }
+                }
+            };
+            if delay.is_zero() { finish(self, cx); }
+            else { std::thread::spawn(move || { std::thread::sleep(delay); post::hop(finish); }); }
             return;
+        }
+        let Some(value) = crate::oauth::saved_entry(&account.login) else {
+            self.finish_account_transition();
+            self.status = format!("{} is not signed in here any more; add it again.", account.name);
+            return cx.request_redraw_all();
         };
-        if self.ai.open { self.ai_suspend(cx); }
-        app::before_switch(&self.srv);
-        self.switching = true;
+        app::before_switch();
         self.switch_then = then;
-        self.status = format!("Switching to {name}\u{2026}");
-        let st = self.shared.clone();
-        std::thread::spawn(move || switch_worker(&st, v));
-        cx.request_redraw_all();
+        std::thread::spawn(move || restore_worker(value, None, gen, Some(account.name)));
     }
 
     /// "Add account": this session is put aside (its account stays signed in) and the form comes
     /// up; Escape goes back to the account that was shown.
     fn add_account(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.switching {
-            self.status = "Still switching accounts; wait for it to finish.".into();
-            return cx.request_redraw_all();
-        }
-        app::add_account(&self.shared, &self.srv);
-        self.sign_in_needed(cx, String::new());
+        if self.begin_account_transition(cx, "Opening sign-in…".into()).is_none() { return; }
+        self.finish_account_transition();
+        self.signin = SignIn::default();
+        self.focus.focus(Fid::Sign(signin::Part::Field(signin::Field::Email)));
         self.ov.adding = true;
         self.signin.error = false;
         self.signin.status = "Sign in to another account. Your other accounts stay signed in. Esc goes back.".into();
         cx.request_redraw_all();
     }
 
-    /// Escape on the form after "Add account": the remembered account again.
+    /// Escape brings back the current account's view.
     fn add_account_back(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ov.adding = false;
-        if self.demo { return self.start_demo(cx); }
         self.signin = SignIn::default();
-        self.start_real();
+        self.focus.focus(if self.view == RailItem::Mail { Fid::List } else { Fid::Rail(self.view) });
         cx.request_redraw_all();
     }
 
     /// "Try again" on the form after a restore that could not reach the server: the saved
     /// sign-in as the store has it now.
     fn retry_restore(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(v) = app::retry_value() else {
-            self.signin.retry = false;
-            self.signin.status = "Nothing saved to try again; sign in.".into();
-            return;
-        };
-        self.session = Session::Restoring;
+        if let Some(v) = app::retry_value() { self.resume_account(cx, v); }
+        else { self.start_real(cx); }
+    }
+
+    fn resume_account(&mut self, cx: &mut Cx<'_, Msg>, value: Value) {
+        let label = crate::restore::who(value["user"].as_str().unwrap_or(""), value["server"].as_str().unwrap_or(""));
+        let Some(gen) = self.begin_account_transition(cx, format!("Switching to {label}…")) else { return; };
         self.signin.retry = false;
-        cx.set_title("mdmail");
-        let st = self.shared.clone();
-        std::thread::spawn(move || restore_worker(&st, v, None));
+        std::thread::spawn(move || restore_worker(value, None, gen, None));
     }
 
     /// The session's composer and held message go with the session (nothing of one account
@@ -868,12 +1030,14 @@ impl Shell {
     fn sign_in_needed(&mut self, cx: &mut Cx<'_, Msg>, status: String) {
         self.drop_composer(cx);
         // the list of the session that ended, and every page of it still on its way
-        mail::forget_list();
+        mail::forget_account_view();
         self.timers.cancel(Timer::Push);
         self.push_types.clear();
         self.stop_runners();
         self.clear_mail_view();
-        self.accounts.clear();
+        self.accounts = crate::oauth::saved_logins().into_iter().map(Account::from_saved).collect();
+        self.active = usize::MAX;
+        self.view = RailItem::Mail;
         self.tree.clear();
         self.open = None;
         self.search_input.close_menu();
@@ -882,6 +1046,8 @@ impl Shell {
         let mut lines = last.lines();
         let (server, user) = (lines.next().unwrap_or("").trim().to_string(), lines.next().unwrap_or("").trim().to_string());
         self.signin = if self.demo { SignIn::new("", "robin@example.com") } else { SignIn::new(&server, &user) };
+        self.signin.manage_accounts = !self.accounts.is_empty()
+            || crate::recovery::removed().is_ok_and(|(drafts, _)| !drafts.is_empty());
         if !status.is_empty() { self.signin.status = status.clone(); self.signin.error = true; }
         self.session = Session::SignIn(status);
         self.focus.focus(Fid::Sign(signin::Part::Field(if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password })));
@@ -893,7 +1059,7 @@ impl Shell {
     /// What the account that was shown leaves behind when another takes over.
     fn account_left(&mut self, cx: &mut Cx<'_, Msg>) {
         self.drop_composer(cx);
-        mail::forget_list();
+        mail::forget_account_view();
         self.timers.cancel(Timer::Push);
         self.push_types.clear();
         self.tree.clear();
@@ -907,15 +1073,24 @@ impl Shell {
 
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
+        crate::smart_compose::forget_session();
         self.ai.reset();
         self.ai.open = false;
-        self.fm.ask = None;
         self.cancel_folder_drag();
+        self.fm = Default::default();
         mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
+        self.reader_closed();
+        self.dismiss_reader_overlays();
+        self.rx.cards = Default::default();
+        self.rx.open_auto_read.clear();
+        self.rx.carry = None;
         self.reader.clear(0);
         self.reading = false;
         self.searching = None;
+        self.writes_stale = Default::default();
+        self.preload_for.clear();
+        self.head_menu = None;
         self.demo_list = None;
         self.search.field_mut().set_text("");
         self.timers.cancel(Timer::Search);
@@ -934,34 +1109,33 @@ impl Shell {
         // what runs for the session stops (live sync, settings sync, the admin binding, the
         // other accounts' pool); the account's data on this computer stays
         app::end_session_keep_data();
+        app::cancel_pending();
+        self.finish_account_transition();
+        self.ov.adding = false;
         self.sign_in_needed(cx, "The server turned the saved sign-in down; sign in again.".into());
     }
 
     /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
     /// just shows the form.
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.switching {
-            self.status = "Still switching accounts; wait for it to finish.".into();
-            return cx.request_redraw_all();
-        }
-        // whatever ends the session ends its composer (nothing of it may go out through another);
-        // signing out on purpose also forgets the account's recovered drafts (`crate::recovery`)
-        crate::recovery::forget_account(&self.compose_login().0);
-        self.drop_composer(cx);
+        if !self.prepare_account_change(cx) { return; }
+        self.leave_settings();
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
-            Session::Live { user, .. } => {
+            Session::Live { client, .. } => {
+                let Some(login) = client.login.clone() else { return; };
                 // the wipe and the keychain take a while: a worker does them, the UI thread hears
                 if self.signing_out { return; }
                 self.signing_out = true;
                 self.status = "Signing out\u{2026}".into();
-                let (user, st, srv) = (user.clone(), self.shared.clone(), self.srv.clone());
+                let (st, srv) = (self.shared.clone(), self.srv.clone());
                 std::thread::spawn(move || {
-                    let out = app::sign_out(&st, &srv, &user);
+                    let out = app::sign_out(&st, &srv, Some(&login));
                     post::hop(move |sh, cx| {
                         sh.signing_out = false;
                         match out {
-                            Some(out) => sh.sign_in_needed(cx, out.status),
+                            Some(status) if sh.shared.lock().unwrap_or_else(|e| e.into_inner()).is_some() => sh.status = status,
+                            Some(status) => sh.sign_in_needed(cx, status),
                             None => sh.status = "The sign-out did not apply: the session changed meanwhile.".into(),
                         }
                         cx.request_redraw_all();
@@ -975,7 +1149,16 @@ impl Shell {
     /// The sign-in form asked for `a`: the demo answers at once (the password "demo"); the
     /// server path signs in on a worker, then brings the session up as a restore does.
     fn sign_in(&mut self, cx: &mut Cx<'_, Msg>, a: Attempt) {
+        let (user, server) = match &a {
+            Attempt::Form { user, server, .. } | Attempt::Sso { user, server, .. } => (user, server),
+        };
+        let label = crate::restore::who(user, server);
+        let Some(gen) = self.begin_account_transition(cx, format!("Switching to {label}…")) else {
+            self.signin.landed(Err(self.status.clone()));
+            return;
+        };
         if self.demo {
+            self.finish_account_transition();
             let res = match &a {
                 Attempt::Form { pass, .. } if pass == "demo" => Ok(()),
                 Attempt::Form { .. } => Err("Wrong username, password or 2FA code (the demo's password is \"demo\").".to_string()),
@@ -983,29 +1166,35 @@ impl Shell {
             };
             let ok = res.is_ok();
             self.signin.landed(res);
-            if ok { self.start_demo(cx); self.focus.focus(Fid::List); }
+            if ok { self.ov.adding = false; self.start_demo(cx); self.focus.focus(Fid::List); }
             cx.request_redraw_all();
             return;
         }
-        let st = self.shared.clone();
-        let gen = app::session_gen();
         // every answer lands for this attempt (`landed_for`) while it is the current one, whatever
         // the session generation did meanwhile; the generation only decides whether a session
         // comes up
         let id = self.signin.attempt;
+        let repair = self.signin.repair_login.clone();
         std::thread::spawn(move || {
             let fail = move |e: String| {
-                post::hop(move |sh, cx| { sh.signin.landed_for(id, Err(e)); cx.request_redraw_all(); });
+                post::hop(move |sh, cx| {
+                    if app::is_attempt(gen) && sh.signin.landed_for(id, Err(e)) {
+                        sh.finish_account_transition();
+                        cx.request_redraw_all();
+                    }
+                });
             };
-            let (server, user, (res, remember)) = match a {
+            let (server, user, res) = match a {
                 Attempt::Form { mut server, user, pass, totp, remember, discover } => {
                     if discover {
                         // the host is found WITHOUT the password; only then does it go there
                         match jmap::probe(&server) {
                             Ok(host) => {
-                                if !app::is_current(gen) { return fail("Sign-in cancelled.".into()); }
+                                if !app::is_attempt(gen) { return fail("Sign-in cancelled.".into()); }
                                 server = host.clone();
-                                post::hop(move |sh, cx| { if sh.signin.resolved_for(id, &host) { cx.request_redraw_all(); } });
+                                post::hop(move |sh, cx| {
+                                    if app::is_attempt(gen) && sh.signin.resolved_for(id, &host) { cx.request_redraw_all(); }
+                                });
                             }
                             Err(e) => return fail(e),
                         }
@@ -1015,56 +1204,73 @@ impl Shell {
                 }
                 Attempt::Sso { server, user, remember } => { let r = app::sign_in_sso(&server, &user, "", remember, gen); (server, user, r) }
             };
-            let c = match res {
-                Ok(c) => c,
+            let (c, entry) = match res {
+                Ok(session) => session,
                 Err(e) => return fail(e),
             };
-            // not remembered yet: only a sign-in the form still wants is saved (see the hop)
-            let Some(session) = app::begin_session(&st, c, &server, &user, None, crate::oauth::Origin::SignIn, gen) else {
-                return fail("Signed out meanwhile.".into());
-            };
-            let load = mail::fetch_mailboxes(&session.client, None);
-            let names = app::account_names();
-            post::hop(move |sh, cx| {
-                let mine = sh.signin.attempt == id;
-                if !mine || !app::is_current(gen) {
-                    // cancelled or ended between begin_session and here: let the session go
-                    sh.drop_orphan(&session.client);
-                    if mine { sh.signin.landed_for(id, Err("The sign-in was interrupted; try again.".into())); cx.request_redraw_all(); }
+            let load = match mail::fetch_initial_mailboxes(&c) {
+                Ok(load) => load,
+                Err(error) => {
+                    post::hop(move |sh, cx| {
+                        if !app::is_attempt(gen) { return; }
+                        sh.finish_account_transition();
+                        let message = format!("Couldn't open {label}: {error}");
+                        if sh.ov.adding {
+                            sh.add_account_back(cx);
+                            sh.status = message;
+                        } else {
+                            sh.signin.landed_for(id, Err(message));
+                        }
+                        cx.request_redraw_all();
+                    });
                     return;
                 }
-                let (c, user, server) = (session.client.clone(), session.user.clone(), server);
-                std::thread::spawn(move || app::confirm_sign_in(&c, &user, &server, remember, gen));
-                sh.signin.landed_for(id, Ok(()));
-                sh.session_up(cx, session, load, names);
-                sh.focus.focus(Fid::List);
+            };
+            post::hop(move |sh, cx| {
+                if sh.signin.attempt != id || !app::is_attempt(gen) { return; }
+                match app::begin_session_for(c, &server, &user, entry, None, gen, repair.as_deref()) {
+                    Ok(session) => {
+                        sh.signin.landed_for(id, Ok(()));
+                        sh.commit_account_view(cx, session, load);
+                        sh.focus.focus(Fid::List);
+                    }
+                    Err(e) => {
+                        sh.finish_account_transition();
+                        sh.signin.landed_for(id, Err(e));
+                    }
+                }
+                cx.request_redraw_all();
             });
         });
     }
 
-    /// A session `begin_session` made came up after the form let go of it: the client held
-    /// for it is dropped and what runs for it stops (its data stays).
-    fn drop_orphan(&mut self, c: &Arc<jmap::Client>) {
-        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) {
-            *g = None;
-            // under the lock: the next sign-in's begin_session cannot come in between and have
-            // its services stopped
-            app::stop_session_services();
-            drop(g);
-        }
+    fn commit_account_view(&mut self, cx: &mut Cx<'_, Msg>, session: app::Session, load: mail::MailboxLoad) {
+        let then = self.finish_account_transition();
+        self.account_left(cx);
+        self.settings_page = None;
+        let saved = crate::oauth::saved_logins();
+        self.session_up(cx, session, load, saved);
+        if let Some(message) = then { self.open_here(cx, message, true); }
     }
 
     /// A restored session is up (UI thread): its folders, the accounts, live updates.
-    fn session_up(&mut self, cx: &mut Cx<'_, Msg>, s: app::Session, load: Result<mail::MailboxLoad, String>, names: Vec<String>) {
+    fn session_up(&mut self, cx: &mut Cx<'_, Msg>, s: app::Session, load: mail::MailboxLoad, saved: Vec<crate::oauth::SavedLogin>) {
         self.drop_composer(cx);
         let client = s.client.clone();
-        self.accounts = names.iter().map(|n| Account { name: n.clone(), email: n.clone(), unread: 0 }).collect();
-        self.active = names.iter().position(|n| *n == s.user).unwrap_or_else(|| {
-            self.accounts.insert(0, Account { name: s.user.clone(), email: s.name.clone(), unread: 0 });
+        self.accounts = saved.into_iter().map(Account::from_saved).collect();
+        self.active = self.accounts.iter().position(|a| a.login.key == s.login.key).unwrap_or_else(|| {
+            self.accounts.insert(0, Account {
+                login: s.login.clone(), name: s.login.user.clone(), email: client.username.clone(), unread: 0, needs_attention: false, demo_index: None,
+            });
             0
         });
-        self.session = Session::Live { client: client.clone(), user: s.user.clone() };
+        self.accounts[self.active].needs_attention = false;
+        self.session = Session::Live { client: client.clone() };
+        app::install_session(&self.shared, &s);
+        crate::server_settings::reset(&self.srv);
+        crate::unified::set_active(client.clone());
+        crate::settings_sync::begin(client.clone());
+        if let Some(notice) = s.notice { self.status = notice; }
         self.pim_full_catch_up.clear();
         self.pim_reconnect_pending.clear();
         self.shared_refresh(false);
@@ -1090,16 +1296,21 @@ impl Shell {
         // Trash and Junk retention looks again for this session (`system::retention_check`)
         self.retention_at = None;
         self.retention_check();
-        match load {
-            Ok(load) => {
-                if let Some(inbox) = mail::mailboxes_loaded(&client, load) {
-                    self.folders_changed(cx);
-                    if let Some(id) = inbox { self.open_folder(cx, &id); }
-                    self.prefetch_startup();
-                }
-            }
-            Err(e) => self.status = format!("Could not load the folders: {e}"),
+        if let Some(inbox) = mail::mailboxes_loaded(&client, load) {
+            self.folders_changed(cx);
+            if let Some(id) = inbox { self.open_folder(cx, &id); }
+            self.prefetch_startup();
         }
+        let source = client.clone();
+        std::thread::spawn(move || {
+            let counts = mail::tag_counts(&source);
+            post::hop(move |sh, cx| {
+                if sh.is_live(&source) {
+                    mail::set_tag_counts(counts);
+                    sh.folders_changed(cx);
+                }
+            });
+        });
         let c = client.clone();
         let source = Arc::downgrade(&client);
         app::watch_push(client, move |types, activity| {
@@ -1120,8 +1331,6 @@ impl Shell {
         self.start_runners(cx);
         // drafts the last run left unsaved for this account are offered at the dock
         self.recovery_offer(cx);
-        // a mailto: link that came before the session: its composer now
-        self.mailto_pending(cx);
         cx.request_redraw_all();
     }
 
@@ -1433,7 +1642,7 @@ impl Shell {
             }
             SearchStep::Run(text) => {
                 // the history is the profile's: not written by the demo
-                if record && !self.demo { crate::search_ui::searched(&text); }
+                if record && !self.demo { crate::search_ui::searched(&self.rec_account(), &text); }
                 self.searching = Some(text.clone());
                 let filter = crate::folder_filter_for(self.open.clone(), self.with_tab(Some(text.clone())));
                 let hits = self.demo_search(&text, settings::str_pref("searchDefaultScope", "all") == "folder");
@@ -2046,7 +2255,7 @@ impl Shell {
         layout::side_parts(side, &self.m, self.show_head, self.storage.is_some())
     }
 
-    fn has_folders(&self) -> bool { matches!(self.session, Session::Demo { .. } | Session::Live { .. }) }
+    fn has_folders(&self) -> bool { !self.ov.adding && matches!(self.session, Session::Demo { .. } | Session::Live { .. }) }
 
     /// Where target `t` is drawn, for a redraw of it alone. None: it reaches further (a tip,
     /// a grip's whole line) and the window is drawn again.
@@ -2227,6 +2436,12 @@ impl Shell {
     }
 
     fn activate(&mut self, cx: &mut Cx<'_, Msg>, t: Target) {
+        if matches!(self.session, Session::SignIn(_)) && self.view == RailItem::Settings {
+            if let Target::Rail(i) = t {
+                if i == RailItem::Mail { self.close_offline_accounts(cx); }
+                return;
+            }
+        }
         match t {
             Target::Caption(WinButton::Close) => self.close_window(cx),
             Target::Caption(WinButton::Max) => cx.toggle_maximize(),
@@ -2317,7 +2532,7 @@ impl Shell {
             items.extend(self.accounts.iter().enumerate().map(|(i, a)| {
                 let hint = if a.unread > 0 { a.unread.to_string() } else { String::new() };
                 Item::new(Pick::Acct(Acct::Switch(i)), menu::escape_access(&a.name)).hint(hint).radio(i == self.active)
-                    .detail(a.email.clone())
+                    .detail(if a.needs_attention { "Needs attention".into() } else { a.email.clone() })
                     .lead(menu::Lead::Tile { text: initials(&a.name), fill: self.col.tile(&a.name) })
             }));
         }
@@ -2355,7 +2570,7 @@ impl Shell {
             Pick::FileSelection(t, selection) => return self.files_selection_tool(cx, t, &selection),
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),
-            Pick::Folder(c) => return self.folder_cmd(cx, c),
+            Pick::Folder(login, c) => return self.folder_cmd(cx, &login, c),
             Pick::Body(c) => return self.body_chose(cx, c),
             Pick::Edit(a) => return self.settings_edit(cx, a),
             Pick::Admin(i) => return self.admin_range(cx, i),
@@ -2365,29 +2580,18 @@ impl Shell {
                 return cx.request_redraw_all();
             }
         };
-        // a message being written belongs to this account: it is finished or closed first
-        let leaves = matches!(a, Acct::Switch(i) if i != self.active) || a == Acct::SignOut;
-        if leaves && self.composer.is_some() {
-            self.status = "Send or close the message you are writing first.".into();
-            return cx.request_redraw_all();
-        }
-        // parked drafts the server lacks: failed ones are saved again, and the switch waits
-        if leaves && self.switch_blocked(cx) { return; }
         match a {
+            Acct::Switch(i) if self.accounts.get(i).is_some_and(|a| a.needs_attention) => self.manage_accounts(cx),
             Acct::Switch(i) if i == self.active => {}
-            Acct::Switch(i) => match self.session {
-                Session::Demo { .. } => self.switch_demo(cx, i),
-                Session::Live { .. } => self.switch_live(cx, i, None),
-                _ => {}
-            },
+            Acct::Switch(i) => self.switch_account(cx, i, None),
             Acct::Add => self.add_account(cx),
-            Acct::Manage => {
-                self.go_view(cx, RailItem::Settings);
-                if let Some(p) = self.settings_page.as_mut() { p.open_id("account"); }
-                self.settings_server_load();
-            }
+            Acct::Manage => self.manage_accounts(cx),
             Acct::Unified => self.status = "The unified inbox is turned on in Settings (not built yet).".into(),
-            Acct::SignOut => self.sign_out(cx),
+            Acct::SignOut => {
+                if let Some(login) = self.accounts.get(self.active).map(|a| a.login.clone()) {
+                    self.request_remove_login(cx, &login);
+                }
+            }
         }
         cx.request_redraw_all();
     }
@@ -2451,6 +2655,9 @@ impl Shell {
         // Shift+F10 (or the Menu key) on the list: the cursor row's menu, as a right click there
         if self.list_menu_key(cx, &k) { return; }
         let Some(name) = k.name.clone() else { return };
+        if name == KeyName::Escape && matches!(self.session, Session::SignIn(_)) && self.view == RailItem::Settings {
+            return self.close_offline_accounts(cx);
+        }
         if self.view == RailItem::Mail {
             match name {
                 KeyName::Delete | KeyName::Char('#') if k.repeat => return,
@@ -2692,6 +2899,7 @@ impl Shell {
     /// A part of the sign-in form was pressed (or Enter / Space on it).
     fn sign_part(&mut self, cx: &mut Cx<'_, Msg>, p: signin::Part) {
         use signin::Part;
+        if self.signing_out && !matches!(p, Part::Field(_)) { return; }
         if self.signin.busy && !matches!(p, Part::Field(_) | Part::Cancel) { return; }
         match p {
             Part::Cancel => {
@@ -2699,6 +2907,7 @@ impl Shell {
                 if self.signin.sso_busy { app::cancel_pending(); self.signin.cancel(); self.focus.focus(Fid::Sign(Part::Sso)); }
             }
             Part::Retry => self.retry_restore(cx),
+            Part::Manage => self.manage_accounts(cx),
             Part::Field(f) => { self.focus.focus(Fid::Sign(Part::Field(f))); }
             // the found server's address: its field comes back, to be edited
             Part::ServerEdit => { self.signin.edit_server = true; self.focus.focus(Fid::Sign(Part::Field(signin::Field::Server))); }
@@ -2806,6 +3015,7 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.drain_launches(cx);
         if self.ai.open && !self.ai_available_view() {
             if self.view != RailItem::Mail && self.composer.is_none() && !self.signed_out() {
                 self.ai_suspend(cx);
@@ -2890,9 +3100,22 @@ impl Shell {
     fn automation(&mut self, cx: &mut Cx<'_, Msg>, line: &str, reply: &Sender<String>) -> Option<String> {
         let (cmd, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
         let rest = rest.trim();
+        if self.account_transition_active() {
+            if cmd == "switch-cancel" {
+                self.cancel_account_transition(cx);
+                return Some("ok".into());
+            }
+            if cmd == "tray" && self.demo { return self.desk_command(cx, cmd, rest); }
+            if !matches!(cmd, "shell" | "screenshot") { return Some("Account change in progress.".into()); }
+        }
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
         if super::framerec::recording() { super::framerec::event(&format!("cmd {}", line.trim())); }
         if cmd == "rec" { return Some(super::framerec::command(rest)); }
+        if cmd == "fixture-contacts-reload" && self.demo {
+            self.contacts_reset();
+            self.open_contacts(cx);
+            return Some("ok".into());
+        }
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
         if cmd == "files" { return Some(self.files_command(cx, rest)); }
@@ -3028,6 +3251,7 @@ impl Shell {
                 "ok".into()
             }
             "folder" => format!("no folder {rest}"),
+            "account" if rest == "manage" => { self.menu_chose(cx, Pick::Acct(Acct::Manage)); "ok".into() }
             "account" => match rest.parse::<usize>() {
                 Ok(i) if i < self.accounts.len() => { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); "ok".into() }
                 _ => "usage: account N".into(),
@@ -3151,9 +3375,12 @@ impl Shell {
             "demo": self.demo,
             "background": self.background,
             "focused": cx.focused(),
-            "session": match &self.session {
+            "session": if self.ov.adding { "sign-in" } else { match &self.session {
                 Session::Demo { .. } => "demo", Session::Restoring => "restoring", Session::Live { .. } => "live", Session::SignIn(_) => "sign-in",
-            },
+            } },
+            "switching": self.switching.then_some(self.switch_status.as_str()),
+            "pending_launches": self.launches.len(),
+            "contacts_loading": self.contacts.loading,
             "status": match &self.session { Session::SignIn(s) if self.status.is_empty() => s.clone(), _ => self.status.clone() },
             "size": [w, h],
             "scale": cx.scale(),
@@ -3169,7 +3396,7 @@ impl Shell {
             "composer": self.composer.as_ref().map(|k| json!({"title": k.title, "subject": k.text(super::composer::Fld::Subject), "inline": k.inline.is_some(), "fromIndex": k.from_index, "from": crate::compose::from_list().get(k.from_index).cloned(), "fromChosen": k.from_chosen, "fromNote": k.from_note, "attachments": crate::compose::attachment_rows().len(), "note": k.note, "autosave": crate::autosave::describe(crate::compose::content_key(&k.saved_form())), "gen": k.gen, "autosave_gen": crate::autosave::gen(), "recovery": k.recovery})),
             "recovery_written": self.dock_rec_debug(),
             "recovered": self.dock.recovered.len(),
-            "accounts": self.accounts.iter().map(|a| json!({"name": a.name, "email": a.email, "unread": a.unread})).collect::<Vec<_>>(),
+            "accounts": self.accounts.iter().map(|a| json!({"name": a.name, "email": a.email, "loginId": a.login.key, "unread": a.unread, "needs_attention": a.needs_attention})).collect::<Vec<_>>(),
             "active": self.active,
             "folder": self.tree.selected_folder(),
             "rows": self.tree.outline.visible().len(),
@@ -3271,6 +3498,7 @@ impl Shell {
             }
             if self.signin.retry { v.insert(0, signin::Part::Retry); }
             v.extend([signin::Part::Remember, signin::Part::SignIn, if self.signin.sso_busy { signin::Part::Cancel } else { signin::Part::Sso }, signin::Part::CodeLink]);
+            if self.signin.manage_accounts && !self.signin.busy { v.push(signin::Part::Manage); }
             v
         } else { Vec::new() };
         let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
@@ -3918,58 +4146,44 @@ fn folder_icon(code: &str) -> &'static str {
     }
 }
 
-/// Switches to another remembered account (blocking: a worker thread): as a restore, but a
-/// failure only says so and the session in use stays.
-fn switch_worker(st: &crate::Shared, v: serde_json::Value) {
-    let gen = app::session_gen();
-    let ended = || post::hop(|sh, cx| { sh.switching = false; sh.switch_then = None; cx.request_redraw_all(); });
-    let Some((res, v)) = app::restore_connect(v, true, None, gen) else { ended(); return };
-    let c = match res {
-        Ok(c) => c,
-        Err((msg, _)) => { post::hop(move |sh, cx| { sh.switching = false; sh.switch_then = None; sh.status = msg; cx.request_redraw_all(); }); return; }
-    };
-    let server = v["server"].as_str().unwrap_or("").to_string();
-    let user = v["user"].as_str().unwrap_or("").to_string();
-    let (remember, origin) = app::restored_remember(&v);
-    let Some(session) = app::begin_session(st, c, &server, &user, remember, origin, gen) else { ended(); return };
-    let load = mail::fetch_mailboxes(&session.client, None);
-    let names = app::account_names();
-    post::hop(move |sh, cx| {
-        let held = sh.shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|x| Arc::ptr_eq(x, &session.client));
-        if !app::is_current(gen) || !held {
-            sh.drop_orphan(&session.client);
-            sh.switching = false;
-            sh.switch_then = None;
-            cx.request_redraw_all();
-            return;
-        }
-        sh.switching = false;
-        sh.account_left(cx);
-        sh.session_up(cx, session, load, names);
-        if let Some(r) = sh.switch_then.take() { sh.open_here(cx, r, true); }
+/// Connect and load folders on the worker. The accepted UI callback binds the new account.
+fn restore_worker(v: Value, source: Option<crate::secrets::Source>, gen: u64, label: Option<String>) {
+    let Some((result, v)) = app::restore_connect(v, label.is_some(), source, gen) else { return; };
+    let result = result.and_then(|client| {
+        mail::fetch_initial_mailboxes(&client).map(|load| (client, load)).map_err(app::RestoreFailure::retry)
     });
-}
-
-/// Restores a remembered session (blocking: a worker thread) and brings it up, or shows the form
-/// with why not, and "Try again" when the server was only not reached.
-fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate::secrets::Source>) {
-    let gen = app::session_gen();
-    let Some((res, v)) = app::restore_connect(v, false, source, gen) else { return };
-    let c = match res {
-        Ok(c) => c,
-        Err((msg, rejected)) => {
-            let retry = !rejected && app::retry_value().is_some();
-            post::hop(move |sh, cx| { sh.sign_in_needed(cx, msg); sh.signin.retry = retry; });
-            return;
+    post::hop(move |sh, cx| {
+        if !app::is_attempt(gen) { return; }
+        let id = crate::oauth::LoginId::from_entry(&v);
+        let fail = |sh: &mut Shell, cx: &mut Cx<'_, Msg>, failure: app::RestoreFailure| {
+            let app::RestoreFailure { message, attention, retry } = failure;
+            sh.finish_account_transition();
+            if let Some(label) = &label {
+                sh.status = format!("Couldn't open {label}: {message}");
+            } else {
+                if retry { app::restore_retry_for(v.clone()); }
+                sh.sign_in_needed(cx, message);
+                sh.signin.retry = retry;
+            }
+            if attention {
+                if let Some(account) = sh.accounts.iter_mut().find(|account| account.login == id) { account.needs_attention = true; }
+                sh.refresh_account_rows();
+            }
+            cx.request_redraw_all();
+        };
+        match result {
+            Ok((client, load)) => {
+                match app::begin_session(client, &id.server, &id.user, crate::security::FormEntry::Nothing, Some(&v), gen) {
+                    Ok(session) => {
+                        sh.commit_account_view(cx, session, load);
+                        if let Some(note) = crate::fresh_start::take_notice(&crate::config_dir()) { sh.status = note; }
+                    }
+                    Err(message) => fail(sh, cx, app::RestoreFailure::retry(message)),
+                }
+            }
+            Err(failure) => fail(sh, cx, failure),
         }
-    };
-    let server = v["server"].as_str().unwrap_or("").to_string();
-    let user = v["user"].as_str().unwrap_or("").to_string();
-    let (remember, origin) = app::restored_remember(&v);
-    let Some(session) = app::begin_session(st, c, &server, &user, remember, origin, gen) else { return };
-    let load = mail::fetch_mailboxes(&session.client, None);
-    let names = app::account_names();
-    post::hop(move |sh, cx| sh.session_up(cx, session, load, names));
+    });
 }
 
 impl Shell {
@@ -4007,6 +4221,17 @@ impl App for Shell {
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut mdshared_ui::a11y::Tree) -> mdshared_ui::a11y::accesskit::NodeId {
         use mdshared_ui::a11y::{self, accesskit::Toggled};
         let root = tree.root();
+        if self.account_transition_active() {
+            let children = if self.switching {
+                let cancel = a11y::id("switch.cancel");
+                tree.add(cancel, a11y::button("Cancel", &self.switch_status, self.transition_card(cx.size()).1, false));
+                vec![cancel]
+            } else { Vec::new() };
+            let focused = children.first().copied().unwrap_or(root);
+            let title = if self.switching { &self.switch_status } else { &self.status };
+            tree.add(root, a11y::window(title, cx.scale(), children));
+            return focused;
+        }
         let mut children = Vec::new();
         let mut focus = root;
         for (fid, label, author) in [
@@ -4059,7 +4284,7 @@ impl App for Shell {
                 });
             }));
             settings::register_live(Arc::new(std::sync::Mutex::new(prefs)));
-            self.start_real();
+            self.start_real(cx);
         }
         // the taskbar button is not there before the window shows: the overlay again after it
         self.timers.arm(Timer::Badge, cx.now());
@@ -4067,6 +4292,19 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if self.account_transition_active() {
+            use mdshared_ui::a11y::{self, accesskit::Action};
+            self.ai.native_input.take();
+            let cancel = match event {
+                Event::Key(ref key) => !key.repeat && matches!(key.name, Some(KeyName::Escape | KeyName::Enter | KeyName::Space)),
+                Event::Release { x, y, button: Button::Left } => self.transition_card(cx.size()).1.contains(x, y),
+                Event::Action(ref action) => action.action == Action::Click && action.target_node == a11y::id("switch.cancel"),
+                Event::Resize { .. } | Event::Scale(_) => { cx.request_redraw_all(); false }
+                _ => false,
+            };
+            if cancel { self.cancel_account_transition(cx); }
+            return;
+        }
         let native = self.ai.native_input.take();
         self.ai.input = self.approval_input_time(cx.now(), native);
         if let Event::Action(action) = &event {
@@ -4592,6 +4830,7 @@ impl App for Shell {
     }
 
     fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
+        if self.account_transition_active() { self.ai.native_input.take(); return; }
         // Stamp the original OS event before host focus reconciliation can dispatch other events.
         use winit::event::WindowEvent;
         let input = matches!(event, WindowEvent::KeyboardInput { is_synthetic: false, .. }
@@ -4614,6 +4853,10 @@ impl App for Shell {
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        if self.account_transition_active() {
+            self.draw_account_transition(cx, p, damage);
+            return;
+        }
         // a view left without an event (a worker's switch): its text boxes let go before the frame
         self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
@@ -4767,26 +5010,7 @@ impl App for Shell {
             Some(at) => cx.timer_at(super::caret::TIMER, at),
             None => { cx.cancel_timer(super::caret::TIMER); }
         }
-        // the automation channel's screenshots: a frame that drew the whole window
-        if !self.shots.is_empty() {
-            if damage.x <= 0.5 && damage.y <= 0.5 && damage.w >= w - 0.5 && damage.h >= h - 0.5 {
-                let (bw, bh) = (p.bmp.width, p.bmp.height);
-                for (path, reply) in std::mem::take(&mut self.shots) {
-                    let answer = match shot::write_png(&path, bw, bh, &p.bmp.pixels) {
-                        Ok(()) => format!("ok {} {bw}x{bh}", path.display()),
-                        Err(e) => format!("error {e}"),
-                    };
-                    let _ = reply.send(answer);
-                }
-                // spent: when it fires it is no longer ours (`Timers::fired`)
-                self.timers.cancel(Timer::Shot);
-                self.shots_done();
-                self.files_shot_done();
-                cx.request_redraw_all();
-            } else {
-                cx.request_redraw_all();
-            }
-        }
+        self.capture_shots(cx, p, damage, w, h);
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
         self.files_place_preview(cx, p.bmp, damage);
@@ -4876,6 +5100,27 @@ mod light_page_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancelling_a_switch_keeps_the_visible_contacts_worker_current() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        let a = Arc::new(jmap::Client::fake("https://mx.example.test/A", "same", &[], |_| Ok(Vec::new())));
+        let b = Arc::new(jmap::Client::fake("https://mx.example.test/B", "same", &[], |_| Ok(Vec::new())));
+        sh.session = Session::Live { client: a.clone() };
+        sh.contacts.loading = true;
+        sh.sender_identities_loading = true;
+        sh.switching = true;
+        assert!(sh.is_live(&a), "the contacts and identity completions can settle during the switch");
+        assert!(!sh.is_live(&b));
+        if sh.is_live(&a) {
+            sh.contacts.loading = false;
+            sh.sender_identities_loading = false;
+        }
+        sh.finish_account_transition();
+        assert!(sh.is_live(&a));
+        assert!(!sh.contacts.loading && !sh.sender_identities_loading);
+    }
+
     #[test]
     fn hidden_reader_is_context_but_the_list_owns_mail_commands() {
         use super::*;

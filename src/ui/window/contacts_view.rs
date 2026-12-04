@@ -308,7 +308,7 @@ impl Shell {
             Act::Favourite { id, on } => self.contacts_favourite(cx, id, on),
             Act::OpenMail(row) => {
                 let id = match &self.session {
-                    Session::Live { client, user } => activity::reader_id(client, user, &row),
+                    Session::Live { client } => activity::reader_id(client, client.login_key(), &row),
                     Session::Demo { .. } => Some(row.id),
                     _ => None,
                 };

@@ -433,16 +433,16 @@ fn live_shared_mailbox() {
         .filter(|n| n["objectId"] == folder.as_str() && n["objectAccountId"] == bob.account.as_str()).collect();
     assert_eq!(shares.len(), 1);
     crate::notices::retain_server_notices(&alice, user, &shares, &[], |_| Some(tag.clone()));
-    let entry = crate::notices::center(|c| c.entries.iter().find(|e| e.title.contains(&tag)).cloned(), false)
+    let entry = crate::notices::center(alice.login_key(), |c| c.entries.iter().find(|e| e.title.contains(&tag)).cloned())
         .expect("new share is in the centre");
-    crate::notices::center(|c| c.mark_read(&entry.id), true);
+    crate::notices::interact(alice.login_key(), std::slice::from_ref(&entry.id), crate::notices::Interaction::MarkAll, true).unwrap();
     crate::notices::retain_server_notices(&alice, user, &shares, &[], |_| Some(tag.clone()));
-    assert!(crate::notices::center(|c| c.entries.iter().find(|e| e.id == entry.id).is_some_and(|e| e.read), false));
+    assert!(crate::notices::center(alice.login_key(), |c| c.entries.iter().find(|e| e.id == entry.id).is_some_and(|e| e.read)));
     crate::notices::acknowledge_test_notice(&alice, &entry.id).expect("acknowledge the test share on the server");
     refresh_loopback(&alice).unwrap();
     assert!(crate::shared_mail::fetch(&alice, false).unwrap().iter().any(|a| a.id == bob.account
         && a.boxes.iter().any(|b| b["id"] == folder.as_str())), "acknowledging a notice leaves the ACL in place");
-    crate::notices::center(|c| c.remove(&entry.id), true);
+    crate::notices::interact(alice.login_key(), std::slice::from_ref(&entry.id), crate::notices::Interaction::Clear, true).unwrap();
     assert!(find_notices().is_empty());
     eprintln!("PASS live share notice is retained, marked read and acknowledged on dismissal");
     grant(Value::Null);
@@ -494,12 +494,12 @@ fn live_event_notice() {
         .filter(|n| n["calendarEventId"] == event && n["isDraft"] != true).collect();
     assert!(!notes.is_empty(), "Bob's write on the shared calendar produces a notice for Alice");
     crate::notices::retain_server_notices(&alice, user, &[], &notes, |_| None);
-    let entry = crate::notices::center(|c| c.entries.iter().find(|e| e.title.contains(&tag)).cloned(), false).unwrap();
+    let entry = crate::notices::center(alice.login_key(), |c| c.entries.iter().find(|e| e.title.contains(&tag)).cloned()).unwrap();
     assert_eq!(entry.kind, crate::notices::Kind::Calendar);
     assert!(!entry.read);
-    crate::notices::center(|c| c.mark_read(&entry.id), true);
+    crate::notices::interact(alice.login_key(), std::slice::from_ref(&entry.id), crate::notices::Interaction::MarkAll, true).unwrap();
     crate::notices::acknowledge_test_notice(&alice, &entry.id).expect("acknowledge only the created test notice");
-    crate::notices::center(|c| c.remove(&entry.id), true);
+    crate::notices::interact(alice.login_key(), std::slice::from_ref(&entry.id), crate::notices::Interaction::Clear, true).unwrap();
     assert!(!crate::notices::list_events(&alice).unwrap().iter().any(|n| n["calendarEventId"] == event));
     drop(cleanup);
     assert!(!crate::calendar::fetch_all(&alice).unwrap().cals.iter().any(|x| x["name"] == tag));
@@ -1221,10 +1221,11 @@ fn live_low_review_regressions() {
     let notes = share.notices().unwrap();
     assert_eq!(notes.len(), 1);
     notices::retain_server_notices(&alice, &alice.username, &notes, &[], |_| Some(tag.clone()));
-    let entry = notices::center(|c| c.entries.iter().find(|e| e.title.contains(&tag)).unwrap().id.clone(), false);
-    notices::interact(std::slice::from_ref(&entry), notices::Interaction::Read, true).unwrap();
+    let entry = notices::center(alice.login_key(), |c| c.entries.iter().find(|e| e.title.contains(&tag)).unwrap().id.clone());
+    notices::interact(alice.login_key(), std::slice::from_ref(&entry), notices::Interaction::Read, true).unwrap();
     let mut offline = Client::fake(&alice.base, &alice.account, &[], |_| Err("test connection lost".into()));
     offline.username = alice.username.clone();
+    offline.match_test_login(&alice);
     notices::flush_acknowledgements(&Arc::new(offline));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !notices::test_ack_backing_off(&alice) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
@@ -1338,7 +1339,8 @@ fn live_shared_conversation_rights() {
         Some(&json!(["id", "mailboxIds"]))).unwrap().into_iter()
         .map(|m| (m["id"].as_str().unwrap().to_owned(), m["mailboxIds"].clone())).collect::<HashMap<_, _>>();
     let initial = snapshot();
-    unified::set_active(user, bob.clone());
+    let user = bob.login_key();
+    unified::set_active(bob.clone());
     let refresh_rights = || {
         refresh_loopback(&bob).unwrap();
         shared_mail::install(bob.state_key(), user.into(), shared_mail::fetch(&bob, false).unwrap());
@@ -1517,7 +1519,7 @@ fn live_conversation_round_three() {
     assert_eq!(read(std::slice::from_ref(root))[0]["mailboxIds"], json!({inbox: true, archive: true}));
     eprintln!("PASS Archive in Archive succeeds with both mailbox memberships intact");
 
-    unified::set_active("alice@barbican.test", alice.clone());
+    unified::set_active(alice.clone());
     let deadline = Instant::now() + Duration::from_secs(20);
     let (emails, total, threads) = loop {
         let (rows, total, threads) = unified::fetch(Some(tag.clone()), &HashMap::new(), &HashMap::new(), 50, true, false).unwrap();

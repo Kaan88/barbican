@@ -726,23 +726,25 @@ fn closing(i: &Input, typed: &str, style: &Style, end: usize) -> Option<String> 
 
 // ---- the style table: kept counts, and what this session saw in its caches
 
-static SAVED: Mutex<Option<Style>> = Mutex::new(None);
+static SAVED: Mutex<Option<(String, Style)>> = Mutex::new(None);
 static SESSION: Mutex<Option<(Style, HashSet<String>)>> = Mutex::new(None);
-
-fn path() -> std::path::PathBuf { crate::config_dir().join("compose-style.json") }
 
 fn read_file(p: &std::path::Path) -> Style {
     std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| Style::from_json(&v)).unwrap_or_default()
 }
 
-fn saved() -> Style {
+fn saved(login: &str) -> Style {
+    let Some(dir) = crate::login_data_dir(login) else { return Style::default(); };
     let mut g = SAVED.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(|| read_file(&path())).clone()
+    if let Some((_, style)) = g.as_ref().filter(|(owner, _)| owner == &login) { return style.clone(); }
+    let style = read_file(&dir.join("compose-style.json"));
+    *g = Some((login.into(), style.clone()));
+    style
 }
 
 /// The style the suggestions rank by: the kept counts and what this session saw.
-pub fn style() -> Style {
-    let s = saved();
+pub fn style(login: &str) -> Style {
+    let s = saved(login);
     let g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().map_or(s.clone(), |(x, _)| s.merged(x))
 }
@@ -793,9 +795,10 @@ pub fn without_signature(text: &str, signature: &str) -> String {
 }
 
 /// Counts a message that went out (its send succeeded and can no longer be undone).
-pub fn learn(o: &Obs) {
-    let s = add_to_file(&path(), o);
-    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+pub fn learn(login: &str, o: &Obs) {
+    let Some(dir) = crate::login_data_dir(login) else { return; };
+    let style = add_to_file(&dir.join("compose-style.json"), o);
+    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some((login.into(), style));
 }
 
 /// One of the user's own messages found in a cache, to be read off the UI thread.
@@ -820,13 +823,18 @@ fn from_of(m: &Value) -> String {
 /// The user's own messages in memory (opened bodies, list previews) not read yet this session:
 /// each message once (the seen check comes before anything is converted), each credited to the
 /// identity it came from. `ids`: (address, name) of every identity; `login`: other own addresses.
-pub fn collect_cached(ids: &[(String, String)], login: &[String]) -> Vec<Found> {
+pub(crate) fn owns_cache_scope(scope: &str, login: &str) -> bool {
+    !login.is_empty() && scope.split_once('\n').is_some_and(|(owner, _)| owner == login)
+}
+
+pub fn collect_cached(owner: &str, ids: &[(String, String)], login: &[String]) -> Vec<Found> {
     let own: HashSet<String> = ids.iter().map(|x| x.0.to_lowercase()).chain(login.iter().map(|a| a.to_lowercase())).filter(|a| !a.is_empty()).collect();
     if own.is_empty() { return vec![]; }
     let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let (_, seen) = g.get_or_insert_with(Default::default);
     let mut out = vec![];
     crate::bodycache::with(|b| b.each(|account, id, m, prepared| {
+        if !owns_cache_scope(account, owner) { return; }
         let key = format!("b:{account}:{id}");
         if seen.contains(&key) { return; }
         let Some(p) = prepared else { return };
@@ -837,7 +845,7 @@ pub fn collect_cached(ids: &[(String, String)], login: &[String]) -> Vec<Found> 
         let greet_seen = seen.contains(&format!("p:{id}"));
         out.push(Found { body: Some(p.clone()), preview: String::new(), sender: sender_for(&from, ids), greet_seen });
     }));
-    crate::listcache::with(|c| c.each_row(|m| {
+    crate::listcache::with(|c| c.each_login_row(owner, |m| {
         let Some(id) = m["id"].as_str() else { return };
         let key = format!("p:{id}");
         if seen.contains(&key) || seen.contains(&format!("bid:{id}")) { return; }
@@ -881,9 +889,9 @@ fn merge_session(slot: &mut Option<(Style, HashSet<String>)>, add: &Style, gen: 
 
 /// Reads the user's own messages in memory into the session's table, off the UI thread when
 /// there is anything new: nothing is fetched for it.
-pub fn scan_caches(ids: Vec<(String, String)>, login: Vec<String>) {
+pub fn scan_caches(owner: &str, ids: Vec<(String, String)>, login: Vec<String>) {
     let gen = SESSION_GEN.load(std::sync::atomic::Ordering::SeqCst);
-    let found = collect_cached(&ids, &login);
+    let found = collect_cached(owner, &ids, &login);
     if found.is_empty() { return; }
     std::thread::spawn(move || learn_cached(found, gen));
 }
@@ -891,11 +899,12 @@ pub fn scan_caches(ids: Vec<(String, String)>, login: Vec<String>) {
 /// Bumped when a session ends: a scan begun before it merges nothing.
 static SESSION_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Forgets the session's table (sign-out); a scan still running for it is dropped.
+/// Forgets cached style on any account change and invalidates scans still running.
 pub fn forget_session() {
     let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     SESSION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *g = None;
+    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[cfg(test)]
@@ -1096,6 +1105,20 @@ mod tests {
         assert_eq!(sug(&j), None);
         j.quote = None;
         assert_eq!(sug(&j), None, "a quoted line");
+    }
+
+    #[test]
+    fn returning_to_a_login_reads_style_again_after_the_switch() {
+        let owner = crate::login_store::new_id();
+        let login = crate::login_data_dir(&owner).unwrap();
+        let path = login.join("compose-style.json");
+        let first = saved(&owner).to_json();
+        let new = observe("Hello Dana,\n\nA quick update.\n\nRegards,\nSam", "Sam");
+        let persisted = add_to_file(&path, &new).to_json();
+        assert_ne!(first, persisted);
+        assert_eq!(saved(&owner).to_json(), first);
+        forget_session();
+        assert_eq!(saved(&owner).to_json(), persisted);
     }
 
     #[test]
@@ -1331,24 +1354,29 @@ mod tests {
     #[test]
     fn cached_mail_is_read_once_and_credited_to_its_identity() {
         let id = format!("smart-test-{}", std::process::id());
+        let scope = "smart-login\nshared-account";
+        let other_scope = "smart-login-other\nshared-account";
         let m = json!({"id": id, "from": [{"name": "Deniz", "email": "deniz@work.example"}]});
         let prepared = std::sync::Arc::new(crate::Prepared { html: None, text: "Hi Anna,\n\nok\n\nCheers,\nDeniz".into(), remote: false, sanitized: String::new() });
-        crate::bodycache::with(|b| { b.put("smart-acc", &id, m.clone()); b.put_prepared("smart-acc", &id, prepared); });
+        crate::bodycache::with(|b| { b.put(scope, &id, m.clone()); b.put_prepared(scope, &id, prepared);
+            b.put(other_scope, &id, m.clone());
+            b.put_prepared(other_scope, &id, std::sync::Arc::new(crate::Prepared { html: None, text: "Other login".into(), remote: false, sanitized: String::new() })); });
         let other = format!("{id}-not-mine");
         crate::bodycache::with(|b| {
-            b.put("smart-acc", &other, json!({"id": other, "from": [{"email": "someone@else.example"}]}));
-            b.put_prepared("smart-acc", &other, std::sync::Arc::new(crate::Prepared { html: None, text: "Hi,\n\nCheers,\nX".into(), remote: false, sanitized: String::new() }));
+            b.put(scope, &other, json!({"id": other, "from": [{"email": "someone@else.example"}]}));
+            b.put_prepared(scope, &other, std::sync::Arc::new(crate::Prepared { html: None, text: "Hi,\n\nCheers,\nX".into(), remote: false, sanitized: String::new() }));
         });
         let ids = vec![("robin@example.com".to_string(), "Robin Ashgrove".to_string()), ("deniz@work.example".to_string(), "Deniz Yıldırım".to_string())];
-        let found = collect_cached(&ids, &[]);
+        let found = collect_cached("smart-login", &ids, &[]);
         let mine: Vec<&Found> = found.iter().filter(|f| f.body.as_ref().is_some_and(|p| p.text.ends_with("Deniz"))).collect();
         assert_eq!(mine.len(), 1);
+        assert!(!found.iter().any(|f| f.body.as_ref().is_some_and(|p| p.text == "Other login")));
         assert_eq!(mine[0].sender, "Deniz Yıldırım");
         assert!(!found.iter().any(|f| f.body.as_ref().is_some_and(|p| p.text.ends_with("\nX"))), "not the user's");
         // read once: a second look finds nothing new
-        assert!(collect_cached(&ids, &[]).iter().all(|f| !f.body.as_ref().is_some_and(|p| p.text.ends_with("Deniz"))));
+        assert!(collect_cached("smart-login", &ids, &[]).iter().all(|f| !f.body.as_ref().is_some_and(|p| p.text.ends_with("Deniz"))));
         assert_eq!(sender_for("DENIZ@work.example", &ids), "Deniz Yıldırım");
-        crate::bodycache::with(|b| { b.remove("smart-acc", &id); b.remove("smart-acc", &other); });
+        crate::bodycache::with(|b| { b.remove(scope, &id); b.remove(other_scope, &id); b.remove(scope, &other); });
     }
 
     #[test]

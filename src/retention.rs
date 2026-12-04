@@ -79,7 +79,7 @@ thread_local! { static TEST_DIR: std::cell::RefCell<Option<std::path::PathBuf>> 
 fn dir() -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(dir) = TEST_DIR.with(|d| d.borrow().clone()) { return dir; }
-    crate::config_dir().join("retention")
+    crate::account_data_dir().join("retention")
 }
 
 fn write_json(path: &std::path::Path, v: &Value) -> std::io::Result<()> {
@@ -121,6 +121,8 @@ pub fn consent_key(account: &str, role: &str) -> String { format!("{}|{role}", a
 
 /// The user's answers (read once, then kept). When both locks are needed, take FILES first.
 static CONSENT: Mutex<Option<(std::path::PathBuf, Consent)>> = Mutex::new(None);
+
+pub fn reload_migrated_consent() { *CONSENT.lock().unwrap_or_else(|e| e.into_inner()) = None; }
 
 pub fn consent() -> Consent {
     let file = dir().join("consent.json");
@@ -507,7 +509,7 @@ fn scan_with(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent
     let _looking = Looking;
     let revision = revision();
     let consent = &consent();
-    let account = c.state_key();
+    let account = c.account_scope();
     let mut l = load(&account);
     let before = l.clone();
     // no folder on for this account: no records kept, no request, no clock question
@@ -563,7 +565,7 @@ fn apply_with(c: &crate::jmap::Client, p: &Plan, authorized: impl Fn() -> bool, 
     let wait = |why: &str| Ok(Done { deleted: 0, stopped: Some(why.into()) });
     if LOOKING.swap(true, Ordering::SeqCst) { return wait("another look runs"); }
     let _looking = Looking;
-    if c.state_key() != p.account || !authorized() { return wait("retention changed"); }
+    if c.account_scope() != p.account || !authorized() { return wait("retention changed"); }
     let lane = crate::writeq::key(c);
     let may_go = || crate::writeq::global().pending_for(&lane) == 0;
     if !may_go() { return wait("mail changes are still being sent"); }
@@ -632,7 +634,7 @@ mod tests {
     struct ConsentDir;
     impl ConsentDir {
         fn new(name: &str) -> Self {
-            TEST_DIR.with(|d| *d.borrow_mut() = Some(crate::config_dir().join(name)));
+            TEST_DIR.with(|d| *d.borrow_mut() = Some(crate::account_data_dir().join(name)));
             Self
         }
     }
@@ -724,7 +726,7 @@ mod tests {
         let _s = serial();
         let log = std::sync::Arc::new(Mutex::new(vec![]));
         let c = server_of("u6", log.clone(), false);
-        let account = c.state_key();
+        let account = c.account_scope();
         // a value that only came by sync (no yes), with the clock off and no server time: no
         // request, no records, and no "clock" status to show
         c.set_server_now(None);
@@ -761,14 +763,16 @@ mod tests {
     fn reassigning_trash_and_spam_revokes_only_that_accounts_consent_and_history() {
         let _serial = serial();
         let _dir = ConsentDir::new("retention-test-role");
-        let a = crate::jmap::Client::fake("https://example.test", "role-change", &[], |request| {
+        let mut a = crate::jmap::Client::fake("https://example.test/Jmap", "role-change", &[], |request| {
             let call = &request[0];
             assert_eq!(call[0], "Mailbox/set");
             let updated: serde_json::Map<_, _> = call[1]["update"].as_object().unwrap().keys()
                 .map(|id| (id.clone(), Value::Null)).collect();
             Ok(vec![json!(["Mailbox/set", {"updated": updated}, call[2]])])
         });
-        let a_key = a.state_key();
+        a.bind_login(a.login_descriptor(&a.base, "mail").new(), false);
+        let a_key = a.account_scope();
+        assert_ne!(a_key, a.state_key());
         let other = "role-change-other";
         let old_revision = role_revision().unwrap();
         for who in [a_key.as_str(), other] {
@@ -808,7 +812,7 @@ mod tests {
             set_consent(Some("other"), "trash", Some(9)).unwrap();
             Ok(vec![json!(["Mailbox/set", {"updated": null, "notUpdated": {"t": {"type": "forbidden"}}}, call[2]])])
         });
-        let account = c.state_key();
+        let account = c.account_scope();
         let revision = role_revision().unwrap();
         for (role, days) in [("trash", 30), ("junk", 7)] { set_consent(Some(&account), role, Some(days)).unwrap(); }
         set_consent(Some("other"), "trash", Some(5)).unwrap();
@@ -852,7 +856,7 @@ mod tests {
                 } else { json!({"updated": {"t": null}}) };
                 Ok(vec![json!(["Mailbox/set", result, call[2]])])
             });
-            let account = c.state_key();
+            let account = c.account_scope();
             set_consent(Some(&account), "trash", Some(30)).unwrap();
             let mut record = Ledger::default();
             record.seen.insert(seen_key("trash", "t"), seen(&[("old", NOW - 40 * DAY)]));
@@ -925,7 +929,7 @@ mod tests {
         let c = server(log.clone(), false);
         c.set_server_now(Some(NOW));
         let p = prefs(&[("retentionTrashDays", 30)]);
-        let account = c.state_key();
+        let account = c.account_scope();
         let yes = yes_for(&account, &[("trash", 30)]);
         // another account's yes is not this one's
         assert_eq!(apply(&c, &Plan { account: account.clone(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec!["old".into()], revision: revision() },
@@ -1014,7 +1018,7 @@ mod tests {
                 other => panic!("unexpected method {other}"),
             }])
         });
-        let account = c.state_key();
+        let account = c.account_scope();
         c.set_server_now(Some(NOW));
         set_consent(Some(&account), "trash", Some(30)).unwrap();
         let ids = (0..c.max_set() + 1).map(|i| format!("m{i}")).collect::<Vec<_>>();
@@ -1053,7 +1057,7 @@ mod tests {
         let _s = serial();
         let log = std::sync::Arc::new(Mutex::new(vec![]));
         let c = server_of("u3", log.clone(), false);
-        let account = c.state_key();
+        let account = c.account_scope();
         let _ = std::fs::remove_file(file_for(&account));
         let p = prefs(&[("retentionTrashDays", 30)]);
         let yes = yes_for(&account, &[("trash", 30)]);
@@ -1114,7 +1118,7 @@ mod tests {
         let all: Vec<String> = ids.values().cloned().collect();
         let _s = serial();
         let p = prefs(&[("retentionTrashDays", 1), ("retentionJunkDays", 1)]);
-        let account = c.state_key();
+        let account = c.account_scope();
         let yes = yes_for(&account, &[("trash", 1), ("junk", 1)]);
         let _ = std::fs::remove_file(file_for(&account));
         // without the user's yes nothing is ever planned (or recorded)

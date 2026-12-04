@@ -2,9 +2,68 @@
 //! it down, or it could not be asked), retried when it is only the network, always said out loud,
 //! and never dropped from the store. Pure functions; `restore_session` in main.rs uses them.
 use crate::jmap::{auth_rejected, normalize_base};
-use crate::oauth::Remembered;
 use serde_json::Value;
 use std::time::Duration;
+
+fn domain_name(domain: &str) -> bool {
+    domain.split('.').all(|label| {
+        !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
+            && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+    })
+}
+
+pub fn address_domain(address: &str) -> Option<&str> {
+    let (name, domain) = address.split_once('@')?;
+    let address_ok = !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains("..")
+        && !name.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\\'));
+    (address_ok && domain.contains('.') && domain_name(domain)).then_some(domain)
+}
+
+/// Validate an explicit server before discovery, connection or persistence.
+pub fn check_server(server: &str) -> Result<(), String> {
+    const INVALID: &str = "Enter a valid mail server address.";
+    const INSECURE: &str = "Sign in over https: an address starting with http:// is only allowed for localhost.";
+    let s = server.trim().to_ascii_lowercase();
+    let rest = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(&s);
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.ends_with(':') || authority.contains('@')
+        || rest.contains("://") || rest.contains("http:") || rest.contains("https:")
+        || rest.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#')) {
+        return Err(INVALID.into());
+    }
+    let url = reqwest::Url::parse(&normalize_base(server)).map_err(|_| INVALID.to_string())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(INVALID.into());
+    }
+    if !crate::jmap::secure_or_loopback(&url) { return Err(INSECURE.into()); }
+    let host = url.host_str().unwrap_or("");
+    if host != "localhost" && host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err()
+        && !domain_name(host.trim_end_matches('.')) { return Err(INVALID.into()); }
+    Ok(())
+}
+
+pub fn valid_username(user: &str) -> bool {
+    !user.trim().is_empty() && !user.chars().any(char::is_control)
+}
+
+pub fn check_login(server: &str, user: &str) -> Result<(), String> {
+    if !valid_username(user) { return Err("Enter your email address or username.".into()); }
+    check_server(server)
+}
+
+pub fn can_restore(v: &Value) -> bool {
+    if v["signAgain"] == true { return false; }
+    let user = v["user"].as_str().unwrap_or("");
+    let server = v["server"].as_str().unwrap_or("");
+    if check_server(server).is_err() { return false; }
+    let nonempty = |k: &str| v[k].as_str().is_some_and(|s| !s.is_empty());
+    match v["kind"].as_str() {
+        Some("password") => valid_username(v["authUser"].as_str().unwrap_or(user)) && nonempty("pass"),
+        Some("oauth") => nonempty("refresh") && nonempty("client") && v["endpoint"].as_str()
+            .and_then(|s| reqwest::Url::parse(s).ok()).is_some_and(|u| crate::jmap::secure_or_loopback(&u)),
+        _ => false,
+    }
+}
 
 /// One attempt to open a remembered session. The caller owns retry and session lifetime.
 pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
@@ -17,20 +76,24 @@ pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
             expires: None,
             token_endpoint: v["endpoint"].as_str().unwrap_or("").into(),
             client_id: v["client"].as_str().unwrap_or("").into(),
-            user: user.to_owned(),
+            user: v["loginId"].as_str().unwrap_or("").to_owned(),
         };
-        crate::jmap::Client::connect_oauth(&server, t)
+        crate::jmap::Client::connect_oauth(server, t)
     } else if let Some(e) = crate::jmap::cleared_password_rejection(&v) {
         // a password that was cleared (two-step sign-in was turned on): nothing to try
         Err(e)
     } else {
-        crate::jmap::Client::connect(&server, &user, v["pass"].as_str().unwrap_or(""), "")
+        crate::jmap::Client::connect(server, v["authUser"].as_str().unwrap_or(user), v["pass"].as_str().unwrap_or(""), "")
     }
 }
 
 /// Seconds to wait before retry 1, 2, 3 and 4 of a restore at start-up that failed for a
 /// reason other than the server turning the sign-in down.
 const RETRY_SECONDS: [u64; 4] = [2, 5, 15, 30];
+
+pub fn retry_delay(attempt: usize) -> Option<Duration> {
+    RETRY_SECONDS.get(attempt).copied().map(Duration::from_secs)
+}
 
 #[derive(Debug, PartialEq)]
 pub enum RestoreOutcome {
@@ -65,31 +128,13 @@ pub fn turned_down(who: &str, err: &str) -> String {
 /// (0 after the first failure).
 pub fn restore_outcome(err: &str, attempt: usize, user: &str, server: &str) -> RestoreOutcome {
     if auth_rejected(err) { return RestoreOutcome::ShowForm(turned_down(&who(user, server), err)); }
-    match RETRY_SECONDS.get(attempt) {
-        Some(s) => RestoreOutcome::Retry(Duration::from_secs(*s)),
+    match retry_delay(attempt) {
+        Some(delay) => RestoreOutcome::Retry(delay),
         None => {
             let host = server_host(server);
             let host = if host.is_empty() { "the server".to_string() } else { host };
             RestoreOutcome::ShowForm(format!("Could not reach {host} to restore your sign-in: {err} Your saved sign-in is kept; try again, or sign in."))
         }
-    }
-}
-
-/// The stored session to try on a retry of a start-up restore. A failed attempt may already have
-/// refreshed: the server rotated the token, the new one went into the store, and only the call
-/// after the refresh (the session discovery) failed. The token this restore was started with is
-/// then dead, so each retry starts from the store as it is now, when it is still the same session
-/// (oauth, same token endpoint, same account, same server). Anything else (nothing stored, an
-/// unreadable entry, another account) keeps `v` as it is.
-pub fn retry_value(v: &Value, stored: &Remembered) -> Value {
-    let Remembered::Some(s) = stored else { return v.clone() };
-    let ep = v["endpoint"].as_str().unwrap_or("");
-    let same = v["kind"] == "oauth" && s["kind"] == "oauth" && !ep.is_empty() && s["endpoint"].as_str() == Some(ep)
-        && s["user"].as_str().unwrap_or("").eq_ignore_ascii_case(v["user"].as_str().unwrap_or(""))
-        && normalize_base(s["server"].as_str().unwrap_or("")) == normalize_base(v["server"].as_str().unwrap_or(""));
-    match s["refresh"].as_str().filter(|r| !r.is_empty()) {
-        Some(r) if same => { let mut n = v.clone(); n["refresh"] = Value::String(r.to_string()); n }
-        _ => v.clone(),
     }
 }
 
@@ -149,30 +194,6 @@ mod tests {
             let RestoreOutcome::ShowForm(m) = restore_outcome(e, 4, "ann@example.test", "https://mail.example.test") else { panic!("{e}") };
             assert!(m.starts_with("Could not reach mail.example.test to restore your sign-in:") && m.contains(e), "{m}");
             assert!(!m.contains("turned down"));
-        }
-    }
-
-    fn session(user: &str, server: &str, refresh: &str) -> Value {
-        serde_json::json!({"kind": "oauth", "server": server, "user": user, "refresh": refresh, "endpoint": "https://mail.example.test/auth/token", "client": "c"})
-    }
-
-    #[test]
-    fn a_retry_starts_from_the_token_the_store_holds_now() {
-        let v = session("", "https://mail.example.test", "r_cur");
-        let stored = Remembered::Some(session("", "mail.example.test/", "r_new1"));
-        assert_eq!(retry_value(&v, &stored)["refresh"], "r_new1");
-        let named = session("Ann@Example.test", "https://mail.example.test", "a");
-        assert_eq!(retry_value(&named, &Remembered::Some(session("ann@example.test", "https://mail.example.test", "b")))["refresh"], "b");
-        // other account, other server, other endpoint, nothing or something unreadable: as it was
-        for other in [
-            Remembered::Some(session("bob@example.test", "https://mail.example.test", "b")),
-            Remembered::Some(session("", "https://other.example.test", "b")),
-            Remembered::Some({ let mut o = session("", "https://mail.example.test", "b"); o["endpoint"] = "https://other.example.test/t".into(); o }),
-            Remembered::Some(session("", "https://mail.example.test", "")),
-            Remembered::Some(serde_json::json!({"kind": "password", "server": "https://mail.example.test", "user": "", "pass": "p"})),
-            Remembered::Missing, Remembered::Unreadable,
-        ] {
-            assert_eq!(retry_value(&v, &other), v);
         }
     }
 

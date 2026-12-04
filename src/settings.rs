@@ -354,7 +354,26 @@ fn schema() -> std::sync::Arc<Value> {
 fn path() -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_PATH.with(|p| p.borrow().clone()) { return p; }
-    crate::config_dir().join("prefs.json")
+    crate::fresh_start::prefs_path(&crate::config_dir())
+}
+
+/// Keep the preferences shared by the whole app when its account storage is replaced.
+pub(crate) fn device_preference(key: &str) -> bool {
+    if crate::folders::APPEARANCE_KEYS.contains(&key)
+        || matches!(key, "preferredIdentityIds" | "sharedCalendarColors" | "pinnedFolders" | "emailKeywords"
+            | "birthdayCalendarColor" | "emailTemplates" | "signatures" | "forwardTo" | "forwardEnabled"
+            | "retentionConsent" | "calendarSubscriptions" | "calendarReminderHistory" | "phishingReportAddress"
+            | "notificationMutes" | "trustedSenders" | "trustedSendersFrom" | "trustedSendersAddressBook"
+            | "autoTrustSenders" | "subAddressTags" | "vacationCalendarBlocks" | "explicitSettings")
+    {
+        return false;
+    }
+    let schema = schema();
+    crate::settings_sync::is_synced(key)
+        || schema["preferences"].get(key).is_some()
+        || schema["tabs"].as_array().into_iter().flatten().flat_map(|tab| tab["rows"].as_array().into_iter().flatten())
+            .any(|row| row["key"] == key)
+        || matches!(key, "theme" | "accent" | "locale" | "language" | "zoom" | "settingsSyncDisabled")
 }
 
 /// The extracted schema, for settings sync's type checks.
@@ -777,8 +796,15 @@ impl Settings {
 
     /// Blocks until a pending background save has landed (call before the process exits).
     pub fn flush() {
+        Self::flush_checked();
+    }
+
+    pub(crate) fn flush_checked() -> bool {
         let _w = WRITE.lock();
-        flush_save(&cache(), &write_file);
+        let cell = cache();
+        flush_save(&cell, &write_file);
+        let settled = lock(&cell).as_ref().is_none_or(|c| !c.pending && !c.untrusted);
+        settled
     }
 
     /// Store one pref value and save.
@@ -822,6 +848,12 @@ impl Settings {
             .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
         let scope = crate::mail::folder_scope();
         let mut prefs = self.prefs.clone();
+        let login = crate::mail::view_login();
+        if let Some(tags) = crate::tags::value_for(self.prefs.get(crate::tags::KEY), &login) {
+            prefs.insert(crate::tags::KEY.into(), tags.clone());
+        } else {
+            prefs.remove(crate::tags::KEY);
+        }
         for key in crate::folders::APPEARANCE_KEYS {
             if let Some(map) = crate::folders::appearance_map(self.prefs.get(key), &scope) {
                 prefs.insert(key.into(), map.clone());
@@ -846,7 +878,7 @@ impl Settings {
             let mut o = v.as_object().cloned().ok_or_else(not_export)?;
             drop_plugin_keys(&mut o);
             let kinds = self.known_kinds();
-            let known = o.keys().filter(|k| kinds.contains_key(k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str())).count();
+            let known = o.keys().filter(|k| kinds.contains_key(k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) || k.as_str() == crate::tags::KEY).count();
             if !o.contains_key("explicitSettings") && (known == 0 || known * 2 < o.len()) { return Err(not_export()); }
             o
         };
@@ -867,7 +899,13 @@ impl Settings {
                 }
             }
         }
-        if kept.is_empty() { return Err("No setting in this file could be used.".into()); }
+        let login = crate::mail::view_login();
+        let tags = kept.remove(crate::tags::KEY).filter(|_| {
+            if login.is_empty() { dropped += 1; return false; }
+            true
+        });
+        if kept.is_empty() && tags.is_none() { return Err("No setting in this file could be used.".into()); }
+        if let Some(tags) = tags { crate::tags::store(&mut self.prefs, &login, tags); }
         for key in [crate::shared_mail::HIDDEN, crate::shared_mail::ORDER, crate::shared_mail::ALL_FOLDERS,
             crate::identities::KEY_PREFERRED, "sharedCalendarColors"] {
             if let Some(Value::Object(imported)) = kept.get_mut(key) {
@@ -1138,7 +1176,6 @@ impl Settings {
                 out.push(text("value", "", "JMAP server", "", &acc.server));
                 out.push(text("value", "", "Authentication", "", &acc.auth));
                 out.push(toggle("hideAccountSwitcher", "Hide account switcher", "Hide the account choices in the profile menu.", self.bool("hideAccountSwitcher", false)));
-                out.push(text("button", "signout", "Sign out", "Signs this computer out and forgets the remembered session.", "Sign out"));
                 out.push(row("section", "", "Sub-addressing", "Use a tag to make variations of an address. Your mail server determines which delimiter it accepts."));
                 out.push(text("text", "subAddressDelimiter", "Sub-address delimiter", "One punctuation character, usually +, as in name+shopping@example.com.", &self.str("subAddressDelimiter", "+")));
             }
@@ -1653,10 +1690,20 @@ mod tests {
         assert_eq!(s.str("theme", ""), "light");
         assert!(s.prefs.get("ai.base").is_none() && s.prefs.get("noSuchKey").is_none());
         // tags, pinned folders and calendar colours survive a round trip; a wrong type does not
+        let first = crate::login_store::new_id();
+        let second = crate::login_store::new_id();
+        crate::mail::set_view_login(&first);
         let state = json!({"emailKeywords": [{"id": "work", "label": "Work"}], "pinnedFolders": ["m1"], "sharedCalendarColors": {"a": "#fff"}, "birthdayCalendarColor": "#f00"});
         assert_eq!(s.import(&json!({"app": "mdmail", "settings": state})).unwrap(), 0);
         let back = s.export();
         for k in ["emailKeywords", "pinnedFolders", "sharedCalendarColors", "birthdayCalendarColor"] { assert_eq!(back["settings"][k], state[k], "{k}"); }
+        crate::mail::set_view_login(&second);
+        assert!(s.export()["settings"].get("emailKeywords").is_none());
+        assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"emailKeywords": [{"id": "personal"}]}})), Ok(0));
+        assert_eq!(s.export()["settings"]["emailKeywords"][0]["id"], "personal");
+        crate::mail::set_view_login(&first);
+        assert_eq!(s.export()["settings"]["emailKeywords"], state["emailKeywords"]);
+        crate::mail::set_view_login("");
         assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"theme": "dark", "pinnedFolders": "m1"}})).unwrap(), 1);
         assert_eq!(s.prefs["pinnedFolders"], json!(["m1"]));
 
@@ -1736,6 +1783,19 @@ thread_local! {
 /// Called once at start with the program's settings.
 pub fn register_live(s: std::sync::Arc<std::sync::Mutex<Settings>>) {
     if let Ok(mut l) = LIVE.lock() { *l = Some(s); }
+}
+
+pub fn reload_migrated_prefs() {
+    let live = LIVE.lock().ok().and_then(|l| l.clone());
+    let mut settings = live.as_ref().map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+    let _write = WRITE.lock();
+    let cell = cache();
+    {
+        let mut data = lock(&cell);
+        if data.as_ref().is_some_and(|c| c.pending) { return; }
+        *data = None;
+    }
+    if let Some(settings) = settings.as_mut() { settings.prefs = (*current()).clone(); }
 }
 
 /// Remove the trusted senders from `prefs`; whether there were any.
@@ -1835,7 +1895,7 @@ pub fn update_pref(key: &str, f: impl FnOnce(Option<&Value>) -> Value) {
 
 /// Run `f` on the live settings under their lock (the program's one settings object), or on a
 /// fresh load when not started, so its saves never race the settings page's.
-pub fn with_live(f: impl FnOnce(&mut Settings)) {
+pub fn with_live<T>(f: impl FnOnce(&mut Settings) -> T) -> T {
     #[cfg(test)]
     LIVE_USES.with(|n| n.set(n.get() + 1));
     let live = LIVE.lock().ok().and_then(|l| l.clone());
@@ -1844,6 +1904,37 @@ pub fn with_live(f: impl FnOnce(&mut Settings)) {
         None => f(&mut Settings::load()),
     }
 }
+
+impl Settings {
+    pub(crate) fn forget_account_scope(&mut self, scope: &str) -> bool {
+        let mut changed = false;
+        if let Some(value) = self.prefs.get_mut(crate::folders::KEY_MUTES) {
+            let mut mutes = crate::folders::Mutes::decode(Some(value));
+            mutes.forget_scope(scope);
+            let next = mutes.encode();
+            changed |= *value != next;
+            *value = next;
+        }
+        if let Some(map) = self.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(Value::as_object_mut) {
+            changed |= map.remove(scope).is_some();
+        }
+        for key in crate::folders::APPEARANCE_KEYS {
+            if crate::folders::appearance_map(self.prefs.get(key), scope).is_some() {
+                let value = crate::folders::with_appearance_map(self.prefs.get(key), scope, Value::Null);
+                self.prefs.insert(key.into(), value);
+                changed = true;
+            }
+        }
+        if let Some(pins) = self.prefs.get_mut(crate::folders::KEY_PINNED).and_then(Value::as_array_mut) {
+            let prefix = crate::folders::pin_key(scope, "");
+            let before = pins.len();
+            pins.retain(|p| !p.as_str().is_some_and(|p| p.starts_with(&prefix)));
+            changed |= pins.len() != before;
+        }
+        changed
+    }
+}
+
 
 #[cfg(test)]
 mod cache_tests {
@@ -1965,7 +2056,7 @@ mod cache_tests {
         // the helpers outside the settings page (fresh load: no live settings registered)
         Settings::put("emailKeywords", Some(json!([{"id": "work", "label": "Work"}])));
         seen("emailKeywords", json!([{"id": "work", "label": "Work"}]));
-        assert_eq!(crate::tags::defs().len(), 1);
+        assert_eq!(crate::tags::parse(Settings::load().prefs.get("emailKeywords")).len(), 1);
         Settings::put("emailKeywords", None);
         seen("emailKeywords", Value::Null);
         set_pref("sharedCalendarColors", json!({"c1": "#ff0000"}));

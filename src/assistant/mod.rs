@@ -35,7 +35,6 @@ pub mod conversation;
 pub mod error;
 pub mod history;
 pub(crate) mod http;
-pub mod logins;
 pub mod markdown;
 pub mod openai;
 pub mod prompts;

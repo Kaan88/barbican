@@ -18,13 +18,115 @@ const LIST_KEYS: [&str; 12] = [
     "showAccountDot",
 ];
 
+fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate::ui_types::SettingRow> {
+    use crate::ui_types::SettingRow;
+    let mut rows = vec![SettingRow { kind: "section".into(), label: "Accounts".into(), ..Default::default() }];
+    let button = |key: String, label: String, desc: String, text: &str| SettingRow {
+        kind: "button".into(), key, label, desc, text: text.into(), ..Default::default()
+    };
+    for (i, a) in accounts.iter().enumerate() {
+        let duplicate = accounts.iter().enumerate().any(|(j, other)| j != i && a.name == other.name);
+        let server = if duplicate { a.login.server.clone() } else { crate::identities::url_hostname(&a.login.server) };
+        let status = if i == active { "Current account" }
+            else if a.login.sign_again { "Sign in again" }
+            else if a.needs_attention { "Needs attention" } else { "Saved sign-in" };
+        let mut parts = vec![status];
+        if !a.email.is_empty() && a.email != a.name { parts.push(&a.email); }
+        if !server.is_empty() { parts.push(&server); }
+        if duplicate { parts.push(if a.login.kind == "oauth" { "Single sign-on" } else { "Password" }); }
+        let detail = parts.join(" · ");
+        rows.push(button(format!("accounts.remove.{i}"), a.name.clone(), detail,
+            if i == active && !a.needs_attention { "Sign out" } else { "Remove" }));
+        if (a.needs_attention || a.login.sign_again) && i != active {
+            rows.push(button(format!("accounts.repair.{i}"), format!("Sign-in for {}", a.name),
+                String::new(), "Sign in again"));
+        } else if offline && i != active {
+            rows.push(button(format!("accounts.resume.{i}"), format!("Saved sign-in for {}", a.name), String::new(), "Use saved sign-in"));
+        }
+    }
+    rows.push(button("accounts.add".into(), if offline { "Sign in to mdmail" } else { "Add another account" }.into(),
+        String::new(), if offline { "Sign in" } else { "Add account" }));
+    rows
+}
+
+#[test]
+fn account_settings_offer_actions_for_every_switcher_entry() {
+    let fixture: Value = serde_json::from_str(include_str!("../../../docs/mockups/fixtures/settings-accounts.json")).unwrap();
+    let accounts: Vec<_> = fixture["accounts"].as_array().unwrap().iter().map(|v| {
+        Account::from_saved(crate::oauth::SavedLogin {
+            id: crate::oauth::LoginId::from_entry(v), needs_attention: !crate::restore::can_restore(v),
+        })
+    }).collect();
+    let rows = account_rows(&accounts, 0, false);
+    for (i, a) in accounts.iter().enumerate() {
+        let row = rows.iter().find(|row| row.key == format!("accounts.remove.{i}")).unwrap();
+        assert_eq!(row.label, a.name);
+        assert_eq!(row.text, if i == 0 { "Sign out" } else { "Remove" });
+    }
+    assert!(rows.iter().any(|r| r.label == "mail" && r.desc.contains("Needs attention")));
+    assert!(rows.iter().any(|r| r.key == "accounts.repair.4" && r.text == "Sign in again"));
+}
+
+fn removed_draft_rows() -> Vec<crate::ui_types::SettingRow> {
+    use crate::ui_types::SettingRow;
+    let Ok((drafts, targets)) = crate::recovery::removed() else { return vec![]; };
+    if drafts.is_empty() { return vec![]; }
+    let mut rows = vec![SettingRow { kind: "section".into(), label: "Recover drafts".into(), ..Default::default() }];
+    for draft in drafts {
+        rows.push(SettingRow { kind: "value".into(),
+            label: if draft.subject.is_empty() { "(No subject)".into() } else { draft.subject },
+            text: "From a removed account".into(),
+            ..Default::default() });
+        for target in &targets {
+            let method = if target.kind == "oauth" { "Single sign-on" } else { "Password" };
+            rows.push(SettingRow { kind: "button".into(), key: format!("recovery.restore:{}:{}", draft.id, target.key),
+                label: target.user.clone(), desc: format!("{} · {method}", target.server), text: "Restore here".into(),
+                ..Default::default() });
+        }
+    }
+    rows
+}
+
 impl Shell {
+    pub(super) fn manage_accounts(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.open_settings(cx);
+        if let Some(page) = self.settings_page.as_mut() {
+            page.find.field_mut().set_text("");
+            page.search("");
+            page.open_id("account");
+        }
+        self.settings_server_load();
+    }
+
+    pub(super) fn refresh_account_rows(&mut self) {
+        if let Some(page) = self.settings_page.as_mut() {
+            page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
+            page.managed_accounts.extend(removed_draft_rows());
+            page.reset_form();
+            page.load();
+        }
+    }
+
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
     pub(super) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
         // A later chat uses the settings the user is about to edit, even if a
         // navigation tool hid the dialog with a conversation still in memory.
         self.ai.reset();
         self.ai.open = false;
+        if let Session::Live { client, .. } = &self.session {
+            if let Some(id) = &client.login {
+                let active = self.accounts.get(self.active).cloned();
+                let refreshed: Vec<_> = crate::oauth::saved_logins().into_iter().map(Account::from_saved).map(|mut a| {
+                    a.needs_attention |= crate::unified::login_rejected(&a.login.key);
+                    if let Some(previous) = self.accounts.iter().find(|row| row.login.key == a.login.key) { a.unread = previous.unread; }
+                    a
+                }).collect();
+                self.accounts = refreshed;
+                self.active = self.accounts.iter().position(|a| a.login.key == id.key).unwrap_or_else(|| {
+                    if let Some(active) = active { self.accounts.insert(0, active); 0 } else { usize::MAX }
+                });
+            }
+        }
         let (store, account) = match &self.session {
             Session::Live { client, .. } => (!crate::automation::enabled(), settings::Account::from_client(Some(client))),
             Session::Demo { account } => (false, settings::Account {
@@ -44,10 +146,20 @@ impl Shell {
             None => Page::new(store, account),
         };
         let mut page = page;
+        if let Session::Live { client, .. } = &self.session { page.memory_login = client.login.as_ref().map(|id| id.key.clone()); }
+        page.accounts_only = matches!(self.session, Session::SignIn(_));
+        if page.accounts_only {
+            page.tabs.retain(|tab| tab.id == "account");
+            page.search("");
+            page.open_id("account");
+        }
+        page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
+        page.managed_accounts.extend(removed_draft_rows());
+        page.load();
         if let Session::Live { client, .. } = &self.session {
             // the pages are this account's: another one's out-of-office data and identities go
             crate::server_settings::set_account(&self.srv, &client.state_key());
-            crate::server_settings::claim(&self.srv, &client.state_key(), &client.username, &client.base);
+            crate::server_settings::claim_client(&self.srv, client);
             page.srv = Some(self.srv.clone());
             page.load();
         } else if demo::mockups() {
@@ -338,6 +450,39 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
+                if self.draft_open_blocked(cx) { return; }
+                self.status = match crate::recovery::restore_removed(draft, login) {
+                    Ok(true) => {
+                        self.recovery_offer(cx);
+                        "Draft is available in the selected account's Recover drafts.".into()
+                    }
+                    Ok(false) => "This draft or destination changed. Reopen Manage accounts.".into(),
+                    Err(error) => format!("Could not restore the draft: {error}"),
+                };
+                self.refresh_account_rows();
+                cx.request_redraw_all();
+            }
+            "accounts.add" if matches!(self.session, Session::SignIn(_)) => self.close_offline_accounts(cx),
+            "accounts.add" => self.add_account(cx),
+            k if k.starts_with("accounts.remove.") => {
+                if let Some(account) = k["accounts.remove.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)).cloned() {
+                    self.request_remove_login(cx, &account.login);
+                }
+            }
+            k if k.starts_with("accounts.repair.") => {
+                if let Some(a) = k["accounts.repair.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)).cloned() {
+                    self.repair_account_row(cx, &a);
+                }
+            }
+            k if k.starts_with("accounts.resume.") => {
+                let Some(row) = k["accounts.resume.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)) else { return; };
+                let Some(entry) = crate::oauth::saved_entry(&row.login).filter(crate::restore::can_restore) else {
+                    self.status = "The saved sign-in changed. Reopen Manage accounts.".into();
+                    return cx.request_redraw_all();
+                };
+                self.resume_account(cx, entry);
+            }
             k if k.starts_with("ai.") => self.assistant_settings_button(cx, k),
             k if k.starts_with("memory.delete") => {
                 if let Some(page) = self.settings_page.as_mut() {
@@ -366,7 +511,6 @@ impl Shell {
                 if let Some(job) = job { self.settings_server_job(job, None); }
             }
             k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
-            "signout" => { self.leave_settings(); self.sign_out(cx); }
             "a11y.reset" => {
                 // Settings::set saves the prefs and returns before the assistant's config
                 settings::with_live(|s| s.set(key, Value::Null, &mut crate::ai::Config::default()));
@@ -400,13 +544,13 @@ impl Shell {
             "backup.reset" => self.ask_open(super::folder_menu::Ask::SettingsReset),
             // About > Refresh cached data (cachedata.rs): sender pictures, brand answers, bodies
             "cache.refresh" => {
-                let r = crate::cachedata::refresh(&crate::config_dir());
+                let r = crate::cachedata::refresh(&crate::account_data_dir());
                 self.reload_folders();
                 self.status = r.summary();
             }
             // Privacy > Refresh sender icons: the pictures only
             "avatars.refresh" => {
-                let r = crate::avatars::refresh(&crate::config_dir());
+                let r = crate::avatars::refresh(&crate::account_data_dir());
                 self.status = if r.kept.is_empty() {
                     "Sender icons refreshed.".into()
                 } else {
@@ -495,6 +639,93 @@ impl Shell {
                 self.status = format!("{label}: not built yet (U8).");
             }
         }
+    }
+
+    pub(super) fn close_offline_accounts(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.settings_page = None;
+        self.set_view(cx, RailItem::Mail);
+        self.focus.focus(Fid::Sign(signin::Part::Field(signin::Field::Email)));
+        cx.request_redraw_all();
+    }
+
+    fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) {
+        if !self.prepare_account_change(cx) { return; }
+        if matches!(self.session, Session::SignIn(_)) { self.close_offline_accounts(cx); }
+        else { self.add_account(cx); }
+        let user = if crate::restore::valid_username(&account.login.user) { account.login.user.as_str() } else { "" };
+        let server = if crate::restore::check_server(&account.login.server).is_ok() { account.login.server.as_str() } else { "" };
+        self.signin = SignIn::new(server, user);
+        self.signin.manage_accounts = true;
+        self.signin.repair_login = Some(account.login.key.clone());
+        self.signin.status = "Check your email address or username and mail server, then sign in again.".into();
+        self.focus.focus(Fid::Sign(signin::Part::Field(if user.is_empty() { signin::Field::Email } else { signin::Field::Password })));
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn request_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
+        if !self.prepare_account_change(cx) { return; }
+        match crate::recovery::unsent_count(&login.key) {
+            Ok(0) => self.remove_login_confirmed(cx, login),
+            Ok(count) => self.ask_open(super::folder_menu::Ask::RemoveLogin { login: login.clone(), count }),
+            Err(error) => {
+                self.status = format!("Could not check local drafts: {error}");
+                cx.request_redraw_all();
+            }
+        }
+    }
+
+    pub(super) fn remove_login_confirmed(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
+        let Some(gen) = self.begin_account_transition(cx, "Checking for pending settings changes…".into()) else { return; };
+        let login = login.clone();
+        std::thread::spawn(move || {
+            let count = crate::settings_sync::flush_before_removal(&login.key, Duration::from_secs(5));
+            post::hop(move |sh, cx| {
+                if !app::is_attempt(gen) { return; }
+                sh.finish_account_transition();
+                match count {
+                    Ok(0) => sh.finish_remove_login(cx, &login),
+                    Ok(count) => sh.ask_open(super::folder_menu::Ask::LoseSettings { login, count }),
+                    Err(e) => sh.status = format!("Could not check pending settings changes: {e}"),
+                }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    pub(super) fn finish_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
+        let Some(i) = self.accounts.iter().position(|account| &account.login == login) else {
+            self.status = "This account changed; reopen Manage accounts.".into();
+            cx.request_redraw_all();
+            return;
+        };
+        let account = self.accounts[i].clone();
+        if i == self.active {
+            self.sign_out(cx);
+            return;
+        }
+        if !self.prepare_account_change(cx) { return; }
+        self.signing_out = true;
+        self.status = format!("Removing {}…", account.name);
+        self.other_reminders.remove(&account.login.key);
+        std::thread::spawn(move || {
+            let result = app::remove_saved_login(&account.login);
+            post::hop(move |sh, cx| {
+                sh.signing_out = false;
+                sh.status = match result {
+                    Ok(()) => {
+                        let active = sh.accounts.get(sh.active).map(|a| a.login.clone());
+                        sh.accounts.retain(|a| a.login.key != account.login.key);
+                        sh.active = active.and_then(|id| sh.accounts.iter().position(|a| a.login.key == id.key)).unwrap_or(usize::MAX);
+                        sh.signin.manage_accounts = !sh.accounts.is_empty();
+                        sh.refresh_account_rows();
+                        sh.recovery_offer(cx);
+                        "Account removed from this device.".into()
+                    }
+                    Err(e) => e,
+                };
+                cx.request_redraw_all();
+            });
+        });
     }
 
     fn assistant_settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {

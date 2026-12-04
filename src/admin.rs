@@ -27,22 +27,22 @@ const CAP: &str = "urn:stalwart:jmap";
 const SECRET: &str = "stalwart-admin-key";
 
 /// The session the key is read and written for: (server base, account state key).
-static SESSION: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+static SESSION: std::sync::Mutex<Option<(String, String, String)>> = std::sync::Mutex::new(None);
 
-fn session() -> Option<(String, String)> { SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+fn session() -> Option<(String, String, String)> { SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
 /// The signed-in session (None: signed out). The key is kept for one server and account: it is
 /// never sent to the server another session points at.
 pub fn bind_session(c: Option<&crate::jmap::Client>) {
-    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = c.map(|c| (c.base.clone(), c.state_key()));
+    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = c.map(|c| (c.base.clone(), c.state_key(), c.login_key().to_owned()));
 }
 
 /// The key kept for this server and account, if any. An older bare key (no session with it) is
 /// dropped: nobody knows which server it was entered for, so it is asked for again.
 pub fn key_in(b: &dyn crate::secrets::Backend, profile: &str, base: &str, account: &str) -> Option<String> {
-    let text = crate::secrets::load(b, profile, SECRET)?;
+    let text = b.read_checked(&crate::secrets::target(profile, SECRET)).ok().flatten()?;
     let Some(v) = serde_json::from_str::<Value>(&text).ok().filter(|v| v["key"].is_string()) else {
-        crate::secrets::forget(b, profile, SECRET);
+        b.remove(&crate::secrets::target(profile, SECRET));
         return None;
     };
     (v["base"] == base && v["account"] == account).then(|| v["key"].as_str().unwrap_or("").to_string()).filter(|k| !k.is_empty())
@@ -50,27 +50,38 @@ pub fn key_in(b: &dyn crate::secrets::Backend, profile: &str, base: &str, accoun
 
 /// Keep `k` for this server and account (empty: remove it).
 pub fn set_key_in(b: &dyn crate::secrets::Backend, profile: &str, k: &str, base: &str, account: &str) {
-    if k.trim().is_empty() { crate::secrets::forget(b, profile, SECRET); return; }
+    if k.trim().is_empty() { b.remove(&crate::secrets::target(profile, SECRET)); return; }
     let v = json!({"key": k.trim(), "base": base, "account": account});
     crate::secrets::save(b, profile, SECRET, &v.to_string());
 }
 
 /// The key for the signed-in session ("" when none).
 pub fn key() -> String {
-    let Some((base, account)) = session() else { return String::new() };
-    key_in(crate::secrets::store(), crate::profile::current(), &base, &account).unwrap_or_default()
+    let Some((base, account, login)) = session() else { return String::new() };
+    key_in(crate::secrets::store(), &scoped_profile(&login), &base, &account).unwrap_or_default()
 }
 
 /// The key for `c`'s server and account only.
 pub fn key_for(c: &crate::jmap::Client) -> String {
-    key_in(crate::secrets::store(), crate::profile::current(), &c.base, &c.state_key()).unwrap_or_default()
+    key_in(crate::secrets::store(), &scoped_profile(c.login_key()), &c.base, &c.state_key()).unwrap_or_default()
 }
 
 /// Empty removes it (also when signed out); otherwise it is kept for the signed-in session.
 pub fn set_key(k: &str) {
-    if k.trim().is_empty() { crate::secrets::delete(SECRET); return; }
-    let Some((base, account)) = session() else { return };
-    set_key_in(crate::secrets::store(), crate::profile::current(), k, &base, &account);
+    let Some((base, account, login)) = session() else { return };
+    set_key_in(crate::secrets::store(), &scoped_profile(&login), k, &base, &account);
+}
+
+fn scoped_profile(login: &str) -> String {
+    let profile = crate::profile::current();
+    format!("{profile}/profile-{}/accounts-v6/{login}", crate::login_store::profile_namespace(profile, &crate::config_dir()))
+}
+
+pub fn clear_saved_key(login: &str) -> bool {
+    let backend: &dyn crate::secrets::Backend = crate::secrets::store();
+    let target = crate::secrets::target(&scoped_profile(login), SECRET);
+    backend.remove(&target);
+    backend.read_checked(&target).is_ok_and(|key| key.is_none())
 }
 
 pub struct Admin {

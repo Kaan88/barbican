@@ -53,7 +53,7 @@ pub(super) fn tools() -> Vec<Tool> {
 }
 
 fn active(ctx: &Ctx, cap: &str) -> Result<Target, String> {
-    let login = ctx.mail.logins().into_iter().next().ok_or(super::LOGGED_OUT)?;
+    let login = ctx.mail.active_login()?;
     if !login.client.has(cap) { return Err("This account does not support this setting.".into()); }
     Ok(Target::for_account(login.clone(), &login.client.account_for(cap)))
 }

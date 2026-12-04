@@ -128,9 +128,9 @@ impl Shell {
     }
 
     pub(super) fn mark_query_read(&mut self, cx: &mut Cx<'_, Msg>, account: Option<&str>, filter: Value) {
-        let Session::Live { client, user } = &self.session else { return };
+        let Session::Live { client } = &self.session else { return };
         if let Some(account) = account {
-            if let Err(error) = crate::shared_mail::check_read_filter(client, user, account, &filter) {
+            if let Err(error) = crate::shared_mail::check_read_filter(client, client.login_key(), account, &filter) {
                 self.status = error.into();
                 return cx.request_redraw_all();
             }
@@ -161,8 +161,8 @@ impl Shell {
 
     fn mark_all_read_allowed(&self) -> bool {
         let filter = mail::list_filter();
-        if let (Session::Live { client, user }, Some(account)) = (&self.session, filter["__sharedAccount"].as_str()) {
-            return crate::shared_mail::check_read_filter(client, user, account, &filter["filter"]).is_ok();
+        if let (Session::Live { client }, Some(account)) = (&self.session, filter["__sharedAccount"].as_str()) {
+            return crate::shared_mail::check_read_filter(client, client.login_key(), account, &filter["filter"]).is_ok();
         }
         self.shared_action_error(&mail::list_ids(), "read", self.open.as_deref().unwrap_or(mail::CONV)).is_none()
     }

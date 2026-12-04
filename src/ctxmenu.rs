@@ -180,7 +180,7 @@ fn row_login(id: &str) -> String { mail::owner(id).unwrap_or_else(crate::unified
 /// The connected logins a message of `from` can be copied to (Bulwark lists the accounts it has
 /// a client for; one that is not connected has nothing to copy into).
 fn other_logins(from: &str) -> Vec<String> {
-    crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from))
+    crate::oauth::login_keys().into_iter()
         .filter(|l| l != from && crate::unified::cached(l).is_some()).collect()
 }
 
@@ -209,7 +209,7 @@ pub fn copy_items(from: &str) -> Vec<CtxItem> {
     let mut v = vec![];
     for login in other_logins(from) {
         if !v.is_empty() { v.push(sep()); }
-        v.push(header(&login));
+        v.push(header(&crate::oauth::login_label(&login)));
         match with_cache(|c| c.slot(&login).cloned()) {
             Some(Slot::Ready(list)) if !list.is_empty() => for (id, name, depth) in list {
                 v.push(it(G_FOLDER, &format!("{}{name}", "   ".repeat(depth)), "", &format!("copyacct:{login}\u{1f}{id}")));
@@ -422,7 +422,7 @@ pub fn toggle_pin(fid: &str) {
 
 /// Mute or unmute new-mail notifications of folder `fid`: the toast.
 pub fn toggle_mute(fid: &str) -> &'static str {
-    let account = mail::account_id();
+    let account = mail::folder_scope();
     let mut muted = false;
     crate::settings::update_pref(crate::folders::KEY_MUTES, |v| {
         let mut m = crate::folders::Mutes::decode(v);

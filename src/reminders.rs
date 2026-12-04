@@ -414,7 +414,7 @@ pub const STATE_FILE: &str = "calendar.json";
 fn state_path() -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_STATE.with(|t| t.borrow().clone()) { return p; }
-    crate::config_dir().join(STATE_FILE)
+    crate::account_data_dir().join(STATE_FILE)
 }
 
 #[cfg(test)]
@@ -492,11 +492,6 @@ pub fn update_state<R>(f: impl FnOnce(&mut Value) -> R) -> Result<R, String> { u
 /// [`update_state`] for a job that started at sign-out generation `gen`: after a sign-out it
 /// writes nothing (the wipe removed the file; this would bring the account's state back).
 pub fn update_state_while<R>(gen: u64, f: impl FnOnce(&mut Value) -> R) -> Result<R, String> { update_inner(Some(gen), f) }
-
-/// The key the state is kept under for a login (server and user name).
-pub fn owner_key(base: &str, user: &str) -> String {
-    format!("{}|{}", base.trim_end_matches('/').to_lowercase(), user.to_lowercase())
-}
 
 /// The state for reading (an unreadable file reads as empty; nothing is written from it).
 pub fn load_state() -> Value {
@@ -688,7 +683,7 @@ pub struct Runner {
 impl Runner {
     /// A runner for this login; None when it has no calendars.
     pub fn start(c: &Client) -> Option<Runner> {
-        c.has(CAL).then(|| Runner { owner: owner_key(&c.base, &c.username), base: c.base.trim_end_matches('/').to_lowercase(), primary: c.account_for(CAL),
+        c.has(CAL).then(|| Runner { owner: c.login_key().to_owned(), base: c.base.trim_end_matches('/').to_lowercase(), primary: c.account_for(CAL),
             gen: RUN_GEN.load(std::sync::atomic::Ordering::SeqCst), ..Default::default() })
     }
 
@@ -785,7 +780,7 @@ mod tests {
     pub(crate) struct OwnState(std::path::PathBuf);
     impl OwnState {
         pub(crate) fn new(name: &str) -> OwnState {
-            let dir = crate::config_dir().join("state-tests");
+            let dir = crate::account_data_dir().join("state-tests");
             let _ = std::fs::create_dir_all(&dir);
             let p = dir.join(format!("{name}-{}.json", std::process::id()));
             let _ = std::fs::remove_file(&p);

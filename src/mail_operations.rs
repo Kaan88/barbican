@@ -42,7 +42,7 @@ fn digest(value: impl AsRef<[u8]>) -> String { format!("{:x}", Sha256::digest(va
 fn draft_fields(o: &Outgoing) -> Value {
     let attachments = o.attachments.iter().map(|a| json!([a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
     let inline = o.inline.iter().map(|(cid, a)| json!([cid, a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
-    json!({
+    let mut fields = json!({
         "from": o.from, "override": o.from_override, "subAddress": o.sub_address,
         "identity": o.identity_id, "to": o.to, "cc": o.cc, "bcc": o.bcc, "subject": o.subject,
         "text": o.text, "html": o.html, "attachments": attachments, "inline": inline,
@@ -50,7 +50,14 @@ fn draft_fields(o: &Outgoing) -> Value {
         "forwarding": o.forwarding, "receipt": o.read_receipt, "priority": o.priority,
         "classification": o.classification.map(|label| label.name()), "keywords": o.keywords,
         "missing": o.missing_attachments, "signature": o.draft_signature
-    })
+    });
+    if !o.missing_files.is_empty() { fields["missingFiles"] = json!(o.missing_files); }
+    fields
+}
+
+pub(crate) fn journal_path(c: &Client, kind: &str, scope: &str) -> PathBuf {
+    let name = digest(json!([c.state_key(), kind, scope]).to_string());
+    crate::account_data_dir().join("mail-operations").join(c.login_key()).join(format!("{name}.json"))
 }
 
 impl Operation {
@@ -64,26 +71,9 @@ impl Operation {
             digest(draft_fields(&recovered).to_string())
         } else { exact_draft.clone() };
         let content = digest(json!([draft, o.hold_seconds, o.send_at]).to_string());
-        // Older unscoped journals used this digest as their file name.
-        let mut legacy = draft;
-        legacy["hold"] = json!(o.hold_seconds);
-        legacy["at"] = json!(o.send_at);
-        let legacy_content = digest(legacy.to_string());
-        let scope = o.operation_scope.as_deref().or(replace).unwrap_or(&legacy_content);
-        let name = digest(json!([c.state_key(), kind, scope]).to_string());
-        let file = format!("{name}.json");
-        let root = crate::config_dir();
-        let current = root.join("mail-operations").join(&file);
-        let legacy = root.join("recovery").join("mail-operations").join(file);
+        let scope = o.operation_scope.as_deref().or(replace).unwrap_or(&content);
+        let path = journal_path(c, kind, scope);
         let unknown = if kind == "send" { SEND_UNKNOWN } else { DRAFT_UNKNOWN };
-        // The send journal has its own directory so a blocked recovery file does not block
-        // Send anyway. Continue to reconcile journals left under the earlier directory.
-        let path = match legacy.try_exists() {
-            Ok(true) => legacy,
-            Ok(false) => current,
-            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => current,
-            Err(_) => return Err(unknown.into()),
-        };
         if !ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) { return Err(unknown.into()); }
         let mut op = Self { path, message_id: String::new(), content, draft_content,
             same_content: true, same_draft: true, original: None, phase: None };
@@ -93,7 +83,7 @@ impl Operation {
                 let invalid = unknown;
                 op.message_id = data["messageId"].as_str().filter(|s| !s.is_empty()).ok_or(invalid)?.into();
                 let stored = data["content"].as_str().ok_or(invalid)?;
-                op.same_content = stored == op.content || stored == legacy_content;
+                op.same_content = stored == op.content;
                 op.same_draft = data["draftContent"].as_str()
                     .map_or(op.same_content, |hash| hash == op.draft_content || hash == exact_draft);
                 op.content = stored.to_string();

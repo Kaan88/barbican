@@ -68,6 +68,8 @@ pub struct Client {
     pub base: String,
     pub account: String,
     pub username: String,
+    pub login: Option<crate::oauth::LoginId>,
+    local_id: String,
     pub caps: Vec<String>,
     /// The session as first fetched (RFC 8620 §2).
     pub session: Value,
@@ -317,6 +319,36 @@ pub fn account_supports(session: &Value, cap: &str, account: &str) -> bool {
     session["primaryAccounts"][cap] == account
 }
 
+#[cfg(test)]
+#[test]
+fn account_stores_separate_login_ids_and_preserve_them_for_shared_accounts() {
+    let first = Client::fake("https://mx.test/work", "primary", &[], |_| Ok(Vec::new()));
+    let mut password = first.login_descriptor(&first.base, "mail").new();
+    let mut oauth = password.clone().new();
+    oauth.kind = "oauth".into();
+    let mut work = first.scoped("primary");
+    work.bind_login(password.clone(), false);
+    let mut other = first.scoped("primary");
+    other.bind_login(oauth, false);
+    let shared = work.scoped("shared");
+    assert_eq!(crate::cal_extra::owner(&work), crate::cal_extra::owner(&shared));
+    assert_ne!(crate::cal_extra::owner(&work), crate::cal_extra::owner(&other));
+    assert_ne!(work.account_scope(), other.account_scope());
+    assert_ne!(work.account_scope(), shared.account_scope());
+    assert_ne!(crate::mail_operations::journal_path(&work, "send", "id"), crate::mail_operations::journal_path(&other, "send", "id"));
+    assert_ne!(crate::cal_editor::split_journal(&work, "event"), crate::cal_editor::split_journal(&other, "event"));
+    assert_eq!(crate::login_data_dir(work.login_key()), crate::login_data_dir(shared.login_key()));
+    password.server = "https://mx.test/home".into();
+    assert!(!work.login.as_ref().unwrap().descriptor_eq(&password));
+}
+
+#[cfg(test)]
+fn fake_login_id(base: &str, account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hex = format!("{:x}", Sha256::digest(format!("{base}\n{account}")));
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
 impl Client {
     /// Password (or app password) sign-in. `totp` is appended Stalwart-style as `password$code`.
     pub fn connect(server: &str, user: &str, pass: &str, totp: &str) -> R<Client> {
@@ -326,9 +358,14 @@ impl Client {
     }
 
     pub fn connect_oauth(server: &str, tokens: crate::oauth::Tokens) -> R<Client> {
+        Self::connect_oauth_with(server, tokens, crate::oauth::refresh)
+    }
+
+    pub(crate) fn connect_oauth_with(server: &str, tokens: crate::oauth::Tokens,
+        refresh: impl FnOnce(&crate::oauth::Tokens) -> R<crate::oauth::Tokens>) -> R<Client> {
         let mut t = tokens;
         if t.expires.is_some_and(|x| x <= std::time::Instant::now()) || t.access.is_empty() {
-            t = crate::oauth::refresh(&t)?;
+            t = refresh(&t)?;
         }
         Self::open(&normalize_base(server), format!("Bearer {}", t.access), Some(t), "")
     }
@@ -342,9 +379,11 @@ impl Client {
         if s.is_null() {
             return Err(format!("Server returned {status}"));
         }
-        s["apiUrl"].as_str().ok_or("No apiUrl in session")?;
+        let api = s["apiUrl"].as_str().ok_or("No apiUrl in session")?;
+        api_url_ok(base, &absolute(base, api))?;
         let account = s["primaryAccounts"]["urn:ietf:params:jmap:mail"]
             .as_str()
+            .filter(|id| !id.is_empty())
             .ok_or("Account has no mail capability")?
             .to_string();
         let username = s["username"].as_str().unwrap_or(user).to_string();
@@ -353,7 +392,7 @@ impl Client {
         let gate = |k: &str, d: u64| Arc::new(Gate::new(core[k].as_u64().unwrap_or(d) as usize));
         Ok(Client {
             http, auth: Arc::new(std::sync::Mutex::new(auth)), oauth: oauth.map(|t| Arc::new(std::sync::Mutex::new(t))),
-            base: base.to_string(), account, username, caps,
+            base: base.to_string(), account, username, caps, login: None, local_id: crate::login_store::new_id(),
             requests: gate("maxConcurrentRequests", 4), uploads: gate("maxConcurrentUpload", 4),
             rejected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live: std::sync::RwLock::new(s.clone()), session: s,
@@ -373,7 +412,7 @@ impl Client {
     pub fn scoped(&self, account: &str) -> Client {
         Client {
             http: self.http.clone(), auth: self.auth.clone(), oauth: self.oauth.clone(),
-            base: self.base.clone(), account: account.to_string(), username: self.username.clone(),
+            base: self.base.clone(), account: account.to_string(), username: self.username.clone(), login: self.login.clone(), local_id: self.local_id.clone(),
             caps: self.caps.clone(), session: self.session.clone(),
             live: std::sync::RwLock::new(self.live.read().unwrap().clone()),
             requests: self.requests.clone(), uploads: self.uploads.clone(),
@@ -404,7 +443,7 @@ impl Client {
             "primaryAccounts": {"urn:ietf:params:jmap:mail": account}, "capabilities": {}});
         Client {
             http: http_client(None).expect("http client"), auth: Arc::new(std::sync::Mutex::new(String::new())), oauth: None,
-            base: base.to_string(), account: account.to_string(), username: "ann@example.test".into(),
+            base: base.to_string(), account: account.to_string(), username: "ann@example.test".into(), login: None, local_id: fake_login_id(base, account),
             caps: caps.iter().map(|c| c.to_string()).collect(),
             requests: Arc::new(Gate::new(4)), uploads: Arc::new(Gate::new(4)),
             rejected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -426,6 +465,42 @@ impl Client {
     /// Tie the OAuth session to its remembered account so rotated tokens are written back.
     pub fn set_token_user(&self, user: &str) {
         if let Some(m) = &self.oauth { m.lock().unwrap().user = user.to_string(); }
+    }
+
+    pub fn login_descriptor(&self, server: &str, _typed: &str) -> crate::oauth::LoginId {
+        let oauth = self.oauth.is_some();
+        let principal = self.session["username"].as_str().unwrap_or("");
+        let mut accounts = vec![self.account.clone()];
+        accounts.extend(self.session["accounts"].as_object().into_iter().flat_map(|map| map.keys().cloned()));
+        accounts.extend(self.session["primaryAccounts"].as_object().into_iter().flat_map(|map| map.values().filter_map(Value::as_str).map(str::to_owned)));
+        accounts.sort();
+        accounts.dedup();
+        crate::oauth::LoginId {
+            key: String::new(), user: principal.to_owned(),
+            principal: self.session["principalId"].as_str().unwrap_or("").to_owned(),
+            server: crate::login_store::canonical_server(server),
+            kind: if oauth { "oauth".into() } else { "password".into() }, accounts,
+            sign_again: false,
+        }
+    }
+
+    pub fn bind_login(&mut self, id: crate::oauth::LoginId, remembered: bool) {
+        self.set_token_user(if remembered { &id.key } else { "" });
+        self.login = Some(id);
+    }
+
+    #[cfg(test)]
+    pub fn match_test_login(&mut self, other: &Self) {
+        self.login.clone_from(&other.login);
+        self.local_id.clone_from(&other.local_id);
+    }
+
+    pub fn login_key(&self) -> &str {
+        self.login.as_ref().map_or(self.local_id.as_str(), |id| id.key.as_str())
+    }
+
+    pub fn account_scope(&self) -> String {
+        crate::login_store::account_scope(self.login_key(), &self.account)
     }
 
     /// The server's time now (unix seconds), from the HTTP Date of its last answer; None before
@@ -472,7 +547,10 @@ impl Client {
     fn renew_if_due(&self) -> R<()> {
         self.guard()?;
         if let Some(m) = &self.oauth {
-            let due = m.lock().unwrap().expires.is_some_and(|x| x <= std::time::Instant::now());
+            let t = m.lock().unwrap();
+            let due = t.expires.is_some_and(|x| x <= std::time::Instant::now());
+            crate::oauth::retry_pending(&t.user);
+            drop(t);
             if due {
                 if let Err(err) = self.renew() { if auth_rejected(&err) { return Err(err); } }
             }
@@ -725,9 +803,9 @@ impl Client {
 
     /// [`state_key`](Self::state_key) for another account this login reaches (the account a
     /// capability's objects live in): per-account state is kept under it, never the bare id.
-    pub fn key_for(&self, account: &str) -> String { format!("{}
-{}
-{}", self.base, self.username, account) }
+    pub fn key_for(&self, account: &str) -> String {
+        format!("{}\n{account}", self.login_key())
+    }
 
     /// `X/set` with `update`, split by maxObjectsInSet; returns (updated, failed descriptions).
     pub fn update(&self, method: &str, account: &str, patches: Vec<(String, Value)>) -> R<(usize, Vec<String>)> {
@@ -802,7 +880,9 @@ impl Client {
     /// The whole folder tree and its Mailbox `state` (RFC 8620 §5.1), for a later Mailbox/changes.
     pub fn mailboxes_with_state(&self) -> R<(Vec<Value>, Option<String>)> {
         let r = self.call(json!([["Mailbox/get", {"accountId": self.account, "ids": null, "properties": MAILBOX_PROPERTIES}, "0"]]))?;
-        let mut list = r[0][1]["list"].as_array().cloned().unwrap_or_default();
+        let mut list = r.first().filter(|reply| reply[0] == "Mailbox/get")
+            .and_then(|reply| reply[1]["list"].as_array()).cloned()
+            .ok_or("The server did not return a mailbox list.")?;
         let mut state = r[0][1]["state"].as_str().map(String::from);
         // Stalwart may cut ids:null at maxObjectsInGet: page through Mailbox/query then.
         if list.len() >= self.max_get() {
@@ -933,7 +1013,7 @@ impl Client {
     /// held it first: one request per update, in order (Bulwark setMailboxRole).
     pub fn set_mailbox_role(&self, list: &[Value], id: &str, role: Option<&str>) -> R<()> {
         let retention = crate::folders::changed_retention_roles(list, id, role);
-        crate::retention::change_roles(&self.state_key(), &retention, || self.write_mailbox_role(list, id, role))
+        crate::retention::change_roles(&self.account_scope(), &retention, || self.write_mailbox_role(list, id, role))
     }
 
     fn write_mailbox_role(&self, list: &[Value], id: &str, role: Option<&str>) -> Result<(), crate::retention::RoleWriteError> {
@@ -1236,8 +1316,7 @@ impl Client {
             });
             if includes { groups.entry(t.to_string()).or_default().push(m); }
         }
-        let login = crate::unified::login_of(self);
-        let me = if login.contains('@') { login.as_str() } else { self.session["username"].as_str().unwrap_or(&self.username) };
+        let me = self.session["username"].as_str().unwrap_or(&self.username);
         for row in rows {
             let key = row["threadId"].as_str().unwrap_or("").to_string();
             let members = groups.remove(&key).unwrap_or_default();
@@ -2088,7 +2167,15 @@ impl Client {
                 }
                 state = Some(read_state);
             }
-            if o.missing_attachments.is_some() { email[format!("header:{MISSING_HEADER}:asText")] = json!("1"); }
+            if !o.missing_files.is_empty() {
+                let files = serde_json::to_vec(&o.missing_files).map_err(e)?;
+                // ASCII chunks can be folded by the server without changing the decoded names.
+                let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(files);
+                let chunks = encoded.as_bytes().chunks(60).map(|part| std::str::from_utf8(part).unwrap()).collect::<Vec<_>>();
+                email[format!("header:{MISSING_HEADER}:asText")] = json!(format!("v1:{}", chunks.join(" ")));
+            } else if o.missing_attachments.is_some() {
+                email[format!("header:{MISSING_HEADER}:asText")] = json!("1");
+            }
             op.original = old_draft.as_ref().map(|(_, version)| version.clone());
             let Some((id, created_state)) = self.create_operation_email(&mut op, email, state.as_deref(), DRAFT_UNKNOWN)? else { continue };
             if o.operation_scope.is_some() { op.record(Phase::Saved(id.clone()))?; }
@@ -2472,6 +2559,34 @@ impl Client {
     }
 }
 
+#[test]
+fn an_oauth_login_descriptor_uses_the_jmap_username_instead_of_the_hint() {
+    let mut bob = Client::fake("https://mx.example.test", "b1", &[], |_| unreachable!());
+    bob.username = "bob".into();
+    bob.session["username"] = json!("bob");
+    bob.oauth = Some(Arc::new(std::sync::Mutex::new(crate::oauth::Tokens {
+        access: "fixture".into(), refresh: Some("fixture".into()), expires: None,
+        token_endpoint: "https://mx.example.test/token".into(), client_id: "fixture".into(), user: String::new(),
+    })));
+    let id = bob.login_descriptor("https://mx.example.test/Case", "alice");
+    assert_eq!((&*id.user, &*id.kind, &*id.server), ("bob", "oauth", "https://mx.example.test/Case"));
+    assert_eq!(id.accounts, ["b1"]);
+}
+
+#[test]
+fn a_password_login_uses_the_reported_principal_and_keeps_the_authentication_alias() {
+    let mut c = Client::fake("https://mx.example.test", "personal", &[], |_| unreachable!());
+    c.session["username"] = json!("Principal");
+    let id = c.login_descriptor(&c.base, "alias@example.test");
+    assert_eq!(id.user, "Principal");
+    c.session["accounts"] = json!({"shared":{}});
+    let granted = c.login_descriptor(&c.base, "alias@example.test");
+    assert!(id.descriptor_eq(&granted));
+    assert_ne!(id.accounts, granted.accounts);
+    c.session["username"] = Value::Null;
+    assert!(c.login_descriptor(&c.base, "alias@example.test").user.is_empty());
+}
+
 /// Body value limit when a message is opened (what the first Email/get asks for).
 pub const OPEN_BODY_MAX_BYTES: u64 = 2_000_000;
 /// Body value limit of the refetch for a cut body. Bulwark TRUNCATED_BODY_REFETCH_MAX_BYTES
@@ -2614,6 +2729,9 @@ pub struct Outgoing {
     /// The answered message's attachments could not be copied in (`Composer::missing`): why.
     /// Kept with a saved draft only (`MISSING_HEADER`), never in what is sent.
     pub missing_attachments: Option<String>,
+    /// Names and sizes of unavailable parts in a saved draft. Foreign blob IDs and local
+    /// diagnostics stay local. A sent message never carries this metadata.
+    pub missing_files: Vec<(String, usize)>,
     /// Signature lines in a saved draft, carried only in the draft header.
     pub draft_signature: Option<(usize, usize)>,
 }

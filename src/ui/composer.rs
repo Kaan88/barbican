@@ -228,6 +228,7 @@ pub struct Composer {
     /// attachments?" until it is answered. Kept on the composer, so it goes with it when it is
     /// parked and resumed and into the recovered draft.
     pub missing: Option<String>,
+    pub missing_files: Vec<(String, usize)>,
     /// Written under the message in the reading pane (Reply, Reply all, Forward) rather than in
     /// the whole content area; "pop out" makes it the full composer. Nothing else differs.
     pub inline: Option<InlineHead>,
@@ -236,6 +237,9 @@ pub struct Composer {
     pub quiet: Vec<String>,
     /// Importance (G-077): 1 high, -1 low, 0 normal.
     pub priority: i8,
+    pub recovered_read_receipt: bool,
+    pub recovered_html: bool,
+    pub recovered_keywords: Vec<String>,
     pub classification: Option<crate::classification::Label>,
     pub mention: Option<MentionList>,
     /// The greeting or sign-off suggested after the caret (`smart_compose`), drawn faint; Tab
@@ -384,9 +388,13 @@ impl Composer {
         body.set_caret(0);
         Composer {
             missing: None,
+            missing_files: Vec::new(),
             inline: None,
             quiet: Vec::new(),
             priority: 0,
+            recovered_read_receipt: false,
+            recovered_html: false,
+            recovered_keywords: Vec::new(),
             classification: None,
             mention: None,
             ghost: None,
@@ -746,7 +754,7 @@ impl Composer {
     /// as it was, as a blockquote) unless "Plain text only" is on.
     pub fn form(&self) -> Fields {
         let inline_images = self.visible_images().next().is_some();
-        let plain = if crate::settings::bool_pref("plainTextMode", false) {
+        let plain = if self.recovered_html { false } else if crate::settings::bool_pref("plainTextMode", false) {
             !compose::reopened() || !(inline_images
                 || compose::quote_has_inline_images(self.quote.as_ref().map(|q| q.origin.html.as_str())))
         } else {
@@ -764,10 +772,21 @@ impl Composer {
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
             priority: self.priority,
+            read_receipt: self.recovered_read_receipt,
+            tag_ids: self.recovered_keywords.iter().filter_map(|tag| tag.strip_prefix("$label:").map(str::to_owned)).collect(),
+            tag_on: vec![true; self.recovered_keywords.iter().filter(|tag| tag.starts_with("$label:")).count()],
             classification: self.classification,
             missing_attachments: self.missing.clone(),
+            missing_files: self.missing_files.clone(),
             ..Fields::default()
         }
+    }
+
+    /// Update the warning only once the server holds the saved attachments.
+    pub fn draft_attachments_saved(&mut self, missing: Vec<(String, usize)>) {
+        if self.missing_files.is_empty() { return; }
+        self.missing = crate::recovery::attachment_warning(&missing);
+        self.missing_files = missing;
     }
 
     /// The form with what is typed in the recipient fields counted (what a draft keeps).
@@ -2015,12 +2034,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         hairline(p, pal, x, y - 1.0, w);
     } else {
-        let from = compose::from_list();
         // a sender of its own (a catch-all reply, a draft's From, a masked address) wins
         let label = match &c.from_override {
             Some((n, e)) if n.trim().is_empty() => e.clone(),
             Some((n, e)) => format!("{n} <{e}>"),
-            None => from.get(c.from_index).cloned().unwrap_or_default(),
+            None => compose::shown_from(c.from_index),
         };
         p.text(Face::Ui, m.text, label_x, y + MID, "From", pal.muted, LABEL_W);
         let ow = p.measure(Face::Ui, m.text_small, "Override") + 12.0;
@@ -2401,9 +2419,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     button::draw(p, pal, dbr, "", button::Kind::Subtle, lk(Part::Discard));
     p.icon(icons::DELETE, 16.0, dbr.cx(), dbr.cy(), tool_ink);
     c.parts.push((Part::Discard, dbr));
-    let note = if c.recovery_failed { crate::recovery::WRITE_FAILED } else { &c.note };
+    let note = if c.recovery_failed { crate::recovery::WRITE_FAILED }
+        else if c.note_error { &c.note }
+        else { c.missing.as_deref().unwrap_or(&c.note) };
     if !note.is_empty() && c.warn.is_none() {
-        let ink = if c.note_error || c.recovery_failed { pal.danger } else { pal.muted };
+        let ink = if c.note_error || c.recovery_failed || c.missing.is_some() { pal.danger } else { pal.muted };
         let room = (dbr.x - 8.0 - bx - 8.0).max(0.0);
         let nw = p.measure(Face::Ui, m.text_small, note).min(room);
         p.text(Face::Ui, m.text_small, dbr.x - 8.0 - nw, dbr.cy(), note, ink, room);
@@ -2530,6 +2550,38 @@ pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_readded_attachment_before_save_keeps_the_missing_warning() {
+        let file = |blob: &str| crate::jmap::Attachment {
+            blob_id: blob.into(), name: "budget.pdf".into(), mime: "application/pdf".into(), size: 12,
+        };
+        compose::reset();
+        let mut composer = Composer::new("Draft", "", &compose::Opening::default());
+        compose::add_attachments(vec![file("already-on-draft")]);
+        compose::confirm_saved_attachments();
+        let expected = vec![("budget.pdf".to_owned(), 12)];
+        composer.missing = crate::recovery::attachment_warning(&expected);
+        composer.missing_files.clone_from(&expected);
+        let draft = |composer: &Composer| compose::outgoing(&composer.saved_form());
+
+        assert_eq!(draft(&composer).missing_files, expected, "the existing duplicate cannot satisfy the warning");
+        compose::add_attachments(vec![file("replacement")]);
+        assert!(draft(&composer).missing_files.is_empty(), "a save with the replacement needs no header");
+        assert_eq!(composer.missing.as_deref(), Some("Attachment budget.pdf needs re-adding"));
+        compose::remove_attachment(1);
+        let without_replacement = draft(&composer);
+        assert_eq!(without_replacement.missing_files, expected);
+        assert_eq!(without_replacement.missing_attachments.as_deref(), Some("Attachment budget.pdf needs re-adding"));
+
+        compose::add_attachments(vec![file("replacement-again")]);
+        composer.draft_attachments_saved(draft(&composer).missing_files);
+        compose::confirm_saved_attachments();
+        assert!(composer.missing.is_none());
+        compose::remove_attachment(1);
+        assert!(draft(&composer).missing_files.is_empty(), "the replacement was already saved");
+        compose::reset();
+    }
 
     #[test]
     fn writing_replace_keeps_rich_runs_and_undo_restores_draft() {

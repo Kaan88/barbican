@@ -1,22 +1,20 @@
 //! Account-local assistant notes. This file is outside settings sync and export.
 use serde_json::{json, Map, Value};
-use std::{fs, io, path::{Path, PathBuf}, sync::Mutex};
+use std::{fs, io, path::PathBuf, sync::Mutex};
 
 const FILE: &str = "ai-memory.json";
-const LEGACY: &str = "memory.txt";
 const MAX_NOTES: usize = 32;
 pub(crate) const MAX_NOTE: usize = 300;
 static LOCK: Mutex<()> = Mutex::new(());
 
-pub(crate) fn account_key(server: &str, user: &str) -> String { super::logins::login_key(server, user) }
 
 pub(crate) struct Store(PathBuf);
 
 impl Store {
-    pub(crate) fn profile() -> Self { Self(crate::config_dir()) }
+    pub(crate) fn profile() -> Self { Self(crate::account_data_dir()) }
 
     #[cfg(test)]
-    pub(crate) fn fixture(path: &Path) -> Self { Self(path.into()) }
+    pub(crate) fn fixture(path: &std::path::Path) -> Self { Self(path.into()) }
 
     fn read(&self) -> io::Result<Map<String, Value>> {
         match fs::read(self.0.join(FILE)) {
@@ -59,9 +57,14 @@ impl Store {
         crate::settings::write_file(&self.0.join(FILE), &all)
     }
 
-    pub(crate) fn has_legacy(&self) -> bool { self.0.join(LEGACY).is_file() }
 
-    pub(crate) fn delete_legacy(&self) -> io::Result<()> { fs::remove_file(self.0.join(LEGACY)) }
+    pub(crate) fn forget_account(&self, account: &str) -> io::Result<()> {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.read()?;
+        if all.remove(account).is_some() { crate::settings::write_file(&self.0.join(FILE), &all)?; }
+        Ok(())
+    }
+
 }
 
 fn account_notes(all: &Map<String, Value>, account: &str) -> io::Result<Vec<String>> {
@@ -69,36 +72,6 @@ fn account_notes(all: &Map<String, Value>, account: &str) -> io::Result<Vec<Stri
         Some(notes) => Ok(serde_json::from_value(notes.clone())?),
         None => Ok(vec![]),
     }
-}
-
-pub(crate) fn remove_old_chats() {
-    match remove_old_chats_in(&crate::config_dir()) {
-        Ok(Some(count)) => crate::restore::log(&format!("Assistant privacy migration removed {count} obsolete chat file(s).")),
-        Ok(None) => {}
-        Err(e) => crate::restore::log(&format!("Assistant privacy migration could not remove every obsolete chat file: {e}")),
-    }
-}
-
-fn remove_old_chats_in(dir: &Path) -> io::Result<Option<usize>> {
-    let marker = dir.join("ai-chat-cleaned");
-    if marker.is_file() { return Ok(None); }
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut removed = 0;
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_str().is_some_and(|n| n == "chat.json" || (n.starts_with("chat-") && n.ends_with(".json")))
-            && entry.file_type()?.is_file() {
-            fs::remove_file(entry.path())?;
-            removed += 1;
-        }
-    }
-    fs::File::create_new(marker)?;
-    Ok(Some(removed))
 }
 
 #[cfg(test)]
@@ -109,8 +82,8 @@ mod tests {
     fn notes_persist_and_delete_only_from_the_current_account() {
         let dir = super::super::claude::TestScratch::new();
         let store = Store(dir.path().into());
-        let alice = account_key("http://127.0.0.1:18090", "alice");
-        let bob = account_key("http://127.0.0.1:18090", "bob");
+        let alice = crate::login_store::new_id();
+        let bob = crate::login_store::new_id();
         store.add(&alice, "Tea").unwrap();
         store.add(&bob, "Coffee").unwrap();
         store.add(&alice, "Tea").unwrap();
@@ -118,20 +91,6 @@ mod tests {
         store.delete(&alice, "Tea").unwrap();
         assert!(store.notes(&alice).unwrap().is_empty());
         assert_eq!(store.notes(&bob).unwrap(), ["Coffee"]);
-        fs::write(dir.path().join(LEGACY), "unscoped notes").unwrap();
-        assert!(store.has_legacy());
-        store.delete_legacy().unwrap();
-        assert!(!store.has_legacy());
     }
 
-    #[test]
-    fn old_chats_are_removed_once_and_other_files_stay() {
-        let dir = super::super::claude::TestScratch::new();
-        for name in ["chat-old.json", "chat.json", "chat-note.txt", LEGACY] { fs::write(dir.path().join(name), "test").unwrap(); }
-        assert_eq!(remove_old_chats_in(dir.path()).unwrap(), Some(2));
-        assert!(!dir.path().join("chat-old.json").exists());
-        assert!(dir.path().join(LEGACY).exists());
-        assert!(dir.path().join("chat-note.txt").exists());
-        assert_eq!(remove_old_chats_in(dir.path()).unwrap(), None);
-    }
 }

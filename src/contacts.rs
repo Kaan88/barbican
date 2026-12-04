@@ -237,7 +237,7 @@ pub fn install(books: Vec<Value>, mut cards: Vec<Value>) {
             p["uri"].as_str().and_then(crate::vcard::parse_data_uri).is_some() || p["blobId"].is_string()
         }) else { continue };
         let account = source(card);
-        let scope = client.as_ref().map(|c| format!("{}|{}|{account}", c.base, c.username)).unwrap_or_default();
+        let scope = client.as_ref().map(|c| c.scoped(account).account_scope()).unwrap_or_default();
         let mut media = media.clone();
         if !account.is_empty() { media["_acc"] = json!(account); }
         let photo = crate::avatars::ContactPhoto::new(&scope, &media);

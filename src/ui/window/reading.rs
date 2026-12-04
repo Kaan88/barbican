@@ -38,7 +38,7 @@ pub enum Pick {
     /// An entry of the notification centre's menu.
     Centre(super::centre::CAct),
     /// An entry of a sidebar menu (a folder, a tag).
-    Folder(super::folder_menu::FCmd),
+    Folder(String, super::folder_menu::FCmd),
     /// An entry of the message body's menu (`window/body_ctx.rs`).
     Body(crate::ui::body_menu::BodyCmd),
     /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
@@ -178,6 +178,7 @@ impl Shell {
 
     /// What the view said.
     pub(crate) fn web_event(&mut self, cx: &mut Cx<'_, Msg>, ev: WebEvent) {
+        if self.account_transition_active() && matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_) | WebEvent::Link(_) | WebEvent::CopyCode(..) | WebEvent::Wheel(_)) { return; }
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..))
@@ -337,7 +338,7 @@ impl Shell {
         // reader's, the cards', the Files preview's) back once nothing fades over them any more
         if self.rx.covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
-        let shown = self.reader_shown() && self.view == RailItem::Mail;
+        let shown = !self.account_transition_active() && self.reader_shown() && self.view == RailItem::Mail;
         self.place_card_webs(cx, shown);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
@@ -403,7 +404,7 @@ impl Shell {
     pub(super) fn draft_is_ours(&self, id: &str) -> bool {
         match crate::unified::parse_row(id) {
             None => true,
-            Some((user, acct, _)) => acct.is_none() && user == self.compose_login().0,
+            Some((user, acct, _)) => acct.is_none() && self.is_current_login(user),
         }
     }
 
@@ -912,13 +913,13 @@ impl Shell {
     pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], seq: Option<u64>) -> bool {
         self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
         self.after_local(cx, &p.plan);
-        let Session::Live { client, user } = &self.session else {
+        let Session::Live { client } = &self.session else {
             // nothing goes to a server: the change is final
             mail::settle(&p.revert, true);
             cx.request_redraw_all();
             return true;
         };
-        let (session, user) = (client.clone(), user.clone());
+        let (session, user) = (client.clone(), client.login_key().to_owned());
         // the rows' own login and account (`queue_mail` through `owner_of`, checked before the
         // change was made), in that account's lane after its earlier writes: quick toggles reach
         // the server as they were made, and a mark-read on opening goes first
@@ -1319,7 +1320,11 @@ impl Shell {
     pub(super) fn tag_rows(&self, ids: &[String], from_list: bool) -> Vec<MarkedItem<Pick>> {
         // the list's copy, or the open message when it is that one (not in the list's copy)
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref());
-        let mut items: Vec<MarkedItem<Pick>> = crate::tags::defs().into_iter().map(|t| {
+        let current = mail::view_login();
+        let login = |id: &String| mail::owner(id).unwrap_or_else(|| current.clone());
+        let owner = ids.first().map(&login).unwrap_or_else(|| current.clone());
+        let defs = if ids.iter().all(|id| login(id) == owner) { crate::tags::defs_for(&owner) } else { Vec::new() };
+        let mut items: Vec<MarkedItem<Pick>> = defs.into_iter().map(|t| {
             let on = menu_has_tag(first.as_ref(), &t.id, from_list);
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
             Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
@@ -2087,7 +2092,14 @@ impl Shell {
 
     /// Whose thumbnails these are (a result for another login is not shown).
     fn login_key(&self) -> String {
-        match &self.session { Session::Live { user, .. } => user.clone(), Session::Demo { account } => format!("demo:{account}"), _ => String::new() }
+        match &self.session { Session::Live { client, .. } => client.login_key().to_owned(), Session::Demo { account } => format!("demo:{account}"), _ => String::new() }
+    }
+
+    pub(super) fn is_current_login(&self, key: &str) -> bool {
+        match &self.session {
+            Session::Live { client, .. } => client.login_key() == key,
+            _ => self.compose_login().0 == key,
+        }
     }
 
     // ---------------- screenshots ----------------

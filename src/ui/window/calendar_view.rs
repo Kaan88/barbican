@@ -448,9 +448,9 @@ impl Shell {
     }
 
     pub(super) fn apply_calendar_push(&mut self, cx: &mut Cx<'_, Msg>, c: &jmap::Client, ds: &[crate::livesync::Applied]) {
-        let colors = settings::snapshot().get("sharedCalendarColors").cloned().unwrap_or(Value::Null);
+        let colors = settings::snapshot().get(calendar::SHARED_COLORS).cloned().unwrap_or(Value::Null);
         calendar::apply_deltas(&mut self.cal.cals, &mut self.cal.events, &calendar::calendar_accounts(c),
-            &c.account_for(calendar::CAL), &c.username, &colors, ds);
+            &c.account_for(calendar::CAL), c.login_key(), &colors, ds);
         self.cal_sync();
         if ds.iter().any(|(_, _, _, delta)| !delta.fetched.is_empty() || !delta.destroyed.is_empty()) { self.fetch_reminders(cx, true); }
     }
@@ -1917,7 +1917,7 @@ mod tests {
         let client = Arc::new(jmap::Client::fake("https://mail.example.test", "primary", &[calendar::CAL],
             |_| panic!("preview grant check should be local")));
         client.set_live_session(granted.clone());
-        shell.session = Session::Live { client: client.clone(), user: "alice@example.test".into() };
+        shell.session = Session::Live { client: client.clone() };
         let other = crate::livesync::ActivityPush { calendar: unrelated, ..Default::default() };
         shell.calendar_activity_push(&client, Some(&other));
         assert!(shell.cal_event("shared~event").is_some());

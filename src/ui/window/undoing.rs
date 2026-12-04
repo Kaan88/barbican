@@ -131,8 +131,8 @@ impl Shell {
         self.hide_undo_mail_toast(seq);
         self.rx.last = format!("undo {} {}", u.action, u.ids().join(","));
         if u.rows.iter().any(|(_, m)| m.get("__restoreDestination").is_some()) {
-            if let Session::Live { client, user } = &self.session {
-                self.undo_conversation_move(cx, &u, client.clone(), user.clone());
+            if let Session::Live { client } = &self.session {
+                self.undo_conversation_move(cx, &u, client.clone(), client.login_key().to_owned());
                 return;
             }
         }
@@ -219,8 +219,8 @@ impl Shell {
             self.clear_phishing_mark(cx, &u.ids());
             return true;
         }
-        let Session::Live { client, user } = &self.session else { return true };
-        let (session, user) = (client.clone(), user.clone());
+        let Session::Live { client } = &self.session else { return true };
+        let (session, user) = (client.clone(), client.login_key().to_owned());
         let loaded: Vec<String> = mail::mailboxes().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
         let inbox = mail::role_folder("inbox");
         let mut all = true;

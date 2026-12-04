@@ -2709,3 +2709,90 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Ctrl+S closes model suggestions and saves the text in the field. F4 and Alt+Down open the focused combo. In calendar import review, an outside click dismisses the destination menu before the scrollbar can act.
 - Merged origin/main at 48cc71f. Windows passed 2,312 unit tests and both integration tests, with 45 ignored. The release built with zero warnings. All 40 probes passed across eight light and dark background screens. Composites are under ../review/img/v34-pin5/round2/.
 - Merged the v34-datasafe update at fce71ba. Merged-build review images are under ../review/img/v34-pin5/round2/datasafe-merge/.
+
+## v34-accounts
+
+- Manage accounts lists the same local logins as the switcher. The current login has Sign out and each other login has Remove. Malformed entries show Needs attention and Sign in again. A malformed startup sign-in opens the local accounts page without attempting a connection.
+- The old password form accepted a bare username with an explicit server and the remember step stored the typed username. The browser sign-in could also retain a nonempty bare login hint. Both paths now validate the email and server before saving. When browser sign-in starts without a hint, the returned account must supply a complete address.
+- Removal matches the saved username and server including missing fields, deletes its copy of the startup credential when present, and clears attributable local data. If the credential-list write fails, the other sign-ins stay available and removal can be retried. The demo loads synthetic saved-login JSON through an in-memory secrets backend.
+- Windows verification passed 2,292 unit tests and two integration tests, with 42 ignored. The release emitted zero warnings. All 16 light and dark mockshot probes passed. Background demo runs verified startup recovery, the sign-in form, and removal of the broken login's settings and caches while preserving the other four logins. Before and after captures are in `../review/img/v34-accounts/`. The pinned toolkit supplies the controls.
+
+### Round 2
+
+- Merged origin/main at ed5e78f into v34-accounts. The assistant controls keep main's metadata-only key check, and the automation demo uses its in-memory credentials for that check.
+- An explicit server accepts a Stalwart principal such as mail. A full email address still enables discovery when Server is blank. Password and browser sign-in only produce a saved entry after authentication and a usable JMAP session succeed. The accepted form applies the credential update, including a cleared-password repair.
+- Menu sign-out, Settings sign-out and Manage accounts Remove share the draft save-and-wait check. Unsaved recovery copies remain available. Account removal reads both credential records under the refresh lock, preserves the account list when its rewrite fails, and reports an inventory error when either record cannot be verified. Shared cleanup and deferred startup cleanup require a verified empty inventory.
+- Verification passed 2,300 unit tests and two integration tests, with 43 ignored, and the release built with zero warnings. All 30 probes passed on eight background light and dark captures. The demo also checked the recovery file through all three blocked actions and verified that unreadable-inventory removal preserved the other account's chat, reminder history and shared files. Review images are in `../review/img/v34-accounts/round2/`.
+
+### Round 3
+
+- Saved credentials use a random login UUID and one keystore entry per login. The atomically published index contains descriptors, generation, and the startup login. Staging and deletion records let startup finish interrupted mutations. A checked read imports the current and legacy lists, verifies each new secret, then publishes the index. The legacy credentials stay as backups.
+- Browser authentication uses the JMAP username and reports a change from the hint. Only the current attempt can install the client or persist its credentials. The switcher and background clients route by UUID. Account-level folder, retention and identity preferences use the server and JMAP account ID, so another alias retains its shared settings.
+- Recovery drafts, reminder ownership, local assistant notes and chat paths use login UUIDs. Legacy keys with a unique owner are migrated. Ambiguous username-only drafts and notes remain on disk without being attached to a different login. Sign-out blocks new composers during removal and keeps unsaved recovery drafts. Manage accounts reloads credential status after repair.
+- Merged origin/main at 1f16055. The full suite passed 2,309 unit tests and two integration tests, with 43 ignored. The release built with zero warnings. All 18 probes passed on four light and dark captures. Background demo automation verified UUID migration, read-only listing, draft blocking during removal, and removal of only the selected login in both themes. Captures are in ../review/img/v34-accounts/round3/. Authentication tests used fixtures.
+
+### Round 4
+
+- The keystore stores the bound descriptor beside each credential. A checked generation marker and a per-change journal rebuild the index and preserve tombstones. The journal rolls back incomplete credential changes and resumes removal cleanup. Legacy startup and list credentials that disagree appear as separate choices. Existing unbound Round 3 credentials require a fresh sign-in to establish their identity. Their UUIDs and local data are retained.
+- Authenticated JMAP principals are identified by origin and authentication method. Mailbox grants update the descriptor without changing the UUID. Unremembered and two-factor sign-ins keep the UUID without retaining a credential. OAuth holds a rotated token in memory while a failed save is retried. Background reminders route by login UUID, and retention role changes revoke consent under the account scope used to read it.
+- Legacy data migrates from uniquely attributable username variants. Drafts with no provable server stay in the older drafts list with source details, a read-only preview and an explicit destination choice. Recovery removes server-local IDs when assigning one of these drafts to a login.
+- Merged origin/main through 3b9f75a. The full suite passed 2,362 unit tests and two integration tests, with 46 ignored. The release built with zero warnings, and all 18 light and dark probes passed. Background automation confirmed the read-only preview, source server, destination choice and unchanged login index. Review images are in ../review/img/v34-accounts/round4/. Authentication and keystore fault injection used fixtures.
+
+### Round 5
+
+- A login UUID follows the normalized JMAP session URL, including its path, the session's principal ID or reported username, and its authentication method. Fresh sign-in only reuses verified logins. Removing a row compares it against the checked inventory and reports a changed row before deleting anything. Remember off keeps a different login's startup selection.
+- Validate legacy files before preparing a migration. The keystore commit settles the file changes together. Ambiguous data is kept in Legacy, unassigned, including case and accent collisions. Orphaned drafts and older UUID-shaped usernames are offered for explicit recovery. Offline settings edits are mapped for all attributable owners, including inactive accounts.
+- Credential targets are scoped to the profile directory. Existing main credentials keep their Basic authentication name or bind an OAuth hint to the reported principal. OAuth writes a rotated token before discovery continues. Credential blobs near the Windows limit keep the binding separately, and oversized entries remain available for repair. The bounded journal rebuilds the index and replays incomplete removal until profile cleanup completes.
+- Fetched origin/main at 3b9f75a, already included in this branch. The full suite passed 2,373 unit tests and two integration tests, with 46 ignored. The release built with zero warnings. All 25 probes passed across seven background captures. The fixture worker was terminated during JMAP discovery after persisting its rotated token. Background checks confirmed the read-only legacy archive and recovery of a draft from a removed login in both themes. Captures are in ../review/img/v34-accounts/round5/.
+
+
+### Round 6
+
+- The owner chose a fresh start. The account store only opens its v6 journal and index. The previous credential list stays in the keystore. Before UI startup, the backup journal moves the old account files into a dated legacy-backup directory and rolls back a partial move. The sign-in page gives the backup path once. Known device-wide preferences carry forward from the mixed preferences file.
+- Calendar subscriptions, reminder history, assistant notes, draft recovery, recent searches, Files preferences and composer style use LoginId. JMAP caches, sender avatars, folder appearance, default senders, settings-sync records and retention use LoginId with the JMAP account ID. Submission and split journal names add the operation or event ID. Bulwark's default-sender key is translated at the wire boundary. Assistant conversations stay in memory and reset on account change.
+- The removal journal gates local cleanup on checked credential erasure. Interrupted last-account settings cleanup and unpublished large credential blobs are retried through the profile's keystore journal. Recovery only offers drafts for the verified current login.
+
+### Round 7
+
+- Recovery writes use the view's LoginId. Manage accounts shows drafts belonging to removed logins and can restore their content to a selected verified login. It warns before removing a login with local draft recovery. Restores drop server-specific references.
+- Notice histories have one checked file per login. Search and Files actions capture the issuing view's login, and the UI activates their account services once the view changes. Composer style is cleared at account transitions. Shared calendar color sync transfers only the current login's colors, and mutes include LoginId and the JMAP account and mailbox IDs.
+- Last-account cleanup uses the committed vault inventory. Removal attempts one bounded settings flush first and preserves pending edits under the removed LoginId. Fresh start excludes per-account preferences and archives known account scope temporary files.
+
+### Round 8
+
+- Account menu, notification, and sign-in transitions check drafts before leaving the current view. An open composer writes its current content to recovery synchronously and stays open. Until the new account's folders are ready only Cancel remains available, and the accepted UI callback installs the credential and account services.
+- Sign-out attempts to send pending settings, then asks before discarding changes that failed to sync. Removed logins' pending edits are discarded on confirmation. Folder mutes are device-local. Last-account cleanup clears account-scoped synced data even when sync is off, and corrupt notice history never blocks other cleanup.
+- Basic and OAuth logins to the same principal may continue to share calendar colors through the same mailbox. The owner accepted this behavior.
+- Restored drafts retain their full local record, including formatting, classification, priority, receipt, sender identity, and attachment metadata. Old server object and blob IDs are kept for reference. Composer style learning only reads caches belonging to the current login.
+
+### Round 9
+
+- Require a successful, well-formed `Mailbox/get` before binding a login. A failed switch keeps the current view, reader, folder tree, and workers. A successful switch clears the mailbox and conversation models, tag counts, reader and search caches, shared folders, and view-owned jobs. Folder choices and confirmations carry the login that created them.
+- The outgoing login's reads can finish while a switch is pending, including Contacts and both identity loaders. A committed switch resets view-owned workers before starting the new login's jobs. Mailto and calendar-file/feed IPC and desktop notifications wait until the transition has resolved.
+- Edits made while settings sync is blocked are counted for that login at sign-out. Private tags are stored by LoginId, and the wire still carries an array for the one login being synced. Folder mutes stay device-local. A recovered draft keeps its From subaddress and retains unavailable attachment records locally until the replacements are saved or the draft is discarded.
+
+#### LoginId sweep
+
+- `ui/window/assistant_panel.rs` — row identity, connected sources, active login and client validation, notes, tag reads and writes. `assistant_panel/view.rs` — draft navigation and revalidation after loading the original message. `ui/window/composing.rs` — apply an Assistant draft only to its prepared login and account.
+- `assistant/tools/extras.rs` — current filters and vacation use the pinned login. `assistant/tools/jmap.rs` — raw JMAP, capabilities, and blob reads select by LoginId. `assistant/tools/mail.rs` — login registry, search, folder list, per-login tag definitions, and Copy destination. `assistant/tools/folders.rs` — root folder creation uses the selected LoginId.
+- `ui/window.rs` and `dock.rs` — remove the ambiguous session username field, route read-restore writes by LoginId, and bind demo rows and draft recovery by fixture LoginId. `overlays.rs` and `palette.rs` — account commands carry LoginId with a separate label. `system.rs`, `copy_account.rs` and `reminders.rs` — notification, reminder, and Copy fixtures use LoginId; remove the old reminder-owner helper. `list_head.rs`, `folder_menu.rs` and `shared_mail_view.rs` — shared mailbox checks and refresh. `contacts_view.rs` — contact activity message IDs. `reader_actions.rs`, `reading.rs` and `undoing.rs` — row routing, reader identity client, mutations and Undo.
+- `contacts.rs` — photo-cache key. `unified.rs` — active pool registration and client-to-login lookup. `writeq.rs` — serialized write lane. `app.rs` and `restore.rs` — retry the exact saved UUID. `security.rs` and `trustbook.rs` — remove the username/server credential and sole-login fallbacks. `oauth.rs` — remove the unused credential inventory reader behind the fallback.
+- `tags.rs`, `mail.rs`, `settings_sync.rs`, `signout.rs`, `ui/reader_pane.rs`, `settings.rs` and the reader and Assistant callers above — tag storage, counts, rendering, backup and import, sync and cleanup use the issuing login. Mail addresses remain in sender and recipient matching, and the Bulwark account key remains at the settings-sync wire boundary. Unified grouping compares full normalized session paths and JMAP account IDs when deduplicating a shared mailbox reached by several logins.
+
+#### Async callback sweep
+
+- `window.rs` — sender identities, quota, mail list paging and reload, reader hydration, push and PIM catch-up. `contacts_view.rs` — books, cards, activity, photo, and edit jobs. `composing.rs` and `dock.rs` — composer identity, attachment, load, save and send jobs.
+- `calendar_view.rs` — calendar loads, imports, and feeds. `files_view.rs` and `files_preview.rs` — lists, transfers, uploads, attachment jobs, previews and thumbnails. `admin_view.rs`, `settings_view.rs` and `shared_mail_view.rs` — page loads, settings jobs, and shared mailbox refresh.
+- `copy_account.rs`, `folder_menu.rs`, `list_head.rs`, `mail_transfer.rs`, `overlays.rs`, `preload.rs`, `reader_actions.rs`, `reading.rs`, `searching.rs`, `system.rs`, `thread_web.rs` and `undoing.rs` — callbacks keep the view or request that launched them. Once a new login commits, the discarded view's busy flags and request owners have already been cleared.
+
+### Round 10
+
+- Confirmed saves remove the local recovery record. Missing attachment names and sizes are kept in the server draft's private header and are read when reopening it. Old saved recovery records are excluded from recovery. Deleting a saved draft in webmail removes the copy and its attachment metadata together.
+- Startup retries unreadable keystore entries using the existing backoff and the exact saved UUID. Exhaustion opens the sign-in form with Try again. A confirmed missing UUID ends the attempt with an error.
+- Attachment transfer checks the two LoginIds. A notice pull finished by a previous client reschedules its queued refresh when the current client owns the same state key. Tray launches share the external-command queue and open on the account that remains after success or failure.
+
+### Round 11
+
+- A confirmed save whose recovery record cannot be deleted records the server draft ID alongside the local recovery file. The mark identifies the saved revision, so recovery skips it immediately, and startup retries deleting them without touching unsaved records.
+- Tray Open and Quit apply immediately, including when a hidden sign-in form has a mailto waiting. New Message and Check Mail still wait for the account transition.
+- Draft saves compute missing attachment metadata from the files present in that revision. The warning clears only after the server confirms a save with the replacement, and removing it before saving keeps the original warning.

@@ -285,7 +285,7 @@ mod row_source_tests {
         let seen_c = route(&session, "alice@example.test", &row, no_other).expect("the shared account");
         let act_c = route(&session, "alice@example.test", &row, no_other).expect("the shared account");
         assert_eq!(crate::writeq::key(&seen_c), crate::writeq::key(&act_c));
-        assert_eq!(crate::writeq::key(&act_c), "https://mail.example.test|G");
+        assert_eq!(crate::writeq::key(&act_c), crate::login_store::account_scope(session.login_key(), "G"));
         let q = crate::writeq::Queues::default();
         let (tx, rx) = std::sync::mpsc::channel();
         let t1 = tx.clone();
@@ -659,8 +659,8 @@ impl Shell {
     /// another login: that login's), addressed to the shared account the row came from. None: no
     /// live session, or that login is not connected here (what needs it is not offered).
     pub(super) fn row_client(&self, id: &str) -> Option<Arc<jmap::Client>> {
-        let Session::Live { client, user } = &self.session else { return None };
-        route(client, user, id, pool_login)
+        let Session::Live { client } = &self.session else { return None };
+        route(client, client.login_key(), id, pool_login)
     }
 
     /// The open message's own client ([`Self::row_client`] of the row it was opened from).
@@ -673,17 +673,17 @@ impl Shell {
     /// that account's (`writeq::key`). Err: why nothing can be written (that login is not
     /// connected here, or the rows are of several accounts).
     pub(super) fn write_client(&self, ids: &[String]) -> Result<Arc<jmap::Client>, String> {
-        let Session::Live { client, user } = &self.session else { return Err("Not signed in.".into()) };
-        owner_of(client, user, ids, pool_login)
+        let Session::Live { client } = &self.session else { return Err("Not signed in.".into()) };
+        owner_of(client, client.login_key(), ids, pool_login)
     }
 
     /// The open message's own login, not scoped to a shared account: what sends for it (a read
     /// receipt, an unsubscribe mail) from that login's identities and Sent folder. None: no live
     /// session, or that login is not connected here.
     pub(super) fn reader_login_client(&self) -> Option<Arc<jmap::Client>> {
-        let Session::Live { client, user } = &self.session else { return None };
+        let Session::Live { client } = &self.session else { return None };
         let id = self.reader.guard.current()?;
-        match row_source(id, user).0 {
+        match row_source(id, client.login_key()).0 {
             Some(o) => crate::unified::cached(&o).filter(|c| !c.is_rejected()),
             None => Some(client.clone()),
         }
@@ -1143,7 +1143,8 @@ impl Shell {
             ];
             if subject.domain.is_some() { items.push(Item::new(Pick::Do(Cmd::RuleFolders("domain")), "Always move from sender’s domain…").icon(icons::MOVE_TO)); }
             if subject.list_id.is_some() { items.push(Item::new(Pick::Do(Cmd::RuleFolders("list")), "Always move this mailing list…").icon(icons::MOVE_TO)); }
-            items.extend(crate::tags::defs().into_iter().map(|t| {
+            let login = mail::owner(id).unwrap_or_else(mail::view_login);
+            items.extend(crate::tags::defs_for(&login).into_iter().map(|t| {
                 let label = menu::escape_access(&format!("Always tag with {}", t.label));
                 Item::new(apply(Preset::Tag { id: t.id, name: t.label }), label).icon(icons::TAG)
             }));

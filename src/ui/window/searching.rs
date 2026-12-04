@@ -348,7 +348,7 @@ impl Shell {
         if self.sx.rows_for.as_deref() == Some(text.as_str()) { return; }
         let mut cands = crate::contacts::people();
         cands.extend(mail::senders());
-        self.sx.rows = search_ui::suggestions(&text, &cands);
+        self.sx.rows = search_ui::suggestions(&self.rec_account(), &text, &cands);
         self.sx.rows_for = Some(text);
     }
 
@@ -527,7 +527,7 @@ impl Shell {
             }
             PopItem::Remove(i) => {
                 if let Some(Suggestion::Recent(q)) = self.sx.rows.get(i).cloned() {
-                    if !self.demo { search_history::remove(&q); }
+                    if !self.demo { search_history::remove(&self.rec_account(), &q); }
                     self.sx.rows.remove(i);
                     self.sx.stale();
                 }
