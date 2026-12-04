@@ -207,7 +207,7 @@ class App:
     every moment the foreground window belongs to the app, with the command being run then.
     """
 
-    def __init__(self, exe, out, port, profile, demo="1", login_fixture=None, first_start_fixture=False, removed_draft_fixture=False):
+    def __init__(self, exe, out, port, profile, demo="1", login_fixture=None, first_start_fixture=False, removed_draft_fixture=False, private_desktop=False):
         self.exe, self.out, self.port = exe, out, port
         self.cmd = "(start)"
         self.foreground = []  # (seconds since start, command running)
@@ -244,7 +244,12 @@ class App:
         si.wShowWindow = 4  # SW_SHOWNOACTIVATE
         self.log = open(out / "runtime" / "app.log", "ab")
         self.t0 = time.time()
-        self.p = subprocess.Popen([str(exe)], env=env, startupinfo=si, stdout=self.log, stderr=self.log)
+        self.private_desktop = private_desktop
+        if private_desktop:
+            from private_desktop import PrivateProcess
+            self.p = PrivateProcess(exe, env, self.log)
+        else:
+            self.p = subprocess.Popen([str(exe)], env=env, startupinfo=si, stdout=self.log, stderr=self.log)
         tie_to_job(self.p)
         self.stop = False
         threading.Thread(target=self._watch, daemon=True).start()
@@ -268,6 +273,9 @@ class App:
             self.close()
             raise SystemExit(f"mockshot: the app did not open port {port} (see {out / 'runtime' / 'app.log'})")
         self.f = self.sock.makefile("rw", encoding="utf-8", newline="\n")
+        if private_desktop and not self.p.desktop_verified():
+            self.close()
+            raise SystemExit("mockshot: mdmail did not start on the private desktop")
 
     def _watch(self):
         u = ctypes.windll.user32
@@ -301,16 +309,18 @@ class App:
             self.p.kill()
         self.stop = True
         self.log.close()
+        if self.private_desktop:
+            self.p.close()
 
 
-def capture_app(screen, cfg, exe, out, port, verbose):
+def capture_app(screen, cfg, exe, out, port, verbose, private_desktop=False):
     """Returns (notes, came to the front, failed): any failed note fails the screen."""
     shot = out / f"{screen}-app.png"
     shot.unlink(missing_ok=True)  # never check a stale capture
     # the mail screens run on the mockup data set (the mockups' own senders, folders and tags), the
     # rest on the old demo; a probe file may say `demo = "1"` or `demo = "mockups"`
     demo = cfg.get("demo") or ("mockups" if str(cfg.get("mock", screen)).startswith("mail-") else "1")
-    app = App(exe, out, port, "mockshot", demo, cfg.get("login_fixture"), cfg.get("first_start_fixture", False), cfg.get("removed_draft_fixture", False))
+    app = App(exe, out, port, "mockshot", demo, cfg.get("login_fixture"), cfg.get("first_start_fixture", False), cfg.get("removed_draft_fixture", False), private_desktop)
     notes, failed = [], False
     try:
         app.send("sleep 1.5")
@@ -572,6 +582,7 @@ def main():
     ap.add_argument("--exe", default=os.environ.get("MOCKSHOT_EXE") or str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "release" / "mdmail.exe"))
     ap.add_argument("--out", default=str(REPO / "target" / "mockshot"))
     ap.add_argument("--port", type=int, default=8893)
+    ap.add_argument("--private-desktop", action="store_true", help="launch mdmail on an unswitched private Windows desktop")
     ap.add_argument("--check-only", action="store_true", help="no rendering or capture: check the PNGs in --out")
     ap.add_argument("--no-app", action="store_true", help="render the mocks and check the probes on them only")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -607,7 +618,7 @@ def main():
                 print(f"  port {a.port} is taken; using {port}")
             print(f"capturing {n} ...")
             try:
-                notes, fg, failed = capture_app(n, c, exe, out, port, a.verbose)
+                notes, fg, failed = capture_app(n, c, exe, out, port, a.verbose, a.private_desktop)
             except SystemExit as e:
                 notes, fg, failed = [f"FAIL capture: {e}"], False, True
             front |= fg
@@ -631,7 +642,8 @@ def main():
         failed |= bad > 0 or ok < len(rows)
         summary.append((n, ok, len(rows), bad, failed))
     head = ["# mockshot", "", f"app: {exe}" + ("" if not (a.check_only or a.no_app) else " (not run)"),
-            f"mdmail came to the front: {'YES' if front else 'no'}", "",
+            f"mdmail came to the front: {'YES' if front else 'no'}",
+            f"private desktop required: {'yes' if a.private_desktop else 'no'}", "",
             "| screen | app pass | probes | bad probes (fail on mock) | screen |", "|---|---|---|---|---|"]
     head += [f"| {n} | {ok} | {t} | {b} | {'FAIL' if f else 'pass'} |" for n, ok, t, b, f in summary]
     text = "\n".join(head) + "\n\n" + "\n".join(report)

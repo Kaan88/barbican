@@ -236,6 +236,9 @@ pub struct Composer {
     pub quiet: Vec<String>,
     /// Importance (G-077): 1 high, -1 low, 0 normal.
     pub priority: i8,
+    pub recovered_read_receipt: bool,
+    pub recovered_html: bool,
+    pub recovered_keywords: Vec<String>,
     pub classification: Option<crate::classification::Label>,
     pub mention: Option<MentionList>,
     /// The greeting or sign-off suggested after the caret (`smart_compose`), drawn faint; Tab
@@ -387,6 +390,9 @@ impl Composer {
             inline: None,
             quiet: Vec::new(),
             priority: 0,
+            recovered_read_receipt: false,
+            recovered_html: false,
+            recovered_keywords: Vec::new(),
             classification: None,
             mention: None,
             ghost: None,
@@ -746,7 +752,7 @@ impl Composer {
     /// as it was, as a blockquote) unless "Plain text only" is on.
     pub fn form(&self) -> Fields {
         let inline_images = self.visible_images().next().is_some();
-        let plain = if crate::settings::bool_pref("plainTextMode", false) {
+        let plain = if self.recovered_html { false } else if crate::settings::bool_pref("plainTextMode", false) {
             !compose::reopened() || !(inline_images
                 || compose::quote_has_inline_images(self.quote.as_ref().map(|q| q.origin.html.as_str())))
         } else {
@@ -764,6 +770,9 @@ impl Composer {
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
             priority: self.priority,
+            read_receipt: self.recovered_read_receipt,
+            tag_ids: self.recovered_keywords.iter().filter_map(|tag| tag.strip_prefix("$label:").map(str::to_owned)).collect(),
+            tag_on: vec![true; self.recovered_keywords.iter().filter(|tag| tag.starts_with("$label:")).count()],
             classification: self.classification,
             missing_attachments: self.missing.clone(),
             ..Fields::default()

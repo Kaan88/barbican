@@ -22,6 +22,7 @@ pub struct Entry {
     pub id: String,
     /// The login it belongs to (only that account is offered it).
     pub account: String,
+    pub reassigned: bool,
     /// "Reply", "New message", ... and the message it answers (empty for a new one).
     pub title: String,
     pub of: String,
@@ -63,7 +64,7 @@ impl Entry {
     /// The entry for a draft that would go out as `o`.
     pub fn from_outgoing(id: &str, account: &str, title: &str, of: &str, from_index: usize, o: &Outgoing) -> Entry {
         Entry {
-            id: id.into(), account: account.into(), title: title.into(), of: of.into(),
+            id: id.into(), account: account.into(), reassigned: false, title: title.into(), of: of.into(),
             from: o.from.clone(), from_index, from_id: o.identity_id.clone().unwrap_or_default(), from_override: o.from_override.clone(),
             sub_address: o.sub_address.clone(), read_receipt: o.read_receipt, keywords: o.keywords.clone(),
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
@@ -81,6 +82,7 @@ impl Entry {
     }
 
     pub fn attachments(&self) -> Vec<Attachment> {
+        if self.reassigned { return Vec::new(); }
         self.attachments.iter().map(|(b, n, m, s)| Attachment { blob_id: b.clone(), name: n.clone(), mime: m.clone(), size: *s }).collect()
     }
 
@@ -92,6 +94,15 @@ impl Entry {
             if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
             doc
         };
+        if self.reassigned {
+            let doc = self.html.as_deref().map_or_else(plain, |source| {
+                let mut doc = Doc { blocks: html::import_with_quotes(&html::clean_draft_html(source)) };
+                doc.blocks.retain(|block| !matches!(block.kind, Kind::Image(_)));
+                if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
+                doc
+            });
+            return (doc, Vec::new(), true);
+        }
         let fallback = || (plain(), Vec::new(), false);
         let Some(parts) = self.inline.as_ref() else { return fallback() };
         if self.attachments.iter().any(|(blob, _, mime, _)| blob.is_empty() || mime.is_empty()) { return fallback(); }
@@ -139,25 +150,33 @@ impl Entry {
         let inline = crate::jmap::unique_inline(images.chain(quoted));
         Outgoing {
             operation_scope: Some(self.id.clone()),
-            mail_account: self.draft_account.clone(),
+            mail_account: (!self.reassigned).then(|| self.draft_account.clone()).flatten(),
             html: self.html.as_ref().filter(|_| complete).map(|_| crate::rte::html::export(&doc)),
             inline,
             from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
             subject: self.subject.clone(), text: crate::rte::strip_image_markers(&self.text).into_owned(), attachments: self.attachments(),
-            in_reply_to: self.in_reply_to.clone(), references: self.references.clone(), answering: self.answering.clone(),
-            forwarding: self.forwarding, replaces_draft: self.draft_id.clone().filter(|_| complete), priority: self.priority, classification: self.classification,
+            in_reply_to: self.in_reply_to.clone(), references: self.references.clone(), answering: (!self.reassigned).then(|| self.answering.clone()).flatten(),
+            forwarding: self.forwarding, replaces_draft: self.draft_id.clone().filter(|_| complete && !self.reassigned), priority: self.priority, classification: self.classification,
             from_override: self.from_override.clone(), sub_address: self.sub_address.clone(),
             read_receipt: self.read_receipt, keywords: self.keywords.clone(),
-            identity_id: (!self.from_id.is_empty()).then(|| self.from_id.clone()),
-            missing_attachments: self.missing.clone(),
+            identity_id: (!self.reassigned && !self.from_id.is_empty()).then(|| self.from_id.clone()),
+            missing_attachments: self.missing_for_restore(),
             draft_signature: crate::rte::html::signature_lines(&doc),
             ..Default::default()
         }
     }
 
+    pub fn missing_for_restore(&self) -> Option<String> {
+        if self.reassigned && (!self.attachments.is_empty() || self.inline.as_ref().is_some_and(|parts| !parts.is_empty())) {
+            let names = self.attachments.iter().map(|(_, name, ..)| name.as_str()).collect::<Vec<_>>().join(", ");
+            Some(if names.is_empty() { "Add inline images again before sending this recovered draft.".into() }
+                else { format!("Add attachments again before sending this recovered draft: {names}.") })
+        } else { self.missing.clone() }
+    }
+
     fn to_json(&self) -> Value {
         json!({
-            "id": self.id, "account": self.account,
+            "id": self.id, "account": self.account, "reassigned": self.reassigned,
             "title": self.title, "of": self.of,
             "from": self.from, "fromIndex": self.from_index, "fromId": self.from_id,
             "fromOverride": self.from_override.as_ref().map(|(n, e)| json!([n, e])),
@@ -177,7 +196,7 @@ impl Entry {
         let id = v["id"].as_str()?.to_string();
         let attachments = serde_json::from_value(v["attachments"].clone()).ok();
         Some(Entry {
-            id, account: s("account"),
+            id, account: s("account"), reassigned: v["reassigned"] == true,
             title: s("title"), of: s("of"), from: s("from"),
             from_index: v["fromIndex"].as_u64().unwrap_or(0) as usize,
             from_id: s("fromId"),
@@ -316,16 +335,9 @@ fn restore_at(path: &Path, id: &str, login: &str, inventory: &[crate::oauth::Log
     let mut drafts = read_checked(path)?;
     let Some(draft) = drafts.iter_mut().find(|draft| draft.id == id
         && !inventory.iter().any(|row| row.key == draft.account)) else { return Ok(false); };
-    // A different server cannot resolve the old message, identity, or attachment IDs.
-    let missing = !draft.attachments.is_empty() || draft.inline.as_ref().is_some_and(|parts| !parts.is_empty());
-    *draft = Entry {
-        id: draft.id.clone(), account: target.key.clone(), at: draft.at, title: "New message".into(),
-        to: draft.to.clone(), cc: draft.cc.clone(), bcc: draft.bcc.clone(), subject: draft.subject.clone(),
-        text: crate::rte::strip_image_markers(&draft.text).into_owned(),
-        missing: missing.then(|| "Add attachments again before sending this recovered draft.".into())
-            .or_else(|| draft.missing.clone()),
-        ..Default::default()
-    };
+    // Preserve the record. Server-specific references are omitted only when preparing the message for a different login.
+    draft.account.clone_from(&target.key);
+    draft.reassigned = true;
     write_at(path, &drafts)?;
     Ok(true)
 }
@@ -367,7 +379,12 @@ mod tests {
         let good = account(&crate::login_store::new_id(), "https://mx.example.test/other");
         let broken = account(&crate::login_store::new_id(), "");
         let inventory = vec![good.clone(), broken.clone()];
-        put_at(&path, sample("previous", &removed)).unwrap();
+        let mut original = sample("previous", &removed);
+        original.classification = crate::classification::Label::from_name("Confidential");
+        assert!(original.classification.is_some());
+        original.html = Some("<p><strong>Confidential update</strong></p>".into());
+        original.read_receipt = true;
+        put_at(&path, original.clone()).unwrap();
         put_at(&path, sample("incorrect-username-key", "mail")).unwrap();
         put_at(&path, sample("current", &good.key)).unwrap();
         assert_eq!(removed_at(&path, &inventory).unwrap().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
@@ -377,10 +394,18 @@ mod tests {
         assert!(!restore_at(&path, "current", &good.key, &inventory).unwrap());
         assert!(restore_at(&path, "previous", &good.key, &inventory).unwrap());
         let restored = read_checked(&path).unwrap().into_iter().find(|draft| draft.id == "previous").unwrap();
-        assert_eq!(restored.account, good.key);
-        assert_eq!(restored.subject, "Re: Lunch");
-        assert!(restored.draft_id.is_none() && restored.answering.is_none() && restored.attachments.is_empty());
-        assert!(restored.missing.unwrap().contains("attachments"));
+        let mut expected = original;
+        expected.account = good.key.clone();
+        expected.reassigned = true;
+        assert_eq!(restored, expected);
+        let outgoing = restored.to_outgoing();
+        assert!(outgoing.html.unwrap().contains("<strong>Confidential update</strong>"));
+        assert_eq!(outgoing.classification, expected.classification);
+        assert_eq!(outgoing.priority, 1);
+        assert!(outgoing.read_receipt);
+        assert!(outgoing.replaces_draft.is_none() && outgoing.answering.is_none() && outgoing.identity_id.is_none());
+        assert!(outgoing.attachments.is_empty());
+        assert!(outgoing.missing_attachments.unwrap().contains("a.pdf"));
         assert_eq!(removed_at(&path, &inventory).unwrap().len(), 1);
         assert_eq!(removal_warning(2).lines().collect::<Vec<_>>(), ["2 unsent drafts are saved only on this computer.", "They'll stay in Recover drafts."]);
     }

@@ -412,8 +412,13 @@ impl Shell {
     pub(super) fn prepare_account_change(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if self.switching || self.signing_out {
             self.status = "Still changing accounts. Wait for it to finish.".into();
-        } else if self.composer.is_some() {
-            self.status = "Send or close the message you are writing first.".into();
+        } else if let Some(composer) = self.composer.as_mut() {
+            composer.sync_body();
+            let fields = composer.saved_form();
+            self.recovery_tick(compose::content_key(&fields), &fields);
+            self.status = if self.composer.as_ref().is_some_and(|composer| composer.recovery_failed) {
+                crate::recovery::WRITE_FAILED.into()
+            } else { "Send or close the message you are writing first.".into() };
         } else {
             return !self.switch_blocked(cx);
         }
@@ -570,26 +575,30 @@ impl Shell {
         let mut kept_original = false;
         for e in entries {
             let (doc, quoted_inline, complete) = e.document();
-            kept_original |= !complete && e.draft_id.is_some();
+            kept_original |= (!complete || e.reassigned) && e.draft_id.is_some();
+            let out = e.to_outgoing();
             compose::set_recovered(compose::Recovered {
-                in_reply_to: e.in_reply_to.clone(), references: e.references.clone(), answering: e.answering.clone(),
+                in_reply_to: e.in_reply_to.clone(), references: e.references.clone(), answering: out.answering.clone(),
                 forwarding: e.forwarding, attachments: e.attachments(),
-                draft_id: e.draft_id.clone().filter(|_| complete), draft_account: e.draft_account.clone(), quoted_inline,
+                draft_id: out.replaces_draft.clone(), draft_account: out.mail_account.clone(), quoted_inline,
             });
             crate::rte::set_doc(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
             let mut comp = Composer::new(&e.title, &e.of, &o);
             comp.recovery = e.id.clone();
             comp.priority = e.priority;
+            comp.recovered_read_receipt = e.read_receipt;
+            comp.recovered_html = e.html.is_some();
+            comp.recovered_keywords.clone_from(&e.keywords);
             comp.classification = e.classification;
             comp.from_index = e.from_index;
             comp.from_override = e.from_override.clone();
             // the identity is found again by its address when the list is read (not its place)
             comp.from_chosen = !e.from.is_empty();
             comp.from_addr = e.from.clone();
-            comp.from_id = e.from_id.clone();
+            comp.from_id = out.identity_id.clone().unwrap_or_default();
             // the answered message's attachments were not copied: Send still asks
-            comp.missing = e.missing.clone();
+            comp.missing = e.missing_for_restore();
             // a list read earlier this session (a composer opened before): its place in it now
             if !compose::from_list().is_empty() { super::composing::keep_chosen_from(&mut comp, 0); }
             // a generation no composer has (only uploads look slots up by it)
@@ -599,7 +608,6 @@ impl Shell {
             let key = compose::content_key(&comp.saved_form());
             self.dock.seq += 1;
             let id = self.dock.seq;
-            let out = e.to_outgoing();
             self.dock.slots.push(Slot { id, comp, state: compose::snapshot(), doc: crate::rte::doc(), key, out, save: Save::Unsaved, then: Then::Stay, reply: None });
             ids.push(id);
         }

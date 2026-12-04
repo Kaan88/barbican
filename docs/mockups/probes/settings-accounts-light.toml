@@ -6,6 +6,7 @@ login_fixture = "settings-accounts.json"
 removed_draft_fixture = true
 steps = [
   "composer hold-park-save on", "composer new", "composer set subject A draft still saving", "composer park",
+  "fixture-toast-account 1 ?? A draft is still being saved",
   "menu rail", "sleep 0.3", "menu-pick Sign out of robin@example.com",
   "shell ?? A draft is still being saved", "menu rail", "sleep 0.3", "menu-pick Manage accounts",
   "sleep 0.5", "settings press accounts.remove.0 ?? A draft is still being saved",

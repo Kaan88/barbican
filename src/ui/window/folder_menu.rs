@@ -64,6 +64,7 @@ pub enum Ask {
     SendWithoutRecovery { gen: u64, key: u64, at: Option<i64> },
     Recovered(Vec<String>),
     RemoveLogin { login: crate::oauth::LoginId, count: usize },
+    LoseSettings { login: crate::oauth::LoginId, count: usize },
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
     SettingsReset,
     OpenLink(String),
@@ -617,6 +618,9 @@ impl Shell {
                 if ids.len() == 1 { "Discard the recovered draft?".into() } else { format!("Discard {} recovered drafts?", ids.len()) },
                 "Unsaved changes will be lost for good.".into(), "Discard",
             ),
+            Ask::LoseSettings { count, .. } => (
+                "Sign out before settings sync?".into(), crate::settings_sync::removal_warning(*count), "Sign out anyway",
+            ),
             Ask::RemoveLogin { login, count } => (
                 format!("Remove {}?", login.user),
                 crate::recovery::removal_warning(*count), "Remove",
@@ -741,6 +745,7 @@ impl Shell {
             Ask::SendWithoutRecovery { gen, key, at } => self.send_without_recovery(cx, gen, key, at),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::RemoveLogin { login, .. } => self.remove_login_confirmed(cx, &login),
+            Ask::LoseSettings { login, .. } => self.finish_remove_login(cx, &login),
             Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
             Ask::SettingsReset => self.settings_reset(cx),
             Ask::OpenLink(url) => self.open_protocol(cx, &url),

@@ -475,11 +475,6 @@ fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-fn checked_delete(path: &std::path::Path) -> std::io::Result<()> {
-    read_center(path)?;
-    delete_file(path)
-}
-
 /// Add an entry to the issuing login's notice history.
 pub fn record_kind(login: &str, kind: Kind, level: Level, title: &str, body: &str, target: &str) {
     if update(login, |c| c.add_kind(kind, level, title, body, target, chrono::Utc::now().timestamp_millis())).is_ok() {
@@ -491,7 +486,7 @@ pub fn forget_account(login: &str) -> std::io::Result<()> {
     let Some(path) = path(login) else { return Ok(()); };
     let mut guard = HISTORY.lock().unwrap_or_else(|error| error.into_inner());
     let history = guard.get_or_insert_with(History::default);
-    checked_delete(&path)?;
+    delete_file(&path)?;
     history.centers.remove(login);
     history.retired.insert(login.into());
     Ok(())
@@ -893,7 +888,7 @@ mod tests {
     fn lte(v: Vec<Toast>) -> Vec<(Level, String, String)> { v.into_iter().map(|t| (t.level, t.text, t.body)).collect() }
 
     #[test]
-    fn removing_notices_rereads_the_login_file_and_preserves_unreadable_data() {
+    fn removing_a_login_deletes_unreadable_history_and_preserves_other_logins() {
         let first = crate::login_store::new_id();
         let other = crate::login_store::new_id();
         for login in [&first, &other] {
@@ -902,9 +897,6 @@ mod tests {
         let file = path(&first).unwrap();
         std::fs::write(&file, b"unreadable history").unwrap();
         assert_eq!(center(&first, |c| c.entries.len()), 1);
-        assert!(forget_account(&first).is_err());
-        assert_eq!(std::fs::read(&file).unwrap(), b"unreadable history");
-        crate::settings::write_text(&file, &Center::default().to_json().to_string()).unwrap();
         forget_account(&first).unwrap();
         assert!(!file.exists());
         assert!(path(&other).unwrap().exists());

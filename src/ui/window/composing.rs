@@ -1622,7 +1622,7 @@ impl Shell {
         if !settings::bool_pref(crate::smart_compose::PREF, true) { return; }
         let ids: Vec<(String, String)> = compose::from_list().iter().map(|e| { let (n, a) = crate::recipients::split_mailbox(e); (a, n) }).collect();
         if ids.is_empty() { return; }
-        crate::smart_compose::scan_caches(ids, crate::own_addresses());
+        crate::smart_compose::scan_caches(&self.rec_account(), ids, crate::own_addresses());
     }
 
     /// Makes the composer's greeting or sign-off suggestion again for the body as it is now.

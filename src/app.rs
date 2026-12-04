@@ -77,17 +77,16 @@ pub struct Session {
 }
 
 /// Seal credential writes and publication of the session against replacement or cancellation.
-pub fn begin_session(st: &Shared, c: jmap::Client, server: &str, user: &str,
+pub fn begin_session(c: jmap::Client, server: &str, user: &str,
                      entry: security::FormEntry, restored: Option<&Value>, gen: u64) -> Result<Session, String> {
-    begin_session_for(st, c, server, user, entry, restored, gen, None)
+    begin_session_for(c, server, user, entry, restored, gen, None)
 }
 
-pub fn begin_session_for(st: &Shared, mut c: jmap::Client, server: &str, user: &str,
+pub fn begin_session_for(mut c: jmap::Client, server: &str, user: &str,
                          entry: security::FormEntry, restored: Option<&Value>, gen: u64,
                          repair: Option<&str>) -> Result<Session, String> {
     let _attempt = ATTEMPT_GATE.lock().unwrap();
     if !is_attempt(gen) { return Err("Sign-in cancelled.".into()); }
-    let mut shared = st.lock().unwrap();
     let mut descriptor = c.login_descriptor(server, user);
     if !restore::valid_username(&descriptor.user) { return Err("The JMAP session did not identify the signed-in principal.".into()); }
     let failed = |_| "The saved sign-in could not be updated. Check Manage accounts and try again.".to_owned();
@@ -121,18 +120,23 @@ pub fn begin_session_for(st: &Shared, mut c: jmap::Client, server: &str, user: &
         }
     }
     c.bind_login(login.clone(), !login.sign_again);
-    let c = Arc::new(c);
+    Ok(Session { client: Arc::new(c), host: restore::server_host(&login.server), login, notice })
+}
+
+/// Install the authenticated account when the UI publishes its view.
+pub fn install_session(st: &Shared, session: &Session) {
+    let c = &session.client;
+    let login = &session.login;
     *RESTORE_PENDING.lock().unwrap() = None;
     SESSION_GEN.fetch_add(1, Ordering::SeqCst);
-    *shared = Some(c.clone());
-    admin::bind_session(Some(&c));
+    *st.lock().unwrap() = Some(c.clone());
+    admin::bind_session(Some(c));
     livesync::start_session(c.clone());
     crate::cal_extra::forget_people();
-    trustbook::begin(&c);
+    trustbook::begin(c);
     let p = crate::config_path();
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     let _ = std::fs::write(&p, format!("{}\n{}\n{}\n", login.server, login.user, login.key));
-    Ok(Session { client: c, host: restore::server_host(&login.server), login, notice })
 }
 /// What start-up finds in the secret store.
 pub enum Startup {
@@ -249,8 +253,7 @@ pub fn add_account(st: &Shared, srv: &server_settings::Shared) {
 
 /// Before an account switch: settings changed in the last seconds go to the account being left.
 /// The current session stays until the new one is up ([`restore_connect`] with `switching`).
-pub fn before_switch(srv: &server_settings::Shared) {
-    server_settings::reset(srv);
+pub fn before_switch() {
     settings_sync::flush();
 }
 
@@ -282,18 +285,11 @@ pub fn stop_session_services() {
 }
 
 /// Forget a secondary or disconnected login using local data alone.
-pub fn remove_saved_login(id: &oauth::LoginId) -> Result<bool, String> {
-    let pending = settings_sync::flush_before_removal(&id.key, std::time::Duration::from_secs(5))
-        .map_err(|_| "Could not keep pending settings changes. Try Remove again.")?;
+pub fn remove_saved_login(id: &oauth::LoginId) -> Result<(), String> {
     let result = oauth::forget_login(id);
     if let Some(issue) = removal_issue(&result) { return Err(issue.into()); }
     if let Some(c) = unified::forget_login(id) { crate::writeq::global().forget(&crate::writeq::key(&c)); }
-    oauth::cleanup_login(id).then_some(pending).ok_or_else(|| removal_issue(&oauth::LoginRemoval::Retry).unwrap().into())
-}
-
-pub fn with_pending_settings_notice(message: &str, pending: bool) -> String {
-    if pending { format!("{message} Some settings changes could not be sent and were kept on this computer for this login.") }
-    else { message.into() }
+    oauth::cleanup_login(id).then_some(()).ok_or_else(|| removal_issue(&oauth::LoginRemoval::Retry).unwrap().into())
 }
 
 fn removal_issue(result: &oauth::LoginRemoval) -> Option<&'static str> {
@@ -314,22 +310,18 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, expected: Option<&oa
     // the check and the take under one lock: a switch that finishes on its worker thread
     // cannot put another account in between
     let keep = KEEP_SAVED_SIGN_IN.load(Ordering::SeqCst);
-    let (client, removal, pending_settings) = {
+    let (client, removal) = {
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
         let mut only = SIGN_OUT_ONLY.lock().unwrap_or_else(|e| e.into_inner());
         if expected.is_some_and(|expected| g.as_ref().and_then(|client| client.login.as_ref()) != Some(expected)) {
             return None;
         }
         if !security::sign_out_applies(g.as_ref().map(|c| c.state_key()).as_deref(), only.as_deref()) { return None; }
-        let (removal, pending_settings) = if keep { (None, false) } else {
+        let removal = if keep { None } else {
             let id = g.as_ref()?.login.as_ref()?;
-            let pending = match settings_sync::flush_before_removal(&id.key, std::time::Duration::from_secs(5)) {
-                Ok(pending) => pending,
-                Err(_) => return Some("Could not keep pending settings changes. Try signing out again.".into()),
-            };
             let result = oauth::forget_login(id);
             if let Some(issue) = removal_issue(&result) { return Some(issue.into()); }
-            (Some(result), pending)
+            Some(result)
         };
         let client = g.take()?;
         *only = None;
@@ -337,7 +329,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, expected: Option<&oa
         ATTEMPT_GEN.fetch_add(1, Ordering::SeqCst);
         SESSION_GEN.fetch_add(1, Ordering::SeqCst);
         admin::bind_session(None);
-        (client, removal, pending_settings)
+        (client, removal)
     };
     server_settings::reset(srv);
     // nothing of this account's out-of-office page stays to be shown or written elsewhere
@@ -371,7 +363,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, expected: Option<&oa
     mail::forget_list();
     // a credential that stayed in the keychain is not "signed out"
     let issue = if cleanup_failed { removal_issue(&oauth::LoginRemoval::Retry) } else { removal.as_ref().and_then(removal_issue) };
-    Some(with_pending_settings_notice(issue.unwrap_or("Signed out."), pending_settings))
+    Some(issue.unwrap_or("Signed out.").into())
 }
 
 /// The account security page ended the session of account `key` (its `state_key`; a password
@@ -618,10 +610,12 @@ pub fn load_settings_page(st: &Shared, srv: &server_settings::Shared, tab: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    static TEST_ATTEMPTS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_cancelled_or_superseded_attempt_cannot_install_its_client() {
-        let shared = Arc::new(Mutex::new(None));
+        let _serial = TEST_ATTEMPTS.lock().unwrap();
+        let shared: Shared = Arc::new(Mutex::new(None));
         let stale = new_attempt();
         let latest = new_attempt();
         assert!(!is_attempt(stale));
@@ -629,7 +623,7 @@ mod tests {
         cancel_pending();
         for attempt in [stale, latest] {
             let client = jmap::Client::fake("https://mx.example.test", "a1", &[], |_| unreachable!());
-            let result = begin_session(&shared, client, "https://mx.example.test", "mail",
+            let result = begin_session(client, "https://mx.example.test", "mail",
                 security::FormEntry::Remember(json!({"pass":"fixture"})), None, attempt);
             assert!(matches!(result, Err(ref e) if e == "Sign-in cancelled."));
             assert!(shared.lock().unwrap().is_none());
@@ -712,6 +706,33 @@ mod tests {
         assert_eq!(initials("--"), "?");
     }
 
+
+    #[test]
+    fn loading_the_next_accounts_folders_keeps_admin_edits_bound_to_the_visible_login() {
+        let _serial = TEST_ATTEMPTS.lock().unwrap();
+        let mut a = jmap::Client::fake("https://mx.test/work", "a", &[], |_| Ok(vec![]));
+        let row = a.login_descriptor(&a.base, &a.username).new();
+        a.bind_login(row, false);
+        let mut b = jmap::Client::fake("https://mx.test/home", "b", &[], |_| Ok(vec![]));
+        let row = b.login_descriptor(&b.base, &b.username);
+        let row = oauth::save_login(&row, &json!({"pass":"fixture"})).unwrap();
+        b.bind_login(row, true);
+        admin::bind_session(Some(&a));
+        admin::set_key("work");
+        admin::bind_session(Some(&b));
+        admin::set_key("home");
+        admin::bind_session(Some(&a));
+        let candidate = jmap::Client::fake("https://mx.test/home", "b", &[], |_| Ok(vec![]));
+        let _ = mail::fetch_mailboxes(&candidate, None);
+        let saved = serde_json::to_value(b.login.as_ref().unwrap()).unwrap();
+        let accepted = begin_session(candidate, &b.base, &b.username, security::FormEntry::Nothing, Some(&saved), new_attempt()).unwrap();
+        admin::set_key("changed while folders load");
+        assert_eq!(admin::key_for(&a), "changed while folders load");
+        assert_eq!(admin::key_for(&accepted.client), "home");
+        admin::clear_saved_key(a.login_key());
+        admin::clear_saved_key(b.login_key());
+        admin::bind_session(None);
+    }
 
     #[test]
     fn removing_the_visible_login_never_signs_out_a_newly_connected_login() {

@@ -597,7 +597,7 @@ fn forget_with(store: &crate::login_store::Store<'_>, id: &LoginId) -> LoginRemo
 fn finish_removal(store: &crate::login_store::Store<'_>, id: &LoginId) -> Result<(), crate::login_store::Error> {
     store.finish_delete(&id.key, |removed, inventory| {
         let scoped = crate::signout::wipe_login(removed);
-        scoped && (!inventory.is_empty() || crate::signout::wipe_last_locked())
+        scoped & (!inventory.is_empty() || crate::signout::wipe_last_locked())
     })?;
     ROTATIONS.lock().unwrap().remove(&id.key);
     Ok(())

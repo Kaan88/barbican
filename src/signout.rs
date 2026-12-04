@@ -174,12 +174,12 @@ pub fn wipe_with(r: &Roots, who: &Who, remove: &dyn Fn(&Path) -> io::Result<()>,
 
 /// The caller holds the checked inventory lock and leaves the journal pending until we finish.
 pub fn wipe_last_locked() -> bool {
-    if !crate::settings_sync::finish_sign_out() { return false; }
+    let sync = crate::settings_sync::finish_sign_out();
     crate::settings::forget_trusted_senders();
     let who = Who { user: String::new(), owner: None, avatar_scope: None, last: true,
         webview_live: crate::platform::other_of_profile_running() };
     let files = wipe_with(&Roots::current(), &who, &remove_any, 5, Duration::from_millis(300));
-    files.pending.is_empty() && crate::settings::Settings::flush_checked()
+    sync & files.pending.is_empty() & crate::settings::Settings::flush_checked()
 }
 
 /// Removing a saved login preserves unsaved recovery drafts. The caller holds the
@@ -187,8 +187,7 @@ pub fn wipe_last_locked() -> bool {
 pub fn wipe_login(id: &crate::oauth::LoginId) -> bool {
     let roots = Roots::current();
     if id.key.is_empty() { return true; }
-    if crate::notices::forget_account(&id.key).is_err() { return false; }
-    let mut done = true;
+    let mut done = crate::notices::forget_account(&id.key).is_ok();
     done &= remove_any(&roots.config.join(crate::chat_file(&id.key))).is_ok();
     done &= forget_owner(&roots.config.join(crate::reminders::STATE_FILE), &id.key).is_ok();
     done &= crate::assistant::memory::Store::profile().forget_account(&id.key).is_ok();
@@ -340,6 +339,23 @@ pub fn sweep_pending() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_notice_does_not_stop_other_login_cleanup() {
+        let login = crate::login_store::new_id();
+        let row = crate::oauth::LoginId::from_entry(&serde_json::json!({
+            "loginId":login,"user":"mail","server":"https://mx.example.test","kind":"password","accountIds":["a"]
+        }));
+        let notice = crate::account_data_dir().join("notices").join(format!("{login}.json"));
+        let files = crate::login_data_dir(&login).unwrap().join("files.json");
+        for path in [&notice, &files] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"corrupt fixture").unwrap();
+        }
+        wipe_login(&row);
+        assert!(!notice.exists());
+        assert!(!files.exists());
+    }
     use std::fs;
 
     struct Tmp(PathBuf);

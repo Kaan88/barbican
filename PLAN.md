@@ -2757,3 +2757,10 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Recovery writes use the view's LoginId. Manage accounts shows drafts belonging to removed logins and can restore their content to a selected verified login. It warns before removing a login with local draft recovery. Restores drop server-specific references.
 - Notice histories have one checked file per login. Search and Files actions capture the issuing view's login, and the UI activates their account services once the view changes. Composer style is cleared at account transitions. Shared calendar color sync transfers only the current login's colors, and mutes include LoginId and the JMAP account and mailbox IDs.
 - Last-account cleanup uses the committed vault inventory. Removal attempts one bounded settings flush first and preserves pending edits under the removed LoginId. Fresh start excludes per-account preferences and archives known account scope temporary files.
+
+### Round 8
+
+- Account menu, notification, and sign-in transitions check drafts before leaving the current view. An open composer writes its current content to recovery synchronously and stays open. Until the new account's folders are ready only Cancel remains available, and the accepted UI callback installs the credential and account services.
+- Sign-out attempts to send pending settings, then asks before discarding changes that failed to sync. Removed logins' pending edits are discarded on confirmation. Folder mutes are device-local. Last-account cleanup clears account-scoped synced data even when sync is off, and corrupt notice history never blocks other cleanup.
+- Basic and OAuth logins to the same principal may continue to share calendar colors through the same mailbox. The owner accepted this behavior.
+- Restored drafts retain their full local record, including formatting, classification, priority, receipt, sender identity, and attachment metadata. Old server object and blob IDs are kept for reference. Composer style learning only reads caches belonging to the current login.

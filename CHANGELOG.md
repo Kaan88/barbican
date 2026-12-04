@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Keep account switches cancellable until the new view is ready. Save open draft text before changing accounts, warn before discarding unsent settings, and keep folder mutes on this device.
+
 - Recover local drafts from removed accounts and keep unsent settings changes if sign-out cannot sync them. Keep notice history, search, Files, shared calendar colors and folder mutes attached to the login that owns them.
 
 - Start account storage fresh. Sign in again to each account. Previous account files are kept unchanged in a dated local backup, and device preferences carry forward. New logins and their data use separate login IDs and checked credential removal.

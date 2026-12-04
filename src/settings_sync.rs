@@ -59,7 +59,7 @@ const DENY: &[&str] = &[
     DISABLED_KEY, "proInterface", "doNotDisturb",
     "vacationCalendarBlocks", "pinnedFolders", "subAddressTags", "replyDockShare", "explicitSettings", "debugMode",
     // the calendar's view (Bulwark keeps viewMode in the device's calendar-storage)
-    "calendarViewMode", "protocolOpenMode",
+    "calendarViewMode", "protocolOpenMode", "notificationMutes",
     // sends data somewhere, or tells senders something
     "pushRelayUrl", "phishingReportAddress", "readReceiptResponse", "requestReadReceiptDefault", "proofreading",
     // loads remote content
@@ -102,7 +102,7 @@ const EXTRA: &[(&str, &str)] = &[
     // Settings > Appearance > Colour and Shape (src/ui/metrics.rs, window.rs)
     ("accent", "oneof"), ("accentCustom", "text"), ("cornerRadius", "oneof"), ("menuShadow", "oneof"),
     ("emailKeywords", "arr"), ("sharedCalendarColors", "obj"), ("folderIcons", "obj"), ("folderCountModes", "obj"),
-    ("notificationMutes", "obj"), ("preferredIdentityIds", "obj"),
+    ("preferredIdentityIds", "obj"),
     // Settings > Files (src/files_view.rs normalises what it reads)
     ("filesSettings", "obj"),
 ];
@@ -1002,26 +1002,43 @@ pub fn leave() {
 }
 
 /// Give settings from this login a chance to reach its server before erasing credentials.
-pub fn flush_before_removal(login: &str, max: std::time::Duration) -> std::io::Result<bool> {
+pub fn flush_before_removal(login: &str, max: std::time::Duration) -> std::io::Result<usize> {
     if let Some(active) = pending_push().filter(|active| active.client.login_key() == login) {
         counted(move || push_as(&active, false));
         wait_flushes(max);
     }
-    crate::settings::with_live(|settings| with_state(|state| {
+    checked_state(&state_path())?;
+    Ok(crate::settings::with_live(|settings| with_state(|state| {
         if state.owner.as_deref().is_some_and(|owner| color_login(owner) == login) {
             state.remember_pending(&settings.prefs);
         }
-        keep_pending(&state_path(), login, state)
-    }))
+        pending_count(login, state)
+    })))
 }
 
-fn keep_pending(path: &std::path::Path, login: &str, state: &DeviceState) -> std::io::Result<bool> {
-    let pending = state.pending.keys().any(|owner| color_login(owner) == login);
-    if pending {
-        let value = state.to_json();
-        crate::settings::write_file(path, value.as_object().unwrap())?;
+fn pending_count(login: &str, state: &DeviceState) -> usize {
+    state.pending.iter().filter(|(owner, _)| color_login(owner) == login)
+        .filter_map(|(_, pending)| pending["dirty"].as_object())
+        .flat_map(|dirty| dirty.keys()).filter(|key| is_synced(key))
+        .collect::<std::collections::HashSet<_>>().len()
+}
+
+fn discard_login(state: &mut DeviceState, login: &str) {
+    state.pending.retain(|owner, _| color_login(owner) != login);
+    if state.owner.as_deref().is_some_and(|owner| color_login(owner) == login) {
+        state.owner = None;
+        state.dirty.clear();
+        state.reset_base();
+        state.blocked = true;
     }
-    Ok(pending)
+}
+
+pub fn removal_warning(count: usize) -> String {
+    if count == 1 {
+        "1 settings change hasn't reached the server.\nIt will be lost if you sign out now.".into()
+    } else {
+        format!("{count} settings changes haven't reached the server.\nThey will be lost if you sign out now.")
+    }
 }
 
 fn checked_state(path: &std::path::Path) -> std::io::Result<Option<DeviceState>> {
@@ -1039,21 +1056,12 @@ pub fn forget_login(login: &str) -> bool {
     let path = state_path();
     let mut cached = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(disk) = checked_state(&path) else { return false; };
-    let prefix = format!("account:{login}\n");
-    let clean = |state: &mut DeviceState| {
-        if state.owner.as_ref().is_some_and(|owner| owner.starts_with(&prefix)) {
-            state.owner = None;
-            state.dirty.clear();
-            state.reset_base();
-            state.blocked = true;
-        }
-    };
     if let Some(mut disk) = disk {
-        clean(&mut disk);
+        discard_login(&mut disk, login);
         let value = disk.to_json();
         if crate::settings::write_file(&path, value.as_object().unwrap()).is_err() { return false; }
     }
-    if let Some(state) = cached.as_mut() { clean(state); }
+    if let Some(state) = cached.as_mut() { discard_login(state, login); }
     true
 }
 
@@ -1061,26 +1069,25 @@ pub fn forget_login(login: &str) -> bool {
 pub fn finish_sign_out() -> bool {
     finish_sign_out_at(&state_path(), || {
         if frozen() { return false; }
-        crate::settings::with_live(|s| {
-            if s.prefs.get(DISABLED_KEY) != Some(&json!(true)) && reset_synced(&mut s.prefs, false) { s.save(); }
-        });
+        crate::settings::with_live(|s| { if reset_last_login(&mut s.prefs) { s.save(); } });
         crate::settings::Settings::flush_checked()
     })
+}
+
+fn reset_last_login(prefs: &mut Map<String, Value>) -> bool {
+    let before = prefs.len();
+    prefs.retain(|key, _| !PER_ACCOUNT.contains(&key.as_str()) && !crate::folders::APPEARANCE_KEYS.contains(&key.as_str())
+        && !matches!(key.as_str(), "emailKeywords" | crate::calendar::SHARED_COLORS | "birthdayCalendarColor"));
+    let cleared = prefs.len() != before;
+    let synced = prefs.get(DISABLED_KEY) != Some(&json!(true)) && reset_synced(prefs, false);
+    cleared || synced
 }
 
 fn finish_sign_out_at(path: &std::path::Path, reset: impl FnOnce() -> bool) -> bool {
     if !reset() { return false; }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(disk) = checked_state(path) else { return false; };
-    if let Some(disk) = disk.filter(|disk| !disk.pending.is_empty()) {
-        let kept = DeviceState { pending: disk.pending, ..Default::default() };
-        let value = kept.to_json();
-        if crate::settings::write_file(path, value.as_object().unwrap()).is_err() { return false; }
-        *state = Some(kept);
-    } else {
-        if crate::signout::remove_any(path).is_err() { return false; }
-        *state = None;
-    }
+    if crate::signout::remove_any(path).is_err() { return false; }
+    *state = None;
     true
 }
 
@@ -1352,24 +1359,44 @@ mod tests {
     }
 
     #[test]
-    fn settings_that_could_not_be_sent_survive_last_account_reset_under_their_login() {
-        let path = std::env::temp_dir().join(crate::login_store::new_id());
+    fn offline_edits_warn_and_are_removed_only_for_the_confirmed_login() {
         let owner = "account:removed-login\nmail";
         let mut pending = state(Some(owner), None);
         pending.dirty.insert("theme".into(), json!(100));
-        let original = obj(json!({"theme":"dark"}));
-        pending.remember_pending(&original);
-        assert!(keep_pending(&path, "removed-login", &pending).unwrap());
-        assert!(!keep_pending(&path, "other-login", &pending).unwrap());
-        assert!(finish_sign_out_at(&path, || true));
-        let mut saved = checked_state(&path).unwrap().unwrap();
-        assert!(saved.owner.is_none());
-        let mut other_prefs = Map::new();
-        assert!(!saved.restore_pending(&mut other_prefs, "account:other-login\nmail", false));
-        assert!(saved.restore_pending(&mut other_prefs, owner, false));
-        assert_eq!(other_prefs["theme"], "dark");
-        assert!(crate::app::with_pending_settings_notice("Signed out.", true).contains("could not be sent"));
-        std::fs::remove_file(path).unwrap();
+        pending.remember_pending(&obj(json!({"theme":"dark"})));
+        pending.pending.insert("account:other-login\nmail".into(), json!({"dirty":{"accent":90}}));
+        assert_eq!(pending_count("removed-login", &pending), 1);
+        assert_eq!(removal_warning(1).replace('\n', " "), "1 settings change hasn't reached the server. It will be lost if you sign out now.");
+        assert!(pending.pending.contains_key(owner));
+        discard_login(&mut pending, "removed-login");
+        assert_eq!(pending_count("removed-login", &pending), 0);
+        assert_eq!(pending_count("other-login", &pending), 1);
+    }
+
+    #[test]
+    fn last_account_clears_account_settings_with_sync_off_or_on() {
+        for off in [false, true] {
+            let mut prefs = obj(json!({DISABLED_KEY:off,"theme":"dark","emailKeywords":[{"id":"secret-tag"}],
+                "sharedCalendarColors":{"a|b|c":"#fff"},"birthdayCalendarColor":"#fff","folderIcons":{"one":"box"},
+                "folderCountModes":{"one":"all"},"preferredIdentityIds":{"a":"from"},"notificationMutes":{"mailboxes":{}}}));
+            assert!(reset_last_login(&mut prefs));
+            assert_eq!(prefs.contains_key("theme"), off);
+            assert_eq!(prefs.keys().filter(|k| k.as_str() != "theme").map(String::as_str).collect::<std::collections::HashSet<_>>(),
+                std::collections::HashSet::from(["notificationMutes", DISABLED_KEY]));
+        }
+    }
+
+    #[test]
+    fn folder_mutes_never_cross_the_sync_manifest() {
+        let key = crate::folders::KEY_MUTES;
+        let value = json!({"mailboxes":{"account:login-a\naccount/folder":true}});
+        let mut prefs = obj(json!({key:value}));
+        let remote = obj(json!({key:{"mailboxes":{}}}));
+        assert!(!is_synced(key));
+        assert!(!blob_for(&prefs, "account", "owner").contains_key(key));
+        assert!(!validate(&remote).contains_key(key));
+        merge(&mut prefs, &remote, &mut Map::new(), &mut Map::new(), 0, "account", "owner", false);
+        assert_eq!(prefs[key], value);
     }
 
     #[test]

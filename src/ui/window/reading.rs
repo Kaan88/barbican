@@ -337,7 +337,7 @@ impl Shell {
         // reader's, the cards', the Files preview's) back once nothing fades over them any more
         if self.rx.covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
-        let shown = self.reader_shown() && self.view == RailItem::Mail;
+        let shown = !self.account_transition_active() && self.reader_shown() && self.view == RailItem::Mail;
         self.place_card_webs(cx, shown);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };

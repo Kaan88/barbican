@@ -481,13 +481,7 @@ impl Shell {
                     self.status = "The saved sign-in changed. Reopen Manage accounts.".into();
                     return cx.request_redraw_all();
                 };
-                if !self.prepare_account_change(cx) { return; }
-                self.close_offline_accounts(cx);
-                self.session = Session::Restoring;
-                let st = self.shared.clone();
-                let gen = app::new_attempt();
-                std::thread::spawn(move || restore_worker(&st, entry, None, gen));
-                cx.request_redraw_all();
+                self.resume_account(cx, entry);
             }
             k if k.starts_with("ai.") => self.assistant_settings_button(cx, k),
             k if k.starts_with("memory.delete") => {
@@ -681,6 +675,24 @@ impl Shell {
     }
 
     pub(super) fn remove_login_confirmed(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
+        let Some(gen) = self.begin_account_transition(cx, "Checking for pending settings changes…".into()) else { return; };
+        let login = login.clone();
+        std::thread::spawn(move || {
+            let count = crate::settings_sync::flush_before_removal(&login.key, Duration::from_secs(5));
+            post::hop(move |sh, cx| {
+                if !app::is_attempt(gen) { return; }
+                sh.finish_account_transition();
+                match count {
+                    Ok(0) => sh.finish_remove_login(cx, &login),
+                    Ok(count) => sh.ask_open(super::folder_menu::Ask::LoseSettings { login, count }),
+                    Err(e) => sh.status = format!("Could not check pending settings changes: {e}"),
+                }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    pub(super) fn finish_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
         let Some(i) = self.accounts.iter().position(|account| &account.login == login) else {
             self.status = "This account changed; reopen Manage accounts.".into();
             cx.request_redraw_all();
@@ -693,20 +705,21 @@ impl Shell {
         }
         if !self.prepare_account_change(cx) { return; }
         self.signing_out = true;
+        self.status = format!("Removing {}…", account.name);
         self.other_reminders.remove(&account.login.key);
         std::thread::spawn(move || {
             let result = app::remove_saved_login(&account.login);
             post::hop(move |sh, cx| {
                 sh.signing_out = false;
                 sh.status = match result {
-                    Ok(pending) => {
+                    Ok(()) => {
                         let active = sh.accounts.get(sh.active).map(|a| a.login.clone());
                         sh.accounts.retain(|a| a.login.key != account.login.key);
                         sh.active = active.and_then(|id| sh.accounts.iter().position(|a| a.login.key == id.key)).unwrap_or(usize::MAX);
                         sh.signin.manage_accounts = !sh.accounts.is_empty();
                         sh.refresh_account_rows();
                         sh.recovery_offer(cx);
-                        app::with_pending_settings_notice("Account removed from this device.", pending)
+                        "Account removed from this device.".into()
                     }
                     Err(e) => e,
                 };

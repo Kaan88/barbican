@@ -330,6 +330,7 @@ impl Shell {
     // ---------------- notifications ----------------
 
     pub(super) fn toast_activated(&mut self, cx: &mut Cx<'_, Msg>, a: notify::Activation) {
+        if self.account_transition_active() { return; }
         self.desk.note(format!("activated {} {}", a.action, a.context));
         let a11y = crate::a11y::A11y::load();
         match desk::ask_first(desk::toast_do(&a), a11y.confirm_delete, a11y.confirm_archive, &settings::str_pref("deleteAction", "trash")) {
@@ -414,6 +415,7 @@ impl Shell {
     /// its folder, then the message. Without a message id: that account's Inbox.
     pub(super) fn open_from_toast(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef) {
         self.show_main(cx);
+        if self.switching || self.signing_out { return; }
         let (current, signed_in): (String, Vec<String>) = match &self.session {
             Session::Demo { account } => {
                 let all: Vec<String> = demo::accounts().into_iter().map(|a| a.email).collect();
@@ -427,9 +429,9 @@ impl Shell {
             notify::AccountPlan::Here => self.open_here(cx, r, false),
             notify::AccountPlan::Missing => self.status = "That message belongs to an account that is not signed in.".into(),
             notify::AccountPlan::Switch(user) => match (&self.session, signed_in.iter().position(|a| *a == user)) {
-                (Session::Demo { .. }, Some(i)) => { self.switch_demo(cx, i); self.open_here(cx, r, true); }
+                (Session::Demo { .. }, Some(i)) => self.switch_account(cx, i, Some(r)),
                 (Session::Live { .. }, Some(_)) => match self.accounts.iter().position(|a| a.login.key == user) {
-                    Some(i) => self.switch_live(cx, i, Some(r)),
+                    Some(i) => self.switch_account(cx, i, Some(r)),
                     None => self.status = format!("That message belongs to {user}, which is not signed in here."),
                 },
                 _ => self.status = format!("That message belongs to {user}, which is not signed in here."),
@@ -819,6 +821,13 @@ impl Shell {
     /// `desk`, `tray click|open|new|check`, `window close`, `close-to-tray on|off`,
     /// `new-mail [N] [dnd]` and `reminder` (the demo's).
     pub(super) fn desk_command(&mut self, cx: &mut Cx<'_, Msg>, cmd: &str, rest: &str) -> Option<String> {
+        if cmd == "fixture-toast-account" && self.demo && crate::automation::enabled() {
+            let account = rest.parse::<usize>().ok().and_then(|i| demo::accounts().into_iter().nth(i))?;
+            self.toast_activated(cx, notify::Activation {
+                action: "open".into(), context: notify::inbox_context(&account.email),
+            });
+            return Some(self.status.clone());
+        }
         Some(match (cmd, rest) {
             ("desk", _) => json!({
                 "inert": self.desk.inert,
