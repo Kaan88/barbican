@@ -3954,6 +3954,27 @@ fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate
     post::hop(move |sh, cx| sh.session_up(cx, session, load, names));
 }
 
+impl Shell {
+    fn demo_approval_automation(&self) -> bool {
+        self.background && matches!(self.session, Session::Demo { .. })
+    }
+
+    fn approval_input_time(&self, now: Instant, native: Option<super::code_dialog::InputTime>) -> Option<super::code_dialog::InputTime> {
+        native.or_else(|| self.demo_approval_automation().then(|| super::code_dialog::InputTime::new(now, None)))
+    }
+
+    fn hardware_input() -> bool {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::{GetCurrentInputMessageSource, INPUT_MESSAGE_SOURCE, IMO_HARDWARE};
+            let mut source = INPUT_MESSAGE_SOURCE::default();
+            (unsafe { GetCurrentInputMessageSource(&mut source) }).is_ok() && source.originId == IMO_HARDWARE
+        }
+        #[cfg(not(windows))]
+        true
+    }
+}
+
 impl App for Shell {
     type Message = Msg;
 
@@ -4008,8 +4029,8 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        self.ai.input = self.ai.native_input.take().or_else(|| self.background
-            .then(|| super::code_dialog::InputTime::new(cx.now(), None)));
+        let native = self.ai.native_input.take();
+        self.ai.input = self.approval_input_time(cx.now(), native);
         if let Event::Action(action) = &event {
             use mdshared_ui::a11y::{self, accesskit::Action};
             let control = if action.target_node == a11y::id("reader.assistant") && self.reader_drawer_on() {
@@ -4511,6 +4532,7 @@ impl App for Shell {
         match m {
             Msg::Automation(line, reply) => {
                 if !crate::automation::enabled() { return; }
+                self.ai.native_input = None;
                 if let Some(d) = self.rx.code.as_mut() { d.native_input = None; }
                 if let Some(answer) = self.automation(cx, &line, &reply) { let _ = reply.send(answer); }
             }
@@ -4527,7 +4549,8 @@ impl App for Shell {
         let input = matches!(event, WindowEvent::KeyboardInput { is_synthetic: false, .. }
             | WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. })
             .then(|| super::code_dialog::InputTime::native(cx.now()));
-        self.ai.native_input = input;
+        // Window events injected through the OS must not bypass the live approval gate.
+        self.ai.native_input = input.filter(|_| self.demo_approval_automation() || Self::hardware_input());
         if let Some(d) = self.rx.code.as_mut() { d.native_input = input; }
         if matches!(event, winit::event::WindowEvent::KeyboardInput { event, .. }
             if event.state == winit::event::ElementState::Released

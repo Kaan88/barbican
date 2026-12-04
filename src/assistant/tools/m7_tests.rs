@@ -147,6 +147,9 @@ fn folder_deletions_show_descendants_and_refuse_if_the_tree_grows() {
             assert!(opts.always);
             assert!(description.contains("“Child 0”") && description.contains("and "));
             assert!(description.contains("more") && !description.contains("Late child"));
+            let details = opts.details.unwrap();
+            for i in 0..10 { assert!(details.contains(&format!("/Inbox/Clients/Child {i}"))); }
+            assert!(!details.contains("and 2 more"));
             self.0.clone().mailbox("a", json!({"id":"late","name":"Late child","parentId":"work"}));
             true
         }
@@ -169,7 +172,7 @@ fn folder_delete_processes_only_reviewed_messages_and_keeps_new_mail() {
     impl Host for NewMail {
         fn approve(&self, description: &str, opts: Approve<'_>, _: &Cancel) -> bool {
             assert!(description.contains("2 reviewed messages"));
-            assert_eq!(opts.details.as_deref(), Some("Reviewed message IDs\noriginal\nshared"));
+            assert_eq!(opts.details.as_deref(), Some("Reviewed folders\n/Inbox/Clients\n\nReviewed message IDs\noriginal\nshared"));
             let late = fake::email("late", "work", "a@example.test", "b@example.test", "New mail", "2026-11-30T00:00:00Z", "", &[]);
             self.0.clone().email("a", late);
             true
@@ -189,4 +192,32 @@ fn folder_delete_processes_only_reviewed_messages_and_keeps_new_mail() {
     assert!(store.mailboxes("a").iter().any(|folder| folder["id"] == "work"));
     assert_eq!(store.calls("Email/set")[0]["destroy"], json!(["original"]));
     assert_eq!(store.calls("Mailbox/set")[0]["onDestroyRemoveEmails"], false);
+}
+
+#[test]
+fn folder_delete_requires_fresh_approval_if_a_parent_changes() {
+    struct Reparent(fake::Store);
+    impl Host for Reparent {
+        fn approve(&self, _: &str, opts: Approve<'_>, _: &Cancel) -> bool {
+            let details = opts.details.unwrap();
+            assert!(details.contains("/Projects/Clients/Child"));
+            self.0.client("a").call(json!([["Mailbox/set", {"accountId":"a",
+                "update":{"work":{"parentId":"other"}}}, "reparent"]])).unwrap();
+            true
+        }
+    }
+    // The two ancestors have the same displayed name. Only their IDs differ.
+    let store = fake::store()
+        .mailbox("a", json!({"id":"original","name":"Projects"}))
+        .mailbox("a", json!({"id":"other","name":"Projects"}))
+        .mailbox("a", json!({"id":"child","name":"Child","parentId":"work"}))
+        .email("a", fake::email("pinned", "work", "a@example.test", "b@example.test", "Pinned", "2026-11-30T00:00:00Z", "", &[]));
+    store.client("a").call(json!([["Mailbox/set", {"accountId":"a",
+        "update":{"work":{"parentId":"original"}}}, "setup"]])).unwrap();
+    let ctx = context(&store, Actions::Auto, Arc::new(Reparent(store.clone())));
+    let error = run(&ctx, "delete_folder", json!({"folder":"Clients"})).unwrap_err();
+    assert!(error.contains("ask again"), "{error}");
+    assert!(store.calls("Email/set").is_empty());
+    assert_eq!(store.calls("Mailbox/set").len(), 2);
+    assert!(!store.email_of("a", "pinned").is_null());
 }

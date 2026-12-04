@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Live Assistant approvals require hardware input and a verified screen. Keep configured keys out of saved conversation turns, scrub JSON attachments before they reach the model, and require a new review when a folder's ancestry changes. Masked-address cards show the website and description separately.
+
 - Raw JMAP is read-only in the assistant. Named actions review the exact messages before folder deletion or cross-account copy, and each confirmed transfer batch offers Undo even after Stop. The assistant redacts provider keys and shows Reply-To and HTML link destinations on send cards.
 
 - Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.

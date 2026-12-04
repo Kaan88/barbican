@@ -501,11 +501,6 @@ impl<'a> BlobText<'a> {
         self.chars = self.chars.saturating_add(text.chars().count());
     }
 
-    pub(super) fn into_parts(mut self) -> (String, usize) {
-        if self.pending_len != 0 { self.push("\u{fffd}"); }
-        (self.prefix, self.chars)
-    }
-
     fn output(self, budget: usize, neutralise: bool) -> String {
         let end = self.chars.min(MAX_RESULT);
         let text = if neutralise { neutralise_tool_tags(&self.prefix) } else { self.prefix };

@@ -2584,3 +2584,10 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Each acknowledged mail batch posts its count, destination and Undo to the retained transcript, including replies that arrive after Stop or timeout. Split-view restoration compares the reader before and after the change, independently of the highlighted passage.
 - Memory notes are redacted before serialization. Settings exports scan both settings objects, and the final settings write rejects embedded configured keys. Provider requests keep their field names and refuse a configured key that collides with a protocol token. Composer headers are framed as untrusted email data.
 - Merged origin/main at `1f16055`. Windows verification passed 2,313 unit tests and two integration tests, with 43 ignored. The release built with zero warnings. All 46 mockshot probes passed across 14 background light and dark captures. Composites and capture logs are under `../review/img/v34-aisafety/recheck/`.
+
+### Live approvals and credential replay recheck
+
+- Live approval cards require hardware input and two screen-verified frames. Only background demo sessions can use synthetic input or skip the screen sample.
+- Conversation history redacts configured keys when it stores user turns, model turns and tool results. Switching providers after deleting a credential replays the redacted history. Data member names are scrubbed, while fixed protocol fields stay intact.
+- Raw JMAP stays read-only. It refuses push subscriptions and result references to sensitive fields. Raw downloads scrub complete JSON before clipping the result, including private keys and verification codes.
+- Folder deletion reviews every folder path and pins the IDs and names of each ancestor. A changed path or parent requires a fresh review. Masked-address approvals label the website and description from the prepared fields.

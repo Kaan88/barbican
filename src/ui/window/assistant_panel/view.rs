@@ -760,7 +760,7 @@ impl Shell {
         let stamp = Instant::now();
         let (repaint, sample) = self.ai.view.record_geometry(f.assistant, damage, stamp, covered, self.ai.prompt.menu_open());
         if let Some(rect) = sample {
-            let sample = (!self.background).then(|| FrameSample::paint_at(p, rect.x + 3.0, rect.cy(), cx.scale(), self.col.pal.field));
+            let sample = (!self.demo_approval_automation()).then(|| FrameSample::paint_at(p, rect.x + 3.0, rect.cy(), cx.scale(), self.col.pal.field));
             cx.proxy().send(Msg::Run(Box::new(move |sh, cx| {
                 let verified = !cx.hidden() && !cx.window().is_minimized().unwrap_or(false)
                     && sample.is_none_or(|sample| sample.verified(cx.window()));
@@ -1484,6 +1484,47 @@ mod tests {
         assert!(view.pressed.is_none()); // holding through the grace period never arms a click
         view.press_hit(Some(confirm), 1, Some(InputTime::new(now + guard * 2, None)), guard);
         assert_eq!(view.pressed, Some(confirm));
+    }
+
+    #[test]
+    fn synthetic_input_in_live_automation_leaves_approval_pending() {
+        let now = Instant::now();
+        let guard = Duration::from_millis(500);
+        let panel = Rect::new(0.0, 0.0, 280.0, 500.0);
+        let button = Rect::new(10.0, 70.0, 90.0, 26.0);
+        let approve = Hit::Approve(0);
+        let enter = activation_key(KeyName::Enter);
+        let mut sh = Shell::new(false);
+        sh.background = true;
+        sh.session = Session::Live {
+            client: std::sync::Arc::new(crate::jmap::Client::fake("https://mail.test", "a", &[], |_| unreachable!())),
+            user: "reader@example.test".into(),
+        };
+        sh.ai.open = true;
+        let (approval, reply) = approval_event("Send a message", tools::Approve {
+            report_after: false, html_links: None, name: "send_message", details: None,
+            confirm_label: None, always: true, danger: true,
+        });
+        sh.ai.event(approval);
+        let reply = reply.unwrap();
+        sh.ai.view.add(approve, button, true);
+        sh.ai.view.record_draw(panel, panel, now, vec![], false);
+        sh.ai.view.focus = Some(approve);
+        let late = now + guard * 2;
+        let synthetic = sh.approval_input_time(late, None);
+        assert!(!sh.demo_approval_automation());
+        assert_eq!(sh.ai.view.keyboard_action(&enter, synthetic, guard), None);
+        sh.ai.view.press_hit(Some(approve), 1, synthetic, guard);
+        assert_eq!(sh.ai.view.release_hit(15.0, 75.0, synthetic, guard), None);
+        assert_eq!(sh.ai.log.pending, Some(0));
+        assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let hardware = sh.approval_input_time(late, Some(InputTime::new(late, Some(10_000))));
+        assert_eq!(sh.ai.view.keyboard_action(&enter, hardware, guard), Some(approve));
+
+        sh.session = Session::Demo { account: 0 };
+        let automation = sh.approval_input_time(late, None);
+        assert!(sh.demo_approval_automation());
+        assert_eq!(sh.ai.view.keyboard_action(&enter, automation, guard), Some(approve));
     }
 
     #[test]

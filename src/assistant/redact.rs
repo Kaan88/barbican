@@ -3,6 +3,47 @@ use std::ops::Range;
 
 const MIN_PREFIX: usize = 16;
 
+use serde_json::Value;
+
+#[derive(Clone, Copy)]
+enum Shape { Protocol, Schema, Properties, Data }
+
+impl Shape {
+    fn field(self, name: &str) -> bool {
+        match self {
+            Self::Data => false,
+            Self::Properties => true,
+            Self::Schema => matches!(name, "type" | "description" | "properties" | "required" | "items"
+                | "enum" | "additionalProperties" | "oneOf" | "anyOf" | "default"),
+            Self::Protocol => matches!(name, "model" | "messages" | "role" | "content" | "stream" | "system"
+                | "tools" | "max_tokens" | "output_config" | "effort" | "type" | "text" | "thinking" | "signature"
+                | "data" | "id" | "tool_calls" | "tool_call_id" | "tool_use_id" | "is_error" | "name" | "input"
+                | "function" | "arguments" | "description" | "parameters" | "input_schema" | "inputSchema"
+                | "jsonrpc" | "result" | "error" | "code" | "message" | "isError" | "protocolVersion"
+                | "capabilities" | "serverInfo" | "version"),
+        }
+    }
+
+    fn child(self, field: &str) -> Self {
+        match self {
+            Self::Protocol if matches!(field, "parameters" | "input_schema" | "inputSchema") => Self::Schema,
+            Self::Protocol if field != "input" && self.field(field) => Self::Protocol,
+            Self::Schema if field == "properties" => Self::Properties,
+            Self::Schema if matches!(field, "items" | "oneOf" | "anyOf" | "additionalProperties") => Self::Schema,
+            Self::Properties => Self::Schema,
+            _ => Self::Data,
+        }
+    }
+
+    fn fixed_value(self, field: &str, value: &Value) -> bool {
+        match self {
+            Self::Protocol => Redactor::protocol_value(field, value),
+            Self::Schema => matches!(field, "type" | "required" | "enum"),
+            _ => false,
+        }
+    }
+}
+
 pub(super) struct Redactor {
     keys: Vec<String>,
 }
@@ -74,7 +115,8 @@ impl Redactor {
             "role" => matches!(value, "system" | "developer" | "user" | "assistant" | "tool" | "function"),
             "type" => matches!(value, "text" | "function" | "thinking" | "redacted_thinking" | "tool_use" | "tool_result"
                 | "object" | "array" | "string" | "integer" | "number" | "boolean" | "null"),
-            "protocolVersion" => true,
+            "protocolVersion" | "jsonrpc" => true,
+            "effort" => matches!(value, "low" | "medium" | "high" | "xhigh" | "max"),
             "name" => value == super::bridge::NAME || super::tools::find(value).is_some(),
             _ => false,
         }
@@ -83,22 +125,21 @@ impl Redactor {
     fn is_key(&self, text: &str) -> bool { self.keys.iter().any(|key| key == text) }
 
     pub(super) fn check_protocol(&self, value: &serde_json::Value) -> Result<(), super::error::ProviderError> {
-        if self.keys.is_empty() || !self.protocol_collision(value, true) { return Ok(()); }
+        if self.keys.is_empty() || !self.protocol_collision(value, Shape::Protocol) { return Ok(()); }
         Err(super::error::ProviderError::new(Self::PROTOCOL_ERROR))
     }
 
-    fn protocol_collision(&self, value: &serde_json::Value, embedded_json: bool) -> bool {
-        use serde_json::Value;
+    fn protocol_collision(&self, value: &Value, shape: Shape) -> bool {
         match value {
             Value::Object(fields) => fields.iter().any(|(field, value)| {
-                self.is_key(field) || self.keys.iter().any(|key| key.len() >= MIN_PREFIX && field.contains(key))
-                    || (Self::protocol_value(field, value) && value.as_str().is_some_and(|v| self.is_key(v)))
-                    || self.protocol_collision(value, embedded_json)
+                if shape.field(field) && self.is_key(field) { return true; }
+                if shape.fixed_value(field, value) {
+                    return value.as_str().is_some_and(|v| self.is_key(v))
+                        || value.as_array().is_some_and(|items| items.iter().any(|v| v.as_str().is_some_and(|v| self.is_key(v))));
+                }
+                self.protocol_collision(value, shape.child(field))
             }),
-            Value::Array(values) => values.iter().any(|value| self.protocol_collision(value, embedded_json)),
-            Value::String(text) if embedded_json && text.trim_start().starts_with(['{', '[']) => {
-                serde_json::from_str(text).is_ok_and(|nested| self.protocol_collision(&nested, false))
-            }
+            Value::Array(values) => values.iter().any(|value| self.protocol_collision(value, shape)),
             _ => false,
         }
     }
@@ -115,20 +156,27 @@ impl Redactor {
     }
 
     pub(super) fn outgoing_body(&self, body: &mut serde_json::Value) -> bool {
-        !self.keys.is_empty() && self.scrub_value(body, &|_| false, true, true)
+        !self.keys.is_empty() && self.scrub_value(body, &|_| false, true, Shape::Protocol)
     }
 
     pub(super) fn scrub(&self, value: &mut serde_json::Value, secret_field: &impl Fn(&str) -> bool, embedded_json: bool) -> bool {
-        self.scrub_value(value, secret_field, embedded_json, false)
+        self.scrub_value(value, secret_field, embedded_json, Shape::Data)
     }
 
-    fn scrub_value(&self, value: &mut serde_json::Value, secret_field: &impl Fn(&str) -> bool, embedded_json: bool, protect_protocol: bool) -> bool {
+    /// Text may itself contain a JSON tool result or serialized tool arguments.
+    pub(super) fn outgoing_text(&self, text: &str) -> String {
+        let mut value = Value::String(text.into());
+        if !self.keys.is_empty() { self.scrub(&mut value, &|_| false, true); }
+        match value { Value::String(text) => text, _ => unreachable!() }
+    }
+
+    fn scrub_value(&self, value: &mut Value, secret_field: &impl Fn(&str) -> bool, embedded_json: bool, shape: Shape) -> bool {
         use serde_json::Value;
         match value {
             Value::String(text) => {
                 if embedded_json && text.trim_start().starts_with(['{', '[']) {
                     if let Ok(mut nested) = serde_json::from_str(text) {
-                        if self.scrub_value(&mut nested, secret_field, false, false) {
+                        if self.scrub_value(&mut nested, secret_field, false, Shape::Data) {
                             *text = nested.to_string();
                             return true;
                         }
@@ -140,16 +188,28 @@ impl Redactor {
                 changed
             }
             Value::Array(values) => values.iter_mut().fold(false, |changed, value| {
-                self.scrub_value(value, secret_field, embedded_json, protect_protocol) || changed
+                self.scrub_value(value, secret_field, embedded_json, shape) || changed
             }),
             Value::Object(fields) => {
                 let before = fields.len();
                 fields.retain(|name, _| !secret_field(name));
-                let dropped = fields.len() != before;
-                fields.iter_mut().fold(dropped, |changed, (field, value)| {
-                    (!(protect_protocol && Self::protocol_value(field, value))
-                        && self.scrub_value(value, secret_field, embedded_json, protect_protocol && field != "input")) || changed
-                })
+                let mut changed = fields.len() != before;
+                let mut rename = Vec::new();
+                for (field, value) in fields.iter_mut() {
+                    if !shape.fixed_value(field, value) {
+                        changed |= self.scrub_value(value, secret_field, embedded_json, shape.child(field));
+                    }
+                    if !shape.field(field) && self.contains_key(field) {
+                        rename.push((field.clone(), self.outgoing(field)));
+                    }
+                }
+                for (old, safe) in rename {
+                    let value = fields.remove(&old).expect("field to redact");
+                    // A redacted field must not overwrite another field.
+                    fields.entry(safe).or_insert(value);
+                    changed = true;
+                }
+                changed
             }
             _ => false,
         }
@@ -208,6 +268,28 @@ fn request_redaction_preserves_protocol_tokens_and_field_names() {
     assert_eq!(body["messages"][0]["content"][0]["type"], "thinking");
     assert_eq!(body["messages"][0]["content"][0]["thinking"], "Keep [redacted key]");
     assert_eq!(body["messages"][0]["content"][1]["text"], "[redacted key]");
-    let nested = json!({"arguments": "{\"sensitive-material\": true}"});
-    assert!(redactor.check_protocol(&nested).is_err());
+    let mut nested = json!({"arguments": "{\"sensitive-material\": true}"});
+    redactor.check_protocol(&nested).unwrap();
+    redactor.outgoing_body(&mut nested);
+    assert_eq!(nested["arguments"], "{\"[redacted key]\":true}");
+    assert!(Redactor::new(["content"]).check_protocol(&body).is_err());
+    assert!(Redactor::new(["thinking"]).check_protocol(&body).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn short_keys_in_data_member_names_are_redacted_without_changing_protocol_fields() {
+    use serde_json::json;
+    let redactor = Redactor::new(["xy", "id"]);
+    let mut body = json!({"messages":[{"role":"assistant","content":[
+        {"type":"tool_use","id":"call-1","name":"jmap_request","input":{"account-xy":1, "id":2}},
+        {"type":"text","text":"{\"account-xy\":true}"}
+    ]}]});
+    assert!(redactor.check_protocol(&body).is_err());
+    let redactor = Redactor::new(["xy"]);
+    redactor.check_protocol(&body).unwrap();
+    assert!(redactor.outgoing_body(&mut body));
+    assert_eq!(body["messages"][0]["content"][0]["id"], "call-1");
+    assert_eq!(body["messages"][0]["content"][0]["input"], json!({"account-[redacted key]":1,"id":2}));
+    assert_eq!(body["messages"][0]["content"][1]["text"], "{\"account-[redacted key]\":true}");
 }

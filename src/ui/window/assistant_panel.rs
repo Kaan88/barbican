@@ -945,9 +945,10 @@ The project review is on Thursday.".into()),
             ),
             "delete the reviewed folder." => (
                 "Delete the folder Projects, including “Q3 report”, and the 2 reviewed messages. New mail will keep the folder from being deleted.",
-                "delete_folder", Some("Reviewed message IDs\nreview1\nreview2".into()), "Delete folder",
+                "delete_folder", Some("Reviewed folders\n/Projects\n/Projects/Q3 report\n\nReviewed message IDs\nreview1\nreview2".into()), "Delete folder",
             ),
-            _ => ("Create an enabled masked address on Robin (shop.example)", "create_masked_address", None, "Create address"),
+            _ => ("Create an enabled masked address on Robin", "create_masked_address",
+                Some("Website: shop.example\nDescription: Shopping updates".into()), "Create address"),
         };
         if host.approve(description, tools::Approve {
             name, details, html_links: None, report_after: false, confirm_label: Some(confirm_label.into()), always: true, danger: true,

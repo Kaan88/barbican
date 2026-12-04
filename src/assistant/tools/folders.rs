@@ -133,9 +133,27 @@ fn deletion_tree(boxes: &[Value], id: &str) -> Result<Vec<String>, String> {
     Ok(crate::folders::subtree(boxes, id))
 }
 
-fn names_for_ids(boxes: &[Value], ids: &[String]) -> Vec<String> {
-    ids.iter().filter_map(|id| boxes.iter().find(|b| b["id"] == *id))
-        .map(|b| crate::assistant::context::one_line(b["name"].as_str().unwrap_or("(unnamed)"))).collect()
+fn folder_chains<'a>(boxes: &'a [Value], ids: &[String]) -> Option<Vec<Vec<(&'a str, &'a str)>>> {
+    let by_id: std::collections::HashMap<_, _> = boxes.iter().filter_map(|b| b["id"].as_str().map(|id| (id, b))).collect();
+    ids.iter().map(|id| {
+        let mut chain = Vec::new();
+        let mut next = by_id.get_key_value(id.as_str());
+        while let Some((&id, &folder)) = next {
+            if chain.len() >= boxes.len() { return None; }
+            chain.push((id, folder["name"].as_str().unwrap_or("(unnamed)")));
+            let Some(parent) = folder["parentId"].as_str() else {
+                chain.reverse();
+                return Some(chain);
+            };
+            next = by_id.get_key_value(parent);
+        }
+        None
+    }).collect()
+}
+
+fn reviewed_path(chain: &[(&str, &str)]) -> String {
+    let names: Vec<_> = chain.iter().map(|(_, name)| super::super::context::one_line(name)).collect();
+    format!("/{}", names.join("/"))
 }
 
 fn folder_names(names: &[String]) -> String {
@@ -149,12 +167,14 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let t = target(ctx, &a["_folder"])?;
     let boxes = t.send(ctx, false, || t.client.mailboxes())?;
     let ids = deletion_tree(&boxes, &f.id)?;
-    let descendants = names_for_ids(&boxes, &ids[1..]);
+    let chains = folder_chains(&boxes, &ids).ok_or("The server returned an incomplete folder path.")?;
+    let descendants: Vec<_> = chains[1..].iter().filter_map(|chain| chain.last())
+        .map(|(_, name)| super::super::context::one_line(name)).collect();
     let children = if descendants.is_empty() { String::new() }
         else { format!(", including {}", folder_names(&descendants)) };
-    let mut review_ids = ids.clone();
-    review_ids.sort_unstable();
-    a["_names"] = json!(names_for_ids(&boxes, &review_ids));
+    let root = format!("{}{}", f.account_name, reviewed_path(&chains[0]));
+    a["_folderPaths"] = json!(chains.iter().map(|chain| reviewed_path(chain)).collect::<Vec<_>>());
+    a["_folderChains"] = json!(chains);
     let filters: Vec<_> = ids.iter().map(|id| json!({"inMailbox": id})).collect();
     let filter = if filters.len() == 1 { filters[0].clone() }
         else { json!({"operator": "OR", "conditions": filters}) };
@@ -166,49 +186,46 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_messages"] = json!(messages);
     let count = messages.len();
     let noun = if count == 1 { "message" } else { "messages" };
-    Ok(format!("Delete the folder {}{children} and the {count} reviewed {noun}. New mail will keep the folder from being deleted.", label(&f)))
+    Ok(format!("Delete the folder {root}{children} and the {count} reviewed {noun}. New mail will keep the folder from being deleted."))
 }
 
 fn delete_details(a: &Value) -> Option<String> {
+    let mut details = format!("Reviewed folders\n{}", a["_folderPaths"].as_array()?.iter()
+        .filter_map(Value::as_str).collect::<Vec<_>>().join("\n"));
     let messages = a["_messages"].as_array()?;
-    if messages.is_empty() { return None; }
-    Some(format!("Reviewed message IDs\n{}", messages.iter().map(|id| {
-        crate::assistant::context::one_line(id.as_str().unwrap_or(""))
-    }).collect::<Vec<_>>().join("\n")))
+    if !messages.is_empty() {
+        details.push_str("\n\nReviewed message IDs\n");
+        details.push_str(&messages.iter().filter_map(Value::as_str).map(super::super::context::one_line)
+            .collect::<Vec<_>>().join("\n"));
+    }
+    Some(details)
 }
 
 fn delete_label(_: &Value) -> Option<String> { Some("Delete folder".into()) }
 
 fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = target(ctx, &a["_folder"])?;
-    let mut ids: Vec<String> = serde_json::from_value(a["_destroy"].clone()).map_err(|_| "Missing approved folders.")?;
+    let ids: Vec<String> = serde_json::from_value(a["_destroy"].clone()).map_err(|_| "Missing approved folders.")?;
     let messages: Vec<String> = serde_json::from_value(a["_messages"].clone()).map_err(|_| "Missing approved messages.")?;
     t.guarded(ctx, |before| {
         before(false)?;
         let boxes = t.client.mailboxes()?;
         let id = str_arg(&a["_folder"], "id");
-        let mut current = deletion_tree(&boxes, id)
-            .map_err(|_| "The folder tree changed during approval. Check it before retrying.")?;
-        // Compare membership independently of any ordering chosen by the server.
-        ids.sort_unstable();
-        let mut current_ids = current.clone();
-        current_ids.sort_unstable();
-        let names = names_for_ids(&boxes, &ids);
-        if current_ids != ids || json!(names) != a["_names"] {
-            return Err("The folder tree changed during approval. Check it before retrying.".into());
-        }
+        let checked_tree = |boxes: &[Value]| -> Option<Vec<String>> {
+            let current = deletion_tree(boxes, id).ok()?;
+            // The IDs in the chains pin membership and parentage, independent of server ordering.
+            if current.len() != ids.len() || !current.iter().all(|id| ids.contains(id)) { return None; }
+            let chains = folder_chains(boxes, &ids)?;
+            (json!(chains) == a["_folderChains"]).then_some(current)
+        };
+        checked_tree(&boxes).ok_or("The folder paths changed during approval. Review them and ask again.")?;
         for chunk in messages.chunks(t.client.max_get().min(t.client.max_set())) {
             remove_reviewed(&t, chunk, &ids, before)?;
         }
         before(false)?;
         let (boxes, mut state) = t.client.mailboxes_with_state()?;
-        let surviving = deletion_tree(&boxes, id).map_err(|_| "The folder tree changed before removal.")?;
-        let mut sorted = surviving.clone();
-        sorted.sort_unstable();
-        if sorted != ids || json!(names_for_ids(&boxes, &ids)) != a["_names"] {
-            return Err("The folder tree changed before removal. Only reviewed messages were processed.".into());
-        }
-        current = surviving;
+        let mut current = checked_tree(&boxes)
+            .ok_or("The folder paths changed before removal. Review them and ask again. Only reviewed messages were processed.")?;
         current.reverse();
         for id in current {
             let mut args = json!({"accountId": t.account, "destroy": [id], "onDestroyRemoveEmails": false});

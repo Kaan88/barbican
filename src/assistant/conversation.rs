@@ -65,6 +65,7 @@ impl Conversation {
         let settings = &ctx.settings;
         let redactor = settings.provider_redactor();
         settings.validate_provider(provider, &redactor)?;
+        for entry in &mut self.history { entry.redact(&redactor); }
         let system = super::prompts::system_prompt(settings, &self.identity);
         let claude_path = (provider.kind == super::config::Kind::Claude)
             .then(|| self.claude.authorize(settings, Some(ctx), &ctx.signal)).transpose()?;
@@ -76,6 +77,7 @@ impl Conversation {
                 if ctx.signal.is_cancelled() { ProviderError::aborted() } else { ProviderError::new(e) }
             })?;
         if ctx.signal.is_cancelled() { return Err(ProviderError::aborted()); }
+        let turn = redactor.outgoing_text(&turn);
         self.sent = sent;
         self.used_memory |= ctx.settings.memory;
         let notes = if ctx.settings.memory {
@@ -98,7 +100,7 @@ impl Conversation {
         }
         let result = if let Some(path) = claude_path {
             self.claude.run_authorized(&path, settings, provider, &system, &self.history, Some(ctx), &ctx.signal, &mut Events(emit))
-                .map(|answer| self.history.push(Entry::Assistant(answer.turn)))
+                .map(|answer| self.history.push(Entry::Assistant(answer.turn).redacted(&redactor)))
         } else {
             agent::run(provider, &system, &mut self.history, ctx, &mut Events(emit))
         };
@@ -173,6 +175,57 @@ mod tests {
         assert!(!requests[2].body.contains("Most actions run at once"));
         let body: Value = serde_json::from_str(&requests[4].body).unwrap();
         assert!(body["tools"].as_array().is_none_or(|tools| tools.iter().all(|tool| tool["function"]["name"] != "create_tag")));
+    }
+
+    #[test]
+    fn history_replay_after_key_removal_and_provider_switch_has_only_redacted_turns() {
+        use serde_json::json;
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        const KEY: &str = "synthetic-replay-credential-Z97";
+        let reply = |delta| Reply::stream(200, vec![format!(
+            "data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta":delta}]})).into_bytes()]);
+        let first = FakeServer::start(vec![
+            reply(json!({"content": format!("Echo from assistant {KEY}"), "tool_calls":[{"index":0,"id":"read-1",
+                "function":{"name":"read_message", "arguments":json!({"id":jmap::message("tool-email")}).to_string()}}]})),
+            reply(json!({"content":"Finished"})),
+        ]);
+        let second = FakeServer::start(vec![Reply::stream(200, vec![
+            b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n".to_vec()
+        ])]);
+        let first_url = format!("{}/v1", first.base);
+        let second_url = format!("{}/v1", second.base);
+        let slot = super::super::config::OPENAI_SECRET;
+        assert!(crate::secrets::set(slot, &json!({"key":KEY,"origin":first.base}).to_string()));
+        let openai = Provider { id: "openai".into(), title: None, kind: Kind::OpenAi,
+            label: "Test OpenAI", model: "test-model".into(), base_url: first_url.clone() };
+        let anthropic = Provider { id: "anthropic".into(), title: None, kind: Kind::Anthropic,
+            label: "Test Anthropic", model: "test-model".into(), base_url: second_url.clone() };
+        let store = jmap::store()
+            .email("a", jmap::email("open-email", "inbox", "a@example.test", "b@example.test", "Opened",
+                "2026-11-25T09:05:00Z", &format!("Open message body {KEY}"), &[]))
+            .email("a", jmap::email("tool-email", "inbox", "a@example.test", "b@example.test", "Read by tool",
+                "2026-11-25T09:05:00Z", &format!("Tool message body {KEY}"), &[]));
+        let mail = Arc::new(jmap::mail(&store, vec![]));
+        let host = Arc::new(jmap::TestHost::new(false));
+        let mut conversation = Conversation::new("Reader");
+        let settings = Settings { openai_base_url: first_url, actions: Actions::Off, memory: false, ..Settings::default() };
+        let shown = OpenMessage { message: MessageRef { login: "l1", account: "a", id: "open-email" }, subject: "Opened" };
+        let initial = Ctx::new(&settings, host.clone(), mail.clone(), Cancel::new());
+        let first_result = conversation.send(&openai, &initial, "Summarize", Some(shown), "", |_| {});
+        crate::secrets::delete(slot);
+        assert_eq!(crate::secrets::get(slot), None);
+        first_result.unwrap();
+        assert!(!format!("{:?}", conversation.history).contains(KEY));
+        let next = Ctx::new(&Settings { anthropic_base_url: second_url, anthropic_key: "synthetic-replacement-J62".into(),
+            ..settings }, host, mail, Cancel::new());
+        assert!(!next.settings.provider_redactor().contains_key(KEY));
+        conversation.send(&anthropic, &next, "Continue", None, "", |_| {}).unwrap();
+        assert!(first.requests().iter().all(|request| !request.body.contains(KEY)));
+        let replay = &second.requests()[0].body;
+        for content in ["Open message body", "Echo from assistant", "Tool message body"] {
+            assert!(replay.contains(&format!("{content} [redacted key]")), "{replay}");
+        }
+        assert!(!replay.contains(KEY));
     }
 
     #[test]

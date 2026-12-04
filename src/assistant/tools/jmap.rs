@@ -1,5 +1,5 @@
 //! Raw JMAP and window navigation tools (5.10–5.11).
-use super::mail::{self, str_arg, str_list_arg, BlobText, Login, Target};
+use super::mail::{self, str_arg, str_list_arg, Login, Target};
 use super::{json as pretty, obj, str_, str_list, Ctx, Navigation, NavigationTarget, Outcome, Risk, Tool, MAX_RESULT};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -30,7 +30,7 @@ pub(super) fn tools() -> Vec<Tool> {
                 "args": {"type": "object"}, "callId": p()
             }), &["name"])}, "using": str_list("Extra capability URNs.")}), &["calls"]), request),
         Tool {
-            risk: Risk::Confirm, describe: Some(describe_masked),
+            risk: Risk::Confirm, describe: Some(describe_masked), details: Some(masked_details),
             confirm_label: Some(|_| Some("Create address".into())),
             ..read("create_masked_address", "Create an enabled masked address. The user always approves.",
                 obj(json!({"account": account(), "accountId": p(), "description": p(), "website": p()}), &[]),
@@ -139,6 +139,9 @@ pub(super) fn allowed_methods(a: &Value) -> Result<(), String> {
     for call in a["calls"].as_array().into_iter().flatten() {
         check_method(str_arg(call, "name"))?;
         if write_arguments(&call["args"]) { return Err(READ_ONLY.into()); }
+        if sensitive_reference(&call["args"]) {
+            return Err("Raw JMAP result references cannot select credential or security fields.".into());
+        }
     }
     Ok(())
 }
@@ -183,16 +186,31 @@ fn check_method(name: &str) -> Result<(), String> {
     let read = matches!(verb.as_str(), "get" | "query" | "querychanges" | "changes" | "parse")
         || matches!((kind.as_str(), verb.as_str()), ("core", "echo") | ("principal", "getavailability"));
     if kind == "emailsubmission" || !read { return Err(READ_ONLY.into()); }
+    if kind == "pushsubscription" {
+        return Err("Push subscription details are unavailable through raw JMAP.".into());
+    }
     Ok(())
 }
 
 fn secret_field(field: &str) -> bool {
     field.split('/').any(|part| {
         let normalized = normalized_field(part);
-        ["password", "passphrase", "secret", "token", "otp", "authorization", "credential", "recoverycode", "backupcode", "bearer"]
+        ["password", "passphrase", "secret", "token", "otp", "authorization", "credential", "recoverycode", "backupcode", "verificationcode", "bearer"]
             .iter().any(|term| normalized.contains(term))
             || ["key", "keys", "keymaterial"].iter().any(|suffix| normalized.ends_with(suffix))
     })
+}
+
+fn sensitive_reference(args: &Value) -> bool {
+    match args {
+        Value::Object(fields) => fields.iter().any(|(field, value)| {
+            (field.starts_with('#') && value["path"].as_str().is_some_and(|path| {
+                path.split('/').any(|part| secret_field(&part.replace("~1", "/").replace("~0", "~")))
+            })) || sensitive_reference(value)
+        }),
+        Value::Array(values) => values.iter().any(sensitive_reference),
+        _ => false,
+    }
 }
 
 fn normalized_calls(a: &Value, maximum: usize) -> Result<Value, String> {
@@ -253,28 +271,31 @@ fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     })?;
     let mut result = json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]});
     let redactor = ctx.settings.provider_redactor();
-    redactor.scrub(&mut result, &|field| secret_field(field) || redactor.contains_key(field), true);
+    redactor.scrub(&mut result, &secret_field, true);
     Ok(Outcome::ok(pretty(&result)))
 }
 
 fn describe_masked(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let t = select(a, ctx)?;
-    if crate::masked::context(&t.client).is_none() {
-        return Err("This account does not offer masked addresses.".into());
-    }
+    let (account, cap) = crate::masked::context(&t.client).ok_or("This account does not offer masked addresses.")?;
     a["_maskedTarget"] = super::records::pin(&t);
-    let site = super::super::context::one_line(str_arg(a, "website"));
-    let description = super::super::context::one_line(str_arg(a, "description"));
-    let detail = [site, description].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-    let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
-    Ok(format!("Create an enabled masked address on {}{detail}", login_label(&t)))
+    a["_preparedMasked"] = crate::masked::create_args(&account, crate::masked::enabled_prop(cap),
+        str_arg(a, "description"), str_arg(a, "website"))["create"]["new"].clone();
+    Ok(format!("Create an enabled masked address on {}", login_label(&t)))
+}
+
+fn masked_details(a: &Value) -> Option<String> {
+    let fields = &a["_preparedMasked"];
+    let show = |field: &str| fields[field].as_str().map(super::super::context::one_line).unwrap_or_else(|| "(none)".into());
+    Some(format!("Website: {}\nDescription: {}", show("forDomain"), show("description")))
 }
 
 fn create_masked(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let target = &a["_maskedTarget"];
     let t = mail::target_of(ctx.mail.as_ref(), str_arg(target, "login"), str_arg(target, "account"))?;
     if target["generation"].as_u64() != Some(t.generation()) { return Err(super::LOGGED_OUT.into()); }
-    let id = t.send(ctx, true, || crate::masked::create(&t.client, str_arg(a, "description"), str_arg(a, "website"))
+    let fields = &a["_preparedMasked"];
+    let id = t.send(ctx, true, || crate::masked::create(&t.client, str_arg(fields, "description"), str_arg(fields, "forDomain"))
         .map_err(|error| format!("Could not create a masked address ({}).", error.kind)))?;
     Ok(Outcome::ok(format!("Created masked address {id}.")))
 }
@@ -283,17 +304,49 @@ fn mime<'a>(a: &'a Value, fallback: &'a str) -> &'a str {
     a["type"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(fallback)
 }
 
+// Keep enough of the complete attachment to inspect JSON and match keys across the output boundary.
+struct InspectableBlob<'a> {
+    ctx: &'a Ctx,
+    bytes: Vec<u8>,
+}
+
+impl std::io::Write for InspectableBlob<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        self.ctx.checkpoint().map_err(std::io::Error::other)?;
+        if bytes.len() > MAX_BYTES - self.bytes.len() {
+            return Err(std::io::Error::other("The attachment is too large to inspect safely."));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
 fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = select(a, ctx)?;
     let blob = a["blobId"].as_str().filter(|i| !i.is_empty()).ok_or("Give the blob id.")?;
     let typ = mime(a, "application/octet-stream");
-    let mut body = BlobText::new(ctx);
+    let mut body = InspectableBlob { ctx, bytes: Vec::new() };
     let (size, content_type) = t.send(ctx, false, || t.client.download_to_with_type(&t.account, blob, "", typ, &mut body))?;
-    let (prefix, chars) = body.into_parts();
+    let redactor = ctx.settings.provider_redactor();
+    let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let source = String::from_utf8_lossy(&body.bytes);
+    let json_text = source.strip_prefix('\u{feff}').unwrap_or(&source);
+    let inspected = if mime.ends_with("/json") || mime.ends_with("+json") || json_text.trim_start().starts_with(['{', '[']) {
+        let mut value: Value = serde_json::from_str(json_text).map_err(|_| "The attachment looks like JSON but could not be inspected.")?;
+        redactor.scrub(&mut value, &secret_field, true);
+        value.to_string()
+    } else {
+        redactor.outgoing(&source)
+    };
+    let content_type = redactor.outgoing(&content_type);
+    let chars = inspected.chars().count();
     let mut budget = MAX_RESULT.saturating_sub(pretty(&json!({
         "size": size, "text": "", "contentType": content_type, "truncated": false
     })).chars().count());
-    let text: String = prefix.chars().take_while(|c| {
+    let text: String = inspected.chars().take_while(|c| {
         // JSON escaping can grow one character to as many as six.
         let n = match c { '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2, '\0'..='\u{1f}' => 6, _ => 1 };
         if let Some(remainder) = budget.checked_sub(n) { budget = remainder; true } else { false }

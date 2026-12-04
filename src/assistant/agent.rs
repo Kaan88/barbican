@@ -45,10 +45,11 @@ pub fn run(
     sink: &mut dyn Sink,
 ) -> Result<(), ProviderError> {
     let settings = &ctx.settings;
+    let redactor = settings.provider_redactor();
     let cancel = &ctx.signal;
     if provider.kind == Kind::Claude {
         let result = super::claude::run(settings, provider, system, history, Some(ctx), cancel, sink)?;
-        history.push(Entry::Assistant(result.turn));
+        history.push(Entry::Assistant(result.turn).redacted(&redactor));
         return Ok(());
     }
     let defs = tools::tools_for(settings);
@@ -63,7 +64,7 @@ pub fn run(
         let out = config::chat(settings, provider, system, history, &defs, cancel, &mut |t| sink.text(t))?;
         let turn = out.turn;
         let calls = turn.tool_calls.clone();
-        history.push(Entry::Assistant(turn));
+        history.push(Entry::Assistant(turn).redacted(&redactor));
         if calls.is_empty() {
             return if cancel.is_cancelled() { Err(ProviderError::aborted()) } else { Ok(()) };
         }
@@ -85,14 +86,14 @@ pub fn run(
                 is_error: outcome.is_error,
             });
         }
-        history.push(Entry::Tool { results });
+        history.push(Entry::Tool { results }.redacted(&redactor));
         // Stop cancels the rest of the calls and ends the message
         if cancel.is_cancelled() {
             return Err(ProviderError::aborted());
         }
     }
     let text = STEP_LIMIT.to_string();
-    history.push(Entry::Assistant(AssistantTurn { text: text.clone(), tool_calls: Vec::new(), raw: Raw::Local }));
+    history.push(Entry::Assistant(AssistantTurn { text: text.clone(), tool_calls: Vec::new(), raw: Raw::Local }).redacted(&redactor));
     sink.turn_start();
     sink.text(&text);
     Ok(())

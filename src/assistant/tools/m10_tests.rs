@@ -121,16 +121,16 @@ fn raw_results_drop_secret_fields_and_scrub_configured_keys() {
     let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(true)));
     let settings = Arc::make_mut(&mut ctx.settings);
     settings.openai_key = "synthetic-key-90244".into();
-    settings.anthropic_key = "another-key-13199".into();
+    settings.anthropic_key = "az9".into();
     let result = call(&ctx, "jmap_request", json!({"calls":[{"name":"Core/echo", "args":{
         "password":"fake-password-01", "credentials":[{"value":"fake-secret-02"}],
         "nested":[{"refreshToken":"fake-token-03","private_key":"fake-private-04","otpAuth":"fake-otp-05",
             "sshKey":"fake-key-06", "keys":["fake-key-07"], "ssh_key":"fake-key-08", "SSH-KEY":"fake-key-09", "SSHK eYS":"fake-key-10", "ordinary":"from synthetic-key-90244"}],
-        "another-key-13199":"retained", "accountId":"a"
+        "account-az9":"retained", "verificationCode":"fake-code-11", "accountId":"a"
     }}]}));
-    assert!(!result.contains("fake-") && !result.contains("synthetic-key-90244") && !result.contains("another-key-13199"));
+    assert!(!result.contains("fake-") && !result.contains("synthetic-key-90244") && !result.contains("az9"));
     let r: Value = serde_json::from_str(&result).unwrap();
-    assert_eq!(r["responses"][0][1], json!({"nested":[{"ordinary":"from [redacted key]"}], "accountId":"a"}));
+    assert_eq!(r["responses"][0][1], json!({"nested":[{"ordinary":"from [redacted key]"}], "account-[redacted key]":"retained", "accountId":"a"}));
 }
 
 #[test]
@@ -164,12 +164,46 @@ fn named_masked_address_creation_asks_even_in_automatic_mode() {
     for approved in [false, true] {
         let host = Arc::new(fake::TestHost::new(approved));
         let ctx = context(&store, Actions::Auto, host.clone());
-        let output = call(&ctx, "create_masked_address", json!({"website":"shop.example", "description":"Shopping"}));
+        let output = call(&ctx, "create_masked_address", json!({"website":" shop.example ", "description":" Shopping "}));
         let card = &host.asked()[0];
-        assert!(card.always && card.description.contains("shop.example"));
+        assert!(card.always && card.description.starts_with("Create an enabled masked address on "));
+        assert_eq!(card.details.as_deref(), Some("Website: shop.example\nDescription: Shopping"));
         assert_eq!(store.calls("x:MaskedEmail/set").len(), usize::from(approved));
         if approved { assert!(output.contains("Created masked address")); }
         else { assert!(output.contains("skipped")); }
     }
-    assert_eq!(store.calls("x:MaskedEmail/set")[0]["create"]["new"]["enable"], true);
+    assert_eq!(store.calls("x:MaskedEmail/set")[0]["create"]["new"],
+        json!({"enable":true, "description":"Shopping", "forDomain":"shop.example"}));
+}
+
+#[test]
+fn download_scrubs_structured_secrets_and_configured_keys_before_truncation() {
+    let body = json!({"a":{"private_key":"fake-attachment-private-key", "verificationCode":"fake-verification"},
+        "account-az9":"visible az9", "z":"x".repeat(75_000)}).to_string();
+    let store = fake::store().blob("download-json", &body);
+    let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
+    Arc::make_mut(&mut ctx.settings).openai_key = "az9".into();
+    let raw = call(&ctx, "jmap_download", json!({"blobId":"download-json", "type":"application/json"}));
+    let result: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(result["size"], body.len());
+    assert_eq!(result["truncated"], true);
+    let text = result["text"].as_str().unwrap();
+    assert!(text.starts_with(r#"{"a":{},"account-[redacted key]":"visible [redacted key]","z":"#));
+    assert!(!text.contains("fake-") && !text.contains("az9"));
+}
+
+#[test]
+fn raw_jmap_refuses_push_subscriptions_and_sensitive_result_paths_before_dispatch() {
+    let store = fake::store();
+    let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
+    let denied = call(&ctx, "jmap_request", json!({"calls":[{"name":"PushSubscription/get"}]}));
+    assert!(denied.contains("Push subscription details"));
+    for path in ["/verificationCode", "/list/*/verifiCATION-code", "/list/0/private_key", "/keys", "/map~1accessToken"] {
+        let denied = call(&ctx, "jmap_request", json!({"calls":[
+            {"name":"Email/get", "callId":"q"},
+            {"name":"Mailbox/get", "args":{"#ids":{"resultOf":"q", "name":"Email/get", "path":path}}}
+        ]}));
+        assert!(denied.contains("result references cannot select"), "{path}: {denied}");
+    }
+    assert!(store.requests().is_empty());
 }
