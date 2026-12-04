@@ -7,6 +7,9 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Archive shared mailboxes, calendars and address books, file sharing, meeting invitations, group contacts and team notices. Keep unified mail across personal logins, personal calendars and files, and local notices.
+- Archive email templates, contact activity, sender and recipient organisation warnings, outbound phishing reports, composer mentions, archive-specific appearance controls and vacation calendar blocks. Messages already marked as phishing still block links.
+
 - Keep confirmed saves out of Recover drafts after a failed cleanup, make tray Open and Quit available during account changes, and clear missing-attachment warnings only after a save includes the replacement.
 
 - Keep missing attachment names in saved drafts and clear their recovery copies after confirmation. Retry transient keystore reads, scope attachment transfers and notice refreshes to the correct login, and queue tray commands during account switches.

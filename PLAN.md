@@ -2796,3 +2796,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - A confirmed save whose recovery record cannot be deleted records the server draft ID alongside the local recovery file. The mark identifies the saved revision, so recovery skips it immediately, and startup retries deleting them without touching unsaved records.
 - Tray Open and Quit apply immediately, including when a hidden sign-in form has a mailto waiting. New Message and Check Mail still wait for the account transition.
 - Draft saves compute missing attachment metadata from the files present in that revision. The warning clears only after the server confirms a save with the replacement, and removing it before saving keeps the original warning.
+
+## v34-archive — personal Stalwart accounts
+
+- The archive starts at `4f58f5c`. Group commits and restoration steps are listed in [docs/ARCHIVE.md](docs/ARCHIVE.md). Existing server objects were left in place.
+- Retain settings sync, LoginId ownership and the recovery and send safeguards for saved drafts. The rich composer, formatted drafts and signature editor stay in scope.
+- Mark unstarted work and archived parity rows `deferred`. Track outgoing phishing reports separately from the warning and link blocking kept for marked messages.
+- The full offline suite passed 2,252 unit tests and two integration tests, with 43 ignored. The release built with zero warnings. The privacy and parity checks passed, with 53 deferred parity rows.
+- The tagged baseline passed 264 probes across 46 screens, including the supplemental captures. The release passed 232 probes across 42 light and dark screens. Every app window ran on an unswitched private desktop. See `../review/img/v34-archive/` for both sets.
