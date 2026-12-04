@@ -80,30 +80,24 @@ pub fn ai_source() -> (String, bool) {
 
 pub fn ai_replace(text: &str, whole: bool) { with(|e| e.replace_text(text, whole)); }
 
-/// Map a range in the composer's plain preview back into the rich document. Quote offsets
-/// are resolved by the composer, so only the prefix before the reply boundary is editable here.
+/// Map a range in the composer's plain preview back into the visible document blocks.
 pub(crate) fn replace_projected(
     doc: &Doc, projected: &Doc, body: &str, range: std::ops::Range<usize>, text: &str,
 ) -> Option<Doc> {
-    let mut offset = 0;
     let mut start = None;
     let mut end = None;
-    for (index, raw_part) in html::text_parts(projected) {
-        let part = quote::clean(&raw_part);
+    for (index, span) in quote::visible_blocks(projected, body) {
         let block = &doc.blocks[index];
-        let last = offset + part.len();
         let mapped = |point: usize| {
-            if !(offset..=last).contains(&point) || raw_part != part || block.kind.is_atomic() || block.kind.is_cell() {
+            if !(span.start..=span.end).contains(&point) || block.kind.is_atomic() || block.kind.is_cell() {
                 return None;
             }
-            let (byte, past_link) = html::projected_offset(projected, index, point - offset)?;
+            let (byte, past_link) = html::projected_offset(projected, index, point - span.start)?;
             block.text().is_char_boundary(byte).then(|| (Pos::new(index, byte), past_link))
         };
-        if body.get(offset..last) != Some(part.as_str()) { break; }
         start = start.or_else(|| mapped(range.start));
         end = end.or_else(|| mapped(range.end));
         if start.is_some() && end.is_some() { break; }
-        offset = last + 1;
     }
     let ((a, past_link), (b, _)) = (start?, end?);
     let touched = &doc.blocks[a.b..=b.b];

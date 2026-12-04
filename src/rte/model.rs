@@ -104,8 +104,12 @@ pub struct Block {
 impl Block {
     /// Formatting authored in the body, excluding protected signatures and separate quote/image objects.
     pub(crate) fn has_body_formatting(&self) -> bool {
-        !self.signature && (!matches!(self.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
-            || self.align != Align::Left || self.runs.iter().any(|run| !run.marks.is_plain()))
+        !self.signature && self.has_formatting()
+    }
+
+    pub(crate) fn has_formatting(&self) -> bool {
+        !matches!(self.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
+            || self.align != Align::Left || self.runs.iter().any(|run| !run.marks.is_plain())
     }
     pub fn new(kind: Kind) -> Self { Block { kind, signature: false, align: Align::Left, indent: 0, runs: vec![] } }
     pub fn para(text: &str) -> Self { Self::with_text(Kind::Para, text, Marks::default()) }

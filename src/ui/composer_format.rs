@@ -123,13 +123,13 @@ impl Format {
     pub fn enabled(self, editor: &Editor) -> bool {
         match self {
             Self::Indent => editor.can_indent(1),
-            Self::Outdent => editor.can_indent(-1),
+            Self::Outdent => editor.doc.blocks[editor.block_range()].iter().any(|b| b.kind.is_list() && b.indent > 0),
             _ => true,
         }
     }
 
     pub fn enabled_shortcut(key: &KeyPress, editor: &Editor, list_shortcuts: bool) -> Option<Self> {
-        Self::shortcut(key, list_shortcuts && editor.focus_block().kind.is_list())
+        Self::shortcut(key, list_shortcuts)
             .filter(|command| command.enabled(editor))
     }
 
@@ -509,6 +509,8 @@ mod tests {
         assert_eq!(link_url("//example.test"), Some("https://example.test".into()));
         assert_eq!(link_url("example.test/path?next=https://other.test"), Some("https://example.test/path?next=https://other.test".into()));
         assert_eq!(link_url("tel:+15550100"), None);
+        assert_eq!(link_url("tel:5550"), None);
+        assert_eq!(link_url("CID:123"), None);
         let mut dialog = LinkDialog::new("Text", "file:///file", true, false);
         assert!(matches!(dialog.act(LinkPart::Apply), LinkAction::Stay));
         assert!(dialog.error);
@@ -542,16 +544,20 @@ mod tests {
 
     #[test]
     fn disabled_list_shortcuts_leave_tab_available_for_focus_navigation() {
-        let mut editor = Editor::new(Doc { blocks: crate::rte::html::import("<ul><li>First</li><li>Second</li></ul>") });
+        let mut editor = Editor::new(Doc { blocks: crate::rte::html::import("<ul><li>First</li><li>Second</li></ul><p>After</p>") });
         let tab = KeyPress { name: Some(KeyName::Tab), mods: Mods::default(), text: None, repeat: false };
         assert_eq!(Format::enabled_shortcut(&tab, &editor, true), None);
-        editor.set_caret(editor.doc.end());
+        editor.set_caret(Pos::new(1, 0));
         assert_eq!(Format::enabled_shortcut(&tab, &editor, true), Some(Format::Indent));
         assert_eq!(Format::enabled_shortcut(&tab, &editor, false), None);
-        let shift_tab = KeyPress { mods: Mods { shift: true, ..Mods::default() }, ..tab };
-        assert_eq!(Format::enabled_shortcut(&shift_tab, &editor, true), Some(Format::Outdent));
-        editor.set_block(Kind::Para);
+        let shift_tab = KeyPress { mods: Mods { shift: true, ..Mods::default() }, ..tab.clone() };
         assert_eq!(Format::enabled_shortcut(&shift_tab, &editor, true), None);
+        // Selection ends at the following paragraph, which the toolbar excludes.
+        editor.select(Pos::new(1, 0), Pos::new(2, 0));
+        assert_eq!(Format::enabled_shortcut(&tab, &editor, true), Some(Format::Indent));
+        Format::Indent.apply(&mut editor);
+        assert_eq!(Format::enabled_shortcut(&shift_tab, &editor, true), Some(Format::Outdent));
+        assert!(crate::rte::html::export(&editor.doc).contains("</li></ul></li></ul>"));
     }
 
     #[test]

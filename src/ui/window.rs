@@ -3134,6 +3134,7 @@ impl Shell {
         self.load_copy_children(cx);
         // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)
         self.body_after(cx);
+        if let Some(composer) = &mut self.composer { composer.sync_formatted_body(); }
         // a view left: its text boxes' drags, menus and timers end
         self.text_view_check(cx);
         self.schedule_spelling(cx);

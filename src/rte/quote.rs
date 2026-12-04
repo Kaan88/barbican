@@ -85,10 +85,8 @@ fn line_end(t: &str, i: usize) -> usize {
 
 /// Text of `blocks` as `to_text` writes it, without losing the empty lines at the end.
 fn blocks_text(blocks: &[Block]) -> String {
-    if blocks.is_empty() { return String::new(); }
-    let trail = blocks.iter().rev().take_while(|b| b.kind == Kind::Para && b.is_empty()).count();
-    if trail == blocks.len() { return "\n".repeat(blocks.len() - 1); }
-    html::to_text(&Doc { blocks: blocks.to_vec() }) + &"\n".repeat(trail)
+    clean(&html::text_parts(&Doc { blocks: blocks.to_vec() }).into_iter()
+        .map(|(_, part)| part).collect::<Vec<_>>().join("\n"))
 }
 
 /// The quote's lines as they stand in the text: `> ` per line for a reply, as they are for a
@@ -175,20 +173,20 @@ fn quote_blocks(blocks: &[Block]) -> Option<(usize, usize)> {
 }
 
 /// Byte ranges of visible blocks on either side of the quote, in the same projection as lift.
-fn visible_blocks(doc: &Doc, text: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+pub(super) fn visible_blocks(doc: &Doc, text: &str) -> Vec<(usize, std::ops::Range<usize>)> {
     let mut out = Vec::new();
     let mut append = |blocks: &[Block], index: usize, mut offset: usize| {
         for (part, value) in html::text_parts(&Doc { blocks: blocks.to_vec() }) {
-            let end = offset + clean(&value).len();
-            if offset <= text.len() { out.push((index + part, offset..end.min(text.len()))); }
+            let value = clean(&value);
+            let end = offset + value.len();
+            if text.get(offset..end) == Some(value.as_str()) { out.push((index + part, offset..end)); }
             offset = end + 1;
         }
     };
     if let Some((lead, quote)) = quote_blocks(&doc.blocks) {
         append(&doc.blocks[..lead], 0, 0);
-        let tail = &doc.blocks[quote + 1..];
-        let len = clean(&blocks_text(tail)).trim_end_matches('\n').len();
-        append(tail, quote + 1, text.len().saturating_sub(len));
+        let (_, _, tail_at) = QuoteView::lift_parts(doc, true);
+        append(&doc.blocks[quote + 1..], quote + 1, tail_at);
     } else {
         append(&doc.blocks, 0, 0);
     }
@@ -224,7 +222,7 @@ pub(crate) fn restore_unchanged_formatting(
             let end = before.table_range(index).map_or(index + 1, |r| r.end);
             restore.push((range, index..end));
         } else {
-            lost_formatting |= block.has_body_formatting();
+            lost_formatting |= block.has_formatting();
         }
     }
     let mut shift = 0;
@@ -235,7 +233,7 @@ pub(crate) fn restore_unchanged_formatting(
         let items = before.blocks[original.clone()].iter().cloned();
         let plain = doc.blocks.splice(first..last, items).collect::<Vec<_>>();
         if doc.blocks[first].kind == Kind::Ordered && doc.ordinal(first) != before.ordinal(original.start) {
-            lost_formatting |= doc.blocks[first].has_body_formatting();
+            lost_formatting |= doc.blocks[first].has_formatting();
             doc.blocks.splice(first..first + original.len(), plain);
         }
         shift += doc.blocks.len() as isize - old_len as isize;
@@ -279,16 +277,39 @@ impl QuoteView {
     /// Takes the quote out of `doc`: the text for the text area (the quote folded away when
     /// the document has it folded) and the quote's view, if the document has one.
     pub fn lift(doc: &Doc) -> (String, Option<QuoteView>) {
+        let (text, quote, _) = Self::lift_parts(doc, false);
+        (text, quote)
+    }
+
+    /// The plain surface uses the full projection during edits. An atomic last block
+    /// has an editable placeholder from Doc::fix, shown only if the textarea has that line.
+    pub(crate) fn project_for_textarea(doc: &Doc, body: &str) -> (String, Option<QuoteView>) {
+        let (text, quote, _) = Self::lift_parts(doc, true);
+        if doc.blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty())
+            && doc.blocks.iter().rev().nth(1).is_some_and(|b| b.kind.is_atomic() || b.kind.is_cell())
+            && text.strip_suffix('\n') == Some(body) {
+            return Self::lift(doc);
+        }
+        (text, quote)
+    }
+
+    /// The tail offset comes from the quote's own projection, including its gap,
+    /// independently of any edits or trailing line breaks in the textarea.
+    fn lift_parts(doc: &Doc, preserve_tail: bool) -> (String, Option<QuoteView>, usize) {
         let blocks = &doc.blocks;
         let Some((ls, qi)) = quote_blocks(blocks) else {
-            return (html::to_text(doc), None);
+            let text = blocks_text(blocks);
+            return (if preserve_tail { text } else { text.trim_end_matches('\n').to_owned() }, None, 0);
         };
         let Kind::Quoted { html: qhtml, text: qtext, open, cite } = blocks[qi].kind.clone() else { unreachable!() };
         let origin = Origin { lead: blocks[ls..qi].iter().map(|b| clean(&b.text())).collect(), html: qhtml, text: clean(&qtext), cite };
         let a = blocks_text(&blocks[..ls]);
         let mut tail = &blocks[qi + 1..];
-        while tail.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) { tail = &tail[..tail.len() - 1]; }
-        let tail_text = if tail.iter().all(|b| b.kind == Kind::Para && b.is_empty()) { String::new() } else { format!("\n{}", blocks_text(tail)) };
+        if !preserve_tail {
+            while tail.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) { tail = &tail[..tail.len() - 1]; }
+        }
+        let tail_body = blocks_text(tail);
+        let tail_text = if tail.is_empty() { String::new() } else { format!("\n{tail_body}") };
         let open = open || !cite;
         let section = expected(&origin);
         let (text, end, hidden) = if open {
@@ -296,8 +317,9 @@ impl QuoteView {
         } else {
             (with_gap(format!("{a}{tail_text}"), a.len()), a.len(), section)
         };
+        let tail_at = text.len() - tail_body.len();
         let q = QuoteView { origin, open, at: a.len(), end, hidden, last: text.clone(), toggled: None };
-        (text, Some(q))
+        (text, Some(q), tail_at)
     }
 
     /// The quote's place in `text`: where it starts and ends (open), or where it would go back

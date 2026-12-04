@@ -768,13 +768,13 @@ impl Shell {
         let mut ids = vec![];
         let mut kept_original = false;
         for e in entries {
-            let (doc, quoted_inline, complete) = e.document();
+            let (doc, retained_inline, complete) = e.document();
             kept_original |= (!complete || e.reassigned) && e.draft_id.is_some();
             let out = e.to_outgoing();
             compose::set_recovered(compose::Recovered {
                 in_reply_to: e.in_reply_to.clone(), references: e.references.clone(), answering: out.answering.clone(),
                 forwarding: e.forwarding, attachments: e.attachments(),
-                draft_id: out.replaces_draft.clone(), draft_account: out.mail_account.clone(), quoted_inline,
+                draft_id: out.replaces_draft.clone(), draft_account: out.mail_account.clone(), retained_inline,
             });
             compose::restore_sub_address(e.sub_address.clone());
             crate::rte::set_doc(doc);
@@ -783,7 +783,7 @@ impl Shell {
             comp.recovery = e.id.clone();
             comp.priority = e.priority;
             comp.recovered_read_receipt = e.read_receipt;
-            comp.recovered_html = e.html.is_some();
+            comp.recovered_html = complete && e.html.is_some();
             comp.recovered_keywords.clone_from(&e.keywords);
             comp.classification = e.classification;
             comp.from_index = e.from_index;

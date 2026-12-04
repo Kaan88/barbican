@@ -362,18 +362,23 @@ fn safe_edit_link(value: &str) -> bool {
     }
 }
 
-/// Existing HTML links can use relative addresses or schemes the link dialog cannot create.
+/// Existing HTML links can also use relative addresses, fragments, telephone and MIME links.
 pub(crate) fn safe_html_link(value: &str) -> bool {
     let scheme: String = value.chars().filter(|c| !c.is_whitespace() && !c.is_control())
         .take_while(|c| !matches!(c, '/' | '?' | '#')).collect();
-    !value.trim().is_empty() && !scheme.split_once(':').is_some_and(|(name, _)| {
-        ["javascript", "data", "file", "vbscript"].iter().any(|bad| name.eq_ignore_ascii_case(bad))
+    !value.trim().is_empty() && scheme.split_once(':').is_none_or(|(name, _)| {
+        if name.eq_ignore_ascii_case("cid") { return cid_url(value.trim()).is_some(); }
+        ["http", "https", "mailto", "tel"].iter().any(|allowed| name.eq_ignore_ascii_case(allowed))
     })
 }
 
 pub(crate) fn link_url(value: &str) -> Option<String> {
     let value = value.trim();
     let scheme = value.split_once(':').is_some_and(|(prefix, rest)| {
+        if ["http", "https", "mailto", "tel", "cid", "file", "data", "javascript", "vbscript", "ftp", "ftps",
+            "sms", "ssh", "sftp", "ws", "wss", "blob", "about"].iter().any(|s| prefix.eq_ignore_ascii_case(s)) {
+            return true;
+        }
         let port = rest.split(['/', '?', '#']).next().unwrap_or_default();
         prefix.starts_with(|c: char| c.is_ascii_alphabetic())
             && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
@@ -414,6 +419,10 @@ fn image_from(attrs: &[(String, String)]) -> Option<ImageData> {
 
 /// Parse an HTML fragment into blocks.
 pub fn import(html: &str) -> Vec<Block> {
+    import_blocks(html, false)
+}
+
+fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
     let mut b = Builder {
         blocks: vec![], cur: None, marks: vec![], lists: vec![], quote: 0, pre: 0, aligns: vec![], table: None,
         table_depth: 0, next_table: 0, heading: None, pending_space: false,
@@ -575,7 +584,9 @@ pub fn import(html: &str) -> Vec<Block> {
     b.flush();
     let mut blocks = b.blocks;
     // drop leading/trailing empty paragraphs produced by wrappers
-    while blocks.len() > 1 && blocks.last().is_some_and(|x| x.kind == Kind::Para && x.is_empty()) { blocks.pop(); }
+    if !preserve_empty_tail {
+        while blocks.len() > 1 && blocks.last().is_some_and(|x| x.kind == Kind::Para && x.is_empty()) { blocks.pop(); }
+    }
     pad_tables(&mut blocks);
     blocks
 }
@@ -688,10 +699,12 @@ pub fn image_src(img: &ImageData) -> String {
     img.src.clone()
 }
 
+const BODY_WRAPPER: &str = "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\">";
+
 /// Export the document as an email-safe HTML body (all styles inline).
 pub fn export(doc: &Doc) -> String {
     let bl = &doc.blocks;
-    let mut h = String::from("<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\">");
+    let mut h = String::from(BODY_WRAPPER);
     let mut i = 0;
     while i < bl.len() {
         let b = &bl[i];
@@ -851,7 +864,7 @@ fn visit_run_text(mut runs: &[Run], mut write: impl FnMut(&str, bool)) {
             let count = 1 + rest.iter().take_while(|r| r.marks.link.as_ref() == Some(link)).count();
             for run in &runs[..count] { write(&run.text, false); }
             let visible = runs[..count].iter().map(|r| r.text.as_str()).collect::<String>();
-            if link.trim_start_matches("mailto:") != visible.trim() && !visible.contains(link.as_str()) {
+            if !link.trim_start().starts_with('#') && link.trim_start_matches("mailto:") != visible.trim() && !visible.contains(link.as_str()) {
                 write(&format!(" <{link}>"), true);
             }
             runs = &runs[count..];
@@ -898,7 +911,9 @@ fn block_text(doc: &Doc, index: usize, point: Option<usize>) -> (String, Option<
 }
 
 pub(crate) fn projected_offset(doc: &Doc, index: usize, point: usize) -> Option<(usize, bool)> {
-    block_text(doc, index, Some(point)).1
+    let (raw, offset) = block_text(doc, index, Some(point));
+    if super::quote::clean(&raw) != raw { return None; }
+    offset
 }
 
 /// Text projected by each editable block or atomic group, indexed into the source document.
@@ -1424,7 +1439,7 @@ pub fn import_with_quotes(h: &str) -> Vec<Block> {
     let a = match (first(QUOTE_OPEN), first("<blockquote type=\"cite\"")) {
         (Some(x), Some(y)) => x.min(y),
         (Some(x), None) | (None, Some(x)) => x,
-        (None, None) => return import(h),
+        (None, None) => return import_blocks(h, h.trim_start().starts_with(BODY_WRAPPER)),
     };
     let Some(gt) = lower[a..].find('>') else { return import(h) };
     let inner_start = a + gt + 1;

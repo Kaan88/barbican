@@ -344,6 +344,8 @@ pub fn draft(h: &str, marks: &[String]) -> String { clean(h, Some(marks)) }
 fn clean(h: &str, draft_marks: Option<&[String]>) -> String {
     let mut out = String::with_capacity(h.len());
     let mut skip: Option<(String, usize)> = None;
+    let mut quote_depth = 0usize;
+    let mut forwarded = false;
     let mut i = 0;
     while i < h.len() {
         let Some(lt) = h[i..].find('<').map(|p| i + p) else {
@@ -353,7 +355,11 @@ fn clean(h: &str, draft_marks: Option<&[String]>) -> String {
         if skip.is_none() { out.push_str(&h[i..lt]); }
         let rest = &h[lt..];
         if let Some(c) = draft_marks.unwrap_or_default().iter().find(|c| rest.starts_with(c.as_str())) {
-            if skip.is_none() { out.push_str(c); }
+            if skip.is_none() {
+                if c.starts_with("<!--bb-fwd:") { forwarded = true; }
+                if c.starts_with("<!--/bb-fwd:") { forwarded = false; }
+                out.push_str(c);
+            }
             i = lt + c.len();
             continue;
         }
@@ -403,10 +409,15 @@ fn clean(h: &str, draft_marks: Option<&[String]>) -> String {
         }
         if !TAGS.contains(&name.as_str()) { continue; }
         if closing {
+            if name == "blockquote" { quote_depth = quote_depth.saturating_sub(1); }
             if !VOID.contains(&name.as_str()) { out.push_str(&format!("</{name}>")); }
             continue;
         }
-        let kept = attributes(&name, attrs, draft_marks.is_some());
+        let own_links = draft_marks.is_some() && quote_depth == 0 && !forwarded;
+        let kept = attributes(&name, attrs, own_links);
+        if name == "blockquote" && (quote_depth != 0 || kept.iter().any(|(k, v)| k == "type" && v == "cite")) {
+            quote_depth += 1;
+        }
         if name == "img" {
             match kept.iter().find(|(k, _)| k == "src") {
                 Some(_) => {}
