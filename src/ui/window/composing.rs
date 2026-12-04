@@ -759,6 +759,7 @@ impl Shell {
 
     /// Closes the composer (nothing saved here: see `compose_close`).
     fn composer_gone(&mut self, cx: &mut Cx<'_, Msg>, discard_recovery: bool) {
+        self.suspend_writing(cx);
         let composer = self.composer.take();
         if let Some(k) = composer.filter(|k| discard_recovery && !k.recovery.is_empty()) {
             self.recovery_done(&k.recovery, compose::draft_account().as_deref());
@@ -1333,16 +1334,25 @@ impl Shell {
         if let Some(c) = self.composer.as_mut() { c.suspend_writing(); }
     }
 
+    pub(super) fn suspend_writing(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Programmatic teardown has no dismissing press or Escape to finish swallowing.
+        self.comp.writing_pop = None;
+        self.dismiss_writing();
+        cx.cancel_timer(writing::TIMER);
+    }
+
     pub(super) fn writing_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(pop) = self.comp.writing_pop.as_mut() else { return false };
         let popup = self.composer.as_mut().and_then(|c| c.writing.as_mut());
         let inner_open = popup.as_ref().is_some_and(|popup| popup.inner_open() || self.menu.is_some());
-        match pop.on_event(cx, event, inner_open) {
+        let outcome = pop.on_event(cx, event, inner_open);
+        if writing::keep_open_on_focus_loss(pop, &outcome) { return false; }
+        match outcome {
             PopOutcome::Closed { why, pass_on, .. } => {
                 self.dismiss_writing();
                 self.menu = None;
                 self.tick_writing(cx);
-                return !pass_on && !matches!(why, Dismiss::FocusLost | Dismiss::ChildFocus);
+                return !pass_on && !matches!(why, Dismiss::ChildFocus);
             }
             PopOutcome::Swallowed => return true,
             _ => {}
@@ -1946,11 +1956,8 @@ impl Shell {
     /// Saves the draft (`close`: then closes the composer).
     pub(super) fn compose_save(&mut self, cx: &mut Cx<'_, Msg>, close: bool) {
         if self.compose_offline() { return cx.request_redraw_all(); }
+        if close { self.suspend_writing(cx); }
         let Some(k) = self.composer.as_mut() else { return };
-        if close {
-            k.suspend_writing();
-            cx.cancel_timer(writing::TIMER);
-        }
         k.sync_body();
         let f = k.saved_form();
         let key = compose::content_key(&f);
@@ -2043,8 +2050,7 @@ impl Shell {
             self.status = "Wait for the attachments to finish uploading.".into();
             return cx.request_redraw_all();
         }
-        if let Some(c) = &mut self.composer { c.suspend_writing(); }
-        cx.cancel_timer(writing::TIMER);
+        self.suspend_writing(cx);
         let blank = self.composer.as_ref().is_none_or(|k| k.is_blank());
         if blank && crate::autosave::in_flight() { crate::autosave::queue(crate::autosave::Queued::Discard); }
         if blank { return self.compose_discard(cx); }
@@ -2053,8 +2059,7 @@ impl Shell {
 
     /// Discard: the composer goes, and its saved draft with it.
     pub(super) fn compose_discard(&mut self, cx: &mut Cx<'_, Msg>) {
-        if let Some(c) = &mut self.composer { c.suspend_writing(); }
-        cx.cancel_timer(writing::TIMER);
+        self.suspend_writing(cx);
         if crate::autosave::in_flight() {
             crate::autosave::queue(crate::autosave::Queued::Discard);
             if let Some(k) = self.composer.as_mut() { k.busy = Some("Discarding\u{2026}"); }
@@ -2273,6 +2278,7 @@ impl Shell {
                     "missing": k.missing, "gen": k.gen,
                     "warn": k.warn.as_ref().map(|w| format!("{:?}", w.kind)),
                     "writing": k.writing.is_some(),
+                    "writing_popover": self.comp.writing_pop.is_some(),
                 }).to_string()
             }
             // the answered message's attachments could not be copied in (as `carry_answered` marks

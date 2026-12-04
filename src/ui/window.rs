@@ -3230,6 +3230,10 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            "focus-lost" if self.demo => {
+                self.event(cx, Event::Focus(false));
+                "ok".into()
+            }
             // the keyboard's Menu key (`menukey`, or `menukey held` for a repeat of a held key)
             "menukey" => { self.event(cx, Event::MenuKey { mods: Mods::default(), repeat: rest == "held" }); format!("ok menu {}", self.menu.is_some()) }
             // the text box with the keyboard: text, caret, selection, frame, edit menu
@@ -4408,6 +4412,10 @@ impl App for Shell {
                 self.after(cx);
                 return;
             }
+            if reader_back_chord(k) && self.ai_settings_popover_open() {
+                self.after(cx);
+                return;
+            }
             if !assistant_key && self.reader_can_go_back() && reader_back_chord(k) && !self.non_reader_modal() {
                 if !k.repeat { self.back_to_list(cx); }
                 self.after(cx);
@@ -4899,6 +4907,7 @@ impl App for Shell {
         // a view left without an event (a worker's switch): its text boxes let go before the frame
         self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
+        self.update_card_page_intents();
         self.web_before_draw(cx);
         self.files_before_draw(cx);
         let (w, h) = layout::client_size(cx.window(), cx.size());
