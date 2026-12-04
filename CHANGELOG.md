@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Keep the Windows IME candidate window beside the composer caret as it moves. Add an opt-in editor preview for paragraph drafts.
+
 - Open quick AI service and effort settings from the Assistant gear, with a link to the full AI settings page.
 
 - Update the UI toolkit. AI writing help returns focus to its button when dismissed, and the Assistant transcript follows streaming while keeping the focused row in place when it grows.

@@ -148,6 +148,7 @@ impl Shell {
         out.operation_scope = Some(k.recovery.clone());
         let doc = crate::rte::doc();
         let Some(mut comp) = self.composer.take() else { return true };
+        comp.cancel_body_ime(cx);
         comp.suspend_writing();
         cx.cancel_timer(crate::ui::composer_writing::TIMER);
         self.dock.seq += 1;

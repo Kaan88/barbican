@@ -1,0 +1,28 @@
+# Lane 1 uses the approved compose-new mock while the formatting toolbar is still forthcoming.
+# Run with MDMAIL_RICH_COMPOSE=1; the editor step verifies the active surface.
+mock = "compose-new"
+theme = "dark"
+demo = "mockups"
+steps = ["composer new Ada Fernwood <ada.fernwood@example.com>", "composer set subject Lunch on Wednesday", "composer set body Hi Ada,\\n\\nThanks, the agenda looks good. Could we give the hiring plan twenty minutes?\\n\\nSee you Thursday,", "sleep 0.35", "composer editor rich", "click 500 329", "key Ctrl+End", "type  thank you", "key Ctrl+Z", "key Ctrl+Y", "key Ctrl+Z", "sleep 0.35"]
+
+[[probe]]
+id = "R1.body-page"
+kind = "color"
+at = [805, 511]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "R1.body-ink"
+kind = "present"
+rect = [306, 265, 490, 421]
+token = "--text"
+ctol = 32
+min = 35
+
+[[probe]]
+id = "R1.send-accent"
+kind = "color"
+at = [391, 788]
+token = "--accent"
+tol = 5

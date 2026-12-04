@@ -23,6 +23,7 @@ use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::textarea::{Area, AreaColors, DropReason, FindOptions, StepId, TabKey, TextArea, UndoEvent};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
+use super::composer_rich::RichBody;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpellAction { Replace(String), Add, Ignore, Edit(mdshared_ui::textarea::MenuAction) }
@@ -117,6 +118,11 @@ fn has_draft_formatting(doc: &crate::rte::model::Doc) -> bool {
             || b.align != Default::default()
             || b.runs.iter().any(|r| r.marks != Marks::default())
     })
+}
+
+fn opt_in_body(doc: &crate::rte::model::Doc) -> Option<Box<RichBody>> {
+    (std::env::var("MDMAIL_RICH_COMPOSE").as_deref() == Ok("1") && RichBody::supported(doc))
+        .then(|| Box::new(RichBody::new(doc.clone())))
 }
 
 /// The form's fields, in tab order.
@@ -239,6 +245,9 @@ pub struct Composer {
     pub fields: [(FramedField, FieldInput); 4],
     pub show_cc: bool,
     pub body: TextArea,
+    // A plain projection remains available to find, spelling, and existing compose commands.
+    // With this opt-in surface, only the RTE editor mutates the document or owns undo.
+    rich_body: Option<Box<RichBody>>,
     pub(crate) writing: Option<super::composer_writing::Popup>,
     pub(crate) writing_enabled: bool,
     writing_base: Option<StepId>,
@@ -367,6 +376,7 @@ impl Composer {
         fields[Fld::Subject as usize].0.field_mut().set_text(&o.subject);
         let doc = crate::rte::doc();
         let rich = has_draft_formatting(&doc);
+        let rich_body = opt_in_body(&doc);
         let (text, quote, images) = lift_body(doc);
         let mut body = crate::ui::caret::style(TextArea::with_text(&text)).undo_reports(true).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
         body.set_caret(0);
@@ -387,6 +397,7 @@ impl Composer {
             show_cc: !o.cc.is_empty() || !o.bcc.is_empty(),
             fields,
             body,
+            rich_body,
             writing: None,
             writing_enabled: !crate::automation::enabled() && !crate::ui::demo::enabled()
                 && !crate::ai::Config::load_local().hidden,
@@ -589,6 +600,7 @@ impl Composer {
     pub fn find_step(&mut self, forward: bool) {
         if self.find.is_none() { return; }
         if forward { self.body.find_next(); } else { self.body.find_previous(); }
+        if let Some(rich) = &mut self.rich_body { rich.select(self.body.selection()); }
     }
 
     pub fn close_find(&mut self) {
@@ -609,7 +621,7 @@ impl Composer {
     }
 
     pub fn spelling_at(&self, x: f32, y: f32) -> Option<(std::ops::Range<usize>, String)> {
-        if !self.body_rect.contains(x, y) || self.body.preedit().is_some() { return None; }
+        if !self.body_rect.contains(x, y) || self.body_composing() { return None; }
         let range = self.spelling.at(x, y)?;
         Some((range.clone(), self.body.text()[range].to_string()))
     }
@@ -624,12 +636,14 @@ impl Composer {
         };
         if let Some(range) = issue {
             self.body.select_range(range.clone());
+            if let Some(rich) = &mut self.rich_body { rich.select(range.clone()); }
         }
     }
 
     /// At an image boundary, printable input starts its own paragraph. The text area's
     /// grapheme navigation and undo handle the image token itself as one character.
     pub fn insert_body_text(&mut self, text: &str) -> bool {
+        if self.rich_body.is_some() { return self.replace_preview(self.body.selection(), text); }
         let edit = if self.body.has_selection() { None } else {
             let at = self.body.caret().0;
             self.images.iter().find_map(|image| {
@@ -678,6 +692,7 @@ impl Composer {
 
     /// Finish the native typing run when the app moves focus or opens its own menu.
     pub(super) fn seal_body_edit(&mut self) {
+        if let Some(rich) = &mut self.rich_body { rich.editor.break_group(); }
         self.body.end_undo_step();
         self.take_body_undo_events();
     }
@@ -685,22 +700,72 @@ impl Composer {
     pub(super) fn prepare_body_menu(&mut self, pointer: Option<(&mut mdshared_ui::gfx::Gfx, Area, (f32, f32))>) {
         if let Some((gfx, area, at)) = pointer {
             // Keep the text area's right-click selection and paste position.
-            self.body.secondary_press(gfx, area, at);
+            if let Some(rich) = &mut self.rich_body {
+                rich.secondary_press(gfx, area, at.0, at.1);
+                self.sync_rich_preview();
+            } else {
+                self.body.secondary_press(gfx, area, at);
+            }
         }
         self.body.close_menu();
         self.seal_body_edit();
     }
 
     fn replace_preview(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
+        if let Some(rich) = &mut self.rich_body {
+            let changed = rich.replace(range, text);
+            if changed { self.sync_rich_preview(); }
+            return changed;
+        }
         self.edit_body(|body| body.replace_range(range, text))
     }
 
     pub(super) fn body_menu_action(&mut self, action: mdshared_ui::textarea::MenuAction) -> bool {
+        if let Some(rich) = &mut self.rich_body {
+            let outcome = rich.menu(action);
+            self.sync_rich_preview();
+            return outcome == mdshared_ui::textarea::Outcome::Edited;
+        }
         self.edit_body(|body| body.apply_menu(action))
+    }
+
+    pub(super) fn body_menu_enabled(&self, action: mdshared_ui::textarea::MenuAction, plain: bool) -> bool {
+        use mdshared_ui::textarea::MenuAction;
+        match (self.rich_body.as_ref(), action) {
+            (Some(rich), MenuAction::Undo) => rich.editor.can_undo(),
+            (Some(rich), MenuAction::Redo) => rich.editor.can_redo(),
+            _ => plain,
+        }
+    }
+
+    pub(super) fn body_composing(&self) -> bool {
+        self.rich_body.as_ref().map_or_else(|| self.body.preedit().is_some(), |rich| rich.composing())
+    }
+
+    pub(super) fn rich_body_active(&self) -> bool { self.rich_body.is_some() }
+
+    pub(super) fn cancel_body_ime<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>) {
+        if let Some(rich) = &mut self.rich_body { rich.cancel_ime(cx); }
+    }
+
+    fn sync_rich_preview(&mut self) {
+        let Some(rich) = &self.rich_body else { return; };
+        if self.body.text() != rich.text() {
+            self.body.set_text(rich.text());
+        }
+        let range = rich.selection();
+        if self.body.selection() != range {
+            self.body.select_range(range);
+        }
     }
 
     pub(super) fn body_event<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>, area: Area,
         focused: bool, event: &mdshared_ui::host::Event) -> mdshared_ui::textarea::Outcome {
+        if let Some(rich) = &mut self.rich_body {
+            let outcome = rich.event(cx, area, focused, event);
+            if outcome.redraw() { self.sync_rich_preview(); }
+            return outcome;
+        }
         let outcome = self.body.on_event(cx, area, focused, event);
         if self.body.menu_open() { self.body.end_undo_step(); }
         self.take_body_undo_events();
@@ -708,6 +773,9 @@ impl Composer {
     }
 
     pub(super) fn set_body_text(&mut self, text: &str) {
+        if self.rich_body.is_some() {
+            self.rich_body = Some(Box::new(RichBody::new(crate::rte::model::Doc::from_text(&crate::rte::quote::clean(text)))));
+        }
         self.body.set_text(text);
         self.take_body_undo_events();
     }
@@ -742,6 +810,7 @@ impl Composer {
                 || compose::quote_has_inline_images(self.quote.as_ref().map(|q| q.origin.html.as_str())))
         } else {
             !inline_images && self.quote.is_none()
+                && !self.rich_body.as_ref().is_some_and(|b| has_draft_formatting(&b.editor.doc))
         };
         Fields {
             to: self.recip[0].clone(),
@@ -794,6 +863,11 @@ impl Composer {
     /// Copies the body into `compose`'s document, when it changed.
     pub fn sync_body(&mut self) {
         if !self.body_dirty { return; }
+        if let Some(rich) = &self.rich_body {
+            crate::rte::set_doc(rich.editor.doc.clone());
+            self.body_dirty = false;
+            return;
+        }
         if let Some((_, doc, quote, _)) = self.writing_edits.iter().rev().find(|(id, ..)| *id == self.writing_state()) {
             let body = self.body.text();
             let (visible, _) = crate::rte::quote::QuoteView::lift(&self.writing_projection(doc, body));
@@ -1015,6 +1089,16 @@ impl Composer {
             // A rich block can change its plain projection, such as list numbering.
             None => (0..target.original.len(), new.as_str()),
         };
+        if let Some(rich) = &mut self.rich_body {
+            if !RichBody::supported(&doc) { return false; }
+            rich.apply_doc(doc, range.start + preview.len());
+            self.sync_rich_preview();
+            self.body_dirty = true;
+            self.sync_body();
+            self.spelling.body_changed();
+            self.note.clear();
+            return true;
+        }
         let old_id = self.writing_state();
         let old_bytes = (!self.writing_edits.iter().any(|(id, ..)| *id == old_id))
             .then(|| snapshot_bytes(&before, self.quote.as_ref()));
@@ -1105,13 +1189,16 @@ impl Composer {
     pub fn reload_body(&mut self) {
         let doc = crate::rte::doc();
         let rich = has_draft_formatting(&doc);
+        let rich_body = opt_in_body(&doc);
         let (text, quote, mut images) = lift_body(doc);
         for image in &mut images {
             image.thumbnail = self.images.iter().find(|old| old.block == image.block)
                 .and_then(|old| old.thumbnail.clone());
         }
         self.images = images;
+        self.rich_body = None;
         self.set_body_text(&text);
+        self.rich_body = rich_body;
         self.rich_body_text = rich.then_some(text);
         self.body.set_caret(0);
         self.quote = quote;
@@ -1406,7 +1493,7 @@ impl Composer {
     /// The suggestion, while it still belongs to the text, the caret, To and the sender.
     pub fn ghost_shown(&self) -> Option<&crate::smart_compose::Ghost> {
         let g = self.ghost.as_ref()?;
-        (self.body.preedit().is_none() && g.current(self.body.text(), self.body.caret().0, self.body.has_selection(), self.ghost_key())).then_some(g)
+        (!self.body_composing() && g.current(self.body.text(), self.body.caret().0, self.body.has_selection(), self.ghost_key())).then_some(g)
     }
 
     /// Takes the suggestion (Tab, or Right at the end of the line): its text goes in at the caret
@@ -2146,14 +2233,28 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let body_area = Area::new(inner, Face::Ui, m.composer_text_size(), p.scale);
     let focused = look.focus == Some(Part::Body);
     let clip = p.clip(Rect::new(x, y, w, body_h));
-    let caret = c.body.draw(p, body_area, &colors, focused, super::caret::on(look.caret_on && focused, inner));
-    let bars = c.body.bars(p.gfx, body_area);
-    c.spelling.draw(p, &mut c.body, body_area, caret, pal.danger);
+    let caret_on = super::caret::on(look.caret_on && focused, inner);
+    let (caret, candidate, rich_line, bars) = if let Some(rich) = &mut c.rich_body {
+        let frame = rich.draw(p, body_area, pal, focused, caret_on, hot(Part::Body), c.body.matches());
+        if !rich.composing() {
+            c.spelling.draw_mapped(p, body_area, Some((c.body.caret().0, frame.caret)), pal.danger, |_, issues| {
+                let indices = super::composer_spell::visible_issues(issues, frame.visible());
+                (indices.start, frame.rects(inner.x, &issues[indices]))
+            });
+        }
+        (Some(frame.caret), frame.candidate, Some(frame.line), (None, None))
+    } else {
+        let caret = c.body.draw(p, body_area, &colors, focused, caret_on);
+        let bars = c.body.bars(p.gfx, body_area);
+        c.spelling.draw(p, &mut c.body, body_area, caret, pal.danger);
+        let candidate = caret.and_then(|r| mdshared_ui::richtext::ime::candidate_area(r, inner));
+        (caret, candidate, None, bars)
+    };
     // the suggested greeting or sign-off after the caret, in the placeholder's ink (a moved caret
     // or another edit has made it stale: it goes)
     // the body without the keyboard drops it too (it is not shown, and Tab is not its)
     if c.ghost.is_some() && (!focused || c.ghost_shown().is_none()) { c.ghost = None; }
-    let line = if focused && c.ghost.is_some() { c.body.caret_line_box(p.gfx, body_area) } else { None };
+    let line = if focused && c.ghost.is_some() { rich_line.or_else(|| c.body.caret_line_box(p.gfx, body_area)) } else { None };
     if let (Some(g), Some(line), Some(caret)) = (c.ghost_shown(), line, caret) {
         // the name line goes under the caret's line when that is free; over text, or over the
         // "•••" pill that sits right under the last line, it would hide them, so then it follows
@@ -2344,7 +2445,10 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             c.parts.push((Part::Sugg(i as u16), rr));
         }
     }
-    let caret_abs = caret.filter(|_| focused);
+    let caret_abs = candidate.filter(|_| focused).map(|r| {
+        let (x, y) = p.origin();
+        Rect::new(r.x + x as f32 / p.scale, r.y + y as f32 / p.scale, r.w, r.h)
+    });
     // the keyboard's place on the buttons
     if look.ring {
         if let Some(r) = look.focus.filter(|f| !matches!(f, Part::Field(_) | Part::Body | Part::Find)).and_then(|f| c.rect(f)) {

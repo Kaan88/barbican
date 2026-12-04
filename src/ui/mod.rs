@@ -26,6 +26,7 @@ pub mod background;
 pub mod body_menu;
 pub mod composer;
 mod composer_dialog;
+mod composer_rich;
 mod composer_spell;
 pub(crate) mod composer_writing;
 mod confirm;

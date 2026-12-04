@@ -2874,3 +2874,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 ### Merge at 42f4be7
 
 - Keep the Assistant provider box, context label and Actions font metrics from the font pass alongside the settings Popover and transcript Feed. Both lane probe sets run on private desktops. Review captures are in `../review/img/v35-pin6/merge-42f4be7/`.
+
+## v35-rich1
+
+- Pin mdshared-ui, mdshared-app and mdshared-text to toolkit `3166581`. The host keeps default Reveal and picks up #254.
+- `MDMAIL_RICH_COMPOSE=1` opts paragraph drafts into `richtext::block`. `rte::Editor` owns edits and undo. A plain projection supplies find, spelling, Smart Compose and writing help. Quotes, CID images and protected signatures use the existing composer. The default is the existing composer.
+- The new body uses one toolkit geometry for paint, hit tests, selection and IME. Cross-paragraph IME preedit uses a temporary joined layout. Escape leaves the original selection and a commit is one undo step. Both composers send the current candidate rectangle on every frame.
+- Windows hand check for both bodies: Japanese IME and Pinyin conversion, commit and cancellation, selection over a paragraph break, candidate placement after arrows/wheel and a DPI change, and dead keys and Win+. emoji. Flash recording is arranged separately by the owner.
+- Windows passed 2,275 unit tests and both integration tests, with 44 ignored. The release built without warnings. All 72 light and dark probes passed across the opt-in and default composers on unswitched private desktops. Keyboard selection, editing, Undo and Redo, Find, and the outgoing body passed in both modes. Review pairs are in ../review/img/v35-rich1/.
