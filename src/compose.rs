@@ -22,8 +22,8 @@ struct State {
     identities: Vec<String>,
     identity_ids: Vec<String>,
     identity_names: Vec<String>,
-    /// The identity a template chose; it survives the identity list being fetched again.
-    template_identity: Option<String>,
+    /// The selected identity survives a refresh of the identity list.
+    picked_identity: Option<String>,
     /// (text, html) signature per identity.
     signatures: Vec<(String, String)>,
     kind_new: bool,
@@ -469,7 +469,7 @@ pub fn set_ordered_identities(ids: &[Value], reply: &ReplyFrom) -> (usize, Optio
     let p = crate::settings::Settings::load();
     let resolved = resolve_reply_identity(ids, reply, p.bool("autoSelectReplyIdentity", false), &p.str("replyIdentityMatch", "domain"));
     let idx = resolved.as_ref().map(|r| r.0).unwrap_or(0);
-    let idx = ST.with(|s| s.borrow().template_identity.clone()).and_then(|t| identity_position(&t)).unwrap_or(idx);
+    let idx = ST.with(|s| s.borrow().picked_identity.clone()).and_then(|id| identity_position(&id)).unwrap_or(idx);
     // Bulwark: the catch-all rewrite (or a draft's own sender) turns From into a
     // name and an address to edit, sent through the anchor identity
     (idx, resolved.and_then(|r| r.1))
@@ -654,7 +654,7 @@ pub struct Opening {
 pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) -> Opening {
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
-    ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); s.template_identity = None; });
+    ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); });
     let mut o = Opening::default();
     // replies and forwards come from the identity the message reached (Bulwark)
     o.reply = match (&kind, m) {
@@ -2069,11 +2069,9 @@ pub fn sender_name(f: &Fields) -> String {
     ST.with(|s| s.borrow().identity_names.get(f.from_index.max(0) as usize).cloned()).unwrap_or_default().trim().to_string()
 }
 
-/// A template picked this identity: kept when the identities are fetched again. Returns its
-/// From position when the identities are known already.
+/// Select an identity through the draft opening flow, even before the From list is loaded.
 pub fn choose_identity(id: &str) -> Option<usize> {
-    // remembered even when the identities are not fetched yet: set_identities applies it then
-    ST.with(|s| s.borrow_mut().template_identity = Some(id.to_string()));
+    ST.with(|s| s.borrow_mut().picked_identity = Some(id.to_string()));
     identity_position(id)
 }
 

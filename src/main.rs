@@ -84,8 +84,6 @@ mod settings_sync;
 #[cfg(test)]
 mod settings_wiring_tests;
 mod sieve;
-mod templates;
-mod tplflow;
 mod spam;
 // composer extras (p2-composer)
 mod autosave;

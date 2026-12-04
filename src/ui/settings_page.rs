@@ -242,7 +242,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "appearance" => "Customise the look and feel of mdmail.",
         "accessibility" => "Reading, contrast, motion and the keyboard.",
         "reading" => "The message list, opening messages, attachments and deleting.",
-        "composing" => "Writing, replying, signatures, sending and templates.",
+        "composing" => "Writing, replying, signatures and sending.",
         "rules" => "The automatic reply while you are away, and the rules the server runs on new mail.",
         "folders" => "Your folders, and messages deleted for good that the server can still put back.",
         "calendar" => "Views, working days, calendars and tasks.",

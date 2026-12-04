@@ -31,7 +31,17 @@ use std::collections::HashMap;
 const NS: &str = "org.barbican.settings";
 const FORMAT: i64 = 1;
 /// Stalwart's limit for one metadata value (the value's JSON in UTF-8).
-pub const MAX_ENTRY_BYTES: usize = crate::templates::MAX_ENTRY_BYTES;
+pub const MAX_ENTRY_BYTES: usize = 8192;
+
+#[cfg(test)]
+fn valid_metadata_key(key: &str) -> bool {
+    key.len() <= 120 && key.split('.').all(|p| {
+        let mut c = p.chars();
+        c.next().is_some_and(|f| f.is_ascii_lowercase() || f.is_ascii_digit()) && c.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '-')
+    })
+}
+
+fn value_bytes(v: &Value) -> usize { serde_json::to_string(v).map_or(0, |s| s.len()) }
 /// A mailbox holds at most 64 KB of shared metadata, shared with Bulwark's templates in the same
 /// Inbox (lib/jmap/bulwark-metadata.ts:8), and a push briefly holds two generations: the blob is
 /// kept to 20 KB in all (its parts' JSON), in at most 4 parts. Pulled data is held to the same.
@@ -172,8 +182,8 @@ fn fits(k: &Kind, v: &Value) -> bool {
         Kind::Days => v.as_array().is_some_and(|a| a.len() <= 7 && a.iter().all(|x| x.as_i64().is_some_and(|d| (0..7).contains(&d)))),
         Kind::Retention => v.as_i64().is_some_and(|n| (0..=crate::settings::RETENTION_MAX).contains(&n)),
         Kind::Delimiter => v.as_str().is_some_and(crate::identities::valid_delimiter),
-        Kind::Obj => v.as_object().is_some_and(|o| o.len() <= MAX_ITEMS) && crate::templates::value_bytes(v) <= MAX_VALUE_BYTES,
-        Kind::Arr => v.as_array().is_some_and(|a| a.len() <= MAX_ITEMS) && crate::templates::value_bytes(v) <= MAX_VALUE_BYTES,
+        Kind::Obj => v.as_object().is_some_and(|o| o.len() <= MAX_ITEMS) && value_bytes(v) <= MAX_VALUE_BYTES,
+        Kind::Arr => v.as_array().is_some_and(|a| a.len() <= MAX_ITEMS) && value_bytes(v) <= MAX_VALUE_BYTES,
     }
 }
 
@@ -358,7 +368,7 @@ pub fn encode(settings: &Map<String, Value>, updated: &str, gen: &str) -> Result
     let text = json!({"format": FORMAT, "settings": settings}).to_string();
     if text.len() > MAX_BLOB_BYTES { return Err(format!("Your settings are too big to sync ({} of {} bytes).", text.len(), MAX_BLOB_BYTES)); }
     let parts = chunk(&text);
-    let stored: usize = parts.iter().map(|p| crate::templates::value_bytes(&json!(p))).sum();
+    let stored: usize = parts.iter().map(|p| value_bytes(&json!(p))).sum();
     if parts.len() > MAX_PARTS || stored > MAX_BLOB_BYTES { return Err(format!("Your settings are too big to sync ({stored} of {MAX_BLOB_BYTES} bytes).")); }
     let manifest = json!({"format": FORMAT, "updatedAt": updated, "gen": gen, "parts": parts.len(), "bytes": text.len(), "sha256": sha256_hex(&text)});
     Ok((parts.into_iter().enumerate().map(|(i, p)| (part_key(gen, i), Value::String(p))).collect(), manifest))
@@ -1286,8 +1296,8 @@ mod tests {
         let (parts, manifest) = encode(&s, "2026-11-25T10:00:00.000Z", "0a1b").unwrap();
         assert!(parts.len() > 1, "{}", parts.len());
         for (k, v) in &parts {
-            assert!(crate::templates::value_bytes(v) <= MAX_ENTRY_BYTES, "{k}");
-            assert!(crate::templates::valid_key(k.strip_prefix("org.barbican.").unwrap()), "{k}");
+            assert!(value_bytes(v) <= MAX_ENTRY_BYTES, "{k}");
+            assert!(valid_metadata_key(k.strip_prefix("org.barbican.").unwrap()), "{k}");
         }
         assert_eq!(manifest["parts"], parts.len());
         let Remote::Blob { manifest: m, settings, .. } = decode(&meta_of(&parts, &manifest)) else { panic!() };
@@ -1339,7 +1349,7 @@ mod tests {
         let mut ok = Map::new();
         ok.insert("x".into(), json!("y".repeat(MAX_BLOB_BYTES - 200)));
         let (parts, _) = encode(&ok, "2026-11-25T10:00:00.000Z", "aa").unwrap();
-        assert!(parts.len() <= MAX_PARTS && parts.iter().map(|p| crate::templates::value_bytes(&p.1)).sum::<usize>() <= MAX_BLOB_BYTES);
+        assert!(parts.len() <= MAX_PARTS && parts.iter().map(|p| value_bytes(&p.1)).sum::<usize>() <= MAX_BLOB_BYTES);
         let d = describe(None, Some("Your settings are too big to sync (25000 of 20480 bytes)."));
         assert!(d.contains("Sign-ins") && d.ends_with("Last sync failed: Your settings are too big to sync (25000 of 20480 bytes)."), "{d}");
         assert!(describe(Some(UNSUPPORTED), None).starts_with("Not available"));
