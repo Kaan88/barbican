@@ -4,8 +4,7 @@
 //! attachment cards (open, save, thumbnails), the conversation's cards (`window/thread_web.rs`), the still of the page under
 //! a popup or in a screenshot, and the automation channel's reader probes.
 //!
-//! In the demo nothing leaves the process: a link, an unsubscribe, a receipt, an invitation
-//! answer or "open attachment" say what they would do (and the probes record it), so a test run
+//! In the demo nothing leaves the process: a link, an unsubscribe, a receipt or "open attachment" say what they would do (and the probes record it), so a test run
 //! starts no browser and no other program.
 use super::*;
 use super::winmenu::WinMenu;
@@ -23,7 +22,6 @@ pub enum Pick {
     Acct(Acct),
     Do(Cmd),
     From(usize),
-    Classification(Option<crate::classification::Label>),
     Spelling(std::ops::Range<usize>, String, crate::ui::composer::SpellAction),
     Writing(crate::ui::composer_writing::Entry),
     WritingChoice(crate::ui::composer_writing::Choice, usize),
@@ -62,7 +60,6 @@ pub enum Cmd {
     Tag,
     /// The tag flyout's "Create tag" and "Manage tags": the settings page that holds the tags.
     ManageTags,
-    Phish,
     Source,
     ForwardAttachment,
     Files(Option<usize>),
@@ -453,7 +450,7 @@ impl Shell {
                 let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot(), may_send_receipt);
                 self.followup(f);
             }
-            None => crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now)),
+            None => crate::reader::loaded_offline(&m, id),
         }
         // the conversation as cards in date order (`window/thread_web.rs`); first, so the page
         // takes the card's colour
@@ -464,14 +461,8 @@ impl Shell {
         self.want_thumbs();
     }
 
-    /// The background work a shown message starts (an invitation to read, an automatic receipt).
+    /// The background work a shown message starts (an automatic receipt).
     fn followup(&mut self, f: crate::reader::Followup) {
-        if let Some(job) = f.invite {
-            std::thread::spawn(move || {
-                let r = crate::reader::load_invite(job);
-                post::hop(move |sh, cx| { if crate::reader::invite_loaded(r) { sh.refresh_banners(); cx.request_redraw_all(); } });
-            });
-        }
         if let Some((c, m)) = f.auto_receipt {
             let id = m["id"].as_str().unwrap_or("").to_string();
             crate::mdn::mark_sent(&c, &id);
@@ -498,7 +489,7 @@ impl Shell {
     // ---------------- banners ----------------
 
     /// The open message's banners: the spam verdict, remote images blocked, then the reader's
-    /// (phishing, long message, invitation, read receipt, mailing list).
+    /// (phishing, long message, read receipt, mailing list).
     pub(crate) fn refresh_banners(&mut self) {
         let mut v: Vec<BannerView> = Vec::new();
         self.reader.show_clean_spam = crate::ai::Config::load_local().show_clean_spam;
@@ -575,42 +566,6 @@ impl Shell {
             ("unsub", "confirm") => self.unsubscribe(cx, &id),
             ("mdn", "send") => self.on_server(&id, Banner::Receipt, "Read receipt sent.", |login, owner, m| crate::mdn::send(login, owner, m, false)),
             ("mdn", "ignore") => crate::reader::ignore_receipt(),
-            ("invite", st @ ("accepted" | "tentative" | "declined")) => {
-                let st = st.to_string();
-                let input = crate::reader::invite_answer_input();
-                let said = format!("You answered: {label}.");
-                self.on_server(&id, Banner::Invite, &said, move |c, _, _| {
-                    let (ev, mine) = input.ok_or("The invitation is not read yet.")?;
-                    crate::invite::answer(c, &ev, &mine, &st).map(|_| ())
-                });
-            }
-            // a cancellation: asked in the banner first (G-002), then planned again on the
-            // calendar as it is now and removed, telling nobody (Bulwark handleRemoveCancelled)
-            ("invite", "remove") => step(Banner::Invite, Step::Confirm),
-            ("invite", "keep") => step(Banner::Invite, Step::Idle),
-            // the second press of a double click on "Remove from calendar" is not a confirmation
-            ("invite", "confirm-remove") if !crate::reader::invite_confirm_ready(std::time::Instant::now(), mdshared_ui::platform::double_click_time()) => {
-                self.rx.last.push_str(" (inside a double click: ignored)");
-            }
-            ("invite", "confirm-remove") => {
-                let input = crate::reader::invite_change_input();
-                self.on_server(&id, Banner::Invite, "Removed from your calendar.", move |c, _, _| {
-                    let (ev, sender, _) = input.ok_or("The cancellation is not read yet.")?;
-                    crate::invite::remove_cancelled(c, &ev, sender.as_deref()).map(|_| ())
-                });
-            }
-            // a counter proposal to an event the user organises (G-001, Bulwark handleApplyProposal):
-            // the stored event read again, changed, and the attendees told by the server
-            ("invite", "apply") => {
-                let input = crate::reader::invite_change_input();
-                self.on_server(&id, Banner::Invite, "Proposed changes applied.", move |c, _, _| {
-                    let (ev, sender, mine) = input.ok_or("The proposal is not read yet.")?;
-                    let zone = iana_time_zone::get_timezone().unwrap_or_default();
-                    crate::invite::apply_proposal(c, &ev, sender.as_deref(), &mine, &zone).map(|_| ())
-                });
-            }
-            ("phish", "confirm") => self.ask_phishing(cx, vec![id.clone()], false),
-            ("phish", _) => step(Banner::Phishing, Step::Idle),
             ("source", "copy") => { self.status = if crate::platform::copy_text(&crate::reader::source_text()) { "Source copied.".into() } else { "Could not copy source.".into() }; }
             ("source", "save") => self.save_eml(cx),
             ("source", "close") => { self.close_reader_source(cx); }
@@ -623,8 +578,7 @@ impl Shell {
 
     /// A banner action that writes to the server: busy, then done or failed (the demo says what
     /// it would have done and sends nothing).
-    /// `work` gets the open message's own login (what sends: a receipt, an unsubscribe mail, an
-    /// invitation's answer from that login's own calendar) and the client of the account the
+    /// `work` gets the open message's own login (what sends a receipt or an unsubscribe mail) and the client of the account the
     /// message is in (that login scoped to a shared account; what a flag on the message goes
     /// through). Never the account on screen for another login's message: a receipt for it would
     /// go out from this login and flag the message here with the same id. When that login is not
@@ -654,9 +608,6 @@ impl Shell {
                 if ok && matches!(b, Banner::Unsubscribe) { sh.status = done.clone(); }
                 let s = match res { Ok(()) => Step::Done(done), Err(e) => Step::Failed(e) };
                 let open = crate::reader::set_banner_step(&id, b, s);
-                // an answer, a removal or an applied proposal changed the calendar: the open
-                // calendar and the reminders read it again
-                if ok && matches!(b, Banner::Invite) { sh.calendar_changed(cx); }
                 if open { sh.refresh_banners(); cx.request_redraw_all(); }
             });
         });
@@ -1180,9 +1131,6 @@ impl Shell {
         items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").enabled(enabled("archive")).into());
         items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").enabled(enabled(if junk { "notspam" } else { "spam" })).into());
         items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").enabled(enabled("delete")).danger());
-        if !from_list || self.demo || crate::phish::setup_cached().is_some() {
-            items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into());
-        }
         // "Find emails from <sender>": the search box with from:
         if let Some(addr) = first["from"][0]["email"].as_str().filter(|_| one) {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
@@ -1232,7 +1180,6 @@ impl Shell {
             let item = Item::new(d(cmd), label).icon(t.icon()).enabled(self.shared_tool_error(t).is_none());
             items.push(if t == Tool::Delete { item.danger() } else { item.into() });
         }
-        items.push(Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into());
         let base_items = items.len();
         if let Some(id) = ids.first().filter(|id| self.can_write_row(id)) {
             let pinned = mail::email(id).is_some_and(|m| m["keywords"]["$pinned"] == true);
@@ -1447,7 +1394,6 @@ impl Shell {
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
             }
             Cmd::Tag => { if let Some(l) = live { let p = self.pointer; self.tag_menu_ids(cx, l, expand, p); } }
-            Cmd::Phish => self.ask_phishing(cx, ids, expand),
             Cmd::Source if open.as_deref() == Some(reader_id) && self.close_reader_source(cx) => {}
             Cmd::Source => self.reader_source(cx, reader_id),
             Cmd::ForwardAttachment => self.forward_attachment(cx, reader_id),
@@ -2331,13 +2277,6 @@ impl Shell {
                     None => format!("no banner {key} with action {act}"),
                 }
             }
-            // the demo's invitation as a cancellation or a counter proposal (its banner's buttons)
-            "invite-demo" => {
-                if !crate::reader::demo_invite(rest.trim()) { return Some("usage: invite-demo cancel|counter (the demo's open invitation)".into()); }
-                self.refresh_banners();
-                cx.request_redraw_all();
-                "ok".into()
-            }
             // Copy code's preview: `code-preview "json string"` (or plain text) opens it as a button
             // click would; `code-preview copy|cancel|key K`
             "code-preview" => {
@@ -2533,33 +2472,19 @@ pub(super) fn menu_message(ids: &[String], list: impl Fn(&str) -> Option<Value>,
     list(id).or_else(|| open.filter(|m| m["id"].as_str() == Some(id.as_str())).cloned())
 }
 
-/// Whether "Report phishing" may ask for the menu's message: one message, and the open one (the
-/// question is its banner). Err: what to say instead.
-pub(super) fn phish_target(ids: Option<&[String]>, open: Option<&str>) -> Result<(), &'static str> {
-    match ids {
-        Some([one]) if Some(one.as_str()) == open => Ok(()),
-        Some([_]) => Err("Open that message to report it as phishing."),
-        _ => Err("Report phishing one message at a time."),
-    }
-}
-
 #[cfg(test)]
 mod body_menu_target_tests {
-    use super::{menu_message, phish_target};
+    use super::menu_message;
     use serde_json::json;
 
     #[test]
-    fn a_menu_reads_and_reports_its_own_message() {
+    fn a_menu_reads_its_own_message() {
         let open = json!({"id": "B", "keywords": {"$flagged": true}});
         let ids = vec!["A".to_string()];
         // A is not in the list and not open: no state is borrowed from B
         assert_eq!(menu_message(&ids, |_| None, Some(&open)), None);
         assert_eq!(menu_message(&["B".to_string()], |_| None, Some(&open)), Some(open.clone()));
         assert_eq!(menu_message(&ids, |i| Some(json!({"id": i})), Some(&open)), Some(json!({"id": "A"})));
-        assert!(phish_target(Some(&["B".to_string()]), Some("B")).is_ok());
-        assert!(phish_target(Some(&ids), Some("B")).is_err(), "the menu's message, not the open one");
-        assert!(phish_target(Some(&["A".to_string(), "B".to_string()]), Some("B")).is_err());
-        assert!(phish_target(None, Some("B")).is_err());
     }
 }
 

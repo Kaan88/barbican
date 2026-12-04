@@ -22,8 +22,8 @@ struct State {
     identities: Vec<String>,
     identity_ids: Vec<String>,
     identity_names: Vec<String>,
-    /// The identity a template chose; it survives the identity list being fetched again.
-    template_identity: Option<String>,
+    /// The selected identity survives a refresh of the identity list.
+    picked_identity: Option<String>,
     /// (text, html) signature per identity.
     signatures: Vec<(String, String)>,
     kind_new: bool,
@@ -477,7 +477,7 @@ pub fn set_ordered_identities(ids: &[Value], reply: &ReplyFrom) -> (usize, Optio
     let p = crate::settings::Settings::load();
     let resolved = resolve_reply_identity(ids, reply, p.bool("autoSelectReplyIdentity", false), &p.str("replyIdentityMatch", "domain"));
     let idx = resolved.as_ref().map(|r| r.0).unwrap_or(0);
-    let idx = ST.with(|s| s.borrow().template_identity.clone()).and_then(|t| identity_position(&t)).unwrap_or(idx);
+    let idx = ST.with(|s| s.borrow().picked_identity.clone()).and_then(|id| identity_position(&id)).unwrap_or(idx);
     // Bulwark: the catch-all rewrite (or a draft's own sender) turns From into a
     // name and an address to edit, sent through the anchor identity
     (idx, resolved.and_then(|r| r.1))
@@ -670,7 +670,7 @@ pub fn start_for_login(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[S
 fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], other_addresses: Vec<String>) -> Opening {
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
-    ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); s.template_identity = None; });
+    ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); });
     let mut o = Opening::default();
     // replies and forwards come from the identity the message reached (Bulwark)
     o.reply = match (&kind, m) {
@@ -1250,23 +1250,11 @@ fn pre_send_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Int
     None
 }
 
-/// Bulwark external-recipient-confirm.tsx: its own stage after the composer's own checks (ORDER 40),
-/// so another warning confirmed first never hides the list of outside recipients. Off unless the
-/// setting is on (decisions.md D-262). `mine`: the user's own addresses.
-fn external_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Intent, mine: &[String]) -> Option<String> {
-    crate::trust::recipient_warning(prefs.bool(crate::trust::RECIPIENT_CONFIRM_KEY, false), &o.to, &o.cc, &o.bcc, &crate::trust::own_domains(mine), retry_advice(intent))
-}
-
-/// Which check raised the warning the user has just seen.
-/// In the order they run: a confirmed stage also covers the ones before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Stage { Builtin, External }
-
 thread_local! {
     /// The last pre-send warning, the draft (fingerprint) and the action it was raised for. Pressing Send
-    /// again for the same draft AND the same action acknowledges that stage; any change to either makes the
+    /// again for the same draft AND the same action acknowledges the warning; any change to either makes the
     /// check run again, so a hold from a scheduling attempt never authorises a plain Send (or another time).
-    static HELD: std::cell::Cell<Option<(u64, Intent, Stage)>> = const { std::cell::Cell::new(None) };
+    static HELD: std::cell::Cell<Option<(u64, Intent)>> = const { std::cell::Cell::new(None) };
     /// The draft (fingerprint) "Send this message now?" was asked for: the next Send of it goes on,
     /// whatever the status line says by then (an autosave rewrites it).
     static CONFIRM_ASKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -1287,24 +1275,9 @@ fn draft_fingerprint(o: &Outgoing) -> u64 {
     h.finish()
 }
 
-/// The staged send gate: built-in warnings first, then the outside-recipient list. A stage the user already
-/// confirmed for this exact draft is skipped, later stages still run (a confirmed empty-subject warning
-/// does not skip the outside list).
-fn gate(held: Option<(u64, Intent, Stage)>, fp: u64, intent: Intent, builtin: impl FnOnce() -> Option<String>, external: impl FnOnce() -> Option<String>) -> Result<(), (Stage, String)> {
-    let acked = held.filter(|(f, a, _)| *f == fp && *a == intent).map(|(_, _, s)| s);
-    let pending = |s: Stage| acked.is_none_or(|a| a < s);
-    if pending(Stage::Builtin) {
-        if let Some(w) = builtin() { return Err((Stage::Builtin, w)); }
-    }
-    if pending(Stage::External) {
-        if let Some(w) = external() { return Err((Stage::External, w)); }
-    }
-    Ok(())
-}
-
 /// The user has seen a warning for exactly this draft and this action.
 fn acknowledged(fp: u64, intent: Intent) -> bool {
-    HELD.with(|h| h.get()).is_some_and(|(f, a, _)| f == fp && a == intent)
+    HELD.with(|h| h.get()) == Some((fp, intent))
 }
 
 /// What a press of Send (or a scheduled time) leads to.
@@ -1319,7 +1292,7 @@ pub enum SendCheck {
 }
 
 /// Bulwark's checks before a message goes out, staged: recipients, sendConfirmation, the
-/// composer's warnings, then outside recipients. `at`: the scheduled time (Unix ms) or None to
+/// composer's warnings. `at`: the scheduled time (Unix ms) or None to
 /// send now; `status`: the status line shown now (a second press after "Press Send again to send."
 /// confirms). What is typed in the recipient fields is committed to chips first (`f` changes:
 /// show its fields again).
@@ -1353,11 +1326,11 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
     }
     o.read_receipt = o.read_receipt || prefs.bool("requestReadReceiptDefault", false);
     if let Some(h) = o.html.as_mut() { *h = rte::html::without_marks(h); }
-    let held = HELD.with(|h| h.get());
-    let verdict = gate(held, fp, intent, || pre_send_warning(&o, prefs, intent), || external_warning(&o, prefs, intent, &crate::identity_addresses()));
-    if let Err((stage, w)) = verdict {
-        HELD.with(|h| h.set(Some((fp, intent, stage))));
-        return SendCheck::Stop(w);
+    if !warned {
+        if let Some(warning) = pre_send_warning(&o, prefs, intent) {
+            HELD.with(|h| h.set(Some((fp, intent))));
+            return SendCheck::Stop(warning);
+        }
     }
     let delay = prefs.prefs.get("sendDelaySeconds").and_then(|v| v.as_u64()).unwrap_or(5);
     clear_acks();
@@ -1799,38 +1772,6 @@ line two"), "{t:?}");
     }
 
     #[test]
-    fn external_recipients_are_confirmed_through_the_same_gate() {
-        let on = crate::settings::Settings::with_prefs(serde_json::json!({"externalRecipientConfirm": true, "attachmentReminderEnabled": false}).as_object().unwrap().clone());
-        let off = crate::settings::Settings::with_prefs(serde_json::json!({"attachmentReminderEnabled": false}).as_object().unwrap().clone());
-        let mine = vec!["me@example.test".to_string()];
-        let mut o = Outgoing::default();
-        o.to = "ann@example.test, Bob <bob@other.test>".into();
-        o.subject = "Hi".into();
-        o.text = "Hello".into();
-        assert!(external_warning(&o, &off, Intent::Send, &mine).is_none(), "off by default");
-        let sending = external_warning(&o, &on, Intent::Send, &mine).unwrap();
-        assert!(sending.contains("bob@other.test (To)") && !sending.contains("ann@example.test") && sending.contains("Press Send again"), "{sending}");
-        let scheduled = external_warning(&o, &on, Intent::Schedule(5), &mine).unwrap();
-        assert!(!scheduled.contains("Press Send") && scheduled.contains("Schedule send again"), "{scheduled}");
-        // an empty subject plus an outside recipient: the subject warning first, then the list
-        o.subject = String::new();
-        let fp = draft_fingerprint(&o);
-        let run = |held: Option<(u64, Intent, Stage)>| gate(held, fp, Intent::Send,
-            || pre_send_warning(&o, &off, Intent::Send), || external_warning(&o, &on, Intent::Send, &mine));
-        assert_eq!(run(None).unwrap_err().0, Stage::Builtin);
-        let e = run(Some((fp, Intent::Send, Stage::Builtin))).unwrap_err();
-        assert_eq!(e.0, Stage::External, "confirming the empty subject must not skip the outside list");
-        assert!(e.1.contains("bob@other.test"), "{}", e.1);
-        assert_eq!(run(Some((fp, Intent::Send, Stage::External))), Ok(()));
-        // with the empty subject allowed, the list is the first and only stop
-        assert_eq!(gate(None, fp, Intent::Send, || None, || external_warning(&o, &on, Intent::Send, &mine)).unwrap_err().0, Stage::External);
-        // a different recipient list is a different draft: asked again
-        let mut o2 = Outgoing::default();
-        o2.to = "carol@third.test".into();
-        assert_ne!(draft_fingerprint(&o2), fp);
-    }
-
-    #[test]
     fn delivered_to_headers() {
         let m = json!({"headers": [
             {"name": "X-Original-To", "value": " a@b.c"},
@@ -2052,39 +1993,22 @@ mod gate_tests {
         assert!(!set_draft_id("d2", gen + 1));
         assert_eq!(take_draft_id().as_deref(), Some("d1"));
     }
-    fn w(s: &str) -> Option<String> { Some(s.to_string()) }
-
-    #[test]
-    fn builtin_warning_does_not_skip_the_outside_list() {
-        // first Send: the built-in warning
-        assert_eq!(gate(None, 1, Intent::Send, || w("empty subject"), || panic!("the outside list runs after the built-in stage")), Err((Stage::Builtin, "empty subject".into())));
-        // second Send on the same draft: built-in confirmed, the outside list still runs and holds
-        assert_eq!(gate(Some((1, Intent::Send, Stage::Builtin)), 1, Intent::Send, || w("empty subject"), || w("outside")), Err((Stage::External, "outside".into())));
-        // third Send: both confirmed
-        assert_eq!(gate(Some((1, Intent::Send, Stage::External)), 1, Intent::Send, || w("empty subject"), || w("outside")), Ok(()));
-    }
-
     #[test]
     fn editing_the_draft_after_a_hold_runs_every_check_again() {
-        assert_eq!(gate(Some((1, Intent::Send, Stage::External)), 2, Intent::Send, || None, || w("outside")), Err((Stage::External, "outside".into())));
-        assert_eq!(gate(Some((1, Intent::Send, Stage::Builtin)), 2, Intent::Send, || w("empty subject"), || None), Err((Stage::Builtin, "empty subject".into())));
+        HELD.with(|h| h.set(Some((1, Intent::Send))));
+        assert!(acknowledged(1, Intent::Send));
+        assert!(!acknowledged(2, Intent::Send));
+        clear_acks();
     }
 
     #[test]
     fn changing_the_action_after_a_hold_runs_every_check_again() {
         let scheduled = Intent::Schedule(1_000);
-        let held = Some((1u64, scheduled, Stage::External));
-        // a plain Send is a different action: the scheduling hold does not authorise it
-        assert_eq!(gate(held, 1, Intent::Send, || None, || w("outside")), Err((Stage::External, "outside".into())));
-        // another time is a different action too
-        assert_eq!(gate(held, 1, Intent::Schedule(2_000), || None, || w("outside")), Err((Stage::External, "outside".into())));
-        // pressing Schedule again for the same draft and time confirms it
-        assert_eq!(gate(held, 1, scheduled, || None, || w("outside")), Ok(()));
-    }
-
-    #[test]
-    fn clean_draft_passes() {
-        assert_eq!(gate(None, 1, Intent::Send, || None, || None), Ok(()));
+        HELD.with(|h| h.set(Some((1, scheduled))));
+        assert!(!acknowledged(1, Intent::Send));
+        assert!(!acknowledged(1, Intent::Schedule(2_000)));
+        assert!(acknowledged(1, scheduled));
+        clear_acks();
     }
 
     #[test]
@@ -2193,266 +2117,14 @@ pub fn sender_name(f: &Fields) -> String {
     ST.with(|s| s.borrow().identity_names.get(f.from_index.max(0) as usize).cloned()).unwrap_or_default().trim().to_string()
 }
 
-/// A template picked this identity: kept when the identities are fetched again. Returns its
-/// From position when the identities are known already.
+/// Select an identity through the draft opening flow, even before the From list is loaded.
 pub fn choose_identity(id: &str) -> Option<usize> {
-    // remembered even when the identities are not fetched yet: set_identities applies it then
-    ST.with(|s| s.borrow_mut().template_identity = Some(id.to_string()));
+    ST.with(|s| s.borrow_mut().picked_identity = Some(id.to_string()));
     identity_position(id)
 }
 
 /// Position of identity `id` in the composing account's From list.
 pub fn identity_position(id: &str) -> Option<usize> { ST.with(|s| s.borrow().identity_ids.iter().position(|x| x == id)) }
-
-// ---------------- @mentions (G-075, Bulwark lib/recipient-mentions.ts) ----------------
-
-/// A person an "@" in the body can name. `adds` is set for a contact who is not on the message
-/// yet: picking them adds them to To (or Cc, per `mentionAddsRecipientTo`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Mention {
-    /// What goes after the "@" in the body.
-    pub label: String,
-    pub name: String,
-    pub email: String,
-    pub adds: bool,
-}
-
-fn letter_count(s: &str) -> usize { s.chars().filter(|c| c.is_alphabetic()).count() }
-
-/// The mailbox part of an address, without a +subaddress tag.
-fn local_part(email: &str) -> String {
-    let local = email.rsplit_once('@').map(|(l, _)| l).unwrap_or(email);
-    let base = local.split('+').next().unwrap_or(local);
-    (if base.is_empty() { local } else { base }).to_string()
-}
-
-/// "Mustermann, Max" is "Max Mustermann"; any other name as it is.
-fn natural_order(name: &str) -> String {
-    let parts: Vec<&str> = name.split(',').collect();
-    if parts.len() != 2 || parts[1].trim().is_empty() { return name.to_string(); }
-    format!("{} {}", parts[1].trim(), parts[0].trim())
-}
-
-/// "max.mustermann" is "Max", "anna-lena.schmidt" is "Anna-Lena"; none when the first part is a
-/// bare initial.
-fn given_from_local(local: &str) -> Option<String> {
-    let first = local.split(['.', '_']).next().unwrap_or("");
-    if letter_count(first) <= 1 { return None; }
-    let mut out = String::new();
-    let mut start = true;
-    for c in first.chars() {
-        if start && c.is_lowercase() { out.extend(c.to_uppercase()); } else { out.push(c); }
-        start = c == '-';
-    }
-    Some(out)
-}
-
-fn name_words(name: &str) -> Vec<String> {
-    natural_order(name).split_whitespace()
-        .map(|w| w.trim_start_matches(|c: char| !c.is_alphanumeric()).trim_end_matches(|c: char| !c.is_alphanumeric() && c != '.').to_string())
-        .filter(|w| !w.is_empty()).collect()
-}
-
-/// The given name in a display name ("Max Mustermann", "Mustermann, Max", "Dr. Max Mustermann");
-/// none when the name opens with a bare initial.
-fn given_from_display(name: &str) -> Option<String> {
-    let dotted = name.chars().collect::<Vec<_>>().windows(3).any(|w| w[0].is_alphabetic() && matches!(w[1], '.' | '_') && w[2].is_alphabetic());
-    if !name.contains(char::is_whitespace) && dotted { return given_from_local(name); }
-    for w in name_words(name) {
-        if letter_count(&w) <= 1 { return None; }
-        if w.ends_with('.') { continue; }
-        return Some(w);
-    }
-    None
-}
-
-/// Case and accents ignored, so "jue" finds juergen.mueller@ and "jü" finds Jürgen.
-fn fold(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.to_lowercase().chars() {
-        match c {
-            'ä' => out.push_str("ae"), 'ö' => out.push_str("oe"), 'ü' => out.push_str("ue"), 'ß' => out.push_str("ss"),
-            'à' | 'á' | 'â' | 'ã' | 'å' => out.push('a'), 'ç' => out.push('c'),
-            'è' | 'é' | 'ê' | 'ë' => out.push('e'), 'ì' | 'í' | 'î' | 'ï' => out.push('i'), 'ñ' => out.push('n'),
-            'ò' | 'ó' | 'ô' | 'õ' => out.push('o'), 'ù' | 'ú' | 'û' => out.push('u'), 'ý' | 'ÿ' => out.push('y'),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// A display name worth a label: not empty, not an address (capped: a reply all takes it from
-/// the incoming message).
-fn usable_name(name: &str) -> String {
-    let t: String = name.trim().chars().take(200).collect();
-    let t = match (t.chars().next(), t.chars().last()) {
-        (Some(a @ ('"' | '\'')), Some(b)) if a == b && t.chars().count() >= 2 => t[1..t.len() - 1].trim().to_string(),
-        _ => t,
-    };
-    if t.contains('@') { String::new() } else { t }
-}
-
-/// The first name to put after the "@". A firstname.lastname@ address tells which word of the
-/// display name is the first name, whatever its order; otherwise the display name's first word,
-/// or the address's first part when no name is known.
-pub fn mention_label(name: &str, email: &str) -> String {
-    let local = local_part(email);
-    let from_addr = given_from_local(&local);
-    let usable = usable_name(name);
-    if !usable.is_empty() {
-        let confirmed = match &from_addr {
-            Some(a) if local.contains(['.', '_']) => name_words(&usable).into_iter().find(|w| fold(w) == fold(a)),
-            _ => None,
-        };
-        if let Some(g) = confirmed.or_else(|| given_from_display(&usable)) { return g; }
-    }
-    from_addr.unwrap_or(local)
-}
-
-/// Two candidates who would both be "@Max" are told apart by full name, or by mailbox name where
-/// no name is known (and by mailbox name when even the full names match).
-fn distinguish(list: &mut [Mention]) {
-    let clashes = |list: &[Mention]| -> std::collections::HashSet<String> {
-        let mut seen = std::collections::HashSet::new();
-        let mut c = std::collections::HashSet::new();
-        for m in list { let k = m.label.to_lowercase(); if !seen.insert(k.clone()) { c.insert(k); } }
-        c
-    };
-    let c = clashes(list);
-    for m in list.iter_mut() {
-        if c.contains(&m.label.to_lowercase()) { m.label = if m.name.is_empty() { local_part(&m.email) } else { natural_order(&m.name) }; }
-    }
-    let c = clashes(list);
-    for m in list.iter_mut() { if c.contains(&m.label.to_lowercase()) { m.label = local_part(&m.email); } }
-}
-
-/// The recipients an "@" can name: To and Cc, groups expanded into their members, each address
-/// once. Bcc stays out on purpose: naming a blind-copied person in the body would show them to
-/// everyone.
-pub fn mention_recipients(to: &str, cc: &str) -> Vec<Mention> {
-    use crate::recipients as r;
-    let mut all = r::parse_list(to);
-    all.extend(r::parse_list(cc));
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<Mention> = r::expand(&all).into_iter()
-        .filter(|x| x.email.rfind('@').is_some_and(|i| i > 0) && seen.insert(x.email.to_lowercase()))
-        .map(|x| { let name = usable_name(&x.name); Mention { label: mention_label(&name, &x.email), name, email: x.email, adds: false } })
-        .collect();
-    distinguish(&mut out);
-    out
-}
-
-/// Whether a label, a word of the name, the address or a part of its mailbox starts with `query`.
-fn mention_matches(m: &Mention, query: &str) -> bool {
-    let q = fold(query);
-    if q.is_empty() { return true; }
-    let local = local_part(&m.email);
-    std::iter::once(m.label.as_str()).chain(std::iter::once(m.email.as_str()))
-        .chain(m.name.split_whitespace())
-        .chain(local.split(['.', '_', '-']))
-        .any(|t| fold(t).starts_with(&q))
-}
-
-/// What an "@" followed by `query` offers: the matching recipients, then up to 8 matching
-/// contacts (name, address) who are not on the message (`on`: every address of To, Cc and Bcc).
-pub fn mention_suggestions(recips: &[Mention], contacts: &[(String, String)], on: &[String], query: &str) -> Vec<Mention> {
-    let mut out: Vec<Mention> = recips.iter().filter(|m| mention_matches(m, query)).cloned().collect();
-    let mut seen: std::collections::HashSet<String> = recips.iter().map(|m| m.email.to_lowercase()).chain(on.iter().map(|e| e.to_lowercase())).collect();
-    let mut extra: Vec<Mention> = vec![];
-    for (name, email) in contacts {
-        if extra.len() >= 8 { break; }
-        if !email.rfind('@').is_some_and(|i| i > 0) || !seen.insert(email.to_lowercase()) { continue; }
-        let name = usable_name(name);
-        let m = Mention { label: mention_label(&name, email), name, email: email.clone(), adds: true };
-        if mention_matches(&m, query) { extra.push(m); }
-    }
-    // a contact who would also be "@Max" next to a recipient Max goes by full name or mailbox
-    // name; the recipient keeps "@Max"
-    let taken: std::collections::HashSet<String> = recips.iter().map(|m| m.label.to_lowercase()).collect();
-    distinguish(&mut extra);
-    for m in extra.iter_mut().filter(|m| taken.contains(&m.label.to_lowercase())) {
-        let full = natural_order(&m.name);
-        m.label = if !m.name.is_empty() && !taken.contains(&full.to_lowercase()) { full } else { local_part(&m.email) };
-    }
-    out.extend(extra);
-    out
-}
-
-/// The "@query" being typed at `caret` (a byte offset): where its "@" is and what follows it. The
-/// "@" must start a word, so info@example.com never triggers; a space ends the query.
-pub fn mention_query(text: &str, caret: usize) -> Option<(usize, String)> {
-    let caret = caret.min(text.len());
-    if !text.is_char_boundary(caret) { return None; }
-    let head = &text[..caret];
-    let at = head.rfind(|c: char| c == '@' || c.is_whitespace())?;
-    if !head[at..].starts_with('@') { return None; }
-    let before_ok = head[..at].chars().next_back().is_none_or(|c| c.is_whitespace());
-    let q = &head[at + 1..];
-    (before_ok && !q.contains('@')).then(|| (at, q.to_string()))
-}
-
-/// The body with "@query" (bytes `start..caret`) replaced by "@label " (no extra space when one
-/// follows), and where the caret goes.
-pub fn mention_apply(text: &str, start: usize, caret: usize, label: &str) -> (String, usize) {
-    let tail = &text[caret.min(text.len())..];
-    let space = !tail.starts_with(char::is_whitespace);
-    let ins = format!("@{label}{}", if space { " " } else { "" });
-    // the caret goes past the space, one just added or the one that follows
-    let skip = if space { 0 } else { tail.chars().next().map_or(0, char::len_utf8) };
-    (format!("{}{}{}", &text[..start], ins, tail), start + ins.len() + skip)
-}
-
-#[cfg(test)]
-mod mention_tests {
-    use super::*;
-
-    #[test]
-    fn labels_are_first_names_whatever_the_order() {
-        assert_eq!(mention_label("Max Mustermann", "max.mustermann@example.org"), "Max");
-        assert_eq!(mention_label("Mustermann, Max", "m@example.org"), "Max");
-        assert_eq!(mention_label("Dr. Max Mustermann", "x@example.org"), "Max");
-        assert_eq!(mention_label("Mustermann Max", "max.mustermann@example.org"), "Max");
-        assert_eq!(mention_label("", "anna-lena.schmidt+shop@example.org"), "Anna-Lena");
-        assert_eq!(mention_label("", "m.mustermann@example.org"), "m.mustermann");
-        assert_eq!(mention_label("ada@example.org", "ada@example.org"), "Ada", "an address is no name");
-    }
-
-    #[test]
-    fn recipients_are_to_and_cc_once_and_clashing_first_names_get_full_names() {
-        let list = mention_recipients("Max Mustermann <max@example.org>, Ada Fernwood <ada@example.org>", "Max Muster <max2@example.org>, \"Ada Fernwood\" <ada@example.org>");
-        assert_eq!(list.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(), ["Max Mustermann", "Ada", "Max Muster"]);
-        assert!(list.iter().all(|m| !m.adds));
-    }
-
-    #[test]
-    fn suggestions_filter_by_prefix_and_offer_contacts_off_the_message() {
-        let recips = mention_recipients("Ada Fernwood <ada@example.org>, Basil Quarry <basil@example.org>", "");
-        let contacts = vec![("Adam West".to_string(), "adam@example.org".to_string()), ("Ada Fernwood".to_string(), "ada@example.org".to_string()), ("Bcc Person".to_string(), "hidden@example.org".to_string())];
-        let on = vec!["hidden@example.org".to_string()];
-        let s = mention_suggestions(&recips, &contacts, &on, "ad");
-        assert_eq!(s.iter().map(|m| (m.label.as_str(), m.adds)).collect::<Vec<_>>(), [("Ada", false), ("Adam", true)]);
-        assert!(mention_suggestions(&recips, &contacts, &on, "hid").is_empty(), "a blind copy is never offered");
-        assert_eq!(mention_suggestions(&recips, &[], &[], "").len(), 2);
-        assert_eq!(mention_suggestions(&recips, &[], &[], "QUA")[0].email, "basil@example.org");
-    }
-
-    #[test]
-    fn the_query_is_an_at_that_starts_a_word_up_to_the_caret() {
-        assert_eq!(mention_query("Hi @ad", 6), Some((3, "ad".into())));
-        assert_eq!(mention_query("@", 1), Some((0, String::new())));
-        assert_eq!(mention_query("mail info@example.org", 21), None, "an address is no mention");
-        assert_eq!(mention_query("Hi @ad and", 10), None, "a space ends the query");
-        assert_eq!(mention_query("one\n@bo", 7), Some((4, "bo".into())));
-        assert_eq!(mention_query("Hi @ad", 3), None, "the caret before the at");
-    }
-
-    #[test]
-    fn a_pick_replaces_the_query_and_keeps_the_text_after_it() {
-        assert_eq!(mention_apply("Hi @ad", 3, 6, "Ada"), ("Hi @Ada ".to_string(), 8));
-        assert_eq!(mention_apply("Hi @ad, ok", 3, 6, "Ada"), ("Hi @Ada , ok".to_string(), 8));
-        assert_eq!(mention_apply("Hi @ad ok", 3, 6, "Ada"), ("Hi @Ada ok".to_string(), 8));
-    }
-}
 
 #[cfg(test)]
 mod parked_state_tests {

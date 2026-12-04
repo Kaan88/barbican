@@ -29,23 +29,13 @@ impl Shell {
         let (items, clients) = self.copy_selection(ids);
         let mut targets = Vec::new();
         for (login, c) in &clients {
-            let mut accounts = vec![c.account.clone()];
-            accounts.extend(unified::shared_accounts(&c.session, &c.account));
-            for account in accounts {
-                let place = copymsg::Place { login: login.clone(), account };
-                let info = &c.session["accounts"][&place.account];
-                if info["isReadOnly"] == true || !items.iter().any(|(_, source)| {
-                    source.account != place.account || clients.get(&source.login).is_none_or(|src| src.base != c.base)
-                }) {
-                    continue;
-                }
-                let label = if place.account == c.account {
-                    login.clone()
-                } else {
-                    format!("{} ({login})", info["name"].as_str().unwrap_or(&place.account))
-                };
-                targets.push((place, label));
+            let place = copymsg::Place { login: login.clone(), account: c.account.clone() };
+            if c.session["accounts"][&place.account]["isReadOnly"] == true || !items.iter().any(|(_, source)| {
+                source.account != place.account || clients.get(&source.login).is_none_or(|src| src.base != c.base)
+            }) {
+                continue;
             }
+            targets.push((place, login.clone()));
         }
         targets.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.account.cmp(&b.0.account)));
         targets

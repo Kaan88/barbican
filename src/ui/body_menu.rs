@@ -361,10 +361,6 @@ pub enum BodyCmd {
     CopyImageAddress,
     /// A question's Cancel: nothing.
     Dismiss,
-    /// Report phishing for a conversation card's message: asks first.
-    CardPhish,
-    /// The question's answer: report that message and move it to Junk.
-    CardPhishGo,
 }
 
 impl BodyCmd {
@@ -903,7 +899,6 @@ mod tests {
         assert!(BodyCmd::Copy.stays() && BodyCmd::SelectAll.stays() && BodyCmd::CopyLink.stays());
         assert!(!BodyCmd::OpenLink.stays() && !BodyCmd::ReplyQuote.stays() && !BodyCmd::Search.stays() && !BodyCmd::ComposeTo.stays() && !BodyCmd::AddContact.stays());
         // a card's report asks first, then leaves the keyboard where its answer takes it
-        assert!(!BodyCmd::CardPhish.stays() && !BodyCmd::CardPhishGo.stays());
     }
 
     /// Every saved prototype the script calls (`name.call(`) is defined in it (as the shell's own

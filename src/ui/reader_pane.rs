@@ -115,7 +115,6 @@ pub struct Head {
     pub date: String,
     pub subject: String,
     pub flagged: bool,
-    pub from_addresses: Vec<String>,
     pub avatar_sender: crate::avatars::Sender,
     pub clean_score: Option<String>,
     /// The message's tags as chips: (colour, label).
@@ -141,7 +140,6 @@ pub fn head_of(m: &Value, me: &[String]) -> Head {
         date: crate::mail::parse_time(&m["receivedAt"]).map(|t| crate::settings::long_stamp(&t)).unwrap_or_default(),
         subject: m["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string(),
         flagged: m["keywords"]["$flagged"].as_bool() == Some(true),
-        from_addresses: crate::mail::from_addresses(m),
         avatar_sender: crate::mail::avatar_sender(m, false),
         clean_score: m["headers"].as_array().and_then(|h| crate::spam::clean_badge(h)),
         tags: tag_chips(m),
@@ -170,7 +168,7 @@ pub fn tag_chips(m: &Value) -> Vec<(Rgb, String)> {
     let defs = crate::tags::defs_for(&login);
     let Some(kw) = m["keywords"].as_object() else { return Vec::new() };
     let mut out: Vec<(Rgb, String)> = defs.iter().filter(|d| kw.contains_key(&format!("$label:{}", d.id))).map(|d| {
-        let c = crate::a11y::color(crate::tags::color_rgb(&d.color));
+        let c = crate::tags::color_rgb(&d.color);
         ([(c >> 16) as u8, (c >> 8) as u8, c as u8], if d.label.is_empty() { d.id.clone() } else { d.label.clone() })
     }).collect();
     out.truncate(3);
@@ -252,7 +250,7 @@ pub fn body_of(m: &Value) -> (String, bool) {
 }
 
 /// A banner over the message, as the pane draws it (`actions::bar_of`): `key` names it for the
-/// window (a `reader` banner id, or `images` / `spam` / `external`).
+/// window (a `reader` banner id, or `images` / `spam`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BannerView {
     pub key: String,
@@ -1808,13 +1806,11 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
     super::senders::avatar(p, cols, av, &head.from, &head.initials, pic.as_ref());
     let brand_tip = pic.and_then(|p| p.brand_tip);
     let date_w = p.measure(Face::Ui, m.text_small, &head.date);
-    let chip_w = if g.senders.external(&head.from_addresses) { super::senders::chip_width(p) } else { 0.0 };
     let room = date_right - tx;
-    let date_below = room - date_w - 12.0 < (chip_w + 20.0).max(55.0);
+    let date_below = room - date_w - 12.0 < 55.0;
     let tw = if date_below { room } else { (room - date_w - 12.0).max(1.0) };
-    let chip_reserve = if chip_w > 0.0 && tw >= chip_w + 20.0 { chip_w + 8.0 } else { 0.0 };
-    let brand_reserve = if brand_tip.is_some() && tw >= chip_reserve + 42.0 { 20.0 } else { 0.0 };
-    let name_w = (tw - chip_reserve - brand_reserve).max(1.0);
+    let brand_reserve = if brand_tip.is_some() && tw >= 42.0 { 20.0 } else { 0.0 };
+    let name_w = (tw - brand_reserve).max(1.0);
     let mut after = tx + p.text(Face::Semibold, m.text, tx, y, &head.from, pal.text, name_w).min(name_w);
     if let Some(tip) = brand_tip.filter(|_| brand_reserve > 0.0) {
         let r = Rect::new(after + 4.0, y - 8.0, 16.0, 16.0);
@@ -1832,14 +1828,10 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
     }
     let link_w = if card.is_none() && rd.unsub_tip.is_some() { p.measure(Face::Ui, m.text_small, "Unsubscribe") } else { 0.0 };
     let reserve = if link_w > 0.0 { link_w + 10.0 } else { 0.0 };
-    let email_w = tx + tw - after - 8.0 - reserve - chip_reserve;
+    let email_w = tx + tw - after - 8.0 - reserve;
     if email_w >= 20.0 && !head.email.is_empty() && head.email != head.from {
         let ew = p.text(Face::Ui, m.text_small, after + 8.0, y, &format!("<{}>", head.email), pal.muted, email_w);
         after += 8.0 + ew.min(email_w);
-    }
-    if chip_reserve > 0.0 {
-        super::senders::chip(p, cols, after + 8.0, y, chip_w, hc);
-        after += chip_reserve;
     }
     if link_w > 0.0 && after + 10.0 + link_w <= tx + tw {
         let r = Rect::new(after + 10.0, y - 2.0, link_w, 18.0);
@@ -1955,8 +1947,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: us
     let dw = p.measure(Face::Ui, m.text_small, &t.date);
     let x = av.right() + 12.0;
     let room = (r.right() - dw - x - 23.0).clamp(0.0, 180.0);
-    let nw = super::senders::row_sender(p, cols, Rect::new(x, r.cy() - 10.0, room, 20.0),
-        Face::Semibold, m.text, &t.sender, pal.text, g.senders.external(&t.from_addresses), g.senders.high_contrast);
+    let nw = p.text(Face::Semibold, m.text, x, r.cy(), &t.sender, pal.text, room).min(room);
     let mut px = av.right() + 12.0 + nw + 12.0;
     if t.draft { px += p.text(Face::Semibold, m.text, px, r.cy(), "Draft", pal.danger, 80.0) + 10.0; }
     if t.unread { p.rbox(Rect::new(r.x + 5.0, r.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }

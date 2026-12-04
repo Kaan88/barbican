@@ -585,12 +585,6 @@ pub fn type_row(name: &str, dir: bool, mime: &str) -> String {
     if dir || mime.is_empty() { kind_of(name, dir, mime) } else { mime.into() }
 }
 
-/// The Sharing row.
-pub fn sharing(shared_in: bool, owner: Option<&str>, shared_with: usize) -> String {
-    if shared_in { return owner.filter(|o| !o.is_empty()).map(|o| format!("Shared by {o}")).unwrap_or_else(|| "Shared with me".into()); }
-    match shared_with { 0 => "Only you".into(), 1 => "Shared with 1 person".into(), n => format!("Shared with {n} people") }
-}
-
 /// "No folders, no files", "1 folder, 3 files" (Bulwark folder_summary).
 pub fn folder_summary(folders: usize, files: usize) -> String {
     let f = match folders { 0 => "No folders".to_string(), 1 => "1 folder".into(), n => format!("{n} folders") };
@@ -629,12 +623,6 @@ pub fn node_icon(n: &Value) -> (&'static str, bool, Color) {
 pub fn node_can_thumb(n: &Value, fs: &FilesSettings) -> bool {
     let blob = n["blobId"].as_str().unwrap_or("");
     !crate::files::is_dir(n) && can_thumb(n["name"].as_str().unwrap_or(""), &crate::files::mime(n), n["size"].as_u64().unwrap_or(0), !blob.is_empty(), fs.show_thumbnails)
-}
-
-/// The owners of a login's accounts: account id -> its name (the owner of a shared file).
-pub fn owners(c: &Client) -> HashMap<String, String> {
-    c.session["accounts"].as_object()
-        .map(|o| o.iter().map(|(id, a)| (id.clone(), a["name"].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------- thumbnails (fetch)
@@ -683,15 +671,14 @@ pub struct Details {
     pub size: String,
     pub modified: String,
     pub created: String,
-    pub sharing: String,
     pub path: String,
     pub can_preview: bool,
     pub can_star: bool,
     pub starred: bool,
 }
 
-/// The panel for node `key`; `owner` is the name of the account a shared file comes from.
-pub fn details(key: &str, n: &Value, owner: Option<&str>) -> Details {
+/// The details for the selected node.
+pub fn details(key: &str, n: &Value) -> Details {
     let fmt = crate::cal_fmt::DateFmt::current();
     let name = n["name"].as_str().unwrap_or("").to_string();
     let dir = crate::files::is_dir(n);
@@ -704,7 +691,6 @@ pub fn details(key: &str, n: &Value, owner: Option<&str>) -> Details {
         size: if dir { String::new() } else { crate::human_size(size) },
         modified: date_of(&n["modified"], fmt),
         created: date_of(&n["created"], fmt),
-        sharing: sharing(shared_in, owner, n["shareWith"].as_object().map_or(0, |m| m.len())),
         path: path_of(&names_to(key)),
         can_preview: !dir && matches!(plan(&name, &mime, size), Plan::Preview(..)),
         can_star: dir && !shared_in,
@@ -1163,11 +1149,6 @@ Attachments: a.pdf (1 KB)
         assert_eq!(type_row("report.pdf", false, "application/pdf"), "application/pdf");
         assert_eq!(type_row("report.pdf", false, ""), "PDF file");
         assert_eq!(type_row("Docs", true, ""), "Folder");
-        assert_eq!(sharing(false, None, 0), "Only you");
-        assert_eq!(sharing(false, None, 1), "Shared with 1 person");
-        assert_eq!(sharing(false, None, 3), "Shared with 3 people");
-        assert_eq!(sharing(true, Some("Alex"), 0), "Shared by Alex");
-        assert_eq!(sharing(true, Some(""), 0), "Shared with me");
         assert_eq!(folder_summary(0, 0), "No folders, no files");
         assert_eq!(folder_summary(1, 1), "1 folder, 1 file");
         assert_eq!(folder_summary(2, 5), "2 folders, 5 files");

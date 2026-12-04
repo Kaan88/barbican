@@ -10,7 +10,6 @@
 //! notifications, reminders and server notices are in `system` (window/system.rs).
 mod centre;
 mod assistant_panel;
-mod shared_mail_view;
 mod composing;
 mod dock;
 mod contacts_view;
@@ -26,6 +25,7 @@ mod reading;
 mod body_ctx;
 mod searching;
 mod settings_view;
+mod all_mail_settings;
 mod system;
 mod tips;
 mod toasts;
@@ -279,7 +279,6 @@ pub struct Shell {
     push_types: HashSet<String>,
     pim_full_catch_up: std::collections::HashMap<crate::livesync::View, std::time::Instant>,
     pim_reconnect_pending: HashSet<crate::livesync::View>,
-    shared_mail: shared_mail_view::SharedMailView,
     sender_identities_loading: bool,
     sender_identities_again: bool,
     blink: Option<Duration>,
@@ -495,7 +494,6 @@ impl Shell {
             push_types: HashSet::new(),
             pim_full_catch_up: Default::default(),
             pim_reconnect_pending: HashSet::new(),
-            shared_mail: Default::default(),
             sender_identities_loading: false,
             sender_identities_again: false,
             blink: None,
@@ -789,7 +787,6 @@ impl Shell {
         self.active = self.accounts.iter().position(|row| row.demo_index == Some(account)).unwrap_or(usize::MAX);
         crate::set_own_addresses(vec![a.email.clone()]);
         let login = self.rec_account();
-        self.shared_install_demo(&login, account);
         if demo::mockups() { self.contacts_load(false); }
         mail::forget_list();
         mail::install_mailboxes(&a.id, &a.scope, demo::mailboxes(account));
@@ -1009,7 +1006,6 @@ impl Shell {
         self.contacts_reset();
         crate::avatars::forget_memory();
         crate::set_own_addresses(vec![]);
-        self.shared_reset();
         self.sender_identities_loading = false;
         self.sender_identities_again = false;
         self.admin_reset();
@@ -1021,8 +1017,6 @@ impl Shell {
         self.clear_send_restore();
         self.comp.rcpt = None;
         self.reset_masked_addresses();
-        self.comp.mention_directory = None;
-        self.comp.mention_directory_loading = false;
         self.comp.ids_pending = None;
         self.comp.quitting = false;
         self.timers.cancel(Timer::QuitWait);
@@ -1299,7 +1293,6 @@ impl Shell {
         if let Some(notice) = s.notice { self.status = notice; }
         self.pim_full_catch_up.clear();
         self.pim_reconnect_pending.clear();
-        self.shared_refresh(false);
         self.load_sender_identities();
         self.contacts_load(false);
         if client.has(crate::calendar::CAL) {
@@ -1339,14 +1332,12 @@ impl Shell {
         });
         let c = client.clone();
         let source = Arc::downgrade(&client);
-        app::watch_push(client, move |types, activity| {
+        app::watch_push(client, move |types| {
             let Some(source) = source.upgrade() else { return };
             post::hop(move |sh, cx| {
                 if !sh.is_live(&source) { return; }
                 sh.writes_ok();
-                sh.contacts_activity_push(activity.as_ref());
-                // A sharing notice can revoke one calendar while the account still offers Calendar.
-                sh.calendar_activity_push(&source, activity.as_ref().filter(|_| !types.contains("ShareNotification")));
+                if sh.close_revoked_editor() { sh.cal_sync(); }
                 sh.push_types.extend(types);
                 sh.timers.arm(Timer::Push, cx.now());
             });
@@ -1363,16 +1354,15 @@ impl Shell {
     /// The folders were (re)loaded: the tree, the counts, the title.
     fn folders_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.show_head = crate::settings::Settings::load().bool(HEAD_KEY, false);
-        let mut rows = mail::folder_rows();
+        let rows = mail::folder_rows();
         let inbox = rows.iter().find(|f| mail::mailbox_role(&f.id) == "inbox");
         let inbox_id = inbox.map(|f| f.id.clone());
         let inbox = inbox.map_or(0, |f| f.unread as i64);
-        rows.extend(crate::shared_mail::rows());
         let tags = mail::tag_rows();
         self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
-        // The selected share or aggregate can disappear after a settings change or a revocation.
+        // An aggregate folder can disappear after a settings change.
         if self.open.as_ref().is_some_and(|id| self.tree.folder(id).is_none()
-            && (crate::shared_mail::is_shared(id) || id == crate::shared_mail::ALL_MAIL || id == crate::unified::FOLDER_ID))
+            && (id == crate::shared_mail::ALL_MAIL || id == crate::unified::FOLDER_ID))
         {
             if let Some(id) = inbox_id { self.open_folder(cx, &id); }
             else {
@@ -1402,19 +1392,6 @@ impl Shell {
     /// Opens a folder: selects it in the tree and loads its first page into the list state. A
     /// search running is left (the folder's own list shows).
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        if crate::shared_mail::folder_ref(id).is_some_and(|(_, _, f)| f == crate::shared_mail::ACCOUNT_ERROR) {
-            if let Some(row) = self.tree.folder(id) { self.status = row.name.clone(); }
-            cx.request_redraw_all();
-            return;
-        }
-        if crate::shared_mail::folder_ref(id).is_some_and(|(_, _, f)| f == crate::shared_mail::ACCOUNT_HEADER) {
-            if self.folded() {
-                self.toggle_fold(cx);
-                self.tree.outline.reveal(&Key::Folder(id.into()));
-                self.tree.outline.expand(&Key::Folder(id.into()));
-            } else { self.tree.outline.toggle(&Key::Folder(id.into())); }
-            return;
-        }
         // another folder starts on All
         let changed = self.open.as_deref() != Some(id);
         if changed { self.tab = Tab::All; }
@@ -1544,7 +1521,6 @@ impl Shell {
     fn retry_now(&mut self, cx: &mut Cx<'_, Msg>) {
         self.forced = states::Forced::Off;
         self.retry_btns.clear();
-        self.shared_refresh(true);
         self.reload_folders_from(false);
         self.reload_list();
         self.status = if matches!(self.session, Session::Live { .. }) { "Trying again\u{2026}".into() } else { "Reloaded.".into() };
@@ -1625,7 +1601,6 @@ impl Shell {
 
     /// Reload the folders after a push (live session).
     fn reload_folders(&mut self) {
-        if self.shared_has_open() { self.shared_refresh(false); }
         self.reload_folders_from(false);
     }
 
@@ -2081,17 +2056,12 @@ impl Shell {
             if r.calendar { self.calendar_changed(cx); }
         }
         if r.folders { self.reload_folders_from(false); }
-        let shared_changed = types.contains("SharedMailbox") || types.contains("ShareNotification");
-        if shared_changed { self.shared_refresh(reconnect || types.contains("ShareNotification")); }
         if r.new_mail {
             if let Session::Live { client, .. } = &self.session { app::check_new_mail(client.clone()); }
             self.refresh_other_counts();
         }
-        if r.notices { self.pull_notices(); }
         // the list in step with `Email/queryChanges` (or reloaded), where it is: not reset
-        if (r.list && !self.shared_has_open()) ||
-            ((shared_changed || types.contains("SharedEmail")) && mail::showing_aggregate_mail())
-        { self.sync_list(); }
+        if r.list || (types.contains("UnifiedRefresh") && mail::showing_aggregate_mail()) { self.sync_list(); }
         cx.request_redraw_all();
     }
 
@@ -2588,7 +2558,6 @@ impl Shell {
             Pick::Acct(a) => a,
             Pick::Do(c) => return self.mail_cmd(cx, c),
             Pick::From(i) => return self.compose_from(cx, i),
-            Pick::Classification(label) => return self.composer_classify(cx, label),
             Pick::Spelling(range, word, action) => return self.composer_spelling(cx, range, &word, action),
             Pick::Writing(entry) => return self.open_writing(cx, entry, false),
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
@@ -3262,16 +3231,6 @@ impl Shell {
                 _ => "usage: resize W H".into(),
             },
             "folder" if self.tree.folder(rest).is_some() => { self.open_folder(cx, rest); "ok".into() }
-            "shared-demo" if self.demo => {
-                settings::set_pref("demo.sharedMail", json!(true));
-                if let Session::Demo { account } = self.session {
-                    if let Some(login) = self.accounts.get(self.active).map(|a| a.email.clone()) {
-                        self.shared_install_demo(&login, account);
-                        self.folders_changed(cx);
-                    }
-                }
-                "ok".into()
-            }
             "folder" => format!("no folder {rest}"),
             "account" if rest == "manage" => { self.menu_chose(cx, Pick::Acct(Acct::Manage)); "ok".into() }
             "account" => match rest.parse::<usize>() {
@@ -3985,8 +3944,6 @@ impl Shell {
             pictures: !self.signing_out,
             junk_folder: self.searching.is_none() && self.open.as_deref().is_some_and(|id| mail::mailbox_role(id) == "junk"),
             contacts_loading: self.contacts.sender_photos_loading(),
-            own_domains: crate::trust::own_domains(&crate::identity_addresses()),
-            label: settings::flag_pref(crate::trust::SENDER_LABEL_KEY),
             high_contrast: hc,
         };
         senders.access.update();
@@ -4008,8 +3965,7 @@ impl Shell {
                 high_contrast: hc,
                 labels: settings::bool_pref("showToolbarLabels", true),
                 quick_reply: settings::bool_pref("quickReplyEnabled", true),
-                blocked_tools: [rp::Tool::Archive, rp::Tool::Delete, rp::Tool::Spam, rp::Tool::Move, rp::Tool::Tag, rp::Tool::Unread, rp::Tool::Star]
-                    .into_iter().filter(|tool| self.shared_tool_error(*tool).is_some()).collect(),
+                    blocked_tools: Vec::new(),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
@@ -4045,15 +4001,7 @@ impl Shell {
         let (px, py) = self.content_pointer();
         self.mlist.set_avatar(m.list_avatar);
         let avatar_hot = hover.filter(|&r| self.mlist.on_avatar(body, r, px, py));
-        let mut blocked_buttons = Vec::new();
-        if let Some(i) = hover.filter(|&i| self.mlist.rows.get(i).is_some_and(|row| crate::shared_mail::is_shared(&row.id))) {
-            use mlist::RowAction::*;
-            let row = std::slice::from_ref(&self.mlist.rows[i].id);
-            let ids = mail::row_action_ids(&row[0]);
-            let folder = self.open.as_deref().unwrap_or(mail::CONV);
-            blocked_buttons.extend([Delete, Star, Read, Archive, Tag, Spam].into_iter().filter(|&part|
-                self.row_mail_action(i, part).is_some_and(|action| self.resolved_shared_action_error(&ids, &mail::resolve_row_toggle(row, action), folder).is_some())));
-        }
+        let blocked_buttons = Vec::new();
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons };
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
@@ -4833,7 +4781,6 @@ impl App for Shell {
             Some(Timer::Risky) => { self.risky_close(); cx.request_redraw_all(); }
             Some(Timer::Badge) => self.badge_timer(cx),
             Some(Timer::Reminders) => self.reminder_tick(cx),
-            Some(Timer::Notices) => self.notices_tick(cx),
             Some(Timer::Autosave) => self.autosave_tick(cx),
             Some(Timer::Undo) => self.undo_tick(cx),
             Some(Timer::SendWait) => self.send_wait_tick(cx),

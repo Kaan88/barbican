@@ -247,7 +247,7 @@ impl Store {
                     if !using.contains(&cap) { using.push(cap); }
                 }
             }
-            (a.id.clone(), json!({"name": a.name, "accountCapabilities": caps}))
+            (a.id.clone(), json!({"name": a.name, "isPersonal": true, "accountCapabilities": caps}))
         }).collect();
         let mut client = crate::jmap::Client::fake(
             "https://mail.example.test",

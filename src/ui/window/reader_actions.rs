@@ -2,7 +2,7 @@
 use super::*;
 use super::folder_menu::Ask;
 use super::reading::Cmd;
-use crate::{phish, phishflow, quick_rules, reader};
+use crate::{quick_rules, reader};
 use mdshared_ui::menu::{self, Item};
 
 /// Which login reads list row `id`: `None` the active one, else the other login it came from
@@ -70,7 +70,7 @@ pub(super) fn undo_groups(u: &crate::undo::MailUndo, loaded: &[String], inbox: O
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum RestoreGuard { None, Phishing, Conversation }
+pub(super) enum RestoreGuard { None, Conversation }
 
 fn restore_conversation(w: &jmap::Client, patches: &[(String, Value)], shared: bool) -> Result<usize, String> {
     let mut skipped = 0;
@@ -120,14 +120,6 @@ pub(super) fn queue_restore(q: &crate::writeq::Queues, session: &Arc<jmap::Clien
         let acct = w.account.clone();
         if matches!(guard, RestoreGuard::Conversation) { return restore_conversation(w, &patches, shared); }
         if shared { crate::shared_mail::check_restore(w, &patches)?; }
-        if matches!(guard, RestoreGuard::Phishing) {
-            let junk = w.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
-            let ids: Vec<_> = patches.iter().map(|(id, _)| json!(id)).collect();
-            let current = w.get_all("Email/get", &acct, &ids, Some(&json!(["id", "mailboxIds", "keywords"])))?;
-            if !ids.iter().all(|id| current.iter().any(|m| m["id"] == *id && m["mailboxIds"][&junk] == true && crate::phish::marked(m))) {
-                return Err("A reported message is no longer in Junk.".into());
-            }
-        }
         let (_, bad) = w.update("Email/set", &acct, patches)?;
         if bad.is_empty() { Ok(0) } else { Err(bad.join("; ")) }
     }, done);
@@ -837,151 +829,6 @@ impl Shell {
         if let Some(a) = answer { self.code_answer(cx, a); }
         cx.request_redraw_all();
         true
-    }
-
-    fn phish_rows(&self, ids: &[String]) -> Vec<(String, Option<Value>, Vec<String>)> {
-        ids.iter().map(|id| {
-            let mut message = self.card_message(id);
-            if !self.draft_is_ours(id) { message = None; }
-            let roles = message.as_ref().and_then(|m| m["mailboxIds"].as_object())
-                .map(|boxes| boxes.iter().filter(|(_, on)| **on == true).map(|(key, _)| mail::mailbox_role(key)).collect())
-                .unwrap_or_default();
-            // Fake blob reference for eligibility only; the demo never sends a report.
-            if let Some(m) = message.as_mut().filter(|m| self.demo && m["blobId"].is_null()) {
-                m["blobId"] = json!("demo-message");
-            }
-            (id.clone(), message, roles)
-        }).collect()
-    }
-
-    pub(super) fn ask_phishing(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
-        if expand {
-            let again = ids.clone();
-            if self.with_complete_rows(cx, &ids, move |sh, cx| sh.ask_phishing(cx, again, true)) { return; }
-        }
-        let conversations = (expand && mail::all_conversation_rows(&ids)).then_some(ids.len());
-        let ids = if expand { mail::action_ids(&ids) } else { ids };
-        let address = if self.demo { "security@example.test".into() } else {
-            let Some(setup) = phish::setup_from_settings() else { self.status = phishflow::NO_ADDRESS.into(); return; };
-            setup.address
-        };
-        let plan = phishflow::plan(&self.phish_rows(&ids), &self.compose_login().0);
-        if plan.ok.is_empty() {
-            self.status = phishflow::nothing_text(&plan);
-        } else {
-            let omitted = phishflow::left_out_text(&plan);
-            self.ask_open(Ask::Phish { ids: plan.ok, address, omitted, conversations });
-        }
-        cx.request_redraw_all();
-    }
-
-    pub(super) fn report_phishing(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, address: &str) {
-        let rows = self.phish_rows(&ids);
-        let active = self.compose_login().0;
-        let plan = phishflow::plan(&rows, &active);
-        // only the active login's own mail is reported here: a row's bare id is looked up in
-        // that account alone, so it can never stand for another account's message
-        if plan.ok != ids || ids.iter().any(|id| row_source(id, &active) != (None, None)) {
-            self.status = "The messages changed. Review the selection and report again.".into();
-            return;
-        }
-        let generation = mail::list_generation();
-        let mut before = mail::listed_rows(&ids);
-        for (id, m, _) in &rows {
-            if !before.iter().any(|(_, listed)| listed["id"] == *id) {
-                if let Some(m) = m { let mut m = m.clone(); m["id"] = json!(id); before.push((usize::MAX, m)); }
-            }
-        }
-        if self.demo {
-            self.phishing_landed(cx, &ids, &[], before, generation);
-            return;
-        }
-        let Session::Live { client, .. } = &self.session else { return };
-        let Some(setup) = phish::setup_from_settings().filter(|s| s.address == address) else {
-            self.status = "The report address changed. Review it and report again.".into();
-            return;
-        };
-        let c = client.clone();
-        let writer = c.clone();
-        // the message each row was confirmed for: the fresh copy must be that very message
-        let confirmed: Vec<(String, Value)> = rows.iter().map(|(id, m, _)| (id.clone(), m.as_ref().map(|m| m["blobId"].clone()).unwrap_or_default())).collect();
-        self.status = phishflow::reporting_text(ids.len());
-        crate::writeq::other(crate::writeq::global(), client, move |c| {
-            // Re-read inside the write queue. A second queued report or a message moved to Sent
-            // since the confirmation must never send another copy.
-            let real: Vec<_> = ids.iter().map(|id| json!(crate::unified::real_id(id))).collect();
-            let fresh = c.get_all("Email/get", &c.account, &real, Some(&json!([
-                "id", "blobId", "size", "subject", "receivedAt", "from", "to", "headers", "keywords", "mailboxIds"
-            ])))?;
-            let roles = c.role_ids()?;
-            let mut jobs = Vec::new();
-            let mut skipped = Vec::new();
-            for id in ids {
-                let real_id = crate::unified::real_id(&id);
-                let blob = confirmed.iter().find(|(row, _)| *row == id).map(|(_, b)| b).filter(|b| b.is_string());
-                let message = fresh.iter().find(|m| m["id"] == real_id && blob.is_some_and(|b| m["blobId"] == *b))
-                    .filter(|m| phish::is_reportable(m, &[]) && !phish::in_own_mail(m, &roles));
-                if let Some(m) = message {
-                    if let Some((_, previous)) = before.iter_mut().find(|(_, previous)| previous["id"] == id) {
-                        previous["mailboxIds"] = m["mailboxIds"].clone();
-                        previous["keywords"] = m["keywords"].clone();
-                    }
-                    jobs.push(phishflow::Job::for_row(id, writer.clone(), m.clone()));
-                } else {
-                    skipped.push("A message no longer qualifies for reporting.".into());
-                }
-            }
-            let result = phishflow::outcome(&setup, phishflow::report_jobs(&setup, jobs), skipped);
-            Ok((result, before))
-        }, move |result| { post::hop(move |sh, cx| {
-            if !sh.is_live(&c) { return; }
-            match result {
-                Ok((out, before)) => {
-                    let filed: Vec<_> = out.filed.into_iter().map(|(_, id)| id).collect();
-                    crate::bodycache::with(|b| for id in filed.iter().chain(&out.not_moved) { b.remove(&c.state_key(), id); });
-                    sh.phishing_landed(cx, &filed, &out.not_moved, before, generation);
-                    sh.status = out.text;
-                    sh.reload_folders();
-                    sh.sync_list();
-                }
-                Err(e) => sh.status = format!("Could not report phishing: {e}"),
-            }
-            cx.request_redraw_all();
-        }); });
-    }
-
-    fn phishing_landed(&mut self, cx: &mut Cx<'_, Msg>, filed: &[String], marked_only: &[String], mut before: Vec<(usize, Value)>, generation: u64) {
-        let folder = self.open.clone().unwrap_or_default();
-        let junk = mail::role_folder("junk");
-        let mut deltas = Vec::new();
-        before.retain(|(_, m)| m["id"].as_str().is_some_and(|id| filed.iter().any(|key| key == id)));
-        for id in filed.iter().chain(marked_only) {
-            mail::mark_phishing_local(id);
-            self.card_links_off(id);
-            if reader::phishing_reported(id) {
-                crate::links_off_now();
-                if self.reader.html { self.show_page(); }
-            }
-        }
-        for id in filed {
-            if let Some((_, m)) = before.iter().find(|(_, m)| m["id"] == *id) {
-                let mut d = mail::count_deltas(std::slice::from_ref(m), "spam", junk.as_deref(), false, true);
-                // Filing in the only mailbox it was already in still marks it read.
-                if d.is_empty() { d = mail::count_deltas(std::slice::from_ref(m), "read", None, false, false); }
-                mail::adjust_counts(&d);
-                deltas.extend(d);
-            }
-            if mail::mailbox_role(&folder) != "junk" {
-                mail::remove_local(std::slice::from_ref(id));
-                if self.demo { self.demo_out.gone.insert(id.clone()); }
-                if self.reader.guard.is_open(id) { self.close_reader(cx); } else { self.conv_drop(cx, id); }
-            }
-        }
-        self.mlist.rebuild(mail::list_rows());
-        self.folders_changed(cx);
-        self.refresh_banners();
-        self.record_undo(crate::undo::capture("phish", before, generation, deltas, None, false, false));
-        cx.request_redraw_all();
     }
 
     pub(super) fn reader_source(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {

@@ -49,15 +49,13 @@ pub enum FCmd {
     Import(String),
     ImportFiles(String, bool),
     CancelTransfer,
-    SharedSettings,
-    SharedPreference(String),
 }
 
 /// What the confirm dialog asks about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
-    Contact(String), Group(String),
+    Contact(String),
     Files(Vec<(String, bool)>),
     Draft(u64),
     MaskedAddress(u64),
@@ -71,7 +69,6 @@ pub enum Ask {
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
     Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>, conversations: Option<usize> },
-    Phish { ids: Vec<String>, address: String, omitted: String, conversations: Option<usize> },
     CopyConversation { ids: Vec<String>, dest: crate::copymsg::Dest, generation: u64, conversations: usize },
     BlockSender { id: String, sender: String, rule: Value },
     ReplaceContact { name: String, address: String },
@@ -166,23 +163,7 @@ impl Shell {
         let mut opens: Vec<(usize, Vec<MarkedItem<Pick>>)> = Vec::new();
         let items: Vec<MarkedItem<Pick>> = match &key {
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
-            Key::Section(Section::Shared) => vec![Item::new(f(FCmd::SharedSettings), "Manage shared mail accounts").icon(icons::GEAR).into()],
             Key::Section(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
-            Key::Folder(id) if crate::shared_mail::is_shared(id) => {
-                let Some((_, account, real)) = crate::shared_mail::folder_ref(id) else { return };
-                let mut items = Vec::new();
-                if let Some(box_) = crate::shared_mail::folder(id) {
-                    let can_mark = matches!(&self.session, Session::Live { client } if
-                        crate::shared_mail::check_read_filter(client, client.login_key(), account, &json!({"inMailbox": real})).is_ok())
-                        && box_["unreadEmails"].as_i64().unwrap_or(0) > 0;
-                    items.push(Item::new(f(FCmd::MarkRead(id.clone(), false)), "Mark all as read").icon(icons::UNREAD).enabled(can_mark).into());
-                }
-                if real == crate::shared_mail::ACCOUNT_HEADER || self.tree.outline.parent(&key) == Some(&Key::Section(Section::Shared)) {
-                    items.push(Item::new(f(FCmd::SharedPreference(format!("{}visibility:{account}", crate::shared_mail::ACTION))), "Hide shared account").into());
-                    items.push(Item::new(f(FCmd::SharedSettings), "Manage shared mail accounts").icon(icons::GEAR).into());
-                }
-                items
-            }
             Key::Folder(id) if id == PENDING || mail::is_virtual_folder(id) => return,
             Key::Folder(id) => {
                 let role = mail::mailbox_role(id);
@@ -298,11 +279,6 @@ impl Shell {
         self.rx.last = format!("folder {c:?}");
         match c {
             FCmd::MarkRead(id, tree) => self.folder_mark_read(cx, &id, tree),
-            FCmd::SharedPreference(key) => self.shared_setting(cx, &key),
-            FCmd::SharedSettings => {
-                self.go_view(cx, RailItem::Settings);
-                if let Some(page) = self.settings_page.as_mut() { page.open_id("appearance"); }
-            }
             FCmd::NewFolder(parent) => {
                 if let Some(i) = self.tree.add_pending(parent.as_deref()) {
                     self.reveal_tree_row(cx, i);
@@ -620,7 +596,6 @@ impl Shell {
                 let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
             }
-            Ask::Group(id) => (format!("Delete group “{}”?", crate::contacts::group_name(id)), "The contacts in the group are kept.".into(), "Delete"),
             Ask::Files(items) => {
                 let permanent = items.iter().filter(|(_, permanent)| *permanent).count();
                 let what = if items.len() == 1 {
@@ -691,10 +666,6 @@ impl Shell {
                     (format!("Move {what} to Trash?"), "You can restore messages from Trash.".into(), "Delete")
                 }
             }
-            Ask::Phish { ids, address, omitted, conversations } => (
-                conversations.map_or_else(|| "Report phishing?".into(), |n| format!("Report phishing in {}?", conversation_count(n))),
-                format!("{}\nUndo cannot recall reports already sent. {omitted}",
-                    crate::phishflow::confirm_text(address, ids.len())), "Report phishing"),
             Ask::CopyConversation { ids, conversations, .. } => (
                 format!("Copy {}?", conversation_count(*conversations)),
                 format!("{} messages will be copied to the selected folder.", ids.len()), "Copy"),
@@ -775,7 +746,6 @@ impl Shell {
                 }
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
-            Ask::Group(id) => self.contacts_delete_group(cx, id),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
@@ -788,7 +758,6 @@ impl Shell {
             Ask::OpenLink(url) => self.open_protocol(cx, &url),
             Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
             Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),
-            Ask::Phish { ids, address, .. } => self.report_phishing(cx, ids, &address),
             Ask::CopyConversation { ids, dest, generation, .. } => {
                 if generation == mail::list_generation() { self.copy_messages(cx, ids, dest); }
                 else { self.status = "The list changed. Check the selection and try again.".into(); }

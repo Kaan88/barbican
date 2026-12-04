@@ -210,14 +210,14 @@ pub fn new_tag(defs: &mut Vec<TagDef>, name: &str, color: &str) -> Result<String
 
 // ---------------------------------------------------------------- accounts and folders
 
-/// The accounts one login reaches: the session's mail accounts, the client's own account first;
-/// just that account when the session names none (a fake, or a bare session).
+/// The login’s primary mail account and any explicitly personal mail accounts.
 pub fn accounts_of(client: &Client) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(a) = client.session["accounts"].as_object() {
         let mut ids: Vec<String> = a
             .iter()
-            .filter(|(_, v)| v["accountCapabilities"]["urn:ietf:params:jmap:mail"].is_object())
+            .filter(|(id, v)| (id.as_str() == client.account || v["isPersonal"] == true)
+                && v["accountCapabilities"]["urn:ietf:params:jmap:mail"].is_object())
             .map(|(k, _)| k.clone())
             .collect();
         ids.sort();
@@ -2755,7 +2755,7 @@ mod tests {
             "a": {"name": "Ann", "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}},
             "q": {"name": "No mail", "accountCapabilities": {}}
         }});
-        assert_eq!(accounts_of(&c), ["a", "z"], "the primary first, the rest in id order");
+        assert_eq!(accounts_of(&c), ["a"], "the shared account is excluded");
         assert_eq!(account_name(&c, "z"), "Shared");
         assert_eq!(account_name(&c, "q"), "No mail");
         assert_eq!(account_name(&c, "nope"), "nope");

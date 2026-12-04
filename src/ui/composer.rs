@@ -173,16 +173,12 @@ pub enum Part {
     PopOut,
     /// The footer's priority button: Normal, High, Low.
     Priority,
-    Classification,
     Proofread,
     Ai,
-    Templates,
     SpellingPrev,
     SpellingNext,
     ImagePrev,
     ImageNext,
-    /// A row of the @mention list.
-    Mention(u16),
     /// The find bar: its field, previous, next, close.
     Find,
     FindPrev,
@@ -210,17 +206,6 @@ pub struct InlineHead {
     pub when: String,
 }
 
-/// The "@" list over the body (G-075): who the typed "@query" can name.
-#[derive(Clone, Debug)]
-pub struct MentionList {
-    /// Where the "@" is in the body (a byte offset).
-    pub start: usize,
-    pub list: Vec<compose::Mention>,
-    pub hl: usize,
-    /// The arrows moved the highlight.
-    pub moved: bool,
-}
-
 /// The composer's state on screen.
 pub struct Composer {
     /// The answered message's attachments could not be carried into the account that sends
@@ -241,7 +226,6 @@ pub struct Composer {
     pub recovered_html: bool,
     pub recovered_keywords: Vec<String>,
     pub classification: Option<crate::classification::Label>,
-    pub mention: Option<MentionList>,
     /// The greeting or sign-off suggested after the caret (`smart_compose`), drawn faint; Tab
     /// takes it.
     pub ghost: Option<crate::smart_compose::Ghost>,
@@ -396,7 +380,6 @@ impl Composer {
             recovered_html: false,
             recovered_keywords: Vec::new(),
             classification: None,
-            mention: None,
             ghost: None,
             ghost_taken: None,
             title: title.to_string(),
@@ -1187,7 +1170,6 @@ impl Composer {
         v.push(Part::Field(Fld::To));
         if !self.show_cc { v.extend([Part::CcBcc, Part::BccLink]); }
         v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
-        v.push(Part::Classification);
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
         v.push(Part::Body);
         if self.quote_pill() { v.push(Part::Quote); }
@@ -1195,7 +1177,7 @@ impl Composer {
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::ImagePrev | Part::ImageNext)).map(|(p, _)| *p));
         // the attachments drawn (a hidden card is reached through "+N more")
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
-        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Templates, Part::Priority, Part::Proofread, Part::Discard]);
+        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Priority, Part::Proofread, Part::Discard]);
         v
     }
 
@@ -1225,7 +1207,7 @@ impl Composer {
     }
 
     pub fn any_menu_open(&self) -> bool {
-        self.mention.is_some() || self.sugg.is_some() || self.body.menu_open() || self.fields.iter().any(|(_, i)| i.menu_open())
+        self.sugg.is_some() || self.body.menu_open() || self.fields.iter().any(|(_, i)| i.menu_open())
             || self.over.as_ref().is_some_and(|o| o.iter().any(|(_, i)| i.menu_open()))
             || self.find.as_ref().is_some_and(|f| f.1.menu_open())
     }
@@ -1355,21 +1337,6 @@ impl Composer {
     /// The inline reply becomes the full composer (same message, same state).
     pub fn pop_out(&mut self) { self.inline = None; }
 
-    /// The "@" list for what is typed at the caret: recipients first, then `contacts` (name,
-    /// address) not on the message. Off, or with a selection, it is none.
-    pub fn mention_refresh(&mut self, enabled: bool, contacts: &[(String, String)]) {
-        self.mention = None;
-        if !enabled || self.body.has_selection() { return; }
-        let Some((start, q)) = compose::mention_query(self.body.text(), self.body.caret().0) else { return };
-        let recips = compose::mention_recipients(&self.recip[0], &self.recip[1]);
-        // everyone on the message, Bcc too: an "@" never offers them as someone to add
-        let on: Vec<String> = self.recip.iter()
-            .flat_map(|f| crate::recipients::expand(&crate::recipients::parse_list(f)).into_iter().map(|r| r.email))
-            .collect();
-        let list = compose::mention_suggestions(&recips, contacts, &on, &q);
-        if !list.is_empty() { self.mention = Some(MentionList { start, list, hl: 0, moved: false }); }
-    }
-
     /// The sending identity's display name: the override's, else the chosen identity's.
     pub fn sender_name(&self) -> String {
         match &self.from_override {
@@ -1408,7 +1375,7 @@ impl Composer {
     pub fn ghost_refresh(&mut self, enabled: bool, contacts: &[(String, String)], style: &crate::smart_compose::Style) {
         use chrono::Timelike;
         self.ghost = None;
-        if !enabled || self.body.has_selection() || self.body.preedit().is_some() || self.mention.is_some() { return; }
+        if !enabled || self.body.has_selection() || self.body.preedit().is_some() { return; }
         let text = self.body.text();
         let caret = self.body.caret().0;
         let quote = self.quote.as_ref().map(|q| q.span(text));
@@ -1453,51 +1420,6 @@ impl Composer {
         true
     }
 
-    /// Whether the "@" list still belongs to what is at the caret (the caret may have moved).
-    pub fn mention_current(&self) -> bool {
-        let Some(mn) = self.mention.as_ref() else { return false };
-        matches!(compose::mention_query(self.body.text(), self.body.caret().0), Some((s, _)) if s == mn.start)
-    }
-
-    /// Whether Enter picks from the "@" list: with just "@" and one letter typed it is a new
-    /// line (Tab or a click picks), with two or more letters, or once the arrows moved the
-    /// highlight, it picks.
-    pub fn mention_enter_picks(&self) -> bool {
-        let Some(mn) = self.mention.as_ref() else { return false };
-        mn.moved || self.body.caret().0.saturating_sub(mn.start + 1) >= 2
-    }
-
-    /// Moves the "@" list's highlight.
-    pub fn mention_step(&mut self, down: bool) {
-        if let Some(m) = self.mention.as_mut() {
-            let n = m.list.len();
-            m.hl = if down { (m.hl + 1) % n } else { (m.hl + n - 1) % n };
-            m.moved = true;
-        }
-    }
-
-    /// Takes entry `i` of the "@" list: "@Name " goes into the body in place of the query (one
-    /// undo step), and a contact who was not on the message goes into To (or Cc).
-    pub fn mention_take(&mut self, i: usize, adds_cc: bool) -> bool {
-        let Some(mn) = self.mention.take() else { return false };
-        let Some(pick) = mn.list.get(i).cloned() else { return false };
-        let caret = self.body.caret().0;
-        let old = self.body.text().to_string();
-        if mn.start > caret || caret > old.len() { return false; }
-        let (text, at) = compose::mention_apply(&old, mn.start, caret, &pick.label);
-        let tail = old.len() - caret;
-        let ins = text[mn.start..text.len() - tail].to_string();
-        self.replace_body_range(mn.start..caret, &ins);
-        self.body.set_caret(at.min(self.body.text().len()));
-        if pick.adds {
-            let f = if adds_cc { Fld::Cc } else { Fld::To };
-            let one = crate::recipients::format_recipient(&pick.name, &pick.email);
-            self.recip[f as usize] = crate::chips::commit(&self.recip[f as usize], &one);
-            if adds_cc { self.show_cc = true; }
-        }
-        true
-    }
-
     /// Whether anything is typed (closing an untouched composer keeps nothing).
     pub fn is_blank(&self) -> bool {
         Fld::ALL.iter().all(|f| self.text(*f).trim().is_empty()) && self.body.text().trim().is_empty()
@@ -1507,7 +1429,7 @@ impl Composer {
 
 /// What a send warning is about: the setting its "Don't warn me" check turns off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WarnKind { Subject, Placeholder, Attachment, External, Confirm, Missing }
+pub enum WarnKind { Subject, Placeholder, Attachment, Confirm, Missing }
 
 impl WarnKind {
     pub fn key(self) -> &'static str {
@@ -1515,7 +1437,6 @@ impl WarnKind {
             WarnKind::Subject => "emptySubjectWarningEnabled",
             WarnKind::Placeholder => "placeholderWarningEnabled",
             WarnKind::Attachment => "attachmentReminderEnabled",
-            WarnKind::External => crate::trust::RECIPIENT_CONFIRM_KEY,
             WarnKind::Confirm => "sendConfirmation",
             // asked each time: no setting turns it off
             WarnKind::Missing => "",
@@ -1526,7 +1447,6 @@ impl WarnKind {
             WarnKind::Subject => "Don't warn me about an empty subject again",
             WarnKind::Placeholder => "Don't warn me about placeholders again",
             WarnKind::Attachment => "Don't warn me about attachments again",
-            WarnKind::External => "Don't warn me about recipients outside my organisation again",
             WarnKind::Confirm => "Don't ask before sending again",
             WarnKind::Missing => "",
         }
@@ -1634,8 +1554,7 @@ impl Composer {
 
 impl SendWarn {
     /// The dialog for `check_send`'s stop text, when it is a warning to confirm (not an error).
-    /// `ext`: the recipients outside the organisation, from the parsed recipient lists.
-    pub fn classify(text: &str, at: Option<i64>, ext: &[String]) -> Option<SendWarn> {
+    pub fn classify(text: &str, at: Option<i64>) -> Option<SendWarn> {
         const ADVICE: [&str; 3] = ["Press Send again to send anyway.", "Choose Schedule send again for the same time to schedule anyway.", "Press Send again to send."];
         let adv = ADVICE.iter().find(|a| text.ends_with(*a))?;
         let body = text[..text.len() - adv.len()].trim().to_string();
@@ -1647,11 +1566,7 @@ impl SendWarn {
             (WarnKind::Placeholder, body.clone(), String::new())
         } else if body.starts_with("You mention an attachment") {
             (WarnKind::Attachment, "Mentions an attachment, but no file is attached.".into(), String::new())
-        } else if body.starts_with("This message goes outside your organisation") {
-            let list = ext.join(", ");
-            let n = ext.len().max(1);
-            let title = if n == 1 { "1 recipient is outside your organisation.".to_string() } else { format!("{n} recipients are outside your organisation.") };
-            (WarnKind::External, title, list)
+
         } else {
             return None;
         };
@@ -1695,13 +1610,11 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let Some(w) = c.warn.clone() else { return };
     // the card has a 1 px border; the body and the footer pad from inside it (kit `.dialog`)
     let inner_w = WARN_W - 2.0 * WARN_PAD - 2.0;
-    let sev = if w.kind == WarnKind::External { Severity::Info } else { Severity::Warning };
-    // the row's own icon, as the mockup has them (the attachment's clip, the outside recipients' globe)
+    // the row's own icon, as the mockup has them (the attachment's clip)
     let bar = (w.kind != WarnKind::Confirm).then(|| {
-        let b = InfoBar::new(sev, w.title.clone(), w.msg.clone()).closable(false);
+        let b = InfoBar::new(Severity::Warning, w.title.clone(), w.msg.clone()).closable(false);
         match w.kind {
             WarnKind::Attachment | WarnKind::Missing => b.icon(icons::CLIP),
-            WarnKind::External => b.icon(mdshared_ui::glyph::GLOBE),
             _ => b,
         }
     });
@@ -1862,7 +1775,6 @@ fn file_tile(badge: &str) -> (Rgb, &'static str) {
 const INLINE_HEAD_H: f32 = 45.0;
 /// Glyphs the icon set lacks (16 grid): pop out to the full pane, the priority flag.
 const POP_OUT: &str = "M9.5 2.5h4v4M13.5 2.5L9 7M6.5 13.5h-4v-4M2.5 13.5L7 9";
-const TEMPLATE_ICON: &str = "M8 1l1.5 4.5L14 7l-4.5 1.5L8 13 6.5 8.5 2 7l4.5-1.5L8 1zM13 10v5m-2.5-2.5h5";
 const FLAG: &str = "M3.5 14V2.5M3.5 3h8l-2 3 2 3h-8";
 
 /// Draws the composer in `area`: all of it, or (an inline reply) the message's compact header and
@@ -2114,7 +2026,6 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let rowr = Rect::new(x0 - 8.0, top, cr - x0 + 8.0, row_h);
         // the input's rect first (what `rect` finds), then the row: a press between the chips
         // or beside them is the input's (`part_at` takes the last that holds the point)
-        let field_parts = c.parts.len();
         c.parts.push((Part::Field(fld), r));
         c.parts.push((Part::Field(fld), rowr));
         for (i, r, open) in placed {
@@ -2143,27 +2054,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         // the field's own underline edge (toolkit): drawn on a rect that ends at the row's
         // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
         // underline are invisible (the rows have no box)
-        let mut dr = Rect::new(r.x, ly - 2.0, r.w, LINE_H + 5.0);
-        if fld == Fld::Subject {
-            let label = c.classification.map_or("Classification", |label| label.name());
-            let width = p.measure(Face::Ui, m.text_small, label) + 28.0;
-            let chip = Rect::new(dr.right() - width, dr.cy() - 11.0, width, 22.0);
-            let on = c.classification.is_some();
-            let fill = if hot(Part::Classification) { pal.hover } else { pal.page };
-            p.frame(chip, 6.0, fill, if on { pal.accent } else { pal.line });
-            let ink = if on { pal.accent } else { pal.muted };
-            p.text(Face::Ui, m.text_small, chip.x + 8.0, chip.cy(), label, ink, width - 24.0);
-            p.icon(icons::DOWN, 10.0, chip.right() - 10.0, chip.cy(), ink);
-            if look.focus == Some(Part::Classification) && look.ring {
-                mdshared_ui::focus::draw_ring(p, pal, chip, 6.0);
-            }
-            c.parts.push((Part::Classification, chip));
-            let reserved = width + 8.0;
-            dr.w = (dr.w - reserved).max(0.0);
-            for (_, hit) in &mut c.parts[field_parts..field_parts + 2] {
-                hit.w = (hit.w - reserved).max(0.0);
-            }
-        }
+        let dr = Rect::new(r.x, ly - 2.0, r.w, LINE_H + 5.0);
         field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
         if !fl.focused || fl.disabled {
             p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
@@ -2389,7 +2280,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     // Attach, Attach from Files: subtle icon buttons
     let tool_ink = if c.busy.is_some() { pal.faint } else { pal.text };
     let mut bx = dr.right() + 8.0 + 8.0;
-    for (part, glyph) in [(Part::Attach, icons::CLIP), (Part::FromFiles, icons::FOLDER), (Part::Templates, TEMPLATE_ICON)] {
+    for (part, glyph) in [(Part::Attach, icons::CLIP), (Part::FromFiles, icons::FOLDER)] {
         let r = Rect::new(bx, by, ICON_BTN, ICON_BTN);
         button::draw(p, pal, r, "", button::Kind::Subtle, lk(part));
         p.icon(glyph, 16.0, r.cx(), r.cy(), tool_ink);
@@ -2450,36 +2341,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             c.parts.push((Part::Sugg(i as u16), rr));
         }
     }
-    // ---- the "@" list at the caret
-    // the text area gives its caret in window coordinates already (it fills it there)
     let caret_abs = caret.filter(|_| focused);
-    if !focused { c.mention = None; }
-    if let (Some(mn), Some(cr)) = (c.mention.clone(), caret_abs) {
-        let row_h = 36.0;
-        let shown = mn.list.len().min(6);
-        let first = mn.hl.saturating_sub(shown - 1);
-        let lw = 300.0f32.min(w - 16.0);
-        let lh = row_h * shown as f32 + 8.0;
-        let lx = cr.x.min(area.right() - lw - 8.0).max(area.x + 8.0);
-        let ly = if cr.bottom() + 4.0 + lh <= area.bottom() { cr.bottom() + 4.0 } else { (cr.y - 4.0 - lh).max(area.y) };
-        let lr = Rect::new(lx, ly, lw, lh);
-        crate::ui::elevation::mid(p, lr, 8.0, pal.dark);
-        p.frame(lr, m.radius, pal.popup, pal.popup_line);
-        for (row, (i, x)) in mn.list.iter().enumerate().skip(first).take(shown).enumerate() {
-            let rr = Rect::new(lr.x + 4.0, lr.y + 4.0 + row as f32 * row_h, lr.w - 8.0, row_h);
-            if i == mn.hl || hot(Part::Mention(i as u16)) { p.rbox(rr, m.radius, pal.hover); }
-            p.icon(icons::USER, 14.0, rr.x + 16.0, rr.cy(), pal.muted);
-            let name = if x.name.is_empty() { x.email.clone() } else { x.name.clone() };
-            let detail = if x.adds { format!("{} (adds to the message)", x.email) } else { x.email.clone() };
-            if x.name.is_empty() && !x.adds {
-                p.text(Face::Ui, m.text, rr.x + 34.0, rr.cy(), &name, pal.text, rr.w - 40.0);
-            } else {
-                p.text(Face::Ui, m.text, rr.x + 34.0, rr.y + 12.0, &name, pal.text, rr.w - 40.0);
-                p.text(Face::Ui, m.text_small, rr.x + 34.0, rr.y + 27.0, &detail, pal.muted, rr.w - 40.0);
-            }
-            c.parts.push((Part::Mention(i as u16), rr));
-        }
-    }
     // the keyboard's place on the buttons
     if look.ring {
         if let Some(r) = look.focus.filter(|f| !matches!(f, Part::Field(_) | Part::Body | Part::Find)).and_then(|f| c.rect(f)) {
@@ -3027,7 +2889,7 @@ mod tests {
         let stops = c.stops();
         assert!(!stops.contains(&Part::CcBcc));
         let subject = stops.iter().position(|p| *p == Part::Field(Fld::Subject)).unwrap();
-        assert_eq!(&stops[subject..subject + 3], &[Part::Field(Fld::Subject), Part::Classification, Part::Body]);
+        assert_eq!(&stops[subject..subject + 2], &[Part::Field(Fld::Subject), Part::Body]);
     }
 
     #[test]
@@ -3241,16 +3103,13 @@ mod tests {
 
     #[test]
     fn send_warnings_are_told_from_errors() {
-        let w = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None, &[]).unwrap();
+        let w = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None).unwrap();
         assert_eq!((w.kind, w.kind.key()), (WarnKind::Subject, "emptySubjectWarningEnabled"));
         // a display name with a comma does not count twice: the parsed list decides
-        let ext = vec!["ivo@example.com".to_string()];
-        let w = SendWarn::classify("This message goes outside your organisation to Petrak, Ivo <ivo@example.com> (To). Press Send again to send anyway.", Some(5), &ext).unwrap();
-        assert_eq!((w.kind, w.title.as_str(), w.msg.as_str(), w.at), (WarnKind::External, "1 recipient is outside your organisation.", "ivo@example.com", Some(5)));
-        let w = SendWarn::classify("Press Send again to send.", None, &[]).unwrap();
+        let w = SendWarn::classify("Press Send again to send.", None).unwrap();
         assert_eq!(w.kind, WarnKind::Confirm);
-        assert!(SendWarn::classify("Add at least one recipient.", None, &[]).is_none());
-        let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None, &[]).unwrap();
+        assert!(SendWarn::classify("Add at least one recipient.", None).is_none());
+        let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None).unwrap();
         assert_eq!(w.focus, Part::WarnBack, "the default button is the safe one");
         w.step(true);
         assert_eq!(w.focus, Part::WarnSend);
@@ -3313,13 +3172,12 @@ mod tests {
         assert!(c.find.is_none());
     }
 
-    /// A composer whose Send raised the outside-recipient warning, laid out as a frame draws it:
+    /// A composer whose Send raised the empty-subject warning, laid out as a frame draws it:
     /// the form's Send and Close under the dialog, the dialog's three parts over it.
     fn warned() -> Composer {
         crate::rte::set_doc(crate::rte::model::Doc::default());
         let mut c = Composer::new("New message", "", &opening("ivo@example.com", "", "Plans"));
-        let ext = vec!["ivo@example.com".to_string()];
-        c.warn = SendWarn::classify("This message goes outside your organisation to ivo@example.com (To). Press Send again to send anyway.", None, &ext);
+        c.warn = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None);
         c.parts.push((Part::Close, Rect::new(900.0, 60.0, 32.0, 32.0)));
         c.parts.push((Part::Send, Rect::new(300.0, 700.0, 96.0, 32.0)));
         c.parts.push((Part::WarnDont, Rect::new(380.0, 400.0, 300.0, 32.0)));
@@ -3519,13 +3377,6 @@ mod tests {
         assert!(o.html.is_none(), "plainTextMode sends text only, inline too");
         assert!(o.text.contains("Thanks") && o.text.contains("> older"));
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
-        // the checks run on the same form: an outside recipient stops the send with its warning
-        crate::set_own_addresses(vec!["me@example.com".into()]);
-        let mut f = c.form();
-        f.typed[0] = "ivo@elsewhere.test".into();
-        f.from_index = -1;
-        let prefs = crate::settings::Settings::with_prefs(serde_json::json!({"externalRecipientConfirm": true, "attachmentReminderEnabled": false}).as_object().unwrap().clone());
-        assert!(matches!(compose::check_send(&mut f, &prefs, None, ""), compose::SendCheck::Stop(_)));
         // the inline reply has the pop out right after Close in the tab order
         assert_eq!(c.stops()[..2], [Part::Close, Part::PopOut]);
         assert!(!opened_reply(&reply_msg()).stops().contains(&Part::PopOut));
@@ -3566,72 +3417,6 @@ mod tests {
         assert!(!c.external(&chip(&c, 0)));
         c.recip[0] = crate::chips::commit(&c.recip[0], "Ivo <ivo@elsewhere.test>");
         assert!(c.external(&chip(&c, 1)), "someone the user added is still marked");
-    }
-
-    #[test]
-    fn enter_in_the_at_list_is_a_new_line_until_two_letters_or_an_arrow() {
-        let mut c = Composer::new("New message", "", &opening("Ada Fernwood <ada@example.org>, Adam West <adam@example.org>", "", "Hi"));
-        c.body.set_text("@");
-        c.body.set_caret(1);
-        c.mention_refresh(true, &[]);
-        assert!(c.mention.is_some() && !c.mention_enter_picks(), "just the at");
-        c.body.set_text("@a");
-        c.body.set_caret(2);
-        c.mention_refresh(true, &[]);
-        assert!(c.mention.is_some() && !c.mention_enter_picks(), "one letter: Enter is a new line");
-        c.mention_step(true);
-        assert!(c.mention_enter_picks(), "the arrows moved the highlight");
-        c.body.set_text("@ad");
-        c.body.set_caret(3);
-        c.mention_refresh(true, &[]);
-        assert!(c.mention_enter_picks(), "two letters");
-        assert!(c.mention_take(0, false), "Tab or a click picks at any length");
-    }
-
-    #[test]
-    fn an_at_in_the_body_offers_people_and_a_pick_names_them_and_adds_a_contact() {
-        let mut c = Composer::new("New message", "", &opening("Ada Fernwood <ada@example.org>", "", "Hi"));
-        let contacts = vec![("Adam West".to_string(), "adam@example.net".to_string()), ("Bcc Person".to_string(), "hidden@example.net".to_string())];
-        c.recip[2] = "hidden@example.net".into();
-        c.body.set_text("Hello @ad");
-        c.body.set_caret(9);
-        c.mention_refresh(true, &contacts);
-        let labels: Vec<_> = c.mention.as_ref().unwrap().list.iter().map(|m| m.label.clone()).collect();
-        assert_eq!(labels, ["Ada", "Adam"]);
-        // off, or an address typed with an at, offers nothing
-        c.mention_refresh(false, &contacts);
-        assert!(c.mention.is_none());
-        c.body.set_text("mail ada@ad");
-        c.body.set_caret(11);
-        c.mention_refresh(true, &contacts);
-        assert!(c.mention.is_none());
-        c.body.set_text("Hello @ad");
-        c.body.set_caret(9);
-        c.mention_refresh(true, &contacts);
-        c.mention_step(true);
-        assert!(c.mention_take(1, false));
-        assert_eq!(c.body.text(), "Hello @Adam ");
-        assert_eq!(c.body.caret().0, 12);
-        assert!(c.recip[0].contains("adam@example.net"), "{}", c.recip[0]);
-        assert!(c.mention.is_none() && c.body_dirty);
-        // a recipient is named without being added again; a Cc pick opens the Cc row
-        c.body.set_text("@bas");
-        c.body.set_caret(4);
-        c.mention_refresh(true, &[("Basil Quarry".into(), "basil@example.net".into())]);
-        assert!(c.mention_take(0, true));
-        assert!(c.show_cc && c.recip[1].contains("basil@example.net"));
-        c.body.set_text("@ad");
-        c.body.set_caret(3);
-        c.mention_refresh(true, &[]);
-        assert!(c.mention_take(0, false));
-        assert_eq!(c.recip[0].matches("ada@example.org").count(), 1);
-        // the caret moved off the query: the list is stale
-        c.body.set_text("Hi @ad");
-        c.body.set_caret(6);
-        c.mention_refresh(true, &[]);
-        assert!(c.mention_current());
-        c.body.set_caret(2);
-        assert!(!c.mention_current());
     }
 
     #[test]
@@ -3757,21 +3542,6 @@ mod tests {
         assert!(!plain.stops().contains(&Part::Quote));
     }
 
-    #[test]
-    fn an_outside_recipient_in_a_reply_still_warns_with_the_quote_folded() {
-        let mut c = opened_reply(&reply_msg());
-        type_body(&mut c, "Thanks");
-        c.sync_body();
-        let mut f = c.form();
-        f.typed[0] = "ivo@elsewhere.test".into();
-        f.from_index = -1;
-        crate::set_own_addresses(vec!["me@example.com".into()]);
-        let prefs = crate::settings::Settings::with_prefs(serde_json::json!({"externalRecipientConfirm": true, "attachmentReminderEnabled": false}).as_object().unwrap().clone());
-        match compose::check_send(&mut f, &prefs, None, "") {
-            compose::SendCheck::Stop(why) => assert!(why.contains("outside your organisation"), "{why}"),
-            _ => panic!("an outside recipient is warned about"),
-        }
-    }
 }
 
 #[cfg(test)]

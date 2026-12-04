@@ -793,7 +793,6 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
     let sender_c = if row.draft { pal.danger } else { pal.text };
-    let external = sender_look.external(&row.from_addresses);
     let snippets = crate::search_ui::segments(&row.id);
     let subject = || match_text(&row.subject, snippets.as_ref().map(|s| s.0.as_slice()), true);
     let preview = || match_text(&row.preview, snippets.as_ref().map(|s| s.1.as_slice()), false);
@@ -808,7 +807,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         // the sender column is 160 px (`.mrow.dense .from`) whatever the marks and the time take, so the
         // subjects line up; the subject is what gives way (the kit's flex shrink)
         let col_w = 160.0_f32.min((mx - x - 12.0).max(0.0));
-        super::senders::row_sender(p, cols, Rect::new(x, y - 10.0, col_w, 20.0), strong, size, &sender, sender_c, external, sender_look.high_contrast);
+        p.text(strong, size, x, y, &sender, sender_c, col_w);
         let sx = x + col_w + 12.0;
         let room = (mx - sx).max(0.0);
         if room > 0.0 {
@@ -831,7 +830,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
     let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
-    super::senders::row_sender(p, cols, Rect::new(x, y1 - 10.0, mx - x - 4.0, 20.0), strong, m.text, &sender, sender_c, external, sender_look.high_contrast);
+    p.text(strong, m.text, x, y1, &sender, sender_c, (mx - x - 4.0).max(0.0));
     let right = geo.right - if more { 30.0 } else { 0.0 };
     // line 2: subject and the conversation's size
     let mut sx = right;

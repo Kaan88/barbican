@@ -1,4 +1,4 @@
-//! The composer's optional message markings, based on Bulwark's generic preset.
+//! Legacy draft markings. Preserve them across draft recovery, save and send retries.
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

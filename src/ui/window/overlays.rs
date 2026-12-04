@@ -364,7 +364,6 @@ impl Shell {
                 self.act(cx, ids, if role == "junk" { "notspam" } else { "spam" }, from_list);
             }
             "ct:new" => { self.open_contacts(cx); if let Some(p) = self.contacts.page.as_mut() { p.start_new(); } }
-            "ct:group" => { self.open_contacts(cx); if let Some(p) = self.contacts.page.as_mut() { p.begin_group(); } }
             "fl:upload" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::Upload); }
             "fl:new-folder" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::NewFolder); }
             "fl:trash" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::Trash); }

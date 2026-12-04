@@ -1,18 +1,14 @@
-//! Mail folders reachable through the active login's JMAP Session.
+//! Account-qualified mail routing guards and All mail folder preferences.
 use crate::{jmap::Client, mail::{self, Folder}, settings::{self, Settings}, unified, ui_types::SettingRow};
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::{HashMap, HashSet}};
 
-pub const SHOW: &str = "showSharedMailAccounts";
-pub const COMPACT: &str = "compactSharedMailboxes";
-pub const HIDDEN: &str = "hiddenSharedMailAccounts";
-pub const ORDER: &str = "sharedMailAccountOrder";
 pub const ALL_FOLDERS: &str = "allMailFolderIds";
 pub const ALL_VIEW: &str = "enableCrossAllView";
 pub const ALL_MAIL: &str = "__all_mail";
 pub const ACCOUNT_HEADER: &str = "*"; // outside the JMAP Id alphabet
 pub const ACCOUNT_ERROR: &str = "#";
-pub const ACTION: &str = "shared-mail:";
+pub const ACTION: &str = "all-mail:";
 
 #[derive(Clone)]
 pub struct Account {
@@ -246,13 +242,6 @@ pub fn valid_pref(v: &Value) -> bool {
     v.as_object().is_some_and(|m| m.values().all(|v| v.as_array().is_some_and(|a| a.iter().all(Value::is_string))))
 }
 
-fn ordered<'a>(s: &'a Sidebar, prefs: &Settings) -> Vec<&'a Account> {
-    let order = ids(prefs, ORDER, &s.owner).unwrap_or_default();
-    let mut accounts: Vec<_> = s.accounts.iter().collect();
-    accounts.sort_by_cached_key(|a| (order.iter().position(|id| id == &a.id).unwrap_or(usize::MAX), a.name.to_lowercase(), a.id.clone()));
-    accounts
-}
-
 /// A compact account makes its Inbox the heading. Empty special folders can be
 /// omitted as long as doing so does not hide their children.
 fn account_rows(account: &Account, login: &str, compact: bool, totals: bool) -> Vec<Folder> {
@@ -300,14 +289,11 @@ fn make_row(login: &str, account: &str, id: &str, name: &str, b: Option<&Value>,
     }
 }
 
+#[cfg(test)]
 pub fn rows() -> Vec<Folder> {
-    let prefs = Settings::load();
-    if !prefs.bool(SHOW, true) { return vec![]; }
     SIDE.with(|s| {
         let s = s.borrow();
-        let hidden = ids(&prefs, HIDDEN, &s.owner).unwrap_or_default();
-        ordered(&s, &prefs).into_iter().filter(|a| !hidden.contains(&a.id))
-            .flat_map(|a| account_rows(a, &s.login, prefs.bool(COMPACT, false), prefs.bool("showFolderTotalCount", false))).collect()
+        s.accounts.iter().flat_map(|a| account_rows(a, &s.login, false, false)).collect()
     })
 }
 
@@ -326,38 +312,25 @@ fn setting(kind: &str, key: String, label: &str, text: &str) -> SettingRow {
 }
 
 pub fn settings_rows(p: &Settings) -> Vec<SettingRow> {
-    SIDE.with(|s| {
-        let s = s.borrow();
-        if s.owner.is_empty() { return vec![]; }
-        let mut rows = Vec::new();
-        if !s.accounts.is_empty() {
-            rows.push(setting("section", String::new(), "Shared mail accounts", ""));
-            let hidden = ids(p, HIDDEN, &s.owner).unwrap_or_default();
-            let ordered = ordered(&s, p);
-            for (i, a) in ordered.iter().enumerate() {
-                rows.push(setting("button", format!("{ACTION}visibility:{}", a.id), &a.name,
-                    if hidden.contains(&a.id) { "Show" } else { "Hide" }));
-                if i > 0 { rows.push(setting("button", format!("{ACTION}up:{}", a.id), &format!("Move {} up", a.name), "Move up")); }
-                if i + 1 < ordered.len() { rows.push(setting("button", format!("{ACTION}down:{}", a.id), &format!("Move {} down", a.name), "Move down")); }
+    let owner = mail::folder_scope();
+    if owner.is_empty() { return vec![]; }
+    let mut rows = Vec::new();
+    if unified::enabled() {
+        let on = p.bool(ALL_VIEW, false);
+        rows.push(setting("section", String::new(), "All mail", ""));
+        rows.push(setting("button", format!("{ACTION}all:"), "All mail view", if on { "Hide" } else { "Show" }));
+        if on {
+            let boxes = mail::mailboxes();
+            let selected = ids(p, ALL_FOLDERS, &owner).unwrap_or_else(|| default_all_folders(&boxes));
+            for b in &boxes {
+                let Some((id, name)) = b["id"].as_str().zip(b["name"].as_str()) else { continue };
+                rows.push(setting("button", format!("{ACTION}folder:{id}"), name,
+                    if selected.iter().any(|f| f == id) { "Exclude" } else { "Include" }));
             }
+            rows.push(setting("button", format!("{ACTION}reset:"), "All mail folder selection", "Use defaults"));
         }
-        if unified::enabled() {
-            let on = p.bool(ALL_VIEW, false);
-            rows.push(setting("section", String::new(), "All mail", ""));
-            rows.push(setting("button", format!("{ACTION}all:"), "All mail view", if on { "Hide" } else { "Show" }));
-            if on {
-                let boxes = mail::mailboxes();
-                let selected = ids(p, ALL_FOLDERS, &s.owner).unwrap_or_else(|| default_all_folders(&boxes));
-                for b in &boxes {
-                    let Some((id, name)) = b["id"].as_str().zip(b["name"].as_str()) else { continue };
-                    rows.push(setting("button", format!("{ACTION}folder:{id}"), name,
-                        if selected.iter().any(|f| f == id) { "Exclude" } else { "Include" }));
-                }
-                rows.push(setting("button", format!("{ACTION}reset:"), "All mail folder selection", "Use defaults"));
-            }
-        }
-        rows
-    })
+    }
+    rows
 }
 
 pub fn default_all_folders(boxes: &[Value]) -> Vec<String> {
@@ -368,39 +341,25 @@ pub fn default_all_folders(boxes: &[Value]) -> Vec<String> {
 pub fn change(key: &str) {
     let Some((op, target)) = key.strip_prefix(ACTION).and_then(|k| k.split_once(':')) else { return };
     let prefs = Settings::load();
-    SIDE.with(|s| {
-        let s = s.borrow();
-        if s.owner.is_empty() { return; }
-        match op {
-            "visibility" if s.accounts.iter().any(|a| a.id == target) => {
-                let mut hidden = ids(&prefs, HIDDEN, &s.owner).unwrap_or_default();
-                if let Some(i) = hidden.iter().position(|id| id == target) { hidden.remove(i); }
-                else { hidden.push(target.into()); }
-                save_ids(HIDDEN, &s.owner, hidden);
-            }
-            "up" | "down" => {
-                let mut order: Vec<_> = ordered(&s, &prefs).into_iter().map(|a| a.id.clone()).collect();
-                let Some(i) = order.iter().position(|id| id == target) else { return };
-                let other = if op == "up" { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < order.len()) };
-                if let Some(j) = other { order.swap(i, j); save_ids(ORDER, &s.owner, order); }
-            }
-            "all" => settings::set_pref(ALL_VIEW, json!(!prefs.bool(ALL_VIEW, false))),
-            "folder" => {
-                let boxes = mail::mailboxes();
-                if !boxes.iter().any(|b| b["id"] == target) { return; }
-                let mut selected = ids(&prefs, ALL_FOLDERS, &s.owner).unwrap_or_else(|| default_all_folders(&boxes));
-                if let Some(i) = selected.iter().position(|id| id == target) { selected.remove(i); }
-                else { selected.push(target.into()); }
-                save_ids(ALL_FOLDERS, &s.owner, selected);
-            }
-            "reset" => {
-                let mut map = prefs.prefs.get(ALL_FOLDERS).and_then(Value::as_object).cloned().unwrap_or_default();
-                map.remove(&s.owner);
-                settings::set_pref(ALL_FOLDERS, Value::Object(map));
-            }
-            _ => {}
+    let owner = mail::folder_scope();
+    if owner.is_empty() { return; }
+    match op {
+        "all" => settings::set_pref(ALL_VIEW, json!(!prefs.bool(ALL_VIEW, false))),
+        "folder" => {
+            let boxes = mail::mailboxes();
+            if !boxes.iter().any(|b| b["id"] == target) { return; }
+            let mut selected = ids(&prefs, ALL_FOLDERS, &owner).unwrap_or_else(|| default_all_folders(&boxes));
+            if let Some(i) = selected.iter().position(|id| id == target) { selected.remove(i); }
+            else { selected.push(target.into()); }
+            save_ids(ALL_FOLDERS, &owner, selected);
         }
-    });
+        "reset" => {
+            let mut map = prefs.prefs.get(ALL_FOLDERS).and_then(Value::as_object).cloned().unwrap_or_default();
+            map.remove(&owner);
+            settings::set_pref(ALL_FOLDERS, Value::Object(map));
+        }
+        _ => {}
+    }
 }
 
 
@@ -489,36 +448,4 @@ mod tests {
         assert!(mark_read_by_query(&c, json!({"inMailbox": "in"})).unwrap_err().contains("read status"));
     }
 
-    #[test]
-    fn a_broken_account_keeps_the_others_and_puts_its_error_under_its_header() {
-        let c = Client::fake("https://acl.example.test", "own", &[], |calls| {
-            let account = calls[0][1]["accountId"].as_str().unwrap();
-            if account == "bad" { return Err("Failed to read this account".into()); }
-            Ok(vec![json!(["Mailbox/get", {"list": [{"id": "in", "name": "Inbox", "role": "inbox"}]}, "0"])])
-        });
-        c.set_live_session(json!({"accounts": {
-            "good": {"name": "Good", "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}},
-            "bad": {"name": "Bad", "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}
-        }}));
-        let accounts = fetch(&c, false).unwrap();
-        assert_eq!(accounts.len(), 2);
-        assert_eq!(accounts.iter().find(|a| a.id == "good").unwrap().boxes.len(), 1);
-        let bad = accounts.iter().find(|a| a.id == "bad").unwrap();
-        let rows = account_rows(bad, LOGIN, true, false);
-        assert_eq!(rows[0].name, "Bad");
-        assert!(rows[1].name.contains("Failed to read this account"));
-        assert_eq!(folder_ref(&rows[1].id).unwrap().2, ACCOUNT_ERROR);
-    }
-
-    #[test]
-    fn appearance_depends_on_account_ids_and_names_only() {
-        let a = Account { id: "team".into(), name: "Team".into(), boxes: vec![], error: None };
-        let mut changed = a.clone();
-        changed.boxes = vec![json!({"id": "in", "unreadEmails": 4})];
-        changed.error = Some("temporarily unavailable".into());
-        assert!(!catalog_changed(std::slice::from_ref(&a), std::slice::from_ref(&changed)));
-        changed.name = "Work".into();
-        assert!(catalog_changed(std::slice::from_ref(&a), &[changed]));
-        assert!(catalog_changed(&[a], &[]));
-    }
 }

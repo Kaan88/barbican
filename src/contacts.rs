@@ -59,7 +59,6 @@ struct State {
     next_revision: u64,
     next_refresh: u64,
     card_refresh: HashMap<String, u64>,
-    groups: Vec<Value>,
     books: Vec<Value>,
     query: String,
     /// Sidebar selection (Bulwark ContactCategory): "" all, "book:ID", "group:ID", "kw:NAME", "uncat".
@@ -131,7 +130,9 @@ pub struct ContactDetail {
 }
 
 pub fn cards() -> Vec<Value> { ST.with(|s| s.borrow().cards.clone()) }
-pub fn groups() -> Vec<Value> { ST.with(|s| s.borrow().groups.clone()) }
+pub fn groups() -> Vec<Value> { Vec::new() }
+
+pub fn is_group(card: &Value) -> bool { card["kind"] == "group" || card["members"].is_object() }
 pub fn books() -> Vec<Value> { ST.with(|s| s.borrow().books.clone()) }
 pub fn display_name(c: &Value) -> String { full_name(c) }
 pub fn current_filter() -> String { ST.with(|s| s.borrow().filter.clone()) }
@@ -151,7 +152,7 @@ pub fn shown_cards() -> Vec<Value> {
     ST.with(|s| {
         let s = s.borrow();
         let q = s.query.to_lowercase();
-        s.cards.iter().filter(|c| in_filter_x(c, &s.filter, &s.groups, &dupes)).filter(|c| {
+        s.cards.iter().filter(|c| in_filter_x(c, &s.filter, &dupes)).filter(|c| {
             q.is_empty() || full_name(c).to_lowercase().contains(&q) || all(c, "emails", "address").iter().any(|e| e.to_lowercase().contains(&q))
         }).cloned().collect()
     })
@@ -174,10 +175,10 @@ fn server_default_book(c: &Client) -> Option<String> {
     })
 }
 
-fn in_filter_x(c: &Value, f: &str, groups: &[Value], dupes: &std::collections::HashSet<String>) -> bool {
+fn in_filter_x(c: &Value, f: &str, dupes: &std::collections::HashSet<String>) -> bool {
     if f == "dupes:" { return c["id"].as_str().is_some_and(|i| dupes.contains(i)); }
     if f == "directory:" { return false; }
-    in_filter(c, f, groups)
+    in_filter(c, f)
 }
 
 fn full_name(c: &Value) -> String {
@@ -221,14 +222,10 @@ fn initials(name: &str) -> String {
     name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase()
 }
 
-/// Hold these books and cards (groups split off, both sorted by name).
+/// Hold the books and individual cards, with cards sorted by name.
 pub fn install(books: Vec<Value>, mut cards: Vec<Value>) {
-    // the birthday calendar reads these same cards, so a contact added or changed here reaches it
-    // without a calendar load (they are only kept while that calendar is on)
+    cards.retain(|card| !is_group(card));
     if crate::settings::bool_pref("showBirthdayCalendar", false) { crate::cal_extra::set_people(cards.clone()); }
-    let mut groups: Vec<Value> = cards.iter().filter(|x| x["kind"].as_str() == Some("group")).cloned().collect();
-    groups.sort_by_key(|x| full_name(x).to_lowercase());
-    cards.retain(|x| x["kind"].as_str() != Some("group"));
     cards.sort_by_key(|x| full_name(x).to_lowercase());
     let client = client();
     let mut photos = HashMap::new();
@@ -259,7 +256,6 @@ pub fn install(books: Vec<Value>, mut cards: Vec<Value>) {
         s.revisions = revisions;
         s.books = books;
         s.cards = cards;
-        s.groups = groups;
         s.photos = photos;
     });
 }
@@ -291,8 +287,9 @@ fn apply_deltas(books: &mut Vec<Value>, all: &mut Vec<Value>, primary: &str, ds:
 
 /// Live update (livesync): apply the deltas to the held books and cards.
 pub fn apply_live(mut ds: Vec<crate::livesync::Applied>, generation: u64) {
-    let (mut books, mut all) = ST.with(|s| { let s = s.borrow(); (s.books.clone(), s.cards.iter().chain(s.groups.iter()).cloned().collect::<Vec<_>>()) });
+    let (mut books, mut all) = ST.with(|s| { let s = s.borrow(); (s.books.clone(), s.cards.clone()) });
     let primary = account().unwrap_or_default();
+    ds.retain(|(_, account, _, _)| account == &primary);
     for (ty, account, _, delta) in &mut ds {
         if ty != "ContactCard" { continue; }
         let accept = |id: &str| accept_refresh(&crate::calendar::ns(&primary, account, id), generation);
@@ -353,39 +350,14 @@ impl Fetched {
 /// Read the address books and every card. None when the account has no contacts.
 pub fn fetch(c: &Client) -> Option<Result<Fetched, String>> {
     if !c.has(CAP) { return None; }
-    let primary = c.account_for(CAP);
-    let session = c.session_snapshot();
-    let mut accounts = vec![];
-    if let Some(all) = session["accounts"].as_object() {
-        if session["primaryAccounts"][CAP] == primary || all[&primary]["accountCapabilities"].get(CAP).is_some() {
-            accounts.push(primary.clone());
-        }
-        accounts.extend(all.iter().filter(|(id, a)| **id != primary && a["accountCapabilities"].get(CAP).is_some()).map(|(id, _)| id.clone()));
-    } else {
-        accounts.push(primary.clone());
-    }
-    if accounts.is_empty() { return None; }
-    Some((|| {
-        let mut result = Fetched { complete: true, has_principals: c.has("urn:ietf:params:jmap:principals"), ..Fetched::default() };
-        let mut failure = None;
-        let mut loaded = false;
-        for account in accounts {
-            match fetch_in(c, &account) {
-                Ok((books, cards, states)) => {
-                    loaded = true;
-                    result.books.extend(books.into_iter().map(|v| namespace(v, &primary, &account)));
-                    result.cards.extend(cards.into_iter().map(|v| namespace(v, &primary, &account)));
-                    result.complete &= states.len() == 2;
-                    result.states.extend(states);
-                }
-                Err(error) => {
-                    result.complete = false;
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        if loaded { Ok(result) } else { Err(failure.unwrap_or_else(|| "Could not load the address books.".into())) }
-    })())
+    let primary = c.personal_account_for(CAP)?;
+    Some(fetch_in(c, &primary).map(|(books, cards, states)| Fetched {
+        books: books.into_iter().map(|book| namespace(book, &primary, &primary)).collect(),
+        cards: cards.into_iter().map(|card| namespace(card, &primary, &primary)).collect(),
+        complete: states.len() == 2,
+        states,
+        has_principals: c.has("urn:ietf:params:jmap:principals"),
+    }))
 }
 
 fn fetch_in(c: &Client, acc: &str) -> Result<(Vec<Value>, Vec<Value>, Vec<crate::livesync::Step>), String> {
@@ -400,7 +372,8 @@ fn fetch_in(c: &Client, acc: &str) -> Result<(Vec<Value>, Vec<Value>, Vec<crate:
         states = vec![("AddressBook".into(), acc.into(), bs.into()), ("ContactCard".into(), acc.into(), cs)];
     }
     let ids = c.query_all("ContactCard/query", acc, json!({}))?;
-    let cards = c.get_all("ContactCard/get", acc, &ids, None)?;
+    let mut cards = c.get_all("ContactCard/get", acc, &ids, None)?;
+    cards.retain(|card| !is_group(card));
     Ok((books, cards, states))
 }
 
@@ -436,16 +409,12 @@ fn keywords_all(c: &Value) -> Vec<String> {
     c["keywords"].as_object().map(|o| o.iter().filter(|(_, v)| **v == Value::Bool(true)).map(|(k, _)| k.clone()).collect()).unwrap_or_default()
 }
 
-fn in_filter(c: &Value, f: &str, groups: &[Value]) -> bool {
+fn in_filter(c: &Value, f: &str) -> bool {
     if f.is_empty() { return true; }
     if f == "uncat" { return keywords(c).is_empty(); }
     if f == "fav" { return is_favourite(c); }
     if let Some(k) = f.strip_prefix("kw:") { return keywords(c).iter().any(|x| x == k); }
     if let Some(b) = f.strip_prefix("book:") { return c["addressBookIds"][b] == true; }
-    if let Some(g) = f.strip_prefix("group:") {
-        let Some(g) = groups.iter().find(|x| x["id"] == g) else { return false };
-        return is_member(g, c);
-    }
     true
 }
 
@@ -490,14 +459,6 @@ pub fn nav_rows() -> (Vec<NavRow>, i32) {
             r.depth = i as i32;
             v.push(r);
         }
-        for (i, g) in s.groups.iter().enumerate() {
-            let id = g["id"].as_str().unwrap_or("");
-            let n = g["members"].as_object().map(|m| m.values().filter(|x| **x == Value::Bool(true)).count()).unwrap_or(0);
-            let mut r = nav("group", id, &full_name(g), "\u{E716}", n, if i == 0 { "Groups" } else { "" });
-            r.depth = i as i32;
-            v.push(r);
-        }
-        if s.groups.is_empty() { v.push(nav("section", "groups", "", "", 0, "Groups")); }
         let uncat = s.cards.iter().filter(|c| keywords(c).is_empty()).count();
         drop(s);
         // duplicates (Bulwark contact-duplicates-view) and the server directory
@@ -541,7 +502,7 @@ pub fn contact_rows() -> Vec<ContactRow> {
         let s = s.borrow();
         let q = s.query.to_lowercase();
         let mut last = String::new();
-        let mut shown: Vec<(String, &Value)> = s.cards.iter().filter(|c| in_filter_x(c, &s.filter, &s.groups, &dupes)).filter(|c| {
+        let mut shown: Vec<(String, &Value)> = s.cards.iter().filter(|c| in_filter_x(c, &s.filter, &dupes)).filter(|c| {
             q.is_empty() || full_name(c).to_lowercase().contains(&q) || all(c, "emails", "address").iter().any(|e| e.to_lowercase().contains(&q))
         }).map(|c| (sort_name(c, by_last), c)).collect();
         shown.sort_by_key(|(k, _)| k.to_lowercase());
@@ -561,28 +522,9 @@ pub fn contact_rows() -> Vec<ContactRow> {
     })
 }
 
-/// The groups as list rows ("3 members").
-pub fn group_rows() -> Vec<ContactRow> {
-    ST.with(|s| s.borrow().groups.iter().map(|g| {
-        let name = full_name(g);
-        let n = g["members"].as_object().map(|m| m.len()).unwrap_or(0);
-        ContactRow { id: g["id"].as_str().unwrap_or("").into(), initials: "\u{E716}".into(), color: crate::mail::tint(&name),
-            email: format!("{n} member{}", if n == 1 { "" } else { "s" }), name, header: String::new() }
-    }).collect())
-}
-
 /// Members of a group (JSContact `members` keyed by the member cards' `uid`).
 fn members(g: &Value) -> Vec<Value> {
     ST.with(|s| s.borrow().cards.iter().filter(|c| is_member(g, c)).cloned().collect())
-}
-
-/// A group as the detail shows it: (name, the members' addresses, the members' names one a line).
-pub fn group_detail(id: &str) -> Option<(String, String, String)> {
-    let g = ST.with(|s| s.borrow().groups.iter().find(|x| x["id"] == id).cloned())?;
-    let ms = members(&g);
-    Some((full_name(&g),
-        ms.iter().filter_map(|m| first(m, "emails", "address")).collect::<Vec<_>>().join(", "),
-        ms.iter().map(full_name).collect::<Vec<_>>().join("\n")))
 }
 
 /// The card with this id, if loaded.
@@ -681,14 +623,7 @@ pub fn delete_card(c: &Client, id: &str) -> Result<(), String> {
 // ---------------- groups & categories (context menus, sidebar) ----------------
 
 /// The groups (id, name) and whether the contact is a member of each.
-pub fn groups_for(contact: &str) -> Vec<(String, String, bool)> {
-    ST.with(|s| {
-        let s = s.borrow();
-        let card = s.cards.iter().find(|c| c["id"] == contact);
-        s.groups.iter().filter(|g| card.is_none_or(|c| source(c) == source(g)))
-            .map(|g| (g["id"].as_str().unwrap_or("").to_string(), full_name(g), card.is_some_and(|c| is_member(g, c)))).collect()
-    })
-}
+pub fn groups_for(_: &str) -> Vec<(String, String, bool)> { Vec::new() }
 
 pub fn keywords_of(contact: &str) -> Vec<String> {
     ST.with(|s| s.borrow().cards.iter().find(|c| c["id"] == contact).map(keywords).unwrap_or_default())
@@ -699,9 +634,7 @@ pub fn uid_of(contact: &str) -> Option<String> {
     ST.with(|s| s.borrow().cards.iter().find(|c| c["id"] == contact).map(|c| c["uid"].as_str().filter(|u| !u.is_empty()).unwrap_or(contact).to_string()))
 }
 
-pub fn group_name(id: &str) -> String {
-    ST.with(|s| s.borrow().groups.iter().find(|g| g["id"] == id).map(full_name).unwrap_or_default())
-}
+pub fn group_name(_: &str) -> String { String::new() }
 
 /// (name, is default) of an address book.
 pub fn book(id: &str) -> Option<Value> { ST.with(|s| s.borrow().books.iter().find(|b| b["id"] == id).cloned()) }
@@ -747,16 +680,6 @@ pub fn patch_card(c: &Client, id: &str, patch: Value) -> Result<(), String> {
     card_set_in(c, &acc, json!({"update": {id: patch}}))
 }
 
-/// New group (JSContact Card of kind "group") in address book `book` (the default one:
-/// [`default_book`] on the UI thread, or [`default_book_for`]), optionally with a first member.
-pub fn create_group(c: &Client, book: Option<&str>, name: &str, first_member: Option<String>) -> Result<(), String> {
-    let book = book.ok_or("No address book to put the group in")?;
-    let (acc, book) = server_ref(c, book);
-    let mut g = json!({"@type": "Card", "version": "1.0", "kind": "group", "name": {"full": name}, "addressBookIds": { book: true }, "members": {}});
-    if let Some(m) = first_member { g["members"][m] = json!(true); }
-    card_set_in(c, &acc, json!({"create": {"g": g}}))
-}
-
 /// The patch adding `uid` to `group` or taking it out (removing drops the key the group actually
 /// uses: bare uid, urn:uuid: or id). `None`: nothing to change.
 pub fn member_patch(group: &Value, uid: &str, on: bool) -> Option<Value> {
@@ -767,14 +690,6 @@ pub fn member_patch(group: &Value, uid: &str, on: bool) -> Option<Value> {
     let mut patch = serde_json::Map::new();
     for k in keys { patch.insert(format!("members/{}", ptr(&k)), if on { json!(true) } else { Value::Null }); }
     Some(Value::Object(patch))
-}
-
-/// Add `uid` to the group card `group` (the loaded copy: [`groups`] on the UI thread) or take it
-/// out. Err when the group does not list it.
-pub fn set_member(c: &Client, group: &Value, uid: &str, on: bool) -> Result<(), String> {
-    let id = group["id"].as_str().ok_or("No such group")?;
-    let patch = member_patch(group, uid, on).ok_or("The contact is not in this group")?;
-    patch_card(c, id, patch)
 }
 
 /// The card's whole keywords map with `set` added and `clear` taken off; Stalwart refuses a
@@ -867,11 +782,11 @@ mod live_tests {
     use crate::livesync::Delta;
 
     #[test]
-    fn contacts_loads_primary_and_shared_books_and_deltas_keep_colliding_ids_separate() {
+    fn contacts_loads_only_the_primary_address_book_account() {
         let mut c = Client::fake("https://mail.example.test", "A", &[CAP], |calls| {
             Ok(calls.as_array().unwrap().iter().map(|call| {
                 let account = call[1]["accountId"].as_str().unwrap();
-                assert!(matches!(account, "B" | "C"));
+                assert_eq!(account, "B");
                 let mut body = json!({"accountId":account,"state":"s"});
                 match call[0].as_str().unwrap() {
                     "ContactCard/query" => { body["ids"] = json!(["same"]); body["total"] = json!(1); }
@@ -889,19 +804,13 @@ mod live_tests {
         c.session["primaryAccounts"][CAP] = json!("B");
         c.session["accounts"] = json!({"A":{"accountCapabilities":{}},"B":{"accountCapabilities":{CAP:{}}},"C":{"accountCapabilities":{CAP:{}}}});
         c.set_live_session(c.session.clone());
-        let mut loaded = fetch(&c).unwrap().unwrap();
+        let loaded = fetch(&c).unwrap().unwrap();
         assert!(loaded.complete());
-        assert_eq!(loaded.states.len(), 4);
-        assert_eq!(loaded.cards[0]["id"], "same");
-        assert_eq!(loaded.cards[1]["id"], "C~same");
-        assert_eq!(loaded.cards[1]["addressBookIds"], json!({"C~book":true}));
-        assert_eq!(loaded.books[1]["id"], "C~book");
-        assert_eq!(source(&loaded.cards[1]), "C");
-        let delta = ("ContactCard".into(), "C".into(), "s".into(), Delta {
-            destroyed: vec!["same".into()], fetched: vec![], state: "t".into(),
-        });
-        apply_deltas(&mut loaded.books, &mut loaded.cards, "B", &[delta]);
+        assert_eq!(loaded.states.len(), 2);
         assert_eq!(loaded.cards.len(), 1);
+        assert_eq!(loaded.cards[0]["id"], "same");
+        assert_eq!(loaded.books.len(), 1);
+        assert_eq!(loaded.books[0]["id"], "book");
         assert_eq!(source(&loaded.cards[0]), "B");
     }
 

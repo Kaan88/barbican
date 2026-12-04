@@ -148,10 +148,6 @@ pub struct Desk {
     pub open_when_listed: Option<String>,
     /// When the reminders were last read from the server.
     pub fetched_at: Option<Instant>,
-    /// The status line as the notices tick last saw it, and since when.
-    pub status_seen: Option<(String, Instant)>,
-    /// The server notice on the status line, and since when.
-    pub notice: Option<(crate::notices::QItem, String, Instant)>,
 }
 
 impl Desk {

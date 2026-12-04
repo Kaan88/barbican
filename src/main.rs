@@ -15,8 +15,6 @@ mod auth;
 mod attachments;
 mod avatars;
 mod bimi;
-mod phish;
-mod phishflow;
 mod quota;
 mod crashguard;
 mod tags;
@@ -88,8 +86,6 @@ mod settings_sync;
 #[cfg(test)]
 mod settings_wiring_tests;
 mod sieve;
-mod templates;
-mod tplflow;
 mod spam;
 // composer extras (p2-composer)
 mod autosave;
@@ -102,7 +98,6 @@ mod protocol_links;
 mod recipients;
 mod schedule;
 mod dark_mail;
-mod invite;
 mod mdn;
 mod quick_rules;
 mod reader;
@@ -356,7 +351,7 @@ struct Current {
     text: String,
     remote: bool,
     allow: bool,
-    /// Reported as phishing (`$phishing`): its links are turned off (phish.rs).
+    /// Reported as phishing (`$phishing`): its links are turned off.
     links_off: bool,
     /// `html` sanitised (links on), built on the fetch thread; `None` when it must be sanitised
     /// again now (the message is reported as phishing).
@@ -460,18 +455,10 @@ pub fn own_addresses() -> Vec<String> {
     }
 }
 
-/// The organisation domains come from the login and sending identities.
+/// Identity addresses and the login, for choosing the composer’s sender.
 pub fn identity_addresses() -> Vec<String> {
     let shared = msgload::SHARED.with(|s| s.borrow().clone());
     addresses_and_login(shared.as_ref()).0
-}
-
-/// The "External" chip for message `m`: any From address is outside the own domains and the
-/// setting is on (Bulwark `externalSenders`: a message is external when any of them is).
-pub fn message_external(m: &Value) -> bool {
-    let label_on = settings::flag_pref(trust::SENDER_LABEL_KEY);
-    let own = trust::own_domains(&identity_addresses());
-    trust::external_senders(&mail::from_addresses(m), &own, label_on)
 }
 
 /// Whether the remote content of message `m` loads when it opens: policy `allow`, or a trusted
@@ -501,13 +488,6 @@ pub(crate) fn redecide_remote(auto_images: bool) -> bool {
     // under Ask a one-off "Load images" grant for this message stays
     let ask = trust::policy(&settings::snapshot(), auto_images) == trust::ContentPolicy::Ask;
     CUR.with(|c| c.borrow_mut().as_mut().is_some_and(|c| { let was = c.allow; c.allow = decided || (ask && was); c.remote && was != c.allow }))
-}
-
-/// The open message was just reported as phishing: its links go off (draw it again).
-pub(crate) fn links_off_now() {
-    // the click-time switch too: a message with no HTML page has no body state to carry it
-    mailview::set_links_off(true);
-    CUR.with(|c| if let Some(c) = c.borrow_mut().as_mut() { drop_links(c); });
 }
 
 /// The reader (U5, src/ui/window/reading.rs) shows message `m`: its body state (None: nothing

@@ -2,7 +2,14 @@
 mock = "settings-appearance"
 theme = "light"
 demo = "mockups"
-steps = ["shared-demo", "settings open", "settings tab appearance", "settings rows ?? showSharedMailAccounts", "settings rows ?? compactSharedMailboxes", "settings rows ?? Shared mail accounts", "settings rows ?? Move Studio down", "sleep 0.8"]
+steps = [
+    "settings open", "settings tab account", "settings rows ?? enableUnifiedMailbox", "settings rows ?? unifiedCrossAccount",
+    "settings set enableUnifiedMailbox on", "settings tab appearance", "sleep 0.3", "settings scroll 2000", "sleep 0.3",
+    "settings rows ?? all-mail:all: Show All mail view", "settings press all-mail:all:", "sleep 0.3",
+    "settings rows ?? all-mail:all: Hide All mail view", "settings scroll 2000", "sleep 0.3",
+    "settings press all-mail:all:", "sleep 0.3", "settings rows ?? all-mail:all: Show All mail view",
+    "settings scroll -2000", "sleep 0.8",
+]
 
 [[probe]]
 id = "C1.page-fill"

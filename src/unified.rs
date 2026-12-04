@@ -3,8 +3,7 @@
 //! Clients connect lazily on background threads; the active session's client is reused.
 //!
 //! Scope follows Bulwark's settings: `unifiedCrossAccount` (default off) spans every
-//! remembered login, otherwise only the active one; `includeGroupInUnified` (default on)
-//! adds the shared/group mail accounts each login can reach. Paging is per source: the
+//! remembered login, otherwise only the active one. Paging is per source: the
 //! next page asks each source for the messages after the ones of it already loaded
 //! (Bulwark's positionsByAccount), and the merged list is ordered by parsed timestamps.
 use crate::jmap::Client;
@@ -321,9 +320,6 @@ pub fn enabled() -> bool { crate::settings::bool_pref("enableUnifiedMailbox", fa
 /// Bulwark unifiedCrossAccount (default off): merge every login, not only the active one.
 pub fn cross_account() -> bool { crate::settings::bool_pref("unifiedCrossAccount", false) }
 
-/// Bulwark includeGroupInUnified (default on): add shared/group mail accounts.
-pub fn include_group() -> bool { crate::settings::bool_pref("includeGroupInUnified", true) }
-
 /// Stable colour for an account (Bulwark's account dot): by sorted position, so it does
 /// not change when the most recently used account moves to the front.
 pub fn account_color(user: &str) -> u32 {
@@ -374,8 +370,6 @@ fn users() -> Vec<String> {
     let mut all: Vec<String> = crate::oauth::login_keys();
     if !active.is_empty() {
         all.retain(|user| user != &active);
-        // A shared account reachable through the active login gets the same row ID here as
-        // in its sidebar folder, even if another remembered login was listed first.
         all.insert(0, active);
     }
     all
@@ -383,18 +377,11 @@ fn users() -> Vec<String> {
 
 /// Every source of the unified view (connects logins that are not yet pooled).
 pub fn sources() -> Vec<Source> {
-    let group = include_group();
     let handles: Vec<_> = users().into_iter().map(|user| std::thread::spawn(move || {
-        let Some(c) = client(&user) else { return vec![] };
-        let mut v = vec![Source { user: user.clone(), client: c.clone(), account: c.account.clone(), shared: false }];
-        if group {
-            for a in shared_accounts(&c.session_snapshot(), &c.account) {
-                v.push(Source { user: user.clone(), client: c.clone(), account: a, shared: true });
-            }
-        }
-        v
+        let c = client(&user)?;
+        Some(Source { user, account: c.account.clone(), client: c, shared: false })
     })).collect();
-    dedupe(handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect())
+    handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
 }
 
 /// Bulwark dedupeUnifiedAccounts, per account: a JMAP account reachable through several
@@ -624,12 +611,11 @@ pub fn refresh_counts() {
 /// (it is fresher, from the sidebar's mailbox list); other sources come from the last refresh.
 pub fn unread_total(active_inbox_unread: i64) -> i64 {
     let active = active_user();
-    let cross = cross_account();
-    let group = include_group();
-    let others: i64 = UNREAD.lock().unwrap().as_ref().map(|m| m.iter().filter(|(k, _)| {
-        let (user, shared) = match k.split_once('#') { Some((u, _)) => (u, true), None => (k.as_str(), false) };
-        (cross || user == active) && (group || !shared) && !(user == active && !shared)
-    }).map(|(_, n)| *n).sum()).unwrap_or(0);
+    let others: i64 = if cross_account() {
+        UNREAD.lock().unwrap().as_ref().map(|m| m.iter()
+            .filter(|(key, _)| key.as_str() != active && !key.contains('#'))
+            .map(|(_, n)| *n).sum()).unwrap_or(0)
+    } else { 0 };
     active_inbox_unread + others
 }
 

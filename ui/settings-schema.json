@@ -143,25 +143,6 @@
    "rows": [
     {
      "kind": "section",
-     "label": "Outside your organisation",
-     "desc": "Your own domains are those of your identities."
-    },
-    {
-     "kind": "toggle",
-     "label": "Label external senders",
-     "desc": "Shows \"External\" next to senders outside your own domains in the list and reader.",
-     "key": "externalSenderLabel",
-     "default": false
-    },
-    {
-     "kind": "toggle",
-     "label": "Confirm before sending outside",
-     "desc": "Asks before sending to a recipient outside your own domains, and lists them.",
-     "key": "externalRecipientConfirm",
-     "default": false
-    },
-    {
-     "kind": "section",
      "label": "Sender pictures",
      "desc": ""
     },
@@ -192,35 +173,6 @@
      "desc": "Allow contact photos and enabled web pictures in Spam. Remote content still controls web lookups.",
      "key": "showAvatarsInJunk",
      "default": false
-    },
-    {
-     "kind": "section",
-     "label": "Phishing reports",
-     "desc": ""
-    },
-    {
-     "kind": "text",
-     "label": "Report phishing to",
-     "desc": "The address \"Report phishing\" sends a message to (your organisation's security team or a reporting service such as the Anti-Phishing Working Group). Leave it empty to turn reporting off. The reported message moves to Spam and its links stay off.",
-     "key": "phishingReportAddress",
-     "default": ""
-    },
-    {
-     "kind": "select",
-     "label": "Report format",
-     "desc": "Forward sends the message as an attachment; ARF is the machine-readable abuse report (RFC 5965).",
-     "key": "phishingReportFormat",
-     "default": "forward",
-     "options": [
-      [
-       "forward",
-       "Forward the message as an attachment"
-      ],
-      [
-       "arf",
-       "ARF report (RFC 5965)"
-      ]
-     ]
     },
     {
      "kind": "section",
@@ -328,19 +280,6 @@
      "label": "Turn on for this device",
      "desc": "",
      "key": ""
-    },
-    {
-     "kind": "select",
-     "label": "Push relay",
-     "desc": "The push relay has been set by your administrator and cannot be changed.",
-     "key": "pushRelayUrl",
-     "options": [
-      [
-       "option.url",
-       "option.label"
-      ]
-     ],
-     "default": ""
     },
     {
      "kind": "section",
@@ -716,12 +655,12 @@
     {
      "kind": "section",
      "label": "Multiple accounts",
-     "desc": "How your accounts and shared mailboxes appear together."
+     "desc": "How your mailboxes appear together."
     },
     {
      "kind": "toggle",
      "label": "Unified mailbox",
-     "desc": "Show combined folders (Inbox, Sent, etc.) for the active account and its shared folders. The section only appears when there is something to combine: \"Across all accounts\" is on with more than one account connected, a group inbox is included below, or All mail, Unread or Starred is on. Those three are separate options that only show up once your admin turns them on.",
+     "desc": "Show combined folders such as Inbox and Sent when Across all accounts is on and more than one account is connected.",
      "key": "enableUnifiedMailbox",
      "default": false
     },
@@ -731,13 +670,6 @@
      "desc": "Merge the unified mailbox across every connected account instead of staying within the active account.",
      "key": "unifiedCrossAccount",
      "default": false
-    },
-    {
-     "kind": "toggle",
-     "label": "Include group inboxes",
-     "desc": "Also merge shared/group inboxes into the unified view.",
-     "key": "includeGroupInUnified",
-     "default": true
     },
     {
      "kind": "select",
@@ -758,20 +690,6 @@
        "Nothing"
       ]
      ],
-     "default": false
-    },
-    {
-     "kind": "toggle",
-     "label": "Show shared mail accounts",
-     "desc": "List the folders of mailboxes shared with you under Shared in the sidebar. Turn off to hide them all, or hide single accounts below. Their calendars and contacts stay.",
-     "key": "showSharedMailAccounts",
-     "default": true
-    },
-    {
-     "kind": "toggle",
-     "label": "Compact shared mailboxes",
-     "desc": "Show each shared mailbox as one row that opens its inbox, with its folders below it. Empty ones such as Drafts or Trash are left out.",
-     "key": "compactSharedMailboxes",
      "default": false
     },
     {
@@ -853,82 +771,6 @@
     },
     {
      "kind": "select",
-     "label": "Line spacing",
-     "desc": "Space between lines of text.",
-     "key": "lineSpacing",
-     "options": [
-      [
-       "normal",
-       "Normal"
-      ],
-      [
-       "relaxed",
-       "More"
-      ],
-      [
-       "loose",
-       "Most"
-      ]
-     ],
-     "default": "normal"
-    },
-    {
-     "kind": "select",
-     "label": "Letter spacing",
-     "desc": "Space between letters.",
-     "key": "letterSpacing",
-     "options": [
-      [
-       "normal",
-       "Normal"
-      ],
-      [
-       "wide",
-       "Wide"
-      ],
-      [
-       "wider",
-       "Wider"
-      ]
-     ],
-     "default": "normal"
-    },
-    {
-     "kind": "select",
-     "label": "Word spacing",
-     "desc": "Space between words.",
-     "key": "wordSpacing",
-     "options": [
-      [
-       "normal",
-       "Normal"
-      ],
-      [
-       "wide",
-       "Wide"
-      ]
-     ],
-     "default": "normal"
-    },
-    {
-     "kind": "select",
-     "label": "Paragraph spacing",
-     "desc": "Space after each paragraph.",
-     "key": "paragraphSpacing",
-     "options": [
-      [
-       "normal",
-       "Normal"
-      ],
-      [
-       "wide",
-       "Wide"
-      ]
-     ],
-     "default": "normal"
-    },
-    {
-     "kind": "select",
      "label": "Reading width",
      "desc": "Keeps lines in messages to about 80 characters, so your eyes don't have to travel as far.",
      "key": "readingWidth",
@@ -956,38 +798,10 @@
      "desc": ""
     },
     {
-     "kind": "select",
-     "label": "Contrast",
-     "desc": "More contrast makes text, borders and the focus outline darker or lighter on any theme, and underlines links. System follows your device.",
-     "key": "contrast",
-     "options": [
-      [
-       "system",
-       "System"
-      ],
-      [
-       "more",
-       "More"
-      ],
-      [
-       "normal",
-       "Normal"
-      ]
-     ],
-     "default": "system"
-    },
-    {
      "kind": "toggle",
      "label": "Underline links",
      "desc": "Underlines links in the app and in messages, so they don't depend on colour.",
      "key": "underlineLinks",
-     "default": false
-    },
-    {
-     "kind": "toggle",
-     "label": "Colour-blind-safe colours",
-     "desc": "Uses tag, folder and calendar colours that stay distinct with red-green or blue-yellow colour blindness.",
-     "key": "colorBlindPalette",
      "default": false
     },
     {
@@ -1773,34 +1587,6 @@
     },
     {
      "kind": "toggle",
-     "label": "Mention recipients with @",
-     "desc": "Typing @ in the message offers its recipients and inserts the chosen one's first name. Enter or Tab picks the highlighted name.",
-     "key": "recipientMentionsEnabled",
-     "default": true
-    },
-    {
-     "kind": "select",
-     "label": "Contacts in @ mentions",
-     "desc": "Typing @ also offers your contacts and people from the directory. Picking someone who isn't a recipient yet adds them to the message.",
-     "key": "mentionAddsRecipientTo",
-     "options": [
-      [
-       "to",
-       "Add to To"
-      ],
-      [
-       "cc",
-       "Add to Cc"
-      ],
-      [
-       "off",
-       "Only offer recipients"
-      ]
-     ],
-     "default": "to"
-    },
-    {
-     "kind": "toggle",
      "label": "Suggest greetings and sign-offs",
      "desc": "While you write, a faint suggestion completes \"Hi\" with the recipients' names and \"Kind regards\" with your name. Press Tab to take it. It is worked out on this device from your recipients and the mail you sent; nothing is sent anywhere.",
      "key": "smartGreetingsEnabled",
@@ -1924,7 +1710,7 @@
     {
      "kind": "toggle",
      "label": "Placeholder warning",
-     "desc": "Ask for confirmation before sending a message that still has placeholders like [TIME] or [Your Name], template fields left empty, or unfinished text like TODO or TBD.",
+     "desc": "Ask for confirmation before sending a message that still has placeholders like [TIME] or [Your Name], or unfinished text like TODO or TBD.",
      "key": "placeholderWarningEnabled",
      "default": true
     },
@@ -1932,16 +1718,6 @@
      "kind": "section",
      "label": "Signatures",
      "desc": "Added at the end of the messages you write. Each address has its own."
-    },
-    {
-     "kind": "section",
-     "label": "Email templates",
-     "desc": "Create reusable email templates with placeholder variables"
-    },
-    {
-     "kind": "section",
-     "label": "Export & import",
-     "desc": "Back up your templates or transfer them to another device"
     },
     {
      "kind": "section",
@@ -2148,25 +1924,6 @@
        "Agenda"
       ]
      ]
-    },
-    {
-     "kind": "select",
-     "label": "Organise invitations as",
-     "desc": "The calendar address used as organiser when you invite people to events.",
-     "key": "",
-     "options": [
-      [
-       "i.id",
-       "i.name && i.name !== address ? `${i.name"
-      ]
-     ]
-    },
-    {
-     "kind": "toggle",
-     "label": "Show invitations from mail",
-     "desc": "Detect calendar invitations in email attachments and show calendar actions",
-     "key": "calendarInvitationParsingEnabled",
-     "default": true
     },
     {
      "kind": "toggle",

@@ -117,21 +117,15 @@ fn wrap(p: &mut Painter, face: Face, size: f32, text: &str, width: f32, lines: u
 impl Shell {
     /// The bell's dot: an entry is unread.
     pub(super) fn bell_unread(&self) -> usize {
-        let owner = self.centre_owner();
-        notices::center(self.centre_login(), |c| c.visible_to(owner.as_deref()).filter(|e| !e.read).count())
+        notices::center(self.centre_login(), |c| c.entries.iter().filter(|e| !e.read).count())
     }
 
     fn centre_login(&self) -> &str {
         match &self.session { Session::Live { client, .. } => client.login_key(), _ => "" }
     }
 
-    fn centre_owner(&self) -> Option<String> {
-        match &self.session { Session::Live { client, .. } => Some(client.state_key()), _ => None }
-    }
-
     fn centre_mark_all(&mut self) {
-        let owner = self.centre_owner();
-        let ids = notices::center(self.centre_login(), |c| c.visible_to(owner.as_deref()).filter(|e| !e.read).map(|e| e.id.clone()).collect::<Vec<_>>());
+        let ids = notices::center(self.centre_login(), |c| c.entries.iter().filter(|e| !e.read).map(|e| e.id.clone()).collect::<Vec<_>>());
         self.centre_interact(&ids, notices::Interaction::MarkAll);
     }
 
@@ -157,12 +151,10 @@ impl Shell {
         notices::center(self.centre_login(), |c| {
             if !c.entries.is_empty() { return; }
             // oldest first: `add` puts each in front
-            let rows: [(Kind, Level, &str, &str, &str, i64, bool); 7] = [
+            let rows: [(Kind, Level, &str, &str, &str, i64, bool); 5] = [
                 (Kind::Mail, Level::Info, "Corin Vale", "Re: Hiring plan, second round", "", now - day - 40 * min, true),
                 (Kind::System, Level::Info, "7 files uploaded", "To Projects / Offsite", "", now - day - 20 * min, true),
                 (Kind::System, Level::Warning, "Sync paused", "mx.example.org could not be reached for 20 minutes. It is working again.", "", now - day, true),
-                (Kind::System, Level::Info, "Ada Fernwood shared an address book with you", "Clients (42 contacts) is now in Contacts.", "", now - 14 * min, true),
-                (Kind::Calendar, Level::Info, "Hana Ito accepted", "Contract review, Tue 24 Nov 10:00", "calendar", now - 9 * min, false),
                 (Kind::Mail, Level::Info, "Ada Fernwood", "Q3 planning: draft agenda for Thursday", "", now - 5 * min, false),
                 (Kind::Calendar, Level::Info, "Q3 planning in 10 minutes", "Thursday 26 Nov, 09:30 \u{b7} Room 2", "calendar", now - 2 * min, false),
             ];
@@ -200,10 +192,6 @@ impl Shell {
             self.go_view(cx, RailItem::Mail);
             self.open_from_toast(cx, r);
         } else if notices::is_calendar_target(&e.target) {
-            if let Some(login) = notices::notice_login(&e.id).filter(|u| u != self.centre_login()) {
-                self.status = format!("Switch to {login} to open its calendar.");
-                return;
-            }
             self.ov.centre = None;
             self.go_view(cx, RailItem::Calendar);
         }
@@ -224,8 +212,7 @@ impl Shell {
         match a {
             CAct::MarkAll => self.centre_mark_all(),
             CAct::Clear => {
-                let owner = self.centre_owner();
-                let ids = notices::center(self.centre_login(), |c| c.visible_to(owner.as_deref()).map(|e| e.id.clone()).collect::<Vec<_>>());
+                let ids = notices::center(self.centre_login(), |c| c.entries.iter().map(|e| e.id.clone()).collect::<Vec<_>>());
                 self.centre_interact(&ids, notices::Interaction::Clear);
             }
         }
@@ -346,8 +333,7 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         let dnd = settings::bool_pref("doNotDisturb", false);
-        let owner = self.centre_owner();
-        let entries: Vec<_> = notices::center(self.centre_login(), |c| c.visible_to(owner.as_deref()).cloned().collect());
+        let entries: Vec<_> = notices::center(self.centre_login(), |c| c.entries.iter().cloned().collect());
         let unread = entries.iter().filter(|e| !e.read).count();
         let now = chrono::Local::now();
         let ptr = self.pointer;

@@ -18,7 +18,6 @@
 //! its latest show, its links), or its text drawn by the pane. A card's menu acts on that card's
 //! message from its own mailbox (`Cmd::CardAnswer`, `Cmd::CardMail`, the card menu's commands:
 //! Delete and Archive through the shared question), its labels read from that message, and its
-//! Report phishing asks and reports that message (`BodyCmd::CardPhish`).
 //!
 //! Links go the way a click goes (`WebEvent::Link`: `webview::link_action`, nothing while the
 //! message's links are off; the rows say so). A remote picture is fetched only when the
@@ -124,7 +123,7 @@ impl Shell {
     /// The page's message as the list knows it (its row id: a unified row's carries its login),
     /// for the menu's targets (`rx.menu_for`), its staleness check and the picture fetch: the
     /// reader's open row, or the card's own id. The message actions then take the list's way
-    /// (`act`, `act_in`, `ask_phishing`: another login's row is routed or refused there).
+    /// (`act`, `act_in`: another login's row is routed or refused there).
     fn body_page_msg_id(&self, page: &BodyPage) -> String {
         match page {
             BodyPage::Reader => self.reader.guard.current().map(String::from)
@@ -140,7 +139,7 @@ impl Shell {
             // the card's own state (its page's switch; a card with no page: from its message)
             BodyPage::Card(id) => match self.card_page(id) {
                 Some(p) => p.2,
-                None => self.card_message(id).is_none_or(|m| crate::ui::actions::links_off_at_open(&m, false)),
+                None => self.card_message(id).is_none_or(|message| crate::ui::actions::links_off_at_open(&message, false)),
             },
         }
     }
@@ -175,7 +174,7 @@ impl Shell {
 
     /// The message's own actions for the menu's rows under Select all: the message menu's for the
     /// reader's message; for a card, the card menu's commands on that card's message (its own
-    /// mailbox, its own labels), Report phishing for it and Find emails from its sender.
+    /// mailbox, its own labels) and Find emails from its sender.
     fn body_message_items(&self, page: &BodyPage, ids: &[String]) -> Option<Vec<MarkedNode<Pick>>> {
         let BodyPage::Card(id) = page else { return self.message_menu_items(ids, false) };
         let m = self.card_message(id)?;
@@ -194,7 +193,6 @@ impl Shell {
             Item::new(d(Cmd::CardMail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).enabled(enabled("archive")).into(),
             Item::new(d(Cmd::CardMail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).enabled(enabled(if junk { "notspam" } else { "spam" })).into(),
             Item::new(d(Cmd::CardMail("delete".into())), "&Delete").icon(icons::DELETE).enabled(enabled("delete")).danger(),
-            Item::new(Pick::Body(BodyCmd::CardPhish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep().into(),
         ];
         // Copy to account opens the accounts beside it, as in the message menu
         let copies = self.copy_rows(ids);
@@ -429,10 +427,6 @@ impl Shell {
             BodyCmd::CopyImageAddress => if let Some(ImgSrc::Remote(u)) = hit.image.as_ref().map(|i| &i.src) { self.body_copy(u, None); },
             BodyCmd::CopyImage | BodyCmd::SaveImage => self.body_image(&page, &hit, c == BodyCmd::SaveImage),
             BodyCmd::Dismiss => self.body.last = "cancelled".into(),
-            BodyCmd::CardPhish | BodyCmd::CardPhishGo => if let BodyPage::Card(id) = &page {
-                self.ask_phishing(cx, vec![id.clone()], false);
-                return;
-            },
         }
         if refocus && self.body_page_show(&page).is_some() { self.body_page_focus(&page, true); }
         cx.request_redraw_all();

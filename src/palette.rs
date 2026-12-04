@@ -136,7 +136,6 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
             2 => {
                 let g = "Contacts";
                 v.push(cmd("ct:new", g, I_ADD, "New contact", ""));
-                v.push(cmd("ct:group", g, I_PEOPLE, "New group", ""));
             }
             3 => {
                 let g = "Files";

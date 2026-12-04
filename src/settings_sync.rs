@@ -14,7 +14,8 @@
 //! * What syncs is an allowlist: the settings schema's preferences and a few Bulwark-keyed values
 //!   with no row ([`EXTRA`]), minus [`DENY`]: sign-ins, the device's state, the
 //!   desktop and assistant settings, and whatever loads content or sends data somewhere.
-//!   Pulled values are checked against their kind and bounded; anything else is dropped.
+//!   Pulled values are checked against their kind and bounded. Unrecognized remote keys
+//!   stay opaque and are copied back only when replacing that same account’s blob.
 //! * The owner logic is Bulwark's loadFromServer: the local settings mirror one account's server
 //!   copy; another account's pull starts from defaults (never pushes the first account's state
 //!   under its name), and a push goes only to the account whose pull settled.
@@ -31,7 +32,17 @@ use std::collections::HashMap;
 const NS: &str = "org.barbican.settings";
 const FORMAT: i64 = 1;
 /// Stalwart's limit for one metadata value (the value's JSON in UTF-8).
-pub const MAX_ENTRY_BYTES: usize = crate::templates::MAX_ENTRY_BYTES;
+pub const MAX_ENTRY_BYTES: usize = 8192;
+
+#[cfg(test)]
+fn valid_metadata_key(key: &str) -> bool {
+    key.len() <= 120 && key.split('.').all(|p| {
+        let mut c = p.chars();
+        c.next().is_some_and(|f| f.is_ascii_lowercase() || f.is_ascii_digit()) && c.all(|x| x.is_ascii_lowercase() || x.is_ascii_digit() || x == '-')
+    })
+}
+
+fn value_bytes(v: &Value) -> usize { serde_json::to_string(v).map_or(0, |s| s.len()) }
 /// A mailbox holds at most 64 KB of shared metadata, shared with Bulwark's templates in the same
 /// Inbox (lib/jmap/bulwark-metadata.ts:8), and a push briefly holds two generations: the blob is
 /// kept to 20 KB in all (its parts' JSON), in at most 4 parts. Pulled data is held to the same.
@@ -82,7 +93,11 @@ fn denied(key: &str) -> bool {
 }
 
 /// Kept as this device has them once it holds several logins (Bulwark CROSS_ACCOUNT_VIEW_KEYS).
-const CROSS_ACCOUNT: &[&str] = &["enableUnifiedMailbox", "includeGroupInUnified", "unifiedCrossAccount"];
+const CROSS_ACCOUNT: &[&str] = &["enableUnifiedMailbox", "unifiedCrossAccount"];
+
+fn retired_pending(key: &str) -> bool { !denied(key) && crate::settings::retired_key(key) }
+
+fn journal_key(key: &str) -> bool { is_synced(key) || retired_pending(key) }
 
 fn publishable(key: &str, keep_cross: bool) -> bool { !keep_cross || !CROSS_ACCOUNT.contains(&key) }
 /// Maps keyed by Bulwark's account id: a pull takes only the pulling account's entry, a push
@@ -97,7 +112,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("theme", "oneof"), ("hoverActions", "hover"), ("hoverActionsMode", "oneof"), ("hoverActionsCorner", "oneof"),
     ("calendarWorkingDays", "days"), ("calendarDayStartHour", "oneof"),
     ("showAdvancedSettings", "bool"), ("showAccountDot", "bool"),
-    ("calendarNarrowWeekAllDays", "bool"), ("vacationBlockCalendar", "bool"), ("spellCheck", "bool"),
+    ("calendarNarrowWeekAllDays", "bool"), ("spellCheck", "bool"),
     ("birthdayCalendarColor", "text"),
     ("defaultReplyMode", "oneof"), ("hideAccountSwitcher", "bool"),
     // Settings > Appearance > Colour and Shape (src/ui/metrics.rs, window.rs)
@@ -173,8 +188,8 @@ fn fits(k: &Kind, v: &Value) -> bool {
         Kind::Days => v.as_array().is_some_and(|a| a.len() <= 7 && a.iter().all(|x| x.as_i64().is_some_and(|d| (0..7).contains(&d)))),
         Kind::Retention => v.as_i64().is_some_and(|n| (0..=crate::settings::RETENTION_MAX).contains(&n)),
         Kind::Delimiter => v.as_str().is_some_and(crate::identities::valid_delimiter),
-        Kind::Obj => v.as_object().is_some_and(|o| o.len() <= MAX_ITEMS) && crate::templates::value_bytes(v) <= MAX_VALUE_BYTES,
-        Kind::Arr => v.as_array().is_some_and(|a| a.len() <= MAX_ITEMS) && crate::templates::value_bytes(v) <= MAX_VALUE_BYTES,
+        Kind::Obj => v.as_object().is_some_and(|o| o.len() <= MAX_ITEMS) && value_bytes(v) <= MAX_VALUE_BYTES,
+        Kind::Arr => v.as_array().is_some_and(|a| a.len() <= MAX_ITEMS) && value_bytes(v) <= MAX_VALUE_BYTES,
     }
 }
 
@@ -361,7 +376,7 @@ pub fn encode(settings: &Map<String, Value>, updated: &str, gen: &str) -> Result
     let text = json!({"format": FORMAT, "settings": settings}).to_string();
     if text.len() > MAX_BLOB_BYTES { return Err(format!("Your settings are too big to sync ({} of {} bytes).", text.len(), MAX_BLOB_BYTES)); }
     let parts = chunk(&text);
-    let stored: usize = parts.iter().map(|p| crate::templates::value_bytes(&json!(p))).sum();
+    let stored: usize = parts.iter().map(|p| value_bytes(&json!(p))).sum();
     if parts.len() > MAX_PARTS || stored > MAX_BLOB_BYTES { return Err(format!("Your settings are too big to sync ({stored} of {MAX_BLOB_BYTES} bytes).")); }
     let manifest = json!({"format": FORMAT, "updatedAt": updated, "gen": gen, "parts": parts.len(), "bytes": text.len(), "sha256": sha256_hex(&text)});
     Ok((parts.into_iter().enumerate().map(|(i, p)| (part_key(gen, i), Value::String(p))).collect(), manifest))
@@ -379,7 +394,7 @@ pub enum Remote {
     NotReady,
     /// A manifest of a newer format (a newer mdmail wrote it): neither applied nor overwritten.
     Newer,
-    Blob { manifest: Manifest, settings: Map<String, Value> },
+    Blob { manifest: Manifest, settings: Map<String, Value>, opaque: Map<String, Value> },
 }
 
 /// The blob in an Inbox metadata object, checked against its manifest and validated.
@@ -399,7 +414,9 @@ pub fn decode(meta: &Value) -> Remote {
     if sha256_hex(&text) != sha.to_ascii_lowercase() { return Remote::NotReady; }
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return Remote::NotReady };
     let Some(s) = v["settings"].as_object().filter(|_| v["format"].as_i64() == Some(FORMAT)) else { return Remote::NotReady };
-    Remote::Blob { manifest: Manifest { updated: updated.to_string(), updated_ms, gen: gen.to_string() }, settings: validate(s) }
+    let opaque = s.iter().filter(|(key, _)| !denied(key) && !is_synced(key))
+        .map(|(key, value)| (key.clone(), value.clone())).collect();
+    Remote::Blob { manifest: Manifest { updated: updated.to_string(), updated_ms, gen: gen.to_string() }, settings: validate(s), opaque }
 }
 
 /// Our part entries in an Inbox metadata object (to drop the old ones once a new blob is in).
@@ -463,7 +480,7 @@ impl DeviceState {
             common: v["common"].as_object().cloned().unwrap_or_default(),
             pending: v["pending"].as_object().cloned().unwrap_or_default(),
             base_generation: v["baseGeneration"].as_str().map(String::from),
-            dirty: v["dirty"].as_object().map(|d| d.iter().filter(|(k, t)| is_synced(k) && t.is_i64()).map(|(k, t)| (k.clone(), t.clone())).collect()).unwrap_or_default(),
+            dirty: v["dirty"].as_object().map(|d| d.iter().filter(|(k, t)| journal_key(k) && t.is_i64()).map(|(k, t)| (k.clone(), t.clone())).collect()).unwrap_or_default(),
             ..Default::default()
         }
     }
@@ -480,19 +497,30 @@ impl DeviceState {
             return;
         }
         let current = view(prefs, Some(owner));
-        let values: Map<_, _> = self.dirty.keys().map(|key| (key.clone(), current.get(key).cloned().unwrap_or(Value::Null))).collect();
+        let previous = self.pending.get(owner);
+        let values: Map<_, _> = self.dirty.keys().filter_map(|key| {
+            let value = if is_synced(key) {
+                Some(current.get(key).cloned().unwrap_or(Value::Null))
+            } else if retired_pending(key) {
+                match previous {
+                    Some(saved) => saved["values"].get(key).cloned(),
+                    None => Some(prefs.get(key).cloned().unwrap_or(Value::Null)),
+                }
+            } else { None };
+            value.map(|value| (key.clone(), value))
+        }).collect();
         self.pending.insert(owner.into(), json!({"values": values, "dirty": self.dirty, "base": self.base, "common": self.common}));
     }
 
     fn restore_pending(&mut self, prefs: &mut Map<String, Value>, owner: &str, keep_cross: bool) -> bool {
         let Some(saved) = self.pending.get(owner) else { return false };
         let Some(values) = saved["values"].as_object() else { return false };
-        self.dirty = saved["dirty"].as_object().into_iter().flatten().filter(|(k, t)| is_synced(k) && t.is_i64())
+        self.dirty = saved["dirty"].as_object().into_iter().flatten().filter(|(k, t)| t.is_i64() && (is_synced(k) || retired_pending(k) && values.contains_key(*k)))
             .map(|(k, t)| (k.clone(), t.clone())).collect();
         self.base = saved["base"].as_str().map(String::from);
         self.common = saved["common"].as_object().cloned().unwrap_or_default();
         let mut changed = false;
-        for (key, value) in values.iter().filter(|(k, _)| self.dirty.contains_key(*k)) {
+        for (key, value) in values.iter().filter(|(k, _)| is_synced(k) && self.dirty.contains_key(*k)) {
             if keep_cross && CROSS_ACCOUNT.contains(&key.as_str()) { continue; }
             let before = prefs.get(key).cloned();
             if key == crate::calendar::SHARED_COLORS {
@@ -627,7 +655,7 @@ impl DeviceState {
                 self.reset_base();
                 out.push = !foreign || self.has_pending(keep_cross);
             }
-            Ok(Remote::Blob { manifest, settings }) => {
+            Ok(Remote::Blob { manifest, settings, .. }) => {
                 self.blocked = false;
                 out.changed |= self.merge_remote(prefs, &manifest, &settings, acct, owner, keep_cross);
                 out.push = self.has_pending(keep_cross);
@@ -646,7 +674,7 @@ impl DeviceState {
         if self.owner.as_deref() != Some(owner) || self.blocked || matches!(remote, Remote::Newer | Remote::NotReady) { return None; }
         let mut changed = self.migrate_folder_appearance(prefs, owner);
         let mut floor = self.base.as_deref().and_then(ms_of).unwrap_or(0);
-        if let Remote::Blob { manifest, settings } = remote {
+        if let Remote::Blob { manifest, settings, .. } = remote {
             changed |= self.merge_remote(prefs, manifest, settings, acct, owner, keep_cross);
             floor = floor.max(manifest.updated_ms);
         }
@@ -654,7 +682,18 @@ impl DeviceState {
         // never older than the copy it replaces, so other devices take it
         self.remember_pending(prefs);
         let mut blob = blob_for(prefs, acct, owner);
+        if let Remote::Blob { opaque, .. } = remote {
+            blob.extend(opaque.clone());
+        }
         let mut sent = self.dirty.clone();
+        let pending = self.pending.get(owner);
+        sent.retain(|key, _| {
+            if is_synced(key) { return true; }
+            if !retired_pending(key) { return false; }
+            let Some(value) = pending.and_then(|saved| saved["values"].get(key)) else { return false; };
+            blob.insert(key.clone(), value.clone());
+            true
+        });
         if keep_cross {
             for key in CROSS_ACCOUNT {
                 sent.remove(*key);
@@ -667,7 +706,7 @@ impl DeviceState {
 
     /// The server took a push: its changes are no longer only here (Bulwark acknowledgeChanges).
     pub fn pushed(&mut self, owner: &str, acct: &str, p: &Push) {
-        let mut common: Map<_, _> = p.blob.iter().map(|(k, v)| {
+        let mut common: Map<_, _> = p.blob.iter().filter(|(k, _)| is_synced(k)).map(|(k, v)| {
             let value = if PER_ACCOUNT.contains(&k.as_str()) { v[acct].clone() } else { v.clone() };
             (k.clone(), value)
         }).collect();
@@ -1047,7 +1086,7 @@ pub fn flush_before_removal(login: &str, max: std::time::Duration) -> std::io::R
 fn pending_count(login: &str, state: &DeviceState) -> usize {
     state.pending.iter().filter(|(owner, _)| color_login(owner) == login)
         .filter_map(|(_, pending)| pending["dirty"].as_object())
-        .flat_map(|dirty| dirty.keys()).filter(|key| is_synced(key))
+        .flat_map(|dirty| dirty.keys()).filter(|key| journal_key(key))
         .collect::<std::collections::HashSet<_>>().len()
 }
 
@@ -1251,7 +1290,7 @@ mod tests {
 
     fn obj(v: Value) -> Map<String, Value> { v.as_object().cloned().unwrap() }
     fn blob(settings: Value, updated: &str) -> Remote {
-        Remote::Blob { manifest: Manifest { updated: updated.into(), updated_ms: ms_of(updated).unwrap(), gen: "ab".into() }, settings: validate(&obj(settings)) }
+        Remote::Blob { manifest: Manifest { updated: updated.into(), updated_ms: ms_of(updated).unwrap(), gen: "ab".into() }, settings: validate(&obj(settings)), opaque: Map::new() }
     }
     fn meta_of(entries: &[(String, Value)], manifest: &Value) -> Value {
         let mut m = Map::new();
@@ -1284,11 +1323,11 @@ mod tests {
         let (parts, manifest) = encode(&s, "2026-11-25T10:00:00.000Z", "0a1b").unwrap();
         assert!(parts.len() > 1, "{}", parts.len());
         for (k, v) in &parts {
-            assert!(crate::templates::value_bytes(v) <= MAX_ENTRY_BYTES, "{k}");
-            assert!(crate::templates::valid_key(k.strip_prefix("org.barbican.").unwrap()), "{k}");
+            assert!(value_bytes(v) <= MAX_ENTRY_BYTES, "{k}");
+            assert!(valid_metadata_key(k.strip_prefix("org.barbican.").unwrap()), "{k}");
         }
         assert_eq!(manifest["parts"], parts.len());
-        let Remote::Blob { manifest: m, settings } = decode(&meta_of(&parts, &manifest)) else { panic!() };
+        let Remote::Blob { manifest: m, settings, .. } = decode(&meta_of(&parts, &manifest)) else { panic!() };
         assert_eq!(m.gen, "0a1b");
         assert_eq!(settings, s);
         assert_eq!(chunk(""), vec![String::new()]);
@@ -1296,6 +1335,64 @@ mod tests {
         let exact = "a".repeat(MAX_ENTRY_BYTES - 2);
         assert_eq!(chunk(&exact).len(), 1);
         assert_eq!(chunk(&format!("{exact}\"")).len(), 2);
+    }
+
+    #[test]
+    fn a_retired_dirty_value_is_parked_and_pushed_for_its_original_login() {
+        let journal = json!({"owner":"A","dirty":{"letterSpacing":20,"pushRelayUrl":21},
+            "pending":{"A":{"dirty":{"letterSpacing":20,"pushRelayUrl":21},
+                "values":{"letterSpacing":{"original":"large"},"pushRelayUrl":"local-only"}}}});
+        let mut state = DeviceState::from_json(&journal);
+        let mut prefs = obj(json!({"letterSpacing":"stale-local"}));
+        state.start(&prefs);
+        assert!(state.dirty.contains_key("letterSpacing"));
+        assert!(!state.dirty.contains_key("pushRelayUrl"));
+
+        let switched = state.settle(&mut prefs, "B", "wire", Ok(Remote::Nothing), false);
+        assert!(!switched.push);
+        let other = state.prepare(&mut prefs, "B", "wire", &Remote::Nothing, 30, false).unwrap();
+        assert!(!other.blob.contains_key("letterSpacing"));
+        let remote = Remote::Blob {
+            manifest: Manifest { updated: "2026-12-04T00:00:00Z".into(), updated_ms: 10, gen: "ab".into() },
+            settings: Map::new(),
+            opaque: obj(json!({"letterSpacing":"older-server","wordSpacing":"preserved"})),
+        };
+        assert!(state.settle(&mut prefs, "A", "wire", Ok(remote.clone()), false).push);
+        assert_eq!(prefs["letterSpacing"], "stale-local");
+        let push = state.prepare(&mut prefs, "A", "wire", &remote, 35, false).unwrap();
+        assert_eq!(push.blob["letterSpacing"], json!({"original":"large"}));
+        assert_eq!(push.blob["wordSpacing"], "preserved");
+        assert_eq!(push.sent["letterSpacing"], 20);
+        assert!(!push.blob.contains_key("pushRelayUrl"));
+        state.pushed("A", "wire", &push);
+        assert!(!state.dirty.contains_key("letterSpacing"));
+        assert!(state.pending.get("A").is_none());
+    }
+
+    #[test]
+    fn replacing_a_blob_keeps_opaque_values_with_their_remote_account() {
+        let raw = obj(json!({
+            "theme": "dark",
+            "retiredOption": {"mode": "custom", "preset": [1, null]},
+            "localOnlyOption": "remote",
+            "ai.key": "excluded"
+        }));
+        let (parts, manifest) = encode(&raw, "2026-12-04T00:00:00Z", "ab").unwrap();
+        let remote = decode(&meta_of(&parts, &manifest));
+        let mut prefs = obj(json!({"localOnlyOption": "local"}));
+        let mut state = DeviceState { owner: Some("a".into()), ..Default::default() };
+        let push = state.prepare(&mut prefs, "a", "wire-a", &remote, 0, false).unwrap();
+        assert_eq!(prefs["theme"], "dark");
+        assert_eq!(prefs["localOnlyOption"], "local");
+        assert!(!prefs.contains_key("retiredOption"));
+        assert_eq!(push.blob["retiredOption"], raw["retiredOption"]);
+        assert_eq!(push.blob["localOnlyOption"], raw["localOnlyOption"]);
+        assert!(!push.blob.contains_key("ai.key"));
+
+        state.owner = Some("b".into());
+        let other = state.prepare(&mut prefs, "b", "wire-b", &Remote::Nothing, 0, false).unwrap();
+        assert!(!other.blob.contains_key("retiredOption"));
+        assert!(!other.blob.contains_key("localOnlyOption"));
     }
 
     #[test]
@@ -1311,7 +1408,7 @@ mod tests {
         let mut ok = Map::new();
         ok.insert("x".into(), json!("y".repeat(MAX_BLOB_BYTES - 200)));
         let (parts, _) = encode(&ok, "2026-11-25T10:00:00.000Z", "aa").unwrap();
-        assert!(parts.len() <= MAX_PARTS && parts.iter().map(|p| crate::templates::value_bytes(&p.1)).sum::<usize>() <= MAX_BLOB_BYTES);
+        assert!(parts.len() <= MAX_PARTS && parts.iter().map(|p| value_bytes(&p.1)).sum::<usize>() <= MAX_BLOB_BYTES);
         let d = describe(None, Some("Your settings are too big to sync (25000 of 20480 bytes)."));
         assert!(d.contains("Sign-ins") && d.ends_with("Last sync failed: Your settings are too big to sync (25000 of 20480 bytes)."), "{d}");
         assert!(describe(Some(UNSUPPORTED), None).starts_with("Not available"));
@@ -1939,7 +2036,7 @@ mod tests {
         assert_eq!(patch.len(), parts.len() + 2);
         // read back: one generation left, the same settings; Bulwark's template is untouched
         let f = fetch(&c).unwrap();
-        let Remote::Blob { settings, manifest } = f.remote else { panic!() };
+        let Remote::Blob { settings, manifest, .. } = f.remote else { panic!() };
         assert_eq!(settings, s);
         assert_eq!(manifest.updated, "2026-11-25T10:00:00.000Z");
         assert!(f.parts.iter().all(|k| k.contains(".beef.")));

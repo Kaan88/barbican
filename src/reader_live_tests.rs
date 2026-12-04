@@ -1,6 +1,6 @@
 //! Explicitly run against the loopback Stalwart test server. No application profile or vault.
 use super::*;
-use crate::{gsearch, jmap, phish, quick_rules};
+use crate::{gsearch, jmap, quick_rules};
 use base64::Engine;
 use std::collections::BTreeSet;
 
@@ -161,228 +161,13 @@ fn live_contact_structured_fields_and_split_photo() {
 
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
-fn live_contact_activity_opens_bobs_messages() {
-    use crate::contacts;
-    use crate::contacts_x::activity;
-    use crate::ui::{contacts_page::{Act, Hit, Page}, metrics::{Colours, Metrics}};
-    use mdshared_ui::gfx::{Gfx, Painter, Rect};
-
-    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
-    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
-    let submissions = |c: &Client| c.query_all("EmailSubmission/query", &c.account, json!({})).unwrap();
-    let snapshot = fixture_snapshot;
-    let before = [snapshot(&alice), snapshot(&bob)];
-    let tag = format!("v33activity{}", chrono::Utc::now().timestamp_nanos_opt().unwrap());
-    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
-    cleanup.extra.push(Box::new(|| {
-        let ids: BTreeSet<_> = matching(&bob, &tag).into_iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect();
-        let subs: Vec<Value> = bob.get_all("EmailSubmission/get", &bob.account, &submissions(&bob), Some(&json!(["id","emailId"])))
-            .unwrap().into_iter().filter(|s| s["emailId"].as_str().is_some_and(|id| ids.contains(id))).map(|s| s["id"].clone()).collect();
-        if !subs.is_empty() {
-            let r = bob.call(json!([["EmailSubmission/set", {"accountId":bob.account,"destroy":subs}, "cleanup"]])).unwrap();
-            assert_eq!(r[0][1]["destroyed"].as_array().unwrap().len(), subs.len());
-        }
-    }));
-    let fetched = contacts::fetch(&alice).unwrap().unwrap();
-    let alice_contacts = alice.account_for(contacts::CAP);
-    let bob_contacts = contacts::fetch(&bob).unwrap().unwrap();
-    let shared_book = bob_contacts.books.iter().find(|b| contacts::source(b) == alice_contacts).map(contacts::raw_id);
-    let book = shared_book.map(str::to_owned).or_else(|| contacts::default_book_in(&fetched.books)).expect("Alice's fixture book");
-    let missing_uid = crate::contacts_x::new_uid();
-    let other_key = crate::contacts_x::new_uid();
-    let contact = alice.call(json!([["ContactCard/set", {"accountId":alice_contacts,"create":{"source":{
-        "@type":"Card","version":"1.0","uid":crate::contacts_x::new_uid(),"addressBookIds":{&book:true},
-        "name":{"@type":"Name","full":format!("{tag} contact"),"sortAs":{"surname":"Fixture"}},
-        "emails":{"e":{"@type":"EmailAddress","address":"bob@barbican.test"}},
-        "phones":{"p":{"@type":"Phone","number":"+1 555 0100","features":{"voice":true,"mobile":true}}},
-        "relatedTo":{
-            &missing_uid:{"@type":"Relation","relation":{"friend":true,"colleague":true}},
-            &other_key:{"@type":"Relation","relation":{"parent":true,"kin":true}}
-        }
-    }}}, "create"]])).unwrap();
-    let source_id = contact[0][1]["created"]["source"]["id"].as_str().unwrap_or_else(|| panic!("create test contact: {}", contact[0][1]["notCreated"]));
-    let cleanup_card = |id: String| {
-        let (fixture, account) = (&alice, alice_contacts.clone());
-        Box::new(move || {
-            let r = fixture.call(json!([["ContactCard/set", {"accountId":account,"destroy":[id]}, "cleanup"]])).unwrap();
-            assert_eq!(r[0][1]["destroyed"], json!([id]));
-        }) as Box<dyn FnOnce() + '_>
-    };
-    cleanup.extra.push(cleanup_card(source_id.to_owned()));
-    let source = alice.get_all("ContactCard/get", &alice_contacts, &[json!(source_id)], None).unwrap().remove(0);
-    assert_eq!(source["name"]["sortAs"], json!({"surname":"Fixture"}));
-    let loaded_source = contacts::fetch(&alice).unwrap().unwrap();
-    contacts::install(loaded_source.books, loaded_source.cards);
-    let scoped_source = contacts::card(source_id).unwrap();
-    let mut edited = Page::new();
-    edited.select(source_id);
-    let (stale, _) = edited.mail_wanted().expect("request for the contact before its edit");
-    let mut editor = crate::ui::contacts_page::editor::Editor::for_related(&scoped_source, Some(&book), &missing_uid)
-        .expect("create contact for missing UUID");
-    editor.prefill(&format!("{tag} recovered"), "");
-    let (form, fields) = editor.collect().unwrap();
-    let new_id = crate::contacts_x::save_contact(&alice, None, &form, &fields, &crate::contacts_x::PhotoEdit::Unchanged, editor.book)
-        .expect("save contact with referenced UID");
-    let (_, new_raw) = contacts::server_ref(&alice, &new_id);
-    cleanup.extra.push(cleanup_card(new_raw.clone()));
-    let (form, mut fields) = crate::contacts_x::editor_of(Some(&scoped_source));
-    let field = fields.iter_mut().find(|f| f.a == other_key).unwrap();
-    let mut expected_types = source["relatedTo"][&other_key]["relation"].as_object().unwrap().clone();
-    expected_types.remove(crate::contacts_x::RELATIONS[field.kind as usize].0);
-    expected_types.insert("sibling".into(), json!(true));
-    field.kind = crate::contacts_x::RELATIONS.iter().position(|(key, _)| *key == "sibling").unwrap() as i32;
-    contacts::patch_card(&alice, source_id, json!({"phones/p/number":"+1 555 0101"})).expect("change another field on the server");
-    crate::contacts_x::save_contact(&alice, Some(&scoped_source), &form, &fields, &crate::contacts_x::PhotoEdit::Unchanged, None)
-        .expect("edit a different relationship");
-    let cards = contacts::fetch(&alice).unwrap().unwrap().cards;
-    let saved = cards.iter().find(|c| c["id"] == source_id).unwrap();
-    assert_eq!(saved["name"], source["name"]);
-    assert_eq!(saved["relatedTo"][&missing_uid], source["relatedTo"][&missing_uid]);
-    assert_eq!(saved["relatedTo"][&other_key]["relation"], Value::Object(expected_types));
-    assert_eq!(saved["phones"]["p"]["features"], source["phones"]["p"]["features"]);
-    assert_eq!(saved["phones"]["p"]["number"], "+1 555 0101");
-    assert_eq!(activity::related_people(saved, &missing_uid, &cards)[0].id, new_id);
-    contacts::install(fetched.books.clone(), cards);
-    edited.refresh();
-    assert!(!stale.current(), "an edit must evict activity even when addresses are unchanged");
-    assert!(edited.mail_wanted().is_some());
-    contacts::install(fetched.books, fetched.cards);
-    let id = contacts::cards().into_iter().find(|c| contacts::display_name(c) == "Bob Test")
-        .expect("Alice's existing Bob contact")["id"].as_str().unwrap().to_owned();
-    let mut page = Page::new();
-    page.select(&id);
-    let (request, cursor) = page.mail_wanted().expect("Bob's email activity request");
-    assert_eq!(request.key.account, alice.account_for(contacts::CAP));
-    assert!(request.key.addrs.contains("bob@barbican.test"));
-    let initial = activity::mail_page(&alice, &request.key.account, &request.key.addrs, cursor, || true).unwrap();
-    page.mail_loaded(&request, Ok(initial));
-    assert!(page.mail_wanted().is_none());
-    let account = alice.account_for(crate::calendar::CAL);
-    let calendars = alice.call(json!([["Calendar/set", {"accountId":account,"create":{"activity":{"name":tag}}}, "create"]])).unwrap();
-    let calendar = calendars[0][1]["created"]["activity"]["id"].as_str().expect("create activity calendar");
-    let (fixture, cal_account, calendar_id) = (&alice, account.clone(), calendar.to_owned());
-    cleanup.extra.push(Box::new(move || {
-        let r = fixture.call(json!([["Calendar/set", {"accountId":cal_account,"destroy":[calendar_id],"onDestroyRemoveEvents":true}, "cleanup"]])).unwrap();
-        assert_eq!(r[0][1]["destroyed"], json!([calendar_id]));
-    }));
-    let now = chrono::Utc::now();
-    let start = (now + chrono::Duration::days(2)).format("%Y-%m-%dT%H:%M:%S").to_string();
-    let events = alice.call(json!([["CalendarEvent/set", {"accountId":account,"sendSchedulingMessages":false,"create":{"event":{
-        "@type":"Event","title":tag,"start":start,"timeZone":"Etc/UTC","duration":"PT1H","calendarIds":{calendar:true},
-        "organizerCalendarAddress":"mailto:alice@barbican.test",
-        "participants":{
-            "alice":{"@type":"Participant","calendarAddress":"mailto:alice@barbican.test","roles":{"owner":true,"attendee":true}},
-            "bob":{"@type":"Participant","calendarAddress":"mailto:bob@barbican.test","roles":{"attendee":true}}
-        }
-    }}}, "create"]])).unwrap();
-    let event = events[0][1]["created"]["event"]["id"].as_str().expect("create contact activity event");
-    let (fixture, cal_account, event_id) = (&alice, account.clone(), event.to_owned());
-    cleanup.extra.push(Box::new(move || {
-        let r = fixture.call(json!([["CalendarEvent/set", {"accountId":cal_account,"sendSchedulingMessages":false,"destroy":[event_id]}, "cleanup"]])).unwrap();
-        assert_eq!(r[0][1]["destroyed"], json!([event_id]));
-    }));
-    let event_request = page.events_wanted().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-    let (upcoming, event_index) = loop {
-        let upcoming = activity::upcoming(&alice, &event_request.key.account, &event_request.key.addrs, now, || true).unwrap();
-        if let Some(index) = upcoming.rows.iter().position(|row| row.id == event && row.title == tag) { break (upcoming, index); }
-        assert!(std::time::Instant::now() < deadline, "Bob's event was not indexed in the contact account");
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    };
-    let (fresh, _) = activity::revalidate_event(&alice, &upcoming.rows[event_index], &event_request.key.addrs, now)
-        .unwrap().expect("revalidate the exact calendar event before opening");
-    assert_eq!(fresh.account, account);
-    assert_eq!(fresh.id, event);
-    page.events_loaded(&event_request, Ok(upcoming));
-
-    let (send, pushes) = std::sync::mpsc::channel();
-    let listener = alice.scoped(&alice.account);
-    let worker = std::thread::spawn(move || listener.watch(&["Email"], &mut |event| {
-        match event {
-            jmap::PushEvent::Open => send.send(None).is_ok(),
-            jmap::PushEvent::State(v) => {
-                let push = crate::livesync::activity_push_accounts(&v);
-                if push.mail.contains(&listener.account) { let _ = send.send(Some(push)); false } else { true }
-            }
-            _ => true,
-        }
-    }));
-    assert!(pushes.recv_timeout(std::time::Duration::from_secs(10)).expect("start Alice's mail push stream").is_none());
-    let subjects = [format!("{tag} first"), format!("{tag} second")];
-    let private = format!("{tag} Bob-only");
-    bob.send("bob@barbican.test", &private, &private, None).expect("send Bob's private fixture to Bob");
-    for subject in &subjects { bob.send("alice@barbican.test", subject, subject, None).expect("send from Bob to Alice"); }
-    let push = pushes.recv_timeout(std::time::Duration::from_secs(15)).expect("Alice's mail push").expect("mail account from push");
-    worker.join().unwrap().unwrap();
-    page.activity_push(Some(&push));
-    let (request, cursor) = page.mail_wanted().expect("mail push invalidates the held timeline");
-    let start = std::time::Instant::now();
-    let loaded = loop {
-        let result = activity::mail_page(&alice, &request.key.account, &request.key.addrs, cursor.clone(), || true).expect("query Bob's contact activity");
-        if subjects.iter().all(|s| result.rows.iter().any(|m| &m.title == s)) { break result; }
-        assert!(start.elapsed() < std::time::Duration::from_secs(20), "two delivered messages did not reach the contact page");
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    };
-    loop {
-        let bob_mail = activity::mail_page(&bob, &bob.account, &request.key.addrs, activity::Cursor::default(), || true).unwrap();
-        if bob_mail.rows.iter().any(|m| m.title == private) { break; }
-        assert!(start.elapsed() < std::time::Duration::from_secs(20), "Bob's own account must contain the private match");
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    assert!(loaded.rows.iter().all(|m| m.title != private), "Alice's contact must not surface Bob's private mail");
-    let bob_view = contacts::fetch(&bob).unwrap().unwrap();
-    let shared = bob_view.cards.iter().find(|card| contacts::source(card) == alice_contacts && contacts::raw_id(card) == source_id);
-    if shared_book.is_some() {
-        let shared = shared.expect("the contact in Alice's shared book is loaded under Alice's account");
-        contacts::install(bob_view.books, bob_view.cards.clone());
-        let mut bob_page = Page::new();
-        bob_page.select(shared["id"].as_str().unwrap());
-        let (wanted, cursor) = bob_page.mail_wanted().unwrap();
-        assert_eq!(wanted.key.account, alice_contacts);
-        let scoped = activity::mail_page(&bob, &wanted.key.account, &wanted.key.addrs, cursor, || true).unwrap();
-        assert!(scoped.rows.iter().all(|m| m.title != private));
-        eprintln!("Account isolation verified through Alice's shared address book in Bob's session.");
-    } else {
-        let scoped = activity::mail_page(&bob, &request.key.account, &request.key.addrs, activity::Cursor::default(), || true).unwrap();
-        assert!(scoped.rows.is_empty());
-        eprintln!("Account isolation verified with separate Alice and Bob logins.");
-    }
-    let rows: Vec<_> = loaded.rows.iter().enumerate().filter(|(_, r)| subjects.contains(&r.title))
-        .map(|(i, r)| (i, r.clone())).collect();
-    page.mail_loaded(&request, Ok(loaded));
-    let mut bitmap = mdshared_text::Bitmap::new(1280, 1000);
-    let mut gfx = Gfx::new();
-    page.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &Colours::new(false),
-        Rect::new(0.0, 0.0, 240.0, 1000.0), Rect::new(240.0, 0.0, 1040.0, 1000.0), &Metrics::DEFAULT, true, false);
-    let row = page.activity_hit(Hit::ActivityEvent(event_index)).expect("visible event");
-    page.press(row.cx(), row.cy());
-    assert!(matches!(page.release(row.cx(), row.cy()), Act::OpenEvent(row) if row.id == event));
-    for (i, row) in rows {
-        let hit = page.activity_hit(Hit::ActivityMail(i)).expect("visible timeline row");
-        page.press(hit.cx(), hit.cy());
-        assert_eq!(page.release(hit.cx(), hit.cy()), Act::OpenMail(row.clone()));
-        assert_eq!(row.account, alice.account);
-        let (message, _) = crate::msgload::fetch_for_open(&alice, &row.id, false).expect("reader opens clicked message");
-        assert_eq!(message["subject"], row.title);
-        assert_eq!(message["from"][0]["email"], "bob@barbican.test");
-    }
-
-    drop(cleanup);
-    let after = [snapshot(&alice), snapshot(&bob)];
-    assert_eq!(after, before, "fixture IDs changed after test cleanup");
-    eprintln!("Fixture counts (mail, submissions, mailboxes, cards, books, calendars, events) restored: Alice {:?}, Bob {:?}",
-        after[0].each_ref().map(BTreeSet::len), after[1].each_ref().map(BTreeSet::len));
-}
-
-#[test]
-#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_shared_mailbox() {
     let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
     let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
     let tag = format!("v32push{}", chrono::Utc::now().timestamp_millis());
     let folder = bob.create_mailbox(&tag, None).expect("create temporary mailbox as Bob");
     let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
-    let find_notices = || crate::notices::list_shares(&alice).unwrap_or_default().into_iter()
+    let find_notices = || notice_fixtures::list_shares(&alice).unwrap_or_default().into_iter()
         .filter(|n| n["objectId"] == folder.as_str() && n["objectAccountId"] == bob.account.as_str())
         .filter_map(|n| n["id"].as_str().map(str::to_owned)).collect::<Vec<_>>();
     cleanup.extra.push(Box::new(|| {
@@ -390,7 +175,7 @@ fn live_shared_mailbox() {
             .filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
         if !ids.is_empty() { let _ = bob.destroy(&ids); }
         let _ = bob.delete_mailbox(&folder);
-        for calls in crate::notices::destroy_calls("ShareNotification", &alice.account, &find_notices(), alice.max_set()) {
+        for calls in notice_fixtures::destroy_calls("ShareNotification", &alice.account, &find_notices(), alice.max_set()) {
             let _ = alice.request(calls);
         }
     }));
@@ -429,22 +214,6 @@ fn live_shared_mailbox() {
     assert_eq!(bob.email_body(id).unwrap()["keywords"]["$flagged"], true);
     assert!(matching(&alice, &tag).is_empty());
     eprintln!("PASS shared folder discovery, list, reader and star route through the grantor's account");
-    let shares: Vec<_> = crate::notices::list_shares(&alice).unwrap().into_iter()
-        .filter(|n| n["objectId"] == folder.as_str() && n["objectAccountId"] == bob.account.as_str()).collect();
-    assert_eq!(shares.len(), 1);
-    crate::notices::retain_server_notices(&alice, user, &shares, &[], |_| Some(tag.clone()));
-    let entry = crate::notices::center(alice.login_key(), |c| c.entries.iter().find(|e| e.title.contains(&tag)).cloned())
-        .expect("new share is in the centre");
-    crate::notices::interact(alice.login_key(), std::slice::from_ref(&entry.id), crate::notices::Interaction::MarkAll, true).unwrap();
-    crate::notices::retain_server_notices(&alice, user, &shares, &[], |_| Some(tag.clone()));
-    assert!(crate::notices::center(alice.login_key(), |c| c.entries.iter().find(|e| e.id == entry.id).is_some_and(|e| e.read)));
-    crate::notices::acknowledge_test_notice(&alice, &entry.id).expect("acknowledge the test share on the server");
-    refresh_loopback(&alice).unwrap();
-    assert!(crate::shared_mail::fetch(&alice, false).unwrap().iter().any(|a| a.id == bob.account
-        && a.boxes.iter().any(|b| b["id"] == folder.as_str())), "acknowledging a notice leaves the ACL in place");
-    crate::notices::interact(alice.login_key(), std::slice::from_ref(&entry.id), crate::notices::Interaction::Clear, true).unwrap();
-    assert!(find_notices().is_empty());
-    eprintln!("PASS live share notice is retained, marked read and acknowledged on dismissal");
     grant(Value::Null);
     refresh_loopback(&alice).unwrap();
     let after = crate::shared_mail::fetch(&alice, false).expect("rediscover after revoke");
@@ -454,57 +223,6 @@ fn live_shared_mailbox() {
     assert!(!bob.mailboxes().unwrap().iter().any(|b| b["id"] == folder.as_str()));
     assert!(find_notices().is_empty());
     eprintln!("PASS removed the grant, fixture message, folder and its notices");
-}
-
-#[test]
-#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
-fn live_event_notice() {
-    let user = "alice@barbican.test";
-    let alice = connect(user, "MDMAIL_TEST_ALICE_PASSWORD");
-    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
-    let acc = alice.account_for(crate::calendar::CAL);
-    let tag = format!("v32push{}", chrono::Utc::now().timestamp_millis());
-    let create = alice.call(json!([["Calendar/set", {"accountId": acc, "create": {"x": {"name": tag}}}, "0"]])).unwrap();
-    let calendar = create[0][1]["created"]["x"]["id"].as_str().expect("created test calendar").to_owned();
-    let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
-    cleanup.extra.push(Box::new(|| {
-        let _ = alice.call(json!([["Calendar/set", {"accountId": acc, "destroy": [&calendar]}, "0"]]));
-        let shares: Vec<_> = crate::notices::list_shares(&bob).unwrap_or_default().into_iter()
-            .filter(|n| n["objectType"] == "Calendar" && n["objectId"] == calendar && n["objectAccountId"] == acc)
-            .filter_map(|n| n["id"].as_str().map(str::to_owned)).collect();
-        for calls in crate::notices::destroy_calls("ShareNotification", &bob.account, &shares, bob.max_set()) { let _ = bob.request(calls); }
-    }));
-    let grant = alice.call(json!([["Calendar/set", {"accountId": acc, "update": {
-        &calendar: {"shareWith": {&bob.account: {"mayReadItems": true, "mayWriteAll": true}}}
-    }}, "0"]])).unwrap();
-    assert!(grant[0][1]["updated"].get(&calendar).is_some(), "share temporary calendar: {:?}", grant[0][1]["notUpdated"]);
-    let create = bob.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false,
-        "create": {"x": {"@type": "Event", "title": tag, "start": "2027-01-10T10:00:00",
-        "timeZone": "Etc/UTC", "duration": "PT1H", "calendarIds": {&calendar: true}}}}, "0"]])).unwrap();
-    let event = create[0][1]["created"]["x"]["id"].as_str()
-        .unwrap_or_else(|| panic!("create shared event: {:?}", create[0][1]["notCreated"])).to_owned();
-    let (a, b, account, cleanup_event) = (&alice, &bob, &acc, event.clone());
-    cleanup.extra.push(Box::new(move || {
-        let _ = b.call(json!([["CalendarEvent/set", {"accountId": account, "sendSchedulingMessages": false, "destroy": [&cleanup_event]}, "0"]]));
-        let ids: Vec<_> = crate::notices::list_events(a).unwrap_or_default().into_iter()
-            .filter(|n| n["calendarEventId"] == cleanup_event).filter_map(|n| n["id"].as_str().map(str::to_owned)).collect();
-        for calls in crate::notices::destroy_calls("CalendarEventNotification", account, &ids, a.max_set()) { let _ = a.request(calls); }
-    }));
-    let notes: Vec<_> = crate::notices::list_events(&alice).unwrap().into_iter()
-        .filter(|n| n["calendarEventId"] == event && n["isDraft"] != true).collect();
-    assert!(!notes.is_empty(), "Bob's write on the shared calendar produces a notice for Alice");
-    crate::notices::retain_server_notices(&alice, user, &[], &notes, |_| None);
-    let entry = crate::notices::center(alice.login_key(), |c| c.entries.iter().find(|e| e.title.contains(&tag)).cloned()).unwrap();
-    assert_eq!(entry.kind, crate::notices::Kind::Calendar);
-    assert!(!entry.read);
-    crate::notices::interact(alice.login_key(), std::slice::from_ref(&entry.id), crate::notices::Interaction::MarkAll, true).unwrap();
-    crate::notices::acknowledge_test_notice(&alice, &entry.id).expect("acknowledge only the created test notice");
-    crate::notices::interact(alice.login_key(), std::slice::from_ref(&entry.id), crate::notices::Interaction::Clear, true).unwrap();
-    assert!(!crate::notices::list_events(&alice).unwrap().iter().any(|n| n["calendarEventId"] == event));
-    drop(cleanup);
-    assert!(!crate::calendar::fetch_all(&alice).unwrap().cals.iter().any(|x| x["name"] == tag));
-    assert!(!crate::notices::list_shares(&bob).unwrap().iter().any(|n| n["objectType"] == "Calendar" && n["objectId"] == calendar && n["objectAccountId"] == acc));
-    eprintln!("PASS retained, read and dismissed a live event notice generated without sending mail, then restored both accounts");
 }
 
 #[test]
@@ -1120,9 +838,9 @@ fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_accou
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_low_review_regressions() {
-    use crate::notices;
+    use notice_fixtures as notices;
     use std::collections::BTreeSet;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let alice = Arc::new(connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD"));
     let bob = Arc::new(connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD"));
@@ -1189,59 +907,6 @@ fn live_low_review_regressions() {
         eprintln!("PASS live conversation {action}: Undo restored both original folders, kept the other client's added folder, and skipped the moved message");
     }
 
-    struct Share<'a> { alice: &'a Client, bob: &'a Client, folder: String }
-    impl Share<'_> {
-        fn notices(&self) -> Result<Vec<Value>, String> {
-            refresh_loopback(self.alice)?;
-            Ok(notices::list_shares(self.alice)?.into_iter()
-                .filter(|n| n["objectId"] == self.folder && n["objectAccountId"] == self.bob.account).collect())
-        }
-    }
-    impl Drop for Share<'_> {
-        fn drop(&mut self) {
-            let deleted = refresh_loopback(self.bob).and_then(|_| self.bob.delete_mailbox(&self.folder));
-            let cleared = self.notices().and_then(|notes| {
-                let ids = notes.iter().filter_map(|n| n["id"].as_str().map(str::to_owned)).collect::<Vec<_>>();
-                for call in notices::destroy_calls("ShareNotification", &self.alice.account, &ids, self.alice.max_set()) {
-                    self.alice.call(call)?;
-                }
-                Ok(())
-            });
-            if let Err(error) = deleted.and(cleared) {
-                eprintln!("Could not clean up the test share: {error}");
-            }
-        }
-    }
-    let share = Share { alice: &alice, bob: &bob, folder: bob.create_mailbox(&tag, None).unwrap() };
-    refresh_loopback(&bob).unwrap();
-    let grant = bob.request(json!([["Mailbox/set", {"accountId": bob.account, "update": {
-        &share.folder: {format!("shareWith/{}", alice.account): {"mayReadItems": true}}
-    }}, "share"]])).unwrap();
-    assert!(grant[0][1]["updated"].get(&share.folder).is_some(), "share fixture: {:?}", grant[0][1]["notUpdated"]);
-    let notes = share.notices().unwrap();
-    assert_eq!(notes.len(), 1);
-    notices::retain_server_notices(&alice, &alice.username, &notes, &[], |_| Some(tag.clone()));
-    let entry = notices::center(alice.login_key(), |c| c.entries.iter().find(|e| e.title.contains(&tag)).unwrap().id.clone());
-    notices::interact(alice.login_key(), std::slice::from_ref(&entry), notices::Interaction::Read, true).unwrap();
-    let mut offline = Client::fake(&alice.base, &alice.account, &[], |_| Err("test connection lost".into()));
-    offline.username = alice.username.clone();
-    offline.match_test_login(&alice);
-    notices::flush_acknowledgements(&Arc::new(offline));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !notices::test_ack_backing_off(&alice) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
-    assert!(notices::test_ack_backing_off(&alice));
-    notices::reload_test_notice_history();
-    assert!(notices::test_ack_pending(&entry));
-    assert_eq!(share.notices().unwrap().len(), 1);
-    notices::flush_acknowledgements(&alice);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while notices::test_ack_pending(&entry) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
-    assert!(!notices::test_ack_pending(&entry));
-    assert!(share.notices().unwrap().is_empty());
-    assert!(bob.mailboxes().unwrap().iter().any(|row| row["id"] == share.folder));
-    eprintln!("PASS live notice acknowledgement resumed from the profile and left the share intact");
-
-    drop(share);
     drop(messages);
     drop(drafts);
     drop(added);
@@ -1270,7 +935,7 @@ fn live_shared_conversation_rights() {
         .map(|b| b["id"].as_str().unwrap().to_owned()).collect::<HashSet<_>>();
     let email_ids = |c: &Client| c.query_all("Email/query", &c.account, json!({})).unwrap().iter()
         .map(|id| id.as_str().unwrap().to_owned()).collect::<HashSet<_>>();
-    let notice_ids = |c: &Client| crate::notices::list_shares(c).unwrap().iter()
+    let notice_ids = |c: &Client| notice_fixtures::list_shares(c).unwrap().iter()
         .map(|n| n["id"].as_str().unwrap().to_owned()).collect::<HashSet<_>>();
     let before = [&alice, bob.as_ref()].map(|c| (email_ids(c), mailbox_ids(c), notice_ids(c)));
     let trash = alice.role_ids().unwrap().remove("trash").expect("Alice's existing Trash");
@@ -1299,7 +964,7 @@ fn live_shared_conversation_rights() {
         if let Err(error) = refresh_loopback(&bob) { eprintln!("Could not refresh Bob's fixture session: {error}"); }
         let mut owned = created_folders.borrow().clone();
         owned.push(trash.clone());
-        let notices = match crate::notices::list_shares(&bob) {
+        let notices = match notice_fixtures::list_shares(&bob) {
             Ok(notices) => notices,
             Err(error) => { eprintln!("Could not read test share notices during cleanup: {error}"); return; }
         };
@@ -1307,7 +972,7 @@ fn live_shared_conversation_rights() {
             .filter(|n| n["objectAccountId"] == alice.account && owned.iter().any(|id| n["objectId"] == *id))
             .filter_map(|n| n["id"].as_str().filter(|id| !before[1].2.contains(*id)).map(str::to_owned))
             .collect();
-        for calls in crate::notices::destroy_calls("ShareNotification", &bob.account, &ids, bob.max_set()) {
+        for calls in notice_fixtures::destroy_calls("ShareNotification", &bob.account, &ids, bob.max_set()) {
             if let Err(error) = bob.request(calls) { eprintln!("Could not remove test share notices: {error}"); }
         }
     });
@@ -1866,7 +1531,7 @@ fn live_composer_recheck() {
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_composer_parity() {
-    use crate::{classification::Label, compose, tplflow, ui::composer::Composer};
+    use crate::{classification::Label, compose, ui::composer::Composer};
     use crate::jmap::{Attachment, Outgoing};
     let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
     let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
@@ -2001,26 +1666,9 @@ fn live_composer_parity() {
     let cancelled = alice.cancel_submission(&submission).expect("cancel the tagged submission");
     assert!(cancelled.is_some());
 
-    let roles = alice.role_ids().unwrap();
-    let inbox = roles["inbox"].clone();
-    let mut fields = crate::templates::Fields { name: tag.clone(), subject: "Hello {{name}}".into(), body: "Hi {{name}}".into(), ..Default::default() };
-    tplflow::save_fields(&alice, &fields, false).expect("save template");
-    let template = crate::templates::list(&alice).unwrap().into_iter().find(|t| t["name"] == tag).expect("read template");
-    let key = format!("metadata/org.bulwarkmail.template.{}", template["id"].as_str().unwrap());
-    let account = &alice;
-    cleanup.extra.push(Box::new(move || {
-        let (_, failed) = account.update("Mailbox/set", &account.account, vec![(inbox.clone(), json!({key.clone(): null}))]).unwrap();
-        assert!(failed.is_empty(), "cleanup test template");
-    }));
-    let (names, mut values) = tplflow::fill_values(&template, "Alice");
-    assert_eq!(names, ["name"]);
-    values.insert("name".into(), "Bob".into());
-    fields.body = tplflow::render(&template, &values, true).body;
-    assert_eq!(fields.body, "Hi Bob");
     let _ = crate::contacts_x::load_directory(&alice).expect("directory lookup");
     drop(cleanup);
     assert!(matching(&alice, &tag).is_empty() && matching(&bob, &tag).is_empty());
-    assert!(crate::templates::list(&alice).unwrap().iter().all(|t| t["name"] != tag));
 }
 
 #[test]
@@ -2180,23 +1828,6 @@ fn live_reader_parity() {
         eprintln!("PASS Save to Files and Files search");
     } else { eprintln!("SKIP Files: capability absent"); }
 
-    let setup = phish::setup("bob@barbican.test", "forward").unwrap();
-    phish::report(&alice, &body, &setup).expect("send report only to Bob and file in Junk");
-    let moved = matching(&alice, &tag).into_iter().find(|m| m["id"] == id).unwrap();
-    assert!(phish::marked(&moved));
-    assert_eq!(moved["mailboxIds"][roles["junk"].as_str()], true);
-    let patch = crate::undo::restore_patch(&body, "phish", false);
-    assert_eq!(alice.update("Email/set", &alice.account, vec![(id.clone(), patch)]).unwrap().0, 1);
-    let restored = matching(&alice, &tag).into_iter().find(|m| m["id"] == id).unwrap();
-    assert_eq!(restored["mailboxIds"][inbox], true);
-    assert!(!phish::marked(&restored));
-    assert!((0..25).any(|_| {
-        if matching(&bob, &tag).iter().any(|m| m["subject"].as_str().is_some_and(|s| s.starts_with("Phishing:"))) { return true; }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        false
-    }), "Bob received the report");
-    eprintln!("PASS phishing report delivered to Bob, moved to Junk and restored with Undo");
-
     let scripts = |c: &Client| {
         let reply = c.call(json!([["SieveScript/get", {"accountId": c.account_for(SIEVE_CAP), "ids": null}, "rules"]])).unwrap();
         reply[0][1]["list"].as_array().expect("read scripts before making a test rule").clone()
@@ -2299,4 +1930,63 @@ fn live_copy_code() {
     eprintln!("PASS Copy wrote the previewed text byte for byte ({} bytes); the clipboard was put back", text.len());
     drop(cleanup);
     assert!(matching(&alice, &tag).is_empty() && matching(&bob, &tag).is_empty(), "both accounts end with what they had");
+}
+
+// Server notice requests used by the loopback fixture cleanup.
+mod notice_fixtures {
+    use super::*;
+
+    /// ShareNotification/query + /get of the user's own account, oldest first (lib/jmap/client.ts:8441-8460).
+    pub fn share_list_calls(account: &str) -> Value {
+        json!([
+            ["ShareNotification/query", {"accountId": account, "sort": [{"property": "created", "isAscending": true}]}, "0"],
+            ["ShareNotification/get", {"accountId": account, "#ids": {"resultOf": "0", "name": "ShareNotification/query", "path": "/ids"}}, "1"],
+        ])
+    }
+
+    pub const EVENT_PROPERTIES: [&str; 8] = ["id", "created", "changedBy", "comment", "type", "calendarEventId", "isDraft", "event"];
+
+    /// One page of CalendarEventNotification, oldest first (lib/jmap/client.ts:8085-8121).
+    pub fn event_page_calls(account: &str, position: usize, limit: usize) -> Value {
+        json!([
+            ["CalendarEventNotification/query", {"accountId": account, "sort": [{"property": "created", "isAscending": true}], "position": position, "limit": limit}, "0"],
+            ["CalendarEventNotification/get", {"accountId": account, "#ids": {"resultOf": "0", "name": "CalendarEventNotification/query", "path": "/ids"}, "properties": EVENT_PROPERTIES}, "1"],
+        ])
+    }
+
+    /// `type`/set destroy, maxObjectsInSet at a time (client.ts:8124-8133, 8463-8471).
+    pub fn destroy_calls(ty: &str, account: &str, ids: &[String], max: usize) -> Vec<Value> {
+        ids.chunks(max.max(1)).map(|b| json!([[format!("{ty}/set"), {"accountId": account, "destroy": b}, "0"]])).collect()
+    }
+
+    /// The /get list of a list response, or the server's error.
+    fn listed(r: &[Value], get: &str) -> Result<(Vec<Value>, usize), String> {
+        let g = r.iter().find(|x| x[0] == get);
+        let q = r.iter().find(|x| x[0].as_str().is_some_and(|m| m.ends_with("/query")));
+        match (q, g) {
+            (Some(q), Some(g)) => Ok((g[1]["list"].as_array().cloned().unwrap_or_default(), q[1]["ids"].as_array().map(|a| a.len()).unwrap_or(0))),
+            _ => Err(r.iter().find(|x| x[0] == "error").map(|e| crate::jmap::method_error(&e[1])).unwrap_or_else(|| "Failed to load notifications".into())),
+        }
+    }
+
+    /// Bulwark caps the pages as listPrincipals does, so a server ignoring `position` cannot loop.
+    const MAX_NOTIFICATIONS: usize = 20000;
+
+    pub fn list_shares(c: &Client) -> Result<Vec<Value>, String> {
+        Ok(listed(&c.request(share_list_calls(&c.account))?, "ShareNotification/get")?.0)
+    }
+
+    pub fn list_events(c: &Client) -> Result<Vec<Value>, String> {
+        let acc = c.account_for(crate::calendar::CAL);
+        let limit = c.max_get();
+        let mut out = vec![];
+        let mut position = 0;
+        while position < MAX_NOTIFICATIONS {
+            let (list, n) = listed(&c.request(event_page_calls(&acc, position, limit))?, "CalendarEventNotification/get")?;
+            out.extend(list);
+            if n < limit { break; }
+            position += limit;
+        }
+        Ok(out)
+    }
 }

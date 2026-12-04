@@ -655,6 +655,18 @@ impl Client {
     }
 
     fn post_full_tracked(&self, using: &Value, calls: &Value, status: &mut Option<u16>, attempted: &mut bool) -> R<Value> {
+        let mut local_events;
+        let calls = if calls.as_array().is_some_and(|list| list.iter().any(|call| call[0] == "CalendarEvent/set")) {
+            local_events = calls.clone();
+            for call in local_events.as_array_mut().into_iter().flatten().filter(|call| call[0] == "CalendarEvent/set") {
+                if let Some(args) = call.get_mut(1).and_then(Value::as_object_mut) {
+                    args.insert("sendSchedulingMessages".into(), Value::Bool(false));
+                }
+            }
+            &local_events
+        } else {
+            calls
+        };
         let body = serde_json::to_vec(&json!({ "using": using, "methodCalls": calls })).map_err(e)?;
         let max = self.limit("maxSizeRequest", 10_000_000);
         if body.len() > max {
@@ -793,6 +805,12 @@ impl Client {
     pub fn account_read_only(&self, account: &str) -> Option<bool> {
         let session = self.live.read().unwrap_or_else(|e| e.into_inner());
         session["accounts"].get(account).map(|a| a["isReadOnly"] == true)
+    }
+
+    /// The primary account for a capability, excluding explicitly delegated accounts.
+    pub fn personal_account_for(&self, cap: &str) -> Option<String> {
+        let account = self.account_for(cap);
+        (self.session_snapshot()["accounts"][&account]["isPersonal"] != false).then_some(account)
     }
 
     pub fn session_snapshot(&self) -> Value { self.live.read().unwrap_or_else(|e| e.into_inner()).clone() }
