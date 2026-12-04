@@ -2811,3 +2811,9 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Tests use a fake resolver, a fake prober and a Windows DNS record fixture. The private-desktop sign-in mockups use a demo server and an isolated profile. Review images are under `../review/img/v34-discover/`.
 - Windows passed 2,407 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All four light and dark mockshot probes passed. Background interaction also verified that editing the email preserves a typed server and that the form shows discovery after tray reopen.
 - Merged origin/main at `4fafcc2`. The merged Windows run passed 2,411 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All four light and dark sign-in probes passed on the private desktop. Review images are under `../review/img/v34-discover/merge-4fafcc2/`.
+
+## v34-alsome
+
+- Account & addresses has a My other addresses list with Add, Remove, and plain email validation. Preferences are keyed by LoginId. The wire format and settings backup carry only the selected login's list. Pending edits follow that login, and account removal clears its local list.
+- Reply and Reply all recognize the addresses as the user. Reader labels, quick rules, and composer greetings use them for matching. From choices come from JMAP identities and the existing manual controls. Automatic Delivered-To and catch-all From selection skip an address from this list unless it is already a sending identity. Organization-domain warnings and calendar sending identities still use the login and JMAP identities.
+- Windows passed 2,414 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All six private-desktop probes passed across both themes. Demo interaction exercised invalid input, Add, and Remove. Review images are in `../review/img/v34-alsome/`.

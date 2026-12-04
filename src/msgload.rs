@@ -232,7 +232,8 @@ pub fn header_of(c: &jmap::Client, id: &str, m: &Value, thread: Option<&[Value]>
     let kw = live.as_ref().map(|l| l["keywords"].clone()).filter(|k| !k.is_null()).unwrap_or_else(|| m["keywords"].clone());
     let from = mail::sender(m);
     let email = m["from"][0]["email"].as_str().unwrap_or("").to_string();
-    let mine = my_addrs_cached();
+    let mut mine = my_addrs_cached();
+    mine.extend(crate::other_addresses::for_login(c.login_key()));
     let names = |k: &str| m[k].as_array().map(|a| a.iter().map(|x| {
         let e = x["email"].as_str().unwrap_or("");
         if e.eq_ignore_ascii_case(&c.username) || mine.iter().any(|x| x.eq_ignore_ascii_case(e)) { "me".to_string() } else { x["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(e).to_string() }

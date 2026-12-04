@@ -73,6 +73,7 @@ mod undo;
 mod unified;
 mod shared_mail;
 mod oauth;
+mod other_addresses;
 mod login_store;
 mod fresh_start;
 mod profile;
@@ -451,20 +452,25 @@ fn has_remote_images(h: &str) -> bool {
     ["src=http", "url(http", "background=http", "srcset=http", "src=//", "url(//"].iter().any(|p| l.contains(p))
 }
 
-/// The user's own addresses (identities and login): their domains are the organisation, for the
-/// "External" chip and the send confirm alike.
+/// Addresses treated as the user in the current mail view.
 pub fn own_addresses() -> Vec<String> {
     match msgload::SHARED.with(|s| s.borrow().clone()) {
         Some(st) => my_addrs(&st),
-        None => my_addrs_cached(),
+        None => my_addrs_cached().into_iter().chain(other_addresses::for_login(&mail::view_login())).collect(),
     }
+}
+
+/// The organisation domains come from the login and sending identities.
+pub fn identity_addresses() -> Vec<String> {
+    let shared = msgload::SHARED.with(|s| s.borrow().clone());
+    addresses_and_login(shared.as_ref()).0
 }
 
 /// The "External" chip for message `m`: any From address is outside the own domains and the
 /// setting is on (Bulwark `externalSenders`: a message is external when any of them is).
 pub fn message_external(m: &Value) -> bool {
     let label_on = settings::flag_pref(trust::SENDER_LABEL_KEY);
-    let own = trust::own_domains(&own_addresses());
+    let own = trust::own_domains(&identity_addresses());
     trust::external_senders(&mail::from_addresses(m), &own, label_on)
 }
 
@@ -794,11 +800,21 @@ pub fn set_identities(c: &jmap::Client, list: &[Value]) -> Vec<Value> {
 /// The identities' addresses loaded at sign-in (UI thread).
 pub fn my_addrs_cached() -> Vec<String> { MY_ADDRS.with(|a| a.borrow().clone()) }
 
-/// The user's own addresses (login and identities), for "is this me" checks.
+fn addresses_and_login(shared: Option<&Shared>) -> (Vec<String>, String) {
+    let mut addresses = my_addrs_cached();
+    let active = shared.and_then(|st| st.lock().unwrap().as_ref().map(|c| (c.username.clone(), c.login_key().to_owned())));
+    let login = if let Some((username, login)) = active {
+        addresses.push(username);
+        login
+    } else { mail::view_login() };
+    (addresses, login)
+}
+
+/// Login, identities and the login's other addresses, for "is this me" checks.
 pub fn my_addrs(st: &Shared) -> Vec<String> {
-    let mut v = MY_ADDRS.with(|a| a.borrow().clone());
-    if let Some(c) = st.lock().unwrap().as_ref() { v.push(c.username.clone()); }
-    v
+    let (mut addresses, login) = addresses_and_login(Some(st));
+    addresses.extend(other_addresses::for_login(&login));
+    addresses
 }
 
 thread_local! {
