@@ -48,10 +48,10 @@ pub enum TAct {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PFoc { None, Title, Due, DueTime, Step, Notes }
+enum PFoc { None, Title, Due, DueTime, Step, Notes, RetryNotes }
 
 #[derive(Clone, Debug, PartialEq)]
-enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Step(usize), StepRemove(usize), AddStep, StepField, Notes }
+enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Step(usize), StepRemove(usize), AddStep, StepField, Notes, RetryNotes }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DropKind { List, Repeat }
@@ -77,6 +77,7 @@ pub struct TaskPanel {
     step_in: FieldInput,
     pub notes: TextArea,
     pub notes_rect: Rect,
+    notes_failed: bool,
     alert: i32,
     progress: i32,
     focus: PFoc,
@@ -118,7 +119,7 @@ impl TaskPanel {
         step_field.set_escape_clears(true);
         TaskPanel {
             id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
-            repeat_text: t.repeat_text.clone(), steps: f.steps.clone(), adding: false, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), alert: f.alert, progress: f.progress,
+            repeat_text: t.repeat_text.clone(), steps: f.steps.clone(), adding: false, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
         }
@@ -171,7 +172,7 @@ impl TaskPanel {
     pub fn summary(&self) -> Value {
         let f = self.form();
         serde_json::json!({"id": self.id, "title": f.title, "done": self.done, "due": f.due_date, "time": f.has_time.then_some(f.due_time.clone()), "priority": f.priority,
-            "list": f.list, "repeat": f.repeat, "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "focus": format!("{:?}", self.focus)})
+            "list": f.list, "repeat": f.repeat, "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
     }
 
     // ---- the automation channel and tests set the fields as hands would ----
@@ -189,7 +190,27 @@ impl TaskPanel {
     pub fn remove_step(&mut self, i: usize) { if i < self.steps.len() { self.steps.remove(i); } }
     pub fn set_list(&mut self, id: &str) { if self.lists.iter().any(|l| l.0 == id) { self.list = id.to_string(); } }
 
-    /// The changes since the last write, as a write; the panel then counts them written.
+    /// The last submitted notes advance the form's comparison point. The page retains
+    /// their text until acknowledgement and restores this baseline if the write fails.
+    pub(super) fn set_notes_base(&mut self, notes: &str) { self.base.notes = notes.into(); }
+
+    pub(super) fn notes_failed(&mut self, acknowledged: &str) {
+        self.set_notes_base(acknowledged);
+        self.notes_failed = true;
+    }
+
+    pub(super) fn notes_submitted(&mut self) { self.notes_failed = false; }
+
+    pub(super) fn retry_notes(&mut self) -> TAct {
+        if self.locked || !self.notes_failed { return TAct::Redraw; }
+        let text = self.notes.text().trim().to_owned();
+        self.set_notes_base(&text);
+        self.notes_failed = false;
+        self.focus = PFoc::None;
+        TAct::Patch(self.id.clone(), serde_json::Map::from_iter([("description".into(), serde_json::json!(text))]))
+    }
+
+    /// The changes since the last submission.
     pub fn flush(&mut self) -> TAct {
         if self.locked { return TAct::None; }
         let cur = self.form();
@@ -241,6 +262,7 @@ impl TaskPanel {
         let new_focus = match &h {
             Some(PHit::Title) => PFoc::Title,
             Some(PHit::Notes) => PFoc::Notes,
+            Some(PHit::RetryNotes) => PFoc::RetryNotes,
             Some(PHit::StepField) => PFoc::Step,
             Some(PHit::Due) => if self.due.parts(self.due_r).1.is_some_and(|t| t.contains(x, y)) { PFoc::DueTime } else { PFoc::Due },
             _ => PFoc::None,
@@ -252,7 +274,7 @@ impl TaskPanel {
             if o == Outcome::Changed { return self.flush_idle(); }
         }
         // leaving a text field writes what was typed
-        if was != new_focus && matches!(was, PFoc::Title | PFoc::Notes | PFoc::Step) && !matches!(h, Some(PHit::Close | PHit::Delete)) {
+        if was != new_focus && matches!(was, PFoc::Title | PFoc::Notes | PFoc::Step) && !matches!(h, Some(PHit::Close | PHit::Delete | PHit::RetryNotes)) {
             self.commit_step_text();
             if let TAct::Patch(i, p) = self.flush() { return TAct::Patch(i, p); }
         }
@@ -268,6 +290,7 @@ impl TaskPanel {
         match p {
             PHit::Close => { self.commit_step_text(); return match self.flush() { TAct::Patch(i, q) => TAct::Patch(i, q), _ => TAct::Close }; }
             PHit::Delete => return TAct::Delete(self.id.clone()),
+            PHit::RetryNotes => return self.retry_notes(),
             PHit::Done => self.done = !self.done,
             PHit::Time => {
                 if self.due.date().is_some() {
@@ -361,6 +384,7 @@ impl TaskPanel {
         order.extend([(Dropdown(DropKind::List), PHit::List), (Dropdown(DropKind::Repeat), PHit::Repeat)]);
         if self.adding { order.push((Field(PFoc::Step), PHit::StepField)); }
         order.push((Field(PFoc::Notes), PHit::Notes));
+        if self.notes_failed && !self.locked { order.push((Field(PFoc::RetryNotes), PHit::RetryNotes)); }
         let current = self.drop.as_ref().map_or(Field(self.focus), |d| Dropdown(d.kind));
         let at = order.iter().position(|(stop, _)| *stop == current);
         let next = match (at, back) {
@@ -384,7 +408,7 @@ impl TaskPanel {
             Field(focus) => { self.focus = focus; self.drop = None; }
             Dropdown(kind) => { self.focus = PFoc::None; self.drop = anchor.map(|r| self.dropdown_for(kind, r)); }
         }
-        if matches!(current, Field(PFoc::Title | PFoc::Notes | PFoc::Step)) {
+        if matches!(current, Field(PFoc::Title | PFoc::Notes | PFoc::Step)) && *next != Field(PFoc::RetryNotes) {
             if current == Field(PFoc::Step) && self.step_field.text().trim().is_empty() { self.adding = false; }
             self.commit_step_text();
             return self.flush_idle();
@@ -411,6 +435,11 @@ impl TaskPanel {
             PFoc::Due => { let o = self.due.key(name, mods, r, area, td, &labels); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
             PFoc::DueTime => { let o = self.due.time_key_in(name, mods, r); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
             PFoc::Notes => { if *name == KeyName::Escape { self.focus = PFoc::None; return match self.flush() { TAct::None => TAct::Redraw, a => a }; } }
+            PFoc::RetryNotes => match name {
+                KeyName::Enter | KeyName::Space if !mods.ctrl && !mods.alt => return self.retry_notes(),
+                KeyName::Escape => self.focus = PFoc::None,
+                _ => {}
+            },
             PFoc::None => { if *name == KeyName::Escape { return TAct::Close; } return TAct::Unused; }
         }
         TAct::Redraw
@@ -540,6 +569,16 @@ impl TaskPanel {
         }
         y += 8.0;
         // notes
+        if self.notes_failed {
+            let retry = Rect::new(x0 + iw - 64.0, y, 64.0, 26.0);
+            p.text(Face::Ui, m.text_small, x0, retry.cy(), "Notes could not be saved.", pal.danger, (iw - 72.0).max(0.0));
+            if !self.locked {
+                mdshared_ui::overlay::draw_dialog_button(p, pal, retry, "Retry", false,
+                    self.hover == Some(PHit::RetryNotes) || (focused && self.focus == PFoc::RetryNotes), self.pressed == Some(PHit::RetryNotes));
+                self.hits.push((PHit::RetryNotes, retry));
+            }
+            y += 32.0;
+        }
         let nr = Rect::new(x0, y, iw, NOTES_H);
         p.frame(nr, 6.0, pal.field, if self.focus == PFoc::Notes && focused { pal.accent } else { mix(pal.line, pal.text, 0.3) });
         self.notes_rect = Rect::new(nr.x + 8.0, nr.y + 4.0, nr.w - 12.0, nr.h - 8.0);

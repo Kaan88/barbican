@@ -166,7 +166,7 @@ pub fn wipe_with(r: &Roots, who: &Who, remove: &dyn Fn(&Path) -> io::Result<()>,
         if done { report.removed.push(p); } else { report.pending.push(p); }
     }
     if !who.last {
-        if let Some(owner) = &who.owner { forget_owner(&r.config.join(crate::reminders::STATE_FILE), owner); }
+        if let Some(owner) = &who.owner { let _ = forget_owner(&r.config.join(crate::reminders::STATE_FILE), owner); }
     }
     unschedule(r, &report.removed);
     report
@@ -186,16 +186,15 @@ pub fn wipe_last() {
     }));
 }
 
-/// Removing a saved login while another is in use cannot clear the profile-wide WebView
-/// or attachment cache. Preserve names that cannot be attributed uniquely, and keep unsaved
-/// drafts in recovery until they are saved or discarded in the composer.
-pub fn wipe_login(id: &crate::oauth::LoginId, remaining: Option<&[crate::oauth::LoginId]>) {
+/// Removing a saved login preserves unsaved recovery drafts. The caller holds the
+/// checked inventory lock whenever shared account data is eligible for cleanup.
+pub fn wipe_login(id: &crate::oauth::LoginId, remaining: Option<&[crate::oauth::LoginId]>) -> bool {
     let roots = Roots::current();
-    if id.key.is_empty() { return; }
-    crate::notices::forget_account(&[&id.key]);
-    remove_login_paths(&roots, &[roots.config.join(crate::chat_file(&id.key))]);
-    forget_owner(&roots.config.join(crate::reminders::STATE_FILE), &id.key);
-    let _ = crate::assistant::memory::Store::profile().forget_account(&id.key);
+    if id.key.is_empty() { return true; }
+    let mut done = crate::notices::forget_account(&[&id.key]).is_ok();
+    done &= remove_any(&roots.config.join(crate::chat_file(&id.key))).is_ok();
+    done &= forget_owner(&roots.config.join(crate::reminders::STATE_FILE), &id.key).is_ok();
+    done &= crate::assistant::memory::Store::profile().forget_account(&id.key).is_ok();
     crate::settings::with_live(|settings| {
         if let Some(colors) = settings.prefs.get_mut("sharedCalendarColors").and_then(serde_json::Value::as_object_mut) {
             let prefix = format!("{}|", id.key);
@@ -206,61 +205,64 @@ pub fn wipe_login(id: &crate::oauth::LoginId, remaining: Option<&[crate::oauth::
     });
     for account in &id.accounts {
         let cache = crate::avatars::account_scope(&format!("{}\n{account}", id.key));
-        remove_login_paths(&roots, &[roots.config.join("avatars").join(cache)]);
+        done &= remove_any(&roots.config.join("avatars").join(cache)).is_ok();
     }
 
-    // A provisional legacy row has no account IDs yet. Until it connects, keep account
-    // settings on that origin. The caller holds the checked inventory lock for shared cleanup.
     if let Some(remaining) = remaining {
-            for account in &id.accounts {
-                if remaining.iter().any(|other| {
-                    other.key != id.key && (id.same_account(other, account)
-                        || (other.accounts.is_empty() && crate::login_store::origin(&other.server) == crate::login_store::origin(&id.server)))
-                }) { continue; }
-                let scope = crate::login_store::account_scope(&id.server, account);
-                crate::settings::with_live(|s| { if s.forget_account_scope(&scope) { s.save(); } });
-                remove_login_paths(&roots, &[crate::retention::file_for(&scope)]);
+        for account in &id.accounts {
+            if remaining.iter().any(|other| {
+                other.key != id.key && (id.same_account(other, account)
+                    || (other.accounts.is_empty() && crate::login_store::origin(&other.server) == crate::login_store::origin(&id.server)))
+            }) { continue; }
+            let scope = crate::login_store::account_scope(&id.server, account);
+            let previous = format!("account:{}\n{account}", id.server);
+            for key in std::iter::once(&scope).chain((previous != scope).then_some(&previous)) {
+                crate::settings::with_live(|s| { if s.forget_account_scope(key) { s.save(); } });
+                done &= remove_any(&crate::retention::file_for(key)).is_ok();
                 for (role, _, _) in crate::retention::ROLES {
-                    let _ = crate::retention::set_consent(Some(&scope), role, None);
+                    done &= crate::retention::set_consent(Some(key), role, None).is_ok();
                 }
             }
+        }
     }
     let file = roots.config.join("login.txt");
-    if std::fs::read_to_string(&file).is_ok_and(|text| {
-        let mut lines = text.lines();
-        let server = lines.next().unwrap_or("");
-        let user = lines.next().unwrap_or("");
-        id.matches(user, server)
-    }) && remaining.is_some_and(|rows| rows.iter().all(|row| !row.matches(&id.user, &id.server))) {
-        let _ = std::fs::remove_file(file);
+    match std::fs::read_to_string(&file) {
+        Ok(text) => {
+            let mut lines = text.lines();
+            let server = lines.next().unwrap_or("");
+            let user = lines.next().unwrap_or("");
+            if id.matches(user, server) && remaining.is_some_and(|rows| rows.iter().all(|row| !row.matches(&id.user, &id.server))) {
+                done &= remove_any(&file).is_ok();
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => done = false,
     }
-}
-fn remove_login_paths(r: &Roots, paths: &[PathBuf]) {
-    schedule(r, paths);
-    let done: Vec<_> = paths.iter().filter(|p| remove_any(p).is_ok()).cloned().collect();
-    unschedule(r, &done);
+    done & crate::settings::Settings::flush_checked()
 }
 
-/// Drop one account's entries from the reminder state (other accounts keep theirs).
-fn forget_owner(file: &Path, owner: &str) {
-    // the reminder runners and the webcal refreshes write the same file: one writer at a time
-    let _g = crate::reminders::state_guard();
-    let Some(mut v) = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return };
+/// Drop one account's entries from the reminder state while keeping other owners.
+fn forget_owner(file: &Path, owner: &str) -> io::Result<()> {
+    let _guard = crate::reminders::state_guard();
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut v: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text)?;
     let mut changed = false;
     for k in ["acked", "lastCheck"] {
         if let Some(o) = v.get_mut(k).and_then(|x| x.as_object_mut()) { changed |= o.remove(owner).is_some(); }
     }
-    // its webcal subscriptions (the feeds' addresses) go with it
     if let Some(subs) = v.get_mut("subscriptions").and_then(|x| x.as_array_mut()) {
         let before = subs.len();
         subs.retain(|s| s["owner"] != owner);
         changed |= subs.len() != before;
     }
-    if changed {
-        let tmp = file.with_extension("json.tmp");
-        if std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, file).is_err() { let _ = std::fs::remove_file(&tmp); }
-    }
+    if changed { crate::settings::write_file(file, &v)?; }
+    Ok(())
 }
+
 
 // ---------------- what stays locked until the next start ----------------
 

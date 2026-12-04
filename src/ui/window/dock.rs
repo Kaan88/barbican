@@ -444,6 +444,8 @@ impl Shell {
     fn rec_account(&self) -> String {
         match &self.session {
             Session::Live { client, .. } => client.login_key().to_owned(),
+            Session::Demo { .. } => self.accounts.get(self.active).filter(|a| !a.login.key.is_empty())
+                .map_or_else(|| self.compose_login().0, |a| a.login.key.clone()),
             _ => self.compose_login().0,
         }
     }

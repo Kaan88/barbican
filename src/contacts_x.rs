@@ -269,33 +269,39 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
     let values = [&field.a, &field.b, &field.c, &field.d, &field.e];
     let before = [&old.a, &old.b, &old.c, &old.d, &old.e];
     let mut parts = address.get("components").and_then(Value::as_array).cloned().unwrap_or_default();
-    let full_only = !old.a.trim().is_empty() && old.a == field.a
-        && before[1..].iter().all(|v| v.is_empty())
+    let full_only = !old.a.trim().is_empty() && before[1..].iter().all(|v| v.is_empty())
         && address.get("street").and_then(Value::as_str).is_none_or(str::is_empty)
-        && !parts.iter().any(|p| component_kind(p, crate::vcard::STREET_KINDS))
-        && ["full", "fullAddress"].iter().any(|k| address.get(*k).and_then(Value::as_str) == Some(old.a.as_str()));
+        && !parts.iter().any(|p| p["kind"] == "name")
+        && ["full", "fullAddress"].iter().any(|k| address.get(*k).and_then(Value::as_str).map(str::trim) == Some(old.a.trim()));
     let mut structured = false;
     for ((key, old), value) in ["street", "locality", "region", "postcode", "country"].into_iter().zip(before).zip(values) {
         let value = value.trim();
-        if value == old.trim() { continue; }
-        let kinds = if key == "street" { crate::vcard::STREET_KINDS } else { std::slice::from_ref(&key) };
+        if value == old.trim() || (full_only && key == "street" && value.is_empty()) { continue; }
+        let kind = if key == "street" { "name" } else { key };
+        let kinds = std::slice::from_ref(&kind);
         if address.get(key).and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
             if !value.is_empty() {
                 address.insert(key.into(), json!(value));
                 continue;
             }
             address.remove(key);
+            if key == "street" { continue; }
         }
         structured = true;
-        if key == "street" || value.is_empty() {
-            // The single Street field represents this whole group of components.
-            parts.retain(|part| !component_kind(part, kinds));
-        }
-        let kind = if key == "street" { "name" } else { key };
+        if key != "street" && value.is_empty() { parts.retain(|part| !component_kind(part, kinds)); }
         set_component(&mut parts, kinds, kind, "AddressComponent", value);
     }
     if structured {
-        if full_only { parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a})); }
+        if full_only {
+            let street = field.a.trim();
+            if street.is_empty() || street == old.a.trim() {
+                parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a}));
+            } else {
+                for key in ["full", "fullAddress"] {
+                    if address.get(key).and_then(Value::as_str).map(str::trim) == Some(old.a.trim()) { address.remove(key); }
+                }
+            }
+        }
         address.insert("components".into(), json!(parts));
     }
 }
@@ -367,7 +373,13 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
                     }
                     patched
                 } else { e };
-                if name == "address" { edit_address(&mut e, original, fl); }
+                if name == "address" {
+                    edit_address(&mut e, original, fl);
+                    let has_components = e.get("components").and_then(Value::as_array).is_some_and(|parts| !parts.is_empty());
+                    let has_address = ["street", "locality", "region", "postcode", "country", "postOfficeBox", "extendedAddress", "full", "fullAddress"]
+                        .iter().any(|key| e.get(*key).and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty()));
+                    if !has_components && !has_address { continue; }
+                }
                 m.insert(k, Value::Object(e));
             }
         }
@@ -401,7 +413,6 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
         Ok(Some(e))
     })?);
     out.insert("addresses".into(), section("address", "addresses", "a", &|fl, mut e| {
-        if [&fl.a, &fl.b, &fl.c, &fl.d, &fl.e].iter().all(|v| v.trim().is_empty()) { return Ok(None); }
         e.entry("isOrdered").or_insert(json!(false));
         e.insert("@type".into(), json!("Address"));
         ctx_or_label(fl, &mut e);
@@ -492,25 +503,15 @@ pub fn patch_contact(orig: &Value, card: &mut Map<String, Value>) {
     }
 }
 
-fn contains_array(v: &Value) -> bool {
-    v.is_array() || v.as_object().is_some_and(|m| m.values().any(contains_array))
-}
-
 pub(crate) const CONTACT_CHANGED: &str = "This contact was changed elsewhere. Reload to see the changes, then edit again.";
 
 fn update_contact(c: &Client, account: &str, id: &str, orig: &Value, patch: Map<String, Value>) -> Result<Vec<Value>, String> {
-    let paths: Vec<_> = patch.iter().filter_map(|(path, edited)| {
-        let ptr = format!("/{path}");
-        (contains_array(edited) || orig.pointer(&ptr).is_some_and(contains_array)).then_some(ptr)
-    }).collect();
-    if paths.is_empty() {
-        return c.call(json!([["ContactCard/set", {"accountId": account, "update": { id: patch }}, "s"]]));
-    }
+    let paths: Vec<_> = patch.keys().map(|path| format!("/{path}")).collect();
     for attempt in 0..2 {
         let (live, state) = crate::contacts::read_card(c, account, id)?;
         let live = live.ok_or("That contact is gone.")?;
-        // The patch was built against the editor's arrays. Reuse it only while those
-        // properties still match, including after a stateMismatch.
+        // An absent key is part of the opening snapshot too. A concurrent add can
+        // pick the same map key, even if both editors started with no entries.
         if paths.iter().any(|ptr| orig.pointer(ptr) != live.pointer(ptr)) {
             return Err(CONTACT_CHANGED.into());
         }
@@ -619,7 +620,7 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
         v.push(line("PHONE", &l, p["number"].as_str().unwrap_or(""), "tel", ""));
     }
     for (_, a) in entries(c, "addresses") {
-        let (st, loc, reg, pc, co) = crate::vcard::address_parts(&a);
+        let (st, loc, reg, pc, co) = crate::vcard::address_detail_parts(&a);
         let city = [pc.as_str(), loc.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let mut text = [st.as_str(), city.as_str(), reg.as_str(), co.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("\n");
         if text.is_empty() { text = a["full"].as_str().or(a["fullAddress"].as_str()).unwrap_or("").to_string(); }
@@ -1314,6 +1315,95 @@ mod tests {
     }
 
     #[test]
+    fn a_full_only_address_survives_whitespace_or_an_empty_street() {
+        let original = json!({"addresses":{"home":{"full":"  12 Example St  "}}});
+        let (form, mut fields) = editor_of(Some(&original));
+        for (street, expected) in [
+            ("12 Example St", original["addresses"]["home"].clone()),
+            (" ", original["addresses"]["home"].clone()),
+            ("  14 Example St  ", json!({"components":[{"@type":"AddressComponent","kind":"name","value":"14 Example St"}]})),
+        ] {
+            fields.iter_mut().find(|f| f.section == "address").unwrap().a = street.into();
+            let edited = build_card(Some(&original), &form, &fields).unwrap();
+            assert_eq!(edited["addresses"]["home"], expected, "{street:?}");
+        }
+    }
+
+    #[test]
+    fn street_edits_preserve_other_components_and_keep_a_partially_empty_address() {
+        let original = json!({"id":"card","addresses":{"home":{"components":[
+            {"kind":"postOfficeBox","value":"Box 2"},
+            {"kind":"name","value":"Old Street","phonetic":"old"},
+            {"kind":"number","value":"12"},
+            {"kind":"extension","value":"Unit A"}
+        ]}}});
+        let (form, mut fields) = editor_of(Some(&original));
+        let address = fields.iter_mut().find(|field| field.section == "address").unwrap();
+        assert_eq!(address.a, "Old Street");
+        address.a = "New Street".into();
+        let edited = build_card(Some(&original), &form, &fields).unwrap();
+        let mut expected = original["addresses"]["home"]["components"].clone();
+        expected[1]["value"] = json!("New Street");
+        assert_eq!(edited["addresses"]["home"]["components"], expected);
+
+        fields.iter_mut().find(|field| field.section == "address").unwrap().a.clear();
+        let edited = build_card(Some(&original), &form, &fields).unwrap();
+        expected.as_array_mut().unwrap().remove(1);
+        assert_eq!(edited["addresses"]["home"]["components"], expected);
+
+        let just_street = json!({"addresses":{"home":{"components":[{"kind":"name","value":"One street"}]}}});
+        let (form, mut fields) = editor_of(Some(&just_street));
+        fields.iter_mut().find(|field| field.section == "address").unwrap().a.clear();
+        assert_eq!(build_card(Some(&just_street), &form, &fields).unwrap()["addresses"], Value::Null);
+    }
+
+    #[test]
+    fn editing_a_vcard_street_keeps_the_po_box_and_extended_components() {
+        let original = crate::vcard::parse("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nADR:Box 3;Apt 7;Old Street;Paris;;;France\r\nEND:VCARD\r\n").remove(0);
+        let (form, mut fields) = editor_of(Some(&original));
+        let address = fields.iter_mut().find(|field| field.section == "address").unwrap();
+        assert_eq!(address.a, "Old Street");
+        address.a = "New Street".into();
+        let edited = Value::Object(build_card(Some(&original), &form, &fields).unwrap());
+        let exported = crate::vcard::generate(&[edited]);
+        assert!(exported.contains("ADR:Box 3;Apt 7;New Street;Paris;;;France"), "{exported}");
+    }
+
+    #[test]
+    fn a_concurrent_first_phone_add_conflicts_even_when_the_path_was_absent() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let original = json!({"id":"card","name":{"full":"Ada"}});
+        let (form, mut fields) = editor_of(Some(&original));
+        fields.push(Field { section: "phone".into(), a: "5550100".into(), ..Default::default() });
+        let steps = Arc::new(AtomicUsize::new(0));
+        let count = steps.clone();
+        let opening = original.clone();
+        let client = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
+            let call = &calls[0];
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(vec![json!(["ContactCard/get", {"accountId":"A","state":"s0","list":[opening]}, "g"])]),
+                1 => {
+                    assert_eq!(call[0], "ContactCard/set");
+                    assert_eq!(call[1]["ifInState"], "s0");
+                    let added = call[1]["update"]["card"]["phones"].as_object().unwrap();
+                    let key = added.keys().next().unwrap();
+                    assert_eq!(added[key]["number"], "5550100");
+                    Ok(vec![json!(["error", {"type":"stateMismatch"}, "s"])])
+                }
+                2 => {
+                    assert_eq!(call[0], "ContactCard/get");
+                    let mut concurrent = opening.clone();
+                    concurrent["phones"] = json!({"p0":{"number":"5550199"}});
+                    Ok(vec![json!(["ContactCard/get", {"accountId":"A","state":"s1","list":[concurrent]}, "g"])])
+                }
+                _ => panic!("the concurrent phone must survive"),
+            }
+        });
+        assert_eq!(save_contact(&client, Some(&original), &form, &fields, &PhotoEdit::Unchanged, None).unwrap_err(), CONTACT_CHANGED);
+        assert_eq!(steps.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
     fn structured_save_retries_once_when_the_array_is_unchanged() {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
         let orig = json!({"id":"card","name":{"full":"Ada Lovelace","components":[
@@ -1400,7 +1490,12 @@ mod tests {
         });
         let (form, mut fields) = editor_of(Some(&original));
         fields.iter_mut().find(|f| f.section == "related").unwrap().a = "Renamed".into();
-        let c = Client::fake("https://mail.example.test", "A", &[CAP], |calls| {
+        let before = original.clone();
+        let c = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
+            if calls[0][0] == "ContactCard/get" {
+                return Ok(vec![json!(["ContactCard/get", {"accountId":"A","state":"opening","list":[before]}, "g"])]);
+            }
+            assert_eq!(calls[0][1]["ifInState"], "opening");
             let patch = &calls[0][1]["update"]["existing"];
             assert_eq!(patch, &json!({"relatedTo/Colleague":null,"relatedTo/Renamed":{"relation":{"friend":true}}}));
             Ok(vec![json!(["ContactCard/set", {"accountId":"A","updated":{"existing":null}}, "s"])])

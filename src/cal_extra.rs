@@ -629,7 +629,7 @@ fn existing_uids(c: &Client, acc: &str, query: Value) -> Result<Vec<(String, Str
     Ok(events)
 }
 
-fn lookup_uids(c: &Client, acc: &str, uids: &[&str]) -> Result<Vec<(String, String, Value)>, String> {
+pub(crate) fn lookup_uids(c: &Client, acc: &str, uids: &[&str]) -> Result<Vec<(String, String, Value)>, String> {
     let mut events = Vec::new();
     for chunk in uids.chunks(50) {
         let conditions: Vec<_> = chunk.iter().map(|uid| json!({"uid": uid})).collect();
@@ -768,11 +768,10 @@ fn import_selection(c: &Client, target: &str, list: Vec<Value>, keep_alerts: boo
         if !uid.is_empty() && !seen.insert(uid.clone()) { out.skipped += 1; continue; }
         match by_uid.get(&uid).filter(|_| !uid.is_empty()) {
             Some((_, cals)) if cals.get(&raw).is_some() => out.skipped += 1,
-            Some((id, cals)) => {
-                let mut ci = cals.as_object().cloned().unwrap_or_default();
-                ci.insert(raw.clone(), json!(true));
+            Some((id, _)) => {
+                let path = crate::cal_editor::calendar_membership_path(&raw);
                 let reply = c.request(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false,
-                    "update": {id: {"calendarIds": ci}}}, "u"]]));
+                    "update": {id: {path: true}}}, "u"]]));
                 let result = write_reply(&reply, "Link").and_then(|r| write_item(r, "notUpdated", id, "Link", r["updated"].get(id).is_some()));
                 match result {
                     Ok(()) => out.linked += 1,
@@ -886,9 +885,8 @@ pub fn refresh_feed(c: &Client, sub: &Value) -> Result<usize, String> {
         if e["uid"].as_str().is_some_and(|u| feed_uids.contains(u)) { continue; }
         let others = e["calendarIds"].as_object().map(|o| o.keys().filter(|k| **k != raw).count()).unwrap_or(0);
         if others == 0 { destroy.push(e["id"].clone()); } else {
-            let mut ci = e["calendarIds"].clone();
-            if let Some(o) = ci.as_object_mut() { o.remove(&raw); }
-            unlink.push((e["id"].as_str().unwrap_or("").to_string(), json!({"calendarIds": ci})));
+            let path = crate::cal_editor::calendar_membership_path(&raw);
+            unlink.push((e["id"].as_str().unwrap_or("").to_string(), json!({path: null})));
         }
     }
     let mut failed: Vec<String> = vec![];
@@ -1313,6 +1311,7 @@ mod tests {
                 }
                 "CalendarEvent/get" => json!({"list":[{"id":"found", "uid":"existing", "calendarIds":{"other":true}}]}),
                 "CalendarEvent/set" if !args["update"].is_null() => {
+                    assert_eq!(args["update"]["found"], json!({"calendarIds/target":true}));
                     assert_eq!(args["sendSchedulingMessages"], false);
                     if retry.load(Ordering::Relaxed) { json!({"updated":{"found":null}}) }
                     else { json!({"notUpdated":{"found":{"type":"forbidden", "description":"Link refused"}}}) }

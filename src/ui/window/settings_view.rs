@@ -61,7 +61,9 @@ fn older_draft_rows(accounts: &[Account], entries: &[crate::recovery::Entry], se
         let destinations = || accounts.iter().filter(|a| crate::login_store::valid_id(&a.login.key) && !a.login.conflict);
         if selected == Some(draft.id.as_str()) {
             for a in destinations() {
-                rows.push(button(format!("recovery.move:{}:{}", draft.id, a.login.key), a.login.user.clone(), a.login.server.clone(), "Restore here"));
+                let auth = if a.login.kind == "oauth" { "Single sign-on" } else { "Password" };
+                let detail = format!("{} · {auth}", a.login.server);
+                rows.push(button(format!("recovery.move:{}:{}", draft.id, a.login.user.clone(), detail, "Restore here"));
             }
         } else if destinations().next().is_some() {
             rows.push(button(format!("recovery.choose:{}", draft.id), format!("Restore {subject}"), String::new(), "Choose account"));
@@ -398,6 +400,7 @@ impl Shell {
             }
             "toolbarPosition" => self.toolbar = ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             "spam.showClean" => self.refresh_banners(),
+            "enableCalendarTasks" => self.cal_sync(),
             "sidebarAccountHead" => self.show_head = settings::Settings::load().bool("sidebarAccountHead", false),
             "disableThreading" => {
                 self.close_reader(cx);
@@ -430,7 +433,7 @@ impl Shell {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
             if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e; }
         }
-        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition", "showSharedMailAccounts"] { self.settings_applied(cx, key); }
+        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition", "showSharedMailAccounts", "enableCalendarTasks"] { self.settings_applied(cx, key); }
         if !mail::list_filter().is_null() && mail::list_collapsed() != mail::collapse_threads(&mail::list_filter()) {
             self.settings_applied(cx, "disableThreading");
         }

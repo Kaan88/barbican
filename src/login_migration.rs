@@ -45,10 +45,24 @@ pub fn migrate_logins(dir: &Path, rows: &[LoginId]) -> io::Result<()> {
 fn migrate_drafts(dir: &Path, rows: &[LoginId]) -> io::Result<()> {
     let path = dir.join("recovery").join("drafts.json");
     let _guard = crate::recovery::lock_at(&path)?;
+    let checked = dir.join("login-drafts-v4");
+    let v3_cutoff = (!checked.is_file()).then(|| {
+        let time = std::fs::metadata(dir.join("login-data-v3")).ok()?.modified().ok()?;
+        i64::try_from(time.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()
+    }).flatten();
     edit(&path, |root| {
         let mut changed = false;
         for draft in root.get_mut("drafts").and_then(Value::as_array_mut).into_iter().flatten() {
             let Some(old) = draft["account"].as_str() else { continue; };
+            if v3_cutoff.is_some_and(|cutoff| draft["at"].as_i64().is_some_and(|at| at <= cutoff))
+                && draft["server"].as_str().is_none_or(str::is_empty) {
+                if let Some(row) = rows.iter().find(|row| row.key == old) {
+                    draft["account"] = Value::String(row.user.clone());
+                    draft["user"] = Value::String(row.user.clone());
+                    changed = true;
+                    continue;
+                }
+            }
             if login_store::valid_id(old) { continue; }
             let user = draft["user"].as_str().filter(|s| !s.is_empty()).unwrap_or(old);
             // A username or the last active server is not proof of where a draft was written.
@@ -61,7 +75,9 @@ fn migrate_drafts(dir: &Path, rows: &[LoginId]) -> io::Result<()> {
             }
         }
         changed
-    })
+    })?;
+    if v3_cutoff.is_some() { crate::settings::write_text(&checked, "1\n")?; }
+    Ok(())
 }
 
 fn migrate_keys(dir: &Path, rows: &[LoginId], row: &LoginId) -> io::Result<()> {
@@ -189,5 +205,20 @@ fn principal_and_saved_username_both_contribute_to_migrated_account_data() {
     let updated: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(updated["acked"][&row.key], serde_json::json!({"a":10,"b":20}));
     assert_eq!(updated["lastCheck"][&row.key], 20);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_draft_that_predates_the_round_three_guess_returns_to_older_recovery() {
+    let dir = std::env::temp_dir().join(format!("mdmail-draft-provenance-{}", login_store::new_id()));
+    let path = dir.join("recovery").join("drafts.json");
+    let row = LoginId::from_entry(&serde_json::json!({"user":"mail","server":"https://example.test"})).new();
+    let data = serde_json::json!({"drafts":[{"id":"guessed","account":row.key,"at":1},
+        {"id":"newer","account":row.key,"at":i64::MAX}]});
+    crate::settings::write_file(&path, data.as_object().unwrap()).unwrap();
+    std::fs::write(dir.join("login-data-v3"), "1\n").unwrap();
+    migrate_drafts(&dir, std::slice::from_ref(&row)).unwrap();
+    assert_eq!(crate::recovery::read_at(&path).iter().map(|e| e.account.as_str()).collect::<Vec<_>>(), ["mail", row.key.as_str()]);
+    assert!(dir.join("login-drafts-v4").is_file());
     let _ = std::fs::remove_dir_all(dir);
 }

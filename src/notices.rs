@@ -460,8 +460,21 @@ pub fn record_kind(kind: Kind, level: Level, title: &str, body: &str, target: &s
 }
 
 /// One of several accounts signed out: its mail entries go, the others stay.
-pub fn forget_account(accounts: &[&str]) {
-    center(|c| c.drop_accounts(accounts), true);
+pub fn forget_account(accounts: &[&str]) -> std::io::Result<()> {
+    let mut guard = CENTER.lock().unwrap_or_else(|e| e.into_inner());
+    let c = match guard.as_mut() {
+        Some(c) => c,
+        None => {
+            let center = match std::fs::read_to_string(path()) {
+                Ok(text) => Center::from_json(&serde_json::from_str(&text)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            guard.insert(center)
+        }
+    };
+    c.drop_accounts(accounts);
+    save_center(c)
 }
 
 /// The target of a calendar entry: "calendar", with the account's login when it is known.

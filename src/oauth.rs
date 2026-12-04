@@ -679,9 +679,10 @@ pub fn migrate_logins() -> Result<(), crate::login_store::Error> {
     let store = login_store();
     let index = store.migrate()?;
     let pending = store.pending()?;
-    for row in &pending { finish_removal(&store, row, &index.rows)?; }
+    let mut settled = true;
+    for row in &pending { settled &= finish_removal(&store, row, &[]).is_ok(); }
     drop(lock);
-    if !pending.is_empty() && index.rows.is_empty() { crate::signout::wipe_last(); }
+    if settled && !pending.is_empty() && index.rows.is_empty() { crate::signout::wipe_last(); }
     crate::login_migration::migrate_logins(&crate::config_dir(), &index.rows)
         .map_err(|_| crate::login_store::Error::Write)
 }
@@ -774,23 +775,18 @@ pub fn forget_login(id: &LoginId) -> LoginRemoval {
     }
 }
 
-fn finish_removal(store: &crate::login_store::Store<'_>, id: &LoginId, remaining: &[LoginId]) -> Result<(), crate::login_store::Error> {
-    store.remove(&id.key)?;
-    crate::signout::wipe_login(id, Some(remaining));
-    store.finish_delete(&id.key)?;
+fn finish_removal(store: &crate::login_store::Store<'_>, id: &LoginId, live: &[LoginId]) -> Result<(), crate::login_store::Error> {
+    store.finish_delete(&id.key, |removed, inventory| {
+        let remaining: Vec<_> = inventory.iter().chain(live).cloned().collect();
+        crate::signout::wipe_login(removed, Some(&remaining))
+    })?;
     ROTATIONS.lock().unwrap().remove(&id.key);
     Ok(())
 }
 
 pub fn cleanup_login(id: &LoginId, live: &[LoginId]) -> bool {
     let Some(_lock) = RefreshLock::acquire() else { return false; };
-    let store = login_store();
-    let Ok(Some(index)) = store.read() else { return false; };
-    let Ok(pending) = store.pending() else { return false; };
-    let Some(removed) = pending.iter().find(|row| row.key == id.key) else { return true; };
-    let mut remaining = index.rows;
-    remaining.extend_from_slice(live);
-    finish_removal(&store, removed, &remaining).is_ok()
+    finish_removal(&login_store(), id, live).is_ok()
 }
 
 #[cfg(test)]
@@ -811,7 +807,7 @@ fn checked_session(b: &dyn crate::secrets::Backend, profile: &str) -> Result<Opt
 /// A delayed shared-data wipe must check the store again when it actually runs.
 pub fn with_empty_inventory(action: impl FnOnce()) -> bool {
     let Some(_lock) = RefreshLock::acquire() else { return false; };
-    if !login_store().read().ok().flatten().is_some_and(|i| i.rows.is_empty() && i.startup.is_none()) {
+    if !login_store().read().ok().flatten().is_some_and(|i| i.fully_removed()) {
         return false;
     }
     action();

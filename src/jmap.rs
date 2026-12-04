@@ -436,7 +436,7 @@ impl Client {
             server: crate::login_store::canonical_server(server),
             kind: if oauth { "oauth".into() } else { "password".into() }, accounts,
             aliases: (!oauth && !typed.is_empty() && typed != self.username).then(|| typed.to_owned()).into_iter().collect(),
-            conflict: false, sign_again: false, legacy_source: None,
+            conflict: false, sign_again: false, legacy_source: None, legacy_unbound: false,
         }
     }
 

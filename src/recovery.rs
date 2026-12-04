@@ -91,7 +91,8 @@ impl Entry {
     }
 
     pub fn source_label(&self) -> String {
-        let user = if self.source_user.is_empty() { &self.account } else { &self.source_user };
+        let user = if !self.source_user.is_empty() { &self.source_user }
+            else if !self.account.is_empty() { &self.account } else { "Original user unknown" };
         let server = if self.source_server.is_empty() { "Original server unknown" } else { &self.source_server };
         format!("{user} · {server}")
     }
@@ -330,6 +331,7 @@ fn assign_older_at(path: &Path, id: &str, login: &crate::oauth::LoginId) -> std:
     draft.draft_id = None;
     draft.draft_account = None;
     draft.answering = None;
+    draft.forwarding = false;
     draft.of.clear();
     draft.in_reply_to.clear();
     draft.references.clear();
@@ -339,6 +341,7 @@ fn assign_older_at(path: &Path, id: &str, login: &crate::oauth::LoginId) -> std:
     draft.from_override = None;
     draft.sub_address = None;
     draft.keywords.clear();
+    if draft.source_user.is_empty() { draft.source_user.clone_from(&draft.account); }
     draft.account.clone_from(&login.key);
     *value = draft.to_json();
     crate::settings::write_file(path, &all)?;
