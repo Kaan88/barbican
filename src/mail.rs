@@ -231,7 +231,6 @@ pub fn folder_rows() -> Vec<Folder> {
     let mutes = crate::folders::Mutes::decode(prefs.prefs.get(crate::folders::KEY_MUTES));
     BOXES.with(|b| {
         let b = b.borrow();
-        let account = b.account.as_str();
         let scope = b.scope.as_str();
         let map = |key| crate::folders::appearance_map(prefs.prefs.get(key), scope);
         let modes = crate::folders::decode_count_modes(map(crate::folders::KEY_COUNT_MODES));
@@ -244,7 +243,7 @@ pub fn folder_rows() -> Vec<Folder> {
         for v in children.values_mut() {
             v.sort_by_key(|m| crate::folders::sibling_key(m, is_pinned(m)));
         }
-        struct Look<'a> { modes: &'a HashMap<String, crate::folders::CountMode>, icons: &'a HashMap<String, String>, pins: &'a [String], mutes: &'a crate::folders::Mutes, account: &'a str, scope: &'a str }
+        struct Look<'a> { modes: &'a HashMap<String, crate::folders::CountMode>, icons: &'a HashMap<String, String>, pins: &'a [String], mutes: &'a crate::folders::Mutes, scope: &'a str }
         fn walk(p: &str, d: i32, ch: &HashMap<String, Vec<&Value>>, col: &HashSet<String>, out: &mut Vec<Folder>, colorful: bool, totals: bool, look: &Look) {
             let Some(kids) = ch.get(p) else { return };
             for m in kids {
@@ -273,7 +272,7 @@ pub fn folder_rows() -> Vec<Folder> {
                     chevron: if has_kids { if collapsed { 2 } else { 1 } } else { 0 },
                     muted: m["isSubscribed"].as_bool() == Some(false),
                     pinned: look.pins.contains(&crate::folders::pin_key(look.scope, id)),
-                    quiet: look.mutes.muted(look.account, id),
+                    quiet: look.mutes.muted(look.scope, id),
                 });
                 if !collapsed { walk(id, d + 1, ch, col, out, colorful, totals, look); }
                 // the mockups: a Starred view under Inbox (every message with $flagged)
@@ -306,7 +305,7 @@ pub fn folder_rows() -> Vec<Folder> {
             out.push(Folder { id: crate::shared_mail::ALL_MAIL.into(), name: "All mail".into(),
                 icon: "\u{E715}".into(), ..Folder::default() });
         }
-        let look = Look { modes: &modes, icons: &icons, pins: &pins, mutes: &mutes, account, scope };
+        let look = Look { modes: &modes, icons: &icons, pins: &pins, mutes: &mutes, scope };
         walk("", 0, &children, &b.collapsed, &mut out, colorful, totals, &look);
         // Settings > Accessibility > Unread counts: a number, a dot, or nothing
         if style != "count" {
@@ -396,10 +395,10 @@ pub fn is_pinned(id: &str) -> bool {
 }
 pub fn is_muted(id: &str) -> bool {
     let prefs = crate::settings::Settings::load();
-    crate::folders::Mutes::decode(prefs.prefs.get(crate::folders::KEY_MUTES)).muted(&account_id(), id)
+    crate::folders::Mutes::decode(prefs.prefs.get(crate::folders::KEY_MUTES)).muted(&folder_scope(), id)
 }
 
-/// The JMAP account id of the folders loaded (the key of their notification mutes).
+/// The JMAP account ID of the folders shown in the sidebar.
 pub fn account_id() -> String { BOXES.with(|b| b.borrow().account.clone()) }
 /// The id of the active account's folder with this role (inbox, sent, drafts, trash, junk, ...).
 pub fn role_id(role: &str) -> Option<String> {

@@ -472,7 +472,7 @@ fn login_store() -> crate::login_store::Store<'static> {
 pub fn open_logins() -> Result<(), crate::login_store::Error> {
     let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
     let store = login_store();
-    for row in store.pending()? { let _ = finish_removal(&store, &row, &[]); }
+    for row in store.pending()? { let _ = finish_removal(&store, &row); }
     Ok(())
 }
 /// Seed the demo's memory-only credential backend from synthetic account fixtures.
@@ -594,19 +594,18 @@ fn forget_with(store: &crate::login_store::Store<'_>, id: &LoginId) -> LoginRemo
     }
 }
 
-fn finish_removal(store: &crate::login_store::Store<'_>, id: &LoginId, live: &[LoginId]) -> Result<(), crate::login_store::Error> {
+fn finish_removal(store: &crate::login_store::Store<'_>, id: &LoginId) -> Result<(), crate::login_store::Error> {
     store.finish_delete(&id.key, |removed, inventory| {
-        let remaining: Vec<_> = inventory.iter().chain(live).cloned().collect();
         let scoped = crate::signout::wipe_login(removed);
-        scoped && (!remaining.is_empty() || crate::signout::wipe_last_locked())
+        scoped && (!inventory.is_empty() || crate::signout::wipe_last_locked())
     })?;
     ROTATIONS.lock().unwrap().remove(&id.key);
     Ok(())
 }
 
-pub fn cleanup_login(id: &LoginId, live: &[LoginId]) -> bool {
+pub fn cleanup_login(id: &LoginId) -> bool {
     let Some(_lock) = RefreshLock::acquire() else { return false; };
-    finish_removal(&login_store(), id, live).is_ok()
+    finish_removal(&login_store(), id).is_ok()
 }
 
 /// A delayed shared-data wipe must check the store again when it actually runs.

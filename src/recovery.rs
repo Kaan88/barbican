@@ -259,6 +259,9 @@ pub(crate) const WRITE_FAILED: &str = "Could not save draft recovery. Retryingâ€
 
 /// Writes (or replaces) entry `e`.
 pub fn put(e: Entry) -> std::io::Result<()> {
+    if !crate::login_store::valid_id(&e.account) {
+        return Err(std::io::Error::other("Draft recovery needs a login ID."));
+    }
     let path = path();
     let _lock = lock_at(&path)?;
     put_at(&path, e)
@@ -286,6 +289,52 @@ pub fn left_for(account: &str, live: &[String]) -> Vec<Entry> {
     v
 }
 
+pub fn unsent_count(login: &str) -> std::io::Result<usize> {
+    Ok(read_checked(&path())?.iter().filter(|draft| draft.account == login).count())
+}
+
+pub fn removal_warning(count: usize) -> String {
+    format!("{count} unsent drafts are saved only on this computer.\nThey'll stay in Recover drafts.")
+}
+
+fn removed_at(path: &Path, inventory: &[crate::oauth::LoginId]) -> std::io::Result<Vec<Entry>> {
+    let mut drafts = read_checked(path)?;
+    drafts.retain(|draft| !inventory.iter().any(|row| row.key == draft.account));
+    drafts.sort_by_key(|draft| draft.at);
+    Ok(drafts)
+}
+
+pub fn removed() -> std::io::Result<(Vec<Entry>, Vec<crate::oauth::LoginId>)> {
+    crate::oauth::with_inventory(|rows| Ok((removed_at(&path(), rows)?,
+        rows.iter().filter(|row| row.verified_descriptor()).cloned().collect())))
+        .map_err(|_| std::io::Error::other("Could not verify saved accounts."))?
+}
+
+fn restore_at(path: &Path, id: &str, login: &str, inventory: &[crate::oauth::LoginId]) -> std::io::Result<bool> {
+    let Some(target) = inventory.iter().find(|row| row.key == login && row.verified_descriptor()) else { return Ok(false); };
+    let _lock = lock_at(path)?;
+    let mut drafts = read_checked(path)?;
+    let Some(draft) = drafts.iter_mut().find(|draft| draft.id == id
+        && !inventory.iter().any(|row| row.key == draft.account)) else { return Ok(false); };
+    // A different server cannot resolve the old message, identity, or attachment IDs.
+    let missing = !draft.attachments.is_empty() || draft.inline.as_ref().is_some_and(|parts| !parts.is_empty());
+    *draft = Entry {
+        id: draft.id.clone(), account: target.key.clone(), at: draft.at, title: "New message".into(),
+        to: draft.to.clone(), cc: draft.cc.clone(), bcc: draft.bcc.clone(), subject: draft.subject.clone(),
+        text: crate::rte::strip_image_markers(&draft.text).into_owned(),
+        missing: missing.then(|| "Add attachments again before sending this recovered draft.".into())
+            .or_else(|| draft.missing.clone()),
+        ..Default::default()
+    };
+    write_at(path, &drafts)?;
+    Ok(true)
+}
+
+pub fn restore_removed(id: &str, login: &str) -> std::io::Result<bool> {
+    crate::oauth::with_inventory(|rows| restore_at(&path(), id, login, rows))
+        .map_err(|_| std::io::Error::other("Could not verify saved accounts."))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +355,34 @@ mod tests {
         };
         let o = Outgoing { identity_id: Some("ident-b".into()), ..o };
         Entry::from_outgoing(id, account, "Reply", "e1", 2, &o)
+    }
+
+    #[test]
+    fn removed_account_drafts_are_offered_once_and_only_restore_to_a_verified_login() {
+        let path = tmp("removed-restore");
+        let account = |key: &str, server: &str| crate::oauth::LoginId::from_entry(&json!({
+            "loginId": key, "user": "mail", "server": server, "kind": "password", "accountIds": ["1"]
+        }));
+        let removed = crate::login_store::new_id();
+        let good = account(&crate::login_store::new_id(), "https://mx.example.test/other");
+        let broken = account(&crate::login_store::new_id(), "");
+        let inventory = vec![good.clone(), broken.clone()];
+        put_at(&path, sample("previous", &removed)).unwrap();
+        put_at(&path, sample("incorrect-username-key", "mail")).unwrap();
+        put_at(&path, sample("current", &good.key)).unwrap();
+        assert_eq!(removed_at(&path, &inventory).unwrap().iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["previous", "incorrect-username-key"]);
+        assert!(put(sample("invalid", "mail")).is_err());
+        assert!(!restore_at(&path, "previous", &broken.key, &inventory).unwrap());
+        assert!(!restore_at(&path, "current", &good.key, &inventory).unwrap());
+        assert!(restore_at(&path, "previous", &good.key, &inventory).unwrap());
+        let restored = read_checked(&path).unwrap().into_iter().find(|draft| draft.id == "previous").unwrap();
+        assert_eq!(restored.account, good.key);
+        assert_eq!(restored.subject, "Re: Lunch");
+        assert!(restored.draft_id.is_none() && restored.answering.is_none() && restored.attachments.is_empty());
+        assert!(restored.missing.unwrap().contains("attachments"));
+        assert_eq!(removed_at(&path, &inventory).unwrap().len(), 1);
+        assert_eq!(removal_warning(2).lines().collect::<Vec<_>>(), ["2 unsent drafts are saved only on this computer.", "They'll stay in Recover drafts."]);
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub(crate) const CAP: &str = "urn:ietf:params:jmap:filenode";
 
 #[derive(Default)]
 struct State {
+    login: String,
     nodes: Vec<Value>,
     cwd: String,
     draft18: bool,
@@ -30,6 +31,10 @@ struct State {
 }
 
 thread_local! { static ST: RefCell<State> = RefCell::new(State::default()); }
+
+pub fn bind_view(login: &str) { ST.with(|s| s.borrow_mut().login = login.into()); }
+
+pub fn view_login() -> String { ST.with(|s| s.borrow().login.clone()) }
 
 pub const PROPS: [&str; 13] = ["id", "parentId", "name", "type", "blobId", "size", "created", "modified", "nodeType", "@type", "mediaType", "shareWith", "myRights"];
 
@@ -204,18 +209,36 @@ pub fn unique_name(name: &str, used: &HashSet<String>) -> String {
 }
 
 /// Favourites and recent files live on this device (Bulwark: files-favorites / files-recent-files).
-fn local() -> Value {
-    crate::active_login_data_dir().and_then(|dir| std::fs::read_to_string(dir.join("files.json")).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))
+#[test]
+fn a_file_action_and_search_use_the_issuing_views_login_even_after_switching() {
+    let first = crate::login_store::new_id();
+    let second = crate::login_store::new_id();
+    bind_view(&first);
+    let issued_by = view_login();
+    bind_view(&second);
+    toggle_star(&issued_by, "same");
+    note_recent(&issued_by, "local");
+    crate::search_history::add(&issued_by, "from the first account");
+    assert!(prefs_list(&second, "filesFavorites").is_empty());
+    assert!(prefs_list(&second, "filesRecent").is_empty());
+    assert!(crate::search_history::load(&second).is_empty());
+    assert_eq!(prefs_list(&first, "filesFavorites"), ["same"]);
+    assert_eq!(prefs_list(&first, "filesRecent"), ["local"]);
+    assert_eq!(crate::search_history::load(&first), ["from the first account"]);
 }
 
-fn prefs_list(name: &str) -> Vec<String> {
-    local()[name].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+fn local(login: &str) -> Value {
+    crate::login_data_dir(login).and_then(|dir| std::fs::read_to_string(dir.join("files.json")).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))
 }
 
-fn set_prefs_list(name: &str, v: &[String]) {
-    let mut l = local();
+fn prefs_list(login: &str, name: &str) -> Vec<String> {
+    local(login)[name].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+fn set_prefs_list(login: &str, name: &str, v: &[String]) {
+    let mut l = local(login);
     l[name] = json!(v);
-    if let (Some(dir), Some(values)) = (crate::active_login_data_dir(), l.as_object()) {
+    if let (Some(dir), Some(values)) = (crate::login_data_dir(login), l.as_object()) {
         let _ = crate::settings::write_file(&dir.join("files.json"), values);
     }
 }
@@ -233,8 +256,8 @@ pub fn virtual_label(loc: &str) -> Option<&'static str> {
 /// The keys listed by a list that is no folder (the shared ones: the roots of what others share).
 fn virtual_keys(s: &State, loc: &str) -> Option<Vec<String>> {
     match loc {
-        RECENT_LOC => Some(prefs_list("filesRecent")),
-        STARRED_LOC => Some(prefs_list("filesFavorites")),
+        RECENT_LOC => Some(prefs_list(&s.login, "filesRecent")),
+        STARRED_LOC => Some(prefs_list(&s.login, "filesFavorites")),
         SHARED_LOC => {
             let keys: HashSet<String> = s.nodes.iter().filter(|n| shared(n)).map(key).collect();
             let mut roots: Vec<&Value> = s.nodes.iter().filter(|n| shared(n) && !keys.contains(&parent_key(n))).collect();
@@ -248,20 +271,20 @@ fn virtual_keys(s: &State, loc: &str) -> Option<Vec<String>> {
 /// How many nodes others share with the user (the sidebar's count).
 pub fn shared_count() -> usize { ST.with(|s| { let s = s.borrow(); virtual_keys(&s, SHARED_LOC).map_or(0, |v| v.len()) }) }
 
-pub fn is_starred(k: &str) -> bool { prefs_list("filesFavorites").iter().any(|x| x == k) }
+pub fn is_starred(k: &str) -> bool { prefs_list(&view_login(), "filesFavorites").iter().any(|x| x == k) }
 
 /// Star / unstar a folder (Bulwark keeps favourites on the device, `files-favorites`).
-pub fn toggle_star(k: &str) {
-    let mut v = prefs_list("filesFavorites");
+pub fn toggle_star(login: &str, k: &str) {
+    let mut v = prefs_list(login, "filesFavorites");
     if let Some(i) = v.iter().position(|x| x == k) { v.remove(i); } else { v.push(k.to_string()); }
-    set_prefs_list("filesFavorites", &v);
+    set_prefs_list(login, "filesFavorites", &v);
 }
 
 /// Drop an entry from the sidebar's Recent list.
-pub fn remove_recent(k: &str) {
-    let mut v = prefs_list("filesRecent");
+pub fn remove_recent(login: &str, k: &str) {
+    let mut v = prefs_list(login, "filesRecent");
     v.retain(|x| x != k);
-    set_prefs_list("filesRecent", &v);
+    set_prefs_list(login, "filesRecent", &v);
 }
 
 /// The folder a node sits in (for "Show in folder").
@@ -269,12 +292,12 @@ pub fn parent_of(k: &str) -> Option<String> {
     ST.with(|s| s.borrow().nodes.iter().find(|n| key(n) == k).map(parent_key))
 }
 
-pub(crate) fn note_recent(k: &str) {
-    let mut v = prefs_list("filesRecent");
+pub(crate) fn note_recent(login: &str, k: &str) {
+    let mut v = prefs_list(login, "filesRecent");
     v.retain(|x| x != k);
     v.insert(0, k.to_string());
     v.truncate(10);
-    set_prefs_list("filesRecent", &v);
+    set_prefs_list(login, "filesRecent", &v);
 }
 
 /// The accounts whose files are listed: the primary one first, then those shared with the user.
@@ -431,7 +454,8 @@ fn nav(kind: &str, id: &str, label: &str, icon: &str, depth: i32, header: &str) 
 /// search, src/files_view.rs, G-015), the file keys in that order (for the preview), how many
 /// rows are folders, and how many nodes the folder holds before the search and hidden filter.
 pub fn listing(fs: &crate::files_view::FilesSettings, sort: (crate::files_view::SortKey, crate::files_view::Dir), query: &str) -> (Vec<FileRow>, Vec<String>, usize, usize) {
-    let favs = prefs_list("filesFavorites");
+    let login = view_login();
+    let favs = prefs_list(&login, "filesFavorites");
     ST.with(|s| {
         let s = s.borrow();
         let hidden = trash_subtree(&s);
@@ -496,8 +520,9 @@ pub fn crumbs() -> Vec<(String, String)> {
 
 /// The sidebar (Bulwark files-sidebar): My files tree, Favorites, Recent, Shared with me, Trash.
 pub fn sidebar() -> Vec<NavRow> {
-    let favs = prefs_list("filesFavorites");
-    let recent = prefs_list("filesRecent");
+    let login = view_login();
+    let favs = prefs_list(&login, "filesFavorites");
+    let recent = prefs_list(&login, "filesRecent");
     ST.with(|s| {
         let s = s.borrow();
         let hidden = trash_subtree(&s);

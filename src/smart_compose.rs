@@ -733,19 +733,18 @@ fn read_file(p: &std::path::Path) -> Style {
     std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| Style::from_json(&v)).unwrap_or_default()
 }
 
-fn saved() -> Style {
-    let login = crate::unified::active_user();
-    let Some(dir) = crate::login_data_dir(&login) else { return Style::default(); };
+fn saved(login: &str) -> Style {
+    let Some(dir) = crate::login_data_dir(login) else { return Style::default(); };
     let mut g = SAVED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, style)) = g.as_ref().filter(|(owner, _)| owner == &login) { return style.clone(); }
     let style = read_file(&dir.join("compose-style.json"));
-    *g = Some((login, style.clone()));
+    *g = Some((login.into(), style.clone()));
     style
 }
 
 /// The style the suggestions rank by: the kept counts and what this session saw.
-pub fn style() -> Style {
-    let s = saved();
+pub fn style(login: &str) -> Style {
+    let s = saved(login);
     let g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().map_or(s.clone(), |(x, _)| s.merged(x))
 }
@@ -895,11 +894,12 @@ pub fn scan_caches(ids: Vec<(String, String)>, login: Vec<String>) {
 /// Bumped when a session ends: a scan begun before it merges nothing.
 static SESSION_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Forgets the session's table (sign-out); a scan still running for it is dropped.
+/// Forgets cached style on any account change and invalidates scans still running.
 pub fn forget_session() {
     let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     SESSION_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *g = None;
+    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[cfg(test)]
@@ -1100,6 +1100,20 @@ mod tests {
         assert_eq!(sug(&j), None);
         j.quote = None;
         assert_eq!(sug(&j), None, "a quoted line");
+    }
+
+    #[test]
+    fn returning_to_a_login_reads_style_again_after_the_switch() {
+        let owner = crate::login_store::new_id();
+        let login = crate::login_data_dir(&owner).unwrap();
+        let path = login.join("compose-style.json");
+        let first = saved(&owner).to_json();
+        let new = observe("Hello Dana,\n\nA quick update.\n\nRegards,\nSam", "Sam");
+        let persisted = add_to_file(&path, &new).to_json();
+        assert_ne!(first, persisted);
+        assert_eq!(saved(&owner).to_json(), first);
+        forget_session();
+        assert_eq!(saved(&owner).to_json(), persisted);
     }
 
     #[test]

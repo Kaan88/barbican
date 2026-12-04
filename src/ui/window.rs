@@ -940,7 +940,8 @@ impl Shell {
         let mut lines = last.lines();
         let (server, user) = (lines.next().unwrap_or("").trim().to_string(), lines.next().unwrap_or("").trim().to_string());
         self.signin = if self.demo { SignIn::new("", "robin@example.com") } else { SignIn::new(&server, &user) };
-        self.signin.manage_accounts = !self.accounts.is_empty();
+        self.signin.manage_accounts = !self.accounts.is_empty()
+            || crate::recovery::removed().is_ok_and(|(drafts, _)| !drafts.is_empty());
         if !status.is_empty() { self.signin.status = status.clone(); self.signin.error = true; }
         self.session = Session::SignIn(status);
         self.focus.focus(Fid::Sign(signin::Part::Field(if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password })));
@@ -966,6 +967,7 @@ impl Shell {
 
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
+        crate::smart_compose::forget_session();
         self.ai.reset();
         self.ai.open = false;
         self.fm.ask = None;
@@ -1004,14 +1006,15 @@ impl Shell {
         self.drop_composer(cx);
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
-            Session::Live { user, .. } => {
+            Session::Live { client, .. } => {
+                let Some(login) = client.login.clone() else { return; };
                 // the wipe and the keychain take a while: a worker does them, the UI thread hears
                 if self.signing_out { return; }
                 self.signing_out = true;
                 self.status = "Signing out\u{2026}".into();
-                let (user, st, srv) = (user.clone(), self.shared.clone(), self.srv.clone());
+                let (st, srv) = (self.shared.clone(), self.srv.clone());
                 std::thread::spawn(move || {
-                    let out = app::sign_out(&st, &srv, &user);
+                    let out = app::sign_out(&st, &srv, Some(&login));
                     post::hop(move |sh, cx| {
                         sh.signing_out = false;
                         match out {
@@ -1130,6 +1133,8 @@ impl Shell {
         });
         self.accounts[self.active].needs_attention = false;
         self.session = Session::Live { client: client.clone(), user: s.login.user.clone() };
+        crate::unified::set_active(&s.login.key, client.clone());
+        crate::settings_sync::begin(client.clone());
         if let Some(notice) = s.notice { self.status = notice; }
         self.pim_full_catch_up.clear();
         self.pim_reconnect_pending.clear();
@@ -1499,7 +1504,7 @@ impl Shell {
             }
             SearchStep::Run(text) => {
                 // the history is the profile's: not written by the demo
-                if record && !self.demo { crate::search_ui::searched(&text); }
+                if record && !self.demo { crate::search_ui::searched(&self.rec_account(), &text); }
                 self.searching = Some(text.clone());
                 let filter = crate::folder_filter_for(self.open.clone(), self.with_tab(Some(text.clone())));
                 let hits = self.demo_search(&text, settings::str_pref("searchDefaultScope", "all") == "folder");
@@ -2453,7 +2458,11 @@ impl Shell {
             Acct::Add => self.add_account(cx),
             Acct::Manage => self.manage_accounts(cx),
             Acct::Unified => self.status = "The unified inbox is turned on in Settings (not built yet).".into(),
-            Acct::SignOut => self.sign_out(cx),
+            Acct::SignOut => {
+                if let Some(login) = self.accounts.get(self.active).map(|a| a.login.clone()) {
+                    self.request_remove_login(cx, &login);
+                }
+            }
         }
         cx.request_redraw_all();
     }

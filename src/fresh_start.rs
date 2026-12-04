@@ -18,9 +18,12 @@ const OLD: &[&str] = &[
 ];
 
 fn legacy_name(name: &str) -> bool {
-    (OLD.contains(&name) || (name.starts_with("chat-") && name.ends_with(".json"))
-        || name == "chat.json" || ["calendar.json.", "prefs.json.", "login-index.json."].iter().any(|prefix| name.starts_with(prefix)))
-        && !name.contains(['/', '\\', ':']) && Path::new(name).components().count() == 1
+    if name.contains(['/', '\\', ':']) || Path::new(name).components().count() != 1 { return false; }
+    let known = |name: &str| OLD.contains(&name) || name == "chat.json"
+        || (name.starts_with("chat-") && name.ends_with(".json"));
+    known(name)
+        || ["calendar.json.", "prefs.json.", "login-index.json."].iter().any(|prefix| name.starts_with(prefix))
+        || (name.ends_with(".tmp") && name.match_indices('.').any(|(end, _)| known(&name[..end])))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -194,6 +197,27 @@ mod tests {
         assert!(prompt.contains(&dest.display().to_string()));
         prepare(root).unwrap();
         assert!(take_notice(root).is_none());
+    }
+
+    #[test]
+    fn account_preferences_and_temporary_files_stay_in_the_backup() {
+        let dir = Temp(std::env::temp_dir().join(crate::login_store::new_id()));
+        let root = &dir.0;
+        std::fs::create_dir_all(root).unwrap();
+        let prefs = br##"{"theme":"dark","emailKeywords":[{"id":"private"}],"birthdayCalendarColor":"#ffeedd","sharedCalendarColors":{"a":"red"},"notificationMutes":{"mailboxes":{"1/in":true}}}"##;
+        std::fs::write(root.join("prefs.json"), prefs).unwrap();
+        std::fs::write(root.join("chat-local.json.7.tmp"), b"opaque").unwrap();
+        std::fs::write(root.join("oauth-clients.json.tmp"), b"pending").unwrap();
+        std::fs::write(root.join("window.json.tmp"), b"device state").unwrap();
+        prepare(root).unwrap();
+        let receipt: Receipt = load(&root.join(RECEIPT)).unwrap().unwrap();
+        let backup = root.join(receipt.backup.unwrap());
+        assert_eq!(std::fs::read(backup.join("prefs.json")).unwrap(), prefs);
+        assert_eq!(std::fs::read(backup.join("chat-local.json.7.tmp")).unwrap(), b"opaque");
+        assert_eq!(std::fs::read(backup.join("oauth-clients.json.tmp")).unwrap(), b"pending");
+        assert!(root.join("window.json.tmp").is_file());
+        let device: serde_json::Value = load(&prefs_path(root)).unwrap().unwrap();
+        assert_eq!(device, serde_json::json!({"theme":"dark"}));
     }
 
     #[test]

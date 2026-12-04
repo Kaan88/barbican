@@ -478,6 +478,12 @@ impl Client {
         self.login = Some(id);
     }
 
+    #[cfg(test)]
+    pub fn match_test_login(&mut self, other: &Self) {
+        self.login.clone_from(&other.login);
+        self.local_id.clone_from(&other.local_id);
+    }
+
     pub fn login_key(&self) -> &str {
         self.login.as_ref().map_or(self.local_id.as_str(), |id| id.key.as_str())
     }

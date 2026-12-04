@@ -1621,9 +1621,10 @@ impl Shell {
     /// Makes the composer's greeting or sign-off suggestion again for the body as it is now.
     pub(super) fn ghost_refresh(&mut self) {
         let src = self.comp.rcpt.clone();
+        let login = self.rec_account();
         let Some(k) = self.composer.as_mut() else { return };
         let contacts = src.as_deref().map_or(&[][..], |s| &s.contacts[..]);
-        k.ghost_refresh(settings::bool_pref(crate::smart_compose::PREF, true), contacts, &crate::smart_compose::style());
+        k.ghost_refresh(settings::bool_pref(crate::smart_compose::PREF, true), contacts, &crate::smart_compose::style(&login));
     }
 
     // ---------------- send, save, discard ----------------
@@ -1692,7 +1693,7 @@ impl Shell {
             }
             return cx.request_redraw_all();
         }
-        let recovery_account = self.compose_login().0;
+        let recovery_account = self.rec_account();
         let Some(k) = self.composer.as_mut() else { return };
         k.sync_body();
         k.sugg = None;
@@ -1748,7 +1749,7 @@ impl Shell {
                 // counted once it has really gone (`learn_style`)
                 let style = settings::bool_pref(crate::smart_compose::PREF, true).then(|| crate::smart_compose::observe_sent(&k.own_text(), &k.sender_name(), &compose::signature_text(k.from_index))).flatten();
                 let snap = Sent {
-                    style_login: crate::unified::active_user(),
+                    style_login: recovery_account.clone(),
                     submission: String::new(),
                     retry_key: 0,
                     until: Instant::now(),

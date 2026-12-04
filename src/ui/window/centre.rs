@@ -6,7 +6,7 @@
 //!
 //! The list is `notices::Center` (kept on this computer): new mail, reminders and
 //! the server's warnings and errors put entries there (`app::record_new_mail`,
-//! `deliver_reminders`, `notices::record`). The bell's dot is "any entry unread".
+//! `deliver_reminders`, `notices::record_kind`). The bell's dot is "any entry unread".
 
 use super::*;
 use crate::notify;
@@ -118,7 +118,11 @@ impl Shell {
     /// The bell's dot: an entry is unread.
     pub(super) fn bell_unread(&self) -> usize {
         let owner = self.centre_owner();
-        notices::center(|c| c.visible_to(owner.as_deref()).filter(|e| !e.read).count(), false)
+        notices::center(self.centre_login(), |c| c.visible_to(owner.as_deref()).filter(|e| !e.read).count())
+    }
+
+    fn centre_login(&self) -> &str {
+        match &self.session { Session::Live { client, .. } => client.login_key(), _ => "" }
     }
 
     fn centre_owner(&self) -> Option<String> {
@@ -127,21 +131,21 @@ impl Shell {
 
     fn centre_mark_all(&mut self) {
         let owner = self.centre_owner();
-        let ids = notices::center(|c| c.visible_to(owner.as_deref()).filter(|e| !e.read).map(|e| e.id.clone()).collect::<Vec<_>>(), false);
+        let ids = notices::center(self.centre_login(), |c| c.visible_to(owner.as_deref()).filter(|e| !e.read).map(|e| e.id.clone()).collect::<Vec<_>>());
         self.centre_interact(&ids, notices::Interaction::MarkAll);
     }
 
     fn centre_interact(&mut self, ids: &[String], action: notices::Interaction) {
         let save = !matches!(self.session, Session::Demo { .. });
-        if let Err(e) = notices::interact(ids, action, save) { self.status = format!("Could not save notifications: {e}"); }
+        if let Err(e) = notices::interact(self.centre_login(), ids, action, save) { self.status = format!("Could not save notifications: {e}"); }
     }
 
     /// An entry for the centre from the shell (the demo keeps them in memory only).
-    pub(super) fn note_centre(&mut self, kind: Kind, level: Level, title: &str, body: &str, target: &str) {
+    pub(super) fn note_centre(&mut self, login: &str, kind: Kind, level: Level, title: &str, body: &str, target: &str) {
         if matches!(self.session, Session::Demo { .. }) {
-            notices::center(|c| c.add_kind(kind, level, title, body, target, chrono::Utc::now().timestamp_millis()), false);
+            notices::center(self.centre_login(), |c| c.add_kind(kind, level, title, body, target, chrono::Utc::now().timestamp_millis()));
         } else {
-            notices::record_kind(kind, level, title, body, target);
+            notices::record_kind(login, kind, level, title, body, target);
         }
     }
 
@@ -150,7 +154,7 @@ impl Shell {
         let now = chrono::Utc::now().timestamp_millis();
         let min = 60_000i64;
         let day = 24 * 60 * min;
-        notices::center(|c| {
+        notices::center(self.centre_login(), |c| {
             if !c.entries.is_empty() { return; }
             // oldest first: `add` puts each in front
             let rows: [(Kind, Level, &str, &str, &str, i64, bool); 7] = [
@@ -166,7 +170,7 @@ impl Shell {
                 let id = c.add_kind(kind, level, title, body, target, time);
                 if read { c.mark_read(&id); }
             }
-        }, false);
+        });
     }
 
     /// The bell: opens the centre, or closes it.
@@ -189,14 +193,14 @@ impl Shell {
 
     /// What a click on an entry opens.
     fn centre_open(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let Some(e) = notices::center(|c| c.entries.iter().find(|e| e.id == id).cloned(), false) else { return };
+        let Some(e) = notices::center(self.centre_login(), |c| c.entries.iter().find(|e| e.id == id).cloned()) else { return };
         self.centre_interact(&[id.to_string()], notices::Interaction::Read);
         if let Some(r) = notify::parse_mail_context(&e.target) {
             self.ov.centre = None;
             self.go_view(cx, RailItem::Mail);
             self.open_from_toast(cx, r);
         } else if notices::is_calendar_target(&e.target) {
-            if let Some(login) = notices::notice_login(&e.id).filter(|u| u != &crate::unified::active_user()) {
+            if let Some(login) = notices::notice_login(&e.id).filter(|u| u != self.centre_login()) {
                 self.status = format!("Switch to {login} to open its calendar.");
                 return;
             }
@@ -221,7 +225,7 @@ impl Shell {
             CAct::MarkAll => self.centre_mark_all(),
             CAct::Clear => {
                 let owner = self.centre_owner();
-                let ids = notices::center(|c| c.visible_to(owner.as_deref()).map(|e| e.id.clone()).collect::<Vec<_>>(), false);
+                let ids = notices::center(self.centre_login(), |c| c.visible_to(owner.as_deref()).map(|e| e.id.clone()).collect::<Vec<_>>());
                 self.centre_interact(&ids, notices::Interaction::Clear);
             }
         }
@@ -343,7 +347,7 @@ impl Shell {
         let m = self.m;
         let dnd = settings::bool_pref("doNotDisturb", false);
         let owner = self.centre_owner();
-        let entries: Vec<_> = notices::center(|c| c.visible_to(owner.as_deref()).cloned().collect(), false);
+        let entries: Vec<_> = notices::center(self.centre_login(), |c| c.visible_to(owner.as_deref()).cloned().collect());
         let unread = entries.iter().filter(|e| !e.read).count();
         let now = chrono::Local::now();
         let ptr = self.pointer;

@@ -98,7 +98,36 @@ pub fn hex_color(s: &str) -> Option<Color> {
 pub fn event_color(e: &Value) -> Option<Color> { e["color"].as_str().and_then(hex_color) }
 
 /// Bulwark sharedCalendarColorKey: `${localAccount}|${account}|${id}`.
-pub fn shared_color_key(user: &str, account: &str, id: &str) -> String { format!("{user}|{account}|{id}") }
+pub const SHARED_COLORS: &str = "sharedCalendarColors";
+
+pub fn shared_color_key(login: &str, account: &str, id: &str) -> String { format!("{login}|{account}|{id}") }
+
+pub fn login_colors(value: Option<&Value>, login: &str) -> Value {
+    let prefix = format!("{login}|");
+    Value::Object(value.and_then(Value::as_object).into_iter().flatten().filter_map(|(key, color)| {
+        Some((key.strip_prefix(&prefix)?.to_owned(), color.clone()))
+    }).collect())
+}
+
+pub fn checked_colors(value: &Value) -> Option<Value> {
+    if value.is_null() { return Some(json!({})); }
+    let map = value.as_object()?;
+    let valid: serde_json::Map<_, _> = map.iter().filter(|(key, color)| {
+        key.split_once('|').is_some_and(|(account, id)| !account.is_empty() && !id.is_empty() && !id.contains('|'))
+            && color.as_str().and_then(hex_color).is_some()
+    }).map(|(key, color)| (key.clone(), color.clone())).collect();
+    (map.is_empty() || !valid.is_empty()).then_some(Value::Object(valid))
+}
+
+pub fn with_login_colors(value: Option<&Value>, login: &str, replacement: &Value) -> Value {
+    let mut all = value.and_then(Value::as_object).cloned().unwrap_or_default();
+    let prefix = format!("{login}|");
+    all.retain(|key, _| !key.starts_with(&prefix));
+    if let Some(colors) = replacement.as_object() {
+        all.extend(colors.iter().map(|(key, color)| (format!("{prefix}{key}"), color.clone())));
+    }
+    Value::Object(all)
+}
 
 /// The colour a calendar is drawn in: the per-viewer colour of a shared one, else its own
 /// (snapped to the meaning tints), else one of the palette by position.
@@ -351,7 +380,7 @@ pub fn fetch_all(c: &Client) -> Result<Loaded, String> {
     let mut complete = true;
     let mut cals = vec![];
     let mut events = vec![];
-    let colors = crate::settings::snapshot().get("sharedCalendarColors").cloned().unwrap_or(json!({}));
+    let colors = crate::settings::snapshot().get(SHARED_COLORS).cloned().unwrap_or(json!({}));
     for (acc, name, is_primary) in calendar_accounts(c) {
         let r = c.request(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": CAL_PROPS}, "c"]]))?;
         if r.first().is_none_or(|x| x[0] == "error") {
@@ -400,7 +429,7 @@ pub const CAL_PROPS: [&str; 11] = ["id", "name", "color", "isDefault", "isVisibl
 
 /// A calendar of `acc` as the view holds it: namespaced id, its account, and for a shared one
 /// (`owner` is the account's name) the per-viewer colour.
-fn prepare_calendar(mut cal: Value, username: &str, primary: &str, acc: &str, owner: Option<&str>, colors: &Value) -> Value {
+fn prepare_calendar(mut cal: Value, login: &str, primary: &str, acc: &str, owner: Option<&str>, colors: &Value) -> Value {
     let raw = cal["id"].as_str().unwrap_or("").to_string();
     cal["_rid"] = json!(raw);
     cal["_acc"] = json!(acc);
@@ -408,7 +437,7 @@ fn prepare_calendar(mut cal: Value, username: &str, primary: &str, acc: &str, ow
     if let Some(name) = owner {
         cal["_shared"] = json!(true);
         cal["_owner"] = json!(name);
-        if let Some(col) = colors[shared_color_key(username, acc, &raw)].as_str() { cal["_color"] = json!(col); }
+        if let Some(col) = colors[shared_color_key(login, acc, &raw)].as_str() { cal["_color"] = json!(col); }
     }
     cal
 }
@@ -416,13 +445,13 @@ fn prepare_calendar(mut cal: Value, username: &str, primary: &str, acc: &str, ow
 /// Apply Calendar and CalendarEvent deltas of each account to calendars and events as the view
 /// holds them. Calendars keep their account order (`accounts`, as [`calendar_accounts`]) and are
 /// sorted in it as the full load sorts them.
-pub fn apply_deltas(cals: &mut Vec<Value>, events: &mut Vec<Value>, accounts: &[(String, String, bool)], primary: &str, username: &str,
+pub fn apply_deltas(cals: &mut Vec<Value>, events: &mut Vec<Value>, accounts: &[(String, String, bool)], primary: &str, login: &str,
                     colors: &Value, ds: &[crate::livesync::Applied]) {
     let ident = |x: &Value| (x["_acc"].as_str().unwrap_or("").to_string(), x["_rid"].as_str().unwrap_or("").to_string());
     for (ty, acc, _, d) in ds {
         if ty == "Calendar" {
             let owner = accounts.iter().find(|a| a.0 == *acc && !a.2).map(|a| a.1.clone());
-            crate::livesync::apply(cals, acc, d, ident, |v| prepare_calendar(v, username, primary, acc, owner.as_deref(), colors));
+            crate::livesync::apply(cals, acc, d, ident, |v| prepare_calendar(v, login, primary, acc, owner.as_deref(), colors));
             cals.sort_by_key(|x| (accounts.iter().position(|a| x["_acc"] == a.0.as_str()).unwrap_or(usize::MAX),
                 x["sortOrder"].as_i64().unwrap_or(0), x["name"].as_str().unwrap_or("").to_lowercase()));
         } else {
@@ -625,7 +654,7 @@ mod tests {
     fn live_deltas_update_calendars_and_events_of_their_account_only() {
         use crate::livesync::Delta;
         let accounts = vec![("A".to_string(), "Me".to_string(), true), ("B".to_string(), "Bob".to_string(), false)];
-        let colors = json!({});
+        let colors = json!({"ann|B|c3":"#112233","another-login|B|c3":"#556677"});
         let mut cals = vec![prepare_calendar(json!({"id": "c1", "name": "Work", "sortOrder": 2}), "ann", "A", "A", None, &colors),
             prepare_calendar(json!({"id": "c1", "name": "Bob's", "sortOrder": 0}), "ann", "A", "B", Some("Bob"), &colors)];
         let mut events = vec![];
@@ -641,6 +670,7 @@ mod tests {
         let names: Vec<&str> = cals.iter().map(|c| c["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["Home", "Work", "Bob's", "Team"]);
         assert_eq!(cals[3]["_owner"], "Bob");
+        assert_eq!(cals[3]["_color"], "#112233");
         assert_eq!(cals[3]["id"], json!(ns("A", "B", "c3")));
         let titles: Vec<&str> = events.iter().map(|e| e["title"].as_str().unwrap()).collect();
         assert_eq!(titles, ["Ae1", "renamed", "new"], "B's e1 went, A's e1 has the same id and stays");
@@ -925,7 +955,7 @@ pub fn create_in(c: &Client, cal: &str, mut obj: Value) -> Result<(), String> {
 pub fn set_color(c: &Client, cal: &Value, color: &str) -> Result<(), String> {
     if cal["_shared"] == true {
         let key = shared_color_key(c.login_key(), cal["_acc"].as_str().unwrap_or(""), cal["_rid"].as_str().unwrap_or(""));
-        crate::settings::update_pref("sharedCalendarColors", |v| {
+        crate::settings::update_pref(SHARED_COLORS, |v| {
             let mut map = v.cloned().filter(|m| m.is_object()).unwrap_or(json!({}));
             map[key] = json!(color);
             map

@@ -129,8 +129,6 @@ pub fn begin_session_for(st: &Shared, mut c: jmap::Client, server: &str, user: &
     livesync::start_session(c.clone());
     crate::cal_extra::forget_people();
     trustbook::begin(&c);
-    settings_sync::begin(c.clone());
-    unified::set_active(&login.key, c.clone());
     let p = crate::config_path();
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     let _ = std::fs::write(&p, format!("{}\n{}\n{}\n", login.server, login.user, login.key));
@@ -284,13 +282,18 @@ pub fn stop_session_services() {
 }
 
 /// Forget a secondary or disconnected login using local data alone.
-pub fn remove_saved_login(id: &oauth::LoginId, active: Option<&oauth::LoginId>) -> Result<(), String> {
+pub fn remove_saved_login(id: &oauth::LoginId) -> Result<bool, String> {
+    let pending = settings_sync::flush_before_removal(&id.key, std::time::Duration::from_secs(5))
+        .map_err(|_| "Could not keep pending settings changes. Try Remove again.")?;
     let result = oauth::forget_login(id);
-    let Some(remaining) = remaining_logins(&result, active) else {
-        return Err(removal_issue(&result).unwrap().into());
-    };
+    if let Some(issue) = removal_issue(&result) { return Err(issue.into()); }
     if let Some(c) = unified::forget_login(id) { crate::writeq::global().forget(&crate::writeq::key(&c)); }
-    oauth::cleanup_login(id, &remaining).then_some(()).ok_or_else(|| removal_issue(&oauth::LoginRemoval::Retry).unwrap().into())
+    oauth::cleanup_login(id).then_some(pending).ok_or_else(|| removal_issue(&oauth::LoginRemoval::Retry).unwrap().into())
+}
+
+pub fn with_pending_settings_notice(message: &str, pending: bool) -> String {
+    if pending { format!("{message} Some settings changes could not be sent and were kept on this computer for this login.") }
+    else { message.into() }
 }
 
 fn removal_issue(result: &oauth::LoginRemoval) -> Option<&'static str> {
@@ -302,31 +305,31 @@ fn removal_issue(result: &oauth::LoginRemoval) -> Option<&'static str> {
     }
 }
 
-fn remaining_logins(result: &oauth::LoginRemoval, active: Option<&oauth::LoginId>) -> Option<Vec<oauth::LoginId>> {
-    let oauth::LoginRemoval::Complete(remaining) = result else { return None; };
-    let mut all = remaining.clone();
-    all.extend(active.cloned());
-    all.extend(unified::connected().into_iter().filter_map(|(_, c)| c.login.clone()));
-    Some(all)
-}
-
 /// Sign out of the session in use (`account`: the name shown for it). Wipes what the account left
 /// on this computer, forgets its saved sign-in (unless the account security page keeps it) and
 /// revokes its tokens. `None`: the sign-out does not apply (the security page ended another
 /// account's session meanwhile).
-pub fn sign_out(st: &Shared, srv: &server_settings::Shared, _account: &str) -> Option<String> {
+pub fn sign_out(st: &Shared, srv: &server_settings::Shared, expected: Option<&oauth::LoginId>) -> Option<String> {
     let _attempt = ATTEMPT_GATE.lock().unwrap();
     // the check and the take under one lock: a switch that finishes on its worker thread
     // cannot put another account in between
     let keep = KEEP_SAVED_SIGN_IN.load(Ordering::SeqCst);
-    let (client, removal) = {
+    let (client, removal, pending_settings) = {
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
         let mut only = SIGN_OUT_ONLY.lock().unwrap_or_else(|e| e.into_inner());
+        if expected.is_some_and(|expected| g.as_ref().and_then(|client| client.login.as_ref()) != Some(expected)) {
+            return None;
+        }
         if !security::sign_out_applies(g.as_ref().map(|c| c.state_key()).as_deref(), only.as_deref()) { return None; }
-        let removal = if keep { None } else {
-            let result = oauth::forget_login(g.as_ref()?.login.as_ref()?);
+        let (removal, pending_settings) = if keep { (None, false) } else {
+            let id = g.as_ref()?.login.as_ref()?;
+            let pending = match settings_sync::flush_before_removal(&id.key, std::time::Duration::from_secs(5)) {
+                Ok(pending) => pending,
+                Err(_) => return Some("Could not keep pending settings changes. Try signing out again.".into()),
+            };
+            let result = oauth::forget_login(id);
             if let Some(issue) = removal_issue(&result) { return Some(issue.into()); }
-            Some(result)
+            (Some(result), pending)
         };
         let client = g.take()?;
         *only = None;
@@ -334,7 +337,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, _account: &str) -> O
         ATTEMPT_GEN.fetch_add(1, Ordering::SeqCst);
         SESSION_GEN.fetch_add(1, Ordering::SeqCst);
         admin::bind_session(None);
-        (client, removal)
+        (client, removal, pending_settings)
     };
     server_settings::reset(srv);
     // nothing of this account's out-of-office page stays to be shown or written elsewhere
@@ -343,7 +346,6 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, _account: &str) -> O
     crate::writeq::global().forget(&crate::writeq::key(&client));
     let id = client.login.clone()?;
     unified::forget_login(&id);
-    let remaining = removal.as_ref().and_then(|out| remaining_logins(out, None));
     unified::clear();
     // the reminder runners would write their state again after the wipe
     reminders::stop();
@@ -364,14 +366,12 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, _account: &str) -> O
     trustbook::clear();
     livesync::forget_all();
     let mut cleanup_failed = false;
-    if let Some(remaining) = remaining.as_ref() {
-        cleanup_failed = !oauth::cleanup_login(&id, remaining);
-    }
+    if removal.is_some() { cleanup_failed = !oauth::cleanup_login(&id); }
     // the list's own state goes too: a page still loading must not append rows of this account
     mail::forget_list();
     // a credential that stayed in the keychain is not "signed out"
     let issue = if cleanup_failed { removal_issue(&oauth::LoginRemoval::Retry) } else { removal.as_ref().and_then(removal_issue) };
-    Some(issue.unwrap_or("Signed out.").into())
+    Some(with_pending_settings_notice(issue.unwrap_or("Signed out."), pending_settings))
 }
 
 /// The account security page ended the session of account `key` (its `state_key`; a password
@@ -380,10 +380,10 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, _account: &str) -> O
 /// line with `msg` after the sign-out's own (so a keychain warning stays visible); `None` when
 /// the sign-out did not apply (another account is in use now). The UI registers this with
 /// `security::set_sign_out_hook`, hopping to its own thread.
-pub fn session_ended(st: &Shared, srv: &server_settings::Shared, account: &str, key: String, msg: &str) -> Option<String> {
+pub fn session_ended(st: &Shared, srv: &server_settings::Shared, _account: &str, key: String, msg: &str) -> Option<String> {
     *SIGN_OUT_ONLY.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
     KEEP_SAVED_SIGN_IN.store(true, Ordering::SeqCst);
-    let out = sign_out(st, srv, account);
+    let out = sign_out(st, srv, None);
     KEEP_SAVED_SIGN_IN.store(false, Ordering::SeqCst);
     // still set: the sign-out did not apply
     SIGN_OUT_ONLY.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -502,7 +502,7 @@ pub fn new_mail_note(p: &NewMailPrefs, batch: &[notify::NewMail], login: &str, a
 pub fn record_new_mail(batch: &[notify::NewMail], account: &str) {
     for m in batch.iter().take(10) {
         let who = if m.sender.is_empty() { "New message" } else { m.sender.as_str() };
-        notices::record_kind(notices::Kind::Mail, notices::Level::Info, who, &m.subject, &notify::mail_context(&m.id, &m.mailbox, account));
+        notices::record_kind(account, notices::Kind::Mail, notices::Level::Info, who, &m.subject, &notify::mail_context(&m.id, &m.mailbox, account));
     }
 }
 
@@ -535,7 +535,7 @@ pub fn check_new_mail(c: Arc<jmap::Client>) {
             let id = m["id"].as_str().unwrap_or("").to_string();
             // a muted message is still marked as told about: unmuting later must not replay it
             let counted = folders::counted_mailboxes(&folders::mailbox_ids(m), inbox_only, inbox, &skip);
-            if seen.insert(id.clone()) && !first_run && !folders::silenced(&mutes, &c.account, &counted) {
+            if seen.insert(id.clone()) && !first_run && !folders::silenced(&mutes, &c.account_scope(), &counted) {
                 batch.push(notify::NewMail {
                     id,
                     mailbox: gsearch::hit_folder(m, std::slice::from_ref(inbox)),
@@ -549,7 +549,7 @@ pub fn check_new_mail(c: Arc<jmap::Client>) {
         batch.reverse();
         // signed out or switched meanwhile: nothing to tell
         if !is_current(gen) { return; }
-        record_new_mail(&batch, &unified::login_of(&c));
+        record_new_mail(&batch, c.login_key());
         if let Some(n) = new_mail_note(&how, &batch, &unified::login_of(&c), roles.contains_key("archive")) { notify::show(n); }
     });
 }
@@ -712,6 +712,18 @@ mod tests {
         assert_eq!(initials("--"), "?");
     }
 
+
+    #[test]
+    fn removing_the_visible_login_never_signs_out_a_newly_connected_login() {
+        let mut newer = jmap::Client::fake("https://mx.test/new", "account", &[], |_| Ok(vec![]));
+        let installed = newer.login_descriptor(&newer.base, "mail").new();
+        newer.bind_login(installed.clone(), false);
+        let mut visible = installed.clone().new();
+        visible.server = "https://mx.test/old".into();
+        let shared = Arc::new(Mutex::new(Some(Arc::new(newer))));
+        assert_eq!(sign_out(&shared, &Default::default(), Some(&visible)), None);
+        assert_eq!(shared.lock().unwrap().as_ref().unwrap().login.as_ref(), Some(&installed));
+    }
 
     #[test]
     fn an_ended_session_of_another_account_does_not_sign_out() {

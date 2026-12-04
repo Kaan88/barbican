@@ -1042,6 +1042,25 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_uses_the_committed_inventory_after_removal_and_after_any_new_sign_in() {
+        let backend = Fake::default();
+        let dir = Temp::new();
+        let store = Store::new(&backend, "fixture", &dir.0);
+        let old = store.save(&account("one", "https://mx.test", "password"), &json!({"pass":"fixture"})).unwrap();
+        assert!(store.remove(&old).unwrap().is_empty());
+        let new = store.save(&account("two", "https://mx.test", "password"), &json!({"pass":"fixture"})).unwrap();
+        store.finish_delete(&old.key, |_, inventory| {
+            assert_eq!(inventory, std::slice::from_ref(&new));
+            true
+        }).unwrap();
+        store.remove(&new).unwrap();
+        store.finish_delete(&new.key, |_, inventory| {
+            assert!(inventory.is_empty());
+            true
+        }).unwrap();
+    }
+
+    #[test]
     fn last_removal_is_pending_until_both_the_profile_file_and_key_are_wiped() {
         let backend = Fake::default();
         let dir = Temp::new();

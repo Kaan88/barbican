@@ -25,7 +25,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-const PROFILE_FILES: &[&str] = &["search-history.json", "files.json", crate::reminders::STATE_FILE, "memory.txt", "avatars", crate::notices::FILE];
+const PROFILE_FILES: &[&str] = &["search-history.json", "files.json", crate::reminders::STATE_FILE, "memory.txt", "avatars"];
 
 /// The folders one profile writes account data to.
 #[derive(Clone, Debug)]
@@ -174,10 +174,8 @@ pub fn wipe_with(r: &Roots, who: &Who, remove: &dyn Fn(&Path) -> io::Result<()>,
 
 /// The caller holds the checked inventory lock and leaves the journal pending until we finish.
 pub fn wipe_last_locked() -> bool {
-    if !crate::unified::active_user().is_empty() { return false; }
     if !crate::settings_sync::finish_sign_out() { return false; }
     crate::settings::forget_trusted_senders();
-    crate::notices::forget();
     let who = Who { user: String::new(), owner: None, avatar_scope: None, last: true,
         webview_live: crate::platform::other_of_profile_running() };
     let files = wipe_with(&Roots::current(), &who, &remove_any, 5, Duration::from_millis(300));
@@ -189,7 +187,8 @@ pub fn wipe_last_locked() -> bool {
 pub fn wipe_login(id: &crate::oauth::LoginId) -> bool {
     let roots = Roots::current();
     if id.key.is_empty() { return true; }
-    let mut done = crate::notices::forget_account(&[&id.key]).is_ok();
+    if crate::notices::forget_account(&id.key).is_err() { return false; }
+    let mut done = true;
     done &= remove_any(&roots.config.join(crate::chat_file(&id.key))).is_ok();
     done &= forget_owner(&roots.config.join(crate::reminders::STATE_FILE), &id.key).is_ok();
     done &= crate::assistant::memory::Store::profile().forget_account(&id.key).is_ok();

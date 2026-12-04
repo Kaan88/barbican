@@ -422,7 +422,7 @@ pub fn toggle_pin(fid: &str) {
 
 /// Mute or unmute new-mail notifications of folder `fid`: the toast.
 pub fn toggle_mute(fid: &str) -> &'static str {
-    let account = mail::account_id();
+    let account = mail::folder_scope();
     let mut muted = false;
     crate::settings::update_pref(crate::folders::KEY_MUTES, |v| {
         let mut m = crate::folders::Mutes::decode(v);

@@ -67,6 +67,26 @@ fn account_settings_offer_actions_for_every_switcher_entry() {
     assert!(rows.iter().any(|r| r.key == "accounts.repair.4" && r.text == "Sign in again"));
 }
 
+fn removed_draft_rows() -> Vec<crate::ui_types::SettingRow> {
+    use crate::ui_types::SettingRow;
+    let Ok((drafts, targets)) = crate::recovery::removed() else { return vec![]; };
+    if drafts.is_empty() { return vec![]; }
+    let mut rows = vec![SettingRow { kind: "section".into(), label: "Recover drafts".into(), ..Default::default() }];
+    for draft in drafts {
+        rows.push(SettingRow { kind: "value".into(),
+            label: if draft.subject.is_empty() { "(No subject)".into() } else { draft.subject },
+            text: "From a removed account".into(),
+            ..Default::default() });
+        for target in &targets {
+            let method = if target.kind == "oauth" { "Single sign-on" } else { "Password" };
+            rows.push(SettingRow { kind: "button".into(), key: format!("recovery.restore:{}:{}", draft.id, target.key),
+                label: target.user.clone(), desc: format!("{} · {method}", target.server), text: "Restore here".into(),
+                ..Default::default() });
+        }
+    }
+    rows
+}
+
 impl Shell {
     pub(super) fn manage_accounts(&mut self, cx: &mut Cx<'_, Msg>) {
         self.open_settings(cx);
@@ -81,6 +101,7 @@ impl Shell {
     pub(super) fn refresh_account_rows(&mut self) {
         if let Some(page) = self.settings_page.as_mut() {
             page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
+            page.managed_accounts.extend(removed_draft_rows());
             page.reset_form();
             page.load();
         }
@@ -133,6 +154,7 @@ impl Shell {
             page.open_id("account");
         }
         page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
+        page.managed_accounts.extend(removed_draft_rows());
         page.load();
         if let Session::Live { client, .. } = &self.session {
             // the pages are this account's: another one's out-of-office data and identities go
@@ -428,10 +450,25 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
+                if self.draft_open_blocked(cx) { return; }
+                self.status = match crate::recovery::restore_removed(draft, login) {
+                    Ok(true) => {
+                        self.recovery_offer(cx);
+                        "Draft is available in the selected account's Recover drafts.".into()
+                    }
+                    Ok(false) => "This draft or destination changed. Reopen Manage accounts.".into(),
+                    Err(error) => format!("Could not restore the draft: {error}"),
+                };
+                self.refresh_account_rows();
+                cx.request_redraw_all();
+            }
             "accounts.add" if matches!(self.session, Session::SignIn(_)) => self.close_offline_accounts(cx),
             "accounts.add" => self.add_account(cx),
             k if k.starts_with("accounts.remove.") => {
-                if let Ok(i) = k["accounts.remove.".len()..].parse() { self.remove_account_row(cx, i); }
+                if let Some(account) = k["accounts.remove.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)).cloned() {
+                    self.request_remove_login(cx, &account.login);
+                }
             }
             k if k.starts_with("accounts.repair.") => {
                 if let Some(a) = k["accounts.repair.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)).cloned() {
@@ -631,28 +668,45 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn remove_account_row(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
-        let Some(account) = self.accounts.get(i).cloned() else { return; };
+    pub(super) fn request_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
+        if !self.prepare_account_change(cx) { return; }
+        match crate::recovery::unsent_count(&login.key) {
+            Ok(0) => self.remove_login_confirmed(cx, login),
+            Ok(count) => self.ask_open(super::folder_menu::Ask::RemoveLogin { login: login.clone(), count }),
+            Err(error) => {
+                self.status = format!("Could not check local drafts: {error}");
+                cx.request_redraw_all();
+            }
+        }
+    }
+
+    pub(super) fn remove_login_confirmed(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
+        let Some(i) = self.accounts.iter().position(|account| &account.login == login) else {
+            self.status = "This account changed; reopen Manage accounts.".into();
+            cx.request_redraw_all();
+            return;
+        };
+        let account = self.accounts[i].clone();
         if i == self.active {
             self.sign_out(cx);
             return;
         }
         if !self.prepare_account_change(cx) { return; }
-        let live = self.accounts.get(self.active).map(|a| a.login.clone());
         self.signing_out = true;
         self.other_reminders.remove(&account.login.key);
         std::thread::spawn(move || {
-            let result = app::remove_saved_login(&account.login, live.as_ref());
+            let result = app::remove_saved_login(&account.login);
             post::hop(move |sh, cx| {
                 sh.signing_out = false;
                 sh.status = match result {
-                    Ok(()) => {
+                    Ok(pending) => {
                         let active = sh.accounts.get(sh.active).map(|a| a.login.clone());
                         sh.accounts.retain(|a| a.login.key != account.login.key);
                         sh.active = active.and_then(|id| sh.accounts.iter().position(|a| a.login.key == id.key)).unwrap_or(usize::MAX);
                         sh.signin.manage_accounts = !sh.accounts.is_empty();
                         sh.refresh_account_rows();
-                        "Account removed from this device.".into()
+                        sh.recovery_offer(cx);
+                        app::with_pending_settings_notice("Account removed from this device.", pending)
                     }
                     Err(e) => e,
                 };

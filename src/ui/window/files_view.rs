@@ -98,13 +98,11 @@ impl Shell {
         let starts = self.files.preview_web_starts;
         let load_epoch = self.files.load_epoch.wrapping_add(1);
         files::reset();
-        let view = self.files.page.is_some();
         self.files = FilesUi::default();
         self.files.preview_web = web;
         self.files.preview_seq = seq;
         self.files.preview_web_starts = starts;
         self.files.load_epoch = load_epoch;
-        if view { self.files.page = Some(Page::new(false)); }
     }
 
     /// The rail's Files.
@@ -112,6 +110,7 @@ impl Shell {
         self.leave_settings();
         self.set_view(cx, RailItem::Files);
         self.search.clear();
+        files::bind_view(&self.rec_account());
         if self.files.page.is_none() { self.files.page = Some(Page::new(false)); }
         if let Some(p) = self.files.page.as_mut() { p.query.clear(); }
         self.files_load(!crate::livesync::push_supported(crate::livesync::View::Files));
@@ -140,6 +139,7 @@ impl Shell {
     pub(super) fn open_file_picker(&mut self, cx: &mut Cx<'_, Msg>) {
         if !matches!(self.session, Session::Live { .. } | Session::Demo { .. }) { return cx.request_redraw_all(); }
         self.status.clear();
+        files::bind_view(&self.rec_account());
         self.files.picker = Some(Page::new(true));
         self.files_load(false);
         if self.files.no_storage {
@@ -298,6 +298,7 @@ impl Shell {
     }
 
     fn files_act(&mut self, cx: &mut Cx<'_, Msg>, a: Act) {
+        let login = self.files.picker.as_ref().or(self.files.page.as_ref()).map(|page| page.login.clone()).unwrap_or_default();
         let name_of = |k: &str| files::node(k).and_then(|n| n["name"].as_str().map(String::from)).unwrap_or_default();
         match a {
             Act::None | Act::Unused => return,
@@ -308,7 +309,7 @@ impl Shell {
             Act::Say(s) => self.status = s,
             Act::Refresh => { self.status.clear(); self.files_load(true); }
             Act::Upload => self.files_upload(cx),
-            Act::Download(k) => self.files_download(cx, &k),
+            Act::Download(k) => self.files_download(cx, &login, &k),
             Act::Zip(keys) => self.files_zip(cx, &keys),
             Act::CancelZip => self.files_cancel_zip(),
             Act::NewFile(name) => self.files_new_text(cx, &name),
@@ -323,11 +324,11 @@ impl Shell {
                     // a type Windows runs is never opened from here: saved only
                     _ if crate::platform::risky_attachment(&name) => self.status = format!("{name} could run code: download it instead."),
                     _ if crate::automation::enabled() => {
-                        files::note_recent(&k);
+                        files::note_recent(&login, &k);
                         self.status = format!("Automation: external open requested for {name}.");
                     }
                     Session::Live { client, .. } => {
-                        files::note_recent(&k);
+                        files::note_recent(&login, &k);
                         self.status = format!("Opening {name}\u{2026}");
                         let c = client.clone();
                         std::thread::spawn(move || {
@@ -737,7 +738,7 @@ impl Shell {
 
     /// Download: saved where the user says, streamed into a part file beside it and moved into
     /// place once whole; marked as from the internet.
-    fn files_download(&mut self, cx: &mut Cx<'_, Msg>, k: &str) {
+    fn files_download(&mut self, cx: &mut Cx<'_, Msg>, login: &str, k: &str) {
         let Some(n) = files::node(k) else { return };
         let source_name = n["name"].as_str().unwrap_or("file");
         let name = download_name(source_name);
@@ -746,7 +747,7 @@ impl Shell {
         let Some(path) = crate::automation::save_file(&name, "File", &exts) else { self.status = "Download cancelled".into(); return };
         let blob = n["blobId"].as_str().unwrap_or("").to_string();
         let (acc, mime) = (files::acc_of(&n), files::mime(&n));
-        files::note_recent(k);
+        files::note_recent(login, k);
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();

@@ -17,6 +17,7 @@ struct TextLayout {
 }
 
 pub(super) struct FilePreview {
+    login: String,
     key: String,
     name: String,
     sub: String,
@@ -233,13 +234,16 @@ impl Shell {
             }).map(|row| row.id.clone()).collect()
         });
         if !order.iter().any(|id| id == key) { order.push(key.into()); }
+        let login = self.files.preview.as_ref().map(|preview| preview.login.clone())
+            .or_else(|| self.files.page.as_ref().map(|page| page.login.clone()))
+            .unwrap_or_else(|| self.rec_account());
         self.files_close_preview(cx);
-        files::note_recent(key);
+        files::note_recent(&login, key);
         self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
         let seq = self.files.preview_seq;
         let sub = model::preview_sub(&name, &mime, size);
         self.files.preview = Some(FilePreview {
-            key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false,
+            login, key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false,
             web_error: None, still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(),
             fallback_text: None, text_draw_us: 0, shot: None,
             scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false, hits: vec![], pressed: None,
@@ -639,6 +643,7 @@ impl Shell {
         self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
         let seq = self.files.preview_seq;
         self.files.preview = Some(FilePreview {
+            login: self.rec_account(),
             key: "automation-fixture".into(), name: label, sub: crate::human_size(meta.len()),
             order: vec!["automation-fixture".into()], seq, shown: None, slot: Rect::default(),
             use_web: false, start_web: false, navigation_posted: false, web_error: None,
@@ -715,7 +720,8 @@ impl Shell {
             Control::Download => {
                 if self.files.page.as_ref().is_some_and(|p| p.busy.is_some()) { return; }
                 let key = preview.key.clone();
-                self.files_download(cx, &key);
+                let login = preview.login.clone();
+                self.files_download(cx, &login, &key);
             }
             Control::Details => preview.details = !preview.details,
             Control::ZoomIn if preview.image() => preview.zoom = (preview.zoom * 1.25).min(8.0),

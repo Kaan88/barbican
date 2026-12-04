@@ -38,7 +38,7 @@ pub(super) struct Slot {
 
 /// What of the dock is under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DockHit { Chip(u64), Close(u64), Restore, Discard }
+pub(super) enum DockHit { Chip(u64), Close(u64), Restore, Discard, Removed }
 
 #[derive(Default)]
 pub(super) struct Dock {
@@ -61,6 +61,7 @@ pub(super) struct Dock {
     rec_slots: HashSet<u64>,
     /// Drafts the last run left unsaved, offered (Restore or Discard) at the dock.
     pub recovered: Vec<crate::recovery::Entry>,
+    removed_recovery: bool,
 }
 
 impl Dock {
@@ -77,7 +78,7 @@ impl Shell {
     /// The dock shows: drafts are parked (or recovered drafts are offered) and the mail view is
     /// on screen.
     pub(super) fn dock_shown(&self) -> bool {
-        (!self.dock.slots.is_empty() || !self.dock.recovered.is_empty())
+        (!self.dock.slots.is_empty() || !self.dock.recovered.is_empty() || self.dock.removed_recovery)
             && self.view == RailItem::Mail && self.has_folders() && !self.signed_out()
     }
 
@@ -440,12 +441,12 @@ impl Shell {
     // ---------------- draft recovery ----------------
 
     /// The login the recovery store files drafts under.
-    fn rec_account(&self) -> String {
+    pub(super) fn rec_account(&self) -> String {
         match &self.session {
-            Session::Live { client, .. } => client.login_key().to_owned(),
-            Session::Demo { .. } => self.accounts.get(self.active).filter(|a| !a.login.key.is_empty())
-                .map_or_else(|| self.compose_login().0, |a| a.login.key.clone()),
-            _ => self.compose_login().0,
+            Session::Live { client, .. } => client.login.as_ref().map(|row| row.key.clone()).unwrap_or_default(),
+            Session::Demo { account } => self.accounts.get(self.active).filter(|a| crate::login_store::valid_id(&a.login.key))
+                .map_or_else(|| format!("00000000-0000-4000-8000-{account:012x}"), |a| a.login.key.clone()),
+            _ => String::new(),
         }
     }
 
@@ -524,6 +525,7 @@ impl Shell {
     pub(super) fn recovery_offer(&mut self, cx: &mut Cx<'_, Msg>) {
         let mut live: Vec<String> = self.dock.slots.iter().map(|s| s.comp.recovery.clone()).collect();
         if let Some(k) = self.composer.as_ref() { live.push(k.recovery.clone()); }
+        self.dock.removed_recovery = crate::recovery::removed().is_ok_and(|(drafts, _)| !drafts.is_empty());
         self.dock.recovered = match &self.session {
             Session::Demo { .. } => crate::recovery::left_for(&self.rec_account(), &live),
             Session::Live { client, .. } if client.login.as_ref().is_some_and(crate::oauth::can_restore_drafts) =>
@@ -675,6 +677,7 @@ impl Shell {
                         DockHit::Chip(id) => self.resume(cx, id),
                         DockHit::Close(id) => self.dock_close(cx, id),
                         DockHit::Restore => self.recovery_restore(cx),
+                        DockHit::Removed => self.manage_accounts(cx),
                         DockHit::Discard => self.ask_open(super::folder_menu::Ask::Recovered(
                             self.dock.recovered.iter().map(|e| e.id.clone()).collect())),
                     }
@@ -698,6 +701,7 @@ impl Shell {
                 (format!("dock:{id}"), what)
             }
             DockHit::Close(id) => (format!("dockx:{id}"), "Close (it stays in Drafts)".into()),
+            DockHit::Removed => ("dock-removed".into(), "Recover drafts from removed accounts".into()),
             DockHit::Restore => ("dock-restore".into(), "Put them back as drafts and save them".into()),
             DockHit::Discard => ("dock-discard".into(), "Drop them for good".into()),
         };
@@ -734,6 +738,16 @@ impl Shell {
                 p.fill(Rect::new(x + 4.0, cy - 10.0, 1.0, 20.0), pal.line);
                 x += 16.0;
             }
+        }
+        if self.dock.removed_recovery {
+            let label = "Recover drafts";
+            let kind = button::Kind::Secondary;
+            let r = Rect::new(x, cy - 14.0, button::width(p, label, kind), 28.0);
+            let look = button::Look { hovered: self.dock.hover == Some(DockHit::Removed),
+                pressed: self.dock.pressed == Some(DockHit::Removed), ..Default::default() };
+            button::draw(p, &pal, r, label, kind, look);
+            self.dock.hits.push((DockHit::Removed, r));
+            x = r.right() + 8.0;
         }
         let n = self.dock.slots.len();
         for (i, s) in self.dock.slots.iter().enumerate() {

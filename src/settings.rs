@@ -360,7 +360,9 @@ fn path() -> std::path::PathBuf {
 /// Keep the preferences shared by the whole app when its account storage is replaced.
 pub(crate) fn device_preference(key: &str) -> bool {
     if crate::folders::APPEARANCE_KEYS.contains(&key)
-        || matches!(key, "preferredIdentityIds" | "sharedCalendarColors" | "pinnedFolders"
+        || matches!(key, "preferredIdentityIds" | "sharedCalendarColors" | "pinnedFolders" | "emailKeywords"
+            | "birthdayCalendarColor" | "emailTemplates" | "signatures" | "forwardTo" | "forwardEnabled"
+            | "retentionConsent" | "calendarSubscriptions" | "calendarReminderHistory" | "phishingReportAddress"
             | "notificationMutes" | "trustedSenders" | "trustedSendersFrom" | "trustedSendersAddressBook"
             | "autoTrustSenders" | "subAddressTags" | "vacationCalendarBlocks" | "explicitSettings")
     {
@@ -1872,7 +1874,7 @@ pub fn update_pref(key: &str, f: impl FnOnce(Option<&Value>) -> Value) {
 
 /// Run `f` on the live settings under their lock (the program's one settings object), or on a
 /// fresh load when not started, so its saves never race the settings page's.
-pub fn with_live(f: impl FnOnce(&mut Settings)) {
+pub fn with_live<T>(f: impl FnOnce(&mut Settings) -> T) -> T {
     #[cfg(test)]
     LIVE_USES.with(|n| n.set(n.get() + 1));
     let live = LIVE.lock().ok().and_then(|l| l.clone());
@@ -1885,6 +1887,13 @@ pub fn with_live(f: impl FnOnce(&mut Settings)) {
 impl Settings {
     pub(crate) fn forget_account_scope(&mut self, scope: &str) -> bool {
         let mut changed = false;
+        if let Some(value) = self.prefs.get_mut(crate::folders::KEY_MUTES) {
+            let mut mutes = crate::folders::Mutes::decode(Some(value));
+            mutes.forget_scope(scope);
+            let next = mutes.encode();
+            changed |= *value != next;
+            *value = next;
+        }
         if let Some(map) = self.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(Value::as_object_mut) {
             changed |= map.remove(scope).is_some();
         }

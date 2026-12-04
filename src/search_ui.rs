@@ -31,8 +31,8 @@ pub struct SuggestRow {
 
 /// The dropdown for the search text: recent searches, then people matching it among
 /// `candidates` (name, email).
-pub fn suggestions(text: &str, candidates: &[(String, String)]) -> Vec<Suggestion> {
-    let recent = search_history::load();
+pub fn suggestions(login: &str, text: &str, candidates: &[(String, String)]) -> Vec<Suggestion> {
+    let recent = search_history::load(login);
     let people = if text.trim().is_empty() { vec![] } else { search_history::people_matching(text, candidates) };
     search_history::build(text, &recent, &people)
 }
@@ -68,8 +68,8 @@ pub fn moved_active(active: i32, d: i32, n: i32) -> i32 {
 }
 
 /// A search ran: remember it.
-pub fn searched(text: &str) {
-    if !text.trim().is_empty() { search_history::add(text); }
+pub fn searched(login: &str, text: &str) {
+    if !text.trim().is_empty() { search_history::add(login, text); }
 }
 
 // ---------------- chips ----------------

@@ -654,17 +654,6 @@ pub fn login_data_dir(login: &str) -> Option<std::path::PathBuf> {
     login_store::valid_id(login).then(|| account_data_dir().join("local").join(login))
 }
 
-pub fn active_login_data_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = login_data_dir(&unified::active_user()) { return Some(dir); }
-    #[cfg(test)]
-    {
-        thread_local! { static FIXTURE_LOGIN: String = login_store::new_id(); }
-        FIXTURE_LOGIN.with(|login| login_data_dir(login))
-    }
-    #[cfg(not(test))]
-    ui::demo::enabled().then(|| account_data_dir().join("demo-local"))
-}
-
 pub fn config_dir() -> std::path::PathBuf {
     platform::config_dir()
 }

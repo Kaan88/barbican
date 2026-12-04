@@ -187,9 +187,17 @@ pub fn validate(raw: &Map<String, Value>) -> Map<String, Value> {
     out
 }
 
+fn color_login(owner: &str) -> &str {
+    owner.strip_prefix("account:").and_then(|scope| scope.split_once('\n')).map_or(owner, |(login, _)| login)
+}
+
 /// The synced keys `prefs` holds, as they are (what a local change is measured against).
 fn view(prefs: &Map<String, Value>, owner: Option<&str>) -> Map<String, Value> {
     prefs.iter().filter(|(k, _)| is_synced(k)).filter_map(|(k, v)| {
+        if k == crate::calendar::SHARED_COLORS {
+            let colors = crate::calendar::login_colors(Some(v), color_login(owner?));
+            return (!colors.as_object()?.is_empty()).then(|| (k.clone(), colors));
+        }
         let value = if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
             crate::folders::appearance_map(Some(v), owner?)?
         } else if PER_ACCOUNT.contains(&k.as_str()) {
@@ -207,6 +215,10 @@ fn blob_for(prefs: &Map<String, Value>, acct: &str, owner: &str) -> Map<String, 
     let mut out = Map::new();
     for k in keys {
         if denied(k) { continue; }
+        if k == crate::calendar::SHARED_COLORS {
+            out.insert(k.clone(), crate::calendar::login_colors(prefs.get(k), color_login(owner)));
+            continue;
+        }
         if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
             let map = crate::folders::appearance_map(prefs.get(k), owner);
             out.insert(k.clone(), map.cloned().unwrap_or(Value::Null));
@@ -229,7 +241,14 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
     for (k, v) in incoming {
         if denied(k) || !is_synced(k) { continue; }
         if keep_cross && CROSS_ACCOUNT.contains(&k.as_str()) { continue; }
-        let (local, remote) = if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
+        let current_colors;
+        let remote_colors;
+        let (local, remote) = if k == crate::calendar::SHARED_COLORS {
+            current_colors = crate::calendar::login_colors(prefs.get(k), color_login(owner));
+            let Some(colors) = crate::calendar::checked_colors(v) else { continue; };
+            remote_colors = colors;
+            (Some(&current_colors), Some(&remote_colors))
+        } else if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
             (crate::folders::appearance_map(prefs.get(k), owner), Some(v).filter(|v| v.is_object()))
         } else if PER_ACCOUNT.contains(&k.as_str()) {
             let Some(entry) = v.get(acct) else { continue };
@@ -249,6 +268,13 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
             }
         }
         dirty.remove(k);
+        if k == crate::calendar::SHARED_COLORS {
+            if local != remote {
+                prefs.insert(k.clone(), crate::calendar::with_login_colors(prefs.get(k), color_login(owner), remote_value));
+                changed.push(k.clone());
+            }
+            continue;
+        }
         if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
             if crate::folders::appearance_map(prefs.get(k), owner) != Some(v).filter(|v| v.is_object()) {
                 prefs.insert(k.clone(), crate::folders::with_appearance_map(prefs.get(k), owner, v.clone()));
@@ -274,7 +300,7 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
 /// per-account maps keep the other logins' entries, which are never pushed elsewhere).
 fn reset_synced(prefs: &mut Map<String, Value>, keep_cross: bool) -> bool {
     let before = prefs.len();
-    prefs.retain(|k, _| !is_synced(k) || PER_ACCOUNT.contains(&k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str())
+    prefs.retain(|k, _| !is_synced(k) || k == crate::calendar::SHARED_COLORS || PER_ACCOUNT.contains(&k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str())
         || (keep_cross && CROSS_ACCOUNT.contains(&k.as_str())));
     prefs.len() != before
 }
@@ -452,7 +478,11 @@ impl DeviceState {
         for (key, value) in values.iter().filter(|(k, _)| self.dirty.contains_key(*k)) {
             if keep_cross && CROSS_ACCOUNT.contains(&key.as_str()) { continue; }
             let before = prefs.get(key).cloned();
-            if crate::folders::APPEARANCE_KEYS.contains(&key.as_str()) {
+            if key == crate::calendar::SHARED_COLORS {
+                if let Some(colors) = crate::calendar::checked_colors(value) {
+                    prefs.insert(key.clone(), crate::calendar::with_login_colors(before.as_ref(), color_login(owner), &colors));
+                }
+            } else if crate::folders::APPEARANCE_KEYS.contains(&key.as_str()) {
                 prefs.insert(key.clone(), crate::folders::with_appearance_map(before.as_ref(), owner, value.clone()));
             } else if PER_ACCOUNT.contains(&key.as_str()) {
                 let mut entries = before.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
@@ -963,14 +993,35 @@ pub fn flush() {
     if let Some(a) = pending_push() { counted(move || push_as(&a, false)); }
 }
 
-/// Sign-out or "add account": flush the waiting changes to the account being left, then nothing
-/// more goes to it. `last`: the last account signed out, whose synced settings then go back to
-/// defaults (Bulwark forgetSyncedSettings), after the flush.
+/// Flush settings for the account whose view is being left.
 pub fn leave() {
     if frozen() { return; }
     let pending = pending_push();
     end();
     if let Some(p) = pending { counted(move || push_as(&p, false)); }
+}
+
+/// Give settings from this login a chance to reach its server before erasing credentials.
+pub fn flush_before_removal(login: &str, max: std::time::Duration) -> std::io::Result<bool> {
+    if let Some(active) = pending_push().filter(|active| active.client.login_key() == login) {
+        counted(move || push_as(&active, false));
+        wait_flushes(max);
+    }
+    crate::settings::with_live(|settings| with_state(|state| {
+        if state.owner.as_deref().is_some_and(|owner| color_login(owner) == login) {
+            state.remember_pending(&settings.prefs);
+        }
+        keep_pending(&state_path(), login, state)
+    }))
+}
+
+fn keep_pending(path: &std::path::Path, login: &str, state: &DeviceState) -> std::io::Result<bool> {
+    let pending = state.pending.keys().any(|owner| color_login(owner) == login);
+    if pending {
+        let value = state.to_json();
+        crate::settings::write_file(path, value.as_object().unwrap())?;
+    }
+    Ok(pending)
 }
 
 fn checked_state(path: &std::path::Path) -> std::io::Result<Option<DeviceState>> {
@@ -990,7 +1041,6 @@ pub fn forget_login(login: &str) -> bool {
     let Ok(disk) = checked_state(&path) else { return false; };
     let prefix = format!("account:{login}\n");
     let clean = |state: &mut DeviceState| {
-        state.pending.retain(|owner, _| !owner.starts_with(&prefix));
         if state.owner.as_ref().is_some_and(|owner| owner.starts_with(&prefix)) {
             state.owner = None;
             state.dirty.clear();
@@ -1021,17 +1071,25 @@ pub fn finish_sign_out() -> bool {
 fn finish_sign_out_at(path: &std::path::Path, reset: impl FnOnce() -> bool) -> bool {
     if !reset() { return false; }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::signout::remove_any(path).is_err() { return false; }
-    *state = None;
+    let Ok(disk) = checked_state(path) else { return false; };
+    if let Some(disk) = disk.filter(|disk| !disk.pending.is_empty()) {
+        let kept = DeviceState { pending: disk.pending, ..Default::default() };
+        let value = kept.to_json();
+        if crate::settings::write_file(path, value.as_object().unwrap()).is_err() { return false; }
+        *state = Some(kept);
+    } else {
+        if crate::signout::remove_any(path).is_err() { return false; }
+        *state = None;
+    }
     true
 }
 
 #[test]
 fn a_failed_reset_keeps_pending_settings_for_the_removal_retry() {
     let path = std::env::temp_dir().join(crate::login_store::new_id());
-    std::fs::write(&path, b"pending state").unwrap();
+    std::fs::write(&path, b"{}").unwrap();
     assert!(!finish_sign_out_at(&path, || false));
-    assert_eq!(std::fs::read(&path).unwrap(), b"pending state");
+    assert_eq!(std::fs::read(&path).unwrap(), b"{}");
     assert!(finish_sign_out_at(&path, || true));
     assert!(!path.exists());
 }
@@ -1291,6 +1349,46 @@ mod tests {
         assert_eq!(v, obj(json!({"toastDuration": 10})));
         assert!(fits(&Kind::OneOf(vec![json!("10")]), &json!(10)));
         assert!(fits(&Kind::OneOf(vec![json!(1.0)]), &json!(1)));
+    }
+
+    #[test]
+    fn settings_that_could_not_be_sent_survive_last_account_reset_under_their_login() {
+        let path = std::env::temp_dir().join(crate::login_store::new_id());
+        let owner = "account:removed-login\nmail";
+        let mut pending = state(Some(owner), None);
+        pending.dirty.insert("theme".into(), json!(100));
+        let original = obj(json!({"theme":"dark"}));
+        pending.remember_pending(&original);
+        assert!(keep_pending(&path, "removed-login", &pending).unwrap());
+        assert!(!keep_pending(&path, "other-login", &pending).unwrap());
+        assert!(finish_sign_out_at(&path, || true));
+        let mut saved = checked_state(&path).unwrap().unwrap();
+        assert!(saved.owner.is_none());
+        let mut other_prefs = Map::new();
+        assert!(!saved.restore_pending(&mut other_prefs, "account:other-login\nmail", false));
+        assert!(saved.restore_pending(&mut other_prefs, owner, false));
+        assert_eq!(other_prefs["theme"], "dark");
+        assert!(crate::app::with_pending_settings_notice("Signed out.", true).contains("could not be sent"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn calendar_colors_round_trip_only_the_logins_own_calendars() {
+        let a = "account:login-a\nshared";
+        let b = "account:login-b\nshared";
+        let key = crate::calendar::SHARED_COLORS;
+        let mut prefs = obj(json!({key: {"login-a|shared|cal":"#112233", "login-b|shared|cal":"#445566"}}));
+        let push = blob_for(&prefs, "wire-a", a);
+        assert_eq!(push[key], json!({"shared|cal":"#112233"}));
+        assert_eq!(blob_for(&prefs, "wire-b", b)[key], json!({"shared|cal":"#445566"}));
+        let merge_colors = |prefs: &mut Map<String, Value>, value| {
+            merge(prefs, &obj(json!({key:value})), &mut Map::new(), &mut Map::new(), 0, "wire-a", a, false);
+        };
+        merge_colors(&mut prefs, json!({"shared|cal":"#778899", "login-b|shared|cal":"#ffffff"}));
+        assert_eq!(prefs[key], json!({"login-a|shared|cal":"#778899", "login-b|shared|cal":"#445566"}));
+        merge_colors(&mut prefs, Value::Null);
+        reset_synced(&mut prefs, false);
+        assert_eq!(prefs[key], json!({"login-b|shared|cal":"#445566"}));
     }
 
     #[test]

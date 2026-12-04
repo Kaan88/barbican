@@ -207,7 +207,7 @@ class App:
     every moment the foreground window belongs to the app, with the command being run then.
     """
 
-    def __init__(self, exe, out, port, profile, demo="1", login_fixture=None, first_start_fixture=False):
+    def __init__(self, exe, out, port, profile, demo="1", login_fixture=None, first_start_fixture=False, removed_draft_fixture=False):
         self.exe, self.out, self.port = exe, out, port
         self.cmd = "(start)"
         self.foreground = []  # (seconds since start, command running)
@@ -226,6 +226,13 @@ class App:
             (profile_dir / "login.txt").write_text("\nmail\n", encoding="utf-8")
             (profile_dir / "recovery" / "drafts.json").write_bytes(b"opaque fixture\xff")
             (profile_dir / "calendar.json").write_bytes(b"{not parsed")
+        if removed_draft_fixture:
+            recovery = profile_dir / "accounts-data-v6" / "recovery"
+            recovery.mkdir(parents=True, exist_ok=True)
+            draft = {"id": "removed-fixture", "account": "00000000-0000-4000-8000-000000000077",
+                     "subject": "Draft from the removed login", "text": "Please keep this local draft.",
+                     "attachments": [], "html": None}
+            (recovery / "drafts.json").write_text(json.dumps({"drafts": [draft]}), encoding="utf-8")
         if not port_free(port):
             raise SystemExit(f"mockshot: port {port} is taken: another app would be driven")
         env = dict(os.environ, MDMAIL_AUTOMATION="1", MDMAIL_DEMO=demo, MDMAIL_PROFILE=profile,
@@ -303,7 +310,7 @@ def capture_app(screen, cfg, exe, out, port, verbose):
     # the mail screens run on the mockup data set (the mockups' own senders, folders and tags), the
     # rest on the old demo; a probe file may say `demo = "1"` or `demo = "mockups"`
     demo = cfg.get("demo") or ("mockups" if str(cfg.get("mock", screen)).startswith("mail-") else "1")
-    app = App(exe, out, port, "mockshot", demo, cfg.get("login_fixture"), cfg.get("first_start_fixture", False))
+    app = App(exe, out, port, "mockshot", demo, cfg.get("login_fixture"), cfg.get("first_start_fixture", False), cfg.get("removed_draft_fixture", False))
     notes, failed = [], False
     try:
         app.send("sleep 1.5")

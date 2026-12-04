@@ -420,61 +420,81 @@ impl Queue {
 
 // ---------------- the centre on disk ----------------
 
-static CENTER: Mutex<Option<Center>> = Mutex::new(None);
-
-fn path() -> std::path::PathBuf { crate::account_data_dir().join(FILE) }
-
-/// Run `f` on the centre (read from disk the first time); `save` writes it back (an empty list
-/// removes the file).
-pub fn center<T>(f: impl FnOnce(&mut Center) -> T, save: bool) -> T {
-    let mut g = CENTER.lock().unwrap_or_else(|e| e.into_inner());
-    let c = g.get_or_insert_with(|| std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).map(|v| Center::from_json(&v)).unwrap_or_default());
-    let out = f(c);
-    if save {
-        let _ = save_center(c);
-    }
-    out
+#[derive(Default)]
+struct History {
+    centers: std::collections::HashMap<String, Center>,
+    retired: HashSet<String>,
 }
 
-fn save_center(c: &Center) -> std::io::Result<()> {
-    if c.entries.is_empty() && c.dismissed.is_empty() && c.pending_acks.is_empty() {
-        return match std::fs::remove_file(path()) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-    }
-    crate::settings::write_text(&path(), &c.to_json().to_string())
+static HISTORY: Mutex<Option<History>> = Mutex::new(None);
+
+fn path(login: &str) -> Option<std::path::PathBuf> {
+    crate::login_store::valid_id(login).then(|| crate::account_data_dir().join("notices").join(format!("{login}.json")))
 }
 
-/// Add an entry to the centre (warnings and errors, as Bulwark's toasts do).
-/// Without a signed-in session nothing is kept: the list was wiped with the last account.
-pub fn record(level: Level, title: &str, body: &str) {
-    record_kind(Kind::System, level, title, body, "");
-}
-
-/// [`record`] for an entry of a kind (new mail, a reminder) with what a click on it opens.
-pub fn record_kind(kind: Kind, level: Level, title: &str, body: &str, target: &str) {
-    if crate::livesync::current().is_none() { return; }
-    center(|c| c.add_kind(kind, level, title, body, target, chrono::Utc::now().timestamp_millis()), true);
-    crate::ui::post::hop(|_, cx| cx.request_redraw_all());
-}
-
-/// One of several accounts signed out: its mail entries go, the others stay.
-pub fn forget_account(accounts: &[&str]) -> std::io::Result<()> {
-    let mut guard = CENTER.lock().unwrap_or_else(|e| e.into_inner());
-    let c = match guard.as_mut() {
-        Some(c) => c,
-        None => {
-            let center = match std::fs::read_to_string(path()) {
-                Ok(text) => Center::from_json(&serde_json::from_str(&text)?),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            guard.insert(center)
-        }
+fn read_center(path: &std::path::Path) -> std::io::Result<Center> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Center::default()),
+        Err(error) => return Err(error),
     };
-    c.drop_accounts(accounts);
-    save_center(c)
+    let value: Value = serde_json::from_str(&text)?;
+    if !value["entries"].is_array() { return Err(std::io::Error::other("Invalid notification history.")); }
+    Ok(Center::from_json(&value))
+}
+
+pub fn center<T>(login: &str, f: impl FnOnce(&mut Center) -> T) -> T {
+    let mut guard = HISTORY.lock().unwrap_or_else(|error| error.into_inner());
+    let history = guard.get_or_insert_with(History::default);
+    let center = history.centers.entry(login.into()).or_insert_with(|| {
+        path(login).and_then(|path| read_center(&path).ok()).unwrap_or_default()
+    });
+    f(center)
+}
+
+fn update<T>(login: &str, apply: impl FnOnce(&mut Center) -> T) -> std::io::Result<T> {
+    let Some(path) = path(login) else { return Err(std::io::Error::other("Notification history needs a login ID.")); };
+    let mut guard = HISTORY.lock().unwrap_or_else(|error| error.into_inner());
+    let history = guard.get_or_insert_with(History::default);
+    if history.retired.contains(login) { return Err(std::io::Error::other("The login was removed.")); }
+    let mut center = read_center(&path)?;
+    let result = apply(&mut center);
+    if center.entries.is_empty() && center.dismissed.is_empty() && center.pending_acks.is_empty() {
+        delete_file(&path)?;
+    } else {
+        crate::settings::write_text(&path, &center.to_json().to_string())?;
+    }
+    history.centers.insert(login.into(), center);
+    Ok(result)
+}
+
+fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn checked_delete(path: &std::path::Path) -> std::io::Result<()> {
+    read_center(path)?;
+    delete_file(path)
+}
+
+/// Add an entry to the issuing login's notice history.
+pub fn record_kind(login: &str, kind: Kind, level: Level, title: &str, body: &str, target: &str) {
+    if update(login, |c| c.add_kind(kind, level, title, body, target, chrono::Utc::now().timestamp_millis())).is_ok() {
+        crate::ui::post::hop(|_, cx| cx.request_redraw_all());
+    }
+}
+
+pub fn forget_account(login: &str) -> std::io::Result<()> {
+    let Some(path) = path(login) else { return Ok(()); };
+    let mut guard = HISTORY.lock().unwrap_or_else(|error| error.into_inner());
+    let history = guard.get_or_insert_with(History::default);
+    checked_delete(&path)?;
+    history.centers.remove(login);
+    history.retired.insert(login.into());
+    Ok(())
 }
 
 /// The target of a calendar entry: "calendar", with the account's login when it is known.
@@ -484,11 +504,6 @@ pub fn calendar_target(account: &str) -> String {
 
 /// Whether a target opens the calendar.
 pub fn is_calendar_target(t: &str) -> bool { t == "calendar" || t.starts_with("calendar:") }
-
-/// The last account signed out: the list goes (Bulwark onFullSignOut), the file with the wipe.
-pub fn forget() {
-    *CENTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Center::default());
-}
 
 // ---------------- the session's pulls and toast queue ----------------
 
@@ -660,10 +675,12 @@ fn enqueue(items: impl IntoIterator<Item = QItem>) {
     for i in items { q.push(i); }
 }
 
-pub fn next(ready: bool) -> Next {
-    let owner = crate::livesync::current_key();
-    let visible: HashSet<_> = center(|c| c.visible_to(owner.as_deref()).filter(|e| !e.read).filter_map(|e| server_notice(&e.id))
-        .filter_map(|(_, _, ty, _, id)| Some((NoticeKind::from_type(&ty)?, id))).collect(), false);
+pub fn next(client: Option<&Client>, ready: bool) -> Next {
+    let owner = client.map(Client::state_key);
+    let visible: HashSet<_> = client.map(|client| center(client.login_key(), |c| {
+        c.visible_to(owner.as_deref()).filter(|e| !e.read).filter_map(|e| server_notice(&e.id))
+            .filter_map(|(_, _, ty, _, id)| Some((NoticeKind::from_type(&ty)?, id))).collect()
+    })).unwrap_or_default();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = queue.get_or_insert_with(Queue::default);
     q.items.retain_mut(|item| Some(item.owner.as_str()) != owner.as_deref() || item.keep_visible(|member| visible.contains(member)));
@@ -681,26 +698,20 @@ struct PendingAck {
 pub fn shown(mut item: QItem) -> std::io::Result<()> {
     if !item.detailed { return Ok(()); }
     let Some((kind, id)) = item.members.pop() else { return Ok(()) };
-    center(|c| {
+    let Some((login, _)) = item.owner.split_once('\n') else { return Ok(()); };
+    update(login, |c| {
         let key = c.visible_to(Some(&item.owner)).find(|entry| server_notice(&entry.id)
             .is_some_and(|(_, _, ty, _, server_id)| ty == kind.ty() && server_id == id))
             .map(|entry| entry.id.clone());
-        if let Some(key) = key.filter(|key| !c.pending_acks.contains(key)) {
-            let mut next = c.clone();
-            next.pending_acks.insert(key);
-            save_center(&next)?;
-            *c = next;
-        }
-        Ok(())
-    }, false)
+        if let Some(key) = key { c.pending_acks.insert(key); }
+    })
 }
 
 #[derive(Clone, Copy)]
 pub enum Interaction { Read, MarkAll, Dismiss, Clear }
 
-pub fn interact(ids: &[String], action: Interaction, save: bool) -> std::io::Result<()> {
-    center(|c| {
-        let mut next = c.clone();
+pub fn interact(login: &str, ids: &[String], action: Interaction, save: bool) -> std::io::Result<()> {
+    let apply = |next: &mut Center| {
         for id in ids {
             if save && matches!(action, Interaction::Read | Interaction::Dismiss)
                 && server_notice(id).is_some() && next.entries.iter().any(|e| &e.id == id)
@@ -712,10 +723,8 @@ pub fn interact(ids: &[String], action: Interaction, save: bool) -> std::io::Res
                 Interaction::Dismiss | Interaction::Clear => next.remove(id),
             }
         }
-        if save { save_center(&next)?; }
-        *c = next;
-        Ok(())
-    }, false)
+    };
+    if save { update(login, apply) } else { center(login, apply); Ok(()) }
 }
 
 fn ack_batch(c: &Client, kind: NoticeKind, pending: &HashSet<String>) -> Vec<(String, String)> {
@@ -735,7 +744,7 @@ pub fn flush_acknowledgements(c: &std::sync::Arc<Client>) {
         let mut acks = ACKS.lock().unwrap_or_else(|e| e.into_inner());
         let state = acks.get_or_insert_with(Default::default).entry(owner.clone()).or_default();
         if state.running || state.retry.is_some_and(|at| at > std::time::Instant::now()) { return; }
-        let batches = center(|history| NoticeKind::ALL.map(|kind| ack_batch(c, kind, &history.pending_acks)), false);
+        let batches = center(c.login_key(), |history| NoticeKind::ALL.map(|kind| ack_batch(c, kind, &history.pending_acks)));
         if batches.iter().all(Vec::is_empty) { return; }
         state.running = true;
         batches
@@ -751,13 +760,9 @@ pub fn flush_acknowledgements(c: &std::sync::Arc<Client>) {
             confirmed.extend(batch.into_iter().filter(|(_, id)| !failed.contains(id)).map(|(key, _)| key));
         }
         if !confirmed.is_empty() {
-            retry |= center(|history| {
-                let mut next = history.clone();
-                for key in confirmed { next.pending_acks.remove(&key); }
-                if save_center(&next).is_err() { return true; }
-                *history = next;
-                false
-            }, false);
+            retry |= update(c.login_key(), |history| {
+                for key in confirmed { history.pending_acks.remove(&key); }
+            }).is_err();
         }
         let mut acks = ACKS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = acks.as_mut().and_then(|a| a.get_mut(&owner)) {
@@ -801,13 +806,9 @@ fn retain_durable(c: &Client, login: &str, shares: &[Value], events: &[Value], n
     let owner = c.state_key();
     let calendar_account = c.account_for(crate::calendar::CAL);
     let now = chrono::Utc::now().timestamp_millis();
-    center(|centre| {
-        let mut next = centre.clone();
-        let added = next.retain_server_notices(&owner, login, &c.account, &calendar_account, shares, events, now, name_of);
-        save_center(&next)?;
-        *centre = next;
-        Ok(added)
-    }, false)
+    update(c.login_key(), |centre| {
+        centre.retain_server_notices(&owner, login, &c.account, &calendar_account, shares, events, now, name_of)
+    })
 }
 
 #[cfg(test)]
@@ -818,7 +819,7 @@ pub fn retain_server_notices(c: &Client, login: &str, shares: &[Value], events: 
 #[cfg(test)]
 pub(crate) fn reload_test_notice_history() {
     *ACKS.lock().unwrap() = None;
-    *CENTER.lock().unwrap() = None;
+    *HISTORY.lock().unwrap() = None;
 }
 
 #[cfg(test)]
@@ -828,7 +829,10 @@ pub(crate) fn test_ack_backing_off(c: &Client) -> bool {
 
 #[cfg(test)]
 pub(crate) fn test_ack_pending(id: &str) -> bool {
-    center(|history| history.pending_acks.contains(id), false)
+    server_notice(id).and_then(|(owner, ..)| {
+        let (login, _) = owner.split_once('\n')?;
+        Some(center(login, |history| history.pending_acks.contains(id)))
+    }).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -879,6 +883,26 @@ mod tests {
 
     fn lt(v: Vec<Toast>) -> Vec<(Level, String)> { v.into_iter().map(|t| (t.level, t.text)).collect() }
     fn lte(v: Vec<Toast>) -> Vec<(Level, String, String)> { v.into_iter().map(|t| (t.level, t.text, t.body)).collect() }
+
+    #[test]
+    fn removing_notices_rereads_the_login_file_and_preserves_unreadable_data() {
+        let first = crate::login_store::new_id();
+        let other = crate::login_store::new_id();
+        for login in [&first, &other] {
+            update(login, |c| c.add(Level::Info, "Test", "", 1000)).unwrap();
+        }
+        let file = path(&first).unwrap();
+        std::fs::write(&file, b"unreadable history").unwrap();
+        assert_eq!(center(&first, |c| c.entries.len()), 1);
+        assert!(forget_account(&first).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"unreadable history");
+        crate::settings::write_text(&file, &Center::default().to_json().to_string()).unwrap();
+        forget_account(&first).unwrap();
+        assert!(!file.exists());
+        assert!(path(&other).unwrap().exists());
+        assert!(update(&first, |c| c.add(Level::Info, "Stale worker", "", 1001)).is_err());
+        forget_account(&other).unwrap();
+    }
 
     #[test]
     fn signing_one_account_out_drops_only_its_mail_entries() {
@@ -1226,8 +1250,8 @@ mod session_tests {
         assert_eq!(toast.toast.text, "80 notifications while you were away");
         assert_eq!(toast.members.len(), 80);
         shown(toast).unwrap();
-        assert!(center(|history| history.pending_acks.iter().all(|key|
-            server_notice(key).is_none_or(|(target, ..)| target != owner)), false));
+        assert!(center("", |history| history.pending_acks.iter().all(|key|
+            server_notice(key).is_none_or(|(target, ..)| target != owner))));
     }
 
     #[test]
@@ -1257,13 +1281,13 @@ mod session_tests {
         let batches = [None, Some(Batch { next: Cursor::default(), notes: vec![note] })];
         store_pulled(&c, "login", Pulled { batches }, false, |_| None).unwrap();
         finish_pull(&job.owner);
-        center(|centre| {
+        center(c.login_key(), |centre| {
             let entry = centre.visible_to(Some(&job.owner)).find(|e| server_notice(&e.id).is_some_and(|key| key.0 == job.owner)).unwrap();
-            let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path()).unwrap()).unwrap());
+            let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path(c.login_key()).unwrap()).unwrap()).unwrap());
             assert!(saved.entries.contains(entry));
-        }, false);
-        let pending = || center(|history| ack_batch(&c, NoticeKind::Event, &history.pending_acks)
-            .iter().any(|(_, id)| id == "pending"), false);
+        });
+        let pending = || center(c.login_key(), |history| ack_batch(&c, NoticeKind::Event, &history.pending_acks)
+            .iter().any(|(_, id)| id == "pending"));
         assert!(!pending());
         let toast = QUEUE.lock().unwrap().as_mut().unwrap().next(Some(&job.owner), true);
         let Next::Show(toast) = toast else { panic!("no queued notice") };
@@ -1278,17 +1302,17 @@ mod session_tests {
         let notes = [json!({"id": "open"}), json!({"id": "dismiss"})];
         retain_server_notices(&c, "login", &notes, &[], |_| None);
         let ids = ["open", "dismiss"].map(|id| format!("notice:{}", json!([owner, "login", "ShareNotification", "a", id])));
-        interact(&ids, Interaction::MarkAll, true).unwrap();
+        interact(c.login_key(), &ids, Interaction::MarkAll, true).unwrap();
 
-        let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path()).unwrap()).unwrap());
+        let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path(c.login_key()).unwrap()).unwrap()).unwrap());
         assert!(ids.iter().all(|id| saved.entries.iter().any(|e| &e.id == id && e.read)));
-        let pending = || center(|history| ack_batch(&c, NoticeKind::Share, &history.pending_acks)
-            .into_iter().map(|(_, id)| id).collect::<HashSet<_>>(), false);
+        let pending = || center(c.login_key(), |history| ack_batch(&c, NoticeKind::Share, &history.pending_acks)
+            .into_iter().map(|(_, id)| id).collect::<HashSet<_>>());
         assert!(pending().is_empty());
 
-        interact(&ids[..1], Interaction::Read, true).unwrap();
+        interact(c.login_key(), &ids[..1], Interaction::Read, true).unwrap();
         assert_eq!(pending(), HashSet::from(["open".into()]));
-        interact(&ids[1..], Interaction::Dismiss, true).unwrap();
+        interact(c.login_key(), &ids[1..], Interaction::Dismiss, true).unwrap();
         assert_eq!(pending(), HashSet::from(["open".into(), "dismiss".into()]));
     }
 

@@ -143,12 +143,7 @@ pub fn encode_icon(v: Option<&Value>, id: &str, icon: Option<&str>) -> Value {
 
 // ---------------- pins ----------------
 
-/// The key of a pin: "scope/mailboxId". Mailbox ids repeat across accounts and servers (Stalwart
-/// numbers them from the same small ids), so the scope is the client's state key (server, login
-/// and account; its line breaks written as "|"). Pins are mdmail's own, so unlike
-/// notificationMutes (Bulwark's "accountId/mailboxId" format, kept for export) they can carry
-/// the server. NOTE: mutes can therefore still collide between two servers that use the same
-/// account id; that is the price of keeping Bulwark's format.
+/// A folder key includes the login, its JMAP account, and the mailbox ID.
 pub fn pin_key(scope: &str, mailbox: &str) -> String { format!("{}/{mailbox}", scope.replace('\n', "|")) }
 
 /// The count text when unread counts are hidden (Bulwark sidebar.tsx:305-309 zeroes the unread
@@ -214,9 +209,9 @@ pub fn encode_pin(v: Option<&Value>, id: &str, pin: bool) -> Value {
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Mutes {
-    /// JMAP account ids muted as a whole.
+    /// Login and JMAP account scopes muted as a whole.
     pub accounts: Vec<String>,
-    /// "accountId/mailboxId" -> muted or unmuted; missing follows the account.
+    /// "scope/mailboxId" -> muted or unmuted. Missing entries follow the account.
     pub mailboxes: BTreeMap<String, bool>,
 }
 
@@ -231,6 +226,12 @@ impl Mutes {
         let mailboxes = o.get("mailboxes").and_then(Value::as_object)
             .map(|m| m.iter().filter_map(|(k, b)| Some((k.clone(), b.as_bool()?))).collect()).unwrap_or_default();
         Mutes { accounts, mailboxes }
+    }
+
+    pub fn forget_scope(&mut self, scope: &str) {
+        self.accounts.retain(|account| account != scope);
+        let prefix = mailbox_key(scope, "");
+        self.mailboxes.retain(|key, _| !key.starts_with(&prefix));
     }
 
     pub fn encode(&self) -> Value {
@@ -532,6 +533,20 @@ mod tests {
         assert_eq!(decode_pinned(Some(&v)), vec!["b".to_string(), "a".to_string()]);
         assert_eq!(decode_pinned(Some(&encode_pin(Some(&v), "b", false))), vec!["a".to_string()]);
         assert!(decode_pinned(Some(&json!("x"))).is_empty());
+    }
+
+    #[test]
+    fn muting_a_folder_does_not_mute_the_same_ids_under_another_login() {
+        let a = crate::login_store::account_scope("login-a", "same");
+        let b = crate::login_store::account_scope("login-b", "same");
+        let mut mutes = Mutes::default();
+        mutes.set_muted(&a, "inbox", true);
+        assert!(silenced(&mutes, &a, &["inbox".into()]));
+        assert!(!silenced(&mutes, &b, &["inbox".into()]));
+        mutes.set_muted(&b, "inbox", true);
+        mutes.forget_scope(&a);
+        assert!(!mutes.muted(&a, "inbox"));
+        assert!(mutes.muted(&b, "inbox"));
     }
 
     #[test]

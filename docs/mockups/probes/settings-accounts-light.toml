@@ -3,6 +3,7 @@ mock = "settings-accounts"
 theme = "light"
 demo = "mockups"
 login_fixture = "settings-accounts.json"
+removed_draft_fixture = true
 steps = [
   "composer hold-park-save on", "composer new", "composer set subject A draft still saving", "composer park",
   "menu rail", "sleep 0.3", "menu-pick Sign out of robin@example.com",
@@ -11,6 +12,8 @@ steps = [
   "settings press accounts.remove.4 ?? A draft is still being saved", "composer hold-park-save off", "key Escape",
   "settings rows ?? Sign out Robin Ashgrove", "settings rows ?? Remove Robin (work)",
   "settings rows ?? Remove Support desk", "settings rows ?? Remove ada@example.net",
+  "settings rows ?? From a removed account Draft from the removed login",
+  "settings rows ?? Restore here ada@example.net",
   "settings rows ?? Remove mail", "settings rows ?? Sign in again Sign-in for mail",
   'shell ?? "email":"mail","loginId":"',
 ]

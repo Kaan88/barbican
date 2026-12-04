@@ -648,13 +648,13 @@ impl Shell {
         if !missed.is_empty() {
             let rows = missed.iter().map(|d| reminders::missed_row(d).0).collect::<Vec<_>>().join(", ");
             self.status = format!("{}: {rows}", desk::missed_title(missed.len()));
-            self.note_centre(notices::Kind::Calendar, notices::Level::Info, &desk::missed_title(missed.len()), &rows, &target);
+            self.note_centre(login, notices::Kind::Calendar, notices::Level::Info, &desk::missed_title(missed.len()), &rows, &target);
             if let Some(n) = desk::missed_note(missed, dnd) { notify::show(hide(n)); }
         }
         for d in show {
             let title = if d.title.is_empty() { "(no title)" } else { d.title.as_str() };
             self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now));
-            self.note_centre(notices::Kind::Calendar, notices::Level::Info, title, &reminders::when_label(d, now), &target);
+            self.note_centre(login, notices::Kind::Calendar, notices::Level::Info, title, &reminders::when_label(d, now), &target);
             if let Some(n) = desk::reminder_note(d, owner, dnd, sound, tone, now) { notify::show(hide(n)); }
         }
         if prefs.bool(notify::DEVICE_KEY, true) && !dnd && !self.background {
@@ -804,7 +804,8 @@ impl Shell {
         let free = self.status.is_empty() || self.desk.status_seen.as_ref().is_some_and(|(_, t)| t.elapsed() >= 2 * NOTICE_SHOWS);
         let ready = free && !self.desk.hidden && !cx.hidden() && cx.window().is_minimized() != Some(true);
         let quiet = settings::bool_pref("doNotDisturb", false);
-        let notices::Next::Show(item) = notices::next(ready || quiet) else { return };
+        let client = match &self.session { Session::Live { client, .. } => Some(client.as_ref()), _ => None };
+        let notices::Next::Show(item) = notices::next(client, ready || quiet) else { return };
         if quiet { return; }
         let t = &item.toast;
         let text = if t.body.is_empty() { t.text.clone() } else { format!("{}: {}", t.text, t.body) };
@@ -868,7 +869,7 @@ impl Shell {
                 subject: m["subject"].as_str().unwrap_or("").into(), preview: m["preview"].as_str().unwrap_or("").into() })
             .collect();
         let login = demo::accounts().into_iter().nth(account).map(|a| a.email).unwrap_or_default();
-        for m in &batch { self.note_centre(notices::Kind::Mail, notices::Level::Info, &m.sender, &m.subject, &notify::mail_context(&m.id, &m.mailbox, &login)); }
+        for m in &batch { self.note_centre(&login, notices::Kind::Mail, notices::Level::Info, &m.sender, &m.subject, &notify::mail_context(&m.id, &m.mailbox, &login)); }
         let mut prefs = crate::app::NewMailPrefs::of(&settings::Settings::load());
         prefs.dnd |= dnd;
         match crate::app::new_mail_note(&prefs, &batch, &login, true) {

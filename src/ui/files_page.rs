@@ -172,6 +172,7 @@ struct Nav {
 pub struct Page {
     /// The picker (Attach from Files) rather than the Files view.
     pub pick: bool,
+    pub login: String,
     /// The folder on screen (a key, "" = My files, or `files::TRASH_LOC`).
     pub cwd: String,
     pub rows: Vec<FileRow>,
@@ -250,7 +251,7 @@ impl Page {
             Column::new(COL_SHARED, "Shared", 90.0).unsortable().fixed(),
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
-        Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None, moving: None,
+        Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None, moving: None,
             note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
     }
 
@@ -417,7 +418,7 @@ impl Page {
             (Tool::NewFile, _) if !self.in_trash() && !self.in_list() => { self.start_edit(None, true, &crate::files_x::default_new_file_name()); Act::Redraw }
             (Tool::Open, Some((k, _, true))) if !self.in_trash() => { self.open(&k); Act::Redraw }
             (Tool::Open, Some((k, _, false))) if !self.in_trash() => Act::Open(k),
-            (Tool::Star, Some((k, _, _))) if !self.in_trash() => { files::toggle_star(&k); self.refresh(); Act::Redraw }
+            (Tool::Star, Some((k, _, _))) if !self.in_trash() => { files::toggle_star(&self.login, &k); self.refresh(); Act::Redraw }
             (Tool::ToolbarMore, _) => self.toolbar_more.clone().map_or(Act::None, |(r, items)| Act::Menu(r, items)),
             (Tool::SelectionMore, _) => match self.selection_more.as_ref() {
                 Some((r, items, selection)) if self.matches_menu_selection(selection) =>
@@ -1972,7 +1973,8 @@ mod tests {
     #[test]
     fn lists_that_are_no_folder_and_the_sort() {
         load();
-        files::toggle_star("f2");
+        files::bind_view(&crate::login_store::new_id());
+        files::toggle_star(&files::view_login(), "f2");
         let mut p = Page::new(false);
         p.refresh();
         p.open(files::STARRED_LOC);
@@ -1981,7 +1983,7 @@ mod tests {
         assert!(!p.tools().contains(&Tool::Upload) && p.tool(Tool::Upload) == Act::None, "nothing is uploaded into a list");
         assert_eq!(p.up(), Act::Redraw);
         assert_eq!(p.cwd, "");
-        files::toggle_star("f2");
+        files::toggle_star(&files::view_login(), "f2");
         // a second ask for the same order turns it round
         p.refresh();
         p.set_sort(SortKey::Name);
