@@ -330,19 +330,6 @@
      "key": ""
     },
     {
-     "kind": "select",
-     "label": "Push relay",
-     "desc": "The push relay has been set by your administrator and cannot be changed.",
-     "key": "pushRelayUrl",
-     "options": [
-      [
-       "option.url",
-       "option.label"
-      ]
-     ],
-     "default": ""
-    },
-    {
      "kind": "section",
      "label": "Registered devices",
      "desc": "Every device registered to receive background notifications for this account. Revoking one stops it receiving immediately."
