@@ -2568,6 +2568,41 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Calendar can open a read-only shared event preview while the full calendar is loading. It refreshes the Tasks preference when opening Calendar and clears the recurrence notice when a revoked preview leaves no events.
 - The merged suite passed 2,256 unit tests and 2 integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across 12 light and dark background captures. Composites are under `review/img/v33-calendar/contacts-merge/`.
 
+## v34-datasafe
+
+- Calendar journals a successor UID and the intended split under the login’s profile before creating the successor. Recovery checks the UID at sign-in and on a calendar reload. The original is truncated only after the successor is confirmed and under the calendar state precondition. A concurrent edit to the original’s schedule leaves the split pending for review.
+- Ordinary event edits keep calendar links unless the calendar is changed. Moves and import links patch individual memberships. Splits with an unchanged schedule carry future extra dates and exclusion rules.
+- A preference refresh that disables Tasks submits the open panel’s edits first. Notes remain available in the calendar session until the corresponding write is acknowledged. Reopening a task with a failed write restores its draft for retry.
+- Contact updates compare every patch path with the opening card and retry a state mismatch only while those paths still match. vCards preserve the seven address components and escaped delimiters.
+- Settings import merges account-keyed maps. Sync persists each last shared value, applies unrelated changes independently, and keeps the state precondition on every retry.
+- On loopback Stalwart, Alice recovered a split whose successor already existed, preserved a concurrently added calendar membership and kept the future RDATE, EXDATE and exclusion rule. Alice and Bob’s original calendar and event IDs were restored.
+- Windows passed 2,296 unit and two integration tests, with 43 ignored in the full run. The release built with zero warnings. Background light and dark Tasks-off and event editor captures passed all 12 probes. Composites are under `../review/img/v34-datasafe/`.
+
+### Astra recheck
+
+- Split recovery compares the successor’s recurrence schedule with the journal under the CalendarEvent state precondition. A mismatch keeps the journal and displays an Open original button. A missing successor after a completed truncation does not trigger another create.
+- Extra dates disable This and following. Splits also refuse exclusion rules that would re-anchor. The other scope options remain available.
+- Settings preserves remote values for device-specific keys it skips and defers writes while remote fragments are unavailable or corrupt. Unsent values and merge bases survive account changes, and acknowledgements match the login and edit stamp.
+- Unacknowledged task notes follow the login and task across page resets. Editing a contact street keeps the PO box and extended address fields.
+- Merged origin/main at `ed5e78f`. Windows passed 2,311 unit and two integration tests, with 44 ignored in the full run. The release built with zero warnings.
+- The Alice loopback split check passed and restored Alice and Bob’s calendar and event IDs. All 14 probes passed across eight light and dark background captures, including the disabled split tooltip and Open original action. Composites are under `../review/img/v34-datasafe/round2/`.
+
+### Second Astra recheck
+
+- Calendar discovers interrupted splits from their journals. Finish split previews the cutoff and submits a state-guarded truncation after confirmation. Keep original deletes only a matching successor while the original is intact and keeps a successor edited elsewhere.
+- The scope chooser supports simple repeat rules. The server path reads the original again and rejects a date excluded by a rule or override.
+- Street edits patch the street component and keep addresses with other components. Late task-note failures restore the last acknowledged baseline on the matching login and expose Retry. Device-only preferences stay out of the settings sync queue.
+- Merged origin/main at `1f16055`. Windows passed 2,314 unit and two integration tests, with 44 ignored in the full run. The release built with zero warnings. A fake client interrupted two Alice splits, and both recovery choices passed against local Stalwart. Cleanup restored Alice and Bob’s original calendar and event IDs.
+- All 23 probes passed across ten light and dark background captures. Composites are under `../review/img/v34-datasafe/round3/`.
+
+### Third Astra recheck
+
+- Full-only contact addresses survive trimmed-equivalent or empty street edits. A replacement street can replace the original formatted value.
+- This and following supports simple daily, weekly, monthly and yearly rules. Plain byDay is limited to frequencies where expansion honors it.
+- Each interrupted split has a notice with the original title and cutoff date. Finish split checks the recorded successor before previewing the change. Keep original and Open series target the selected journal.
+- Merged origin/main at `48cc71f`. Windows passed 2,330 unit and two integration tests, with 46 ignored in the full run. The release built with zero warnings.
+- All eight probes passed across four light and dark background captures. The calendar click-through opened and cleared the second journal, then finished the first. Composites are under `../review/img/v34-datasafe/round4/`.
+
 ## v34-mailsafe — concurrent mail and draft writes (2026-12-04)
 
 - Empty Trash and Junk confirm a fixed ID list. Permanent Delete and Empty recheck mailbox memberships and the Email state in each batch, and report skipped messages.
@@ -2605,3 +2640,4 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Copy code checks the client-surface sample on two successful, visible present reports and keeps the original Windows event-timestamp checks. Escape and Cancel work while verification is pending. Three failures disable Copy and show a status message. Reopening the preview starts a new attempt.
 - Ctrl+S closes model suggestions and saves the text in the field. F4 and Alt+Down open the focused combo. In calendar import review, an outside click dismisses the destination menu before the scrollbar can act.
 - Merged origin/main at 48cc71f. Windows passed 2,312 unit tests and both integration tests, with 45 ignored. The release built with zero warnings. All 40 probes passed across eight light and dark background screens. Composites are under ../review/img/v34-pin5/round2/.
+- Merged the v34-datasafe update at fce71ba. Merged-build review images are under ../review/img/v34-pin5/round2/datasafe-merge/.

@@ -869,6 +869,16 @@ impl Settings {
             }
         }
         if kept.is_empty() { return Err("No setting in this file could be used.".into()); }
+        for key in [crate::shared_mail::HIDDEN, crate::shared_mail::ORDER, crate::shared_mail::ALL_FOLDERS,
+            crate::identities::KEY_PREFERRED, "sharedCalendarColors"] {
+            if let Some(Value::Object(imported)) = kept.get_mut(key) {
+                if let Some(existing) = self.prefs.get(key).and_then(Value::as_object) {
+                    let mut by_login = existing.clone();
+                    by_login.append(imported);
+                    *imported = by_login;
+                }
+            }
+        }
         self.prefs.extend(kept);
         self.save();
         crate::rte::spell::reload();
@@ -928,6 +938,7 @@ impl Settings {
                 _ if k == crate::folders::KEY_PINNED => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 _ if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
                 _ if k == "sharedCalendarColors" => v.is_object(),
+                _ if k == crate::identities::KEY_PREFERRED => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
                 _ if k == "birthdayCalendarColor" => v.is_string(),
                 _ if k == "nestedTags" || k == crate::shared_mail::ALL_VIEW => v.is_boolean(),
                 _ if matches!(k.as_str(), crate::shared_mail::HIDDEN | crate::shared_mail::ORDER | crate::shared_mail::ALL_FOLDERS) => crate::shared_mail::valid_pref(&v),
@@ -1561,6 +1572,23 @@ mod tests {
         // what the folder line reads back
         assert_eq!(s.int("retentionTrashDays", 0), 30);
         assert_eq!(s.int("retentionJunkDays", 0), 0);
+    }
+
+    #[test]
+    fn import_merges_each_login_and_keeps_entries_for_logins_absent_from_the_file() {
+        let mut settings = Settings::with_prefs(json!({
+            "allMailFolderIds":{"login-a":["old"],"login-b":["keep"]},
+            "hiddenSharedMailAccounts":{"login-b":["shared"]},
+            "preferredIdentityIds":{"a@host":"first","b@host":"second"}
+        }).as_object().unwrap().clone());
+        settings.import(&json!({"app":"mdmail","settings":{
+            "allMailFolderIds":{"login-a":["new"],"login-c":["added"]},
+            "hiddenSharedMailAccounts":{"login-a":[]},
+            "preferredIdentityIds":{"a@host":"changed"}
+        }})).unwrap();
+        assert_eq!(settings.prefs["allMailFolderIds"], json!({"login-a":["new"],"login-b":["keep"],"login-c":["added"]}));
+        assert_eq!(settings.prefs["hiddenSharedMailAccounts"], json!({"login-a":[],"login-b":["shared"]}));
+        assert_eq!(settings.prefs["preferredIdentityIds"], json!({"a@host":"changed","b@host":"second"}));
     }
 
     #[test]
