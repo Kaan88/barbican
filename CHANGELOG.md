@@ -7,7 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Smooth Settings category hover over frosted chrome and fix logical Home and End in right-to-left rich drafts.
+- Smooth Settings category hover over frosted chrome and fix logical Home and End in mixed-direction rich drafts.
 
 - Let users park drafts after an unconfirmed send and require confirmation before sending another copy. Retry interrupted draft creation with the original Message-ID and server state.
 

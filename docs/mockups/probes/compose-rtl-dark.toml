@@ -6,11 +6,15 @@ steps = [
     "composer set subject Lunch on Wednesday",
     "composer set body אבג דהו זחט יכל מנס עפצ קרש ת",
     "sleep 0.35", "composer editor rich", "click 500 329", "key Home",
-    "key Shift+Left", 'composer state ?? "selection":"א"',
-    "key Shift+Left", 'composer state ?? "selection":"אב"',
-    "key Shift+Right", 'composer state ?? "selection":"א"',
-    "key End", "key Shift+Right", 'composer state ?? "selection":"ת"',
-    "key Home", "sleep 0.35",
+    "key Shift+Left", "sleep 0.08", 'composer state ?? "selection":"א"',
+    "key Shift+Left", "sleep 0.08", 'composer state ?? "selection":"אב"',
+    "key Shift+Right", "sleep 0.08", 'composer state ?? "selection":"א"',
+    "key End", "key Shift+Right", "sleep 0.08", 'composer state ?? "selection":"ת"',
+    "composer set body abc אבג", "sleep 0.15", "key Ctrl+Home", "key End", "key Shift+Home", "sleep 0.1",
+    'composer state ?? "selection":"abc אבג"',
+    "composer set body אבג xyz", "sleep 0.15", "key Ctrl+Home", "key End", "key Shift+Home", "sleep 0.1",
+    'composer state ?? "selection":"אבג xyz"',
+    "composer set body אבג דהו זחט יכל מנס עפצ קרש ת", "key Home", "sleep 0.35",
 ]
 
 [[probe]]

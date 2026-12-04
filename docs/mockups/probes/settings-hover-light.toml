@@ -10,3 +10,10 @@ at = [202, 138]
 on_mock = { at = [202, 138] }
 token = "--hover"
 tol = 3
+
+[[probe]]
+id = "pin7.settings-hover-rounded-corner"
+kind = "not-color"
+at = [56, 124]
+token = "--hover"
+tol = 3

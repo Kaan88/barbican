@@ -1139,6 +1139,33 @@ mod tests {
     }
 
     #[test]
+    fn mixed_direction_home_and_end_stop_at_the_middle_lines_logical_offsets() {
+        use crate::rte::model::Block;
+
+        let mut gfx = Gfx::new();
+        let style = style();
+        for (surrounding, mixed, rtl) in [("abc", "abc אבג", false), ("אבג", "אבג xyz", true)] {
+            let text = format!("{surrounding}\n{mixed}\n{surrounding}");
+            let mut body = RichBody::new(Doc { blocks: vec![Block::para(&text)] });
+            let layout = body.layout_row(&mut gfx, style, 0).0;
+            assert_eq!(layout.base_rtl(), rtl);
+            assert_eq!(layout.lines().len(), 3);
+            let line = &layout.lines()[1];
+            let start = surrounding.len() + 1;
+            let end = start + mixed.len();
+            assert_eq!(line.range.start, start);
+            assert_eq!(line.content_end, end);
+
+            let inside = start + surrounding.len();
+            for (key, offset) in [(KeyName::Home, start), (KeyName::End, end)] {
+                body.select(inside..inside);
+                body.navigate(&mut gfx, style, &key, false, false);
+                assert_eq!(body.selection(), offset..offset, "{mixed:?} {key:?}");
+            }
+        }
+    }
+
+    #[test]
     fn undo_groups_typing_and_retains_only_the_configured_history() {
         let mut body = RichBody::new(Doc::from_text(""));
         for c in ["a", "b"] {

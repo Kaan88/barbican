@@ -1426,7 +1426,7 @@ impl Page {
         let h = if self.hc { anim.forget(("settings-nav-hover", i)); if want { 1.0 } else { 0.0 } } else { anim.toggle(("settings-nav-hover", i), want, document::HOVER) };
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
-        p.fill_a_over_chrome(r, pal.hover, h);
+        p.rbox_a_over_chrome(r, radius, pal.hover, h);
         p.over_chrome_ink(|p| {
             p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
             p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
@@ -1632,7 +1632,7 @@ mod tests {
                     if t > 0.0 { p.rbox_a(row, 6.0, pal.hover, t); }
                     label(&mut p);
                 } else {
-                    p.fill_a_over_chrome(row, pal.hover, t);
+                    p.rbox_a_over_chrome(row, 6.0, pal.hover, t);
                     p.over_chrome_ink(label);
                 }
             }
@@ -1670,12 +1670,16 @@ mod tests {
             // the old fill jumps on the fade's last frame (from the tinted backdrop to the flat grey)
             assert_eq!(at, hs.len() - 1, "dark {dark}: {before:?}");
             assert!(old_step >= 8, "dark {dark}: the old fill's last step {old_step}: {before:?}");
-            // the new one moves by a little every frame of the fade
+            // The chrome-aware fill fades smoothly and leaves the corner outside the row.
             assert!(new_step <= 3, "dark {dark}: a step of {new_step}: {after:?}");
+            let corner = (4 * 220 + 4) * 4;
+            for frame in &af {
+                assert_eq!(&frame[corner..corner + 4], &af[0][corner..corner + 4], "dark {dark}");
+            }
             // both start on the backdrop and end on the same flat hover colour
             assert_eq!(before[0], after[0]);
             assert_eq!(before.last(), after.last());
-            // the frames as pictures (tools/flicker): MDMAIL_FLICKER_OUT=<dir> cargo test frosted
+            // Export the rendered frames as a strip when MDMAIL_FLICKER_OUT is set.
             if let Some(dir) = std::env::var_os("MDMAIL_FLICKER_OUT") {
                 let strip = |fr: &[Vec<u8>]| -> Vec<u8> {
                     let mut v = Vec::new();
