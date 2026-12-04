@@ -13,6 +13,12 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Permanent deletion and conversation Undo recheck changes from other clients. Undo Send keeps recoverable mail on the server and offers Retry. Draft saves preserve folders and keywords, detect attachment replacements, and reconcile lost write replies.
 
+- Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.
+
+- Keep spelling underlines aligned when scrolling a short composer.
+
+- Retain the existing reader and conversation-card priming and still handling with the updated toolkit.
+
 - The Assistant drawer keeps its place in the full-width reader as other actions move into More. Both Assistant buttons stay selected when space is tight, and pending approvals wait until the window is wide enough.
 
 - Links in expanded conversation cards work when the main message is collapsed or scrolled away.

@@ -2337,7 +2337,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let clip = p.clip(Rect::new(x, y, w, body_h));
     let caret = c.body.draw(p, body_area, &colors, focused, super::caret::on(look.caret_on && focused, inner));
     let bars = c.body.bars(p.gfx, body_area);
-    c.spelling.draw(p, &mut c.body, body_area, bars, pal.danger);
+    c.spelling.draw(p, &mut c.body, body_area, caret, pal.danger);
     // the suggested greeting or sign-off after the caret, in the placeholder's ink (a moved caret
     // or another edit has made it stale: it goes)
     // the body without the keyboard drops it too (it is not shown, and Tab is not its)
