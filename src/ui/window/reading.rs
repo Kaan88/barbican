@@ -893,7 +893,7 @@ impl Shell {
             }
             // one undo (and one toast) for the whole selection
             let seq = self.record_undo(undo);
-            for (p, g) in planned { self.applied(cx, p, &g, &open, seq); }
+            for (p, g) in planned { self.applied(cx, p, &g, seq); }
             cx.request_redraw_all();
             return true;
         }
@@ -901,7 +901,7 @@ impl Shell {
         if expanded && !self.demo { if let Some(u) = p.undo.as_mut() { u.pending = ids.clone(); } }
         self.status.clear();
         let seq = self.record_undo(p.undo.take());
-        self.applied(cx, p, &ids, &open, seq);
+        self.applied(cx, p, &ids, seq);
         cx.request_redraw_all();
         true
     }
@@ -910,9 +910,9 @@ impl Shell {
     /// entry on the undo stack, forgotten when the write fails (the rows are back already).
     /// True when the write was sent (queued); false: nothing went out, the rows are back and the
     /// status says why.
-    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], open: &str, seq: Option<u64>) -> bool {
+    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], seq: Option<u64>) -> bool {
         self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
-        self.after_local(cx, &p.plan, open);
+        self.after_local(cx, &p.plan);
         let Session::Live { client, user } = &self.session else {
             // nothing goes to a server: the change is final
             mail::settle(&p.revert, true);
@@ -973,7 +973,7 @@ impl Shell {
         true
     }
 
-    pub(super) fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan, open: &str) {
+    pub(super) fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan) {
         if self.demo && matches!(plan.action.as_str(), "pin" | "unpin") { mail::sort_demo_pins(); }
         self.mlist.rebuild(mail::list_rows());
         self.folders_changed(cx);
@@ -983,33 +983,37 @@ impl Shell {
                 None if self.reading => self.back_to_list(cx),
                 None => self.close_reader(cx),
             }
-        } else if let Some(m) = (!open.is_empty()).then(|| mail::email(open)).flatten() {
-            // the header follows a star; the banners a spam move
-            if let Some(h) = self.reader.head.as_mut() {
-                h.flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
-                h.tags = rp::tag_chips(&m);
-                let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
-                h.avatar_sender.junk = junk || mail::in_junk(&m);
-            }
+        } else {
+            self.refresh_retained_header();
+        }
+    }
+
+    /// The header follows the message's state even while the list owns command targeting.
+    pub(super) fn refresh_retained_header(&mut self) {
+        let Some(m) = self.reader.guard.current().and_then(mail::email) else { return; };
+        if let Some(h) = self.reader.head.as_mut() {
+            h.flagged = m["keywords"]["$flagged"] == true;
+            h.tags = rp::tag_chips(&m);
+            let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
+            h.avatar_sender.junk = junk || mail::in_junk(&m);
         }
     }
 
     /// The composer placeholder for `kind` of the open message (or the list's single selection).
     pub(super) fn compose(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, from_list: bool) {
-        let id = self.targets(from_list).first().cloned();
-        self.compose_for(cx, kind, id);
+        self.compose_for(cx, kind, self.targets(from_list));
     }
 
     /// Answers (or forwards) message `id`: the open message's full copy when it is that one,
     /// else the list's.
-    fn compose_for(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, id: Option<String>) {
-        let m = match (&self.rx.msg, &id) {
-            (Some(m), Some(i)) if m["id"] == i.as_str() => Some(m.as_ref().clone()),
-            (_, Some(i)) => mail::email(i),
-            _ => None,
+    fn compose_for(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, ids: Vec<String>) {
+        let [id] = ids.as_slice() else {
+            self.status = "Select one message to reply or forward.".into();
+            return;
         };
-        let (Some(m), Some(id)) = (m, id) else { self.status = "Open a message to answer it.".into(); return };
-        self.compose_answer(cx, kind, &id, &m);
+        let m = self.rx.msg.as_deref().filter(|m| m["id"] == id.as_str()).cloned().or_else(|| mail::email(id));
+        let Some(m) = m else { self.status = "Open a message to answer it.".into(); return; };
+        self.compose_answer(cx, kind, id, &m);
     }
 
     /// A toolbar button.
@@ -1091,16 +1095,16 @@ impl Shell {
 
     // ---------------- menus ----------------
 
-    pub(super) fn mail_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>) {
-        self.mail_menu_w(cx, at, ids, items, 220.0);
+    pub(super) fn mail_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>, from_list: bool) {
+        self.mail_menu_w(cx, at, ids, items, 220.0, from_list);
     }
 
     /// The same with a least width (the tag flyout is 260 wide in the mock).
-    pub(super) fn mail_menu_w(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>, width: f32) {
+    pub(super) fn mail_menu_w(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>, width: f32, from_list: bool) {
         let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(width);
         m.set_high_contrast(cx.high_contrast());
         self.rx.menu_for = ids;
-        self.rx.menu_expand = false;
+        self.rx.menu_expand = from_list;
         self.menu = Some(m.into());
         cx.request_redraw_all();
     }
@@ -1275,7 +1279,7 @@ impl Shell {
             Item::new(d(Kind::Forward), "&Forward").icon(icons::FWD).hint("F"),
         ];
         let ids = self.targets(false);
-        self.mail_menu(cx, (r.x, r.bottom()), ids, items);
+        self.mail_menu(cx, (r.x, r.bottom()), ids, items, false);
     }
 
     /// The Tag flyout has a text filter, a tick and colour dot per tag, and Create and Manage
@@ -1392,7 +1396,7 @@ impl Shell {
             }
             Cmd::ListTab(t) => self.head_part(cx, super::list_head::HeadPart::Tab(t)),
             Cmd::Compose(k) => match live {
-                Some(l) => self.compose_for(cx, k, l.into_iter().next()),
+                Some(l) => self.compose_for(cx, k, l),
                 None => {}
             },
             Cmd::Mail(a) if a.starts_with("find-from:") => {
@@ -1401,7 +1405,12 @@ impl Shell {
             }
             Cmd::Mail(a) => { if let Some(ids) = live { self.act(cx, ids, &a, expand); } }
             Cmd::Assistant => self.ai_toggle(cx),
-            Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids, expand); }
+            Cmd::Move => {
+                if let Some(ids) = live {
+                    self.rx.menu_for = ids.clone();
+                    self.open_picker_for(cx, ids, expand);
+                }
+            }
             Cmd::CopyAccount | Cmd::CopyFolders(_) => {}
             Cmd::CopyTo(dest) => self.ask_copy_messages(cx, ids, dest, expand),
             Cmd::ManageTags => {
@@ -1878,7 +1887,7 @@ impl Shell {
                     items.push(Item::new(Pick::Do(Cmd::Files(Some(i))), "Save to Files…").icon(icons::FOLDER));
                 }
                 let ids = self.targets(false);
-                self.mail_menu(cx, (r.x, r.bottom()), ids, items);
+                self.mail_menu(cx, (r.x, r.bottom()), ids, items, false);
             }
             Part::DownloadAll => self.download_all(cx),
             // a card expands or collapses where it is; nothing else moves

@@ -1034,7 +1034,7 @@ impl Shell {
                         Pick::Do(Cmd::SaveFile(file.clone(), account.clone(), draft, Some(folder))),
                         format!("{}{}", "  ".repeat(depth.max(0) as usize), menu::escape_access(&name))).icon(icons::FOLDER)));
                     sh.status.clear();
-                    sh.mail_menu_w(cx, at, vec![id], items, 230.0);
+                    sh.mail_menu_w(cx, at, vec![id], items, 230.0, false);
                 }
                 Err(e) => sh.status = format!("Could not read Files folders: {e}"),
             }
@@ -1111,7 +1111,7 @@ impl Shell {
             }));
             items
         };
-        self.mail_menu_w(cx, self.pointer, vec![id.into()], items, 265.0);
+        self.mail_menu_w(cx, self.pointer, vec![id.into()], items, 265.0, false);
     }
 
     pub(super) fn ask_block_sender(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {

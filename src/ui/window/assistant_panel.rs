@@ -15,14 +15,14 @@ use ai::prompts::{self, MenuItem};
 use std::sync::mpsc;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum DraftAction { Reply, ReplyAll, Forward, New, Copy }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Hit {
     Prompt, Transcript, Send, Stop, Close, Reset, Settings, Actions, Provider, Effort, ClearSelection, Chip(usize),
     Skip(usize), Approve(usize), Step(usize), Found(usize, usize), Draft(usize, usize, DraftAction),
-    Copy(usize), Link(usize), Navigate(usize), ConfirmClose,
+    Copy(usize), Link(view::Piece, usize, usize), Navigate(usize), ConfirmClose,
 }
 
 #[derive(PartialEq, Eq)]
@@ -529,7 +529,7 @@ impl Shell {
     }
 
     pub(super) fn ai_toggle(&mut self, cx: &mut Cx<'_, Msg>) {
-        match panel_shortcut(self.ai_visible(), self.ai_has_keyboard()) {
+        match panel_shortcut(self.ai_panel_visible(&self.frame(cx)), self.ai_has_keyboard()) {
             Shortcut::Open => self.ai_open(cx),
             Shortcut::Focus => {
                 self.ai_focus_pane(cx);
@@ -575,6 +575,10 @@ impl Shell {
     }
 
     pub(super) fn ai_focus_pane(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.ai_panel_visible(&self.frame(cx)) {
+            self.ai.view.focus_after_draw = true;
+            return cx.request_redraw_all();
+        }
         self.declare_focus(&self.frame(cx));
         self.focus.focus(Fid::Assistant);
         self.ai.view.focus = Some(Hit::Prompt);
@@ -618,7 +622,7 @@ impl Shell {
         self.ai.open = true;
         self.ai.view.invalidate_geometry();
         self.ai_sync_width(cx);
-        if !self.ai_visible() {
+        if self.frame(cx).assistant.w <= 0.0 {
             self.status = "The AI assistant will open when the window is wide enough.".into();
             return cx.request_redraw_all();
         }
@@ -633,8 +637,8 @@ impl Shell {
     pub(super) fn ai_passage(&mut self, cx: &mut Cx<'_, Msg>, source: String, message: Option<Value>,
         text: &str, action: prompts::PassageAsk) {
         let Some(reader) = self.reader.guard.current().map(str::to_owned) else { return; };
-        if !self.ai_visible() { self.ai_open(cx); }
-        if !self.ai_visible() { return; }
+        if !self.ai_input_visible(cx) { self.ai_open(cx); }
+        if self.frame(cx).assistant.w <= 0.0 { return; }
         let subject = message.as_ref().and_then(|m| m["subject"].as_str()).unwrap_or("").to_owned();
         let identity = if source == reader { self.shown_assistant_identity() }
             else { row_identity(&source, &self.ai_sources()).map(|(id, _)| id) };
@@ -655,8 +659,27 @@ impl Shell {
         self.view == RailItem::Mail && self.composer.is_none() && !self.signed_out()
     }
 
-    pub(super) fn ai_visible(&self) -> bool {
-        self.ai.open && self.ai_available_view() && !self.ai.width_hidden
+    pub(super) fn ai_fits_layout(&self, room: f32) -> bool {
+        self.ai.open && self.ai_available_view() && !self.ai.width_hidden && room >= layout::ASSISTANT_MIN
+    }
+
+    pub(super) fn ai_panel_visible(&self, frame: &Frame) -> bool {
+        frame.assistant.w > 0.0 && frame.assistant.h > 0.0 && self.ai.view.is_presented()
+    }
+
+    pub(super) fn ai_presented_in(&self, frame: &Frame) -> bool {
+        self.ai.view.presented_in(frame.assistant)
+    }
+
+    pub(super) fn ai_input_visible(&self, cx: &Cx<'_, Msg>) -> bool {
+        !cx.hidden() && self.ai_presented_in(&self.frame(cx))
+    }
+
+    pub(super) fn ai_hide_unplaced(&mut self, cx: &mut Cx<'_, Msg>, frame: &Frame) {
+        if frame.assistant.w > 0.0 && frame.assistant.h > 0.0 { return; }
+        if self.ai.view.forget_unplaced_panel(frame.assistant) || self.focus.is_focused(Fid::Assistant) {
+            self.ai_clear_focus(cx);
+        }
     }
 
     pub(super) fn ai_sync_width(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -676,14 +699,14 @@ impl Shell {
         if !self.demo || !crate::automation::enabled() { return "error demo only".into(); }
         let (verb, text) = rest.split_once(' ').unwrap_or((rest, ""));
         match verb {
-            "open" => { if !self.ai_visible() { self.ai_open(cx); } else { self.ai_focus_pane(cx); } }
+            "open" => { if !self.ai_input_visible(cx) { self.ai_open(cx); } else { self.ai_focus_pane(cx); } }
             "send" => {
-                if !self.ai_visible() { self.ai_open(cx); }
+                if !self.ai_input_visible(cx) { self.ai_open(cx); }
                 self.ai.prompt.set_text(text);
                 self.ai_send(cx);
             }
             "state" => return json!({
-                "open": self.ai_visible(), "requested": self.ai.open, "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
+                "open": self.ai_panel_visible(&self.frame(cx)), "requested": self.ai.open, "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
                 "close_confirmation": self.ai.log.pending.is_some() && self.ai.view.close_confirmation == self.ai.log.pending,
                 "dock_focused": self.ai_has_keyboard() && self.ai.view.focus == Some(Hit::Transcript),

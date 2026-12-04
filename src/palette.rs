@@ -70,6 +70,7 @@ pub struct Ctx {
     pub settings_tab: String,
     pub settings_tabs: Vec<(String, String)>,
     pub has_mail: bool,
+    pub mail_many: bool,
     /// The open message is a conversation (Expand all, Collapse all).
     pub conversation: bool,
     pub mail_unread: bool,
@@ -103,9 +104,11 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
         match x.app {
             0 if x.has_mail => {
                 let g = "Mail";
-                v.push(cmd("mail:reply", g, I_REPLY, "Reply", &k("r")));
-                v.push(cmd("mail:reply-all", g, I_REPLYALL, "Reply all", &k("a")));
-                v.push(cmd("mail:forward", g, I_FORWARD, "Forward", if x.single_keys { "f" } else { "Ctrl + Shift + G" }));
+                if !x.mail_many {
+                    v.push(cmd("mail:reply", g, I_REPLY, "Reply", &k("r")));
+                    v.push(cmd("mail:reply-all", g, I_REPLYALL, "Reply all", &k("a")));
+                    v.push(cmd("mail:forward", g, I_FORWARD, "Forward", if x.single_keys { "f" } else { "Ctrl + Shift + G" }));
+                }
                 v.push(cmd("mail:archive", g, I_ARCHIVE, "Archive", &k("e")));
                 v.push(cmd("mail:delete", g, I_DELETE, "Delete", &k("#")));
                 if x.mail_unread { v.push(cmd("mail:read", g, I_READ, "Mark as read", "Shift + I")); }
@@ -377,6 +380,16 @@ mod tests {
         assert_eq!(v.iter().find(|c| c.id == "compose").unwrap().shortcut, "c");
         x.single_keys = false;
         assert_eq!(commands(&x).iter().find(|c| c.id == "mail:reply").unwrap().shortcut, "");
+    }
+
+    #[test]
+    fn a_multi_selection_can_archive_but_cannot_reply_or_forward() {
+        let x = Ctx { has_mail: true, mail_many: true, ..base() };
+        let commands = commands(&x);
+        assert!(commands.iter().any(|c| c.id == "mail:archive"));
+        for id in ["mail:reply", "mail:reply-all", "mail:forward"] {
+            assert!(!commands.iter().any(|c| c.id == id));
+        }
     }
 
     #[test]

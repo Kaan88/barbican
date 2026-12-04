@@ -148,7 +148,7 @@ impl Shell {
                 // account by account, each through the login and lane its action went through
                 for (_, ids) in super::reader_actions::by_source(&ids) {
                     let p = actions::run_resolved(&ids, &back, &folder, &open, &ids);
-                    all &= self.applied_quiet(cx, p, &ids, &open);
+                    all &= self.applied_quiet(cx, p, &ids);
                 }
             }
             all
@@ -196,9 +196,9 @@ impl Shell {
     }
 
     /// The mark that undoes a mark: done as any action, with no undo of its own. True: sent.
-    fn applied_quiet(&mut self, cx: &mut Cx<'_, Msg>, mut p: actions::Planned, ids: &[String], open: &str) -> bool {
+    fn applied_quiet(&mut self, cx: &mut Cx<'_, Msg>, mut p: actions::Planned, ids: &[String]) -> bool {
         p.undo = None;
-        self.applied(cx, p, ids, open, None)
+        self.applied(cx, p, ids, None)
     }
 
     /// A move undone: the rows back in the list (when it is the one they left), the folder

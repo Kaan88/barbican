@@ -3,7 +3,15 @@ theme = "dark"
 demo = "mockups"
 size = [700, 520]
 compact = "list"
-steps = ["head off", "sleep 0.4", "shell ?? \"folded\":true", "shell ?? \"listOnly\":true"]
+steps = [
+  "head off", "sleep 0.4", "shell ?? \"folded\":true", "shell ?? \"listOnly\":true", "resize 1280 600",
+  "sleep 0.3", "assistant send Send an email", "sleep 1.0", "assistant state ?? \"approval\":true",
+  "key Shift+Tab", "key Shift+Tab", "resize 684 520", "sleep 0.4", "assistant state ?? \"open\":false",
+  "assistant state ?? \"focused\":false", "key Enter", "key Space", "click 960 345",
+  "assistant state ?? \"approval\":true", "assistant state ?? \"busy\":true", "resize 701 520", "sleep 0.4",
+  "assistant state ?? \"open\":true", "assistant state ?? \"approval\":true", "resize 684 520", "sleep 0.3",
+  "resize 700 520", "sleep 0.3", "assistant state ?? \"open\":false",
+]
 
 [[probe]]
 id = "small.content"

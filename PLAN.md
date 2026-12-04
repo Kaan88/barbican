@@ -2409,3 +2409,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The layout coalesces Windows scale and resize events before evaluating widths. The assistant preserves the search field's IME and reappears when it has 16 logical pixels beyond its minimum.
 - Clicking the highlighted draft after widening opens the composer. Holding Escape closes nested menus one level at a time. Alt+Left dismisses the reader's Move picker and returns to the list.
 - Windows verification passed 2,220 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 32 mockshot probes and the focused interactions passed in light and dark, with the demo windows in the background. The scale-event sequence and IME ownership were tested in the suite. Review images are in `../review/img/v33-smallwin/round3/`.
+
+### Small-window approval and selection recheck
+
+- The assistant drops focus and discards its hit targets when the layout omits the panel, including while the DPI resize is settling. A card action needs controls from the last draw and a fresh-action delay. Hiding keeps approvals pending, and revealing a card starts its delay again.
+- Selection More shares the visible buttons' conversation scope. Reply, Reply All and Forward require one target. The palette closes when the target or its scope changes, and Mail menus close when the layout switches between split and single pane.
+- The reader refreshes its retained star and tags independently of which pane receives commands.
+- Toolkit ask for markdown-shared-rs. Expose a successful-present callback with the frame's damage so the app can confirm the OS accepted the drawing.
+- Windows verification passed 2,225 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 60 probes passed across 14 light and dark screens. In the background demo, releasing a held press and pressing Enter, Space or clicking at the old location left the hidden approval pending. The suite also simulated the DPI transition. Review images are in `../review/img/v33-smallwin/round4/`.

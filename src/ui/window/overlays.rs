@@ -44,6 +44,7 @@ pub(super) struct PaletteHost {
     acts: Vec<PAct>,
     /// How many contacts the entries were made from (they fill in when the Contacts load lands).
     contacts_seen: usize,
+    mail_target: Option<(bool, Vec<String>)>,
     global: Option<GlobalSearch>,
 }
 
@@ -116,6 +117,7 @@ impl Shell {
             settings_tab: self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default(),
             settings_tabs,
             has_mail: message.is_some(),
+            mail_many: cur.len() > 1,
             conversation: self.reader_shown() && self.reader.conv.is_some(),
             mail_unread: unread,
             mail_flagged: flagged,
@@ -185,8 +187,26 @@ impl Shell {
         w.set_entries(entries);
         w.set_footer(None);
         w.open("");
-        self.ov.pal = Some(PaletteHost { w, acts, contacts_seen: contacts::cards().len(), global: None });
+        self.ov.pal = Some(PaletteHost {
+            w, acts, contacts_seen: contacts::cards().len(), mail_target: self.palette_mail_target(), global: None,
+        });
         cx.request_redraw_all();
+    }
+
+    fn palette_mail_target(&self) -> Option<(bool, Vec<String>)> {
+        (self.view == RailItem::Mail).then(|| {
+            let from_list = self.mail_commands_use_list();
+            (from_list, self.targets(from_list))
+        })
+    }
+
+    pub(super) fn dismiss_stale_mail_palette(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        let Some(previous) = self.ov.pal.as_ref().and_then(|p| p.mail_target.as_ref()) else { return false; };
+        if self.palette_mail_target().as_ref() == Some(previous) { return false; }
+        self.ov.pal = None;
+        cx.cancel_timer(PALETTE_TIMER);
+        cx.request_redraw_all();
+        true
     }
 
     /// The contacts are read once the palette wants them (the Contacts view loads them as well).
@@ -197,6 +217,7 @@ impl Shell {
 
     /// The palette's events. True: taken.
     pub(super) fn palette_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.dismiss_stale_mail_palette(cx) { return true; }
         let Some(h) = self.ov.pal.as_mut() else { return false };
         // the contacts landed after it opened: their entries come in, the query stays
         let have = contacts::cards().len();
@@ -368,7 +389,7 @@ impl Shell {
                 w.set_literal(true);
                 w.set_placeholder("Search mail, contacts, calendar and files…");
                 w.open("");
-                self.ov.pal = Some(PaletteHost { w, acts: vec![], contacts_seen: 0, global: Some(GlobalSearch::default()) });
+                self.ov.pal = Some(PaletteHost { w, acts: vec![], contacts_seen: 0, mail_target: None, global: Some(GlobalSearch::default()) });
                 self.draw_global_rows();
             }
             "theme" => {
@@ -981,6 +1002,22 @@ fn path_of(src: &'static str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_palette_detects_when_compact_mail_changes_its_target() {
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.pane_off = false;
+        sh.reader.guard.begin("open");
+        sh.mlist.replace(vec![mail::Mail { id: "checked".into(), ..Default::default() }]);
+        sh.mlist.select_id("checked");
+        sh.responsive = layout::Responsive::at(1280.0);
+        assert_eq!(sh.palette_mail_target(), Some((false, vec!["open".into()])));
+        let split = sh.palette_mail_target();
+        sh.responsive = sh.responsive.resized(700.0);
+        assert_eq!(sh.palette_mail_target(), Some((true, vec!["checked".into()])));
+        assert_ne!(split, sh.palette_mail_target());
+    }
 
     fn total(p: &RowPlan) -> usize { p.lines.iter().map(|r| r.len()).sum() }
 

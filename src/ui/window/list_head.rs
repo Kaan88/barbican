@@ -220,7 +220,7 @@ impl Shell {
                     Item::new(Pick::Do(reading::Cmd::SelectAll), all).icon(icons::CHECK).hint("Ctrl+A"),
                     Item::new(Pick::Do(reading::Cmd::MarkAllRead), "Mark all as read").icon(icons::UNREAD).enabled(self.mark_all_read_allowed()),
                 ]);
-                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
+                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items, true);
                 self.head_menu = Some(part);
             }
             HeadPart::SelMore => {
@@ -233,7 +233,7 @@ impl Shell {
                 if self.selection_has_phish() {
                     items.push(Item::new(Pick::Do(reading::Cmd::Phish), "Report phishing…").icon(icons::SHIELD));
                 }
-                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
+                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items, true);
                 self.head_menu = Some(part);
             }
             HeadPart::Check => {

@@ -381,7 +381,7 @@ impl Shell {
         let p = crate::ui::actions::run_confirmed(&ids, action, &folder, &open, &ids);
         self.desk.note(format!("{} {} in {folder}", p.plan.action, r.id));
         self.rx.last = format!("{} {} ok", p.plan.action, r.id);
-        self.after_local(cx, &p.plan, &open);
+        self.after_local(cx, &p.plan);
         if let Session::Live { client, .. } = &self.session {
             // the account's write lane (`writeq`), as the reader's and the list's actions: in
             // order with them; archiving by year or month reads the dates the list had not loaded

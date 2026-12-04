@@ -559,9 +559,9 @@ impl Shell {
             f.reader = f.content;
             f.list_grip = Rect::default();
         }
-        if self.ai_visible() && self.assistant_room(cx) >= layout::ASSISTANT_MIN {
+        let other = self.assistant_other_min();
+        if self.ai_fits_layout(f.content.w - other) {
             let width = self.ai.preferred_width(self.saved.assistant_width);
-            let other = self.assistant_other_min();
             let (mail, grip, panel) = layout::assistant_frame(f.content, width, other);
             f.assistant = panel;
             f.assistant_grip = grip;
@@ -681,6 +681,10 @@ impl Shell {
         self.list.release();
         if !self.list_only() { self.reading = false; }
         if self.view == RailItem::Mail {
+            if self.list_only() != was_single {
+                self.menu = None;
+                self.head_menu = None;
+            }
             if self.list_only() && !was_single && self.composer.is_none() {
                 self.dismiss_reader_overlays();
                 // The WebView parks with the hidden pane. Keep the opened message and the
@@ -1329,12 +1333,7 @@ impl Shell {
     /// The list's rows (and the reader's star and tags) after a failed write put them back.
     fn rows_put_back(&mut self) {
         self.mlist.rebuild(mail::list_rows());
-        if let Some(m) = self.reader.guard.current().and_then(mail::email) {
-            if let Some(h) = self.reader.head.as_mut() {
-                h.flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
-                h.tags = rp::tag_chips(&m);
-            }
-        }
+        self.refresh_retained_header();
     }
 
     /// Asks the server for the mail storage (live session), at most once per `STORAGE_EVERY`:
@@ -1505,7 +1504,7 @@ impl Shell {
             self.checks_return = None;
         }
         match self.mlist.single().map(|m| m.id.clone()) {
-            Some(id) if self.reader.guard.is_open(&id) => {}
+            Some(id) if self.reader.guard.is_open(&id) => self.refresh_retained_header(),
             Some(id) => {
                 let activate = mode == OpenMode::Activate;
                 self.open_message_in(cx, &id, activate, activate, mode);
@@ -2736,6 +2735,7 @@ impl Shell {
             }
         }
         self.ai_sync_width(cx);
+        self.dismiss_stale_mail_palette(cx);
         self.dismiss_stale_files_menu(cx);
         if self.reader_seen_menu_needs_refresh() { cx.request_redraw_all(); }
         self.refresh_files_preview_undo();
@@ -2757,6 +2757,7 @@ impl Shell {
         // the stops follow the state now, not only at the next frame (a key before it lands on
         // what is there)
         let frame = self.frame(cx);
+        self.ai_hide_unplaced(cx, &frame);
         if frame.search.is_none() && self.focus.is_focused(Fid::Search) && self.view == RailItem::Mail && self.has_folders() {
             self.move_layout_focus(if self.reading { Fid::Reader } else { Fid::List });
         }
@@ -3209,7 +3210,7 @@ impl Shell {
         let admin = self.admin_on();
         let admin_view = self.admin_view();
         let files_side = files_side || (admin_view && !folded);
-        let assistant = self.ai_visible();
+        let assistant = self.ai_panel_visible(frame);
         let reader_tools: Vec<_> = [Tool::Back, Tool::More].into_iter().filter(|&t| reader
             && match t { Tool::Back => self.reading, _ => self.reader.is_ready() }
             && self.reader.tool_in_view(t, frame.reader).is_some()).collect();
@@ -3924,6 +3925,7 @@ impl App for Shell {
                 self.resize_layout(cx);
             }
             self.timers.arm(Timer::SaveLayout, cx.now());
+            self.ai_hide_unplaced(cx, &self.frame(cx));
         }
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
@@ -4409,6 +4411,7 @@ impl App for Shell {
         let half = if !cx.anim().animates() || (self.background && !self.caret_blink_bg) { None } else { self.blink };
         super::caret::begin(cx.now(), half, typing, Rect::new(0.0, 0.0, w, h));
         let f = self.frame(cx);
+        self.ai_hide_unplaced(cx, &f);
         let pal = self.col.pal;
         // an open menu stands where this frame draws it before the motion reads its bounds
         if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
@@ -4458,8 +4461,8 @@ impl App for Shell {
                 self.settings_motion_content(cx, p);
                 if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
             }
-            if meets(damage, f.assistant) && f.assistant.w > 0.0 {
-                self.draw_ai(cx, p, &f);
+            if meets(damage, f.assistant) && f.assistant.w > 0.0 && f.assistant.h > 0.0 {
+                self.draw_ai(cx, p, &f, damage);
                 self.sync_ime(cx);
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
@@ -4653,6 +4656,27 @@ mod tests {
         sh.view = RailItem::Files;
         assert!(!sh.mail_commands_use_list());
         assert!(sh.targets(false).is_empty());
+    }
+
+    #[test]
+    fn a_compact_list_star_refreshes_the_retained_reader_header() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.responsive = layout::Responsive::at(700.0);
+        let m = json!({"id": "retained-star", "subject": "A message", "keywords": {}});
+        let load = mail::start_list(json!({}));
+        assert!(mail::restore_rows(load.generation, &[(0, m.clone())]));
+        sh.reader.opening("retained-star", Some(&m), &[]);
+        assert!(!sh.reader.head.as_ref().unwrap().flagged);
+        assert!(sh.command_reader_id().is_none());
+
+        let ids = vec!["retained-star".to_string()];
+        mail::apply_local(&ids, "star", "", "", &ids);
+        sh.refresh_retained_header();
+        sh.responsive = sh.responsive.resized(1280.0);
+        assert!(sh.reader.head.as_ref().unwrap().flagged);
+        assert_eq!(sh.reader.guard.current(), Some("retained-star"));
     }
 
     #[test]
