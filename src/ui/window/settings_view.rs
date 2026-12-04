@@ -9,6 +9,8 @@ use mdshared_ui::textarea::Outcome as AreaOutcome;
 
 /// The host timer of a settings text row's drag past its ends.
 pub(super) const SETTINGS_TEXT_TIMER: &str = "mdmail.field.settings-row";
+const ASSISTANT_CHECK_FEEDBACK_TIMER: &str = "mdmail.field.settings-assistant-result.";
+const ASSISTANT_FEEDBACK_LIFE: Duration = Duration::from_secs(6);
 const ASSISTANT_SAVED_TIMER: &str = "mdmail.field.settings-assistant-saved";
 
 fn escape_clears_status(name: &KeyName, status: &str, popup_open: bool) -> bool {
@@ -816,7 +818,7 @@ impl Shell {
                 Err(e) => (e, false),
             };
             page.ai_feedback.insert(key.into(), (form.redact(&status), Some(ok)));
-            if ok { cx.timer_at(ASSISTANT_SAVED_TIMER, cx.now() + Duration::from_secs(6)); }
+            if ok { cx.timer_at(ASSISTANT_SAVED_TIMER, cx.now() + ASSISTANT_FEEDBACK_LIFE); }
             else { cx.cancel_timer(ASSISTANT_SAVED_TIMER); }
             page.hide_ai_keys();
             page.load();
@@ -855,11 +857,16 @@ impl Shell {
         if let (Some(form), Some(models)) = (&mut page.ai_form, models) {
             form.anthropic_model_list = models;
             if let Err(e) = form.save_model_menu() {
+                let timer = format!("{ASSISTANT_CHECK_FEEDBACK_TIMER}{key}");
                 page.set_ai_feedback(key, &e, Some(false));
+                cx.timer_at(&timer, cx.now() + ASSISTANT_FEEDBACK_LIFE);
                 if page.tab_id() == "ai" { page.load(); }
                 cx.request_redraw_all();
                 return;
             }
+        }
+        if ok.is_some() {
+            cx.timer_at(&format!("{ASSISTANT_CHECK_FEEDBACK_TIMER}{key}"), cx.now() + ASSISTANT_FEEDBACK_LIFE);
         }
         page.set_ai_feedback(key, &message, ok);
         if page.tab_id() == "ai" { page.load(); }
@@ -904,6 +911,11 @@ impl Shell {
         let ours = |x: f32, y: f32| content.contains(x, y) || side.contains(x, y);
         let keyed = self.focus.focused() == Some(Fid::Settings);
         let page = self.settings_page.as_mut().unwrap();
+        if keyed {
+            if let Event::Key(k) = event {
+                if k.name.as_ref().is_some_and(|name| page.search_owns_key_repeat(name, k.repeat)) { return true; }
+            }
+        }
         // the multi-line editor's text area: its presses, typing, menus and input method
         if let Some(area) = page.lines_area(self.m.text, cx.scale()) {
             let l = page.lines.as_mut().unwrap();
@@ -1009,9 +1021,10 @@ impl Shell {
                 a
             }
             // the window lost the keyboard or the pointer: a text drag ends (the event goes on)
-            Event::Focus(false) | Event::PressLost { .. } => {
-                page.form.cancel_text_pointer();
+            Event::Focus(false) | Event::PressLost { button: Button::Left } => {
+                let action = page.cancel_pointer();
                 Self::settings_text_timer(cx, page);
+                self.settings_act(cx, action);
                 return false;
             }
             Event::Wheel { dy, .. } if ours(self.pointer.0, self.pointer.1) => {
@@ -1053,6 +1066,10 @@ impl Shell {
         if name == ASSISTANT_SAVED_TIMER {
             page.ai_feedback.remove(ai_setup::SAVE);
             cx.request_redraw_all();
+            return true;
+        }
+        if let Some(key) = name.strip_prefix(ASSISTANT_CHECK_FEEDBACK_TIMER) {
+            if page.expire_ai_feedback(key) { cx.request_redraw_all(); }
             return true;
         }
         if name == SETTINGS_TEXT_TIMER {
@@ -1116,7 +1133,7 @@ impl Shell {
         }
         let page = self.settings_page.as_mut().unwrap();
         let out = match sub {
-            "open" | "state" => json!({"tab": page.tab_id(), "store": page.store, "tabs": page.tabs.len(), "popup": page.dropdown_open(), "status": self.status}).to_string(),
+            "open" | "state" => json!({"tab": page.tab_id(), "store": page.store, "tabs": page.tabs.len(), "popup": page.dropdown_open(), "find": page.find_focus, "search_has_text": !page.find.text().is_empty(), "lines": page.lines.is_some(), "status": self.status}).to_string(),
             "tabs" => page.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>().join(" "),
             // `scroll DY`: the page's rows by DY px (positive goes down), as the wheel over them
             "scroll" => match arg.parse::<f32>() {
@@ -1202,7 +1219,9 @@ impl Shell {
             "close" => { self.settings_act(cx, Act::Close); "ok".into() }
             // lines N: opens row N's editor; lines-set TEXT (\n for a new line); lines-save; lines-cancel
             "lines" => {
-                let Some(i) = arg.parse::<usize>().ok() else { return "usage: settings lines N".into() };
+                let Some(i) = arg.parse::<usize>().ok().or_else(|| page.row_by_key(page.tab_id(), arg)) else {
+                    return "usage: settings lines N|KEY".into();
+                };
                 let a = page.open_lines(i);
                 self.settings_act(cx, a);
                 let p = self.settings_page.as_ref().unwrap();

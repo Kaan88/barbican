@@ -3129,3 +3129,16 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - 2,358 Cargo tests, a warning-free release build, the parity check and 38 probes on 16 private
   desktop screens passed. Native Windows contrast was outside the harness. Both toolkit contrast
   palettes passed the offline reader selection test.
+
+### Pin8 review follow-up
+
+- M1 consumes the form control action before applying text and commits a focus change at release
+  or cancel. That preserves the original click when the text edit rebuilds the form.
+- M2 and L7 protect multi-line drafts and Settings search from held Escape. The TextArea test
+  routes the repeated key through the toolkit before checking the app guard.
+- L3 gives completed provider feedback six seconds. The API-key re-entry warning stays visible
+  during feedback, and the original help returns after expiration.
+- L4 repaints selected reader text only for lines inside the active painter clip. L5 shares the
+  Windows selection pair for one draw and skips the native color query in normal contrast.
+- Fetched and merged origin/main at 86ad5e13, which was already included. The full 2,364-test
+  suite, warning-free release, parity check, and 26 probes across 12 private-desktop screens passed.

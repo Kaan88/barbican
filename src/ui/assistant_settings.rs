@@ -8,6 +8,7 @@ use std::time::Duration;
 
 pub const SAVE: &str = "ai.save";
 pub const MODELS: &str = "ai.fetch-models";
+pub(super) const KEY_REENTRY: &str = "Re-enter this key. The saved key has no verified address.";
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SERVICES: [Kind; 3] = [Kind::OpenAi, Kind::Anthropic, Kind::Claude];
 const ACTIONS: [Actions; 3] = [Actions::Off, Actions::Ask, Actions::Auto];
@@ -147,7 +148,7 @@ pub fn rows(s: &Settings) -> Vec<SettingRow> {
     let store = format!("Stored in {}. Ctrl+Shift+U shows or hides the key.", crate::platform::keystore_name());
     let key_note = |kind, normal: &str| {
         if s.key_needs_reentry(kind) {
-            "Re-enter this key. The saved key has no verified address.".to_owned()
+            KEY_REENTRY.to_owned()
         } else { normal.to_owned() }
     };
     let mut rows = vec![

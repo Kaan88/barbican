@@ -406,6 +406,7 @@ pub struct Page {
     pub find: FramedField,
     pub find_input: FieldInput,
     pub find_focus: bool,
+    find_escape: bool,
     /// Where the search field was drawn.
     pub find_rect: Rect,
     /// The search as last applied: the pages shown in the list (indexes into `tabs`).
@@ -440,7 +441,7 @@ impl Page {
         }
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
-            find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
+            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
             ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -724,12 +725,7 @@ impl Page {
                     } else { FieldSuffix::default() };
                     self.form.show_with_suffix(id, suffix);
                 }
-                let status = self.ai_feedback.get(ai::key_test(&row.key).unwrap_or(&row.key));
-                self.form.set_status(id, status.map(|(text, ok)| {
-                    use mdshared_ui::menu::ChipTone;
-                    let tone = match ok { Some(true) => ChipTone::Success, Some(false) => ChipTone::Error, None => ChipTone::Neutral };
-                    (text.clone(), tone)
-                }));
+                self.form.set_status(id, self.row_status(row));
             }
             if row.kind == "section" && !row.desc.is_empty() {
                 let (h, d) = (row.label.clone(), row.desc.clone());
@@ -866,6 +862,26 @@ impl Page {
         }
     }
 
+    fn row_status(&self, row: &SettingRow) -> Option<(String, mdshared_ui::menu::ChipTone)> {
+        use mdshared_ui::menu::ChipTone;
+        let (message, ok) = self.ai_feedback.get(ai::key_test(&row.key).unwrap_or(&row.key))?;
+        let tone = match ok { Some(true) => ChipTone::Success, Some(false) => ChipTone::Error, None => ChipTone::Neutral };
+        let text = if row.desc == ai::KEY_REENTRY { format!("{} {message}", row.desc) } else { message.clone() };
+        Some((text, tone))
+    }
+
+    pub(super) fn expire_ai_feedback(&mut self, key: &str) -> bool {
+        // An earlier result timer may fire while another check of the same row is running.
+        if !self.ai_feedback.get(key).is_some_and(|(_, result)| result.is_some()) { return false; }
+        self.ai_feedback.remove(key);
+        if self.tab_id() == "ai" {
+            if let Some(index) = self.rows.iter().position(|r| ai::key_test(&r.key).unwrap_or(&r.key) == key) {
+                self.form.set_status(index as u32, None);
+            }
+        }
+        true
+    }
+
     pub(super) fn set_ai_feedback(&mut self, key: String, message: &str, ok: Option<bool>) {
         if let Some(form) = &self.ai_form { self.ai_feedback.insert(key, (form.redact(message), ok)); }
     }
@@ -979,10 +995,14 @@ impl Page {
             }
             Outcome::Changed { id, value } => { self.flush_deferred(); self.apply(id, value) }
             Outcome::Action(id) => {
+                // set_rows clears the completed press. Keep the row key and the slot first.
+                let press = self.form.take_control_press();
+                let Some(key) = self.rows.get(id as usize).map(|r| r.key.clone()) else { return Act::None };
+                let tab = self.tab_id().to_string();
                 self.flush_deferred();
-                let Some(r) = self.rows.get(id as usize) else { return Act::None };
+                let Some(r) = self.row_by_key(&tab, &key).and_then(|i| self.rows.get(i)) else { return Act::None };
                 if let Some(test) = ai::key_test(&r.key) {
-                    return if matches!(self.form.take_control_press(), Some(ControlPress { slot: Slot::Button, .. })) {
+                    return if matches!(press, Some(ControlPress { slot: Slot::Button, .. })) {
                         Act::Button(test.into())
                     } else { Act::None };
                 }
@@ -995,7 +1015,7 @@ impl Page {
                     }
                     "button" | "memory-note" => Act::Button(r.key.clone()),
                     // An address's Edit button or chosen overflow action.
-                    "identity" => match self.form.take_control_press() {
+                    "identity" => match press {
                         Some(ControlPress { slot: Slot::Button, .. }) => Act::Button(r.key.clone()),
                         Some(ControlPress { slot: Slot::More, item: Some(item), .. }) => identity_action(r, item),
                         _ => Act::None,
@@ -1089,6 +1109,13 @@ impl Page {
         }
     }
 
+    /// Keep a search Escape from repeating into the form after the search loses its focus.
+    pub(super) fn search_owns_key_repeat(&mut self, key: &KeyName, repeat: bool) -> bool {
+        if repeat { return *key == KeyName::Escape && (self.find_focus || self.find_escape); }
+        self.find_escape = *key == KeyName::Escape && self.find_focus;
+        false
+    }
+
     // ---------------- events ----------------
 
     pub fn key(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
@@ -1098,7 +1125,8 @@ impl Page {
     pub fn key_with_repeat(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> Act {
         if self.lines.is_some() {
             return match key {
-                KeyName::Escape => self.close_lines(false),
+                KeyName::Escape if !repeat => self.close_lines(false),
+                KeyName::Escape => Act::None,
                 KeyName::Enter if mods.ctrl => self.close_lines(true),
                 _ => Act::Unused,
             };
@@ -1175,8 +1203,9 @@ impl Page {
             Some((now, gfx, scale)) => self.form.pointer_press((x, y), mods, clicks, now, gfx, scale),
             None => self.form.press(x, y, mods, clicks),
         };
-        let a = if o == Outcome::Closed { Act::Redraw } else { self.outcome(o) };
-        match self.after_focus() { Act::None => a, b => b }
+        // A press may move focus. Commit the old row after the release, since a
+        // commit can rebuild the form and clear the target that is still held.
+        if o == Outcome::Closed { Act::Redraw } else { self.outcome(o) }
     }
 
     pub fn release(&mut self, x: f32, y: f32) -> Act { self.release_with(x, y, None) }
@@ -1188,7 +1217,21 @@ impl Page {
             Some((now, gfx, _)) => self.form.pointer_release((x, y), now, gfx),
             None => self.form.release(x, y),
         };
-        self.outcome(o)
+        self.finish_pointer(o)
+    }
+
+    pub(super) fn cancel_pointer(&mut self) -> Act {
+        let outcome = self.form.cancel();
+        self.finish_pointer(outcome)
+    }
+
+    fn finish_pointer(&mut self, outcome: Outcome) -> Act {
+        let action = self.outcome(outcome);
+        let pending = self.after_focus();
+        if pending == Act::None { return action; }
+        if matches!(action, Act::None | Act::Unused | Act::Redraw) { return pending; }
+        if pending != Act::Redraw { self.deferred.push(pending); }
+        action
     }
 
     /// A move on the route of [`press_with`](Self::press_with): a text drag extends its selection
@@ -1645,6 +1688,31 @@ mod tests {
     }
 
     #[test]
+    fn first_identity_click_survives_a_pending_text_change_and_form_rebuild() {
+        let mut page = Page::new(false, settings::Account::default());
+        page.srv = Some(crate::server_settings::demo_identities());
+        assert!(page.open_id("account"));
+        let id = page.row_by_key("account", "subAddressDelimiter").unwrap() as u32;
+        let identity = page.row_by_key("account", "server.ident.edit:i2").unwrap();
+        let fi = page.form_index(identity).unwrap();
+        let mut bitmap = mdshared_text::Bitmap::new(1280, 1600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        page.form.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 1280.0, 1600.0), true);
+        assert!(page.form.focus_row(id));
+        let plain = Mods::default();
+        page.key(&KeyName::Char('a'), Mods { ctrl: true, ..plain }, None);
+        page.key(&KeyName::Char('x'), plain, Some("bad"));
+        let button = page.form.slot_rect(fi, Slot::Button);
+        assert!(button.w > 0.0);
+        page.press(button.cx(), button.cy(), plain, 1);
+        assert!(page.pending.is_some());
+        assert_eq!(page.release(button.cx(), button.cy()), Act::Button("server.ident.edit:i2".into()));
+        assert!(page.pending.is_none());
+        assert!(matches!(page.take_deferred().as_slice(), [Act::Say(message)] if message.contains("delimiter")));
+    }
+
+    #[test]
     fn identity_overflow_pointer_escape_and_focus_after_reload() {
         let mut page = Page::new(false, settings::Account::default());
         page.srv = Some(crate::server_settings::demo_identities());
@@ -1817,10 +1885,9 @@ mod tests {
         let secret = "synthetic-provider-credential";
         let server = FakeServer::start(vec![Reply::json(401,
             r#"{"error":{"message":"synthetic-provider-credential denied"}}"#)]);
-        let mut config = crate::assistant::config::Settings {
+        let config = crate::assistant::config::Settings {
             openai_base_url: server.base.clone(), openai_model: "draft-model".into(), ..Default::default()
         };
-        config.set_key(crate::assistant::config::Kind::OpenAi, secret);
         let mut page = Page::new(true, settings::Account::default());
         page.ai_form = Some(config);
         assert!(page.open_id("ai"));
@@ -1841,6 +1908,8 @@ mod tests {
         assert!(page.form.is_secret_shown(id));
         assert!(page.form.focus_row(id));
         page.key(&KeyName::Char('a'), Mods { ctrl: true, ..Default::default() }, None);
+        page.key(&KeyName::Char('x'), Mods::default(), Some(secret));
+        assert!(page.pending.is_some());
         let menu = page.edit_menu(None).unwrap();
         assert!(!menu.iter().any(|item| item.enabled && matches!(item.id, MenuAction::Cut | MenuAction::Copy | MenuAction::Undo)));
         let button = page.form.slot_rect(fi, Slot::Button);
@@ -1855,6 +1924,61 @@ mod tests {
         assert!(page.form.is_secret_shown(id));
         page.hide_ai_keys();
         assert!(!page.form.is_secret_shown(id));
+    }
+
+    #[test]
+    fn multiline_editors_leave_held_escape_to_the_settings_guard() {
+        use mdshared_ui::host::{Event, KeyPress};
+        let mut page = Page::new(true, settings::Account::default());
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let area = Area::new(Rect::new(0.0, 0.0, 300.0, 200.0), Face::Ui, 13.0, 1.0);
+        let mods = Mods::default();
+        let escape = Event::Key(KeyPress { name: Some(KeyName::Escape), mods, text: None, repeat: true });
+        for key in ["ai.instructions", "ai.prompts", "server.sieve.text"] {
+            page.set_form_rows(vec![SettingRow { key: key.into(), kind: "textarea".into(), text: "Draft".into(), ..Default::default() }]);
+            assert_eq!(page.open_lines(0), Act::Redraw);
+            let lines = page.lines.as_mut().unwrap();
+            let (outcome, _) = lines.area.route(&mut gfx, area, true, mods, std::time::Instant::now(), &escape);
+            assert_eq!(outcome, mdshared_ui::textarea::Outcome::Unused);
+            assert_eq!(page.key_with_repeat(&KeyName::Escape, mods, None, true), Act::None);
+            assert_eq!(page.lines.as_ref().unwrap().area.text(), "Draft");
+            assert_eq!(page.key_with_repeat(&KeyName::Escape, mods, None, false), Act::Redraw);
+            assert!(page.lines.is_none());
+        }
+    }
+
+    #[test]
+    fn key_feedback_preserves_the_reentry_warning_and_expires_only_results() {
+        use mdshared_ui::menu::ChipTone;
+        let mut page = Page::new(true, settings::Account::default());
+        page.ai_form = Some(crate::assistant::config::Settings::load_from(
+            &json!({"assistant": {"openaiBaseUrl": "https://example.test/v1"}}),
+            &|name| (name == "ai-openai-key").then(|| "synthetic-legacy-key".into()),
+        ));
+        assert!(page.open_id("ai"));
+        let row = page.rows[page.row_by_key("ai", "ai.openaiKey").unwrap()].clone();
+        assert_eq!(row.desc, ai::KEY_REENTRY);
+        let test = "ai.test.openai";
+        page.set_ai_feedback(test.into(), "Testing…", None);
+        assert!(!page.expire_ai_feedback(test));
+        page.set_ai_feedback(test.into(), "synthetic-legacy-key denied", Some(false));
+        assert_eq!(page.row_status(&row), Some((format!("{} ••• denied", ai::KEY_REENTRY), ChipTone::Error)));
+        assert!(page.expire_ai_feedback(test));
+        assert_eq!(page.row_status(&row), None);
+        assert_eq!(page.rows[page.row_by_key("ai", "ai.openaiKey").unwrap()].desc, ai::KEY_REENTRY);
+    }
+
+    #[test]
+    fn search_consumes_held_escape_even_after_it_exits() {
+        let mut page = Page::new(false, settings::Account::default());
+        page.find_focus = true;
+        assert!(page.search_owns_key_repeat(&KeyName::Escape, true));
+        assert!(!page.search_owns_key_repeat(&KeyName::Escape, false));
+        assert!(page.search_owns_key_repeat(&KeyName::Escape, true));
+        page.find_focus = false;
+        assert!(page.search_owns_key_repeat(&KeyName::Escape, true));
+        assert!(!page.search_owns_key_repeat(&KeyName::Tab, false));
+        assert!(!page.search_owns_key_repeat(&KeyName::Escape, true));
     }
 
     #[test]
