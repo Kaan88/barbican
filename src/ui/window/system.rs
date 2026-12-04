@@ -311,7 +311,7 @@ impl Shell {
     }
 
     pub(super) fn tray_command(&mut self, cx: &mut Cx<'_, Msg>, id: u32) {
-        if self.account_transition_active() || self.ov.adding {
+        if matches!(id, desk::NEW | desk::CHECK) && (self.account_transition_active() || self.ov.adding) {
             self.launches.push_back(Launch::Tray(id));
         } else {
             self.run_tray_command(cx, id);
@@ -862,6 +862,7 @@ impl Shell {
             ("tray", "click" | "open") => { self.tray_command(cx, desk::OPEN); "ok".into() }
             ("tray", "new") => { self.tray_command(cx, desk::NEW); "ok".into() }
             ("tray", "check") => { self.tray_command(cx, desk::CHECK); "ok".into() }
+            ("tray", "quit") if self.demo => { self.tray_command(cx, desk::QUIT); "ok".into() }
             ("window", "close") => { self.close_window(cx); "ok".into() }
             // minimized and back (never activated: a background window stays one)
             ("window", "minimize") => { cx.minimize(); format!("ok minimized={:?}", cx.window().is_minimized()) }

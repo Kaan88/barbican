@@ -152,10 +152,31 @@ def run(exe, out, theme, port, fail=False):
         assert switched["view"] == "Mail" and switched["composer"]["title"] == "New message", switched
         time.sleep(0.5)
         send("screenshot " + str(out / "tray-on-success-app.png"), "ok")
+
+        send("composer discard")
+        assert shell()["composer"] is None
+        send("menu rail")
+        send("sleep 0.3")
+        send("menu-pick Add account")
+        assert shell()["session"] == "sign-in"
+        send("close-to-tray on")
+        send("window close")
+        assert json.loads(send("desk"))["hidden"]
+        handoff(out, app, "mailto:recipient@example.test?subject=Waiting%20for%20sign-in")
+        wait_until(lambda: shell()["pending_launches"] == 1)
+        send("tray open", "ok")
+        assert not json.loads(send("desk"))["hidden"]
+        assert shell()["session"] == "sign-in" and shell()["pending_launches"] == 1
+        send("screenshot " + str(out / "tray-open-sign-in-app.png"), "ok")
+        # Quit closes the fixture even with a mailto waiting for the sign-in.
+        send_result = app.send("tray quit")
+        assert send_result in ("ok", "timeout (connection closed)"), send_result
+        wait_until(lambda: app.p.poll() is not None, timeout=4)
+        assert app.p.poll() == 0
     finally:
         app.close()
         assert not app.foreground, app.foreground
-    print(f"{theme}: recovery draft and admin key protected, Contacts finished, IPC mailto followed Cancel and commit, and the queued tray draft opened on the incoming login")
+    print(f"{theme}: recovery and switch regressions passed, and tray Open and Quit worked with a link waiting for sign-in")
 
 
 if __name__ == "__main__":

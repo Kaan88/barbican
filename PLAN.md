@@ -2790,3 +2790,9 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Confirmed saves remove the local recovery record. Missing attachment names and sizes are kept in the server draft's private header and are read when reopening it. Old saved recovery records are excluded from recovery. Deleting a saved draft in webmail removes the copy and its attachment metadata together.
 - Startup retries unreadable keystore entries using the existing backoff and the exact saved UUID. Exhaustion opens the sign-in form with Try again. A confirmed missing UUID ends the attempt with an error.
 - Attachment transfer checks the two LoginIds. A notice pull finished by a previous client reschedules its queued refresh when the current client owns the same state key. Tray launches share the external-command queue and open on the account that remains after success or failure.
+
+### Round 11
+
+- A confirmed save whose recovery record cannot be deleted records the server draft ID alongside the local recovery file. The mark identifies the saved revision, so recovery skips it immediately, and startup retries deleting them without touching unsaved records.
+- Tray Open and Quit apply immediately, including when a hidden sign-in form has a mailto waiting. New Message and Check Mail still wait for the account transition.
+- Draft saves compute missing attachment metadata from the files present in that revision. The warning clears only after the server confirms a save with the replacement, and removing it before saving keeps the original warning.

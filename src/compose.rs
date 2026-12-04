@@ -10,6 +10,9 @@ use std::cell::RefCell;
 #[derive(Default, Clone)]
 struct State {
     attachments: Vec<Attachment>,
+    /// Prefix already in the opened or last confirmed draft. Only additions after it can
+    /// satisfy a missing part, including when a draft has several files of the same name.
+    saved_attachment_count: usize,
     draft_id: Option<String>,
     draft_account: Option<String>,
     answering: Option<String>,
@@ -698,7 +701,7 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
                     blob_id: a["blobId"].as_str().unwrap_or("").into(), name: a["name"].as_str().unwrap_or("attachment").into(),
                     mime: a["type"].as_str().unwrap_or("application/octet-stream").into(), size: a["size"].as_u64().unwrap_or(0) as usize,
                 }).collect();
-                ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = atts; s.quoted_inline = inline; s.forwarding = true; s.answering = m["id"].as_str().filter(|_| m["__jmap"].is_null()).map(String::from); });
+                ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = atts; s.saved_attachment_count = 0; s.quoted_inline = inline; s.forwarding = true; s.answering = m["id"].as_str().filter(|_| m["__jmap"].is_null()).map(String::from); });
             }
             ComposeKind::Reply | ComposeKind::ReplyAll => {
                 let fmt = |v: Vec<(String, String)>| -> Vec<String> { v.iter().map(|(n, e)| format_recipient(n, e)).collect() };
@@ -741,7 +744,7 @@ pub fn attach_original(m: &Value, name: &str) -> bool {
     let Some(blob) = m["blobId"].as_str().filter(|b| !b.is_empty()).map(String::from) else { return false };
     rte::set_doc(Doc { blocks: vec![Block::para("")] });
     let att = Attachment { blob_id: blob, name: name.into(), mime: "message/rfc822".into(), size: m["size"].as_u64().unwrap_or(0) as usize };
-    ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = vec![att]; s.quoted_inline.clear(); });
+    ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = vec![att]; s.saved_attachment_count = 0; s.quoted_inline.clear(); });
     true
 }
 
@@ -884,6 +887,7 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.attachments = plan.attachments;
+        s.saved_attachment_count = s.attachments.len();
         s.quoted_inline = quoted;
         s.reopened = true;
         s.draft_id = m["id"].as_str().map(String::from);
@@ -925,6 +929,9 @@ pub fn outgoing(f: &Fields) -> Outgoing {
         let s = s.borrow();
         let from = usize::try_from(f.from_index).ok().and_then(|i| s.identities.get(i)).cloned().unwrap_or_default();
         let from_email = from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').to_string()).unwrap_or(from);
+        let (missing_attachments, missing_files) = crate::recovery::draft_missing(
+            f.missing_attachments.as_deref(), &f.missing_files, &s.attachments[s.saved_attachment_count..],
+        );
         Outgoing {
             operation_scope: None,
             mail_account: s.draft_account.clone(),
@@ -945,8 +952,8 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             forwarding: s.forwarding,
             replaces_draft: s.draft_id.clone(),
             identity_id: usize::try_from(f.from_index).ok().and_then(|i| s.identity_ids.get(i)).cloned().filter(|x| !x.is_empty()),
-            missing_attachments: f.missing_attachments.clone(),
-            missing_files: f.missing_files.clone(),
+            missing_attachments,
+            missing_files,
             draft_signature: rte::html::signature_lines(&rte::doc()),
             hold_seconds: 0,
             send_at: None,
@@ -1043,11 +1050,19 @@ pub fn upload_files(c: &Client, files: Vec<std::path::PathBuf>) -> (Vec<Attachme
 
 pub fn add_attachments(v: Vec<Attachment>) { ST.with(|s| s.borrow_mut().attachments.extend(v)); }
 
+pub fn confirm_saved_attachments() {
+    ST.with(|s| { let mut s = s.borrow_mut(); s.saved_attachment_count = s.attachments.len(); });
+}
+
 /// The answered message's parts that are blobs of its own account: the attachments a forward
 /// carries and the inline pictures of the quote. Taken out of the composer (they are put back by
 /// [`put_carried`] once they are blobs of the account that sends).
 pub fn take_carried() -> (Vec<Attachment>, Vec<(String, Attachment)>) {
-    ST.with(|s| { let mut s = s.borrow_mut(); (std::mem::take(&mut s.attachments), std::mem::take(&mut s.quoted_inline)) })
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.saved_attachment_count = 0;
+        (std::mem::take(&mut s.attachments), std::mem::take(&mut s.quoted_inline))
+    })
 }
 
 /// Parts of [`take_carried`] back in the composer, as blobs of the account that sends.
@@ -1076,7 +1091,13 @@ pub fn rename_attachment(i: usize, name: &str) {
 }
 
 pub fn remove_attachment(i: usize) {
-    ST.with(|s| { let mut s = s.borrow_mut(); if i < s.attachments.len() { s.attachments.remove(i); } });
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        if i < s.attachments.len() {
+            s.attachments.remove(i);
+            if i < s.saved_attachment_count { s.saved_attachment_count -= 1; }
+        }
+    });
 }
 
 fn raster_filename(name: &str) -> bool {
@@ -2069,6 +2090,8 @@ impl Snapshot {
     /// Files that finished uploading after the composer was parked go into its state.
     pub fn add_attachments(&mut self, v: Vec<Attachment>) { self.0.attachments.extend(v); }
     pub fn attachment_count(&self) -> usize { self.0.attachments.len() }
+    pub fn added_attachments(&self) -> &[Attachment] { &self.0.attachments[self.0.saved_attachment_count..] }
+    pub fn confirm_saved_attachments(&mut self) { self.0.saved_attachment_count = self.0.attachments.len(); }
 }
 
 /// What a recovered draft (`recovery`) brings back of `compose`'s state: its threading, its
@@ -2099,6 +2122,7 @@ pub fn set_recovered(r: Recovered) {
         s.answering = r.answering;
         s.forwarding = r.forwarding;
         s.attachments = r.attachments;
+        s.saved_attachment_count = s.attachments.len();
         s.draft_id = r.draft_id;
         s.draft_account = r.draft_account;
         s.quoted_inline = r.quoted_inline;

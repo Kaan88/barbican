@@ -2,7 +2,7 @@
 mock = "shell-sign-in"
 demo = "mockups"
 theme = "dark"
-steps = ["signin found example.com", "sleep 0.8"]
+steps = ["signin found example.com", "close-to-tray on", "window close", 'desk ?? "hidden":true', "tray open", 'desk ?? "hidden":false', "sleep 0.8"]
 
 [[probe]]
 id = "B6.card-w"

@@ -782,13 +782,14 @@ impl Composer {
         }
     }
 
-    /// The form with what is typed in the recipient fields counted (what a draft keeps).
-    pub fn attachments_readded(&mut self, added: &[crate::jmap::Attachment]) {
+    /// Update the warning only once the server holds the saved attachments.
+    pub fn draft_attachments_saved(&mut self, missing: Vec<(String, usize)>) {
         if self.missing_files.is_empty() { return; }
-        crate::recovery::note_attachments(&mut self.missing_files, added);
-        self.missing = crate::recovery::attachment_warning(&self.missing_files);
+        self.missing = crate::recovery::attachment_warning(&missing);
+        self.missing_files = missing;
     }
 
+    /// The form with what is typed in the recipient fields counted (what a draft keeps).
     pub fn saved_form(&self) -> Fields {
         let mut f = self.form();
         for (field, typed) in [&mut f.to, &mut f.cc, &mut f.bcc].into_iter().zip(f.typed.iter_mut()) {
@@ -2549,6 +2550,38 @@ pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_readded_attachment_before_save_keeps_the_missing_warning() {
+        let file = |blob: &str| crate::jmap::Attachment {
+            blob_id: blob.into(), name: "budget.pdf".into(), mime: "application/pdf".into(), size: 12,
+        };
+        compose::reset();
+        let mut composer = Composer::new("Draft", "", &compose::Opening::default());
+        compose::add_attachments(vec![file("already-on-draft")]);
+        compose::confirm_saved_attachments();
+        let expected = vec![("budget.pdf".to_owned(), 12)];
+        composer.missing = crate::recovery::attachment_warning(&expected);
+        composer.missing_files.clone_from(&expected);
+        let draft = |composer: &Composer| compose::outgoing(&composer.saved_form());
+
+        assert_eq!(draft(&composer).missing_files, expected, "the existing duplicate cannot satisfy the warning");
+        compose::add_attachments(vec![file("replacement")]);
+        assert!(draft(&composer).missing_files.is_empty(), "a save with the replacement needs no header");
+        assert_eq!(composer.missing.as_deref(), Some("Attachment budget.pdf needs re-adding"));
+        compose::remove_attachment(1);
+        let without_replacement = draft(&composer);
+        assert_eq!(without_replacement.missing_files, expected);
+        assert_eq!(without_replacement.missing_attachments.as_deref(), Some("Attachment budget.pdf needs re-adding"));
+
+        compose::add_attachments(vec![file("replacement-again")]);
+        composer.draft_attachments_saved(draft(&composer).missing_files);
+        compose::confirm_saved_attachments();
+        assert!(composer.missing.is_none());
+        compose::remove_attachment(1);
+        assert!(draft(&composer).missing_files.is_empty(), "the replacement was already saved");
+        compose::reset();
+    }
 
     #[test]
     fn writing_replace_keeps_rich_runs_and_undo_restores_draft() {

@@ -213,7 +213,7 @@ impl Entry {
     fn from_json(v: &Value) -> Option<Entry> {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let list = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-        // Round 9 kept already-saved copies in this file. They are never recovery candidates.
+        // Round 9 kept already-saved copies in the draft file.
         if v["savedCopy"] == true { return None; }
         let id = v["id"].as_str()?.to_string();
         let attachments = serde_json::from_value(v["attachments"].clone()).ok();
@@ -259,27 +259,55 @@ fn path() -> PathBuf { crate::account_data_dir().join("recovery").join("drafts.j
 
 pub(crate) fn read_at(p: &Path) -> Vec<Entry> { read_checked(p).unwrap_or_default() }
 
+fn saved_marks_path(path: &Path) -> PathBuf { path.with_file_name("saved-drafts.json") }
+
+fn saved_marks(path: &Path) -> std::io::Result<Map<String, Value>> {
+    match std::fs::read_to_string(saved_marks_path(path)) {
+        Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Use the recorded revision, since later unsaved edits can reuse the same recovery ID.
+fn saved_mark_key(record: &Value) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(record.to_string().as_bytes()))
+}
+
+fn saved_record(record: &Value, marks: &Map<String, Value>) -> bool {
+    record["savedCopy"] == true || (!marks.is_empty() && marks.contains_key(&saved_mark_key(record)))
+}
+
 fn read_checked(p: &Path) -> std::io::Result<Vec<Entry>> {
+    let marks = saved_marks(p)?;
+    let items = read_items_at(p)?;
+    Ok(items.iter().filter(|record| !saved_record(record, &marks)).filter_map(Entry::from_json).collect())
+}
+
+fn read_items_at(p: &Path) -> std::io::Result<Vec<Value>> {
     let text = match std::fs::read_to_string(p) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(error) => return Err(error),
     };
-    let value: Value = serde_json::from_str(&text).map_err(std::io::Error::other)?;
-    let drafts = value["drafts"].as_array().ok_or_else(|| std::io::Error::other("Draft recovery entries are missing."))?;
-    Ok(drafts.iter().filter_map(Entry::from_json).collect())
+    let mut value: Value = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    value.get_mut("drafts").and_then(Value::as_array_mut).map(std::mem::take)
+        .ok_or_else(|| std::io::Error::other("Draft recovery entries are missing."))
 }
 
-fn write_at(p: &Path, all: &[Entry]) -> std::io::Result<()> {
-    if all.is_empty() {
+fn write_items_at(p: &Path, items: Vec<Value>) -> std::io::Result<()> {
+    if items.is_empty() {
         return match std::fs::remove_file(p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             result => result,
         };
     }
-    let mut m = Map::new();
-    m.insert("drafts".into(), Value::Array(all.iter().map(Entry::to_json).collect()));
-    crate::settings::write_file(p, &m)
+    crate::settings::write_file(p, &Map::from_iter([("drafts".into(), Value::Array(items))]))
+}
+
+fn write_at(p: &Path, all: &[Entry]) -> std::io::Result<()> {
+    write_items_at(p, all.iter().map(Entry::to_json).collect())
 }
 
 pub(crate) fn put_at(p: &Path, mut e: Entry) -> std::io::Result<()> {
@@ -317,11 +345,59 @@ pub fn note_attachments(missing: &mut Vec<(String, usize)>, added: &[Attachment]
     }
 }
 
+/// Calculate the missing-file header from the attachments that will actually be saved.
+pub fn draft_missing(warning: Option<&str>, expected: &[(String, usize)], added: &[Attachment])
+    -> (Option<String>, Vec<(String, usize)>)
+{
+    if expected.is_empty() { return (warning.map(str::to_owned), Vec::new()); }
+    let mut missing = expected.to_vec();
+    note_attachments(&mut missing, added);
+    (attachment_warning(&missing), missing)
+}
+
 fn remove_at(p: &Path, id: &str) -> std::io::Result<()> {
     let all = read_checked(p)?;
     if !all.iter().any(|x| x.id == id) { return Ok(()); }
     write_at(p, &all.into_iter().filter(|x| x.id != id).collect::<Vec<_>>())
 }
+
+fn confirm_saved_at(p: &Path, id: &str, draft: &str,
+    remove: impl FnOnce(&Path, &str) -> std::io::Result<()>) -> std::io::Result<()>
+{
+    if remove(p, id).is_ok() { return Ok(()); }
+    let items = read_items_at(p)?;
+    let Some(record) = items.iter().find(|record| record["id"] == id) else { return Ok(()); };
+    let mut marks = saved_marks(p)?;
+    marks.insert(saved_mark_key(record), json!(draft));
+    // A file open without delete sharing may also refuse replacement. Store the mark beside it.
+    crate::settings::write_file(&saved_marks_path(p), &marks)
+}
+
+/// The server confirmed this revision. A failed removal leaves a durable marker which recovery
+/// readers skip, even if startup cannot yet clean up the marked record.
+pub fn confirm_saved(id: &str, draft: &str) -> std::io::Result<()> {
+    if id.is_empty() { return Ok(()); }
+    let path = path();
+    let _lock = lock_at(&path)?;
+    confirm_saved_at(&path, id, draft, remove_at)
+}
+
+fn prune_saved_at(path: &Path) -> std::io::Result<()> {
+    let marks_path = saved_marks_path(path);
+    if !path.try_exists()? && !marks_path.try_exists()? { return Ok(()); }
+    let _lock = lock_at(path)?;
+    let mut items = read_items_at(path)?;
+    let marks = saved_marks(path)?;
+    let before = items.len();
+    items.retain(|record| !saved_record(record, &marks));
+    if before != items.len() { write_items_at(path, items)?; }
+    match std::fs::remove_file(marks_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub fn prune_saved() -> std::io::Result<()> { prune_saved_at(&path()) }
 
 #[cfg(test)]
 fn forget_at(p: &Path, account: &str) {
@@ -329,6 +405,8 @@ fn forget_at(p: &Path, account: &str) {
     if !all.iter().any(|x| x.account == account) { return; }
     let _ = write_at(p, &all.into_iter().filter(|x| x.account != account).collect::<Vec<_>>());
 }
+
+pub(crate) const CLEANUP_FAILED: &str = "Draft saved, but local recovery could not be updated.";
 
 pub(crate) const WRITE_FAILED: &str = "Could not save draft recovery. Retrying…";
 
@@ -427,6 +505,39 @@ mod tests {
         };
         let o = Outgoing { identity_id: Some("ident-b".into()), ..o };
         Entry::from_outgoing(id, account, "Reply", "e1", 2, &o)
+    }
+
+    #[test]
+    fn a_failed_recovery_delete_marks_the_confirmed_save_and_startup_never_offers_it() {
+        let path = tmp("confirmed-delete-failure");
+        let login = crate::login_store::new_id();
+        put_at(&path, sample("saved", &login)).unwrap();
+        put_at(&path, sample("unsaved", &login)).unwrap();
+        #[cfg(windows)]
+        let blocked = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ alone: the source is readable, but cannot be replaced or deleted.
+            let blocked = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+            confirm_saved_at(&path, "saved", "server-draft", remove_at).unwrap();
+            assert!(prune_saved_at(&path).is_err(), "the mark survives a failed startup cleanup");
+            blocked
+        };
+        #[cfg(not(windows))]
+        confirm_saved_at(&path, "saved", "server-draft", |_, _| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fixture deletion failed"))
+        }).unwrap();
+
+        let items = read_items_at(&path).unwrap();
+        assert_eq!(saved_marks(&path).unwrap()[&saved_mark_key(&items[0])], "server-draft");
+        assert_eq!(left_at(&path, &login, &[]).iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["unsaved"]);
+        assert_eq!(removed_at(&path, &[]).unwrap().len(), 1);
+        #[cfg(windows)]
+        drop(blocked);
+        prune_saved_at(&path).unwrap();
+        let items = read_items_at(&path).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "unsaved");
+        assert!(!saved_marks_path(&path).exists());
     }
 
     #[test]

@@ -2116,17 +2116,29 @@ impl Shell {
         let queued = crate::autosave::finish(gen, ok.then_some(key));
         // the server holds what the recovery store keeps: its entry goes now, not at the next tick
         // (a crash in between would offer back a draft that is already in Drafts)
-        if ok { self.refresh_protected_drafts(); self.recovery_saved(key); }
+        let mut cleanup_failed = false;
+        if let Some(draft) = r.as_ref().ok().filter(|_| ok) {
+            self.refresh_protected_drafts();
+            cleanup_failed = !self.recovery_saved(key, draft);
+            if let Some(k) = self.composer.as_mut() {
+                let form = k.saved_form();
+                if compose::content_key(&form) == key {
+                    k.draft_attachments_saved(compose::outgoing(&form).missing_files);
+                    compose::confirm_saved_attachments();
+                }
+            }
+        }
         if let Some(k) = self.composer.as_mut() {
             if close && k.busy == Some("Saving\u{2026}") { k.busy = None; }
             match &r {
+                Ok(_) if cleanup_failed => { k.note = crate::recovery::CLEANUP_FAILED.into(); k.note_error = true; }
                 Ok(_) => { k.note = "Draft saved".into(); k.note_error = false; }
                 Err(e) => { k.note = format!("Draft not saved: {e}"); k.note_error = true; }
             }
         }
         if close && ok {
             self.composer_gone(cx, false);
-            self.status = "Draft saved.".into();
+            self.status = if cleanup_failed { crate::recovery::CLEANUP_FAILED } else { "Draft saved." }.into();
         }
         match queued {
             Some(crate::autosave::Queued::Send) => self.compose_send(cx, None),

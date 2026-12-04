@@ -1001,6 +1001,7 @@ fn main() -> std::io::Result<()> {
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
         Start::Window { demo } => {
             let _ = fresh_start::prepare(&config_dir());
+            let _ = recovery::prune_saved();
             ui::run(demo)
         },
         Start::DemoRefused => {
