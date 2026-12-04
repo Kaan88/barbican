@@ -7,9 +7,6 @@
 //!   stores/filter-store.ts readVacationFilters / syncVacationWithFilters,
 //!   lib/sieve/vacation-audience.ts, lib/sieve/vacation-forward.ts; the Sieve itself is
 //!   `sieve::generate_meta`).
-//! * "Block my calendar": one busy event with the UID `bulwark-ooo-<accountId>` (Bulwark
-//!   lib/vacation-calendar.ts). Everything that decides or formats is pure and tested here;
-//!   the JMAP calls are thin.
 use crate::jmap::Client;
 use crate::sieve;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
@@ -621,211 +618,12 @@ pub fn show_moment(stored: &str, tz: Tz) -> String {
     if is_day_start(t, tz) { l.format("%Y-%m-%d").to_string() } else { l.format("%Y-%m-%d %H:%M").to_string() }
 }
 
-// ---------------------------------------------------------------------------------------------
-// the calendar block (lib/vacation-calendar.ts)
-// ---------------------------------------------------------------------------------------------
-
-pub const OOO_UID_PREFIX: &str = "bulwark-ooo-";
-/// The keyword (iCalendar CATEGORIES) on the busy event.
-pub const OOO_KEYWORD: &str = "bulwark-out-of-office";
-/// The event title when the reply has no subject (English on purpose: colleagues see it).
-pub const OUT_OF_OFFICE_TITLE: &str = "Out of office";
-
-pub fn ooo_uid(account: &str) -> String { format!("{OOO_UID_PREFIX}{account}") }
-
-/// What the vacation response says, as far as the block cares.
+/// The fields of the last saved automatic reply used to plan filter updates.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Reply { pub is_enabled: bool, pub from: Option<String>, pub to: Option<String>, pub subject: String }
+pub struct Reply { pub is_enabled: bool, pub from: Option<String>, pub to: Option<String> }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Trigger { Save, Load }
-
-#[derive(Debug, PartialEq)]
-pub enum Decision {
-    None,
-    Create(DateTime<Utc>, DateTime<Utc>),
-    Update(DateTime<Utc>, DateTime<Utc>),
-    Destroy,
-    EndNow(DateTime<Utc>),
-}
-
-pub struct DecisionInput<'a> {
-    pub block: bool,
-    pub reply: &'a Reply,
-    pub event: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    /// The times last written, as ISO instants.
-    pub last: Option<(String, String)>,
-    /// The reply's dates before the change at hand.
-    pub previous: Option<(Option<String>, Option<String>)>,
-    pub marked: bool,
-    pub now: DateTime<Utc>,
-    pub trigger: Trigger,
-}
-
-fn instant(s: &Option<String>) -> Option<DateTime<Utc>> {
-    s.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc))
-}
-
-fn same_instant(a: DateTime<Utc>, b: &str) -> bool { DateTime::parse_from_rfc3339(b).is_ok_and(|b| b.with_timezone(&Utc) == a) }
-
-/// What to do with the busy event, by the rules of Bulwark's decideBlock.
-pub fn decide_block(i: &DecisionInput) -> Decision {
-    let (from, to) = (instant(&i.reply.from), instant(&i.reply.to));
-    let dates_usable = matches!((from, to), (Some(f), Some(t)) if t > f);
-    let wanted = i.block && i.reply.is_enabled && dates_usable;
-    let ran_out = i.reply.is_enabled && to.is_some_and(|t| t <= i.now);
-    if let Some((es, ee)) = i.event {
-        let matches_last = i.last.as_ref().is_some_and(|(s, e)| same_instant(es, s) && same_instant(ee, e));
-        let matches_prev = i.previous.as_ref().is_some_and(|(f, t)| matches!((f, t), (Some(f), Some(t)) if same_instant(es, f) && same_instant(ee, t)));
-        let marked_on_load = i.last.is_none() && i.marked && i.trigger == Trigger::Load;
-        if !matches_last && !matches_prev && !marked_on_load { return Decision::None; }
-        if wanted {
-            let (f, t) = (from.unwrap(), to.unwrap());
-            if ran_out || (es == f && ee == t) { return Decision::None; }
-            return Decision::Update(f, t);
-        }
-        if ran_out || ee <= i.now { return Decision::None; }
-        if es > i.now { return Decision::Destroy; }
-        return Decision::EndNow(i.now);
-    }
-    if !wanted || ran_out { return Decision::None; }
-    let (f, t) = (from.unwrap(), to.unwrap());
-    if i.trigger == Trigger::Load && i.last.as_ref().is_some_and(|(s, e)| same_instant(f, s) && same_instant(t, e)) {
-        // it was there for these dates and someone deleted it: that sticks
-        return Decision::None;
-    }
-    Decision::Create(f, t)
-}
-
-/// ISO 8601 duration of a span, in days, hours and minutes.
-pub fn iso_duration(ms: i64) -> String {
-    let total = (ms.max(0) as f64 / 60000.0).round() as i64;
-    let (days, hours, minutes) = (total / 1440, (total % 1440) / 60, total % 60);
-    let time = format!("{}{}", if hours > 0 { format!("{hours}H") } else { String::new() }, if minutes > 0 { format!("{minutes}M") } else { String::new() });
-    if days == 0 && time.is_empty() { return "PT0S".into(); }
-    format!("P{}{}", if days > 0 { format!("{days}D") } else { String::new() }, if time.is_empty() { String::new() } else { format!("T{time}") })
-}
-
-/// The event's time fields for a span: all-day when both ends start their day in `tz`, timed in the
-/// zone otherwise (blockTimes).
-pub fn block_times(start: DateTime<Utc>, end: DateTime<Utc>, tz: Tz) -> Value {
-    let (a, b) = (start.with_timezone(&tz).naive_local(), end.with_timezone(&tz).naive_local());
-    if is_day_start(start, tz) && is_day_start(end, tz) {
-        let days = (b.date() - a.date()).num_days();
-        return json!({"start": format!("{}T00:00:00", a.date().format("%Y-%m-%d")), "duration": format!("P{days}D"), "timeZone": null, "showWithoutTime": true});
-    }
-    json!({"start": a.format("%Y-%m-%dT%H:%M:%S").to_string(), "duration": iso_duration((end - start).num_milliseconds()), "timeZone": tz.name(), "showWithoutTime": false})
-}
-
-/// Seconds of an ISO 8601 duration (`P1DT2H30M`, `P2W`, `PT90S`).
-pub fn duration_secs(d: &str) -> Option<i64> {
-    let rest = d.strip_prefix('P')?;
-    let (date, time) = match rest.split_once('T') { Some((a, b)) => (a, b), None => (rest, "") };
-    let mut total = 0i64;
-    for (part, units) in [(date, [('W', 604800), ('D', 86400)].as_slice()), (time, [('H', 3600), ('M', 60), ('S', 1)].as_slice())] {
-        let mut num = String::new();
-        for ch in part.chars() {
-            if ch.is_ascii_digit() { num.push(ch); continue; }
-            let (_, mult) = units.iter().find(|(u, _)| *u == ch)?;
-            // a server's value: too big to be a span is no span (never an overflow)
-            total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(*mult)?)?;
-            num.clear();
-        }
-        if !num.is_empty() { return None; }
-    }
-    Some(total)
-}
-
-/// The instants an event covers, read the way `block_times` writes them (eventSpan).
-pub fn event_span(ev: &Value, tz: Tz) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    let start = ev["start"].as_str()?;
-    let naive = NaiveDateTime::parse_from_str(start, "%Y-%m-%dT%H:%M:%S").ok()?;
-    let all_day = ev["showWithoutTime"] == true;
-    let zone: Tz = if all_day { tz } else { ev["timeZone"].as_str().and_then(|z| z.parse().ok()).unwrap_or(tz) };
-    let secs = duration_secs(ev["duration"].as_str().unwrap_or("PT0S")).unwrap_or(0);
-    if all_day {
-        let day = naive.date();
-        let days = (secs as f64 / 86400.0).round() as i64;
-        let s = day_start(day, zone)?;
-        let e = day_start(day.checked_add_signed(Duration::try_days(days)?)?, zone)?;
-        return Some((s, e));
-    }
-    let s = zone.from_local_datetime(&naive).earliest()?.with_timezone(&Utc);
-    Some((s, s.checked_add_signed(Duration::try_seconds(secs)?)?))
-}
-
-/// The calendar a block goes into: the default one the user may add events to (blockCalendar).
-pub fn block_calendar(calendars: &[Value]) -> Option<&Value> {
-    let own: Vec<&Value> = calendars.iter().filter(|c| c["isTasksOnly"] != true).collect();
-    let cal = own.iter().find(|c| c["isDefault"] == true).or(own.first()).copied()?;
-    let r = &cal["myRights"];
-    if r.is_null() || r["mayWriteAll"] == true || r["mayWriteOwn"] == true { Some(cal) } else { None }
-}
-
-/// The event to create for a span (the fields of syncVacationBlock's `create`).
-pub fn new_block_event(account: &str, calendar_id: &str, subject: &str, start: DateTime<Utc>, end: DateTime<Utc>, tz: Tz) -> Value {
-    let mut ev = json!({
-        "@type": "Event", "uid": ooo_uid(account), "title": title_for(subject), "calendarIds": {calendar_id: true},
-        "freeBusyStatus": "busy", "privacy": "public", "status": "confirmed", "keywords": {OOO_KEYWORD: true},
-    });
-    for (k, v) in block_times(start, end, tz).as_object().cloned().unwrap_or_default() { ev[k] = v; }
-    ev
-}
-
-fn title_for(subject: &str) -> String { if subject.trim().is_empty() { OUT_OF_OFFICE_TITLE.into() } else { subject.trim().into() } }
-
-/// The record of the span last written for `account`, from the `vacationCalendarBlocks` pref.
-pub fn block_record(blocks: Option<&Value>, account: &str) -> Option<(String, String)> {
-    let o = blocks?.get(account)?.as_object()?;
-    Some((o.get("start")?.as_str()?.to_string(), o.get("end")?.as_str()?.to_string()))
-}
-
-/// The `vacationCalendarBlocks` pref with `account`'s record set (or removed).
-pub fn with_block(blocks: Option<&Value>, account: &str, block: Option<(DateTime<Utc>, DateTime<Utc>)>) -> Value {
-    let mut m = blocks.cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
-    match block {
-        Some((s, e)) => m[account] = json!({"start": s.to_rfc3339_opts(chrono::SecondsFormat::Millis, true), "end": e.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)}),
-        None => { m.as_object_mut().map(|o| o.remove(account)); }
-    }
-    m
-}
-
-/// The record of `key` (server, login and account: `Client::key_for`), else one an older
-/// version wrote under the bare account id.
-pub fn block_record_for(blocks: Option<&Value>, key: &str, legacy_id: &str) -> Option<(String, String)> {
-    block_record(blocks, key).or_else(|| block_record(blocks, legacy_id))
-}
-
-/// The pref with `key`'s record set (or removed), and the older bare-id record it replaces gone.
-pub fn with_block_for(blocks: Option<&Value>, key: &str, legacy_id: &str, block: Option<(DateTime<Utc>, DateTime<Utc>)>) -> Value {
-    with_block(Some(&with_block(blocks, legacy_id, None)), key, block)
-}
-
-/// Through the live settings (under their lock), so the settings page's next save keeps it.
-fn remember(key: &str, legacy_id: &str, block: Option<(DateTime<Utc>, DateTime<Utc>)>) {
-    crate::settings::update_pref("vacationCalendarBlocks", |cur| with_block_for(cur, key, legacy_id, block));
-}
-
-fn last_written(key: &str, legacy_id: &str) -> Option<(String, String)> {
-    let mut r = None;
-    crate::settings::with_live(|s| r = block_record_for(s.prefs.get("vacationCalendarBlocks"), key, legacy_id));
-    r
-}
-
-/// Whether the block is on: the "Block my calendar" setting, on by default. Takes the live
-/// settings' lock: never call it while holding them (use [`block_setting_in`]).
-pub fn block_setting() -> bool {
-    let mut on = true;
-    crate::settings::with_live(|s| on = block_setting_in(s));
-    on
-}
-
-/// [`block_setting`] read from settings the caller already holds.
-pub fn block_setting_in(s: &crate::settings::Settings) -> bool { s.bool("vacationBlockCalendar", true) }
-
-/// Runs `f` with the account's out-of-office writes held, so two saves (or a save and the load
-/// sync) never interleave their script and calendar writes. Called again on the same thread it
-/// just runs.
+/// Runs `f` with the account's out-of-office writes held so two saves cannot interleave.
+/// A nested call on the same thread runs under the existing lock.
 pub fn serialized<T>(c: &Client, f: impl FnOnce() -> T) -> T {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::collections::HashMap;
@@ -844,82 +642,11 @@ pub fn serialized<T>(c: &Client, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Bring the busy event in line with the reply. Never throws into the save: the caller logs.
-pub fn sync_block(c: &Client, reply: &Reply, trigger: Trigger, previous: Option<(Option<String>, Option<String>)>) -> Result<&'static str, String> {
-    if !c.has("urn:ietf:params:jmap:calendars") { return Ok("none"); }
-    let acc = c.account_for("urn:ietf:params:jmap:calendars");
-    let tz = user_tz();
-    let r = c.call(json!([
-        ["CalendarEvent/query", {"accountId": acc, "filter": {"uid": ooo_uid(&acc)}, "limit": 1}, "q"],
-        ["CalendarEvent/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "CalendarEvent/query", "path": "/ids"},
-            "properties": ["id", "start", "duration", "timeZone", "showWithoutTime", "keywords"]}, "g"],
-    ]))?;
-    let found = r[1][1]["list"].as_array().and_then(|l| l.first()).cloned();
-    let span = found.as_ref().and_then(|f| event_span(f, tz));
-    // ours, but its times cannot be read (a duration past what a date can hold): left alone, as
-    // Bulwark does; a new one would only be a second event with the same UID
-    if found.is_some() && span.is_none() { return Ok("unreadable"); }
-    let rec = c.key_for(&acc);
-    let last = last_written(&rec, &acc);
-    let marked = found.as_ref().is_some_and(|f| f["keywords"][OOO_KEYWORD] == true);
-    let block = block_setting();
-    let now = Utc::now();
-    let decision = decide_block(&DecisionInput { block, reply, event: span, last: last.clone(), previous, marked, now, trigger });
-    let id = found.as_ref().and_then(|f| f["id"].as_str()).unwrap_or("").to_string();
-    let set = |args: Value| -> Result<Value, String> {
-        let mut a = args;
-        a["accountId"] = json!(acc);
-        a["sendSchedulingMessages"] = json!(false);
-        let r = c.call(json!([["CalendarEvent/set", a, "s"]]))?;
-        for k in ["notCreated", "notUpdated", "notDestroyed"] {
-            if let Some(e) = r[0][1][k].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
-        }
-        Ok(r[0][1].clone())
-    };
-    match decision {
-        Decision::None => {
-            if found.is_none() && last.is_some() && !(reply.is_enabled && block) { remember(&rec, &acc, None); }
-            Ok("none")
-        }
-        Decision::Create(s, e) => {
-            let cals = c.call(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": ["id", "isDefault", "myRights", "isTasksOnly"]}, "c"]]))?;
-            let list = cals[0][1]["list"].as_array().cloned().unwrap_or_default();
-            let Some(cal) = block_calendar(&list) else { return Ok("no-calendar") };
-            set(json!({"create": {"e": new_block_event(&acc, cal["id"].as_str().unwrap_or(""), &reply.subject, s, e, tz)}}))?;
-            remember(&rec, &acc, Some((s, e)));
-            Ok("create")
-        }
-        Decision::Update(s, e) => {
-            let mut patch = block_times(s, e, tz);
-            patch["title"] = json!(title_for(&reply.subject));
-            patch[format!("keywords/{OOO_KEYWORD}")] = json!(true);
-            set(json!({"update": {id: patch}}))?;
-            remember(&rec, &acc, Some((s, e)));
-            Ok("update")
-        }
-        Decision::EndNow(now_end) => {
-            let (start, _) = span.ok_or("event has no times")?;
-            // whole minutes: Stalwart stores the duration in them
-            let end = std::cmp::max(start + Duration::seconds(60), Utc.timestamp_opt((now_end.timestamp() + 59) / 60 * 60, 0).single().unwrap_or(now_end));
-            set(json!({"update": {id: block_times(start, end, tz)}}))?;
-            let written = event_span(&block_times(start, end, tz), tz).map(|x| x.1).unwrap_or(end);
-            remember(&rec, &acc, Some((start, written)));
-            Ok("end-now")
-        }
-        Decision::Destroy => {
-            set(json!({"destroy": [id]}))?;
-            remember(&rec, &acc, None);
-            Ok("destroy")
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn t(s: &str) -> DateTime<Utc> { DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc) }
-    fn reply(on: bool, from: Option<&str>, to: Option<&str>) -> Reply { Reply { is_enabled: on, from: from.map(Into::into), to: to.map(Into::into), subject: "Away".into() } }
     fn doms(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
 
     #[test]
@@ -1090,92 +817,6 @@ mod tests {
     }
 
     #[test]
-    fn calendar_times_are_all_day_or_timed() {
-        let berlin: Tz = "Europe/Berlin".parse().unwrap();
-        let all_day = block_times(t("2026-10-04T22:00:00Z"), t("2026-10-11T22:00:00Z"), berlin);
-        assert_eq!(all_day, json!({"start": "2026-10-05T00:00:00", "duration": "P7D", "timeZone": null, "showWithoutTime": true}));
-        assert_eq!(event_span(&all_day, berlin), Some((t("2026-10-04T22:00:00Z"), t("2026-10-11T22:00:00Z"))));
-        let timed = block_times(t("2026-10-05T06:30:00Z"), t("2026-10-05T16:00:00Z"), berlin);
-        assert_eq!(timed, json!({"start": "2026-10-05T08:30:00", "duration": "PT9H30M", "timeZone": "Europe/Berlin", "showWithoutTime": false}));
-        assert_eq!(event_span(&timed, berlin), Some((t("2026-10-05T06:30:00Z"), t("2026-10-05T16:00:00Z"))));
-        assert_eq!(iso_duration(0), "PT0S");
-        assert_eq!(iso_duration(26 * 3600 * 1000), "P1DT2H");
-        assert_eq!(duration_secs("P1DT2H30M"), Some(95400));
-        assert_eq!(duration_secs("P2W"), Some(1209600));
-        assert_eq!(duration_secs("PT5"), None);
-    }
-
-    #[test]
-    fn the_event_carries_bulwarks_uid_and_marks() {
-        let ev = new_block_event("a1", "cal9", "  ", t("2026-10-05T06:30:00Z"), t("2026-10-05T16:00:00Z"), chrono_tz::UTC);
-        assert_eq!(ev["uid"], "bulwark-ooo-a1");
-        assert_eq!(ev["title"], "Out of office");
-        assert_eq!(ev["calendarIds"], json!({"cal9": true}));
-        assert_eq!(ev["freeBusyStatus"], "busy");
-        assert_eq!(ev["privacy"], "public");
-        assert_eq!(ev["status"], "confirmed");
-        assert_eq!(ev["keywords"], json!({"bulwark-out-of-office": true}));
-        assert_eq!(ev["start"], "2026-10-05T06:30:00");
-        let cals = vec![json!({"id": "t", "isTasksOnly": true, "isDefault": true}), json!({"id": "c1"}), json!({"id": "c2", "isDefault": true, "myRights": {"mayWriteAll": true}})];
-        assert_eq!(block_calendar(&cals).unwrap()["id"], "c2");
-        let ro = vec![json!({"id": "c", "isDefault": true, "myRights": {"mayWriteAll": false, "mayWriteOwn": false}})];
-        assert!(block_calendar(&ro).is_none());
-    }
-
-    fn input<'a>(r: &'a Reply, event: Option<(&str, &str)>, last: Option<(&str, &str)>, trigger: Trigger, now: &str) -> DecisionInput<'a> {
-        DecisionInput { block: true, reply: r, event: event.map(|(a, b)| (t(a), t(b))), last: last.map(|(a, b)| (a.into(), b.into())),
-            previous: None, marked: false, now: t(now), trigger }
-    }
-    const FROM: &str = "2026-10-05T00:00:00Z";
-    const TO: &str = "2026-10-12T00:00:00Z";
-
-    #[test]
-    fn block_decisions_follow_bulwark() {
-        let on = reply(true, Some(FROM), Some(TO));
-        // no event yet: create it for the dates
-        assert_eq!(decide_block(&input(&on, None, None, Trigger::Save, "2026-09-30T00:00:00Z")), Decision::Create(t(FROM), t(TO)));
-        // reply off or no dates: nothing
-        assert_eq!(decide_block(&input(&reply(false, Some(FROM), Some(TO)), None, None, Trigger::Save, "2026-09-30T00:00:00Z")), Decision::None);
-        assert_eq!(decide_block(&input(&reply(true, Some(FROM), None), None, None, Trigger::Save, "2026-09-30T00:00:00Z")), Decision::None);
-        let mut off = input(&on, None, None, Trigger::Save, "2026-09-30T00:00:00Z");
-        off.block = false;
-        assert_eq!(decide_block(&off), Decision::None);
-        // an event we wrote with other dates is moved
-        let moved = reply(true, Some("2026-10-06T00:00:00Z"), Some(TO));
-        assert_eq!(decide_block(&input(&moved, Some((FROM, TO)), Some((FROM, TO)), Trigger::Save, "2026-09-30T00:00:00Z")), Decision::Update(t("2026-10-06T00:00:00Z"), t(TO)));
-        // the same dates: nothing
-        assert_eq!(decide_block(&input(&on, Some((FROM, TO)), Some((FROM, TO)), Trigger::Save, "2026-09-30T00:00:00Z")), Decision::None);
-        // someone edited the event: left alone
-        assert_eq!(decide_block(&input(&moved, Some(("2026-10-07T00:00:00Z", TO)), Some((FROM, TO)), Trigger::Save, "2026-09-30T00:00:00Z")), Decision::None);
-        // the reply switched off: a future event goes, a running one ends now, a past one stays
-        let off = reply(false, Some(FROM), Some(TO));
-        assert_eq!(decide_block(&input(&off, Some((FROM, TO)), Some((FROM, TO)), Trigger::Save, "2026-09-30T00:00:00Z")), Decision::Destroy);
-        assert_eq!(decide_block(&input(&off, Some((FROM, TO)), Some((FROM, TO)), Trigger::Save, "2026-10-07T00:00:00Z")), Decision::EndNow(t("2026-10-07T00:00:00Z")));
-        assert_eq!(decide_block(&input(&off, Some((FROM, TO)), Some((FROM, TO)), Trigger::Save, "2026-10-20T00:00:00Z")), Decision::None);
-        // a reply that ran out leaves its event; and creates none
-        assert_eq!(decide_block(&input(&on, Some((FROM, TO)), Some((FROM, TO)), Trigger::Load, "2026-10-20T00:00:00Z")), Decision::None);
-        assert_eq!(decide_block(&input(&on, None, None, Trigger::Load, "2026-10-20T00:00:00Z")), Decision::None);
-    }
-
-    #[test]
-    fn a_deleted_event_stays_deleted_until_the_dates_change() {
-        let on = reply(true, Some(FROM), Some(TO));
-        // on load, with a record for the same dates: it was deleted elsewhere
-        assert_eq!(decide_block(&input(&on, None, Some((FROM, TO)), Trigger::Load, "2026-09-30T00:00:00Z")), Decision::None);
-        // on a save it is made again
-        assert_eq!(decide_block(&input(&on, None, Some((FROM, TO)), Trigger::Save, "2026-09-30T00:00:00Z")), Decision::Create(t(FROM), t(TO)));
-        // a marked event with no record on this device counts as ours when loaded; the previous dates count on a save
-        let moved = reply(true, Some("2026-10-06T00:00:00Z"), Some(TO));
-        let mut i = input(&moved, Some((FROM, TO)), None, Trigger::Load, "2026-09-30T00:00:00Z");
-        assert_eq!(decide_block(&i), Decision::None);
-        i.marked = true;
-        assert_eq!(decide_block(&i), Decision::Update(t("2026-10-06T00:00:00Z"), t(TO)));
-        let mut i = input(&moved, Some((FROM, TO)), None, Trigger::Save, "2026-09-30T00:00:00Z");
-        i.previous = Some((Some(FROM.into()), Some(TO.into())));
-        assert_eq!(decide_block(&i), Decision::Update(t("2026-10-06T00:00:00Z"), t(TO)));
-    }
-
-    #[test]
     fn the_html_body_is_rebuilt_from_an_allowlist() {
         let clean = |h: &str| sanitize_html(h);
         // slash instead of a space before an attribute, unquoted javascript: links, entity-encoded schemes
@@ -1256,35 +897,6 @@ mod tests {
     }
 
     #[test]
-    fn the_calendar_records_are_merged_not_replaced() {
-        let one = with_block(None, "a1", Some((t("2026-10-05T00:00:00Z"), t("2026-10-12T00:00:00Z"))));
-        assert_eq!(block_record(Some(&one), "a1"), Some(("2026-10-05T00:00:00.000Z".into(), "2026-10-12T00:00:00.000Z".into())));
-        let two = with_block(Some(&one), "b2", Some((t("2026-11-01T00:00:00Z"), t("2026-11-02T00:00:00Z"))));
-        assert!(block_record(Some(&two), "a1").is_some() && block_record(Some(&two), "b2").is_some());
-        let none = with_block(Some(&two), "a1", None);
-        assert!(block_record(Some(&none), "a1").is_none() && block_record(Some(&none), "b2").is_some());
-        assert_eq!(block_record(None, "a1"), None);
-        // a record that is not an object is replaced by one
-        assert!(block_record(Some(&with_block(Some(&json!("x")), "a1", Some((t("2026-10-05T00:00:00Z"), t("2026-10-06T00:00:00Z"))))), "a1").is_some());
-    }
-
-    #[test]
-    fn calendar_prefs_go_through_the_live_settings() {
-        // update_pref changes the program's one settings object (so the settings page's next save keeps
-        // it); this is the value it hands over and the reader that sees it
-        let live = std::sync::Arc::new(std::sync::Mutex::new(crate::settings::Settings::with_prefs(Default::default())));
-        {
-            let mut s = live.lock().unwrap();
-            let v = with_block(s.prefs.get("vacationCalendarBlocks"), "a1", Some((t("2026-10-05T00:00:00Z"), t("2026-10-06T00:00:00Z"))));
-            s.prefs.insert("vacationCalendarBlocks".into(), v);
-            s.prefs.insert("theme".into(), json!("dark"));
-        }
-        let s = live.lock().unwrap();
-        assert!(block_record(s.prefs.get("vacationCalendarBlocks"), "a1").is_some());
-        assert_eq!(s.prefs["theme"], "dark");
-    }
-
-    #[test]
     fn entities_next_to_letters_of_several_bytes_do_not_break_the_page() {
         // "&" before a Turkish letter: the named-entity check once cut the text inside the letter
         for html in ["<p>Ar-Ge & Ürün</p>", "<p>& Öğle</p>", "<p>&üü</p>", "<p>&ğ;x</p>", "<p>a&</p>", "<p>&#</p>", "<p>&#x</p>"] {
@@ -1323,32 +935,11 @@ mod tests {
         assert_eq!(start, t("2026-09-06T04:00:00Z"));
         assert!(is_day_start(start, scl));
         assert_eq!(show_moment("2026-09-06T04:00:00.000Z", scl), "2026-09-06");
-        let end = parse_moment_dt("2026-09-08", scl).unwrap().unwrap();
-        // the block is an all-day event, and reads back as the same span
-        let times = block_times(start, end, scl);
-        assert_eq!(times, json!({"start": "2026-09-06T00:00:00", "duration": "P2D", "timeZone": null, "showWithoutTime": true}));
-        assert_eq!(event_span(&times, scl), Some((start, end)));
         // an ordinary day and a time of day are unchanged
         let berlin: Tz = "Europe/Berlin".parse().unwrap();
         assert_eq!(parse_moment_dt("2026-10-05", berlin).unwrap(), Some(t("2026-10-04T22:00:00Z")));
         assert_eq!(show_moment("2026-10-05T06:30:00Z", berlin), "2026-10-05 08:30");
         assert!(!is_day_start(t("2026-09-06T05:00:00Z"), scl));
-    }
-
-    #[test]
-    fn server_durations_too_big_are_no_span() {
-        assert_eq!(duration_secs("P999999999999999D"), None);
-        assert_eq!(duration_secs("PT9223372036854775807H"), None);
-        assert_eq!(duration_secs("P1DT1S"), Some(86401));
-        let tz: Tz = "Europe/Berlin".parse().unwrap();
-        for d in ["P99999999D", "P999999999999D", "PT99999999999999S", "P99999999W"] {
-            for all_day in [true, false] {
-                let ev = json!({"start": "2026-10-05T00:00:00", "duration": d, "showWithoutTime": all_day, "timeZone": "Europe/Berlin"});
-                assert_eq!(event_span(&ev, tz), None, "{d} {all_day}");
-            }
-        }
-        // the last moment chrono knows, plus the gap hour: an error, not a panic
-        assert!(parse_moment_dt("+262142-12-31 23:59", tz).is_err());
     }
 
     #[test]
@@ -1358,18 +949,4 @@ mod tests {
         assert_eq!(decode_entities("&#x000000000;"), "\u{fffd}");
     }
 
-    #[test]
-    fn block_records_are_per_server_and_login_and_old_ones_still_read() {
-        let s = |d: &str| t(d);
-        let old = with_block(None, "b", Some((s("2026-10-05T00:00:00Z"), s("2026-10-06T00:00:00Z"))));
-        // an older version's record, under the bare id, is still found
-        assert_eq!(block_record_for(Some(&old), "https://one.example.test\nann\nb", "b").map(|r| r.0), Some("2026-10-05T00:00:00.000Z".into()));
-        // writing moves it under the full key; another server's account "b" is not this one
-        let new = with_block_for(Some(&old), "https://one.example.test\nann\nb", "b", Some((s("2026-11-01T00:00:00Z"), s("2026-11-02T00:00:00Z"))));
-        assert!(block_record(Some(&new), "b").is_none());
-        assert_eq!(block_record_for(Some(&new), "https://one.example.test\nann\nb", "b").map(|r| r.0), Some("2026-11-01T00:00:00.000Z".into()));
-        assert_eq!(block_record_for(Some(&new), "https://two.example.test\nann\nb", "b"), None);
-        let gone = with_block_for(Some(&new), "https://one.example.test\nann\nb", "b", None);
-        assert_eq!(gone, json!({}));
-    }
 }

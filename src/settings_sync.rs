@@ -97,7 +97,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("theme", "oneof"), ("hoverActions", "hover"), ("hoverActionsMode", "oneof"), ("hoverActionsCorner", "oneof"),
     ("calendarWorkingDays", "days"), ("calendarDayStartHour", "oneof"),
     ("showAdvancedSettings", "bool"), ("showAccountDot", "bool"),
-    ("calendarNarrowWeekAllDays", "bool"), ("vacationBlockCalendar", "bool"), ("spellCheck", "bool"),
+    ("calendarNarrowWeekAllDays", "bool"), ("spellCheck", "bool"),
     ("birthdayCalendarColor", "text"),
     ("defaultReplyMode", "oneof"), ("hideAccountSwitcher", "bool"),
     // Settings > Appearance > Colour and Shape (src/ui/metrics.rs, window.rs)

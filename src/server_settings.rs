@@ -738,10 +738,6 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                     if !(ours && k.vac_to_pending) { (k.vac_to_txt, k.vac_to_pending) = (None, false); }
                     k.vac_account = key.clone();
                 }
-                // the reply may have been set in another client: bring the calendar block in line, once per run
-                if first_load(&c.key_for(&acc)) {
-                    let _ = crate::vacation::sync_block(c, &reply_of(&vac, on), crate::vacation::Trigger::Load, None);
-                }
                 Ok(())
             })?,
             "filters" => {
@@ -908,7 +904,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             out.extend(masked.unwrap_or_default());
             return Some(out);
         }
-        "vacation" => return Some(vacation_rows(&k, out, crate::vacation::block_setting_in(prefs))),
+        "vacation" => return Some(vacation_rows(&k, out)),
         "filters" => {
             out.push(row("section", "", "Rules", "Rules are applied to incoming mail from top to bottom.", "", false));
             if !k.rules_locked && k.rules.is_empty() && k.error.is_empty() && k.rule_editor.is_none() {
@@ -1106,10 +1102,6 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
 
 /// Apply an edit locally (instant) and return a server write to run in the background.
 pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&Client) -> Result<(), String> + Send>> {
-    // a device setting, through the live settings: before the cache's lock, never under it
-    if key == "server.vacation.block" && !vacation_draft_dirty(&cache.lock().unwrap_or_else(|e| e.into_inner())) {
-        crate::settings::set_pref("vacationBlockCalendar", json!(value.as_bool().unwrap_or(true)));
-    }
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(field) = key.strip_prefix("server.sec.") {
         crate::security::edit(&mut k.sec, field, value);
@@ -1594,14 +1586,7 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
 
 type EditJob = Box<dyn FnOnce(&Client) -> Result<(), String> + Send>;
 
-/// The calendar block is brought in line once per run and account when the page is first loaded.
-/// `account` is `Client::key_for` (server, login, account id): short ids repeat across servers.
-fn first_load(account: &str) -> bool {
-    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
-    SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(account.to_string())
-}
-
-fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>, block_on: bool) -> Vec<SettingRow> {
+fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
     use crate::vacation as vac;
     out.push(row("section", "", "Out of office", "Sends an automatic reply to people who write to you while you are away. Shared with Bulwark.", "", false));
     // another account's reply is never shown (an edit would write it to this one)
@@ -1630,9 +1615,6 @@ fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>, block_on: bool) -> Vec<Set
     let note = |pending: bool, hint: &str| if pending { "Not saved yet: the end must be after the start, and both must be dates.".to_string() } else { hint.to_string() };
     out.push(row("text", "server.vacation.fromDate", "From (optional)", &note(k.vac_from_pending, "YYYY-MM-DD, or YYYY-MM-DD HH:MM; empty for no start. Your time zone."), &day("fromDate", &k.vac_from_txt), false));
     out.push(row("text", "server.vacation.toDate", "Until (optional)", &note(k.vac_to_pending, "YYYY-MM-DD, or YYYY-MM-DD HH:MM; empty for no end."), &day("toDate", &k.vac_to_txt), false));
-    if v["fromDate"].is_string() && v["toDate"].is_string() {
-        out.push(row("toggle", "server.vacation.block", "Block my calendar", "Keeps a busy event in your default calendar for these dates (shared with Bulwark).", "", block_on));
-    }
     out.push(row("section", "", "Message", "", "", false));
     vacation_template_rows(k, v, &mut out);
     let msg = k.vac_message.as_ref().unwrap_or(v);
@@ -1724,9 +1706,9 @@ fn save_vacation_message(k: &mut Cache, enabled: Option<bool>) -> Result<(), Str
     Ok(())
 }
 
-/// The reply as the calendar block reads it.
+/// The saved reply state used for filter updates.
 fn reply_of(v: &Value, on: bool) -> crate::vacation::Reply {
-    crate::vacation::Reply { is_enabled: on, from: v["fromDate"].as_str().map(String::from), to: v["toDate"].as_str().map(String::from), subject: v["subject"].as_str().unwrap_or("").into() }
+    crate::vacation::Reply { is_enabled: on, from: v["fromDate"].as_str().map(String::from), to: v["toDate"].as_str().map(String::from) }
 }
 
 /// A forwarding address that can be saved: a valid address whose domain has a dot.
@@ -1874,16 +1856,14 @@ pub struct RunPlan {
     /// The forwarding could not go out (no usable address): it waits, the rest is written.
     pub refused: Option<String>,
     pub patch: serde_json::Map<String, Value>,
-    pub saved: crate::vacation::Reply,
     pub after: crate::vacation::Reply,
     pub forward: Option<Option<Value>>,
     pub audience: Option<Option<Value>>,
     pub touches_filters: bool,
-    pub touches_block: bool,
 }
 
 /// The one write for all that is waiting: the whole reply as typed (so a write that replaced an
-/// earlier timer loses nothing), the filters part, and whether the calendar block follows.
+/// earlier timer loses nothing), plus its filters.
 /// A plan that is refused leaves everything waiting (the next edit tries again).
 pub fn take_run_plan(k: &mut Cache) -> Result<Option<RunPlan>, String> {
     use crate::vacation as vac;
@@ -1927,8 +1907,7 @@ pub fn take_run_plan(k: &mut Cache) -> Result<Option<RunPlan>, String> {
         reply_dirty,
         refused,
         touches_filters: (reply_dirty && (enabled_changed || dates_changed)) || forward.is_some() || audience.is_some() || sync_dirty,
-        touches_block: reply_dirty && (enabled_changed || dates_changed || after.subject != saved.subject),
-        patch, saved, after, forward, audience,
+        patch, after, forward, audience,
     }))
 }
 
@@ -1937,7 +1916,7 @@ fn same_vacation(k: &Cache, key: &str, epoch: u64) -> bool { k.vac_epoch == epoc
 
 pub const OTHER_ACCOUNT: &str = "The account changed before the out-of-office change was written; nothing was sent.";
 
-/// Write what is waiting in the cache: the reply, its filters part, the calendar block. Only to
+/// Write what is waiting in the cache: the reply and its filters. Only to
 /// the account the waiting data is of.
 pub fn vacation_run(c: &Client, shared: &Shared) -> Result<(), String> {
     use crate::vacation as vac;
@@ -2000,10 +1979,6 @@ pub fn vacation_run(c: &Client, shared: &Shared) -> Result<(), String> {
                 }
             }
         }
-        if plan.touches_block {
-            let prev = Some((plan.saved.from.clone(), plan.saved.to.clone()));
-            if let Err(e) = vac::sync_block(c, &plan.after, vac::Trigger::Save, prev) { eprintln!("out-of-office calendar block: {e}"); }
-        }
         if let Some(m) = &plan.refused { res = res.and(Err(m.clone())); }
         res
     })
@@ -2022,7 +1997,6 @@ fn wait_again(k: &mut Cache, plan: &RunPlan, reply: bool) {
 /// An edit on the out-of-office page: applied to the cache at once, written by one job that sends
 /// the whole cache.
 fn edit_vacation(field: &str, value: &Value, k: &mut Cache, shared: Shared) -> Option<EditJob> {
-    use crate::vacation as vac;
     if matches!(field, "subject" | "textBody" | "htmlBody") {
         edit_vacation_message(k, field, value.as_str().unwrap_or_default());
         return None;
@@ -2030,23 +2004,6 @@ fn edit_vacation(field: &str, value: &Value, k: &mut Cache, shared: Shared) -> O
     if vacation_draft_dirty(k) {
         if field == "isEnabled" { k.vac_message_switch = value.as_bool(); }
         return Some(Box::new(|_| Err(VACATION_DRAFT_FIRST.into())));
-    }
-    // every job runs the waiting write first: it replaces the debounce timer of a write still
-    // waiting (typing, then a switch within the delay), which would then never run
-    if field == "block" {
-        // the setting itself was stored by `edit`
-        if !vac_current(k) { return None; }
-        return Some(Box::new(move |c: &Client| {
-            vac::serialized(c, || {
-                let run = vacation_run(c, &shared);
-                // the reply as the server has it now (after the write above)
-                let reply = { let k = shared.lock().unwrap_or_else(|e| e.into_inner()); if vac_current(&k) && k.vac_account == c.state_key() { k.vac_saved.clone() } else { None } };
-                let Some(reply) = reply else { return run.and(Err(OTHER_ACCOUNT.into())) };
-                let prev = Some((reply.from.clone(), reply.to.clone()));
-                let block = vac::sync_block(c, &reply, vac::Trigger::Save, prev).map(|_| ());
-                run.and(block)
-            })
-        }));
     }
     match apply_edit(field, value, k) {
         Edit::Local => None,
@@ -2547,29 +2504,6 @@ mod tests {
     fn sets(log: &Log) -> Vec<Value> { log.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(m, _)| m == "VacationResponse/set").map(|(_, a)| a.clone()).collect() }
 
     #[test]
-    fn the_page_reads_the_block_setting_from_the_settings_held() {
-        // refresh_settings holds the program's settings while it asks for the rows; with both dates
-        // set the page shows "Block my calendar", which once read them through the live settings
-        // (the same lock again: a hang)
-        let shared: Shared = Arc::new(Mutex::new(vac_cache(true, "x")));
-        {
-            let mut k = shared.lock().unwrap_or_else(|e| e.into_inner());
-            let v = k.vacation.as_mut().unwrap();
-            v["fromDate"] = json!("2026-10-01T00:00:00.000Z");
-            v["toDate"] = json!("2026-10-08T00:00:00.000Z");
-        }
-        let prefs = Arc::new(Mutex::new(crate::settings::Settings::with_prefs(Default::default())));
-        for on in [false, true] {
-            let mut held = prefs.lock().unwrap_or_else(|e| e.into_inner());
-            held.prefs.insert("vacationBlockCalendar".into(), json!(on));
-            let before = crate::settings::LIVE_USES.with(|n| n.get());
-            let r = rows("vacation", &shared, &held).unwrap();
-            assert_eq!(crate::settings::LIVE_USES.with(|n| n.get()), before, "the rows went through the live settings");
-            assert_eq!(r.iter().find(|r| r.key.as_str() == "server.vacation.block").map(|r| r.on), Some(on));
-        }
-    }
-
-    #[test]
     fn folder_settings_drop_late_reads_and_show_only_the_current_accounts_appearance() {
         use crate::folders::{with_appearance_map, KEY_COUNT_MODES, KEY_ICONS};
         let cache = Shared::default();
@@ -2727,7 +2661,7 @@ mod tests {
         let k = shared.lock().unwrap_or_else(|e| e.into_inner());
         assert!(k.vac_reply_dirty);
         assert_eq!(k.vacation.as_ref().unwrap()["textBody"], "Back soon");
-        assert_eq!(k.vac_saved.as_ref().map(|s| s.subject.as_str()), Some("Away"));
+        assert_eq!(k.vac_saved.as_ref().map(|s| s.is_enabled), Some(false));
     }
 
     #[test]
@@ -2748,7 +2682,7 @@ mod tests {
         assert_eq!(k.fwd_to, "ann@example.test");
         assert_eq!(k.vac_from_txt.as_deref(), Some("2026-1"));
         // what the server has is what the next write is judged against
-        assert_eq!(k.vac_saved.as_ref().map(|s| (s.is_enabled, s.subject.as_str())), Some((true, "Server")));
+        assert_eq!(k.vac_saved.as_ref().map(|s| s.is_enabled), Some(true));
         drop(k);
         // with nothing waiting the page shows the server's reply
         { let mut k = shared.lock().unwrap_or_else(|e| e.into_inner()); k.vac_reply_dirty = false; k.vac_forward_dirty = false; }
@@ -2783,7 +2717,7 @@ mod tests {
         assert_eq!(plan.patch["isEnabled"], true);
         assert_eq!(plan.patch["textBody"], "Back on Monday\n\nAnn");
         assert_eq!(plan.patch["htmlBody"], "<p>Back on Monday</p><p>Ann</p>");
-        assert!(plan.touches_filters && plan.touches_block && plan.after.is_enabled && !plan.saved.is_enabled);
+        assert!(plan.touches_filters && plan.after.is_enabled);
         // nothing is left waiting
         assert!(take_run_plan(&mut k).unwrap().is_none());
     }
@@ -3006,22 +2940,11 @@ mod tests {
         p.put(job_slot("server.identity.name:i1"), 2);
         p.put(job_slot("server.identity.replyTo:i1"), 3);
         // the out-of-office page is one write: the switch replaces the typing (it sends all of it)
-        p.put(job_slot("server.vacation.block"), 4);
+        p.put(job_slot("server.vacation.isEnabled"), 4);
         p.put(job_slot("server.identity.name:i1"), 5);
         let got: Vec<(String, i32)> = p.take_all();
         assert_eq!(got, vec![("server.vacation".into(), 4), ("server.identity.name:i1".into(), 5), ("server.identity.replyTo:i1".into(), 3)]);
         assert!(p.take_all().is_empty());
-    }
-
-    #[test]
-    fn the_first_load_sync_is_per_server_and_login() {
-        // two servers hand out the same short account id
-        let a = Client::fake("https://one.example.test", "b", &[], |_| Ok(vec![]));
-        let b = Client::fake("https://two.example.test", "b", &[], |_| Ok(vec![]));
-        assert_ne!(a.key_for("b"), b.key_for("b"));
-        assert!(first_load(&a.key_for("b")));
-        assert!(!first_load(&a.key_for("b")));
-        assert!(first_load(&b.key_for("b")));
     }
 
     const SIEVE_CAPS: [&str; 4] = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:vacationresponse", "urn:ietf:params:jmap:sieve"];
@@ -3103,22 +3026,6 @@ mod tests {
         shared.lock().unwrap_or_else(|e| e.into_inner()).vac_filters = Some(crate::vacation::Filters { forward_available: true, ..Default::default() });
         assert_eq!(apply_edit("forwardTo", &json!("ann@example.test"), &mut shared.lock().unwrap_or_else(|e| e.into_inner())), Edit::Local);
         assert_eq!(hint(&shared).as_deref(), Some("Not stored yet: it is saved when you switch forwarding on."));
-    }
-
-    #[test]
-    fn an_event_whose_times_cannot_be_read_is_left_alone() {
-        let log = Log::default();
-        let caps = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:calendars"];
-        let c = fake_with("A", &caps, &log, |m, _| match m {
-            "CalendarEvent/query" => json!({"ids": ["e1"]}),
-            "CalendarEvent/get" => json!({"list": [{"id": "e1", "start": "2026-10-05T00:00:00", "duration": "P99999999D", "showWithoutTime": true, "keywords": {crate::vacation::OOO_KEYWORD: true}}]}),
-            _ => json!({}),
-        });
-        let reply = crate::vacation::Reply { is_enabled: true, from: Some("2026-10-05T00:00:00.000Z".into()), to: Some("2026-10-09T00:00:00.000Z".into()), subject: "Away".into() };
-        for trigger in [crate::vacation::Trigger::Save, crate::vacation::Trigger::Load] {
-            assert_eq!(crate::vacation::sync_block(&c, &reply, trigger, None), Ok("unreadable"));
-        }
-        assert!(!log.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(m, _)| m == "CalendarEvent/set" || m == "Calendar/get"));
     }
 
     #[test]
