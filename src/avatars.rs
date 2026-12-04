@@ -434,7 +434,7 @@ pub fn account_scope(owner: &str) -> String { disk::account_scope(owner) }
 
 pub fn sweep_startup() {
     let _ = std::thread::Builder::new().name("sender-cache-sweep".into())
-        .spawn(|| disk::sweep(&crate::config_dir()));
+        .spawn(|| disk::sweep(&crate::account_data_dir()));
 }
 
 pub fn signed_out() {
@@ -701,7 +701,7 @@ fn fetch(job: &Job) -> Answer {
     let retry = Answer { pic: None, ttl: RETRY_TTL };
     if !current() { return retry; }
     let Some((scope, key)) = job.key.split_once('/') else { return retry; };
-    let root = crate::config_dir().join("avatars");
+    let root = crate::account_data_dir().join("avatars");
     let path = disk::path(&root, scope, key);
     let max = MAX_BYTES;
     if let Some(hit) = cached(&path, key, max, SystemTime::now()) { return hit; }

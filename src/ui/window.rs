@@ -739,12 +739,18 @@ impl Shell {
     // ---------------- the session: demo and real ----------------
 
     fn start_demo(&mut self, cx: &mut Cx<'_, Msg>) {
-        let _ = crate::oauth::migrate_logins();
+        let _ = crate::oauth::open_logins();
+        if let Some(note) = crate::fresh_start::take_notice(&crate::config_dir()) {
+            self.sign_in_needed(cx, note);
+            self.signin.error = false;
+            return;
+        }
         if crate::oauth::remembered().is_some_and(|v| !crate::restore::can_restore(&v)) {
             self.sign_in_needed(cx, "A saved account needs attention.".into());
             self.manage_accounts(cx);
             return;
         }
+        crate::oauth::seed_demo_logins();
         self.demo_now = chrono::Utc::now().timestamp();
         if demo::mockups() { self.seed_centre(); }
         self.accounts = demo::accounts().into_iter().enumerate()
@@ -806,7 +812,11 @@ impl Shell {
                     return;
                 }
                 app::Startup::Form => {
-                    post::hop(move |sh, cx| { if app::is_attempt(gen) { sh.sign_in_needed(cx, String::new()); } });
+                    post::hop(move |sh, cx| { if app::is_attempt(gen) {
+                        let note = crate::fresh_start::take_notice(&crate::config_dir()).unwrap_or_default();
+                        sh.sign_in_needed(cx, note);
+                        sh.signin.error = false;
+                    } });
                     return;
                 }
             };
@@ -930,8 +940,7 @@ impl Shell {
         let mut lines = last.lines();
         let (server, user) = (lines.next().unwrap_or("").trim().to_string(), lines.next().unwrap_or("").trim().to_string());
         self.signin = if self.demo { SignIn::new("", "robin@example.com") } else { SignIn::new(&server, &user) };
-        self.signin.manage_accounts = !self.accounts.is_empty() || !crate::recovery::older().is_empty()
-            || crate::login_migration::unassigned().is_some();
+        self.signin.manage_accounts = !self.accounts.is_empty();
         if !status.is_empty() { self.signin.status = status.clone(); self.signin.error = true; }
         self.session = Session::SignIn(status);
         self.focus.focus(Fid::Sign(signin::Part::Field(if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password })));
@@ -1006,6 +1015,7 @@ impl Shell {
                     post::hop(move |sh, cx| {
                         sh.signing_out = false;
                         match out {
+                            Some(status) if sh.shared.lock().unwrap_or_else(|e| e.into_inner()).is_some() => sh.status = status,
                             Some(status) => sh.sign_in_needed(cx, status),
                             None => sh.status = "The sign-out did not apply: the session changed meanwhile.".into(),
                         }
@@ -4055,7 +4065,11 @@ fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate
     };
     let load = mail::fetch_mailboxes(&session.client, None);
     let accounts = crate::oauth::saved_logins();
-    post::hop(move |sh, cx| { if app::is_attempt(gen) { sh.session_up(cx, session, load, accounts); } });
+    post::hop(move |sh, cx| {
+        if !app::is_attempt(gen) { return; }
+        sh.session_up(cx, session, load, accounts);
+        if let Some(note) = crate::fresh_start::take_notice(&crate::config_dir()) { sh.status = note; }
+    });
 }
 
 impl App for Shell {

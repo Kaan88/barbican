@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 
 /// One login the assistant may use: mdmail's own id for it (2.0) and its JMAP client.
 pub struct Login {
-    /// `logins::assistant_login_id(&logins::login_key(&client.base, &client.username))`
     pub id: String,
     pub client: Client,
     generation: u64,
@@ -27,9 +26,9 @@ pub struct Login {
 }
 
 impl Login {
-    /// The id for a client: [`crate::assistant::logins::assistant_login_id`] of its key.
+    /// The stable ID assigned to the verified login.
     pub fn id_for(client: &Client) -> String {
-        client.login.as_ref().map_or_else(|| crate::assistant::logins::assistant_login_id(&crate::assistant::logins::login_key(&client.base, &client.username)), |id| id.key.clone())
+        client.login_key().to_owned()
     }
 
     pub fn new(client: Client) -> Login {
@@ -2307,22 +2306,17 @@ mod tests {
     }
 
     #[test]
-    fn login_ids_use_the_base_and_username_and_persist_beside_settings() {
-        use crate::assistant::logins::{login_key, TestScope, ID_LEN};
-        let scope = TestScope::new();
+    fn assistant_uses_the_saved_login_uuid_even_with_the_same_username_and_server() {
         let store = fake::store();
-        let a = Login::new(store.client("a"));
+        let mut a = store.client("a");
         let mut b = store.client("a");
-        b.username = "bob@example.test".into();
-        let b = Login::new(b);
-        let map: Value = serde_json::from_slice(&std::fs::read(scope.file()).unwrap()).unwrap();
-        assert_eq!(a.id.len(), ID_LEN);
-        assert_ne!(a.id, b.id);
-        for login in [&a, &b] {
-            assert_eq!(map[login_key(&login.client.base, &login.client.username)], login.id);
-            scope.reload();
-            assert_eq!(Login::id_for(&login.client), login.id);
-        }
+        let a_id = a.login_descriptor(&a.base, &a.username).new();
+        let b_id = b.login_descriptor(&b.base, &b.username).new();
+        a.bind_login(a_id.clone(), true);
+        b.bind_login(b_id.clone(), true);
+        assert_eq!(Login::new(a).id, a_id.key);
+        assert_eq!(Login::new(b).id, b_id.key);
+        assert_ne!(a_id.key, b_id.key);
     }
 
     #[test]

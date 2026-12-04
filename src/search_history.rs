@@ -12,16 +12,16 @@ pub const MAX_RECENT_IDLE: usize = 5;
 pub const MAX_RECENT_TYPING: usize = 3;
 pub const MAX_CONTACTS: usize = 5;
 
-fn path() -> PathBuf { crate::config_dir().join("search-history.json") }
+fn path() -> Option<PathBuf> { Some(crate::active_login_data_dir()?.join("search-history.json")) }
 
 pub fn load() -> Vec<String> {
-    std::fs::read_to_string(path()).ok()
+    path().and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
         .unwrap_or_default()
 }
 
 fn save(v: &[String]) {
-    let p = path();
+    let Some(p) = path() else { return; };
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     let _ = std::fs::write(p, serde_json::to_string(v).unwrap_or_default());
 }

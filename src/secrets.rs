@@ -129,24 +129,11 @@ pub fn delete(name: &str) { forget(store(), profile::current(), name) }
 #[cfg(not(test))]
 mod demo {
     use super::Backend;
-    use serde_json::Value;
     use std::{collections::HashMap, sync::{Mutex, OnceLock}};
 
     fn entries() -> &'static Mutex<HashMap<String, String>> {
         static ENTRIES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-        ENTRIES.get_or_init(|| {
-            let mut entries = HashMap::new();
-            // The optional fixture has the same JSON values as the two secret store entries.
-            let path = crate::config_dir().join("demo-logins.json");
-            if let Ok(fixture) = std::fs::read_to_string(path) {
-                if let Ok(Value::Object(values)) = serde_json::from_str(&fixture) {
-                    for (name, value) in values {
-                        entries.insert(super::target(crate::profile::current(), &name), value.to_string());
-                    }
-                }
-            }
-            Mutex::new(entries)
-        })
+        ENTRIES.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     pub(super) struct Demo;

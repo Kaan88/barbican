@@ -6,7 +6,7 @@
 //! (docs/UI-TOOLKIT-EVAL.md, U2-U4) calls these and draws the result. The session generation
 //! (`SESSION_GEN`) makes work started for one session drop its result once another sign-in or a
 //! sign-out has happened.
-use crate::{admin, ai, bodycache, folders, gsearch, jmap, livesync, mail, notices, notify, oauth, reminders, restore, secrets, security, server_settings, settings, settings_sync, signout, trustbook, unified, Shared};
+use crate::{admin, ai, bodycache, folders, gsearch, jmap, livesync, mail, notices, notify, oauth, reminders, restore, secrets, security, server_settings, settings, settings_sync, trustbook, unified, Shared};
 use jmap::auth_rejected;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -133,7 +133,7 @@ pub fn begin_session_for(st: &Shared, mut c: jmap::Client, server: &str, user: &
     unified::set_active(&login.key, c.clone());
     let p = crate::config_path();
     let _ = std::fs::create_dir_all(p.parent().unwrap());
-    let _ = std::fs::write(&p, format!("{}\n{}\n", login.server, login.user));
+    let _ = std::fs::write(&p, format!("{}\n{}\n{}\n", login.server, login.user, login.key));
     Ok(Session { client: c, host: restore::server_host(&login.server), login, notice })
 }
 /// What start-up finds in the secret store.
@@ -149,7 +149,7 @@ pub enum Startup {
 }
 
 pub fn startup() -> Startup {
-    if oauth::migrate_logins().is_err() {
+    if oauth::open_logins().is_err() {
         return Startup::Unreadable("Saved sign-ins could not be loaded. They will be checked again next time.".into());
     }
     match oauth::remembered_status_with_source() {
@@ -245,7 +245,7 @@ pub fn add_account(st: &Shared, srv: &server_settings::Shared) {
     SESSION_GEN.fetch_add(1, Ordering::SeqCst);
     *st.lock().unwrap() = None;
     // what is still waiting goes to the account being left; the next one's pull waits for it
-    settings_sync::leave(false);
+    settings_sync::leave();
     server_settings::set_account(srv, "");
 }
 
@@ -286,23 +286,17 @@ pub fn stop_session_services() {
 /// Forget a secondary or disconnected login using local data alone.
 pub fn remove_saved_login(id: &oauth::LoginId, active: Option<&oauth::LoginId>) -> Result<(), String> {
     let result = oauth::forget_login(id);
-    if matches!(result, oauth::LoginRemoval::Retry | oauth::LoginRemoval::Changed) {
+    let Some(remaining) = remaining_logins(&result, active) else {
         return Err(removal_issue(&result).unwrap().into());
-    }
+    };
     if let Some(c) = unified::forget_login(id) { crate::writeq::global().forget(&crate::writeq::key(&c)); }
-    let remaining = remaining_logins(&result, active);
-    if let Some(remaining) = remaining.as_ref() {
-        if !oauth::cleanup_login(id, remaining) { return Err(removal_issue(&oauth::LoginRemoval::Retry).unwrap().into()); }
-    } else {
-        signout::wipe_login(id, None);
-    }
-    removal_issue(&result).map_or(Ok(()), |e| Err(e.into()))
+    oauth::cleanup_login(id, &remaining).then_some(()).ok_or_else(|| removal_issue(&oauth::LoginRemoval::Retry).unwrap().into())
 }
 
 fn removal_issue(result: &oauth::LoginRemoval) -> Option<&'static str> {
     match result {
         oauth::LoginRemoval::Complete(_) => None,
-        oauth::LoginRemoval::InventoryUnavailable => Some("Could not verify all saved sign-ins. Shared data was kept. Try Remove again in Manage accounts."),
+        oauth::LoginRemoval::InventoryUnavailable => Some("Could not verify all saved sign-ins. Your local data was kept. Try Remove again in Manage accounts."),
         oauth::LoginRemoval::Retry => Some("Could not remove the saved sign-in. Try Remove again in Manage accounts."),
         oauth::LoginRemoval::Changed => Some("This account changed; reopen Manage accounts."),
     }
@@ -324,17 +318,23 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, _account: &str) -> O
     let _attempt = ATTEMPT_GATE.lock().unwrap();
     // the check and the take under one lock: a switch that finishes on its worker thread
     // cannot put another account in between
-    let client = {
+    let keep = KEEP_SAVED_SIGN_IN.load(Ordering::SeqCst);
+    let (client, removal) = {
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
         let mut only = SIGN_OUT_ONLY.lock().unwrap_or_else(|e| e.into_inner());
         if !security::sign_out_applies(g.as_ref().map(|c| c.state_key()).as_deref(), only.as_deref()) { return None; }
+        let removal = if keep { None } else {
+            let result = oauth::forget_login(g.as_ref()?.login.as_ref()?);
+            if let Some(issue) = removal_issue(&result) { return Some(issue.into()); }
+            Some(result)
+        };
         let client = g.take()?;
         *only = None;
         // under the session's lock: a sign-in finishing now sees the new generation and drops
         ATTEMPT_GEN.fetch_add(1, Ordering::SeqCst);
         SESSION_GEN.fetch_add(1, Ordering::SeqCst);
         admin::bind_session(None);
-        client
+        (client, removal)
     };
     server_settings::reset(srv);
     // nothing of this account's out-of-office page stays to be shown or written elsewhere
@@ -342,17 +342,12 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, _account: &str) -> O
     *RESTORE_PENDING.lock().unwrap() = None;
     crate::writeq::global().forget(&crate::writeq::key(&client));
     let id = client.login.clone()?;
-    let keep = KEEP_SAVED_SIGN_IN.load(Ordering::SeqCst);
-    let removal = (!keep).then(|| oauth::forget_login(&id));
     unified::forget_login(&id);
     let remaining = removal.as_ref().and_then(|out| remaining_logins(out, None));
-    let last = remaining.as_ref().is_some_and(Vec::is_empty);
     unified::clear();
     // the reminder runners would write their state again after the wipe
     reminders::stop();
-    // settings changed in the last seconds go to this account (not the next one); after the
-    // last account, its synced settings go back to defaults (Bulwark flushSync, forgetSyncedSettings)
-    settings_sync::leave(last);
+    if keep { settings_sync::leave(); } else { settings_sync::stop(); }
     if let Some(t) = client.tokens().filter(|_| removal.as_ref().is_none_or(|out| matches!(out, oauth::LoginRemoval::Complete(_)))) {
         let base = client.base.clone();
         std::thread::spawn(move || {
@@ -371,8 +366,6 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, _account: &str) -> O
     let mut cleanup_failed = false;
     if let Some(remaining) = remaining.as_ref() {
         cleanup_failed = !oauth::cleanup_login(&id, remaining);
-    } else if removal == Some(oauth::LoginRemoval::InventoryUnavailable) {
-        signout::wipe_login(&id, None);
     }
     // the list's own state goes too: a page still loading must not append rows of this account
     mail::forget_list();

@@ -205,7 +205,7 @@ pub fn unique_name(name: &str, used: &HashSet<String>) -> String {
 
 /// Favourites and recent files live on this device (Bulwark: files-favorites / files-recent-files).
 fn local() -> Value {
-    std::fs::read_to_string(crate::config_dir().join("files.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))
+    crate::active_login_data_dir().and_then(|dir| std::fs::read_to_string(dir.join("files.json")).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))
 }
 
 fn prefs_list(name: &str) -> Vec<String> {
@@ -215,8 +215,9 @@ fn prefs_list(name: &str) -> Vec<String> {
 fn set_prefs_list(name: &str, v: &[String]) {
     let mut l = local();
     l[name] = json!(v);
-    let _ = std::fs::create_dir_all(crate::config_dir());
-    let _ = std::fs::write(crate::config_dir().join("files.json"), l.to_string());
+    if let (Some(dir), Some(values)) = (crate::active_login_data_dir(), l.as_object()) {
+        let _ = crate::settings::write_file(&dir.join("files.json"), values);
+    }
 }
 
 /// The sidebar's lists of nodes from anywhere in the drive, used as a folder on screen (`cwd`).

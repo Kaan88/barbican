@@ -7,11 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Keep path-distinct logins separate, migrate valid saved sign-ins without re-entering credentials, and preserve unassigned legacy data for review in Manage accounts. Finish interrupted removals before marking them complete.
-
-- Bind saved credentials to their login identity and rebuild a damaged account index from the keystore. Keep conflicting legacy sign-ins for review, recover older drafts into a chosen account, and retry saving renewed browser credentials.
-
-- Store each saved sign-in under its own login ID. mdmail verifies migrated credentials before publishing their index and keeps the old lists as backups. Removal keeps shared account settings when another login reaches the same JMAP account.
+- Start account storage fresh. Sign in again to each account. Previous account files are kept unchanged in a dated local backup, and device preferences carry forward. New logins and their data use separate login IDs and checked credential removal.
 
 - Sign in with a Stalwart username and an explicit server, or use a full email address for discovery. mdmail remembers a login after authentication and JMAP session loading succeed. Sign-out waits for draft saves and requires a verified account list before deleting shared data.
 

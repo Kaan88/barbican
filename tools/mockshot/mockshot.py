@@ -207,7 +207,7 @@ class App:
     every moment the foreground window belongs to the app, with the command being run then.
     """
 
-    def __init__(self, exe, out, port, profile, demo="1", login_fixture=None, recovery_fixture=None, archive_fixture=None):
+    def __init__(self, exe, out, port, profile, demo="1", login_fixture=None, first_start_fixture=False):
         self.exe, self.out, self.port = exe, out, port
         self.cmd = "(start)"
         self.foreground = []  # (seconds since start, command running)
@@ -221,13 +221,11 @@ class App:
             profile_dir.mkdir(parents=True, exist_ok=True)
             # Only the demo's in-memory backend loads this file.
             shutil.copyfile(MOCKS / "fixtures" / login_fixture, profile_dir / "demo-logins.json")
-        if recovery_fixture:
-            recovery = profile_dir / "recovery"
-            recovery.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(MOCKS / "fixtures" / recovery_fixture, recovery / "drafts.json")
-        if archive_fixture:
-            profile_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(MOCKS / "fixtures" / archive_fixture, profile_dir / "legacy-unassigned.json")
+        if first_start_fixture:
+            (profile_dir / "recovery").mkdir(parents=True, exist_ok=True)
+            (profile_dir / "login.txt").write_text("\nmail\n", encoding="utf-8")
+            (profile_dir / "recovery" / "drafts.json").write_bytes(b"opaque fixture\xff")
+            (profile_dir / "calendar.json").write_bytes(b"{not parsed")
         if not port_free(port):
             raise SystemExit(f"mockshot: port {port} is taken: another app would be driven")
         env = dict(os.environ, MDMAIL_AUTOMATION="1", MDMAIL_DEMO=demo, MDMAIL_PROFILE=profile,
@@ -305,7 +303,7 @@ def capture_app(screen, cfg, exe, out, port, verbose):
     # the mail screens run on the mockup data set (the mockups' own senders, folders and tags), the
     # rest on the old demo; a probe file may say `demo = "1"` or `demo = "mockups"`
     demo = cfg.get("demo") or ("mockups" if str(cfg.get("mock", screen)).startswith("mail-") else "1")
-    app = App(exe, out, port, "mockshot", demo, cfg.get("login_fixture"), cfg.get("recovery_fixture"), cfg.get("archive_fixture"))
+    app = App(exe, out, port, "mockshot", demo, cfg.get("login_fixture"), cfg.get("first_start_fixture", False))
     notes, failed = [], False
     try:
         app.send("sleep 1.5")

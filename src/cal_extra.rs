@@ -807,7 +807,7 @@ pub fn import_summary(r: &Imported) -> String {
 
 const INTERVALS: [i64; 5] = [15, 30, 60, 360, 1440];
 
-fn owner(c: &Client) -> String { format!("{}|{}", c.base.trim_end_matches('/').to_lowercase(), c.username.to_lowercase()) }
+pub(crate) fn owner(c: &Client) -> String { c.login_key().to_owned() }
 
 /// Subscriptions of this login (kept in calendar.json, Bulwark ICalSubscription).
 pub fn subscriptions(c: &Client) -> Vec<Value> {

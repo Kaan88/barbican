@@ -447,9 +447,9 @@ pub(crate) fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, m
 /// signed-in login, to put its own first) and pick the one the message comes from. Returns
 /// the From position and, for a catch-all match or a re-opened draft's own sender, the From
 /// override as (name, email).
-pub fn set_identities(username: &str, base: &str, ids: &[Value], reply: &ReplyFrom) -> (usize, Option<(String, String)>) {
+pub fn set_identities(username: &str, _base: &str, ids: &[Value], reply: &ReplyFrom) -> (usize, Option<(String, String)>) {
     // the user's order: the login's own first, the default sender in front (Bulwark)
-    set_ordered_identities(&crate::identities::ordered_for(ids, username, base), reply)
+    set_ordered_identities(&crate::identities::ordered(ids, username, None), reply)
 }
 
 pub fn set_ordered_identities(ids: &[Value], reply: &ReplyFrom) -> (usize, Option<(String, String)>) {

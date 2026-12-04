@@ -196,7 +196,7 @@ pub fn mailbox_path(mailboxes: &[Value], id: &str) -> Option<String> {
 /// One message as one login and one of its accounts knows it. An email id is unique only within
 /// its account, an account id only within its server (Stalwart's are short and sequential, and
 /// two servers both call them "d"), so a message is named by all three: the login's own id —
-/// mdmail's random id for that login ([`super::logins::assistant_login_id`]), never an
+/// mdmail's random ID for that login, never an
 /// address — the server's account id and the email id. `load` and the tools take this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MessageRef<'a> {
@@ -583,7 +583,7 @@ mod tests {
     fn two_logins_never_share_a_message() {
         // two Stalwart servers call the account "d" and the message "b"; the same address on both
         // (a work and a home server) must still be two messages. The ids come from
-        // logins::assistant_login_id, never from the address.
+        // the saved login, never from the address.
         let work = "4f3a1c0d9e8b7a651234567890abcdef";
         let home = "b7c1e2d34a5968f0123456789abcdef0";
         assert_ne!(work, home);

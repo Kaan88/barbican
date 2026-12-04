@@ -354,7 +354,24 @@ fn schema() -> std::sync::Arc<Value> {
 fn path() -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_PATH.with(|p| p.borrow().clone()) { return p; }
-    crate::config_dir().join("prefs.json")
+    crate::fresh_start::prefs_path(&crate::config_dir())
+}
+
+/// Keep the preferences shared by the whole app when its account storage is replaced.
+pub(crate) fn device_preference(key: &str) -> bool {
+    if crate::folders::APPEARANCE_KEYS.contains(&key)
+        || matches!(key, "preferredIdentityIds" | "sharedCalendarColors" | "pinnedFolders"
+            | "notificationMutes" | "trustedSenders" | "trustedSendersFrom" | "trustedSendersAddressBook"
+            | "autoTrustSenders" | "subAddressTags" | "vacationCalendarBlocks" | "explicitSettings")
+    {
+        return false;
+    }
+    let schema = schema();
+    crate::settings_sync::is_synced(key)
+        || schema["preferences"].get(key).is_some()
+        || schema["tabs"].as_array().into_iter().flatten().flat_map(|tab| tab["rows"].as_array().into_iter().flatten())
+            .any(|row| row["key"] == key)
+        || matches!(key, "theme" | "accent" | "locale" | "language" | "zoom" | "settingsSyncDisabled")
 }
 
 /// The extracted schema, for settings sync's type checks.

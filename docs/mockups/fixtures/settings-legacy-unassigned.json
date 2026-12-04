@@ -1,8 +1,0 @@
-{
-  "Offline settings edits": [
-    {
-      "source": "https://example.test/work\nmail\nowner1",
-      "data": {"values": {"showPreview": true}, "dirty": {"showPreview": 12}}
-    }
-  ]
-}

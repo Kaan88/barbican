@@ -353,7 +353,6 @@ pub struct Page {
     /// The account page's lines.
     account: settings::Account,
     pub managed_accounts: Vec<SettingRow>,
-    pub recovery_target: Option<String>,
     pub memory_login: Option<String>,
     pub accounts_only: bool,
     /// The pointer is over this page in the list.
@@ -407,7 +406,7 @@ impl Page {
             tabs = s.tab_models(s.bool("showAdvancedSettings", false));
             tabs.retain(|tab| tab.id != "admin");
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], recovery_target: None, memory_login: None, accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], memory_login: None, accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
             ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_revealed: [false; 2], ai_save: Rect::default() };
@@ -554,23 +553,19 @@ impl Page {
                 None => offline_rows(part).unwrap_or(rows),
             })
         };
-        if id == "ai" && self.store && !self.account.email.is_empty() {
+        if let Some(account) = self.memory_login.as_deref().filter(|_| id == "ai" && self.store) {
             let store = crate::assistant::memory::Store::profile();
-            let account = self.memory_account();
             let row = |kind: &str, key: String, label: &str, desc: &str, text: &str| SettingRow {
                 kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default()
             };
             rows.push(row("section", String::new(), "Assistant memory", "", ""));
             rows.push(row("value", String::new(), "These notes are stored on this PC for this account and sent to your AI provider with later chats.", "", ""));
-            match store.notes(&account) {
+            match store.notes(account) {
                 Ok(notes) if notes.is_empty() => rows.push(row("value", String::new(), "No saved notes.", "", "")),
                 Ok(notes) => for (i, note) in notes.iter().enumerate() {
                     rows.push(row("memory-note", format!("memory.delete.{i}"), "Saved note", note, note));
                 },
                 Err(_) => rows.push(row("value", String::new(), "Could not read saved notes.", "", "")),
-            }
-            if store.has_legacy() {
-                rows.push(row("button", "memory.delete-legacy".into(), "Old notes from before account memory", "", "Delete old notes"));
             }
         }
         if id == "account" { rows.splice(0..0, self.managed_accounts.iter().cloned()); }
@@ -578,24 +573,13 @@ impl Page {
         without_store_rows(rows, self.store)
     }
 
-    fn memory_account(&self) -> String {
-        if let Some(id) = &self.memory_login { return id.clone(); }
-        crate::assistant::memory::account_key(&self.account.server, &self.account.email)
-    }
-
     pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {
-        if !self.store || self.tab_id() != "ai" || self.account.email.is_empty() {
-            return Err("Assistant memory is unavailable here.".into());
-        }
-        let store = crate::assistant::memory::Store::profile();
-        let result = if key == "memory.delete-legacy" {
-            store.delete_legacy()
-        } else {
-            let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
-            store.delete(&self.memory_account(), &row.text)
-        };
+        let account = self.memory_login.as_deref().filter(|_| self.store && self.tab_id() == "ai")
+            .ok_or("Assistant memory is unavailable here.")?;
+        let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
+        crate::assistant::memory::Store::profile().delete(account, &row.text).map_err(|e| e.to_string())?;
         self.load();
-        result.map_err(|e| e.to_string())
+        Ok(())
     }
 
     /// What the inline form draws beyond its rows: each group's description under its heading,
@@ -883,20 +867,8 @@ impl Page {
         }
     }
 
-    pub fn preview_recovered(&mut self, label: String, desc: String, body: &str) {
-        let area = crate::ui::caret::style(TextArea::with_text(body)).read_only(true)
-            .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
-        self.lines = Some(Lines { key: "recovery.preview".into(), tab: self.tab_id().into(), label, desc, area,
-            script_before: None, saving: None, rect: Rect::default(), save: Rect::default(),
-            cancel: Rect::default(), hover: None });
-    }
-
     /// Save (`keep`) or cancel the multi-line editor.
     pub fn close_lines(&mut self, keep: bool) -> Act {
-        if self.lines.as_ref().is_some_and(|l| l.key == "recovery.preview") {
-            self.lines = None;
-            return Act::Redraw;
-        }
         if self.lines.as_ref().is_some_and(|l| l.saving.is_some()) { return Act::None; }
         if keep && self.lines.as_ref().is_some_and(|l| l.key == "server.sieve.text") {
             if self.waits_for_server() { return Act::Say(SERVER_WAIT.into()); }
@@ -1235,13 +1207,6 @@ impl Page {
         l.area.draw(p, area, &colors, caret_on, super::caret::on(caret_on, frame));
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
-        if l.key == "recovery.preview" {
-            let width = button::width(p, "Close", button::Kind::Secondary);
-            l.cancel = Rect::new(x + w - width, by, width, button::HEIGHT);
-            button::draw(p, pal, l.cancel, "Close", button::Kind::Secondary,
-                button::Look { hovered: l.hover == Some(false), ..Default::default() });
-            return;
-        }
         let save = if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" }
             else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") { "Apply to draft" } else { "Save" };
         let sw = button::width(p, save, button::Kind::Primary);
@@ -1505,13 +1470,14 @@ mod tests {
         let store = memory::Store::profile();
         let account = settings::Account { email: "memory-ui-alice@example.test".into(),
             server: "https://memory-ui.example.test".into(), auth: "Test".into(), ..Default::default() };
-        let key = memory::account_key(&account.server, &account.email);
-        let other = memory::account_key(&account.server, "memory-ui-bob@example.test");
+        let key = crate::login_store::new_id();
+        let other = crate::login_store::new_id();
         let note = "Use a short greeting.";
         let hidden = "Use a longer greeting.";
         store.add(&key, note).unwrap();
         store.add(&other, hidden).unwrap();
         let mut page = Page::new(true, account);
+        page.memory_login = Some(key.clone());
         assert!(page.open_id("ai"));
         let row = page.rows.iter().find(|r| r.kind == "memory-note").unwrap();
         let action = row.key.clone();

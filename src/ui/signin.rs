@@ -270,6 +270,13 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     let area = if f.manage_accounts { Rect::new(area.x, area.y, area.w, area.h - 24.0) } else { area };
     let mut c = card(area, f.show_code, f.server_field());
     if f.manage_accounts { c.h += 24.0; }
+    let (line, ink) = if f.status.is_empty() {
+        ("Use your mail account. mdmail talks to it over JMAP.".to_string(), pal.muted)
+    } else if f.error { (f.status.clone(), pal.danger) } else { (f.status.clone(), pal.muted) };
+    let status_height = p.paragraph_height(Face::Ui, m.text, c.w - 64.0, &line);
+    let extra = (status_height - 36.0).max(0.0);
+    c.y = (c.y - extra / 2.0).round().max(area.y + 12.0);
+    c.h += extra;
     crate::ui::elevation::mid(p, c, 8.0, pal.dark);
     p.frame(c, 8.0, pal.popup, pal.popup_line);
     let x = c.x + 32.0;
@@ -281,9 +288,6 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     p.text(Face::Semibold, 15.0, x + 30.0, t + 43.0, "mdmail", pal.text, w - 30.0);
     p.text(Face::Semibold, 22.0, x, t + 87.0, "Sign in", pal.text, w);
     let mut y = t + 108.0;
-    let (line, ink) = if f.status.is_empty() {
-        ("Use your mail account. mdmail talks to it over JMAP.".to_string(), pal.muted)
-    } else if f.error { (f.status.clone(), pal.danger) } else { (f.status.clone(), pal.muted) };
     let used = p.paragraph(Face::Ui, m.text, x, y, w, &line, ink);
     y += used.max(18.0) - 18.0 + 32.0;
     if f.retry && !f.busy {

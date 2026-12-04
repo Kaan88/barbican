@@ -192,6 +192,8 @@ fn view(prefs: &Map<String, Value>, owner: Option<&str>) -> Map<String, Value> {
     prefs.iter().filter(|(k, _)| is_synced(k)).filter_map(|(k, v)| {
         let value = if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
             crate::folders::appearance_map(Some(v), owner?)?
+        } else if PER_ACCOUNT.contains(&k.as_str()) {
+            v.get(owner?)?
         } else { v };
         Some((k.clone(), value.clone()))
     }).collect()
@@ -211,7 +213,7 @@ fn blob_for(prefs: &Map<String, Value>, acct: &str, owner: &str) -> Map<String, 
             continue;
         }
         if PER_ACCOUNT.contains(&k.as_str()) {
-            let local = if owner.starts_with("account:") { owner } else { acct };
+            let local = owner;
             if let Some(e) = prefs.get(k).and_then(|m| m.get(local)) { out.insert(k.clone(), json!({ acct: e })); }
             continue;
         }
@@ -231,7 +233,7 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
             (crate::folders::appearance_map(prefs.get(k), owner), Some(v).filter(|v| v.is_object()))
         } else if PER_ACCOUNT.contains(&k.as_str()) {
             let Some(entry) = v.get(acct) else { continue };
-            (prefs.get(k).and_then(|m| m.get(acct)), Some(entry))
+            (prefs.get(k).and_then(|m| m.get(owner)), Some(entry))
         } else {
             (prefs.get(k), Some(v).filter(|v| !v.is_null()))
         };
@@ -257,7 +259,7 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
         if PER_ACCOUNT.contains(&k.as_str()) {
             let Some(e) = v.get(acct) else { continue };
             let mut m = prefs.get(k).cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
-            let local = if owner.starts_with("account:") { owner } else { acct };
+            let local = owner;
             if m.get(local) != Some(e) { m[local] = e.clone(); prefs.insert(k.clone(), m); changed.push(k.clone()); }
             continue;
         }
@@ -439,7 +441,7 @@ impl DeviceState {
         self.pending.insert(owner.into(), json!({"values": values, "dirty": self.dirty, "base": self.base, "common": self.common}));
     }
 
-    fn restore_pending(&mut self, prefs: &mut Map<String, Value>, owner: &str, acct: &str, keep_cross: bool) -> bool {
+    fn restore_pending(&mut self, prefs: &mut Map<String, Value>, owner: &str, keep_cross: bool) -> bool {
         let Some(saved) = self.pending.get(owner) else { return false };
         let Some(values) = saved["values"].as_object() else { return false };
         self.dirty = saved["dirty"].as_object().into_iter().flatten().filter(|(k, t)| is_synced(k) && t.is_i64())
@@ -454,7 +456,7 @@ impl DeviceState {
                 prefs.insert(key.clone(), crate::folders::with_appearance_map(before.as_ref(), owner, value.clone()));
             } else if PER_ACCOUNT.contains(&key.as_str()) {
                 let mut entries = before.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
-                if let Some(value) = value.get(acct) { entries.insert(acct.into(), value.clone()); } else { entries.remove(acct); }
+                if value.is_null() { entries.remove(owner); } else { entries.insert(owner.into(), value.clone()); }
                 if entries.is_empty() { prefs.remove(key); } else { prefs.insert(key.clone(), Value::Object(entries)); }
             } else if value.is_null() { prefs.remove(key); } else { prefs.insert(key.clone(), value.clone()); }
             changed |= prefs.get(key) != before.as_ref();
@@ -556,7 +558,7 @@ impl DeviceState {
             self.reset_base();
         }
         self.owner = Some(owner.to_string());
-        out.changed |= self.restore_pending(prefs, owner, acct, keep_cross);
+        out.changed |= self.restore_pending(prefs, owner, keep_cross);
         match remote {
             // this one's could not be read: defaults, and no push for it, rather than pushing the
             // other account's settings (or changes made while they were here) under its name
@@ -795,7 +797,7 @@ pub fn row_desc() -> String {
     describe(note, err.as_deref())
 }
 
-fn state_path() -> std::path::PathBuf { crate::config_dir().join("settings-sync.json") }
+fn state_path() -> std::path::PathBuf { crate::account_data_dir().join("settings-sync.json") }
 
 /// Write the state file whole or not at all (a temporary file renamed over it).
 fn write_state(v: &Value) {
@@ -805,8 +807,8 @@ fn write_state(v: &Value) {
     STATE_WRITES.with(|n| n.set(n.get() + 1));
     #[cfg(not(test))]
     {
-        let _ = std::fs::create_dir_all(crate::config_dir());
-        let tmp = crate::config_dir().join("settings-sync.json.tmp");
+        let _ = std::fs::create_dir_all(crate::account_data_dir());
+        let tmp = crate::account_data_dir().join("settings-sync.json.tmp");
         if std::fs::write(&tmp, v.to_string()).is_ok() { let _ = std::fs::rename(&tmp, state_path()); }
     }
     #[cfg(test)]
@@ -964,42 +966,74 @@ pub fn flush() {
 /// Sign-out or "add account": flush the waiting changes to the account being left, then nothing
 /// more goes to it. `last`: the last account signed out, whose synced settings then go back to
 /// defaults (Bulwark forgetSyncedSettings), after the flush.
-pub fn leave(last: bool) {
+pub fn leave() {
     if frozen() { return; }
-    let a = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let pending = pending_push();
     end();
-    if pending.is_none() && !last { return; }
-    counted(move || {
-        if let Some(p) = pending { push_as(&p, false); }
-        if let Some(a) = a.filter(|_| last) {
-            crate::oauth::with_empty_inventory(|| {
-                if crate::unified::active_user().is_empty() { forget(&a.owner); }
-            });
-        }
-    });
+    if let Some(p) = pending { counted(move || push_as(&p, false)); }
 }
 
-pub fn forget_detached_login(id: &crate::oauth::LoginId) -> Option<String> {
-    with_state(|st| {
-        let key = st.owner.clone()?;
-        let mut parts = key.split('\n');
-        let server = parts.next().unwrap_or("");
-        let user = parts.next().unwrap_or("");
-        if !id.matches(user, server) || st.active.as_deref() == Some(&key) { return None; }
-        st.owner = None;
-        st.base = None;
-        st.dirty.clear();
-        st.blocked = true;
-        persist(st);
-        Some(key)
+fn checked_state(path: &std::path::Path) -> std::io::Result<Option<DeviceState>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let value: Value = serde_json::from_str(&text)?;
+    if !value.is_object() { return Err(std::io::Error::other("Invalid settings sync state")); }
+    Ok(Some(DeviceState::from_json(&value)))
+}
+
+pub fn forget_login(login: &str) -> bool {
+    let path = state_path();
+    let mut cached = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(disk) = checked_state(&path) else { return false; };
+    let prefix = format!("account:{login}\n");
+    let clean = |state: &mut DeviceState| {
+        state.pending.retain(|owner, _| !owner.starts_with(&prefix));
+        if state.owner.as_ref().is_some_and(|owner| owner.starts_with(&prefix)) {
+            state.owner = None;
+            state.dirty.clear();
+            state.reset_base();
+            state.blocked = true;
+        }
+    };
+    if let Some(mut disk) = disk {
+        clean(&mut disk);
+        let value = disk.to_json();
+        if crate::settings::write_file(&path, value.as_object().unwrap()).is_err() { return false; }
+    }
+    if let Some(state) = cached.as_mut() { clean(state); }
+    true
+}
+
+/// The removal journal stays pending until prefs and sync state are both durable.
+pub fn finish_sign_out() -> bool {
+    finish_sign_out_at(&state_path(), || {
+        if frozen() { return false; }
+        crate::settings::with_live(|s| {
+            if s.prefs.get(DISABLED_KEY) != Some(&json!(true)) && reset_synced(&mut s.prefs, false) { s.save(); }
+        });
+        crate::settings::Settings::flush_checked()
     })
 }
 
-pub fn reload_migrated_state() {
-    if ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
+fn finish_sign_out_at(path: &std::path::Path, reset: impl FnOnce() -> bool) -> bool {
+    if !reset() { return false; }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::signout::remove_any(path).is_err() { return false; }
+    *state = None;
+    true
+}
+
+#[test]
+fn a_failed_reset_keeps_pending_settings_for_the_removal_retry() {
+    let path = std::env::temp_dir().join(crate::login_store::new_id());
+    std::fs::write(&path, b"pending state").unwrap();
+    assert!(!finish_sign_out_at(&path, || false));
+    assert_eq!(std::fs::read(&path).unwrap(), b"pending state");
+    assert!(finish_sign_out_at(&path, || true));
+    assert!(!path.exists());
 }
 
 fn forget(owner: &str) {
@@ -1261,7 +1295,7 @@ mod tests {
 
     #[test]
     fn a_push_carries_only_this_accounts_entry_and_nulls_for_defaults() {
-        let prefs = obj(json!({"theme": "light", "enabledPlugins": ["p"], "preferredIdentityIds": {"ann@mail.example.test": "i1", "bob@other.example.test": "i2"}}));
+        let prefs = obj(json!({"theme": "light", "enabledPlugins": ["p"], "preferredIdentityIds": {"owner-ann": "i1", "owner-bob": "i2"}}));
         let b = blob_for(&prefs, "ann@mail.example.test", "owner-ann");
         assert_eq!(b["theme"], "light");
         assert_eq!(b["preferredIdentityIds"], json!({"ann@mail.example.test": "i1"}));
@@ -1551,9 +1585,9 @@ mod tests {
     #[test]
     fn per_account_maps_take_only_this_accounts_entry() {
         let mut st = state(Some("A"), None);
-        let mut prefs = obj(json!({"preferredIdentityIds": {"a@x": "old", "b@y": "keep"}}));
+        let mut prefs = obj(json!({"preferredIdentityIds": {"A": "old", "B": "keep"}}));
         st.settle(&mut prefs, "A", "a@x", Ok(blob(json!({"preferredIdentityIds": {"a@x": "new", "b@y": "evil", "c@z": "evil"}}), "2026-11-25T00:00:00.000Z")), false);
-        assert_eq!(prefs["preferredIdentityIds"], json!({"a@x": "new", "b@y": "keep"}));
+        assert_eq!(prefs["preferredIdentityIds"], json!({"A": "new", "B": "keep"}));
     }
 
     #[test]
@@ -1968,7 +2002,7 @@ mod tests {
         flush();
         restart();
         forget(&owner);
-        leave(true);
+        leave();
         wait_flushes(std::time::Duration::from_secs(2));
 
         assert!(log.lock().unwrap().is_empty(), "nothing was read from or sent to the server: {:?}", log.lock().unwrap());

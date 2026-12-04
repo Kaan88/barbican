@@ -726,18 +726,21 @@ fn closing(i: &Input, typed: &str, style: &Style, end: usize) -> Option<String> 
 
 // ---- the style table: kept counts, and what this session saw in its caches
 
-static SAVED: Mutex<Option<Style>> = Mutex::new(None);
+static SAVED: Mutex<Option<(String, Style)>> = Mutex::new(None);
 static SESSION: Mutex<Option<(Style, HashSet<String>)>> = Mutex::new(None);
-
-fn path() -> std::path::PathBuf { crate::config_dir().join("compose-style.json") }
 
 fn read_file(p: &std::path::Path) -> Style {
     std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| Style::from_json(&v)).unwrap_or_default()
 }
 
 fn saved() -> Style {
+    let login = crate::unified::active_user();
+    let Some(dir) = crate::login_data_dir(&login) else { return Style::default(); };
     let mut g = SAVED.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(|| read_file(&path())).clone()
+    if let Some((_, style)) = g.as_ref().filter(|(owner, _)| owner == &login) { return style.clone(); }
+    let style = read_file(&dir.join("compose-style.json"));
+    *g = Some((login, style.clone()));
+    style
 }
 
 /// The style the suggestions rank by: the kept counts and what this session saw.
@@ -793,9 +796,10 @@ pub fn without_signature(text: &str, signature: &str) -> String {
 }
 
 /// Counts a message that went out (its send succeeded and can no longer be undone).
-pub fn learn(o: &Obs) {
-    let s = add_to_file(&path(), o);
-    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+pub fn learn(login: &str, o: &Obs) {
+    let Some(dir) = crate::login_data_dir(login) else { return; };
+    let style = add_to_file(&dir.join("compose-style.json"), o);
+    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some((login.into(), style));
 }
 
 /// One of the user's own messages found in a cache, to be read off the UI thread.

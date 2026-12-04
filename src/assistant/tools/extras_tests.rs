@@ -15,7 +15,7 @@ struct Profile {
 
 impl Profile {
     fn new(path: &std::path::Path, login: Option<Arc<Login>>) -> Self {
-        let key = memory::account_key("http://127.0.0.1:18090", login.as_ref().map_or("alice@barbican.test", |l| l.client.username.as_str()));
+        let key = login.as_ref().map_or_else(crate::login_store::new_id, |l| l.id.clone());
         let _disk = crate::settings::CacheScope::new();
         Self { login, key, store: memory::Store::fixture(path), prefs: Mutex::new(crate::settings::Settings::load()) }
     }

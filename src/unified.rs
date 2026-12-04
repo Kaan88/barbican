@@ -779,7 +779,7 @@ mod tests {
         });
         c.session["accounts"]["shared"]["accountCapabilities"]["urn:ietf:params:jmap:mail"] = json!({});
         c.set_live_session(c.session.clone());
-        let login = c.username.clone();
+        let login = c.login_key().to_owned();
         let (rows, total, counts) = fetch_shared(&c, &login, "shared", &json!({"inMailbox":"box"}), 0, 50, true).unwrap();
         let rep = row_id(&login, Some("shared"), "new");
         let old = row_id(&login, Some("shared"), "old");

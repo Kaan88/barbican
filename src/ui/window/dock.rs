@@ -38,7 +38,7 @@ pub(super) struct Slot {
 
 /// What of the dock is under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DockHit { Chip(u64), Close(u64), Restore, Discard, Older }
+pub(super) enum DockHit { Chip(u64), Close(u64), Restore, Discard }
 
 #[derive(Default)]
 pub(super) struct Dock {
@@ -61,7 +61,6 @@ pub(super) struct Dock {
     rec_slots: HashSet<u64>,
     /// Drafts the last run left unsaved, offered (Restore or Discard) at the dock.
     pub recovered: Vec<crate::recovery::Entry>,
-    older_recovered: bool,
 }
 
 impl Dock {
@@ -78,7 +77,7 @@ impl Shell {
     /// The dock shows: drafts are parked (or recovered drafts are offered) and the mail view is
     /// on screen.
     pub(super) fn dock_shown(&self) -> bool {
-        (!self.dock.slots.is_empty() || !self.dock.recovered.is_empty() || self.dock.older_recovered)
+        (!self.dock.slots.is_empty() || !self.dock.recovered.is_empty())
             && self.view == RailItem::Mail && self.has_folders() && !self.signed_out()
     }
 
@@ -458,8 +457,7 @@ impl Shell {
             return;
         };
         if s.comp.recovery.is_empty() { s.comp.recovery = crate::recovery::new_id(); }
-        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out)
-            .with_source(self.accounts.get(self.active).map(|a| &a.login));
+        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out);
         if crate::recovery::put(e).is_ok() { self.dock.rec_slots.remove(&id); }
         else { self.dock.rec_slots.insert(id); }
     }
@@ -493,8 +491,7 @@ impl Shell {
         if k.busy == Some("Sending\u{2026}") { return; }
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
         let o = compose::outgoing(f);
-        let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o)
-            .with_source(self.accounts.get(self.active).map(|a| &a.login));
+        let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o);
         k.recovery_failed = crate::recovery::put(entry).is_err();
         if !k.recovery_failed {
             self.dock.rec_written = Some(k.recovery.clone());
@@ -527,8 +524,12 @@ impl Shell {
     pub(super) fn recovery_offer(&mut self, cx: &mut Cx<'_, Msg>) {
         let mut live: Vec<String> = self.dock.slots.iter().map(|s| s.comp.recovery.clone()).collect();
         if let Some(k) = self.composer.as_ref() { live.push(k.recovery.clone()); }
-        self.dock.recovered = crate::recovery::left_for(&self.rec_account(), &live);
-        self.dock.older_recovered = !crate::recovery::older().is_empty();
+        self.dock.recovered = match &self.session {
+            Session::Demo { .. } => crate::recovery::left_for(&self.rec_account(), &live),
+            Session::Live { client, .. } if client.login.as_ref().is_some_and(crate::oauth::can_restore_drafts) =>
+                crate::recovery::left_for(client.login_key(), &live),
+            _ => Vec::new(),
+        };
         if !self.dock.recovered.is_empty() {
             let n = self.dock.recovered.len();
             self.status = if n == 1 { "A draft that was not saved last time was recovered.".into() } else { format!("{n} drafts that were not saved last time were recovered.") };
@@ -539,6 +540,15 @@ impl Shell {
     /// Restore: each recovered draft becomes a parked one (a chip) and is saved to the server.
     fn recovery_restore(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.draft_open_blocked(cx) { return; }
+        if let Session::Live { client, .. } = &self.session {
+            if !client.login.as_ref().is_some_and(crate::oauth::can_restore_drafts)
+                || self.dock.recovered.iter().any(|entry| entry.account != client.login_key())
+            {
+                self.status = "The saved sign-in could not be verified. The drafts were kept.".into();
+                cx.request_redraw_all();
+                return;
+            }
+        } else if !matches!(self.session, Session::Demo { .. }) { return; }
         let (ids, kept_original) = self.recover_slots();
         for id in ids { self.park_save(cx, id); }
         self.status = if kept_original {
@@ -665,7 +675,6 @@ impl Shell {
                         DockHit::Chip(id) => self.resume(cx, id),
                         DockHit::Close(id) => self.dock_close(cx, id),
                         DockHit::Restore => self.recovery_restore(cx),
-                        DockHit::Older => self.manage_accounts(cx),
                         DockHit::Discard => self.ask_open(super::folder_menu::Ask::Recovered(
                             self.dock.recovered.iter().map(|e| e.id.clone()).collect())),
                     }
@@ -690,7 +699,6 @@ impl Shell {
             }
             DockHit::Close(id) => (format!("dockx:{id}"), "Close (it stays in Drafts)".into()),
             DockHit::Restore => ("dock-restore".into(), "Put them back as drafts and save them".into()),
-            DockHit::Older => ("dock-older".into(), "Review recovered drafts from an older version".into()),
             DockHit::Discard => ("dock-discard".into(), "Drop them for good".into()),
         };
         Some(mdshared_ui::tooltip::Over { key, text, anchor: *r })
@@ -726,17 +734,6 @@ impl Shell {
                 p.fill(Rect::new(x + 4.0, cy - 10.0, 1.0, 20.0), pal.line);
                 x += 16.0;
             }
-        }
-        if self.dock.older_recovered {
-            let label = "Recovered drafts from an older version";
-            let kind = button::Kind::Secondary;
-            let bw = button::width(p, label, kind);
-            let r = Rect::new(x, cy - 14.0, bw, 28.0);
-            let look = button::Look { hovered: self.dock.hover == Some(DockHit::Older),
-                pressed: self.dock.pressed == Some(DockHit::Older), ..Default::default() };
-            button::draw(p, &pal, r, label, kind, look);
-            self.dock.hits.push((DockHit::Older, r));
-            x = r.right() + 8.0;
         }
         let n = self.dock.slots.len();
         for (i, s) in self.dock.slots.iter().enumerate() {

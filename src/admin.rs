@@ -27,23 +27,22 @@ const CAP: &str = "urn:stalwart:jmap";
 const SECRET: &str = "stalwart-admin-key";
 
 /// The session the key is read and written for: (server base, account state key).
-static SESSION: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+static SESSION: std::sync::Mutex<Option<(String, String, String)>> = std::sync::Mutex::new(None);
 
-fn session() -> Option<(String, String)> { SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+fn session() -> Option<(String, String, String)> { SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
 /// The signed-in session (None: signed out). The key is kept for one server and account: it is
 /// never sent to the server another session points at.
 pub fn bind_session(c: Option<&crate::jmap::Client>) {
-    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = c.map(|c| (c.base.clone(), c.state_key()));
-    if let Some(c) = c { adopt_legacy_key(c); }
+    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = c.map(|c| (c.base.clone(), c.state_key(), c.login_key().to_owned()));
 }
 
 /// The key kept for this server and account, if any. An older bare key (no session with it) is
 /// dropped: nobody knows which server it was entered for, so it is asked for again.
 pub fn key_in(b: &dyn crate::secrets::Backend, profile: &str, base: &str, account: &str) -> Option<String> {
-    let text = crate::secrets::load(b, profile, SECRET)?;
+    let text = b.read_checked(&crate::secrets::target(profile, SECRET)).ok().flatten()?;
     let Some(v) = serde_json::from_str::<Value>(&text).ok().filter(|v| v["key"].is_string()) else {
-        crate::secrets::forget(b, profile, SECRET);
+        b.remove(&crate::secrets::target(profile, SECRET));
         return None;
     };
     (v["base"] == base && v["account"] == account).then(|| v["key"].as_str().unwrap_or("").to_string()).filter(|k| !k.is_empty())
@@ -51,75 +50,38 @@ pub fn key_in(b: &dyn crate::secrets::Backend, profile: &str, base: &str, accoun
 
 /// Keep `k` for this server and account (empty: remove it).
 pub fn set_key_in(b: &dyn crate::secrets::Backend, profile: &str, k: &str, base: &str, account: &str) {
-    if k.trim().is_empty() { crate::secrets::forget(b, profile, SECRET); return; }
+    if k.trim().is_empty() { b.remove(&crate::secrets::target(profile, SECRET)); return; }
     let v = json!({"key": k.trim(), "base": base, "account": account});
     crate::secrets::save(b, profile, SECRET, &v.to_string());
 }
 
 /// The key for the signed-in session ("" when none).
 pub fn key() -> String {
-    let Some((base, account)) = session() else { return String::new() };
-    key_in(crate::secrets::store(), &scoped_profile(), &base, &account).unwrap_or_default()
+    let Some((base, account, login)) = session() else { return String::new() };
+    key_in(crate::secrets::store(), &scoped_profile(&login), &base, &account).unwrap_or_default()
 }
 
 /// The key for `c`'s server and account only.
 pub fn key_for(c: &crate::jmap::Client) -> String {
-    key_in(crate::secrets::store(), &scoped_profile(), &c.base, &c.state_key()).unwrap_or_default()
+    key_in(crate::secrets::store(), &scoped_profile(c.login_key()), &c.base, &c.state_key()).unwrap_or_default()
 }
 
 /// Empty removes it (also when signed out); otherwise it is kept for the signed-in session.
 pub fn set_key(k: &str) {
-    if k.trim().is_empty() { clear_saved_key(); return; }
-    let Some((base, account)) = session() else { return };
-    set_key_in(crate::secrets::store(), &scoped_profile(), k, &base, &account);
+    let Some((base, account, login)) = session() else { return };
+    set_key_in(crate::secrets::store(), &scoped_profile(&login), k, &base, &account);
 }
 
-fn scoped_profile() -> String {
+fn scoped_profile(login: &str) -> String {
     let profile = crate::profile::current();
-    format!("{profile}/profile-{}", crate::login_store::profile_namespace(profile, &crate::config_dir()))
+    format!("{profile}/profile-{}/accounts-v6/{login}", crate::login_store::profile_namespace(profile, &crate::config_dir()))
 }
 
-fn legacy_claim(profile: &str) -> String { crate::secrets::target(profile, "admin-profile-owner") }
-
-pub fn claim_legacy_key() {
+pub fn clear_saved_key(login: &str) -> bool {
     let backend: &dyn crate::secrets::Backend = crate::secrets::store();
-    let profile = crate::profile::current();
-    let key = legacy_claim(profile);
-    if backend.read_checked(&key).is_ok_and(|owner| owner.is_none())
-        && crate::secrets::load_checked(backend, profile, SECRET).is_ok_and(|secret| secret.is_some()) {
-        backend.write(&key, &scoped_profile());
-    }
-}
-
-fn adopt_legacy_key(c: &crate::jmap::Client) {
-    let backend: &dyn crate::secrets::Backend = crate::secrets::store();
-    let profile = crate::profile::current();
-    let scope = scoped_profile();
-    if backend.read_checked(&legacy_claim(profile)).ok().flatten().as_deref() != Some(&scope)
-        || !backend.read_checked(&crate::secrets::target(&scope, SECRET)).is_ok_and(|v| v.is_none()) { return; }
-    let Some(value) = crate::secrets::load_checked(backend, profile, SECRET).ok().flatten()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok()) else { return; };
-    let Some(key) = value["key"].as_str() else { return; };
-    let current = c.state_key();
-    let matches = value["account"] == current || c.login.as_ref().is_some_and(|row| row.names()
-        .any(|name| value["account"] == format!("{}\n{name}\n{}", c.base, c.account)));
-    if value["base"] == c.base && matches { set_key_in(backend, &scope, key, &c.base, &current); }
-}
-
-pub fn clear_saved_key() -> bool {
-    let backend: &dyn crate::secrets::Backend = crate::secrets::store();
-    let profile = crate::profile::current();
-    let scope = scoped_profile();
-    crate::secrets::forget(backend, &scope, SECRET);
-    let cleared = crate::secrets::load_checked(backend, &scope, SECRET).is_ok_and(|key| key.is_none());
-    match backend.read_checked(&legacy_claim(profile)) {
-        Ok(Some(owner)) if owner == scope => {
-            crate::secrets::forget(backend, profile, SECRET);
-            cleared && crate::secrets::load_checked(backend, profile, SECRET).is_ok_and(|key| key.is_none())
-        }
-        Ok(_) => cleared,
-        Err(_) => false,
-    }
+    let target = crate::secrets::target(&scoped_profile(login), SECRET);
+    backend.remove(&target);
+    backend.read_checked(&target).is_ok_and(|key| key.is_none())
 }
 
 pub struct Admin {

@@ -53,7 +53,7 @@ pub fn check_login(server: &str, user: &str) -> Result<(), String> {
 }
 
 pub fn can_restore(v: &Value) -> bool {
-    if v["conflict"] == true || v["signAgain"] == true { return false; }
+    if v["signAgain"] == true { return false; }
     let user = v["user"].as_str().unwrap_or("");
     let server = v["server"].as_str().unwrap_or("");
     if check_server(server).is_err() { return false; }

@@ -94,12 +94,13 @@ pub struct Sent {
     pub state: compose::Snapshot,
     /// Its greeting, closing and sign-off, counted when the send can no longer be undone.
     pub style: Option<crate::smart_compose::Obs>,
+    pub style_login: String,
 }
 
 /// A sent message's greeting, closing and sign-off counted (`smart_compose::learn`): called once
 /// the send succeeded and can no longer be undone, never for a failed or undone one.
 pub(super) fn learn_style(s: &Sent) {
-    if let Some(o) = &s.style { crate::smart_compose::learn(o); }
+    if let Some(o) = &s.style { crate::smart_compose::learn(&s.style_login, o); }
 }
 
 /// The demo's record of what would have gone out (the automation channel reads it).
@@ -1747,6 +1748,7 @@ impl Shell {
                 // counted once it has really gone (`learn_style`)
                 let style = settings::bool_pref(crate::smart_compose::PREF, true).then(|| crate::smart_compose::observe_sent(&k.own_text(), &k.sender_name(), &compose::signature_text(k.from_index))).flatten();
                 let snap = Sent {
+                    style_login: crate::unified::active_user(),
                     submission: String::new(),
                     retry_key: 0,
                     until: Instant::now(),

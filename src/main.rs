@@ -73,7 +73,7 @@ mod unified;
 mod shared_mail;
 mod oauth;
 mod login_store;
-mod login_migration;
+mod fresh_start;
 mod profile;
 mod redirect;
 mod retention;
@@ -648,12 +648,29 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
 
 pub(crate) type Shared = Arc<Mutex<Option<Arc<jmap::Client>>>>;
 
+pub fn account_data_dir() -> std::path::PathBuf { config_dir().join(fresh_start::DATA_DIR) }
+
+pub fn login_data_dir(login: &str) -> Option<std::path::PathBuf> {
+    login_store::valid_id(login).then(|| account_data_dir().join("local").join(login))
+}
+
+pub fn active_login_data_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = login_data_dir(&unified::active_user()) { return Some(dir); }
+    #[cfg(test)]
+    {
+        thread_local! { static FIXTURE_LOGIN: String = login_store::new_id(); }
+        FIXTURE_LOGIN.with(|login| login_data_dir(login))
+    }
+    #[cfg(not(test))]
+    ui::demo::enabled().then(|| account_data_dir().join("demo-local"))
+}
+
 pub fn config_dir() -> std::path::PathBuf {
     platform::config_dir()
 }
 
 fn config_path() -> std::path::PathBuf {
-    config_dir().join("login.txt")
+    account_data_dir().join("login.txt")
 }
 
 pub fn html_to_text(h: &str) -> String {
@@ -994,6 +1011,7 @@ fn main() -> std::io::Result<()> {
     let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
         Start::Window { demo } => {
+            let _ = fresh_start::prepare(&config_dir());
             ui::run(demo)
         },
         Start::DemoRefused => {

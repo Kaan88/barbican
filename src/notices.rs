@@ -422,7 +422,7 @@ impl Queue {
 
 static CENTER: Mutex<Option<Center>> = Mutex::new(None);
 
-fn path() -> std::path::PathBuf { crate::config_dir().join(FILE) }
+fn path() -> std::path::PathBuf { crate::account_data_dir().join(FILE) }
 
 /// Run `f` on the centre (read from disk the first time); `save` writes it back (an empty list
 /// removes the file).

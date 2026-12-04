@@ -79,7 +79,7 @@ thread_local! { static TEST_DIR: std::cell::RefCell<Option<std::path::PathBuf>> 
 fn dir() -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(dir) = TEST_DIR.with(|d| d.borrow().clone()) { return dir; }
-    crate::config_dir().join("retention")
+    crate::account_data_dir().join("retention")
 }
 
 fn write_json(path: &std::path::Path, v: &Value) -> std::io::Result<()> {
@@ -634,7 +634,7 @@ mod tests {
     struct ConsentDir;
     impl ConsentDir {
         fn new(name: &str) -> Self {
-            TEST_DIR.with(|d| *d.borrow_mut() = Some(crate::config_dir().join(name)));
+            TEST_DIR.with(|d| *d.borrow_mut() = Some(crate::account_data_dir().join(name)));
             Self
         }
     }
@@ -1018,7 +1018,7 @@ mod tests {
                 other => panic!("unexpected method {other}"),
             }])
         });
-        let account = c.state_key();
+        let account = c.account_scope();
         c.set_server_now(Some(NOW));
         set_consent(Some(&account), "trash", Some(30)).unwrap();
         let ids = (0..c.max_set() + 1).map(|i| format!("m{i}")).collect::<Vec<_>>();

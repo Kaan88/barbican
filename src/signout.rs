@@ -66,8 +66,8 @@ impl Roots {
     }
     /// This process's profile.
     pub fn current() -> Roots {
-        Roots::for_profile(crate::profile::current(), &crate::config_dir(), &crate::platform::data_dir(),
-            &std::env::temp_dir(), std::env::current_exe().ok().as_deref())
+        Roots::for_profile(crate::profile::current(), &crate::account_data_dir(), &crate::platform::data_dir(),
+            &std::env::temp_dir(), None)
     }
     fn pending_file(&self) -> PathBuf { self.config.join("pending-delete.txt") }
 }
@@ -175,18 +175,18 @@ pub fn wipe_with(r: &Roots, who: &Who, remove: &dyn Fn(&Path) -> io::Result<()>,
 /// The caller holds the checked inventory lock and leaves the journal pending until we finish.
 pub fn wipe_last_locked() -> bool {
     if !crate::unified::active_user().is_empty() { return false; }
-    let admin = crate::admin::clear_saved_key();
+    if !crate::settings_sync::finish_sign_out() { return false; }
     crate::settings::forget_trusted_senders();
     crate::notices::forget();
     let who = Who { user: String::new(), owner: None, avatar_scope: None, last: true,
         webview_live: crate::platform::other_of_profile_running() };
     let files = wipe_with(&Roots::current(), &who, &remove_any, 5, Duration::from_millis(300));
-    admin && files.pending.is_empty() && crate::settings::Settings::flush_checked()
+    files.pending.is_empty() && crate::settings::Settings::flush_checked()
 }
 
 /// Removing a saved login preserves unsaved recovery drafts. The caller holds the
 /// checked inventory lock whenever shared account data is eligible for cleanup.
-pub fn wipe_login(id: &crate::oauth::LoginId, remaining: Option<&[crate::oauth::LoginId]>) -> bool {
+pub fn wipe_login(id: &crate::oauth::LoginId) -> bool {
     let roots = Roots::current();
     if id.key.is_empty() { return true; }
     let mut done = crate::notices::forget_account(&[&id.key]).is_ok();
@@ -206,35 +206,24 @@ pub fn wipe_login(id: &crate::oauth::LoginId, remaining: Option<&[crate::oauth::
         done &= remove_any(&roots.config.join("avatars").join(cache)).is_ok();
     }
 
-    if let Some(remaining) = remaining {
-        for account in &id.accounts {
-            if remaining.iter().any(|other| {
-                other.key != id.key && (id.same_account(other, account)
-                    || (other.accounts.is_empty() && other.server == id.server))
-            }) { continue; }
-            let scope = crate::login_store::account_scope(&id.server, account);
-            let previous = format!("account:{}\n{account}", id.server);
-            for key in std::iter::once(&scope).chain((previous != scope).then_some(&previous)) {
-                crate::settings::with_live(|s| { if s.forget_account_scope(key) { s.save(); } });
-                done &= remove_any(&crate::retention::file_for(key)).is_ok();
-                for (role, _, _) in crate::retention::ROLES {
-                    done &= crate::retention::set_consent(Some(key), role, None).is_ok();
-                }
-            }
+    for account in &id.accounts {
+        let scope = crate::login_store::account_scope(&id.key, account);
+        crate::settings::with_live(|s| { if s.forget_account_scope(&scope) { s.save(); } });
+        done &= remove_any(&crate::retention::file_for(&scope)).is_ok();
+        for (role, _, _) in crate::retention::ROLES {
+            done &= crate::retention::set_consent(Some(&scope), role, None).is_ok();
         }
     }
+    for dir in ["mail-operations", "calendar-splits", "local"] {
+        done &= remove_any(&roots.config.join(dir).join(&id.key)).is_ok();
+    }
+    done &= crate::admin::clear_saved_key(&id.key);
+    done &= crate::settings_sync::forget_login(&id.key);
     let file = roots.config.join("login.txt");
     match std::fs::read_to_string(&file) {
-        Ok(text) => {
-            let mut lines = text.lines();
-            let server = lines.next().unwrap_or("");
-            let user = lines.next().unwrap_or("");
-            if id.matches(user, server) && remaining.is_some_and(|rows| rows.iter().all(|row| !row.matches(&id.user, &id.server))) {
-                done &= remove_any(&file).is_ok();
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => done = false,
+        Ok(text) if text.lines().nth(2) == Some(id.key.as_str()) => done &= remove_any(&file).is_ok(),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => done = false,
+        _ => {}
     }
     done & crate::settings::Settings::flush_checked()
 }

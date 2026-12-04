@@ -58,6 +58,7 @@ pub struct Client {
     pub account: String,
     pub username: String,
     pub login: Option<crate::oauth::LoginId>,
+    local_id: String,
     pub caps: Vec<String>,
     /// The session as first fetched (RFC 8620 §2).
     pub session: Value,
@@ -307,6 +308,36 @@ pub fn account_supports(session: &Value, cap: &str, account: &str) -> bool {
     session["primaryAccounts"][cap] == account
 }
 
+#[cfg(test)]
+#[test]
+fn account_stores_separate_login_ids_and_preserve_them_for_shared_accounts() {
+    let first = Client::fake("https://mx.test/work", "primary", &[], |_| Ok(Vec::new()));
+    let mut password = first.login_descriptor(&first.base, "mail").new();
+    let mut oauth = password.clone().new();
+    oauth.kind = "oauth".into();
+    let mut work = first.scoped("primary");
+    work.bind_login(password.clone(), false);
+    let mut other = first.scoped("primary");
+    other.bind_login(oauth, false);
+    let shared = work.scoped("shared");
+    assert_eq!(crate::cal_extra::owner(&work), crate::cal_extra::owner(&shared));
+    assert_ne!(crate::cal_extra::owner(&work), crate::cal_extra::owner(&other));
+    assert_ne!(work.account_scope(), other.account_scope());
+    assert_ne!(work.account_scope(), shared.account_scope());
+    assert_ne!(crate::mail_operations::journal_path(&work, "send", "id"), crate::mail_operations::journal_path(&other, "send", "id"));
+    assert_ne!(crate::cal_editor::split_journal(&work, "event"), crate::cal_editor::split_journal(&other, "event"));
+    assert_eq!(crate::login_data_dir(work.login_key()), crate::login_data_dir(shared.login_key()));
+    password.server = "https://mx.test/home".into();
+    assert!(!work.login.as_ref().unwrap().descriptor_eq(&password));
+}
+
+#[cfg(test)]
+fn fake_login_id(base: &str, account: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hex = format!("{:x}", Sha256::digest(format!("{base}\n{account}")));
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
 impl Client {
     /// Password (or app password) sign-in. `totp` is appended Stalwart-style as `password$code`.
     pub fn connect(server: &str, user: &str, pass: &str, totp: &str) -> R<Client> {
@@ -350,7 +381,7 @@ impl Client {
         let gate = |k: &str, d: u64| Arc::new(Gate::new(core[k].as_u64().unwrap_or(d) as usize));
         Ok(Client {
             http, auth: Arc::new(std::sync::Mutex::new(auth)), oauth: oauth.map(|t| Arc::new(std::sync::Mutex::new(t))),
-            base: base.to_string(), account, username, caps, login: None,
+            base: base.to_string(), account, username, caps, login: None, local_id: crate::login_store::new_id(),
             requests: gate("maxConcurrentRequests", 4), uploads: gate("maxConcurrentUpload", 4),
             rejected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live: std::sync::RwLock::new(s.clone()), session: s,
@@ -370,7 +401,7 @@ impl Client {
     pub fn scoped(&self, account: &str) -> Client {
         Client {
             http: self.http.clone(), auth: self.auth.clone(), oauth: self.oauth.clone(),
-            base: self.base.clone(), account: account.to_string(), username: self.username.clone(), login: self.login.clone(),
+            base: self.base.clone(), account: account.to_string(), username: self.username.clone(), login: self.login.clone(), local_id: self.local_id.clone(),
             caps: self.caps.clone(), session: self.session.clone(),
             live: std::sync::RwLock::new(self.live.read().unwrap().clone()),
             requests: self.requests.clone(), uploads: self.uploads.clone(),
@@ -401,7 +432,7 @@ impl Client {
             "primaryAccounts": {"urn:ietf:params:jmap:mail": account}, "capabilities": {}});
         Client {
             http: http_client(None).expect("http client"), auth: Arc::new(std::sync::Mutex::new(String::new())), oauth: None,
-            base: base.to_string(), account: account.to_string(), username: "ann@example.test".into(), login: None,
+            base: base.to_string(), account: account.to_string(), username: "ann@example.test".into(), login: None, local_id: fake_login_id(base, account),
             caps: caps.iter().map(|c| c.to_string()).collect(),
             requests: Arc::new(Gate::new(4)), uploads: Arc::new(Gate::new(4)),
             rejected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -425,7 +456,7 @@ impl Client {
         if let Some(m) = &self.oauth { m.lock().unwrap().user = user.to_string(); }
     }
 
-    pub fn login_descriptor(&self, server: &str, typed: &str) -> crate::oauth::LoginId {
+    pub fn login_descriptor(&self, server: &str, _typed: &str) -> crate::oauth::LoginId {
         let oauth = self.oauth.is_some();
         let principal = self.session["username"].as_str().unwrap_or("");
         let mut accounts = vec![self.account.clone()];
@@ -438,8 +469,7 @@ impl Client {
             principal: self.session["principalId"].as_str().unwrap_or("").to_owned(),
             server: crate::login_store::canonical_server(server),
             kind: if oauth { "oauth".into() } else { "password".into() }, accounts,
-            aliases: (!oauth && !typed.is_empty() && typed != principal).then(|| typed.to_owned()).into_iter().collect(),
-            conflict: false, sign_again: false, legacy_source: None, legacy_unbound: false,
+            sign_again: false,
         }
     }
 
@@ -449,11 +479,11 @@ impl Client {
     }
 
     pub fn login_key(&self) -> &str {
-        self.login.as_ref().map_or(self.username.as_str(), |id| id.key.as_str())
+        self.login.as_ref().map_or(self.local_id.as_str(), |id| id.key.as_str())
     }
 
     pub fn account_scope(&self) -> String {
-        self.login.as_ref().map_or_else(|| self.state_key(), |id| crate::login_store::account_scope(&id.server, &self.account))
+        crate::login_store::account_scope(self.login_key(), &self.account)
     }
 
     /// The server's time now (unix seconds), from the HTTP Date of its last answer; None before
@@ -757,10 +787,8 @@ impl Client {
     /// [`state_key`](Self::state_key) for another account this login reaches (the account a
     /// capability's objects live in): per-account state is kept under it, never the bare id.
     pub fn key_for(&self, account: &str) -> String {
-        if let Some(id) = &self.login { return format!("{}\n{account}", id.key); }
-        format!("{}
-{}
-{}", self.base, self.username, account) }
+        format!("{}\n{account}", self.login_key())
+    }
 
     /// `X/set` with `update`, split by maxObjectsInSet; returns (updated, failed descriptions).
     pub fn update(&self, method: &str, account: &str, patches: Vec<(String, Value)>) -> R<(usize, Vec<String>)> {
@@ -2517,7 +2545,6 @@ fn a_password_login_uses_the_reported_principal_and_keeps_the_authentication_ali
     c.session["username"] = json!("Principal");
     let id = c.login_descriptor(&c.base, "alias@example.test");
     assert_eq!(id.user, "Principal");
-    assert_eq!(id.aliases, ["alias@example.test"]);
     c.session["accounts"] = json!({"shared":{}});
     let granted = c.login_descriptor(&c.base, "alias@example.test");
     assert!(id.descriptor_eq(&granted));
