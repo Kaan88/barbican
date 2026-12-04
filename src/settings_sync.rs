@@ -1468,6 +1468,18 @@ mod tests {
             assert!(!blob_for(&obj(json!({k: true})), "a", "owner-a").contains_key(k), "{k} pushed");
         }
         assert!(is_synced("showPreview") && is_synced("preferredIdentityIds") && is_synced("theme"));
+        // Settings > Folders > Email tags: Show tags as a tree travels with the other settings,
+        // and a tag made there (a nested one) inside emailKeywords
+        assert!(is_synced("nestedTags") && is_synced(crate::tags::KEY));
+        assert!(blob_for(&obj(json!({"nestedTags": true})), "a", "owner-a")["nestedTags"] == json!(true));
+        let tags = json!([{"id": "work", "label": "Work", "color": "blue"},
+            {"id": "work/clients", "label": "Clients", "color": "indigo"}]);
+        assert_eq!(validate(&obj(json!({"emailKeywords": tags.clone()}))).get("emailKeywords"), Some(&tags));
+        // the blob carries the login's own list (emailKeywords is keyed by login on this device)
+        let keyed = json!({"login-a": tags.clone()});
+        assert_eq!(blob_for(&obj(json!({"emailKeywords": keyed})), "a", "login-a")["emailKeywords"], tags);
+        // an entry with no id is not a tag: the list is read by id, and parse drops it
+        assert_eq!(crate::tags::parse(Some(&json!([{"label": "No id"}]))).len(), 0);
     }
 
     #[test]

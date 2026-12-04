@@ -1,0 +1,82 @@
+# Settings > Folders > Email tags > Show tags as a tree, on (dark): the sidebar's Tags section is
+# the tree the tags' ids describe. Work holds Clients and Budget, Receipts is folded (its child
+# is not drawn), a level with no tag of its own (archive) is a heading with no dot. The Folders
+# section is folded to make room, as the mockup shows.
+mock = "shell-sidebar-tags-tree"
+theme = "dark"
+demo = "mockups"
+size = [1280, 900]
+steps = ["fold off", "head on", "tags nested", "settings open", "settings tab folders",
+         "settings set nestedTags on", "settings close", "sleep 0.6",
+         "click 60 393", "click 72 578", "sleep 0.6"]
+
+# Work's dot takes the folder rows' icon slot (40 from the row's edge)
+[[probe]]
+id = "T2.root-dot-x"
+pkg = "T2"
+kind = "edge"
+axis = "x"
+line = 452
+band = [444, 460]
+from = 80
+to = 200
+expect = 92
+tol = 2
+
+# Clients, under it, a level deeper
+[[probe]]
+id = "T2.child-dot-x"
+pkg = "T2"
+kind = "edge"
+axis = "x"
+line = 483
+band = [475, 491]
+from = 40
+to = 200
+expect = 110
+tol = 2
+
+# a tag with nothing under it keeps the gutter, so the dots line up
+[[probe]]
+id = "T2.leaf-dot-x"
+pkg = "T2"
+kind = "edge"
+axis = "x"
+line = 543
+band = [536, 550]
+from = 40
+to = 200
+expect = 92
+tol = 2
+
+# Receipts is folded: where its child's dot would sit there is no run of colour (a dot is 8 px)
+[[probe]]
+id = "T2.folded-child"
+pkg = "T2"
+kind = "absent"
+rect = [104, 585, 126, 660]
+saturated = 120
+min_run = 6
+max = 0
+
+# a level with no tag of its own is a heading: no dot at all
+[[probe]]
+id = "T2.group-no-dot"
+pkg = "T2"
+kind = "absent"
+rect = [86, 682, 112, 700]
+saturated = 120
+max = 0
+
+# the rows are 30 px apart, the tree's own pitch
+[[probe]]
+id = "T2.row-pitch"
+pkg = "T2"
+kind = "pitch"
+axis = "y"
+line = 96
+from = 440
+to = 735
+min = 8
+expect = 30
+tol = 1

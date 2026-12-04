@@ -44,6 +44,7 @@ use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
 use searching::SearchUi;
 mod reader_actions;
+mod tag_new;
 
 #[cfg(test)]
 pub(crate) fn restore_conversation_for_test(client: &Arc<jmap::Client>, plan: crate::mail::ApplyPlan) -> Result<usize, String> {
@@ -2327,7 +2328,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
+            modal: self.rx.picker.is_some() || self.rx.tag_new.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -2519,7 +2520,7 @@ impl Shell {
         let on_chev = row.has_children && x >= chev.x && x < chev.right();
         if clicks == 1 && !on_chev && self.arm_folder_drag(cx, i, &row.id, x, y) { return; }
         match &row.id {
-            Key::Section(_) => { self.tree.outline.toggle(&row.id); }
+            Key::Section(_) | Key::TagGroup(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
             Key::Tag(_) => { self.tree.outline.select(&row.id); }
@@ -2764,7 +2765,7 @@ impl Shell {
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
                     Some(Key::Folder(id)) => self.open_folder(cx, &id),
-                    Some(k @ Key::Section(_)) => { self.tree.outline.toggle(&k); }
+                    Some(k @ (Key::Section(_) | Key::TagGroup(_))) => { self.tree.outline.toggle(&k); }
                     _ => {}
                 }
                 return;
@@ -3178,6 +3179,31 @@ impl Shell {
                 cx.request_redraw_all();
                 format!("head {want}")
             }
+            // `tags nested|default`: the mockup demo's tags, saved for the account shown (the
+            // screens of Settings > Folders > Show tags as a tree)
+            "tags" if self.demo && crate::automation::enabled() => {
+                let set: Vec<crate::tags::TagDef> = match rest {
+                    "nested" => crate::ui::demo_mock::TAGS_NESTED.iter().map(|(id, l, c)| crate::tags::TagDef { id: (*id).into(), label: (*l).into(), color: (*c).into() }).collect(),
+                    _ => crate::ui::demo_mock::TAGS.iter().map(|(id, l, c)| crate::tags::TagDef { id: (*id).into(), label: (*l).into(), color: (*c).into() }).collect(),
+                };
+                let n = set.len();
+                crate::tags::save(&set);
+                self.folders_changed(cx);
+                format!("tags {rest} ({n})")
+            }
+            "tags" => "usage: tags nested|default".into(),
+            // `tagnew open|name TEXT|create|cancel`: the tag picker's New tag card (its probes)
+            "tagnew" if !rest.is_empty() => {
+                let (sub, arg) = rest.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
+                match sub {
+                    "open" => { let ids = self.targets(false); self.open_tag_new(cx, ids, false); format!("tagnew open ({})", self.rx.tag_new.as_ref().map_or(0, |t| t.ids.len())) }
+                    "name" => { if let Some(t) = self.rx.tag_new.as_mut() { t.field.set_text(arg); } format!("name {arg}") }
+                    "create" => { self.tag_new_create(cx); self.status.clone() }
+                    "cancel" => { self.tag_new_close(cx); "ok".into() }
+                    _ => "usage: tagnew open|name TEXT|create|cancel".into(),
+                }
+            }
+            "tagnew" => "usage: tagnew open|name TEXT|create|cancel".into(),
             // accent theme|system|#rrggbb|custom #rrggbb (the setting, saved to the profile in use)
             "accent" if !rest.is_empty() => {
                 let (kind, custom) = match rest.strip_prefix("custom ") { Some(c) => ("custom", c.trim()), None => (rest, "") };
@@ -3811,6 +3837,9 @@ impl Shell {
             // the mockups: their icons line up, and one with subfolders has its chevron at the
             // row's end instead, left of the count
             let top = top_system(row);
+            // the tags: the mockups' flat list (dot at 18) unless nestedTags, when they take the
+            // folder rows' gutter and indent (a tag can hold tags)
+            let flat_tag = matches!(row.id, Key::Tag(_) | Key::TagGroup(_)) && !self.tree.tags_nested();
             let tail = if top && row.has_children { m.chevron + 10.0 } else { 0.0 };
             // the kit's .row: 10 of padding, a 12 px chevron, 10 gap, the 16 px icon, 10 gap, the
             // text; a row below a section (depth 1) has its chevron centre at 16 and its icon
@@ -3820,11 +3849,15 @@ impl Shell {
             if row.has_children {
                 glyph::draw_disclosure_animated(p, cx.anim(), id.as_str(), chev_cx, b.cy(), m.chevron, row.expanded, pal.muted);
             }
-            let icon_cx = if top || matches!(row.id, Key::Tag(_)) { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
+            let icon_cx = if top || flat_tag { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
             let text_x = icon_cx + 18.0;
             match &row.id {
                 Key::Section(sec) => {
                     p.text(Face::Semibold, m.text_secondary, b.x + 30.0, b.cy() - 1.0, sec.label(), pal.muted, b.right() - x - 34.0);
+                }
+                // a level with no tag of its own: the name over the tags under it, no dot
+                Key::TagGroup(_) => {
+                    p.text(Face::Ui, m.text, text_x, b.cy() - 1.0, &self.tree.label(&row.id), pal.text, b.right() - text_x - 6.0);
                 }
                 Key::Tag(t) => {
                     let c = self.tree.tag(t).map(|t| rgb_of(t.color)).unwrap_or(pal.muted);
@@ -3918,6 +3951,7 @@ impl Shell {
                     self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
                 Key::Section(_) => {}
+                Key::TagGroup(_) => {}
             }
         }
         p.restore(clip);
@@ -4791,6 +4825,7 @@ impl App for Shell {
             return self.after(cx);
         }
         if self.picker_timer(cx, name) { return self.after(cx); }
+        if self.tag_new_timer(cx, name) { return self.after(cx); }
         if let Some(popup) = self.composer.as_mut().and_then(|c| c.writing.as_mut()) {
             if popup.timer(cx, name) { return self.after(cx); }
         }
