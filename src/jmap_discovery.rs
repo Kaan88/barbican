@@ -63,17 +63,27 @@ fn srv_order(records: Vec<Srv>, mut choose: impl FnMut(u64) -> u64) -> Vec<Strin
     order
 }
 
-fn find(domain: &str, resolver: &impl Resolver, choose: impl FnMut(u64) -> u64, mut probe: impl FnMut(&str) -> bool) -> Option<String> {
+fn find<T>(domain: &str, resolver: &impl Resolver, choose: impl FnMut(u64) -> u64, mut probe: impl FnMut(&str) -> Option<T>) -> Option<(String, T)> {
     let domain = dns_host(domain)?;
     let srv = resolver.srv(&format!("_jmap._tcp.{domain}"));
     let fallbacks = [domain.clone(), format!("mail.{domain}"), format!("jmap.{domain}")];
     let mut tried = HashSet::new();
     srv_order(srv, choose).into_iter().chain(fallbacks)
-        .find(|server| tried.insert(server.clone()) && probe(server))
+        .filter(|server| tried.insert(server.clone()))
+        .find_map(|server| probe(&server).map(|evidence| (server, evidence)))
 }
 
-pub fn discover(domain: &str) -> Option<String> {
-    find(domain, &SystemResolver, random_below, |server| crate::jmap::probe(server).is_ok())
+pub fn discover(domain: &str, current: impl Fn() -> bool) -> Option<(String, crate::jmap::ProbeEvidence)> {
+    if !current() { return None; }
+    find(domain, &SystemResolver, random_below, |server| current().then(|| crate::jmap::probe(server).ok()).flatten())
+}
+
+pub fn requires_confirmation(domain: &str, authority: &str, evidence: crate::jmap::ProbeEvidence) -> bool {
+    let Some(domain) = dns_host(domain) else { return true };
+    let host = authority.split(':').next().unwrap_or_default();
+    if host == domain { return false; }
+    evidence == crate::jmap::ProbeEvidence::Challenge
+        || !host.strip_suffix(&domain).is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 struct SystemResolver;
@@ -170,9 +180,9 @@ mod tests {
             upper - 1
         }, |host| {
             tried.push(host.to_string());
-            host == "backup.example.com"
+            (host == "backup.example.com").then_some(())
         });
-        assert_eq!(found.as_deref(), Some("backup.example.com"));
+        assert_eq!(found.as_ref().map(|(host, _)| host.as_str()), Some("backup.example.com"));
         assert_eq!(tried, ["heavy.example.com:1443", "light.example.com", "zero.example.com:8443", "backup.example.com"]);
         assert_eq!(srv_order(vec![srv("zero.example.com", 443, 0, 0), srv("other.example.com", 443, 0, 10)], |_| 0), ["zero.example.com", "other.example.com"]);
     }
@@ -190,9 +200,9 @@ mod tests {
                 let mut tried = Vec::new();
                 let found = find("example.com", &resolver, |_| 0, |host| {
                     tried.push(host.to_string());
-                    Some(host) == wanted
+                    (Some(host) == wanted).then_some(())
                 });
-                assert_eq!(found.as_deref(), wanted);
+                assert_eq!(found.as_ref().map(|(host, _)| host.as_str()), wanted);
                 assert_eq!(tried, expected);
             }
         }

@@ -70,6 +70,19 @@ pub enum Timer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
+#[test]
+fn sign_in_ignores_a_domain_prefix_typed_during_the_pause() {
+    let now = Instant::now();
+    let mut timers = Timers::default();
+    let timer = Timer::SigninDiscovery;
+    timers.arm(timer, now);
+    let edit = now + Duration::from_millis(799);
+    timers.arm(timer, edit);
+    assert_eq!(timers.fired(timer.name(), now + Duration::from_millis(800)), None);
+    assert_eq!(timers.fired(timer.name(), edit + Duration::from_millis(799)), None);
+    assert_eq!(timers.fired(timer.name(), edit + Duration::from_millis(800)), Some(timer));
+}
+
 impl Timer {
     pub const ALL: [Timer; 24] = [Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
@@ -112,7 +125,7 @@ impl Timer {
             Timer::SaveLayout => Duration::from_millis(500),
             Timer::DpiLayout => Duration::from_millis(60),
             Timer::Search => Duration::from_millis(300),
-            Timer::SigninDiscovery => Duration::from_millis(450),
+            Timer::SigninDiscovery => Duration::from_millis(800),
             Timer::ServerWrite => Duration::from_millis(900),
             Timer::Autosave => crate::autosave::TICK,
             Timer::Reminders => Duration::from_secs(60),
@@ -195,8 +208,14 @@ impl Timers {
     /// A repeating one is armed again; the others are spent.
     pub fn fired(&mut self, name: &str, now: Instant) -> Option<Timer> {
         let t = Timer::from_name(name)?;
+        let at = *self.due.get(&t)?;
+        // An older host wake can already be queued when an address edit rearms this timer.
+        if t == Timer::SigninDiscovery && now < at {
+            self.changes.push(Change::Set(t, at));
+            return None;
+        }
         // a timer cancelled after the host took its turn's snapshot is not ours any more
-        self.due.remove(&t)?;
+        self.due.remove(&t);
         if t.policy() == Policy::Repeat {
             let at = now + t.delay();
             self.due.insert(t, at);

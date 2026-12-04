@@ -87,7 +87,36 @@ fn removed_draft_rows() -> Vec<crate::ui_types::SettingRow> {
     rows
 }
 
+fn managed_rows(accounts: &[Account], active: usize, offline: bool, old_signins: bool) -> Vec<crate::ui_types::SettingRow> {
+    let mut rows = account_rows(accounts, active, offline);
+    if old_signins {
+        rows.push(crate::ui_types::SettingRow { kind: "button".into(), key: "accounts.remove-old".into(),
+            label: "Remove old saved sign-ins".into(), desc: "Clear the sign-ins saved before the account storage change.".into(),
+            text: "Remove…".into(), ..Default::default() });
+    }
+    rows
+}
+
 impl Shell {
+    pub(super) fn remove_old_signins(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.old_signins || self.account_transition_active() { return; }
+        self.signing_out = true;
+        self.status = "Removing old saved sign-ins…".into();
+        cx.request_redraw_all();
+        std::thread::spawn(|| {
+            let removed = crate::oauth::remove_old_signins();
+            post::hop(move |sh, cx| {
+                sh.signing_out = false;
+                if removed {
+                    sh.old_signins = false;
+                    sh.refresh_account_rows();
+                }
+                sh.status = if removed { "Old saved sign-ins removed." } else { "Could not remove all old saved sign-ins. Try again." }.into();
+                cx.request_redraw_all();
+            });
+        });
+    }
+
     pub(super) fn manage_accounts(&mut self, cx: &mut Cx<'_, Msg>) {
         self.open_settings(cx);
         if let Some(page) = self.settings_page.as_mut() {
@@ -100,10 +129,23 @@ impl Shell {
 
     pub(super) fn refresh_account_rows(&mut self) {
         if let Some(page) = self.settings_page.as_mut() {
-            page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
-            page.managed_accounts.extend(removed_draft_rows());
+            page.managed_accounts = managed_rows(&self.accounts, self.active, page.accounts_only, self.old_signins);
             page.reset_form();
             page.load();
+            let generation = app::attempt_generation();
+            std::thread::spawn(move || {
+                let drafts = removed_draft_rows();
+                if drafts.is_empty() { return; }
+                post::hop(move |sh, cx| {
+                    if !app::is_attempt(generation) { return; }
+                    if let Some(page) = sh.settings_page.as_mut() {
+                        page.managed_accounts = managed_rows(&sh.accounts, sh.active, page.accounts_only, sh.old_signins);
+                        page.managed_accounts.extend(drafts);
+                        page.load();
+                        cx.request_redraw_all();
+                    }
+                });
+            });
         }
     }
 
@@ -115,15 +157,25 @@ impl Shell {
         self.ai.open = false;
         if let Session::Live { client, .. } = &self.session {
             if let Some(id) = &client.login {
-                let active = self.accounts.get(self.active).cloned();
-                let refreshed: Vec<_> = crate::oauth::saved_logins().into_iter().map(Account::from_saved).map(|mut a| {
-                    a.needs_attention |= crate::unified::login_rejected(&a.login.key);
-                    if let Some(previous) = self.accounts.iter().find(|row| row.login.key == a.login.key) { a.unread = previous.unread; }
-                    a
-                }).collect();
-                self.accounts = refreshed;
-                self.active = self.accounts.iter().position(|a| a.login.key == id.key).unwrap_or_else(|| {
-                    if let Some(active) = active { self.accounts.insert(0, active); 0 } else { usize::MAX }
+                let login = id.key.clone();
+                let client = client.clone();
+                let generation = app::attempt_generation();
+                std::thread::spawn(move || {
+                    let saved = crate::oauth::saved_logins();
+                    post::hop(move |sh, cx| {
+                        if !app::is_attempt(generation) || !sh.is_live(&client) || sh.account_transition_active() { return; }
+                        let active = sh.accounts.get(sh.active).cloned();
+                        sh.accounts = saved.into_iter().map(Account::from_saved).map(|mut a| {
+                            a.needs_attention |= crate::unified::login_rejected(&a.login.key);
+                            if let Some(previous) = sh.accounts.iter().find(|row| row.login.key == a.login.key) { a.unread = previous.unread; }
+                            a
+                        }).collect();
+                        sh.active = sh.accounts.iter().position(|a| a.login.key == login).unwrap_or_else(|| {
+                            if let Some(active) = active { sh.accounts.insert(0, active); 0 } else { usize::MAX }
+                        });
+                        sh.refresh_account_rows();
+                        cx.request_redraw_all();
+                    });
                 });
             }
         }
@@ -154,8 +206,7 @@ impl Shell {
             page.search("");
             page.open_id("account");
         }
-        page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
-        page.managed_accounts.extend(removed_draft_rows());
+        page.managed_accounts = managed_rows(&self.accounts, self.active, page.accounts_only, self.old_signins);
         page.load();
         if let Session::Live { client, .. } = &self.session {
             // the pages are this account's: another one's out-of-office data and identities go
@@ -184,6 +235,7 @@ impl Shell {
             page.load();
         }
         self.settings_page = Some(page);
+        self.refresh_account_rows();
         self.settings_server_tab = String::new();
         self.set_view(cx, RailItem::Settings);
         self.status.clear();
@@ -475,19 +527,28 @@ impl Shell {
             k if k.starts_with("tag.delete:") => self.ask_open(super::folder_menu::Ask::TagDelete(k["tag.delete:".len()..].to_string())),
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
                 if self.draft_open_blocked(cx) { return; }
-                self.status = match crate::recovery::restore_removed(draft, login) {
-                    Ok(true) => {
-                        self.recovery_offer(cx);
-                        "Draft is available in the selected account's Recover drafts.".into()
-                    }
-                    Ok(false) => "This draft or destination changed. Reopen Manage accounts.".into(),
-                    Err(error) => format!("Could not restore the draft: {error}"),
-                };
-                self.refresh_account_rows();
-                cx.request_redraw_all();
+                let (draft, login) = (draft.to_owned(), login.to_owned());
+                let generation = app::attempt_generation();
+                std::thread::spawn(move || {
+                    let result = crate::recovery::restore_removed(&draft, &login);
+                    post::hop(move |sh, cx| {
+                        if !app::is_attempt(generation) { return; }
+                        sh.status = match result {
+                            Ok(true) => {
+                                sh.recovery_offer(cx);
+                                "Draft is available in the selected account's Recover drafts.".into()
+                            }
+                            Ok(false) => "This draft or destination changed. Reopen Manage accounts.".into(),
+                            Err(error) => format!("Could not restore the draft: {error}"),
+                        };
+                        sh.refresh_account_rows();
+                        cx.request_redraw_all();
+                    });
+                });
             }
             "accounts.add" if matches!(self.session, Session::SignIn(_)) => self.close_offline_accounts(cx),
             "accounts.add" => self.add_account(cx),
+            "accounts.remove-old" if self.old_signins => self.ask_open(super::folder_menu::Ask::RemoveOldSignIns),
             k if k.starts_with("accounts.remove.") => {
                 if let Some(account) = k["accounts.remove.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)).cloned() {
                     self.request_remove_login(cx, &account.login);
@@ -499,12 +560,10 @@ impl Shell {
                 }
             }
             k if k.starts_with("accounts.resume.") => {
-                let Some(row) = k["accounts.resume.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)) else { return; };
-                let Some(entry) = crate::oauth::saved_entry(&row.login).filter(crate::restore::can_restore) else {
-                    self.status = "The saved sign-in changed. Reopen Manage accounts.".into();
-                    return cx.request_redraw_all();
-                };
-                self.resume_account(cx, entry);
+                let Some(row) = k["accounts.resume.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)).cloned() else { return; };
+                if let Some(gen) = self.begin_account_transition(cx, format!("Switching to {}…", row.name)) {
+                    Self::restore_saved_account(row, gen, false);
+                }
             }
             k if k.starts_with("ai.") => self.assistant_settings_button(cx, k),
             k if k.starts_with("memory.delete") => {
@@ -742,7 +801,7 @@ impl Shell {
                         let active = sh.accounts.get(sh.active).map(|a| a.login.clone());
                         sh.accounts.retain(|a| a.login.key != account.login.key);
                         sh.active = active.and_then(|id| sh.accounts.iter().position(|a| a.login.key == id.key)).unwrap_or(usize::MAX);
-                        sh.signin.manage_accounts = !sh.accounts.is_empty();
+                        sh.signin.manage_accounts = sh.old_signins || !sh.accounts.is_empty();
                         sh.refresh_account_rows();
                         sh.recovery_offer(cx);
                         "Account removed from this device.".into()

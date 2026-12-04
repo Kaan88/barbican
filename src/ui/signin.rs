@@ -16,7 +16,7 @@ use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
 
 /// The form's fields, in Tab order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,9 +37,9 @@ pub enum Method { Password, Sso }
 enum Discovery {
     #[default]
     Idle,
-    Looking(u64),
+    Looking(u64, Arc<AtomicBool>),
     Missing,
-    Found { present_at: Option<u64> },
+    Found { present_at: Option<u64>, review: bool, acknowledged: bool },
 }
 
 /// What a press of Sign in (or single sign-on) asks the transport for.
@@ -91,6 +91,10 @@ impl Default for SignIn {
     fn default() -> SignIn { SignIn::new("", "") }
 }
 
+impl Drop for SignIn {
+    fn drop(&mut self) { self.cancel_discovery(); }
+}
+
 impl SignIn {
     /// A form with the last server and user filled in (`login.txt`, as the old form had).
     pub fn new(server: &str, user: &str) -> SignIn {
@@ -134,7 +138,7 @@ impl SignIn {
         }
         let server = self.text(Field::Server).trim().to_string();
         if server.is_empty() {
-            let Some(domain) = address_domain(&user) else {
+            let Some(domain) = discovery_domain(&user) else {
                 return self.fail("Enter your mail server or use a full email address to find it.");
             };
             if matches!(self.discovery, Discovery::Missing) { return self.fail(&no_server(domain)); }
@@ -142,9 +146,17 @@ impl SignIn {
         if method == Method::Password && self.text(Field::Password).is_empty() {
             return self.fail("Enter your password.");
         }
+        if let Discovery::Found { present_at, review: true, acknowledged } = &mut self.discovery {
+            if present_at.is_some() || !*acknowledged {
+                *acknowledged = true;
+                self.error = false;
+                self.status.clear();
+                return Ok(None);
+            }
+        }
         self.busy = true;
         self.error = false;
-        if server.is_empty() || matches!(self.discovery, Discovery::Found { present_at: Some(_) }) {
+        if server.is_empty() || matches!(self.discovery, Discovery::Found { present_at: Some(_), .. }) {
             self.waiting_for_server = Some(method);
             self.status.clear();
             return Ok(None);
@@ -194,25 +206,29 @@ impl SignIn {
         true
     }
 
-    fn domain(&self) -> Option<&str> { address_domain(self.text(Field::Email).trim()) }
+    fn domain(&self) -> Option<&str> { discovery_domain(self.text(Field::Email).trim()) }
 
     /// A lookup can start only on an email with a blank Server field.
-    pub fn start_discovery(&mut self) -> Option<(u64, String)> {
+    pub fn start_discovery(&mut self) -> Option<(u64, String, Arc<AtomicBool>)> {
         if !matches!(self.discovery, Discovery::Idle) || !self.text(Field::Server).trim().is_empty() { return None; }
         let domain = self.domain()?.to_ascii_lowercase();
         // Distinguish callbacks even when the entire form has been replaced.
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.discovery = Discovery::Looking(id);
-        Some((id, domain))
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.discovery = Discovery::Looking(id, cancelled.clone());
+        Some((id, domain, cancelled))
     }
 
-    pub fn discovery_landed(&mut self, id: u64, host: Option<&str>, present_at: u64) -> bool {
-        if !matches!(self.discovery, Discovery::Looking(current) if current == id)
+    pub fn discovery_landed(&mut self, id: u64, host: Option<(&str, crate::jmap::ProbeEvidence)>, present_at: u64) -> bool {
+        if !matches!(self.discovery, Discovery::Looking(current, _) if current == id)
             || !self.text(Field::Server).trim().is_empty() { return false; }
-        if let Some(host) = host {
+        if let Some((host, evidence)) = host {
+            let review = crate::jmap_discovery::requires_confirmation(self.domain().unwrap_or_default(), host, evidence);
+            let acknowledged = review && self.waiting_for_server.take().is_some();
+            if acknowledged { self.busy = false; }
             self.set_text(Field::Server, host);
-            self.discovery = Discovery::Found { present_at: Some(present_at) };
+            self.discovery = Discovery::Found { present_at: Some(present_at), review, acknowledged };
         } else {
             self.discovery = Discovery::Missing;
             if self.waiting_for_server.take().is_some() {
@@ -226,7 +242,7 @@ impl SignIn {
 
     /// Only resume authentication once the frame containing the discovered server was presented.
     pub fn server_presented(&mut self, frame: u64) -> Option<Method> {
-        if let Discovery::Found { present_at } = &mut self.discovery {
+        if let Discovery::Found { present_at, .. } = &mut self.discovery {
             if present_at.is_some_and(|first| frame >= first) {
                 *present_at = None;
                 if let Some(method) = self.waiting_for_server.take() {
@@ -239,19 +255,25 @@ impl SignIn {
     }
 
     pub fn address_edited(&mut self, field: Field) {
+        self.cancel_discovery();
         if field == Field::Email && matches!(self.discovery, Discovery::Found { .. }) {
             self.set_text(Field::Server, "");
         }
         self.discovery = Discovery::Idle;
     }
 
+    fn cancel_discovery(&self) {
+        if let Discovery::Looking(_, cancelled) = &self.discovery { cancelled.store(true, Ordering::Release); }
+    }
+
     /// The line under Server and whether it describes a successful discovery.
     pub fn server_hint(&self) -> (String, bool) {
         let server = self.text(Field::Server).trim();
         let hint = match self.discovery {
+            Discovery::Found { review: true, .. } => return (format!("Found {server} from your email. Check it, then press Sign in."), true),
             Discovery::Found { .. } => return (format!("Found {server} from your email"), true),
             _ if !server.is_empty() => "",
-            Discovery::Looking(_) => "Searching for your mail server…",
+            Discovery::Looking(..) => "Searching for your mail server…",
             Discovery::Missing => "Enter your server's address.",
             _ => "Leave blank to find your mail server from your email.",
         };
@@ -264,6 +286,13 @@ impl SignIn {
     }
 
     pub fn rect(&self, part: Part) -> Option<Rect> { self.parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r) }
+}
+
+fn discovery_domain(email: &str) -> Option<&str> {
+    let domain = address_domain(email)?;
+    let (_, tld) = domain.rsplit_once('.')?;
+    let (letters, valid) = idna::domain_to_unicode(tld);
+    (valid.is_ok() && letters.chars().count() >= 2 && letters.chars().all(char::is_alphabetic)).then_some(domain)
 }
 
 fn no_server(domain: &str) -> String {
@@ -348,8 +377,8 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
             let (hint, found) = f.server_hint();
             let inset = if found { 18.0 } else { 0.0 };
             if found { p.icon(icons::CHECK_CIRCLE, 14.0, x + 7.0, y + 13.0, pal.accent); }
-            p.text(Face::Ui, m.text_small, x + inset, y + 13.0, &hint, pal.muted, w - inset);
-            y += 24.0;
+            let height = p.paragraph(Face::Ui, m.text_small, x + inset, y + 6.0, w - inset, &hint, pal.muted);
+            y += height.max(13.0) + 11.0;
         } else {
             y += 12.0;
         }
@@ -463,9 +492,34 @@ mod tests {
         let mut f = SignIn::new("", "robin@Example.COM");
         assert_eq!(f.start_discovery().unwrap().1, "example.com");
         assert!(f.start_discovery().is_none(), "only one lookup for the current address");
-        for email in ["robin", "robin@localhost", "robin@http:evil.com", "robin@evil.com/x"] {
+        for email in ["robin", "robin@localhost", "robin@http:evil.com", "robin@evil.com/x", "robin@example.c", "robin@example.c0", "robin@example.co-"] {
             assert!(SignIn::new("", email).start_discovery().is_none());
         }
+    }
+
+    #[test]
+    fn unconfirmed_server_is_shown_before_another_explicit_press() {
+        use crate::jmap::ProbeEvidence::{Challenge, Session};
+        for (host, evidence) in [("provider.example.net:8443", Session), ("notexample.com", Session), ("mail.example.com", Challenge)] {
+            for method in [Method::Password, Method::Sso] {
+                let mut form = SignIn::new("", "robin@example.com");
+                form.set_text(Field::Password, "fixture");
+                assert_eq!(form.submit(method), Ok(None));
+                let (id, _, _) = form.start_discovery().unwrap();
+                assert!(form.discovery_landed(id, Some((host, evidence)), 8));
+                assert!(!form.busy);
+                assert!(form.server_presented(8).is_none());
+                assert_eq!(form.attempt, 0);
+                assert_eq!(form.server_hint().0, format!("Found {host} from your email. Check it, then press Sign in."));
+                assert!(matches!(form.submit(method), Ok(Some(_))));
+            }
+        }
+        let mut form = SignIn::new("", "robin@example.com");
+        let (id, _, _) = form.start_discovery().unwrap();
+        form.discovery_landed(id, Some(("provider.example.net", Session)), 8);
+        form.server_presented(8);
+        assert_eq!(form.submit(Method::Sso), Ok(None));
+        assert!(matches!(form.submit(Method::Sso), Ok(Some(Attempt::Sso { .. }))));
     }
 
     #[test]
@@ -503,9 +557,9 @@ mod tests {
         let mut f = SignIn::new("", "robin@example.com");
         f.set_text(Field::Password, "right");
         assert_eq!(f.submit(Method::Password), Ok(None));
-        let (id, _) = f.start_discovery().unwrap();
+        let (id, _, _) = f.start_discovery().unwrap();
         assert!(f.server_presented(20).is_none());
-        assert!(f.discovery_landed(id, Some("mail.example.com:8443"), 21));
+        assert!(f.discovery_landed(id, Some(("mail.example.com:8443", crate::jmap::ProbeEvidence::Session)), 21));
         assert!(f.shown().contains(&Field::Server));
         assert_eq!(f.text(Field::Server), "mail.example.com:8443");
         assert!(f.server_presented(20).is_none());
@@ -517,15 +571,15 @@ mod tests {
     #[test]
     fn a_typed_server_is_not_probed_and_the_probe_result_shows() {
         let mut f = SignIn::new("", "robin@example.com");
-        let (id, _) = f.start_discovery().unwrap();
-        f.discovery_landed(id, Some("mail.example.com"), 1);
+        let (id, _, _) = f.start_discovery().unwrap();
+        f.discovery_landed(id, Some(("mail.example.com", crate::jmap::ProbeEvidence::Session)), 1);
         assert_eq!(f.server_hint().0, "Found mail.example.com from your email");
         f.address_edited(Field::Email);
         assert_eq!(f.text(Field::Server), "");
-        let (id, _) = f.start_discovery().unwrap();
+        let (id, _, _) = f.start_discovery().unwrap();
         f.set_text(Field::Server, "mail.example.org");
         f.address_edited(Field::Server);
-        assert!(!f.discovery_landed(id, Some("mail.example.com"), 2));
+        assert!(!f.discovery_landed(id, Some(("mail.example.com", crate::jmap::ProbeEvidence::Session)), 2));
         assert!(f.start_discovery().is_none());
         f.address_edited(Field::Email);
         f.set_text(Field::Password, "x");
@@ -535,27 +589,28 @@ mod tests {
     #[test]
     fn ignores_old_results_even_after_editing_back_or_recreating_the_form() {
         let mut f = SignIn::new("", "robin@example.com");
-        let (old, _) = f.start_discovery().unwrap();
+        let (old, _, cancelled) = f.start_discovery().unwrap();
         for address in ["robin@example.org", "robin@example.com"] {
             f.set_text(Field::Email, address);
             f.address_edited(Field::Email);
         }
-        let (new, _) = f.start_discovery().unwrap();
-        assert!(!f.discovery_landed(old, Some("old.example.com"), 1));
+        assert!(cancelled.load(Ordering::Acquire));
+        let (new, _, _) = f.start_discovery().unwrap();
+        assert!(!f.discovery_landed(old, Some(("old.example.com", crate::jmap::ProbeEvidence::Session)), 1));
         assert_eq!(f.text(Field::Server), "");
         f = SignIn::new("", "robin@example.com");
-        let (current, _) = f.start_discovery().unwrap();
-        assert!(!f.discovery_landed(new, Some("old.example.com"), 1));
-        assert!(f.discovery_landed(current, Some("mail.example.com"), 1));
+        let (current, _, _) = f.start_discovery().unwrap();
+        assert!(!f.discovery_landed(new, Some(("old.example.com", crate::jmap::ProbeEvidence::Session)), 1));
+        assert!(f.discovery_landed(current, Some(("mail.example.com", crate::jmap::ProbeEvidence::Session)), 1));
     }
 
     #[test]
     fn sso_uses_the_discovered_host_and_shows_the_missing_server_error() {
         let mut f = SignIn::new("", "robin@example.com");
-        let (id, _) = f.start_discovery().unwrap();
+        let (id, _, _) = f.start_discovery().unwrap();
         assert_eq!(f.submit(Method::Sso), Ok(None));
         assert!(!f.sso_busy);
-        assert!(f.discovery_landed(id, Some("jmap.example.com:8443"), 4));
+        assert!(f.discovery_landed(id, Some(("jmap.example.com:8443", crate::jmap::ProbeEvidence::Session)), 4));
         let method = f.server_presented(4).unwrap();
         assert_eq!(f.submit(method), Ok(Some(Attempt::Sso {
             server: "jmap.example.com:8443".into(), user: "robin@example.com".into(), remember: true,
@@ -563,7 +618,7 @@ mod tests {
 
         let mut f = SignIn::new("", "robin@example.com");
         assert_eq!(f.submit(Method::Sso), Ok(None));
-        let (id, _) = f.start_discovery().unwrap();
+        let (id, _, _) = f.start_discovery().unwrap();
         assert!(f.discovery_landed(id, None, 5));
         assert!(!f.busy && !f.sso_busy && f.error);
         assert_eq!(f.status, "Couldn't find a mail server for example.com. Enter your server's address.");
