@@ -603,7 +603,7 @@ impl Shell {
     }
 
     pub(super) fn read_assistant_configured(demo: bool) -> bool {
-        !demo && !crate::automation::enabled() && config::assistant_configured(&config::Settings::load())
+        !demo && !crate::automation::enabled() && config::assistant_configured()
     }
 
     pub(super) fn refresh_assistant_rail(&mut self) {

@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Keep scrolled reader actions inside their visible area. Assistant buttons check for saved keys without reading or migrating them, and keyless OpenAI-compatible endpoints can use LAN hostnames.
+
 - Toggle the Assistant drawer from the top-right of the reader, including when no message is selected. The button stays in place as the drawer opens, and crowded message actions move into More.
 
 - Open the Assistant from the sidebar when an AI provider is configured. The button opens Mail when needed and uses the same focus and close behavior as Ctrl+Shift+Y.

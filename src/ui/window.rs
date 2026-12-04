@@ -1817,13 +1817,12 @@ impl Shell {
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
         if !self.pane_off && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
-        let reader_bar = self.reader_drawer_bar(&f);
-        if reader_bar.is_some_and(|bar| rp::assistant_drawer_rect(bar).contains(x, y)) {
-            return Some(Target::AssistantDrawer);
+        if let Some(bar) = self.reader_drawer_bar(&f).filter(|bar| bar.contains(x, y)) {
+            if rp::assistant_drawer_rect(bar).contains(x, y) { return Some(Target::AssistantDrawer); }
+            return if self.toolbar == ToolbarAt::Top { self.reader_toolbar_target(x, y) } else { None };
         }
-        if self.reader_shown() && (f.reader.contains(x, y) || reader_bar.is_some_and(|bar| bar.contains(x, y))) {
-            if self.reader.on_reply_menu(x, y) { return Some(Target::Part(rp::Part::ReplyMenu)); }
-            if let Some(t) = self.reader.tool_at(x, y) { return Some(Target::Tool(t)); }
+        if self.reader_shown() && f.reader.contains(x, y) {
+            if let Some(t) = self.reader_toolbar_target(x, y) { return Some(t); }
             if let Some(p) = self.reader.part_at(x, y) { return Some(Target::Part(p)); }
         }
         if self.list_shown() {
@@ -1861,6 +1860,11 @@ impl Shell {
             return self.tree.outline.row_at(s.tree, self.m.row_pitch, self.tree_scroll, x, y).map(Target::TreeRow);
         }
         None
+    }
+
+    fn reader_toolbar_target(&self, x: f32, y: f32) -> Option<Target> {
+        if self.reader.on_reply_menu(x, y) { return Some(Target::Part(rp::Part::ReplyMenu)); }
+        self.reader.tool_at(x, y).map(Target::Tool)
     }
 
     /// The open sidebar's parts with the head and meter as set now.

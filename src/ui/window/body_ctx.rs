@@ -83,7 +83,7 @@ impl Shell {
     // ---------------- the page a report came from ----------------
 
     /// Where the page is on screen (window px); None when it is not shown now.
-    fn body_page_slot(&self, page: &BodyPage) -> Option<Rect> {
+    pub(super) fn body_page_slot(&self, page: &BodyPage) -> Option<Rect> {
         match page {
             BodyPage::Reader => {
                 let on = self.view == RailItem::Mail && self.reader_shown() && self.reader.html && self.rx.place == Some(Place::Shown);
