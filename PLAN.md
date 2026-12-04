@@ -2526,3 +2526,10 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Draft creates and submissions persist an operation ID before writing. An uncertain reply is checked by Message-ID or submission Email ID. Sending stays in a checking state while the outcome is unknown.
 - Fault-injection tests cover all eight paths. The loopback Alice and Bob run exercised Empty and permanent Delete, restoration of a canceled send after refusal, and conversation Undo after a second client moved messages. Both accounts matched their starting fixtures afterward.
 - Four light and dark background probes cover the Empty confirmation and Undo Send Retry toast. In the background demo, Retry restored the canceled message while the new composer kept its subject and body.
+
+### Astra recheck of 0b2839d
+
+- Permanent deletion carries each confirmed membership set and its deletion reason. The global permanent setting works from any folder and skips messages whose folders changed.
+- Ambiguous submission responses retain the operation journal and leave Send in checking. A pre-dispatch failure clears its create journal. A confirmed lost reply retires a previous draft only while its journaled version still matches.
+- Recovered edits get a separate draft when the earlier send is confirmed. Undo Send retry belongs to its submission. Restored draft IDs, attachments and subsequent writes stay in the submission account.
+- Retention reads the server’s folder roles before every destroy batch. A failed pre-send recovery write leaves the composer editable and requires a fresh write or explicit Send anyway.

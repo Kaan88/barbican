@@ -858,8 +858,7 @@ impl Shell {
         let groups: Vec<(String, Vec<String>)> = mail::role_groups(&folder, &ids).into_iter()
             .flat_map(|(role, g)| super::reader_actions::by_source(&g).into_iter().map(move |(_, g)| (role.clone(), g)))
             .collect();
-        let permanent: Vec<_> = groups.iter().filter(|(role, _)| action == "delete" && mail::delete_destroys(role))
-            .flat_map(|(_, ids)| ids.iter().cloned()).collect();
+        let permanent = permanent_confirmations(&groups, action);
         if !confirmed && (!permanent.is_empty() || mail::ordinary_action_asks(action, ids.len())) {
             // the action as asked: the answer comes back through here and is checked again
             self.ask_open(super::folder_menu::Ask::Mail { ids, action: asked, generation: mail::list_generation(), card: folder == mail::CONV, permanent, conversations });
@@ -2377,6 +2376,15 @@ fn settings_single_keys() -> bool { crate::settings::bool_pref("singleKeyShortcu
 
 /// The ids a menu was opened for that are still here (`here`), or None when none is: the menu's
 /// command then does nothing rather than fall back to the selection.
+pub(super) fn permanent_confirmations(groups: &[(String, Vec<String>)], action: &str)
+    -> Vec<(String, Option<jmap::DeleteConfirmation>)>
+{
+    if action != "delete" { return Vec::new(); }
+    groups.iter().filter(|(role, _)| mail::delete_destroys(role))
+        .flat_map(|(role, ids)| ids.iter().map(|id| (id.clone(), mail::delete_confirmation(id, role))))
+        .collect()
+}
+
 pub(super) fn still_here(ids: &[String], here: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     let live: Vec<String> = ids.iter().filter(|i| here(i)).cloned().collect();
     (!live.is_empty()).then_some(live)

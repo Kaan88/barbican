@@ -461,7 +461,7 @@ mod tests {
     }
 
     fn plan(action: &str, ids: &[&str]) -> crate::mail::ApplyPlan {
-        crate::mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(), ids: ids.iter().map(|s| s.to_string()).collect(), shared: None, permanent: false, read_after: false,
+        crate::mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(), ids: ids.iter().map(|s| s.to_string()).collect(), shared: None, permanent: false, confirmed_delete: vec![], read_after: false,
             received: vec![], archive_mode: String::new(), removed: false, close_reader: false, open_next: None }
     }
 

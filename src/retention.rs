@@ -581,6 +581,10 @@ fn apply_with(c: &crate::jmap::Client, p: &Plan, authorized: impl Fn() -> bool, 
     ids.retain(|i| !changed.contains(i));
     if ids.is_empty() { return Ok(Done::default()); }
     Ok(destroy_in_state(c, &ids, &read_state, || {
+        if !authorized() { return Some("retention changed"); }
+        if !roles_now(c).is_ok_and(|roles| roles.get(&p.role) == Some(&p.folder)) {
+            return Some("the folder changed");
+        }
         if !authorized() { Some("retention changed") }
         else if !may_go() { Some("mail changes are still being sent") }
         else { None }
@@ -975,6 +979,15 @@ mod tests {
 
     #[test]
     fn turning_retention_off_after_a_destroy_stops_the_remaining_batch() {
+        retention_stops_after_first_batch(false);
+    }
+
+    #[test]
+    fn remote_role_change_after_a_destroy_stops_the_remaining_batch() {
+        retention_stops_after_first_batch(true);
+    }
+
+    fn retention_stops_after_first_batch(remote_role_change: bool) {
         let _serial = serial();
         let _dir = ConsentDir::new("retention-test-switch-off-between-batches");
         let requests = std::sync::atomic::AtomicUsize::new(0);
@@ -982,7 +995,10 @@ mod tests {
             let args = &calls[0][1];
             let tag = &calls[0][2];
             Ok(vec![match calls[0][0].as_str().unwrap() {
-                "Mailbox/get" => json!(["Mailbox/get", {"list": [{"id": "t", "role": "trash"}]}, tag]),
+                "Mailbox/get" => {
+                    let folder = if remote_role_change && requests.load(Ordering::Relaxed) > 0 { "new" } else { "t" };
+                    json!(["Mailbox/get", {"list": [{"id": folder, "role": "trash"}]}, tag])
+                }
                 "Email/get" => {
                     let list = args["ids"].as_array().unwrap().iter().map(|id|
                         msg(id.as_str().unwrap(), &["t"], NOW - 40 * DAY)).collect::<Vec<_>>();
@@ -992,7 +1008,7 @@ mod tests {
                     "created": [], "updated": [], "destroyed": []}, tag]),
                 "Email/set" => {
                     assert_eq!(requests.fetch_add(1, Ordering::Relaxed), 0, "no further batch after revoke");
-                    set_consent(None, "trash", None).unwrap();
+                    if !remote_role_change { set_consent(None, "trash", None).unwrap(); }
                     json!(["Email/set", {"newState": "s3", "destroyed": args["destroy"]}, tag])
                 }
                 other => panic!("unexpected method {other}"),
@@ -1009,7 +1025,8 @@ mod tests {
         let prefs = prefs(&[("retentionTrashDays", 30)]);
         let done = apply_with(&c, &p, || enabled(&prefs, &consent(), &p.account, &p.role) == Some(p.days)
             && p.revision == revision(), NOW).unwrap();
-        assert_eq!(done, Done { deleted: c.max_set(), stopped: Some("retention changed".into()) });
+        let reason = if remote_role_change { "the folder changed" } else { "retention changed" };
+        assert_eq!(done, Done { deleted: c.max_set(), stopped: Some(reason.into()) });
     }
 
     #[test]

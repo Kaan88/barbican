@@ -158,7 +158,7 @@ enum Target {
     Comp(super::composer::Part),
     /// The status line's Undo link (undo send).
     Undo,
-    RetryUndoSend,
+    RetryUndoSend(u64),
     /// The Undo link of a mail action's toast (its entry on the undo stack).
     UndoMail(u64),
     /// The close button of a toast (its key).
@@ -2030,7 +2030,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::RetryUndoSend | Target::UndoMail(_) | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::RetryUndoSend(_) | Target::UndoMail(_) | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
         })
     }
 
@@ -2215,7 +2215,7 @@ impl Shell {
             Target::Part(p) => self.reader_part(cx, p),
             Target::Sign(p) => self.sign_part(cx, p),
             Target::Undo => { self.undo_send(cx); }
-            Target::RetryUndoSend => self.retry_undo_send(cx),
+            Target::RetryUndoSend(key) => self.retry_undo_send(cx, key),
             Target::UndoMail(seq) => { self.undo_entry(cx, seq); }
             Target::ToastClose(k) => self.close_toast(k),
             Target::RetryNow => self.retry_now(cx),

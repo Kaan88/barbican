@@ -47,6 +47,7 @@ pub struct Entry {
     /// (blob id, name, type, size) of the attachments already uploaded.
     pub attachments: Vec<(String, String, String, usize)>,
     pub draft_id: Option<String>,
+    pub draft_account: Option<String>,
     pub priority: i8,
     pub classification: Option<crate::classification::Label>,
     /// When it was written (Unix ms).
@@ -69,7 +70,7 @@ impl Entry {
             }).collect()),
             in_reply_to: o.in_reply_to.clone(), references: o.references.clone(), answering: o.answering.clone(), forwarding: o.forwarding,
             attachments: o.attachments.iter().map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size)).collect(),
-            draft_id: o.replaces_draft.clone(), priority: o.priority, classification: o.classification,
+            draft_id: o.replaces_draft.clone(), draft_account: o.mail_account.clone(), priority: o.priority, classification: o.classification,
             at: chrono::Utc::now().timestamp_millis(),
             missing: o.missing_attachments.clone(),
         }
@@ -137,6 +138,7 @@ impl Entry {
         let inline = crate::jmap::unique_inline(images.chain(quoted));
         Outgoing {
             operation_scope: Some(self.id.clone()),
+            mail_account: self.draft_account.clone(),
             html: self.html.as_ref().filter(|_| complete).map(|_| crate::rte::html::export(&doc)),
             inline,
             from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
@@ -160,7 +162,7 @@ impl Entry {
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
             "html": self.html, "inline": self.inline, "draftSignature": self.draft_signature,
-            "draftId": self.draft_id, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
+            "draftId": self.draft_id, "draftAccount": self.draft_account, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
             "classification": self.classification.map(crate::classification::Label::name),
         })
     }
@@ -184,6 +186,7 @@ impl Entry {
             inline: (attachments.is_some() && v.get("html").is_some_and(|html| html.is_null() || html.is_string()))
                 .then(|| serde_json::from_value(v["inline"].clone()).ok()).flatten(),
             draft_id: v["draftId"].as_str().map(String::from),
+            draft_account: v["draftAccount"].as_str().map(String::from),
             priority: v["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8,
             classification: v["classification"].as_str().and_then(crate::classification::Label::from_name),
             at: v["at"].as_i64().unwrap_or(0),

@@ -11,6 +11,7 @@ use std::cell::RefCell;
 struct State {
     attachments: Vec<Attachment>,
     draft_id: Option<String>,
+    draft_account: Option<String>,
     answering: Option<String>,
     forwarding: bool,
     in_reply_to: Vec<String>,
@@ -858,6 +859,7 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
         s.quoted_inline = quoted;
         s.reopened = true;
         s.draft_id = m["id"].as_str().map(String::from);
+        s.draft_account = m["__draftAccount"].as_str().map(String::from);
         s.in_reply_to = m["inReplyTo"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         s.references = m["references"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     });
@@ -897,6 +899,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
         let from_email = from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').to_string()).unwrap_or(from);
         Outgoing {
             operation_scope: None,
+            mail_account: s.draft_account.clone(),
             from: from_email,
             // contact groups go out as their members, IDN domains in ASCII form
             to: crate::recipients::expand_for_send(&f.to),
@@ -1356,7 +1359,21 @@ pub fn set_draft_id(id: &str, gen: u64) -> bool {
 }
 
 /// Discard: the draft to destroy on the server, forgotten here.
-pub fn take_draft_id() -> Option<String> { ST.with(|s| s.borrow_mut().draft_id.take()) }
+pub fn take_draft_id() -> Option<String> {
+    ST.with(|s| {
+        let mut state = s.borrow_mut();
+        state.draft_account = None;
+        state.draft_id.take()
+    })
+}
+
+pub(crate) fn draft_account() -> Option<String> { ST.with(|s| s.borrow().draft_account.clone()) }
+
+pub(crate) fn set_draft_location(draft: &crate::jmap::DraftLocation, gen: u64) {
+    if set_draft_id(&draft.id, gen) {
+        ST.with(|s| s.borrow_mut().draft_account = Some(draft.account.clone()));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1989,6 +2006,10 @@ impl Snapshot {
     pub fn draft_id(&self) -> Option<&str> { self.0.draft_id.as_deref() }
     /// A save of the parked draft stored it as `id`: the next save replaces that one.
     pub fn set_draft_id(&mut self, id: &str) { self.0.draft_id = Some(id.to_string()); }
+
+    pub(crate) fn clear_draft_id(&mut self) { self.0.draft_id = None; }
+
+    pub(crate) fn draft_account(&self) -> Option<&str> { self.0.draft_account.as_deref() }
     /// Files that finished uploading after the composer was parked go into its state.
     pub fn add_attachments(&mut self, v: Vec<Attachment>) { self.0.attachments.extend(v); }
     pub fn attachment_count(&self) -> usize { self.0.attachments.len() }
@@ -2004,6 +2025,7 @@ pub struct Recovered {
     pub forwarding: bool,
     pub attachments: Vec<Attachment>,
     pub draft_id: Option<String>,
+    pub draft_account: Option<String>,
     pub quoted_inline: Vec<(String, Attachment)>,
 }
 
@@ -2022,6 +2044,7 @@ pub fn set_recovered(r: Recovered) {
         s.forwarding = r.forwarding;
         s.attachments = r.attachments;
         s.draft_id = r.draft_id;
+        s.draft_account = r.draft_account;
         s.quoted_inline = r.quoted_inline;
         s.reopened = true;
         // the text already holds its signature
@@ -2376,7 +2399,7 @@ mod parked_state_tests {
         set_identities("nobody@login.test", "", &ids, &ReplyFrom::default());
         reset();
         assert_eq!(ST.with(|s| s.borrow().identity_ids.len()), 3, "reset keeps the ids with the list");
-        set_recovered(Recovered { in_reply_to: vec![], references: vec![], answering: None, forwarding: false, attachments: vec![], draft_id: None, quoted_inline: vec![] });
+        set_recovered(Recovered { in_reply_to: vec![], references: vec![], answering: None, forwarding: false, attachments: vec![], draft_id: None, draft_account: None, quoted_inline: vec![] });
         let i = identity_by("c", "alice@x.test").unwrap();
         assert_eq!(identity_id_at(i), "c");
         assert_eq!(from_list()[i], "Alice Sales <alice@x.test>");
@@ -2443,7 +2466,7 @@ mod parked_state_tests {
         ST.with(|s| s.borrow_mut().identities = vec!["Robin <robin@example.com>".into()]);
         set_recovered(Recovered {
             in_reply_to: vec!["<m1@x>".into()], references: vec!["<m0@x>".into(), "<m1@x>".into()], answering: Some("e1".into()),
-            forwarding: false, attachments: vec![Attachment { blob_id: "b9".into(), ..Default::default() }], draft_id: Some("d3".into()), quoted_inline: vec![],
+            forwarding: false, attachments: vec![Attachment { blob_id: "b9".into(), ..Default::default() }], draft_id: Some("d3".into()), draft_account: None, quoted_inline: vec![],
         });
         let o = outgoing(&Fields::default());
         assert_eq!(o.in_reply_to, vec!["<m1@x>".to_string()]);

@@ -421,7 +421,7 @@ fn live_shared_mailbox() {
     let (message, _) = crate::msgload::fetch_for_open(&scoped, &row, false).unwrap();
     assert_eq!(message["subject"], tag);
     let plan = crate::mail::ApplyPlan {
-        action: "star".into(), ids: vec![id.into()], shared: Some(bob.account.clone()), permanent: false, read_after: false,
+        action: "star".into(), ids: vec![id.into()], shared: Some(bob.account.clone()), permanent: false, confirmed_delete: vec![], read_after: false,
         removed: false, archive_mode: String::new(), received: vec![], close_reader: false, open_next: None,
         expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(),
     };
@@ -959,11 +959,11 @@ fn live_mailsafe_confirmed_deletion_cancel_and_conversation_undo() {
         let create = |i, mailbox_ids| review_message(&tag, i, true, mailbox_ids, true, "2026-12-03T09:00:00Z");
         let early = fixture.create(vec![create(0, json!({trash: true})), create(1, json!({trash: true}))]);
         let confirmed = bob.empty_mailbox_snapshot(trash).unwrap().into_iter()
-            .filter(|id| early.contains(id)).collect::<Vec<_>>();
+            .filter(|(id, _)| early.contains(id)).collect::<Vec<_>>();
         assert_eq!(confirmed.len(), 2);
         let arrival = fixture.create(vec![create(2, json!({trash: true}))]).remove(0);
         assert_eq!(other_bob.move_to(&early[0..1], inbox).unwrap().0, 1);
-        let failures = bob.destroy_confirmed(&confirmed, Some(trash));
+        let failures = bob.destroy_confirmed(&confirmed);
         assert_eq!(failures.iter().map(|(id, _)| id).collect::<Vec<_>>(), [&early[0]]);
         assert_eq!(bob.email_mailboxes(&early[0]).unwrap(), Some(vec![inbox.clone()]));
         assert_eq!(bob.email_mailboxes(&early[1]).unwrap(), None);
@@ -975,6 +975,8 @@ fn live_mailsafe_confirmed_deletion_cancel_and_conversation_undo() {
         ]).unwrap().0, 1);
         let mut plan = crate::mail::ApplyPlan {
             action: "delete".into(), permanent: true, ids: hard.clone(), expanded: false, shared: None,
+            confirmed_delete: hard.iter().map(|id| (id.clone(), jmap::DeleteConfirmation::new(
+                &json!({"mailboxIds": {junk: true}}), jmap::DeleteReason::FolderRole("junk".into())).unwrap())).collect(),
             move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(),
             read_after: false, received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None,
         };
@@ -982,6 +984,14 @@ fn live_mailsafe_confirmed_deletion_cancel_and_conversation_undo() {
         assert_eq!(plan.failures.iter().map(|(id, _)| id).collect::<Vec<_>>(), [&hard[1]]);
         assert_eq!(bob.email_mailboxes(&hard[0]).unwrap(), None);
         assert!(bob.email_mailboxes(&hard[1]).unwrap().unwrap().contains(inbox));
+
+        let anywhere = fixture.create(vec![create(8, json!({inbox: true})), create(9, json!({inbox: true}))]);
+        let confirmed = anywhere.iter().map(|id| (id.clone(), jmap::DeleteConfirmation::new(
+            &json!({"mailboxIds": {inbox: true}}), jmap::DeleteReason::Setting).unwrap())).collect::<Vec<_>>();
+        assert_eq!(other_bob.move_to(&anywhere[1..], junk).unwrap().0, 1);
+        assert_eq!(bob.destroy_confirmed(&confirmed).iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), [anywhere[1].clone()]);
+        assert_eq!(bob.email_mailboxes(&anywhere[0]).unwrap(), None);
+        assert_eq!(bob.email_mailboxes(&anywhere[1]).unwrap(), Some(vec![junk.clone()]));
 
         let conversation = fixture.create(vec![
             create(5, json!({inbox: true})), create(6, json!({inbox: true})), create(7, json!({inbox: true}))
@@ -1036,7 +1046,7 @@ fn live_mailsafe_confirmed_deletion_cancel_and_conversation_undo() {
         let roles = alice.role_ids().unwrap();
         assert_eq!(alice.email_mailboxes(&eid).unwrap(), Some(vec![roles["sent"].clone()]));
         fail_restore.store(false, Ordering::Relaxed);
-        assert_eq!(fault.cancel_submission(&sid).unwrap().as_deref(), Some(eid.as_str()));
+        assert_eq!(fault.cancel_submission(&sid).unwrap(), Some(jmap::DraftLocation { account: alice.account.clone(), id: eid.clone() }));
         let restored = alice.email_full(&eid, false).unwrap();
         assert_eq!(restored["mailboxIds"], json!({&roles["drafts"]: true}));
         assert_eq!(restored["keywords"]["$draft"], true);
@@ -1046,6 +1056,65 @@ fn live_mailsafe_confirmed_deletion_cancel_and_conversation_undo() {
         eprintln!("PASS canceled held send kept its Sent copy on failure, retried to Drafts, and matched its operation Message-ID");
     }
     assert_eq!([fixture_snapshot(&alice), fixture_snapshot(&bob)], baseline, "fixture accounts must be restored");
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_account() {
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = Arc::new(connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD"));
+    let baseline = [fixture_snapshot(&alice), fixture_snapshot(&bob)];
+    {
+        let tag = format!("v34-scope-{}", chrono::Utc::now().timestamp_millis());
+        let mut fixture = ReviewFixture { client: &bob, ids: vec![] };
+        let sending = jmap::Outgoing { to: alice.username.clone(), subject: tag, text: "Held in Bob's account.".into(),
+            hold_seconds: 120, ..Default::default() };
+        let sid = bob.send_message(&sending).unwrap().expect("held submission");
+        struct Cancel<'a>(&'a Client, &'a str);
+        impl Drop for Cancel<'_> {
+            fn drop(&mut self) {
+                let account = self.0.account_for("urn:ietf:params:jmap:submission");
+                let _ = self.0.call(json!([["EmailSubmission/set", {"accountId": account,
+                    "update": {self.1: {"undoStatus": "canceled"}}}, "c"],
+                    ["EmailSubmission/set", {"accountId": account, "destroy": [self.1]}, "d"]]));
+            }
+        }
+        let _pending = Cancel(&bob, &sid);
+        let received = bob.call(json!([["EmailSubmission/get", {"accountId": bob.account, "ids": [&sid]}, "g"]])).unwrap();
+        let id = received[0][1]["list"][0]["emailId"].as_str().unwrap().to_string();
+        fixture.ids.push(id.clone());
+
+        // Expose the two real loopback accounts as different mail and submission targets.
+        // Any draft request against the default account fails this test before reaching it.
+        let route = bob.clone();
+        let mut client = Client::fake(URL, &alice.account, &[], move |calls| {
+            for call in calls.as_array().unwrap() {
+                assert_eq!(call[1]["accountId"], route.account, "a restored draft ID must stay in Bob's account");
+            }
+            route.request(calls.clone())
+        });
+        client.session["primaryAccounts"]["urn:ietf:params:jmap:submission"] = json!(bob.account);
+        let client = Arc::new(client);
+        let location = client.cancel_submission(&sid).unwrap().unwrap();
+        assert_eq!(location, jmap::DraftLocation { account: bob.account.clone(), id });
+        let gen = crate::autosave::gen();
+        crate::compose::set_draft_location(&location, gen);
+        let edited = crate::compose::outgoing(&crate::compose::Fields { subject: "Edited in Bob's Drafts".into(), ..Default::default() });
+        assert_eq!(edited.mail_account.as_deref(), Some(bob.account.as_str()));
+        assert_eq!(edited.replaces_draft.as_deref(), Some(location.id.as_str()));
+        let writing = client.in_account(edited.mail_account.as_deref());
+        let replacement = writing.save_draft(&edited, edited.replaces_draft.as_deref(), &Default::default()).unwrap();
+        fixture.ids.push(replacement.clone());
+        assert_eq!(bob.email_full(&replacement, false).unwrap()["subject"], "Edited in Bob's Drafts");
+        assert_eq!(bob.email_mailboxes(&location.id).unwrap(), None);
+        assert!(crate::compose::set_draft_id(&replacement, gen));
+        let account = crate::compose::draft_account();
+        let to_discard = crate::compose::take_draft_id().unwrap();
+        assert_eq!(client.in_account(account.as_deref()).destroy(&[to_discard]).unwrap(), 1);
+        assert_eq!(bob.email_mailboxes(&replacement).unwrap(), None);
+        eprintln!("PASS cross-account cancellation, replacement and discard stayed in Bob's account");
+    }
+    assert_eq!([fixture_snapshot(&alice), fixture_snapshot(&bob)], baseline);
 }
 
 #[test]
@@ -1101,7 +1170,7 @@ fn live_low_review_regressions() {
         assert_eq!(bob.update("Email/set", &bob.account, reset).unwrap().0, ids.len());
         let mut plan = crate::mail::ApplyPlan { action: action.into(), expanded: true, ids: ids.clone(),
             move_scope: ids.iter().map(|id| (id.clone(), inbox.clone())).collect(), failures: vec![],
-            restore_patches: Default::default(), restore_destinations: Default::default(), shared: None, permanent: false, read_after: false,
+            restore_patches: Default::default(), restore_destinations: Default::default(), shared: None, permanent: false, confirmed_delete: vec![], read_after: false,
             received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None };
         crate::mail::apply_remote_record(&bob, &mut plan).unwrap();
         assert!(plan.failures.is_empty(), "{:?}", plan.failures);

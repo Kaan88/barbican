@@ -23,14 +23,17 @@ pub(crate) enum Phase {
 pub(crate) enum RecoveredSend {
     None,
     Draft(String),
-    Sent,
+    Sent { same_content: bool },
 }
 
 pub(crate) struct Operation {
     path: PathBuf,
     pub message_id: String,
     content: String,
+    draft_content: String,
     pub same_content: bool,
+    pub same_draft: bool,
+    pub original: Option<Value>,
     pub phase: Option<Phase>,
 }
 
@@ -40,27 +43,51 @@ impl Operation {
     pub fn open(c: &Client, kind: &str, o: &Outgoing, replace: Option<&str>) -> Result<Self, String> {
         let attachments = o.attachments.iter().map(|a| json!([a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
         let inline = o.inline.iter().map(|(cid, a)| json!([cid, a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
-        let content = digest(json!({
+        let draft = json!({
             "from": o.from, "override": o.from_override, "subAddress": o.sub_address,
             "identity": o.identity_id, "to": o.to, "cc": o.cc, "bcc": o.bcc, "subject": o.subject,
             "text": o.text, "html": o.html, "attachments": attachments, "inline": inline,
             "inReplyTo": o.in_reply_to, "references": o.references, "answering": o.answering,
             "forwarding": o.forwarding, "receipt": o.read_receipt, "priority": o.priority,
             "classification": o.classification.map(|label| label.name()), "keywords": o.keywords,
-            "missing": o.missing_attachments, "signature": o.draft_signature, "hold": o.hold_seconds, "at": o.send_at
-        }).to_string());
-        let scope = o.operation_scope.as_deref().or(replace).unwrap_or(&content);
+            "missing": o.missing_attachments, "signature": o.draft_signature
+        });
+        let draft_content = digest(draft.to_string());
+        let content = digest(json!([draft, o.hold_seconds, o.send_at]).to_string());
+        // Older unscoped journals used this digest as their file name.
+        let mut legacy = draft;
+        legacy["hold"] = json!(o.hold_seconds);
+        legacy["at"] = json!(o.send_at);
+        let legacy_content = digest(legacy.to_string());
+        let scope = o.operation_scope.as_deref().or(replace).unwrap_or(&legacy_content);
         let name = digest(json!([c.state_key(), kind, scope]).to_string());
-        let path = crate::config_dir().join("recovery").join("mail-operations").join(format!("{name}.json"));
+        let file = format!("{name}.json");
+        let root = crate::config_dir();
+        let current = root.join("mail-operations").join(&file);
+        let legacy = root.join("recovery").join("mail-operations").join(file);
         let unknown = if kind == "send" { SEND_UNKNOWN } else { DRAFT_UNKNOWN };
+        // The send journal has its own directory so a blocked recovery file does not block
+        // Send anyway. Continue to reconcile journals left under the earlier directory.
+        let path = match legacy.try_exists() {
+            Ok(true) => legacy,
+            Ok(false) => current,
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => current,
+            Err(_) => return Err(unknown.into()),
+        };
         if !ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) { return Err(unknown.into()); }
-        let mut op = Self { path, message_id: String::new(), content, same_content: true, phase: None };
+        let mut op = Self { path, message_id: String::new(), content, draft_content,
+            same_content: true, same_draft: true, original: None, phase: None };
         match std::fs::read_to_string(&op.path) {
             Ok(text) => {
                 let data: Value = serde_json::from_str(&text).map_err(|_| unknown)?;
                 let invalid = unknown;
                 op.message_id = data["messageId"].as_str().filter(|s| !s.is_empty()).ok_or(invalid)?.into();
-                op.same_content = data["content"].as_str().ok_or(invalid)? == op.content;
+                let stored = data["content"].as_str().ok_or(invalid)?;
+                op.same_content = stored == op.content || stored == legacy_content;
+                op.same_draft = data["draftContent"].as_str().map_or(op.same_content, |hash| hash == op.draft_content);
+                op.content = stored.to_string();
+                op.draft_content = data["draftContent"].as_str().unwrap_or("").to_string();
+                op.original = data["original"].as_object().map(|object| Value::Object(object.clone()));
                 op.phase = Some(match data["phase"].as_str() {
                     Some("create") => Phase::Create,
                     Some("submit") => Phase::Submit(object_id(&data).ok_or(invalid)?.into()),
@@ -87,7 +114,8 @@ impl Operation {
             Phase::Saved(id) => ("saved", Some(id)),
             Phase::Sent(id) => ("sent", Some(id)),
         };
-        let data = json!({"messageId": self.message_id, "content": self.content, "phase": name, "emailId": email});
+        let data = json!({"messageId": self.message_id, "content": self.content, "draftContent": self.draft_content,
+            "phase": name, "emailId": email, "original": self.original});
         crate::settings::write_text(&self.path, &data.to_string()).map_err(|_| "Could not save the mail operation on this device.")?;
         self.phase = Some(phase);
         Ok(())

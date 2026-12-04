@@ -235,7 +235,7 @@ mod row_source_tests {
     }
 
     fn plan(action: &str, shared: Option<&str>) -> mail::ApplyPlan {
-        mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, read_after: false, received: vec![],
+        mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, confirmed_delete: vec![], read_after: false, received: vec![],
             archive_mode: "single".into(), removed: false, close_reader: false, open_next: None }
     }
 
@@ -334,6 +334,8 @@ mod row_source_tests {
         let c = route(&session, "alice@example.test", &row, |_| None).expect("the shared account");
         let mut p = plan("delete", Some("G"));
         p.permanent = true;
+        p.confirmed_delete = vec![("m1".into(), jmap::DeleteConfirmation::new(
+            &json!({"mailboxIds": {"trash-A": true}}), jmap::DeleteReason::Setting).unwrap())];
         mail::apply_remote(&c, &p).expect("destroyed");
         let calls = log.lock().unwrap().clone();
         assert!(calls.iter().all(|c| c[1]["accountId"] == "G"));

@@ -1,0 +1,17 @@
+mock = "shell-dialog-confirm"
+theme = "light"
+demo = "mockups"
+steps = ["composer new bob@barbican.test", "composer set subject Recovery warning", "composer set body Save this text.",
+         "composer fail-send-recovery", "composer send", "drag-state ?? Send without local recovery?",
+         'composer outbox ?? "sent":[]', "fask no", "composer set subject Edited after the write failed",
+         "composer send", 'composer outbox ?? "sent":[]', "fask yes", "composer outbox ?? Edited after the write failed",
+         "composer new bob@barbican.test", "composer set subject Recovery warning", "composer set body Save this text.",
+         "composer send", "drag-state ?? Send without local recovery?", "sleep 0.5"]
+
+[[probe]]
+id = "mailsafe.send-anyway-confirmation"
+kind = "present"
+rect = [300, 200, 980, 700]
+token = "--danger"
+ctol = 4
+min = 200
