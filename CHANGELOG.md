@@ -9,6 +9,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Show tags as a tree in the sidebar from Settings > Folders > Email tags. A tag like Work/Clients nests under Work, parents fold like folders, and a level with no tag of its own is a heading. Off, the tags stay one flat list.
 
+- Manage your tags in Settings > Folders: rename one, change its colour, delete it (it leaves the list only, never the messages), and make a new tag with a slash to nest it. The tag picker's New tag makes one there and puts it on the message.
+
 - Align typography and spacing with the approved desktop mockups. Give reader subjects a second line in narrow panes and improve larger text in the composer, contacts, files and confirmation dialogs.
 
 - Keep the nested-quote guard deterministic: the composer interop test now bounds parsing steps and output size instead of elapsed time, so a loaded machine cannot fail it.

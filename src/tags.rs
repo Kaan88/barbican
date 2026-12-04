@@ -60,9 +60,14 @@ pub fn to_value(defs: &[TagDef]) -> Value {
 }
 
 pub fn save(defs: &[TagDef]) {
-    let login = crate::mail::view_login();
+    save_for(&crate::mail::view_login(), defs);
+}
+
+/// [`save`] for an account: settings are kept per login (Bulwark's account state), so a page
+/// open on one account's tags never writes another's.
+pub fn save_for(login: &str, defs: &[TagDef]) {
     crate::settings::with_live(|s| {
-        if store(&mut s.prefs, &login, to_value(defs)) { s.save(); }
+        if store(&mut s.prefs, login, to_value(defs)) { s.save(); }
     });
 }
 
@@ -198,6 +203,20 @@ pub fn color_rgb(name: &str) -> u32 {
 /// The base palette offered in the colour menu.
 pub const PALETTE: [&str; 13] = ["red", "orange", "amber", "yellow", "lime", "green", "teal", "cyan", "blue", "indigo", "purple", "pink", "gray"];
 
+/// What a colour is called in the settings and the menus: "Blue", "Blue dark", a custom
+/// "#rrggbb" as it is.
+pub fn colour_label(name: &str) -> String {
+    let own = |s: &str| { let mut c = s.chars(); c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default() };
+    match name.rsplit_once('-') {
+        Some((hue, shade @ ("light" | "dark"))) => format!("{} {shade}", own(hue)),
+        _ => own(name),
+    }
+}
+
+/// The colour a new tag takes when none is chosen: the next of the base palette, as Bulwark's
+/// picker gives it (its tag count picks the shade).
+pub fn next_colour(defs: &[TagDef]) -> &'static str { PALETTE[defs.len() % PALETTE.len()] }
+
 /// Add a tag (under `parent` when nesting); returns the new id or why not.
 pub fn add(defs: &mut Vec<TagDef>, parent: Option<&str>, name: &str) -> Result<String, String> {
     let name = name.trim();
@@ -210,6 +229,27 @@ pub fn add(defs: &mut Vec<TagDef>, parent: Option<&str>, name: &str) -> Result<S
     let color = parent.and_then(|p| defs.iter().find(|d| d.id == p)).map(|d| d.color.clone()).unwrap_or_else(|| "blue".into());
     let at = parent.and_then(|p| defs.iter().rposition(|d| d.id == p || is_descendant(&d.id, p))).map(|i| i + 1).unwrap_or(defs.len());
     defs.insert(at, TagDef { id: id.clone(), label: name.to_string(), color });
+    Ok(id)
+}
+
+/// Add a tag named as one line, in `colour`: a "/" nests it, so "Work/Clients" is the tag
+/// `clients` under `work` (each level through [`normalize_level`], a generated level when that is
+/// empty, as Bulwark's ids are built). A level with no tag of its own shows as a heading in the
+/// tree. Returns the new id or why not (empty, taken at that level, too long).
+pub fn add_path(defs: &mut Vec<TagDef>, name: &str, colour: &str) -> Result<String, String> {
+    let levels: Vec<&str> = name.split(SEPARATOR).map(str::trim).collect();
+    if levels.iter().any(|l| l.is_empty()) { return Err("Give the tag a name.".into()); }
+    // the tag is the last level; the ones before it are the parent's path
+    let mut parent = String::new();
+    for level in &levels[..levels.len() - 1] {
+        let slug = normalize_level(level);
+        let part = if slug.is_empty() { generated_level(level) } else { slug };
+        if !parent.is_empty() { parent.push(SEPARATOR); }
+        parent.push_str(&part);
+    }
+    let parent = (!parent.is_empty()).then_some(parent);
+    let id = add(defs, parent.as_deref(), levels[levels.len() - 1])?;
+    set_color(defs, &id, colour);
     Ok(id)
 }
 
@@ -313,6 +353,72 @@ mod tests {
         assert_eq!(defs.len(), 1);
         set_color(&mut defs, "home", "teal");
         assert_eq!(defs[0].color, "teal");
+    }
+
+    #[test]
+    fn make_rename_and_delete_tags() {
+        let mut defs = vec![d("work"), d("home")];
+        // a slash nests: the levels before the last are the parent's path
+        assert_eq!(add_path(&mut defs, "Work/Clients", "indigo").unwrap(), "work/clients");
+        assert_eq!(defs.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["work", "work/clients", "home"]);
+        assert_eq!((defs[1].label.as_str(), defs[1].color.as_str()), ("Clients", "indigo"));
+        // a parent that is not a tag yet still gives the path (the tree shows that level as a heading)
+        assert_eq!(add_path(&mut defs, "lost/child", "red").unwrap(), "lost/child");
+        // deeper, and the levels trimmed
+        assert_eq!(add_path(&mut defs, " Work/Clients / Acme ", "lime").unwrap(), "work/clients/acme");
+        // a name is unique at its own level, without case, but not across levels
+        assert!(add_path(&mut defs, "work/CLIENTS", "blue").is_err());
+        assert!(add_path(&mut defs, "Work/Clients/Acme", "blue").is_err());
+        assert_eq!(add_path(&mut defs, "home/clients", "teal").unwrap(), "home/clients");
+        // empty, blank and a blank level are refused
+        for bad in ["", "  ", "/", "work/", "/work", "work//clients"] { assert!(add_path(&mut defs, bad, "blue").is_err(), "{bad}"); }
+        // a name with no slug of its own gets a generated level
+        let g = add_path(&mut defs, "Работа", "pink").unwrap();
+        assert!(g.starts_with("tag-"), "{g}");
+        // rename keeps the id and the tag's place, and refuses a name taken at its level
+        add_path(&mut defs, "work/clients/other", "gray").unwrap();
+        assert!(rename(&mut defs, "work/clients/acme", "OTHER").is_err(), "a sibling has that name");
+        rename(&mut defs, "work/clients/acme", "Acme Ltd").unwrap();
+        assert_eq!(defs.iter().find(|x| x.id == "work/clients/acme").map(|x| x.label.as_str()), Some("Acme Ltd"));
+        assert!(rename(&mut defs, "work/clients/acme", "  ").is_err());
+        assert!(rename(&mut defs, "gone", "x").is_err());
+        // colours and their names, and the next colour the picker gives an unnamed one
+        set_color(&mut defs, "work", "blue-dark");
+        assert_eq!(colour_label("blue-dark"), "Blue dark");
+        assert_eq!(colour_label("blue"), "Blue");
+        assert_eq!(colour_label("#123abc"), "#123abc");
+        assert_eq!(next_colour(&[]), "red");
+        assert_eq!(next_colour(&defs), PALETTE[defs.len() % PALETTE.len()]);
+        // delete takes the definition only, never messages; a parent stays while tags are under it
+        assert!(remove(&mut defs, "work").is_err());
+        remove(&mut defs, "work/clients/acme").unwrap();
+        assert!(remove(&mut defs, "work/clients").is_err(), "a tag under it is left");
+        remove(&mut defs, "work/clients/other").unwrap();
+        remove(&mut defs, "work/clients").unwrap();
+        assert!(!defs.iter().any(|x| x.id == "work/clients"));
+        assert!(defs.iter().any(|x| x.id == "work"));
+    }
+
+    #[test]
+    fn tags_are_saved_per_login() {
+        // the page edits one account's tags: another login's list is not touched
+        let mut prefs = serde_json::Map::new();
+        let mut mine = vec![d("work")];
+        add_path(&mut mine, "work/clients", "indigo").unwrap();
+        assert!(store(&mut prefs, "login-a", to_value(&mine)));
+        let mut theirs = vec![d("home")];
+        assert!(store(&mut prefs, "login-b", to_value(&theirs)));
+        let all = Value::Object(prefs.clone());
+        let tags_of = |login: &str| parse(value_for(all.get(KEY), login));
+        assert_eq!(tags_of("login-a"), mine);
+        assert_eq!(tags_of("login-b"), theirs);
+        // a tag made on one login is not in the other's list
+        add_path(&mut theirs, "home/garden", "green").unwrap();
+        assert!(store(&mut prefs, "login-b", to_value(&theirs)));
+        let all = Value::Object(prefs);
+        let tags_of = |login: &str| parse(value_for(all.get(KEY), login));
+        assert_eq!(tags_of("login-a"), mine);
+        assert_eq!(tags_of("login-b").len(), 2);
     }
 
     #[test]

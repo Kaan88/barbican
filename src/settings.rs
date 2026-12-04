@@ -528,6 +528,12 @@ const ROW_TEXT: &[(&str, &str, &str)] = &[
 
 fn row_text(key: &str) -> Option<(&'static str, &'static str)> { ROW_TEXT.iter().find(|t| t.0 == key).map(|t| (t.1, t.2)) }
 
+/// The Email tags section's new-tag rows (Settings > Folders): the name typed and its colour,
+/// and the button that makes the tag.
+pub const TAG_NEW_NAME: &str = "tag.new.name";
+pub const TAG_NEW_COLOUR: &str = "tag.new.colour";
+pub const TAG_NEW_CREATE: &str = "tag.new.create";
+
 /// Settings that Bulwark shows on two pages: the one page mdmail shows each on (the schema row on
 /// any other page is left out; the home page builds or borrows it, see `Settings::arrange`).
 pub const HOME: [(&str, &str); 6] = [
@@ -1206,6 +1212,40 @@ impl Settings {
     /// A page's rows ([`PAGES`]), from its parts in order.
     pub fn rows(&self, page: &str, cfg: &Config, acc: &Account) -> Vec<SettingRow> {
         self.rows_with(page, cfg, acc, &mut |_, rows| rows)
+    }
+
+    /// The rows of the Email tags section that follow its heading and tree switch
+    /// (`crate::app::own_rows` keeps those from the schema): one tag's rename, colour and delete,
+    /// in the user's order, then a new tag's name, colour and Create. `new_name` and `new_colour`
+    /// are what is typed on the page and not created yet.
+    pub fn tag_rows(&self, login: &str, new_name: &str, new_colour: &str) -> Vec<SettingRow> {
+        let tags = crate::tags::defs_for(login);
+        let mut out = vec![];
+        // the colours a tag may take, and the one it has (a custom colour is offered as its hex)
+        let palette: Vec<String> = crate::tags::PALETTE.iter().map(|c| crate::tags::colour_label(c)).collect();
+        let options = |current: &str| -> (Vec<String>, i32) {
+            let mut opts = palette.clone();
+            match crate::tags::PALETTE.iter().position(|c| *c == current) {
+                Some(i) => (opts, i as i32),
+                None if current.is_empty() => (opts, 8),
+                // a colour from Bulwark or a custom one: kept as its own choice at the end
+                None => { opts.push(crate::tags::colour_label(current)); let at = opts.len() as i32 - 1; (opts, at) }
+            }
+        };
+        for t in &tags {
+            out.push(text("text", &format!("tag.rename:{}", t.id), &t.label,
+                &format!("{} \u{00b7} {}", t.id, crate::tags::colour_label(&t.color)), &t.label));
+            let (opts, index) = options(&t.color);
+            out.push(select(&format!("tag.colour:{}", t.id), "Colour", "", &opts.iter().map(String::as_str).collect::<Vec<_>>(), index));
+            out.push(text("button", &format!("tag.delete:{}", t.id), "", "", "Delete"));
+        }
+        if tags.is_empty() { out.push(text("value", "", "No tags yet.", "", "")); }
+        out.push(text("text", TAG_NEW_NAME, "New tag",
+            "Type a name, then press Create. A slash nests it: Work/Clients sits under Work.", new_name));
+        let (opts, index) = options(new_colour);
+        out.push(select(TAG_NEW_COLOUR, "Colour", "", &opts.iter().map(String::as_str).collect::<Vec<_>>(), index));
+        out.push(text("button", TAG_NEW_CREATE, "", "", "Create"));
+        out
     }
 
     /// [`rows`](Self::rows), each part's rows passed through `server` (by the part's source) first:

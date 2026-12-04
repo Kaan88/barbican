@@ -43,6 +43,7 @@ use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
 use searching::SearchUi;
 mod reader_actions;
+mod tag_new;
 
 #[cfg(test)]
 pub(crate) fn restore_conversation_for_test(client: &Arc<jmap::Client>, plan: crate::mail::ApplyPlan) -> Result<usize, String> {
@@ -2319,7 +2320,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
+            modal: self.rx.picker.is_some() || self.rx.tag_new.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -3170,6 +3171,18 @@ impl Shell {
                 format!("tags {rest} ({n})")
             }
             "tags" => "usage: tags nested|default".into(),
+            // `tagnew open|name TEXT|create|cancel`: the tag picker's New tag card (its probes)
+            "tagnew" if !rest.is_empty() => {
+                let (sub, arg) = rest.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
+                match sub {
+                    "open" => { let ids = self.targets(false); self.open_tag_new(cx, ids, false); format!("tagnew open ({})", self.rx.tag_new.as_ref().map_or(0, |t| t.ids.len())) }
+                    "name" => { if let Some(t) = self.rx.tag_new.as_mut() { t.field.set_text(arg); } format!("name {arg}") }
+                    "create" => { self.tag_new_create(cx); self.status.clone() }
+                    "cancel" => { self.tag_new_close(cx); "ok".into() }
+                    _ => "usage: tagnew open|name TEXT|create|cancel".into(),
+                }
+            }
+            "tagnew" => "usage: tagnew open|name TEXT|create|cancel".into(),
             // accent theme|system|#rrggbb|custom #rrggbb (the setting, saved to the profile in use)
             "accent" if !rest.is_empty() => {
                 let (kind, custom) = match rest.strip_prefix("custom ") { Some(c) => ("custom", c.trim()), None => (rest, "") };
@@ -4749,6 +4762,7 @@ impl App for Shell {
             return self.after(cx);
         }
         if self.picker_timer(cx, name) { return self.after(cx); }
+        if self.tag_new_timer(cx, name) { return self.after(cx); }
         if let Some(popup) = self.composer.as_mut().and_then(|c| c.writing.as_mut()) {
             if popup.timer(cx, name) { return self.after(cx); }
         }

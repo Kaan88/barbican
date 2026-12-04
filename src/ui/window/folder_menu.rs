@@ -593,7 +593,8 @@ impl Shell {
                 let text = if kids { "Its subfolders go too.\nMessages only in them move to Trash." } else { "Messages only in it move to Trash." };
                 (format!("Delete the folder \u{201c}{}\u{201d}?", folder(id)), text.into(), "Delete")
             }
-            Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))), "It leaves the list of tags. Messages are not changed.".into(), "Delete"),
+            Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))),
+                "It leaves your list of tags only.\nNo message is changed on the server.".into(), "Delete"),
             Ask::Contact(id) => {
                 let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
@@ -741,9 +742,16 @@ impl Shell {
             }
             Ask::Retention { .. } => {}
             Ask::TagDelete(id) => {
-                let mut defs = crate::tags::defs();
+                // the tags are this login's, and the list only: no message is touched
+                let login = self.settings_page.as_ref().and_then(|p| p.login.clone()).unwrap_or_else(mail::view_login);
+                let mut defs = crate::tags::defs_for(&login);
                 match crate::tags::remove(&mut defs, &id) {
-                    Ok(()) => { crate::tags::save(&defs); self.status = "Tag deleted".into(); self.folders_changed(cx); }
+                    Ok(()) => {
+                        crate::tags::save_for(&login, &defs);
+                        self.status = "Tag deleted".into();
+                        if let Some(p) = self.settings_page.as_mut() { p.load(); }
+                        self.folders_changed(cx);
+                    }
                     Err(e) => self.status = e,
                 }
             }

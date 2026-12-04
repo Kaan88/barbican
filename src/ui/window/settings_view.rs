@@ -397,6 +397,8 @@ impl Shell {
             }
             // what the sidebar's rows show, and the badge in the window title and on the taskbar
             "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "enableUnifiedMailbox" => self.folders_changed(cx),
+            // the Email tags section: a tag's name or colour changed (the page saved it)
+            k if k.starts_with("tag.") => self.folders_changed(cx),
             "unifiedCrossAccount" if mail::showing_unified() => self.reload_list(),
             "faviconUnreadBadge" | "unreadBadgeAllAccounts" => { cx.set_title(&mail::window_title()); self.update_badge(cx); }
             // what a list row shows: the rows are built again from the same messages
@@ -455,6 +457,17 @@ impl Shell {
             return;
         }
         match key {
+            crate::settings::TAG_NEW_CREATE => {
+                let Some(page) = self.settings_page.as_mut() else { return };
+                self.status = match page.create_tag() {
+                    Ok(_) => "Tag created".into(),
+                    Err(e) => e,
+                };
+                self.folders_changed(cx);
+                cx.request_redraw_all();
+            }
+            // deleting asks first (`Ask::TagDelete`): the list only, never the messages
+            k if k.starts_with("tag.delete:") => self.ask_open(super::folder_menu::Ask::TagDelete(k["tag.delete:".len()..].to_string())),
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
                 if self.draft_open_blocked(cx) { return; }
                 self.status = match crate::recovery::restore_removed(draft, login) {
