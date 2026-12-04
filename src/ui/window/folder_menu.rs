@@ -55,7 +55,7 @@ pub enum FCmd {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
-    Contact(String), Group(String),
+    Contact(String),
     Files(Vec<(String, bool)>),
     Draft(u64),
     MaskedAddress(u64),
@@ -591,7 +591,6 @@ impl Shell {
                 let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
             }
-            Ask::Group(id) => (format!("Delete group “{}”?", crate::contacts::group_name(id)), "The contacts in the group are kept.".into(), "Delete"),
             Ask::Files(items) => {
                 let permanent = items.iter().filter(|(_, permanent)| *permanent).count();
                 let what = if items.len() == 1 {
@@ -739,7 +738,6 @@ impl Shell {
                 }
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
-            Ask::Group(id) => self.contacts_delete_group(cx, id),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),

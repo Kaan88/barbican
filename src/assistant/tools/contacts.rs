@@ -1,4 +1,4 @@
-//! Address books and JSContact cards, including group cards for mailing lists (5.8).
+//! Address books and individual JSContact cards (5.8).
 use super::mail::{check_set, str_arg, Target};
 use super::{json as pretty, obj, records, str_, str_list, Ctx, Outcome, Risk, Tool};
 use serde_json::{json, Map, Value};
@@ -41,11 +41,6 @@ pub(super) fn tools() -> Vec<Tool> {
             confirm_label: Some(|_| Some("Delete contact".into())),
             ..read("delete_contact", "Delete a contact. The user is always asked first.", obj(json!({"id": id()}), &["id"]), delete)
         },
-        read("list_mailing_lists", "List mailing lists (contact groups) with their members.", obj(json!({}), &[]), lists),
-        change("edit_mailing_list", "Create a mailing list, or add/remove contacts by id in an existing list.",
-            obj(json!({"list": str_("Existing list name or id, or omit to create a new one."),
-                "name": str_("Name for a new list."), "addressBook": p(), "add": str_list("Contact ids to add."),
-                "remove": str_list("Contact ids to remove.")}), &[]), describe_list, edit_list),
     ]
 }
 
@@ -284,101 +279,4 @@ fn update(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     check_set(&set(a, ctx)?, &[str_arg(a, "_id").to_owned()], true)?;
     Ok(Outcome::ok("Contact deleted."))
-}
-
-fn uid(v: &str) -> &str { v.strip_prefix("urn:uuid:").unwrap_or(v) }
-
-fn member_key(card: &Value) -> &str { card["uid"].as_str().unwrap_or_else(|| str_arg(card, "id")) }
-
-fn lists(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
-    let mut out = vec![];
-    for t in records::targets(ctx, CAP) {
-        let books = books(&t, ctx)?;
-        let cards = cards(&t, ctx)?;
-        for list in cards.iter().filter(|c| group(c)) {
-            let members: Vec<_> = list["members"].as_object().into_iter().flat_map(|m| m.keys()).map(|member| {
-                let Some(c) = cards.iter().find(|c| uid(member) == uid(member_key(c)) || c["id"] == member.as_str())
-                    else { return format!("Unknown member ({member})"); };
-                let name = crate::contacts::display_name(c);
-                let email = crate::contacts::first(c, "emails", "address");
-                let label = email.map_or_else(|| name.clone(), |e| format!("{name} <{e}>"));
-                format!("{label} ({})", records::id(&t, str_arg(c, "id")))
-            }).collect();
-            out.push(json!({"id": records::id(&t, str_arg(list, "id")), "name": crate::contacts::display_name(list),
-                "addressBook": book_name(&books, list), "members": members}));
-        }
-    }
-    Ok(Outcome::ok(if out.is_empty() { "No mailing lists.".into() } else { pretty(&json!(out)) }))
-}
-
-fn find_list(ctx: &Ctx, spec: &str) -> Result<(Target, Value), String> {
-    let mut found = None;
-    for t in records::targets(ctx, CAP) {
-        let Some(id) = records::local_id(&t, spec) else { continue };
-        let list = cards(&t, ctx)?;
-        for card in list.into_iter().filter(group).filter(|c| c["id"] == id || crate::contacts::display_name(c).eq_ignore_ascii_case(spec)) {
-            if found.is_some() { return Err("More than one mailing list matches. Use its full id from list_mailing_lists.".into()); }
-            found = Some((records::pin(&t), card));
-        }
-    }
-    let (key, card) = found.ok_or_else(|| format!("No mailing list called \"{spec}\"."))?;
-    Ok((records::approved(ctx, CAP, &key)?, card))
-}
-
-fn describe_list(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
-    let spec = str_arg(a, "list").trim();
-    let add = read_list(a, "add")?;
-    let remove = read_list(a, "remove")?;
-    let (t, mut group, state, description) = if spec.is_empty() {
-        let name = str_arg(a, "name").trim();
-        if name.is_empty() { return Err("Give a name for the new list.".into()); }
-        let (t, book) = book_choice(ctx, str_arg(a, "addressBook"))?;
-        let group = json!({"@type": "Card", "version": "1.0", "kind": "group", "uid": crate::contacts_x::new_uid(),
-            "name": {"full": name}, "addressBookIds": {str_arg(&book, "id"): true}});
-        (t, group, Value::Null, format!("Create mailing list “{name}” in {}", str_arg(&book, "name")))
-    } else {
-        let (t, group) = find_list(ctx, spec)?;
-        let book = editable(&t, ctx, &group)?;
-        let reply = t.request(ctx, GET, json!({"ids": [group["id"]]}))?;
-        let group = reply["list"][0].as_object().map(|g| Value::Object(g.clone())).ok_or("The mailing list no longer exists.")?;
-        let description = format!("Change mailing list {} in {book}: add {}, remove {}", crate::contacts::display_name(&group), add.len(), remove.len());
-        (t, group, reply["state"].clone(), description)
-    };
-    let mut members = group["members"].as_object().cloned().unwrap_or_default();
-    for (ids, add) in [(&add, true), (&remove, false)] {
-        let mut rows = Vec::new();
-        for id in ids {
-            rows.push(records::local_id(&t, id).ok_or("Give contacts from the same account as the mailing list.")?);
-        }
-        for chunk in rows.chunks(t.client.max_get()) {
-            let contacts = t.get(ctx, GET, json!({"ids": chunk}))?;
-            for id in chunk {
-                let card = contacts.iter().find(|c| c["id"] == *id && !self::group(c)).ok_or_else(|| format!("No contact with id {id}."))?;
-                let key = member_key(card);
-                members.retain(|k, _| uid(k) != uid(key) && k.as_str() != *id);
-                if add { members.insert(key.to_owned(), json!(true)); }
-            }
-        }
-    }
-    let mut set = if let Some(id) = group["id"].as_str() {
-        json!({"update": {id: {"members": members}}})
-    } else {
-        group["members"] = json!(members);
-        json!({"create": {"g": group}})
-    };
-    if !state.is_null() { set["ifInState"] = state; }
-    a["_id"] = group["id"].clone();
-    a["_set"] = set;
-    a["_target"] = records::pin(&t);
-    Ok(description)
-}
-
-fn edit_list(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
-    let r = set(a, ctx)?;
-    if let Some(id) = a["_id"].as_str() {
-        check_set(&r, &[id.to_owned()], false)?;
-    } else {
-        crate::jmap::created_id(&r, "g")?;
-    }
-    Ok(Outcome::ok("Done."))
 }

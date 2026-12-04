@@ -183,28 +183,12 @@ fn card_emails(c: &Value) -> Vec<String> {
 
 fn bare(k: &str) -> &str { k.strip_prefix("urn:uuid:").unwrap_or(k) }
 
-/// Contacts and groups (with their members' first addresses) from ContactCard objects.
-pub fn sources_from_cards(cards: &[Value]) -> (Vec<(String, String)>, Vec<(String, String, Vec<Recipient>)>) {
-    let mut people = vec![];
-    for c in cards.iter().filter(|c| c["kind"].as_str() != Some("group")) {
-        let n = card_name(c);
-        for e in card_emails(c) { people.push((n.clone(), e)); }
-    }
-    let mut groups = vec![];
-    for g in cards.iter().filter(|c| c["kind"].as_str() == Some("group")) {
-        let keys: Vec<&str> = g["members"].as_object().map(|m| m.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| bare(k)).collect()).unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        let members: Vec<Recipient> = cards.iter().filter(|c| c["kind"].as_str() != Some("group")).filter(|c| {
-            let id = c["id"].as_str().unwrap_or("");
-            let uid = c["uid"].as_str().map(bare).unwrap_or("");
-            keys.iter().any(|k| *k == id || (!uid.is_empty() && *k == uid))
-        }).filter_map(|c| {
-            let e = card_emails(c).into_iter().next()?;
-            seen.insert(e.to_lowercase()).then(|| { let n = card_name(c); Recipient::addr(if n == e { "" } else { &n }, &e) })
-        }).collect();
-        groups.push((g["id"].as_str().unwrap_or("").to_string(), card_name(g), members));
-    }
-    (people, groups)
+/// Individual contacts with their first addresses for autocomplete.
+fn sources_from_cards(cards: &[Value]) -> Vec<(String, String)> {
+    cards.iter().filter(|card| !crate::contacts::is_group(card)).flat_map(|card| {
+        let name = card_name(card);
+        card_emails(card).into_iter().map(move |email| (name.clone(), email))
+    }).collect()
 }
 
 /// People written to, newest first, one entry per address (Bulwark loadRecentRecipients).
@@ -227,7 +211,7 @@ pub fn fetch_sources(c: &Client) -> Sources {
         if !c.has("urn:ietf:params:jmap:contacts") { return Ok(vec![]); }
         let Some(acc) = c.personal_account_for(crate::contacts::CAP) else { return Ok(vec![]) };
         let ids = c.query_all("ContactCard/query", &acc, json!({}))?;
-        c.get_all("ContactCard/get", &acc, &ids, Some(&json!(["id", "uid", "kind", "name", "emails", "members"])))
+        c.get_all("ContactCard/get", &acc, &ids, Some(&json!(["id", "kind", "name", "emails", "members"])))
     })().unwrap_or_default();
     let sent: Vec<Value> = (|| -> Result<Vec<Value>, String> {
         let roles = c.role_ids()?;
@@ -238,8 +222,7 @@ pub fn fetch_sources(c: &Client) -> Sources {
         ]))?;
         Ok(r[1][1]["list"].as_array().cloned().unwrap_or_default())
     })().unwrap_or_default();
-    let (people, groups) = sources_from_cards(&cards);
-    Sources { contacts: people, groups, recent: recent_from_sent(&sent) }
+    Sources { contacts: sources_from_cards(&cards), recent: recent_from_sent(&sent), ..Default::default() }
 }
 
 #[cfg(test)]
@@ -263,11 +246,8 @@ mod tests {
             json!({"id": "c3", "name": {"full": "No Mail"}}),
             json!({"id": "g1", "kind": "group", "name": {"full": "Team"}, "members": {"urn:uuid:u1": true, "c2": true, "c3": true, "zz": false}}),
         ];
-        let (people, groups) = sources_from_cards(&cards);
+        let people = sources_from_cards(&cards);
         assert_eq!(people, vec![("Ann Lee".into(), "lee@y.io".into()), ("Ann Lee".into(), "ann@x.io".into()), ("Bo Ek".into(), "bo@x.io".into())]);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].1, "Team");
-        assert_eq!(groups[0].2.iter().map(|m| m.email.as_str()).collect::<Vec<_>>(), vec!["lee@y.io", "bo@x.io"]);
     }
 
     #[test]

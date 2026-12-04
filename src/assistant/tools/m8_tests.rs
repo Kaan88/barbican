@@ -54,21 +54,7 @@ fn books_search_vcard_and_contact_patches_use_jscontact() {
 }
 
 #[test]
-fn lists_use_contact_uids_and_member_changes_keep_other_properties() {
-    let s = store();
-    let (c, _) = context(&s, Actions::Auto, true);
-    assert_eq!(call(&c, "edit_mailing_list", json!({"name": "Team", "add": ["l1/a/c1"]})), "Done.");
-    let calls = s.calls("ContactCard/set");
-    assert_eq!(calls[0]["create"]["g"]["kind"], "group");
-    assert_eq!(calls[0]["create"]["g"]["members"]["urn:uuid:test-1"], true);
-    assert_eq!(call(&c, "edit_mailing_list", json!({"list": "Team", "add": ["c2"], "remove": ["c1"]})), "Done.");
-    let result: Value = serde_json::from_str(&call(&c, "list_mailing_lists", json!({}))).unwrap();
-    assert_eq!(result[0]["name"], "Team");
-    assert_eq!(result[0]["members"], json!(["Avery Jones (l1/a/c2)"]));
-}
-
-#[test]
-fn skipped_contact_and_group_actions_issue_no_set() {
+fn skipped_contact_actions_issue_no_set() {
     for mode in [Actions::Off, Actions::Ask, Actions::Auto] {
         let s = store();
         let (c, h) = context(&s, mode, false);
@@ -76,7 +62,6 @@ fn skipped_contact_and_group_actions_issue_no_set() {
         if mode != Actions::Auto {
             call(&c, "create_contact", json!({"name": "Skipped"}));
             call(&c, "update_contact", json!({"id": "l1/a/c1", "note": "Skipped"}));
-            call(&c, "edit_mailing_list", json!({"name": "Skipped"}));
         }
         assert!(s.calls("ContactCard/set").is_empty());
         assert!(h.asked().iter().all(|c| c.always));

@@ -1631,15 +1631,13 @@ mod tests {
     }
 
     #[test]
-    fn a_group_opens_its_page_with_the_members() {
+    fn contact_groups_are_hidden() {
         load();
         let mut p = Page::new();
         p.refresh();
-        let i = (0..p.side_len()).find(|&i| p.side_label(i).starts_with("Offsite")).unwrap();
-        p.open_side_at(i);
-        assert_eq!(p.group.as_deref(), Some("g1"));
-        assert_eq!(p.gdata.as_ref().map(|g| g.members.len()), Some(1));
-        assert_eq!(p.rows.len(), 2, "the list keeps showing everyone, as the mockup does");
+        assert!((0..p.side_len()).all(|i| !p.side_label(i).contains("Offsite")));
+        assert!(p.group.is_none());
+        assert_eq!(p.rows.len(), 2);
     }
 
     #[test]

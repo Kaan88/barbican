@@ -1010,7 +1010,7 @@ pub fn read_import(files: &[std::path::PathBuf]) -> Result<ImportPlan, String> {
         };
         let text = String::from_utf8_lossy(&bytes);
         let (got, rep) = crate::vcard::parse_report(&text);
-        cards.extend(got);
+        cards.extend(got.into_iter().filter(|card| !crate::contacts::is_group(card)));
         let note = rep.note();
         if !note.is_empty() { notes.push(note); }
         names.push(f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
@@ -1033,7 +1033,7 @@ pub fn read_import(files: &[std::path::PathBuf]) -> Result<ImportPlan, String> {
 /// The cards to create: duplicates left out when asked, every card in `book`, a uid for
 /// each, and ids gone.
 pub fn import_batch(cards: &[Value], dupes: &[usize], skip: bool, book: &str) -> Vec<Value> {
-    cards.iter().enumerate().filter(|(i, _)| !(skip && dupes.contains(i))).map(|(_, c)| {
+    cards.iter().enumerate().filter(|(i, card)| !crate::contacts::is_group(card) && !(skip && dupes.contains(i))).map(|(_, c)| {
         let mut c = c.clone();
         let o = c.as_object_mut().unwrap();
         o.remove("id");
@@ -1099,13 +1099,8 @@ pub fn write_vcards(c: Option<&Client>, mut cards: Vec<Value>, path: &std::path:
     Ok(cards.len())
 }
 
-/// The contacts an export of the list takes (all, or the open address book, group or
-/// category); with nothing picked the groups go too.
-pub fn export_cards() -> Vec<Value> {
-    let mut cards = crate::contacts::shown_cards();
-    if crate::contacts::current_filter().is_empty() { cards.extend(crate::contacts::groups()); }
-    cards
-}
+/// The individual contacts in the current view.
+pub fn export_cards() -> Vec<Value> { crate::contacts::shown_cards() }
 
 // ---------------- directory (RFC 9670 principals) ----------------
 
@@ -1151,7 +1146,7 @@ pub fn directory_loaded() -> bool { S.with(|s| s.borrow().dir_loaded) }
 /// name, with the note to show over it (empty when none). Keep it with [`set_directory`].
 pub fn load_directory(c: &Client) -> Result<(Vec<Value>, String), String> {
     let (mut list, restricted) = fetch_directory(c).map_err(|e| format!("The directory could not be loaded: {e}"))?;
-    list.retain(|p| p["type"] != "resource" || p["email"].is_string());
+    list.retain(|p| p["type"] != "group" && (p["type"] != "resource" || p["email"].is_string()));
     list.sort_by_key(|p| p["name"].as_str().unwrap_or("").to_lowercase());
     let note = if list.is_empty() { "The directory is empty, or your server does not list it." }
         else if restricted { "Your server only shows the accounts you already know (directory queries are off)." } else { "" };
