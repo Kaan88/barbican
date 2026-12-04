@@ -1,7 +1,7 @@
 //! Files app: JMAP File Storage (FileNode). Handles both Stalwart 0.16 (`nodeType`, `type`)
 //! and 1.0 / draft 18 (`@type`, `mediaType`) shapes, like Bulwark. Browse, breadcrumb,
 //! upload, download/open, new folder, rename, delete; sidebar (My files tree, Favorites,
-//! Recent, Shared with me); star, share (shareWith to other users), move, cut/copy/paste,
+//! Recent); star, move, cut/copy/paste,
 //! duplicate (Bulwark files-sidebar / file-browser).
 //!
 //! Nodes of every account with the filenode capability are listed; a node is addressed by
@@ -26,8 +26,6 @@ struct State {
     expanded: HashSet<String>,
     /// Cut or copied keys, and whether it was a cut.
     clipboard: Option<(Vec<String>, bool)>,
-    /// Accounts whose server names file rights mayRead / mayWrite / mayShare (Stalwart before 0.16.6).
-    legacy: HashSet<String>,
 }
 
 thread_local! { static ST: RefCell<State> = RefCell::new(State::default()); }
@@ -36,7 +34,7 @@ pub fn bind_view(login: &str) { ST.with(|s| s.borrow_mut().login = login.into())
 
 pub fn view_login() -> String { ST.with(|s| s.borrow().login.clone()) }
 
-pub const PROPS: [&str; 13] = ["id", "parentId", "name", "type", "blobId", "size", "created", "modified", "nodeType", "@type", "mediaType", "shareWith", "myRights"];
+pub const PROPS: [&str; 12] = ["id", "parentId", "name", "type", "blobId", "size", "created", "modified", "nodeType", "@type", "mediaType", "myRights"];
 
 pub(crate) fn is_dir(n: &Value) -> bool {
     match n["nodeType"].as_str().or(n["@type"].as_str().map(|t| match t { "Directory" => "directory", "File" => "file", _ => "other" })) {
@@ -246,30 +244,20 @@ fn set_prefs_list(login: &str, name: &str, v: &[String]) {
 /// The sidebar's lists of nodes from anywhere in the drive, used as a folder on screen (`cwd`).
 pub const RECENT_LOC: &str = "@recent";
 pub const STARRED_LOC: &str = "@starred";
-pub const SHARED_LOC: &str = "@shared";
 
-/// The name of a list that is no folder (Recent, Starred, Shared with me), for the breadcrumb.
+/// The name of a list that is no folder (Recent, Starred), for the breadcrumb.
 pub fn virtual_label(loc: &str) -> Option<&'static str> {
-    match loc { RECENT_LOC => Some("Recent"), STARRED_LOC => Some("Starred"), SHARED_LOC => Some("Shared with me"), _ => None }
+    match loc { RECENT_LOC => Some("Recent"), STARRED_LOC => Some("Starred"), _ => None }
 }
 
-/// The keys listed by a list that is no folder (the shared ones: the roots of what others share).
+/// The keys listed by a list that is no folder.
 fn virtual_keys(s: &State, loc: &str) -> Option<Vec<String>> {
     match loc {
         RECENT_LOC => Some(prefs_list(&s.login, "filesRecent")),
         STARRED_LOC => Some(prefs_list(&s.login, "filesFavorites")),
-        SHARED_LOC => {
-            let keys: HashSet<String> = s.nodes.iter().filter(|n| shared(n)).map(key).collect();
-            let mut roots: Vec<&Value> = s.nodes.iter().filter(|n| shared(n) && !keys.contains(&parent_key(n))).collect();
-            roots.sort_by_key(|n| n["name"].as_str().unwrap_or("").to_lowercase());
-            Some(roots.into_iter().map(key).collect())
-        }
         _ => None,
     }
 }
-
-/// How many nodes others share with the user (the sidebar's count).
-pub fn shared_count() -> usize { ST.with(|s| { let s = s.borrow(); virtual_keys(&s, SHARED_LOC).map_or(0, |v| v.len()) }) }
 
 pub fn is_starred(k: &str) -> bool { prefs_list(&view_login(), "filesFavorites").iter().any(|x| x == k) }
 
@@ -300,15 +288,6 @@ pub(crate) fn note_recent(login: &str, k: &str) {
     set_prefs_list(login, "filesRecent", &v);
 }
 
-/// The accounts whose files are listed: the primary one first, then those shared with the user.
-pub fn accounts(c: &Client) -> Vec<String> {
-    let primary = c.account_for(CAP);
-    let mut accounts = vec![primary.clone()];
-    if let Some(o) = c.session["accounts"].as_object() {
-        for (id, a) in o { if *id != primary && a["accountCapabilities"].get(CAP).is_some() { accounts.push(id.clone()); } }
-    }
-    accounts
-}
 
 /// A node of `acc` as the view holds it: its account, and its key (`account|id` when shared).
 fn prepare(mut n: Value, acc: &str, shared: bool) -> Value {
@@ -325,7 +304,6 @@ pub struct Listing {
     pub nodes: Vec<Value>,
     pub draft18: bool,
     pub primary: String,
-    pub legacy: HashSet<String>,
     /// The (type, account, state) each account was read at (livesync).
     pub states: Vec<crate::livesync::Step>,
     /// Whether every account with file storage was read and gave its state: push can only keep
@@ -333,42 +311,31 @@ pub struct Listing {
     pub complete: bool,
 }
 
-/// List every account with file storage (blocking; run it off the UI thread). Fails only when
-/// the primary account cannot be read.
+/// List the login’s file storage (blocking; run it off the UI thread).
 pub fn fetch_nodes(c: &Client) -> Result<Listing, String> {
     if !c.has(CAP) { return Err("This server has no file storage.".into()); }
-    let primary = c.account_for(CAP);
-    let accounts = accounts(c);
-    let mut states: Vec<crate::livesync::Step> = vec![];
-    // Stalwart 1.0 (File Storage draft 18) lists supportedNodeTypes and wants @type on create (Bulwark usesDraftFileNodeCreate)
+    let primary = c.personal_account_for(CAP).ok_or("This login has no personal file storage.")?;
+    // Stalwart 1.0 (File Storage draft 18) advertises supportedNodeTypes and uses @type on create.
     let draft_cap = c.session["accounts"][&primary]["accountCapabilities"][CAP].get("supportedNodeTypes").is_some()
         || c.session["capabilities"][CAP].get("supportedNodeTypes").is_some();
-    let mut legacy = HashSet::new();
-    for a in &accounts {
-        let cap = &c.session["accounts"][a]["accountCapabilities"][CAP];
-        if cap.is_object() && cap.get("forbiddenNameChars").is_none() { legacy.insert(a.clone()); }
-    }
-    // Stalwart can't filter FileNode/query by parent: list the account, filter here (as Bulwark does).
-    let mut complete = true;
-    let mut nodes = vec![];
-    for (i, acc) in accounts.iter().enumerate() {
-        // live updates (livesync): the state the listing is read at, taken before the read and
-        // kept once the account's read went through
-        let state = crate::livesync::state_of(c, "FileNode", acc);
-        let ids = match c.query_all("FileNode/query", acc, json!({})) { Ok(q) => q, Err(e) if i == 0 => return Err(e), Err(_) => { complete = false; continue } };
-        for chunk in ids.chunks(c.max_get()) {
-            let g = c.call(json!([["FileNode/get", {"accountId": acc, "ids": chunk, "properties": PROPS}, "g"]]))?;
-            for n in g[0][1]["list"].as_array().cloned().unwrap_or_default() { nodes.push(prepare(n, acc, i > 0)); }
+    let state = crate::livesync::state_of(c, "FileNode", &primary);
+    let ids = c.query_all("FileNode/query", &primary, json!({}))?;
+    let mut nodes = Vec::new();
+    for chunk in ids.chunks(c.max_get()) {
+        let g = c.call(json!([["FileNode/get", {"accountId": primary, "ids": chunk, "properties": PROPS}, "g"]]))?;
+        for n in g[0][1]["list"].as_array().cloned().unwrap_or_default() {
+            nodes.push(prepare(n, &primary, false));
         }
-        match state { Some(s) => states.push(("FileNode".into(), acc.clone(), s)), None => complete = false }
     }
     let draft18 = draft_cap || nodes.iter().any(|n| n["@type"].is_string());
-    Ok(Listing { nodes, draft18, primary, legacy, states, complete })
+    let complete = state.is_some();
+    let states = state.map(|state| ("FileNode".into(), primary.clone(), state)).into_iter().collect();
+    Ok(Listing { nodes, draft18, primary, states, complete })
 }
 
 /// Make a listing the nodes held in memory.
 pub(crate) fn store(l: Listing) {
-    ST.with(|s| { let mut s = s.borrow_mut(); s.nodes = l.nodes; s.draft18 = l.draft18; s.primary = l.primary; s.legacy = l.legacy; });
+    ST.with(|s| { let mut s = s.borrow_mut(); s.nodes = l.nodes; s.draft18 = l.draft18; s.primary = l.primary; });
 }
 
 /// Open folder `folder` (a key, "" for My files, or [`TRASH_LOC`]).
@@ -376,8 +343,7 @@ pub(crate) fn set_cwd(folder: &str) { ST.with(|s| s.borrow_mut().cwd = folder.to
 
 /// The demo (and the tests): `nodes` of account `primary` as a listing, in the draft-18 shape.
 pub(crate) fn install(nodes: Vec<Value>, primary: &str) {
-    // the demo marks a node of another account with `sharedFrom` (its account)
-    let nodes = nodes.into_iter().map(|n| match n["sharedFrom"].as_str().map(String::from) { Some(a) => prepare(n, &a, true), None => prepare(n, primary, false) }).collect();
+    let nodes = nodes.into_iter().map(|node| prepare(node, primary, false)).collect();
     store(Listing { nodes, draft18: true, primary: primary.into(), ..Default::default() });
 }
 
@@ -404,11 +370,13 @@ pub fn apply_live(ds: &[crate::livesync::Applied]) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
         let primary = s.primary.clone();
-        apply_deltas(&mut s.nodes, &primary, ds);
+        for (_, account, _, delta) in ds.iter().filter(|(_, account, _, _)| account == &primary) {
+            crate::livesync::apply(&mut s.nodes, account, delta, |n| (acc_of(n), raw_id(n)), |n| prepare(n, account, false));
+        }
     });
 }
 
-/// A sidebar entry (My files tree, Favorites, Recent, Shared with me, Trash).
+/// A sidebar entry (My files tree, Favorites, Recent, Trash).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NavRow {
     pub kind: String,
@@ -432,7 +400,6 @@ pub struct FileRow {
     pub modified: String,
     pub renaming: bool,
     pub starred: bool,
-    pub shared: bool,
     pub cut: bool,
     /// An item listed in the Files trash.
     pub trashed: bool,
@@ -484,7 +451,6 @@ pub fn listing(fs: &crate::files_view::FilesSettings, sort: (crate::files_view::
                 .map(|t| fmt.stamp(t.naive_local(), true, false))).unwrap_or_default(),
             renaming: s.rename.as_deref() == Some(key(n).as_str()),
             starred: favs.contains(&key(n)),
-            shared: n["shareWith"].as_object().is_some_and(|m| !m.is_empty()) || shared(n),
             cut: cut.contains(&key(n)),
             ..Default::default()
         }).collect();
@@ -494,7 +460,7 @@ pub fn listing(fs: &crate::files_view::FilesSettings, sort: (crate::files_view::
     })
 }
 
-/// The breadcrumb of the folder on screen: (key, name), My files (or Shared with me) first.
+/// The breadcrumb of the folder on screen: (key, name), My files first.
 pub fn crumbs() -> Vec<(String, String)> {
     ST.with(|s| {
         let s = s.borrow();
@@ -510,15 +476,14 @@ pub fn crumbs() -> Vec<(String, String)> {
             crumbs.push((cur.clone(), n["name"].as_str().unwrap_or("").to_string()));
             cur = parent_key(n);
         }
-        let in_shared = ix.by_key.get(&s.cwd).map(|&i| shared(&s.nodes[i])).unwrap_or(false);
         if s.cwd == TRASH_LOC { crumbs.push((TRASH_LOC.into(), "Trash".into())); }
-        crumbs.push(("".into(), if in_shared { "Shared with me".into() } else { "My files".into() }));
+        crumbs.push(("".into(), "My files".into()));
         crumbs.reverse();
         crumbs
     })
 }
 
-/// The sidebar (Bulwark files-sidebar): My files tree, Favorites, Recent, Shared with me, Trash.
+/// The sidebar (Bulwark files-sidebar): My files tree, Favorites, Recent, Trash.
 pub fn sidebar() -> Vec<NavRow> {
     let login = view_login();
     let favs = prefs_list(&login, "filesFavorites");
@@ -543,14 +508,6 @@ pub fn sidebar() -> Vec<NavRow> {
         for f in &recent {
             let Some(n) = s.nodes.iter().find(|n| key(n) == *f && !hidden.contains(f)) else { continue };
             v.push(nav("recent", f, n["name"].as_str().unwrap_or(""), "\u{E81C}", 0, if first { "Recent" } else { "" }));
-            first = false;
-        }
-        let mut first = true;
-        let shared_keys: HashSet<String> = s.nodes.iter().filter(|n| shared(n)).map(key).collect();
-        let mut roots: Vec<&Value> = s.nodes.iter().filter(|n| shared(n) && !shared_keys.contains(&parent_key(n))).collect();
-        roots.sort_by_key(|n| n["name"].as_str().unwrap_or("").to_lowercase());
-        for n in roots {
-            v.push(nav("shared", &key(n), n["name"].as_str().unwrap_or(""), if is_dir(n) { "\u{E8B7}" } else { "\u{E7C3}" }, 0, if first { "Shared with me" } else { "" }));
             first = false;
         }
         // Bulwark's Trash section, with how many items it holds
@@ -607,10 +564,6 @@ pub fn location(k: &str) -> String {
 pub fn created_of(k: &str) -> String {
     node(k).and_then(|n| crate::mail::parse_time(&n["created"]))
         .map(|t| crate::cal_fmt::DateFmt::current().date(t.date_naive())).unwrap_or_default()
-}
-
-pub fn shared_with(k: &str) -> usize {
-    node(k).and_then(|n| n["shareWith"].as_object().map(|m| m.len())).unwrap_or(0)
 }
 
 /// Sidebar folder chevron: open or close a folder of the tree.
@@ -956,76 +909,6 @@ pub fn duplicate(c: &Client, op: &DuplicateOp) -> Result<(), String> {
     copy_tree(c, op.draft, &op.nodes, &op.src, &op.acc, op.parent.as_deref(), &op.name)
 }
 
-// ---------------- sharing (RFC 9670 shareWith) ----------------
-
-pub fn node_info(k: &str) -> Option<(String, bool, bool, bool)> {
-    // (name, is folder, shared with me, may share)
-    node(k).map(|n| {
-        let may_share = !shared(&n) || n["myRights"]["mayShare"] == true;
-        (n["name"].as_str().unwrap_or("").to_string(), is_dir(&n), shared(&n), may_share)
-    })
-}
-
-/// Who the node is shared with: (principal id, read-write).
-pub fn shares(k: &str) -> Vec<(String, bool)> {
-    node(k).and_then(|n| n["shareWith"].as_object().map(|m| m.iter().map(|(p, r)| (p.clone(), r["mayWrite"] == true || r["mayModifyContent"] == true || r["mayAddChildren"] == true)).collect())).unwrap_or_default()
-}
-
-/// Bulwark's FILE_PRESETS read / readWrite, in the account's wire shape.
-fn rights(legacy: bool, write: bool) -> Value {
-    if legacy { json!({"mayRead": true, "mayWrite": write, "mayShare": false}) } else {
-        json!({"mayRead": true, "mayAddChildren": write, "mayRename": write, "mayDelete": write, "mayModifyContent": write, "mayShare": false})
-    }
-}
-
-/// Find a user by address or name (Principal/query, like Bulwark's share dialog search).
-fn find_principal(c: &Client, who: &str) -> Result<(String, String), String> {
-    let acc = c.account_for("urn:ietf:params:jmap:principals");
-    for filter in [json!({"email": who}), json!({"name": who}), json!({"text": who})] {
-        let r = c.call(json!([
-            ["Principal/query", {"accountId": acc, "filter": filter, "limit": 5}, "q"],
-            ["Principal/get", {"accountId": acc, "#ids": {"resultOf": "q", "name": "Principal/query", "path": "/ids"}, "properties": ["id", "name", "email", "type"]}, "g"],
-        ]));
-        let Ok(r) = r else { continue };
-        if let Some(p) = r[1][1]["list"].as_array().and_then(|l| l.iter().find(|p| p["type"] != "group").or(l.first())) {
-            let name = p["email"].as_str().or(p["name"].as_str()).unwrap_or("").to_string();
-            return Ok((p["id"].as_str().unwrap_or("").to_string(), name));
-        }
-    }
-    Err(format!("No user {who} on this server"))
-}
-
-/// The node a share applies to: (account, raw id, the account uses the legacy rights shape).
-/// UI thread; None: no such node loaded.
-pub fn share_target(k: &str) -> Option<(String, String, bool)> {
-    let n = node(k)?;
-    let legacy = ST.with(|s| s.borrow().legacy.contains(&acc_of(&n)));
-    Some((acc_of(&n), raw_id(&n), legacy))
-}
-
-/// Share the node `target` ([`share_target`]) with a user (`shareWith/<principal>`), or stop
-/// sharing when `write` is None (then `who` is the principal id). Blocking; returns the
-/// confirmation to show.
-pub fn share(c: &Client, target: &(String, String, bool), who: &str, write: Option<bool>) -> Result<String, String> {
-    let (acc, id, legacy) = (target.0.clone(), target.1.clone(), target.2);
-    let (who, is_principal) = (who.trim().to_string(), write.is_none());
-    let (pid, name) = if is_principal { (who.clone(), String::new()) } else { find_principal(c, &who)? };
-    let mut patch = serde_json::Map::new();
-    patch.insert(format!("shareWith/{}", pid.replace('~', "~0").replace('/', "~1")), write.map(|w| rights(legacy, w)).unwrap_or(Value::Null));
-    let r = c.call(json!([["FileNode/set", {"accountId": acc, "update": { id.clone(): Value::Object(patch) }}, "s"]]))?;
-    if let Some(e) = r[0][1]["notUpdated"][&id].as_object() { return Err(crate::jmap::set_error(&Value::Object(e.clone()))); }
-    if !r[0][1]["updated"].as_object().is_some_and(|m| m.contains_key(&id)) { return Err("The server did not confirm the share".into()); }
-    Ok(if is_principal { "Stopped sharing".into() } else { format!("Shared with {name}") })
-}
-
-/// Display names of principals (for the share list), fetched once per menu.
-pub fn principal_names(c: &Client, ids: &[String]) -> Vec<String> {
-    if ids.is_empty() { return vec![]; }
-    let acc = c.account_for("urn:ietf:params:jmap:principals");
-    let r = c.call(json!([["Principal/get", {"accountId": acc, "ids": ids, "properties": ["id", "name", "email"]}, "g"]])).ok();
-    ids.iter().map(|id| r.as_ref().and_then(|r| r[0][1]["list"].as_array().and_then(|l| l.iter().find(|p| p["id"] == id.as_str())).and_then(|p| p["email"].as_str().or(p["name"].as_str()).map(String::from))).unwrap_or_else(|| id.clone())).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1165,7 +1048,7 @@ mod op_tests {
             prepare(json!({"id": "d1", "name": "Docs", "type": "d"}), "P", false),
             prepare(json!({"id": "s1", "name": "theirs.txt", "blobId": "b2"}), "S", true),
         ];
-        store(Listing { nodes, draft18: false, primary: "P".into(), legacy: HashSet::new(), states: vec![], complete: true });
+        store(Listing { nodes, draft18: false, primary: "P".into(), states: vec![], complete: true });
         set_cwd("");
     }
 
@@ -1188,7 +1071,6 @@ mod op_tests {
         let op = paste_op().unwrap();
         assert!(op.cut && op.keys == ["f1"] && op.nodes.len() == 3);
         assert!(!has_clipboard(), "a cut takes the clipboard");
-        assert_eq!(share_target("S|s1"), Some(("S".into(), "s1".into(), false)));
     }
 
     #[test]

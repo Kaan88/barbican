@@ -1081,7 +1081,7 @@ impl Shell {
             p.text(Face::Ui, 12.0, x + 64.0, y + 35.0, &sub, pal.muted, w - 110.0);
         }
         p.paragraph(Face::Ui, 12.0, x, rect.y + 202.0, w - 44.0,
-            "Replace updates the existing file and keeps its shares. Keep both adds a numbered copy.", pal.muted);
+            "Replace updates the existing file. Keep both adds a numbered copy.", pal.muted);
         let all = Rect::new(x, rect.y + 250.0, w - 44.0, 26.0);
         let tick = Rect::new(x, all.y + 5.0, 16.0, 16.0);
         question.hits.clear();

@@ -661,9 +661,6 @@ pub fn files(account: usize) -> Option<Vec<Value>> {
         "id": id, "parentId": parent, "name": name, "@type": "File", "blobId": format!("demo-{id}"), "size": size,
         "mediaType": crate::compose::mime_for(name), "created": "2026-11-09T10:00:00Z", "modified": format!("2026-11-{day:02}T14:05:00Z"),
     });
-    // two people on a node: the details panel says "Shared with 2 people"
-    let shared = |mut n: Value| { n["shareWith"] = json!({"p1": {"mayRead": true, "mayWrite": true}, "p2": {"mayRead": true}}); n };
-    let from_other = |mut n: Value| { n["sharedFrom"] = json!("demo-team"); n };
     Some(vec![
         dir("fd-projects", None, "Projects"),
         dir("fd-photos", None, "Photos"),
@@ -683,18 +680,15 @@ pub fn files(account: usize) -> Option<Vec<Value>> {
         file("ff-7", Some("fd-photos"), "Harbour.jpg", 3_204_998, 3),
         file("ff-8", Some("fd-photos"), "Team lunch.png", 1_877_002, 14),
         file("ff-9", Some("fd-trash"), "old draft.txt", 912, 2),
-        shared(file("fo-1", Some("fd-offsite"), "lake-house.jpg", 2_400_000, 30)),
+        file("fo-1", Some("fd-offsite"), "lake-house.jpg", 2_400_000, 30),
         file("fo-2", Some("fd-offsite"), "lake-house-2.jpg", 1_900_000, 30),
-        shared(file("fo-3", Some("fd-offsite"), "venue-quotes.pdf", 412_000, 29)),
+        file("fo-3", Some("fd-offsite"), "venue-quotes.pdf", 412_000, 29),
         file("fo-4", Some("fd-offsite"), "budget-offsite.xlsx", 64_000, 23),
         file("fo-5", Some("fd-offsite"), "agenda.docx", 38_000, 23),
         file("fo-6", Some("fd-offsite"), "forest-walk.mp4", 88_000_000, 22),
         file("fo-7", Some("fd-offsite"), "map-route.png", 640_000, 22),
         file("fo-8", Some("fd-offsite"), "signatures.zip", 3_100_000, 12),
         file("fo-9", Some("fd-offsite"), "notes.txt", 2_000, 10),
-        // what another account shares with this one (the sidebar's "Shared with me")
-        from_other(dir("fs-1", None, "Team handbook")),
-        from_other(file("fs-2", Some("fs-1"), "Onboarding.pdf", 220_000, 15)),
     ])
 }
 
