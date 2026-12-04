@@ -28,6 +28,8 @@ impl Section {
 pub enum Key {
     Folder(String),
     Tag(String),
+    /// A level of the tag tree with no tag of its own (nestedTags): a heading, not a tag.
+    TagGroup(String),
     Section(Section),
 }
 
@@ -36,6 +38,9 @@ pub struct FolderTree {
     pub outline: Outline<Key>,
     folders: HashMap<String, Folder>,
     tags: HashMap<String, Tag>,
+    /// The tag rows are a tree (nestedTags and a tag under another, or a group): every tag row
+    /// then takes the folder rows' chevron gutter.
+    tags_nested: bool,
     /// Every node seen so far: a node seen for the first time is opened.
     seen: HashSet<Key>,
     /// A new folder being named in place (the sidebar's "New subfolder"): the parent (a
@@ -50,7 +55,8 @@ impl FolderTree {
     pub fn new() -> FolderTree { FolderTree::default() }
 
     /// Takes the folder rows (`mail::folder_rows`, every folder listed, depth first) and the tag
-    /// rows. `system` says which top-level folders sit at the top rather than in "Folders".
+    /// rows (`mail::tag_rows`: the tree with nestedTags, a flat list of roots without). `system`
+    /// says which top-level folders sit at the top rather than in "Folders".
     pub fn sync(&mut self, rows: &[Folder], tags: &[Tag], system: impl Fn(&Folder) -> bool) {
         // parents from the depths: the row's parent is the nearest row above it one level up
         let mut stack: Vec<String> = Vec::new();
@@ -75,26 +81,50 @@ impl FolderTree {
             roots.push(Key::Section(Section::Folders));
             kids.insert(Some(Key::Section(Section::Folders)), user);
         }
+        // the tags: their own section, and (nestedTags) the tree their rows' depths describe,
+        // a group row standing for a level that has no tag of its own
+        let group_of: HashMap<&str, bool> = tags.iter().map(|t| (t.id.as_str(), t.group)).collect();
+        let mut tag_roots: Vec<Key> = Vec::new();
+        let mut tag_keys: Vec<Key> = Vec::new();
+        stack.clear();
+        for t in tags {
+            let d = t.depth.max(0) as usize;
+            stack.truncate(d);
+            let key = if t.group { Key::TagGroup(t.id.clone()) } else { Key::Tag(t.id.clone()) };
+            match stack.last() {
+                Some(p) => {
+                    let parent = if *group_of.get(p.as_str()).unwrap_or(&false) { Key::TagGroup(p.clone()) } else { Key::Tag(p.clone()) };
+                    kids.entry(Some(parent)).or_default().push(key.clone());
+                }
+                None => tag_roots.push(key.clone()),
+            }
+            stack.push(t.id.clone());
+            tag_keys.push(key);
+        }
         if !tags.is_empty() {
             roots.push(Key::Section(Section::Tags));
-            kids.insert(Some(Key::Section(Section::Tags)), tags.iter().map(|t| Key::Tag(t.id.clone())).collect());
+            kids.insert(Some(Key::Section(Section::Tags)), tag_roots);
         }
         self.folders = rows.iter().map(|f| (f.id.clone(), f.clone())).collect();
         self.tags = tags.iter().map(|t| (t.id.clone(), t.clone())).collect();
+        self.tags_nested = tags.iter().any(|t| t.depth > 0 || t.group);
 
-        // top down: the roots, the sections, then every folder in list order (a parent before
-        // its children); a node that lost its children is answered with none
+        // top down: the roots, the sections, then every folder and tag in list order (a parent
+        // before its children); a node that lost its children is answered with none
         self.outline.set_children(None, roots.iter().cloned().map(Node::leaf));
-        let parents = roots.iter().filter(|k| matches!(k, Key::Section(_))).cloned().chain(order.iter().cloned());
+        let parents = roots.iter().filter(|k| matches!(k, Key::Section(_))).cloned()
+            .chain(order.iter().cloned()).chain(tag_keys.iter().cloned());
         for p in parents.collect::<Vec<_>>() {
             let list = kids.remove(&Some(p.clone())).unwrap_or_default();
             if list.is_empty() && !self.outline.has_children(&p) { continue; }
             self.outline.set_children(Some(&p), list.into_iter().map(Node::leaf));
         }
-        // what is new opens (a section, a folder with subfolders); what was there keeps its state
-        let all: Vec<Key> = roots.into_iter().chain(order).chain(self.tags.keys().map(|t| Key::Tag(t.clone()))).collect();
+        // what is new opens (a section, a folder or tag with children); what was there keeps its
+        // state. A row is only remembered once it has children, so a tag that gains tags under it
+        // (nesting turned on) opens then, as a new folder with subfolders does.
+        let all: Vec<Key> = roots.into_iter().chain(order).chain(tag_keys).collect();
         for k in all {
-            if self.seen.insert(k.clone()) && self.outline.has_children(&k) { self.outline.expand(&k); }
+            if self.outline.has_children(&k) && self.seen.insert(k.clone()) { self.outline.expand(&k); }
         }
         // a folder being named keeps its row through a reload
         if let Some(p) = self.pending.clone() { self.place_pending(&p); }
@@ -158,6 +188,7 @@ impl FolderTree {
         self.outline.clear();
         self.folders.clear();
         self.tags.clear();
+        self.tags_nested = false;
         self.seen.clear();
     }
 
@@ -166,7 +197,11 @@ impl FolderTree {
     /// The Archive folder (the one with the archive icon), for the empty Inbox's "Go to Archive".
     pub fn archive_id(&self) -> Option<String> { self.folders.values().find(|f| f.icon == "\u{E7B8}").map(|f| f.id.clone()) }
 
-    pub fn tag(&self, id: &str) -> Option<&Tag> { self.tags.get(id) }
+    pub fn tag(&self, id: &str) -> Option<&Tag> { self.tags.get(id).filter(|t| !t.group) }
+
+    /// Whether the tag rows are a tree: every tag row then keeps the chevron gutter the folder
+    /// rows have, and a nested tag's dot sits at its depth (flat mode is the mockups' list).
+    pub fn tags_nested(&self) -> bool { self.tags_nested }
 
     /// Selects a folder (opening what is above it). False when it is not in the tree.
     pub fn select_folder(&mut self, id: &str) -> bool {
@@ -182,12 +217,30 @@ impl FolderTree {
     }
 
     /// What the folded strip shows, top to bottom: the system folders, the user's top-level
-    /// folders, then the tags (the mockup's shell-sidebar-folded).
+    /// folders, then the tags (the mockup's shell-sidebar-folded), each nested tag after its
+    /// parent. A tag group is no tag: it stays out, with the tags inside it reaching the strip
+    /// themselves.
     pub fn strip(&self) -> Vec<Key> {
+        fn under(t: &FolderTree, k: &Key, out: &mut Vec<Key>) {
+            for c in t.outline.children(Some(k)) {
+                match c {
+                    Key::Tag(_) => { out.push(c.clone()); under(t, c, out); }
+                    Key::TagGroup(_) => under(t, c, out),
+                    _ => {}
+                }
+            }
+        }
         let mut out = Vec::new();
         for k in self.outline.children(None) {
             match k {
-                Key::Section(_) => out.extend(self.outline.children(Some(k)).iter().cloned()),
+                Key::Section(_) => for c in self.outline.children(Some(k)) {
+                    match c {
+                        Key::Tag(_) => { out.push(c.clone()); under(self, c, &mut out); }
+                        Key::TagGroup(_) => under(self, c, &mut out),
+                        c => out.push(c.clone()),
+                    }
+                },
+                Key::TagGroup(_) => {}
                 k => out.push(k.clone()),
             }
         }
@@ -227,7 +280,7 @@ impl FolderTree {
     pub fn label(&self, k: &Key) -> String {
         match k {
             Key::Folder(id) => self.folders.get(id).map(|f| f.name.clone()).unwrap_or_default(),
-            Key::Tag(id) => self.tags.get(id).map(|t| t.name.clone()).unwrap_or_default(),
+            Key::Tag(id) | Key::TagGroup(id) => self.tags.get(id).map(|t| t.name.clone()).unwrap_or_default(),
             Key::Section(s) => s.label().to_string(),
         }
     }
@@ -245,7 +298,7 @@ mod tests {
     fn system(x: &Folder) -> bool { ["inbox", "sent", "trash", "__scheduled"].contains(&x.id.as_str()) }
 
     fn ids(t: &FolderTree) -> Vec<(String, usize)> {
-        t.outline.visible().iter().map(|r| (match &r.id { Key::Folder(s) | Key::Tag(s) => s.clone(), Key::Section(s) => s.label().into() }, r.depth)).collect()
+        t.outline.visible().iter().map(|r| (match &r.id { Key::Folder(s) | Key::Tag(s) | Key::TagGroup(s) => s.clone(), Key::Section(s) => s.label().into() }, r.depth)).collect()
     }
 
     fn rows() -> Vec<Folder> {
@@ -291,6 +344,46 @@ mod tests {
         let v = ids(&t);
         assert_eq!(&v[v.len() - 2..], &[("Tags".to_string(), 0), ("work".to_string(), 1)]);
         assert_eq!(t.strip().last(), Some(&Key::Tag("work".into())));
+        assert!(!t.tags_nested(), "one root tag: the flat list");
+    }
+
+    #[test]
+    fn nested_tags_become_a_collapsible_tree() {
+        // mail::tag_rows with nestedTags on: paths and depths (a level with no tag is a group)
+        let tag = |id: &str, name: &str, depth: i32, group: bool| Tag {
+            id: id.into(), name: name.into(), depth, group, ..Default::default()
+        };
+        let tags = vec![tag("work", "Work", 0, false), tag("work/clients", "Clients", 1, false),
+            tag("lost", "lost", 0, true), tag("lost/child", "Child", 1, false)];
+        let mut t = FolderTree::new();
+        t.sync(&rows(), &tags, system);
+        assert!(t.tags_nested());
+        let v = ids(&t);
+        assert_eq!(&v[v.len() - 5..], &[
+            ("Tags".to_string(), 0), ("work".to_string(), 1), ("work/clients".to_string(), 2),
+            ("lost".to_string(), 1), ("lost/child".to_string(), 2)]);
+        assert_eq!(t.label(&Key::TagGroup("lost".into())), "lost");
+        assert!(t.tag("lost").is_none(), "a group is no tag");
+        assert!(t.tag("work/clients").is_some());
+        // a group is not a strip button; the tags are, nested or not
+        let strip: Vec<String> = t.strip().iter().map(|k| t.label(k)).collect();
+        assert!(strip.contains(&"Clients".to_string()) && !strip.contains(&"lost".to_string()), "{strip:?}");
+        // a reload keeps what is folded: closing Work hides its child only until it is opened again
+        t.outline.collapse(&Key::Tag("work".into()));
+        t.sync(&rows(), &tags, system);
+        assert!(!t.outline.is_expanded(&Key::Tag("work".into())));
+        assert!(ids(&t).iter().all(|(id, _)| id != "work/clients"));
+        assert!(t.outline.expand(&Key::Tag("work".into())));
+        assert!(ids(&t).iter().any(|(id, _)| id == "work/clients"));
+        // a nested tag stays selected while its parent is folded (the outline hands it to the parent)
+        assert!(t.outline.select(&Key::Tag("work/clients".into())).is_some());
+        t.outline.collapse(&Key::Tag("work".into()));
+        assert_eq!(t.outline.selected(), Some(&Key::Tag("work".into())));
+        // a tag whose nesting went away (nestedTags off) is a root again, and the groups go
+        let flat: Vec<Tag> = tags.iter().map(|x| Tag { depth: 0, group: false, ..x.clone() }).collect();
+        t.sync(&rows(), &flat, system);
+        assert!(!t.tags_nested());
+        assert!(t.outline.children(Some(&Key::Section(Section::Tags))).iter().all(|k| !matches!(k, Key::TagGroup(_))));
     }
 
     #[test]

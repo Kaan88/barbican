@@ -40,7 +40,7 @@ Invitation counter-proposals and cancellation, all-day overflow, file reminder c
 
 ## P2: settings, layout and theming
 
-1. **Settings.** Nested tags still need a visible switch. Tasks off still leaves the Tasks view available. Text size scales the main app, while Settings controls and menus retain their fixed toolkit typography (S-nestedTags, S-enableCalendarTasks, S-fontSize). Shared mailbox settings, default reply mode and desktop link handling are wired.
+1. **Settings.** Tasks off still leaves the Tasks view available. Text size scales the main app, while Settings controls and menus retain their fixed toolkit typography (S-enableCalendarTasks, S-fontSize). Shared mailbox settings, default reply mode and desktop link handling are wired.
 2. **Themes.** System, Light, Dark, Warm and Cool, plus preset and custom accents, work. The Bulwark theme gallery and theme import remain (G-070).
 3. **Language and time zone.** The app uses English UI and the OS time zone. UI translation and the time-zone picker are cut.
 4. **Message list and window layout.** Row actions, hover tag picking, verification-code copy and pins work. Automatic small-window layout, toolbar overflow and Compose placement remain (N-006, S-composePlacement). Custom list columns, tabs, structured cards and printing are cut.

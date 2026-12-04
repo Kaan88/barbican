@@ -2505,7 +2505,7 @@ impl Shell {
         let on_chev = row.has_children && x >= chev.x && x < chev.right();
         if clicks == 1 && !on_chev && self.arm_folder_drag(cx, i, &row.id, x, y) { return; }
         match &row.id {
-            Key::Section(_) => { self.tree.outline.toggle(&row.id); }
+            Key::Section(_) | Key::TagGroup(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
             Key::Tag(_) => { self.tree.outline.select(&row.id); }
@@ -2750,7 +2750,7 @@ impl Shell {
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
                     Some(Key::Folder(id)) => self.open_folder(cx, &id),
-                    Some(k @ Key::Section(_)) => { self.tree.outline.toggle(&k); }
+                    Some(k @ (Key::Section(_) | Key::TagGroup(_))) => { self.tree.outline.toggle(&k); }
                     _ => {}
                 }
                 return;
@@ -3151,6 +3151,19 @@ impl Shell {
                 cx.request_redraw_all();
                 format!("head {want}")
             }
+            // `tags nested|default`: the mockup demo's tags, saved for the account shown (the
+            // screens of Settings > Folders > Show tags as a tree)
+            "tags" if self.demo && crate::automation::enabled() => {
+                let set: Vec<crate::tags::TagDef> = match rest {
+                    "nested" => crate::ui::demo_mock::TAGS_NESTED.iter().map(|(id, l, c)| crate::tags::TagDef { id: (*id).into(), label: (*l).into(), color: (*c).into() }).collect(),
+                    _ => crate::ui::demo_mock::TAGS.iter().map(|(id, l, c)| crate::tags::TagDef { id: (*id).into(), label: (*l).into(), color: (*c).into() }).collect(),
+                };
+                let n = set.len();
+                crate::tags::save(&set);
+                self.folders_changed(cx);
+                format!("tags {rest} ({n})")
+            }
+            "tags" => "usage: tags nested|default".into(),
             // accent theme|system|#rrggbb|custom #rrggbb (the setting, saved to the profile in use)
             "accent" if !rest.is_empty() => {
                 let (kind, custom) = match rest.strip_prefix("custom ") { Some(c) => ("custom", c.trim()), None => (rest, "") };
@@ -3742,7 +3755,7 @@ impl Shell {
             let b = row_box(r, &m);
             let selected = self.tree.outline.selected() == Some(&row.id);
             let hot = self.hover == Some(Target::TreeRow(i));
-            if matches!(row.id, Key::Section(_)) {
+            if matches!(row.id, Key::Section(_) | Key::TagGroup(_)) {
                 // the kit's .exp-head:hover: the hover fill, radius 6, no press fill
                 if hot { p.rbox(b, 6.0, pal.hover); }
             } else {
@@ -3761,6 +3774,9 @@ impl Shell {
             // the mockups: their icons line up, and one with subfolders has its chevron at the
             // row's end instead, left of the count
             let top = top_system(row);
+            // the tags: the mockups' flat list (dot at 18) unless nestedTags, when they take the
+            // folder rows' gutter and indent (a tag can hold tags)
+            let flat_tag = matches!(row.id, Key::Tag(_) | Key::TagGroup(_)) && !self.tree.tags_nested();
             let tail = if top && row.has_children { m.chevron + 10.0 } else { 0.0 };
             // the kit's .row: 10 of padding, a 12 px chevron, 10 gap, the 16 px icon, 10 gap, the
             // text; a row below a section (depth 1) has its chevron centre at 16 and its icon
@@ -3770,11 +3786,15 @@ impl Shell {
             if row.has_children {
                 glyph::draw_disclosure_animated(p, cx.anim(), id.as_str(), chev_cx, b.cy(), m.chevron, row.expanded, pal.muted);
             }
-            let icon_cx = if top || matches!(row.id, Key::Tag(_)) { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
+            let icon_cx = if top || flat_tag { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
             let text_x = icon_cx + 18.0;
             match &row.id {
                 Key::Section(sec) => {
                     p.text(Face::Semibold, m.text_small, b.x + 30.0, b.cy() - 1.0, sec.label(), pal.muted, b.right() - x - 34.0);
+                }
+                // a level with no tag of its own: the name over the tags under it, no dot
+                Key::TagGroup(_) => {
+                    p.text(Face::Ui, m.text, text_x, b.cy() - 1.0, &self.tree.label(&row.id), pal.text, b.right() - text_x - 6.0);
                 }
                 Key::Tag(t) => {
                     let c = self.tree.tag(t).map(|t| rgb_of(t.color)).unwrap_or(pal.muted);
@@ -3868,6 +3888,7 @@ impl Shell {
                     self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
                 Key::Section(_) => {}
+                Key::TagGroup(_) => {}
             }
         }
         p.restore(clip);

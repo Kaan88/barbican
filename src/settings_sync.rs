@@ -1468,6 +1468,9 @@ mod tests {
             assert!(!blob_for(&obj(json!({k: true})), "a", "owner-a").contains_key(k), "{k} pushed");
         }
         assert!(is_synced("showPreview") && is_synced("preferredIdentityIds") && is_synced("theme"));
+        // Settings > Folders > Email tags: Show tags as a tree travels with the other settings
+        assert!(is_synced("nestedTags") && is_synced(crate::tags::KEY));
+        assert!(blob_for(&obj(json!({"nestedTags": true})), "a", "owner-a")["nestedTags"] == json!(true));
     }
 
     #[test]

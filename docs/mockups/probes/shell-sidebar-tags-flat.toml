@@ -1,0 +1,58 @@
+# Settings > Folders > Email tags > Show tags as a tree, off: the sidebar's Tags section is the
+# flat list it always was (the mockups' dot at 18, the name at 36, no chevron, every tag a root).
+mock = "shell-sidebar-tags-flat"
+theme = "light"
+demo = "mockups"
+size = [1280, 900]
+steps = ["fold off", "head on", "settings open", "settings tab folders", "settings set nestedTags off",
+         "settings close", "sleep 0.6"]
+
+# the tags' dot at the row's left, where the mockups draw it (no chevron gutter)
+[[probe]]
+id = "T1.dot-x"
+pkg = "T1"
+kind = "edge"
+axis = "x"
+line = 602
+band = [596, 608]
+from = 40
+to = 120
+expect = 70
+tol = 2
+
+# the name in the tag rows' text column
+[[probe]]
+id = "T1.name-x"
+pkg = "T1"
+kind = "edge"
+axis = "x"
+line = 602
+band = [596, 608]
+from = 80
+to = 200
+expect = 92
+tol = 2
+
+# one row per tag, 30 px apart (Work, Urgent, Receipts, Travel, News, Family)
+[[probe]]
+id = "T1.row-pitch"
+pkg = "T1"
+kind = "pitch"
+axis = "y"
+line = 74
+from = 590
+to = 770
+min = 8
+expect = 30
+tol = 1
+
+# no dot in the chevron gutter: a dot is an 8 px run of colour, and the flat list has none
+# there (the labels' coloured fringes are 1-2 px and do not count)
+[[probe]]
+id = "T1.no-nested-dot"
+pkg = "T1"
+kind = "absent"
+rect = [86, 590, 112, 770]
+saturated = 120
+min_run = 6
+max = 0

@@ -162,8 +162,9 @@ impl Shell {
         // rows that open their choices beside them (the Import and Export formats): (row, choices)
         let mut opens: Vec<(usize, Vec<MarkedItem<Pick>>)> = Vec::new();
         let items: Vec<MarkedItem<Pick>> = match &key {
+            // tags: the tags part of the Folders page (there is no tag editor of its own yet)
+            Key::Section(Section::Tags) | Key::TagGroup(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
-            Key::Section(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
             Key::Folder(id) if id == PENDING || mail::is_virtual_folder(id) => return,
             Key::Folder(id) => {
                 let role = mail::mailbox_role(id);
@@ -366,7 +367,8 @@ impl Shell {
         let row = self.tree.outline.visible().get(i)?;
         let r = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i)?;
         let b = row_box(r, &self.m);
-        let icon_cx = if top_system(row) || matches!(row.id, Key::Tag(_)) { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * self.m.indent };
+        let flat_tag = matches!(row.id, Key::Tag(_) | Key::TagGroup(_)) && !self.tree.tags_nested();
+        let icon_cx = if top_system(row) || flat_tag { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * self.m.indent };
         Some((b, icon_cx + 18.0))
     }
 
@@ -1022,7 +1024,7 @@ impl Shell {
         match &key {
             Key::Folder(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || crate::shared_mail::is_shared(f) || mail::is_virtual_folder(f)),
             Key::Tag(t) => mdnd::mail_drop_target(None, Some(t), &open, |_| false),
-            Key::Section(_) => None,
+            Key::Section(_) | Key::TagGroup(_) => None,
         }
     }
 

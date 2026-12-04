@@ -121,9 +121,6 @@ pub fn server_parts(id: &str) -> Vec<&'static str> {
 /// Whether page `id` shows rows from the server.
 pub fn server_tab(id: &str) -> bool { !server_parts(id).is_empty() }
 
-/// What a server part shows without a server (the demo, signed out).
-pub use crate::server_settings::offline_rows;
-
 
 /// A multi-line row being edited: the text in a text area, with Save and Cancel under it.
 pub struct Lines {
@@ -562,7 +559,7 @@ impl Page {
         } else {
             s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
                 Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
-                None => offline_rows(part).unwrap_or(rows),
+                None => crate::app::with_offline_rows(part, rows),
             })
         };
         if let Some(account) = self.login.as_deref().filter(|_| id == "ai" && self.store) {
@@ -1824,7 +1821,7 @@ mod tests {
         p.search("encryption at rest");
         assert_eq!(p.tab_id(), "privacy");
         // without a server (the demo): shown, unavailable, with why
-        let demo = offline_rows("security").unwrap();
+        let demo = crate::server_settings::offline_rows("security").unwrap();
         let unavailable: Vec<_> = demo.iter().filter(|r| r.kind == "value").map(|r| (r.label.as_str(), r.text.as_str())).collect();
         assert_eq!(unavailable, [("API keys", "Needs a server"), ("Encryption at rest", "Needs a server")]);
         // drawn as read-only values (Form row marks): no control, so no keyboard stop and no press
@@ -1833,7 +1830,29 @@ mod tests {
         let values: Vec<u32> = q.form.rows().iter().filter_map(|r| match r { Row::Text { id, .. } if id & VALUE_ID != 0 => Some(*id), _ => None }).collect();
         assert!(!values.is_empty(), "the offline rows are values");
         for id in values { assert!(!q.form.focus_row(id), "a value row takes no keyboard"); }
-        assert!(offline_rows("general").is_none());
+        assert!(crate::server_settings::offline_rows("general").is_none());
+    }
+
+    #[test]
+    fn the_folders_page_shows_the_tag_tree_switch() {
+        // the server's folder rows replace the schema's page for "organize", so the tag rows
+        // (Bulwark's Email tags section) are carried over; they used to be read and never shown
+        let prefs = Settings::with_prefs(Default::default());
+        let cfg = crate::ai::Config::default();
+        let acc = settings::Account::default();
+        for rows in [prefs.rows("folders", &cfg, &acc),
+                     crate::app::with_server_rows(&prefs, &crate::server_settings::demo_identities(), "organize", prefs.source_rows("organize", &cfg, &acc))]
+        {
+            let i = rows.iter().position(|r| r.key == "nestedTags").expect("the switch is on the Folders page");
+            assert_eq!(rows[i].label, "Show tags as a tree");
+            assert_eq!(rows[i].kind, "toggle");
+            assert_eq!(rows[i - 1].label, "Email tags", "in the section of the other tag rows");
+            assert!(matches!(form_row(i as u32, &rows[i]), Some(Row::Toggle { .. })));
+        }
+        // a live page: the server's folders follow it, and the switch still shows
+        let mut p = Page::new(false, acc);
+        assert!(p.open_id("folders"));
+        assert!(p.rows.iter().any(|r| r.key == "nestedTags"), "{:?}", p.rows.iter().map(|r| (r.kind.clone(), r.key.clone(), r.label.clone())).collect::<Vec<_>>());
     }
 
     #[test]

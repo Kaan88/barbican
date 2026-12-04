@@ -1,7 +1,8 @@
 //! Email tags (Bulwark settings-store emailKeywords, lib/keyword-nesting.ts): the user's own
 //! tags, stored with the settings as Bulwark's `emailKeywords` ({id, label, color}) and on the
-//! messages as the JMAP keyword `$label:<id>` (RFC 8621 §4.1.1). With `nestedTags` a "/" in an
-//! id makes a tree (`work/clients` sits under `work`), drawn as one in the sidebar.
+//! messages as the JMAP keyword `$label:<id>` (RFC 8621 §4.1.1). With `nestedTags` ("Show tags
+//! as a tree", Settings > Folders) a "/" in an id makes a tree (`work/clients` sits under
+//! `work`), drawn as one in the sidebar.
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -124,28 +125,49 @@ pub fn name_taken(defs: &[TagDef], parent: Option<&str>, name: &str, except: Opt
     !want.is_empty() && defs.iter().any(|d| Some(d.id.as_str()) != except && parent_of(&d.id) == parent && d.label.trim().to_lowercase() == want)
 }
 
-/// A row of the sidebar's tag list: the tag, its depth and its chevron (0 none, 1 open, 2 closed).
+/// A row of the sidebar's tag list: a tag, or (with nesting) the level a missing parent stands
+/// for. `path` is its id, `def` the tag it is (`None` for a group), `label` what the row says and
+/// `kids` whether tags sit under it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Row { pub def: TagDef, pub depth: i32, pub chevron: i32 }
+pub struct Row { pub path: String, pub def: Option<TagDef>, pub label: String, pub depth: i32, pub kids: bool }
 
-/// The tags in sidebar order. Without nesting each is its own root; with it the tree the ids
-/// describe, keeping the user's order within a level. A tag whose parent is not defined stays
-/// a root and is named in full ("work/clients"), so the missing level shows (Bulwark
-/// buildKeywordTree). Children of a collapsed tag are left out.
-pub fn rows(defs: &[TagDef], nested: bool, collapsed: &HashSet<String>) -> Vec<Row> {
-    if !nested { return defs.iter().map(|d| Row { def: d.clone(), depth: 0, chevron: 0 }).collect(); }
-    let ids: HashSet<&str> = defs.iter().map(|d| d.id.as_str()).collect();
-    let is_root = |d: &TagDef| parent_of(&d.id).is_none_or(|p| !ids.contains(p));
-    fn walk(d: &TagDef, depth: i32, defs: &[TagDef], collapsed: &HashSet<String>, out: &mut Vec<Row>, orphan: bool) {
-        let kids: Vec<&TagDef> = defs.iter().filter(|k| parent_of(&k.id) == Some(d.id.as_str())).collect();
-        let closed = collapsed.contains(&d.id);
-        let mut def = d.clone();
-        if orphan { def.label = format!("{}{SEPARATOR}{}", parent_of(&d.id).unwrap_or(""), d.label); }
-        out.push(Row { def, depth, chevron: if kids.is_empty() { 0 } else if closed { 2 } else { 1 } });
-        if !closed { for k in kids { walk(k, depth + 1, defs, collapsed, out, false); } }
+/// The tags in sidebar order. Without nesting each is its own root. With it, the tree the ids
+/// describe, keeping the user's order within a level: a tag sits under its parent tag when that
+/// is defined, and under a group row otherwise, so a missing level shows as the heading it is
+/// rather than by repeating the path in the name (Bulwark buildKeywordTree names such a root in
+/// full; here it is a row of its own, and not a tag). Whether a level is open is the tree's own
+/// state (`ui::folder_tree`), so every row is here.
+pub fn rows(defs: &[TagDef], nested: bool) -> Vec<Row> {
+    if !nested {
+        return defs.iter().map(|d| Row { path: d.id.clone(), def: Some(d.clone()), label: d.label.clone(), depth: 0, kids: false }).collect();
+    }
+    struct Node { path: String, def: Option<TagDef>, kids: Vec<Node> }
+    fn place(level: &mut Vec<Node>, levels: &[&str], prefix: &str, def: &TagDef) {
+        let head = levels[0];
+        let path = if prefix.is_empty() { head.to_string() } else { format!("{prefix}{SEPARATOR}{head}") };
+        let at = match level.iter().position(|n| n.path == path) {
+            Some(i) => i,
+            None => { level.push(Node { path: path.clone(), def: None, kids: vec![] }); level.len() - 1 }
+        };
+        if levels.len() == 1 { level[at].def = Some(def.clone()); }
+        else { place(&mut level[at].kids, &levels[1..], &path, def); }
+    }
+    let mut roots: Vec<Node> = vec![];
+    for d in defs {
+        let levels: Vec<&str> = d.id.split(SEPARATOR).collect();
+        if !levels.is_empty() { place(&mut roots, &levels, "", d); }
+    }
+    fn flat(n: &Node, depth: i32, out: &mut Vec<Row>) {
+        let label = match &n.def {
+            Some(d) => d.label.clone(),
+            // a level with no tag of its own: its name is the id's, as Bulwark spells it
+            None => n.path.rsplit(SEPARATOR).next().unwrap_or(&n.path).to_string(),
+        };
+        out.push(Row { path: n.path.clone(), def: n.def.clone(), label, depth, kids: !n.kids.is_empty() });
+        for k in &n.kids { flat(k, depth + 1, out); }
     }
     let mut out = vec![];
-    for d in defs.iter().filter(|d| is_root(d)) { walk(d, 0, defs, collapsed, &mut out, parent_of(&d.id).is_some()); }
+    for r in &roots { flat(r, 0, &mut out); }
     out
 }
 
@@ -244,17 +266,35 @@ mod tests {
     #[test]
     fn tree_rows() {
         let defs = vec![d("work"), d("home"), d("work/clients"), d("work/clients/acme"), d("lost/child")];
-        let flat = rows(&defs, false, &HashSet::new());
-        assert_eq!(flat.iter().map(|r| r.depth).collect::<Vec<_>>(), vec![0, 0, 0, 0, 0]);
-        let t = rows(&defs, true, &HashSet::new());
-        let order: Vec<(&str, i32, i32)> = t.iter().map(|r| (r.def.id.as_str(), r.depth, r.chevron)).collect();
-        assert_eq!(order, vec![("work", 0, 1), ("work/clients", 1, 1), ("work/clients/acme", 2, 0), ("home", 0, 0), ("lost/child", 0, 0)]);
-        // an orphan is named in full
-        assert_eq!(t[4].def.label, "lost/child");
-        let closed: HashSet<String> = ["work".to_string()].into();
-        let c = rows(&defs, true, &closed);
-        assert_eq!(c.iter().map(|r| r.def.id.as_str()).collect::<Vec<_>>(), vec!["work", "home", "lost/child"]);
-        assert_eq!(c[0].chevron, 2);
+        // off: every tag is its own root, in the user's order
+        let flat = rows(&defs, false);
+        assert_eq!(flat.iter().map(|r| (r.path.as_str(), r.depth)).collect::<Vec<_>>(),
+            vec![("work", 0), ("home", 0), ("work/clients", 0), ("work/clients/acme", 0), ("lost/child", 0)]);
+        assert!(flat.iter().all(|r| !r.kids && r.def.is_some()));
+        // on: the tree the ids describe, each tag under its parent, a missing parent a group
+        let t = rows(&defs, true);
+        let order: Vec<(&str, i32, bool)> = t.iter().map(|r| (r.path.as_str(), r.depth, r.def.is_some())).collect();
+        assert_eq!(order, vec![
+            ("work", 0, true), ("work/clients", 1, true), ("work/clients/acme", 2, true),
+            ("home", 0, true),
+            ("lost", 0, false), ("lost/child", 1, true),
+        ]);
+        assert_eq!(t.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["work", "clients", "acme", "home", "lost", "child"]);
+        // a level with tags under it says so; a leaf does not
+        assert_eq!(t.iter().map(|r| r.kids).collect::<Vec<_>>(), [true, true, false, false, true, false]);
+        // a group that is itself nested: every missing level shows
+        let deep = vec![d("a/b/c")];
+        let deep = rows(&deep, true);
+        assert_eq!(deep.iter().map(|r| (r.path.as_str(), r.depth, r.def.is_some())).collect::<Vec<_>>(),
+            vec![("a", 0, false), ("a/b", 1, false), ("a/b/c", 2, true)]);
+        // a parent defined after its child stays where the child needed it, named by its own label
+        let late = vec![d("work/clients"), d("work")];
+        let late = rows(&late, true);
+        assert_eq!(late.iter().map(|r| (r.path.as_str(), r.depth, r.def.is_some())).collect::<Vec<_>>(),
+            vec![("work", 0, true), ("work/clients", 1, true)]);
+        assert_eq!(late[0].label, "work");
+        // no tags: no rows
+        assert!(rows(&[], true).is_empty());
     }
 
     #[test]
