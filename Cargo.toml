@@ -58,6 +58,7 @@ mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c
 # The window's own type for a size asked for and a move seen (src/ui/window.rs): the version and
 # features the toolkit already builds, so nothing new is compiled.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+mail-parser = { version = "1.0.4", features = ["full_encoding"] }
 
 # Platform layer (src/platform): Windows uses Credential Manager, the registry
 # theme, ISpellChecker and WinRT toasts; Linux uses Secret Service,

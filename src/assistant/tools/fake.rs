@@ -24,7 +24,7 @@ pub struct Account {
 #[derive(Default)]
 pub struct State {
     pub accounts: Vec<Account>,
-    pub blobs: HashMap<String, String>,
+    blobs: HashMap<String, Value>,
     pub requests: Vec<Value>,
     denied: HashSet<(String, String)>,
 }
@@ -39,11 +39,13 @@ impl State {
 /// Called with every request the transport gets, before the fake answers it and outside its
 /// lock: a test can block there (a request waiting in the transport) or sign a login out.
 pub type Hook = Arc<dyn Fn(&Value) + Send + Sync>;
+type CallOverride = Arc<dyn Fn(&Value) -> Option<Result<Vec<Value>, String>> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct Store {
     inner: Arc<Mutex<State>>,
     hook: Arc<Mutex<Option<Hook>>>,
+    call_override: Arc<Mutex<Option<CallOverride>>>,
 }
 
 fn lower(v: &Value) -> String {
@@ -199,13 +201,23 @@ impl Store {
     }
 
     pub fn blob(self, id: &str, text: &str) -> Store {
-        self.inner.lock().unwrap().blobs.insert(id.into(), text.into());
+        self.inner.lock().unwrap().blobs.insert(id.into(), json!({"text": text}));
+        self
+    }
+
+    pub fn blob_bytes(self, id: &str, bytes: &[u8]) -> Store {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        self.inner.lock().unwrap().blobs.insert(id.into(), json!({"base64": STANDARD.encode(bytes)}));
         self
     }
 
     /// Run `f` on every request before it is answered (see [`Hook`]).
     pub fn on_request(&self, f: impl Fn(&Value) + Send + Sync + 'static) {
         *self.hook.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    pub fn override_call(&self, f: impl Fn(&Value) -> Option<Result<Vec<Value>, String>> + Send + Sync + 'static) {
+        *self.call_override.lock().unwrap() = Some(Arc::new(f));
     }
 
     pub fn deny_write(self, account: &str, id: &str) -> Store {
@@ -217,6 +229,7 @@ impl Store {
     pub fn client(&self, account: &str) -> crate::jmap::Client {
         let state = self.inner.clone();
         let hook = self.hook.clone();
+        let call_override = self.call_override.clone();
         let account = account.to_string();
         let mut using = vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"];
         let accounts: Map<String, Value> = self.inner.lock().unwrap().accounts.iter().map(|a| {
@@ -227,6 +240,7 @@ impl Store {
             for (kind, cap) in [
                 ("AddressBook", "urn:ietf:params:jmap:contacts"),
                 ("Calendar", "urn:ietf:params:jmap:calendars"),
+                ("x:MaskedEmail", "urn:stalwart:jmap"),
             ] {
                 if a.objects.contains_key(kind) {
                     caps[cap] = json!({});
@@ -244,6 +258,8 @@ impl Store {
                 if let Some(f) = f {
                     f(calls);
                 }
+                let intercept = call_override.lock().unwrap().clone();
+                if let Some(reply) = intercept.and_then(|f| f(calls)) { return reply; }
                 answer(&state, calls)
             },
         );
@@ -343,6 +359,21 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 }
                 json!([name, {"accountId": account, "state": "s1", "list": list, "notFound": missing}, id])
             }
+            "Email/copy" => {
+                let from = args["fromAccountId"].as_str().unwrap_or("");
+                let source = state.accounts.iter().find(|a| a.id == from).map(|a| a.emails.clone()).unwrap_or_default();
+                let mut rows = Map::new();
+                for (cid, item) in args["create"].as_object().into_iter().flatten() {
+                    if let Some(original) = source.iter().find(|row| row["id"] == item["id"]) {
+                        let mut copy = original.clone();
+                        copy["mailboxIds"] = item["mailboxIds"].clone();
+                        copy["keywords"] = item["keywords"].clone();
+                        rows.insert(cid.clone(), copy);
+                    }
+                }
+                let created = create_rows(&mut state.account_mut(&account).emails, &json!({"create":rows}), "copied");
+                json!([name, {"accountId": account, "created": created}, id])
+            }
             "Email/set" => {
                 let denied = state.denied.clone();
                 let acc = state.account_mut(&account);
@@ -388,7 +419,27 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
             }
             "Mailbox/set" => {
                 let acc = state.account_mut(&account);
-                json!([name, set_rows(&mut acc.mailboxes, args, "mb"), id])
+                let mut safe = args.clone();
+                let mut refused = Map::new();
+                if args["onDestroyRemoveEmails"] == false {
+                    if let Some(ids) = safe["destroy"].as_array_mut() {
+                        ids.retain(|id| {
+                            let id = id.as_str().unwrap();
+                            if acc.emails.iter().any(|email| email["mailboxIds"][id] == true) {
+                                refused.insert(id.into(), json!({"type":"mailboxHasEmail"}));
+                                false
+                            } else { true }
+                        });
+                    }
+                }
+                let mut result = set_rows(&mut acc.mailboxes, &safe, "mb");
+                result["notDestroyed"] = json!(refused);
+                result["newState"] = json!("s1");
+                json!([name, result, id])
+            }
+            "x:MaskedEmail/set" => {
+                let rows = state.account_mut(&account).objects.entry("x:MaskedEmail".into()).or_default();
+                json!([name, set_rows(rows, args, "masked"), id])
             }
             "EmailSubmission/set" => json!([name, {"accountId": account, "created": {"s": {"id": "submission1"}}}, id]),
             "AddressBook/get" | "ContactCard/get" | "Calendar/get" | "CalendarEvent/get" => {
@@ -412,12 +463,12 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 json!([name, set_rows(rows, args, if kind == "ContactCard" { "ct" } else { "ev" }), id])
             }
             "blob/download" => {
-                let text = state.blobs.get(args["blobId"].as_str().unwrap_or("")).cloned();
-                json!([name, {"text": text}, id])
+                let blob = state.blobs.get(args["blobId"].as_str().unwrap_or("")).cloned();
+                json!([name, blob, id])
             }
             "blob/upload" => {
                 let blob = format!("upload{}", state.blobs.len());
-                state.blobs.insert(blob.clone(), args["text"].as_str().unwrap_or("").to_string());
+                state.blobs.insert(blob.clone(), json!({"text": args["text"].as_str().unwrap_or("")}));
                 json!([name, {"blobId": blob}, id])
             }
             other => panic!("fake: the method {other} is not implemented"),
@@ -477,13 +528,14 @@ pub struct Asked {
 pub struct TestHost {
     pub answer: bool,
     pub asked: Mutex<Vec<Asked>>,
+    pub refused: Mutex<Vec<String>>,
     /// Stop pressed while the card is up (the Stop-cancels-every-card path).
     pub cancel_on_approve: Option<Cancel>,
 }
 
 impl TestHost {
     pub fn new(answer: bool) -> TestHost {
-        TestHost { answer, asked: Mutex::new(Vec::new()), cancel_on_approve: None }
+        TestHost { answer, asked: Mutex::new(Vec::new()), refused: Mutex::new(Vec::new()), cancel_on_approve: None }
     }
 
     pub fn asked(&self) -> Vec<Asked> {
@@ -492,6 +544,8 @@ impl TestHost {
 }
 
 impl Host for TestHost {
+    fn refuse(&self, message: &str) { self.refused.lock().unwrap().push(message.to_owned()); }
+
     fn approve(&self, description: &str, opts: Approve<'_>, _: &Cancel) -> bool {
         self.asked.lock().unwrap().push(Asked {
             description: description.to_string(),

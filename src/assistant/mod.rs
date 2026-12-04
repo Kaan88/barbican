@@ -38,7 +38,7 @@ pub(crate) mod http;
 pub mod markdown;
 pub mod openai;
 pub mod prompts;
-mod redact;
+pub(crate) mod redact;
 pub mod sse;
 pub mod tools;
 

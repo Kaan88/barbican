@@ -103,7 +103,7 @@ fn lay(p: &mut Painter, preview: &Preview, cell: f32, show_points: bool) -> Laid
     out
 }
 
-fn answer_delay(double_click_ms: u32) -> Duration {
+pub(crate) fn answer_delay(double_click_ms: u32) -> Duration {
     crate::ui::actions::RISKY_GAP.max(Duration::from_millis(u64::from(double_click_ms) + 150))
 }
 
@@ -123,6 +123,19 @@ impl InputTime {
         #[cfg(not(windows))]
         let tick = None;
         Self::new(now, tick)
+    }
+
+    pub(crate) fn frame(now: Instant) -> Self {
+        #[cfg(windows)]
+        let tick = Some(unsafe { windows::Win32::System::SystemInformation::GetTickCount() });
+        #[cfg(not(windows))]
+        let tick = None;
+        Self::new(now, tick)
+    }
+
+    pub(crate) fn settled_after(self, earlier: Self, delay: Duration) -> bool {
+        self.now.saturating_duration_since(earlier.now) >= delay
+            && self.queued_elapsed(earlier).is_none_or(|elapsed| i64::from(elapsed) >= delay.as_millis() as i64)
     }
 
     fn queued_elapsed(self, earlier: Self) -> Option<i32> {
@@ -268,8 +281,7 @@ impl CodeDialog {
 
     fn settled(&self, input: InputTime, clicks: u32) -> bool {
         clicks == 1 && self.pending_frame.is_none() && self.presented.as_ref().is_some_and(|frame| {
-            input.now.saturating_duration_since(frame.at.now) >= frame.delay
-                && input.queued_elapsed(frame.at).is_none_or(|elapsed| i64::from(elapsed) >= frame.delay.as_millis() as i64)
+            input.settled_after(frame.at, frame.delay)
         })
     }
 
@@ -569,7 +581,7 @@ pub fn native_pointer(window: &winit::window::Window, scale: f32) -> Option<(f32
 
 /// Softbuffer may report success without checking BitBlt. A changing sample in the opaque
 /// code box verifies that the current blit reached the Win32 client surface.
-struct FrameSample {
+pub(crate) struct FrameSample {
     #[cfg(windows)]
     pixel: (i32, i32),
     #[cfg(windows)]
@@ -578,6 +590,10 @@ struct FrameSample {
 
 impl FrameSample {
     fn paint(p: &mut Painter, geo: Geo, scale: f32, field: [u8; 3]) -> Self {
+        Self::paint_at(p, geo.gutter.x + 4.0, geo.gutter.bottom() - 4.0, scale, field)
+    }
+
+    pub(crate) fn paint_at(p: &mut Painter, x: f32, y: f32, scale: f32, field: [u8; 3]) -> Self {
         #[cfg(windows)]
         {
             use std::sync::atomic::{AtomicU32, Ordering};
@@ -585,22 +601,25 @@ impl FrameSample {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let color = [field[0] ^ ((n & 7) + 1) as u8, field[1] ^ ((n >> 3) & 15) as u8,
                 field[2] ^ ((n >> 7) & 15) as u8];
-            let x = ((geo.gutter.x + 4.0) * scale).round();
-            let y = ((geo.gutter.bottom() - 4.0) * scale).round();
+            let x = (x * scale).round();
+            let y = (y * scale).round();
             p.fill(Rect::new((x - 1.0) / scale, (y - 1.0) / scale, 3.0 / scale, 3.0 / scale), color);
             Self { pixel: (x as i32, y as i32), color }
         }
         #[cfg(not(windows))]
-        { let _ = (p, geo, scale, field); Self {} }
+        { let _ = (p, x, y, scale, field); Self {} }
     }
 
-    fn verified(&self, window: &winit::window::Window) -> bool {
+    pub(crate) fn verified(&self, window: &winit::window::Window) -> bool {
         #[cfg(windows)]
         {
-            use windows::Win32::{Graphics::Gdi::{GetDC, GetPixel, ReleaseDC}, UI::WindowsAndMessaging::{IsIconic, IsWindowVisible}};
+            use windows::Win32::{Foundation::POINT, Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC},
+                UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, WindowFromPoint}};
             let Some(hwnd) = hwnd(window) else { return false };
             unsafe {
                 if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() { return false; }
+                let mut screen = POINT { x: self.pixel.0, y: self.pixel.1 };
+                if !ClientToScreen(hwnd, &mut screen).as_bool() || WindowFromPoint(screen) != hwnd { return false; }
                 let dc = GetDC(Some(hwnd));
                 if dc.is_invalid() { return false; }
                 let sample = GetPixel(dc, self.pixel.0, self.pixel.1).0;

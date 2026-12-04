@@ -26,14 +26,25 @@ pub(crate) struct DeleteConfirmation {
 
 impl DeleteConfirmation {
     pub(crate) fn new(message: &Value, reason: DeleteReason) -> Option<Self> {
-        let mut mailboxes = message["mailboxIds"].as_object()?.iter()
-            .filter(|(_, present)| **present == true).map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        let mailboxes = message["mailboxIds"].as_object()?.iter()
+            .filter(|(_, present)| **present == true).map(|(id, _)| id.clone()).collect();
+        Self::from_mailboxes(mailboxes, reason)
+    }
+
+    pub(crate) fn from_mailboxes(mut mailboxes: Vec<String>, reason: DeleteReason) -> Option<Self> {
         mailboxes.sort_unstable();
+        mailboxes.dedup();
         (!mailboxes.is_empty()).then_some(Self { reason, mailboxes })
     }
 
+    pub(crate) fn mailboxes(&self) -> &[String] { &self.mailboxes }
+
+    pub(crate) fn matches_membership(&self, message: &Value) -> bool {
+        Self::new(message, self.reason.clone()).as_ref() == Some(self)
+    }
+
     fn allows(&self, message: &Value, roles: &HashMap<&str, &str>) -> bool {
-        if Self::new(message, self.reason.clone()).as_ref() != Some(self) { return false; }
+        if !self.matches_membership(message) { return false; }
         let role = |folder: &str| roles.get(folder).copied();
         let disposable = || self.mailboxes.iter().all(|folder| matches!(role(folder), Some("trash" | "junk")));
         match &self.reason {
@@ -1106,7 +1117,7 @@ impl Client {
     pub(crate) fn destroy_confirmed(&self, targets: &[(String, DeleteConfirmation)]) -> Vec<(String, String)> {
         let mut failures = Vec::new();
         for batch in targets.chunks(self.max_get().min(self.max_set())) {
-            match self.destroy_confirmed_batch(batch) {
+            match self.destroy_confirmed_batch(batch, &|_| Ok(())) {
                 Ok(bad) => failures.extend(bad),
                 Err(error) => failures.extend(batch.iter().map(|(id, _)| (id.clone(), error.clone()))),
             }
@@ -1114,11 +1125,16 @@ impl Client {
         failures
     }
 
-    fn destroy_confirmed_batch(&self, targets: &[(String, DeleteConfirmation)]) -> R<Vec<(String, String)>> {
+    /// The shared guarded delete for one batch. The caller checks permission before each read or write.
+    pub(crate) fn destroy_confirmed_batch(&self, targets: &[(String, DeleteConfirmation)],
+        before: &dyn Fn(bool) -> R<()>) -> R<Vec<(String, String)>> {
+        if targets.is_empty() { return Ok(Vec::new()); }
         let ids = targets.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
         for _ in 0..4 {
+            before(false)?;
             let (state, messages) = self.email_snapshot(&ids, &["id", "mailboxIds"])?;
             let folders = if targets.iter().any(|(_, target)| target.reason != DeleteReason::Setting) {
+                before(false)?;
                 self.mailboxes()?
             } else { Vec::new() };
             let roles = folders.iter().filter_map(|m| Some((m["id"].as_str()?, m["role"].as_str()?))).collect::<HashMap<_, _>>();
@@ -1131,6 +1147,7 @@ impl Client {
                 else { skipped.push((id.clone(), "The message’s folders changed since confirmation.".into())); }
             }
             if eligible.is_empty() { return Ok(skipped); }
+            before(true)?;
             let Some(reply) = self.email_set_in_state(&state, json!({"destroy": eligible}))? else { continue };
             for id in eligible {
                 if let Some(error) = reply["notDestroyed"].get(id) {
@@ -1709,11 +1726,13 @@ impl Client {
 
     /// Download a blob of a given account (a shared account's files).
     pub fn download_from(&self, account: &str, blob_id: &str, name: &str, mime: &str) -> R<Vec<u8>> {
-        // tests: the fake server answers a "blob/download" call with {"text": ...}
         #[cfg(test)]
         if let Some(f) = &self.fake {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
             let r = f(&json!([["blob/download", {"accountId": account, "blobId": blob_id}, "d"]]))?;
-            return r.first().and_then(|x| x[1]["text"].as_str()).map(|t| t.as_bytes().to_vec()).ok_or_else(|| "Download failed (404)".into());
+            let payload = r.first().map(|x| &x[1]).ok_or("Download failed (404)")?;
+            if let Some(bytes) = payload["base64"].as_str() { return STANDARD.decode(bytes).map_err(e); }
+            return payload["text"].as_str().map(|text| text.as_bytes().to_vec()).ok_or_else(|| "Download failed (404)".into());
         }
         Ok(self.download_response(account, blob_id, name, mime)?.bytes().map_err(e)?.to_vec())
     }

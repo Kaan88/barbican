@@ -32,13 +32,14 @@ pub struct Reply {
     parts: Vec<Vec<u8>>,
     /// between two parts
     gap_ms: u64,
+    next_chunk: Option<std::sync::mpsc::Receiver<()>>,
     /// after the last part, before the end of the body
     pause_ms: u64,
 }
 
 impl Reply {
     pub fn stream(status: u16, parts: Vec<Vec<u8>>) -> Reply {
-        Reply { status, reason: None, content_type: "text/event-stream", extra: vec![], delay_ms: 0, parts, gap_ms: 10, pause_ms: 0 }
+        Reply { status, reason: None, content_type: "text/event-stream", extra: vec![], delay_ms: 0, parts, gap_ms: 10, next_chunk: None, pause_ms: 0 }
     }
 
     pub fn json(status: u16, body: &str) -> Reply {
@@ -66,6 +67,11 @@ impl Reply {
 
     pub fn with_gap(self, ms: u64) -> Reply {
         Reply { gap_ms: ms, ..self }
+    }
+
+    /// The first chunk is immediate. Release each later chunk after observing its predecessor.
+    pub fn gate_chunks(self, next_chunk: std::sync::mpsc::Receiver<()>) -> Reply {
+        Reply { next_chunk: Some(next_chunk), ..self }
     }
 }
 
@@ -129,7 +135,11 @@ fn answer(s: &mut TcpStream, r: &Reply) -> std::io::Result<()> {
     s.flush()?;
     for (i, p) in r.parts.iter().enumerate() {
         if i > 0 {
-            std::thread::sleep(Duration::from_millis(r.gap_ms));
+            if let Some(gate) = &r.next_chunk {
+                gate.recv_timeout(Duration::from_secs(10)).map_err(std::io::Error::other)?;
+            } else {
+                std::thread::sleep(Duration::from_millis(r.gap_ms));
+            }
         }
         s.write_all(format!("{:x}\r\n", p.len()).as_bytes())?;
         s.write_all(p)?;

@@ -53,9 +53,6 @@ impl Config {
     }
 
     pub fn load() -> Config {
-        // the first load is at startup, before a settings file can be imported: a key entry an
-        // earlier build wrote without its origin is bound to the address it is used with now
-        crate::assistant::config::bind_unbound_keys();
         let (key, origin) = crate::assistant::config::legacy_key();
         Config { key, key_origin: origin, ..Config::load_local() }
     }

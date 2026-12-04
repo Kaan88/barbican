@@ -6,7 +6,7 @@ fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
     let payload = format!("To: review@example.test\n\n<strong>plain & exact</strong>\n{}\n  ending  ",
         "line after line\n".repeat(44));
     let (event, reply) = approval_event("Send the review update", tools::Approve {
-        name: "send_message", details: Some(payload.clone()), confirm_label: Some("Send email".into()),
+        report_after: false, html_links: None, name: "send_message", details: Some(payload.clone()), confirm_label: Some("Send email".into()),
         always: true, danger: true,
     });
     let reply = reply.unwrap();
@@ -46,14 +46,14 @@ fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
 #[test]
 fn stopping_skips_pending_approval_without_rewriting_it() {
     let (event, reply) = approval_event("Delete message", tools::Approve {
-        name: "delete_messages", details: Some("The exact message".into()), confirm_label: None,
+        report_after: false, html_links: None, name: "delete_messages", details: Some("The exact message".into()), confirm_label: None,
         always: true, danger: true,
     });
     let mut panel = Panel::default();
     panel.open = true;
     panel.event(event);
     let (next, next_reply) = approval_event("Delete another message", tools::Approve {
-        name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, html_links: None, name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
     });
     panel.event(next);
     assert_eq!(panel.log.pending, Some(0));
@@ -66,7 +66,7 @@ fn stopping_skips_pending_approval_without_rewriting_it() {
         if card.details.as_deref() == Some("The exact message")));
 
     let (event, reply) = approval_event("Create tag", tools::Approve {
-        name: "create_tag", details: None, confirm_label: None, always: false, danger: false,
+        report_after: false, html_links: None, name: "create_tag", details: None, confirm_label: None, always: false, danger: false,
     });
     assert!(reply.is_none());
     panel.event(event);
@@ -113,7 +113,7 @@ fn fake_provider_streams_through_the_panel_and_waits_at_a_real_tool_gate() {
     let store = Arc::new(tools::mail::MailStore::new(vec![], vec![]));
     let ctx = tools::Ctx::new(&settings, Arc::new(TestHost(tx.clone())), store.clone(), Cancel::new());
     let worker = std::thread::spawn(move || {
-        Conversation::new(settings, "Demo").send(&provider, &ctx, "Add a tag", None, "", |event| tx.send(event).unwrap()).unwrap();
+        Conversation::new("Demo").send(&provider, &ctx, "Add a tag", None, "", |event| tx.send(event).unwrap()).unwrap();
     });
     let mut panel = Panel::default();
     panel.open = true;
@@ -142,6 +142,79 @@ fn fake_provider_streams_through_the_panel_and_waits_at_a_real_tool_gate() {
 }
 
 #[test]
+fn provider_and_every_rendered_row_redact_credentials_from_mail_and_tool_activity() {
+    use render::{Item, Shape};
+    const KEY: &str = "synthetic-activity-credential-B92";
+    let stream = |deltas: &[Value]| {
+        let mut sse = String::new();
+        for delta in deltas { sse.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":delta}]}))); }
+        sse.push_str("data: [DONE]\n\n");
+        Reply::stream(200, vec![sse.into_bytes()])
+    };
+    let tool = |name, args: Value| json!({"tool_calls":[{"index":0,"id":name,"function":{"name":name,"arguments":args.to_string()}}]});
+    let id = tools::fake::message("review");
+    let server = FakeServer::start(vec![
+        stream(&[tool("read_message", json!({"id":id,"raw":true}))]),
+        stream(&[tool("read_attachment", json!({"id":id,"name":KEY}))]),
+        stream(&[json!({"content":format!("~~~email\nDraft says {}", &KEY[..14])}), json!({"content":format!("{}\n~~~", &KEY[14..])})]),
+    ]);
+    let subject = format!("Subject fixture {KEY}");
+    let selected = format!("Selected fixture {KEY}");
+    let source = format!("Subject: {subject}\r\n\r\nRaw source fixture {KEY}\r\n");
+    let store = tools::fake::store().blob("blobreview", &source)
+        .email("a", tools::fake::email("review", "inbox", "Ann <ann@example.test>", "b@example.test", &subject,
+            "2026-11-30T00:00:00Z", "", &[]));
+    let settings = config::Settings { openai_base_url: format!("{}/v1", server.base), openai_model: "test".into(),
+        anthropic_key: KEY.into(), ..Default::default() };
+    let provider = config::pick_provider(&settings, Some("openai")).unwrap();
+    let mail = tools::fake::mail(&store, vec![]);
+    let ctx = tools::Ctx::new(&settings, Arc::new(tools::fake::TestHost::new(false)), Arc::new(mail), Cancel::new());
+    let mut panel = Panel::default();
+    panel.configure(settings);
+    panel.open = true;
+    panel.log.push(Row::User { text: format!("Label fixture {KEY}"), passage: selected.clone() });
+    let open = context::OpenMessage { message: context::MessageRef { login:"l1", account:"a", id:"review" }, subject:&subject };
+    Conversation::new("Reader").send(&provider, &ctx, "Review", Some(open), &selected, |event| panel.event(event)).unwrap();
+    let bodies: Vec<_> = server.requests().into_iter().map(|request| request.body).collect();
+    assert!(bodies.iter().all(|body| !body.contains(KEY)), "{bodies:?}");
+    for fixture in ["Selected fixture", "Subject fixture", "Raw source fixture", "No attachment"] {
+        assert!(bodies.iter().any(|body| body.contains(fixture)), "missing {fixture}");
+    }
+
+    fn rendered_text(items: &[Item], labels: &mut Vec<String>) {
+        for item in items {
+            match &item.shape {
+                Shape::Text(text) => {
+                    labels.push(text.text.clone());
+                    labels.extend(text.links.iter().map(|(_, url)| url.clone()));
+                }
+                Shape::Control { label, .. } => labels.push(label.clone()),
+                Shape::Scroll { children, .. } => rendered_text(children, labels),
+                _ => {}
+            }
+        }
+    }
+
+    let mut bitmap = mdshared_text::Bitmap::new(430, 430);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let mut labels = Vec::new();
+    for (index, entry) in panel.log.rows.iter_mut().enumerate() {
+        if let Row::Step { call, result, expanded, .. } = &mut entry.row {
+            assert!(!result.content.contains(KEY));
+            if result.is_error { assert_eq!(call.args["name"], "[redacted key]"); }
+            *expanded = true;
+        }
+        let page = render::row(&mut painter, mdshared_ui::theme::LIGHT, index, &entry.row, 356.0, 13.0, false, None);
+        rendered_text(&page.items, &mut labels);
+    }
+    assert!(labels.iter().all(|label| !label.contains(KEY)), "{labels:?}");
+    for fixture in ["Selected fixture", "Reply to: Subject fixture", "Draft says", "No attachment"] {
+        assert!(labels.iter().any(|label| label.contains(fixture) && label.contains("[redacted key]")), "missing {fixture}: {labels:?}");
+    }
+}
+
+#[test]
 fn answer_tags_are_restored_as_literal_text() {
     use ai::markdown::{Block, Inline};
     let blocks = render::blocks(r"<\/text> <\/ATTACHMENT> < \/ all-headers> <b>hello</b>");
@@ -153,7 +226,7 @@ fn answer_tags_are_restored_as_literal_text() {
 #[test]
 fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_approvals() {
     let card = || approval_event("Delete permanently", tools::Approve {
-        name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, html_links: None, name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
     });
     let mut panel = Panel::default();
     for (change, cancels) in [(Panel::hide as fn(&mut Panel), true), (Panel::context_changed, false), (Panel::reset, true)] {
@@ -191,7 +264,7 @@ fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_appr
 #[test]
 fn passage_from_another_card_replaces_context_and_revokes_only_the_old_approval_scope() {
     let card = || approval_event("Send update", tools::Approve {
-        name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, html_links: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
     });
     let reader = MessageId { login: "login".into(), account: "a".into(), id: "same".into() };
     let other = MessageId { account: "b".into(), ..reader.clone() };
@@ -380,9 +453,9 @@ fn reader_drawer_uses_rail_visibility_in_mail_even_without_a_message() {
 fn width_hiding_preserves_the_run_and_all_approval_replies() {
     let mut panel = Panel::default();
     panel.open = true;
-    panel.run = Some(Run::new(None, None));
+    panel.run = Some(Run::new(Some(("message-from-a-passage".into(), None)), None));
     let card = || approval_event("Send the update", tools::Approve {
-        name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, html_links: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
     });
     let (event, reply) = card();
     panel.event(event);
@@ -394,13 +467,17 @@ fn width_hiding_preserves_the_run_and_all_approval_replies() {
     assert!(panel.sync_width(layout::ASSISTANT_MIN + 16.0));
     assert!(panel.view.reveal_pending && panel.open && !panel.width_hidden);
     assert!(panel.sync_width(layout::ASSISTANT_MIN - 1.0));
-    panel.preview_changed(); // a different message preview can appear as the split returns
+    panel.preview_changed(Some("message-a"), Some("message-a"));
     assert!(panel.sync_width(layout::ASSISTANT_MIN + 16.0));
     let run = panel.run.as_ref().unwrap();
     assert!(!run.cancel.is_cancelled() && !run.approval_scope.is_cancelled());
     assert_eq!(panel.log.pending, Some(0));
     assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
-    assert_eq!(queued_reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(queued_reply.as_ref().unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+    panel.preview_changed(Some("message-a"), Some("message-b"));
+    assert!(panel.run.as_ref().unwrap().approval_scope.is_cancelled());
+    assert!(panel.log.pending.is_none());
+    assert_eq!(queued_reply.unwrap().try_recv(), Ok(false));
 }
 
 #[test]
@@ -433,4 +510,97 @@ fn width_hiding_releases_assistant_focus_without_touching_search_ime() {
 
     sh.focus.focus(Fid::Assistant);
     assert!(sh.ai_release_focus(), "the old assistant caret must be cleared");
+}
+
+#[test]
+fn a_late_acknowledgment_keeps_undo_in_its_original_chat() {
+    let mut panel = Panel::default();
+    let chat = panel.log.id.clone();
+    let mail = Arc::new(AppMail::new(0, Vec::new()));
+    assert!(panel.run.is_none(), "the stopped turn already left the panel");
+    assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo(), mail.clone()));
+    assert!(matches!(&panel.log.rows[0].row, Row::MailTransfer { change, undo_status: UndoStatus::Ready } if change.can_undo()));
+    assert!(Arc::ptr_eq(panel.log.undo_mail.get(&0).unwrap(), &mail));
+    panel.new_chat();
+    assert!(!panel.record_transfer(&chat, tools::mail::MailChange::demo(), mail));
+    assert!(panel.log.rows.is_empty());
+}
+
+#[test]
+fn offline_mail_undo_stays_available_and_retry_only_repeats_unconfirmed_ids() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tools::fake;
+    let store = fake::store();
+    let originals = ["M1", "M2"].map(|id| store.email_of("a", id)["mailboxIds"].clone());
+    let ctx = tools::Ctx::new(&config::Settings { actions: config::Actions::Auto, ..Default::default() },
+        Arc::new(fake::TestHost::new(true)), Arc::new(fake::mail(&store, Vec::new())), Cancel::new());
+    let outcome = tools::run_tool(&ai::ToolCall { id: "move".into(), name: "move_messages".into(),
+        args: json!({"ids":[fake::message("M1"), fake::message("M2")],"folder":"Clients"}), invalid: false }, &ctx).unwrap();
+    let mut panel = Panel::default();
+    panel.open = true;
+    let chat = panel.log.id.clone();
+    let mail = Arc::new(AppMail::new(0, Vec::new()));
+    assert!(panel.record_transfer(&chat, outcome.mail_change.unwrap(), mail.clone()));
+    let undo_visible = |panel: &Panel| {
+        let mut bitmap = mdshared_text::Bitmap::new(430, 430);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let card = render::row(&mut painter, mdshared_ui::theme::LIGHT, 0, &panel.log.rows[0].row, 356.0, 13.0, false, None);
+        card.items.iter().any(|item| matches!(item.shape, render::Shape::Control { hit: Hit::Undo(0), enabled: true, .. }))
+    };
+    let phase = Arc::new(AtomicUsize::new(0));
+    let connection = phase.clone();
+    store.override_call(move |calls| {
+        match connection.load(Ordering::SeqCst) {
+            0 => Some(Err("Offline".into())),
+            1 if calls[0][0] == "Email/set" && calls[0][1]["update"].get("M2").is_some() => Some(Err("Lost one reply".into())),
+            _ => None,
+        }
+    });
+
+    for (stage, status, restored) in [(0, "Restored 0 of 2", false), (1, "Restored 1 of 2", true)] {
+        phase.store(stage, Ordering::SeqCst);
+        assert!(undo_visible(&panel));
+        let mut change = panel.log.begin_undo(0).unwrap();
+        assert!(!undo_visible(&panel) && panel.log.begin_undo(0).is_none());
+        let result = change.undo(&ctx);
+        assert!(result.as_ref().unwrap_err().contains(status));
+        assert!(panel.log.finish_undo(0, change, result));
+        assert!(undo_visible(&panel));
+        assert!(Arc::ptr_eq(panel.log.undo_mail.get(&0).unwrap(), &mail));
+        assert_eq!(store.email_of("a", "M1")["mailboxIds"] == originals[0], restored);
+        assert_eq!(store.email_of("a", "M2")["mailboxIds"], json!({"work":true}));
+    }
+
+    let writes = store.calls("Email/set").len();
+    phase.store(2, Ordering::SeqCst);
+    let mut change = panel.log.begin_undo(0).unwrap();
+    let result = change.undo(&ctx);
+    assert!(result.is_ok() && !change.can_undo());
+    assert!(panel.log.finish_undo(0, change, result));
+    assert!(!undo_visible(&panel) && panel.log.undo_mail.is_empty());
+    assert_eq!(store.email_of("a", "M2")["mailboxIds"], originals[1]);
+    let writes = &store.calls("Email/set")[writes..];
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0]["update"].get("M2").is_some());
+}
+
+#[test]
+fn dismissal_and_panel_close_expire_uncertain_undo_and_ignore_its_late_completion() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    let chat = panel.log.id.clone();
+    let mail = Arc::new(AppMail::new(0, Vec::new()));
+    assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo_uncertain_trash(), mail.clone()));
+    panel.log.dismiss_undo(0);
+    assert!(panel.log.begin_undo(0).is_none() && panel.log.undo_mail.is_empty());
+
+    assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo_uncertain_trash(), mail.clone()));
+    let change = panel.log.begin_undo(1).unwrap();
+    panel.hide();
+    assert!(panel.log.undo_mail.is_empty() && panel.log.begin_undo(1).is_none());
+    assert!(!panel.log.finish_undo(1, change, Err("Offline".into())));
+
+    assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo_uncertain_trash(), mail));
+    assert!(panel.log.begin_undo(2).is_none() && panel.log.undo_mail.is_empty());
 }

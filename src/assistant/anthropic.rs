@@ -363,7 +363,7 @@ impl Anthropic {
         on_text: &mut dyn FnMut(&str),
         redactor: &super::redact::Redactor,
     ) -> Result<ChatOutcome, ProviderError> {
-        super::block_on(self.chat_async(system, history, tools, cancel, on_text))?
+        super::block_on(self.chat_async(system, history, tools, cancel, on_text, redactor))?
             .map_err(|e| http::display_error(e, redactor))
     }
 
@@ -374,16 +374,25 @@ impl Anthropic {
         tools: &[ToolDef],
         cancel: &Cancel,
         on_text: &mut dyn FnMut(&str),
+        redactor: &super::redact::Redactor,
     ) -> Result<ChatOutcome, ProviderError> {
         let url = format!("{}/messages", self.base_url);
         http::check_url(&url)?;
         let headers = auth_headers(self.api_key.trim())?;
         let client = http::client(false)?;
-        let mut strip_thinking = false;
+        // Signed thinking blocks cannot be replayed after their contents are redacted.
+        let mut strip_thinking = history.iter().any(|entry| {
+            let Entry::Assistant(AssistantTurn { raw: Raw::Anthropic { content }, .. }) = entry else { return false };
+            content.iter().any(|block| {
+                matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking"))
+                    && redactor.outgoing_body(&mut block.clone())
+            })
+        });
         let mut effort = self.effort.as_str();
         loop {
             let body = request_body(&self.model, system, history, tools, strip_thinking, effort);
-            let req = client.post(&url).headers(headers.clone()).header("content-type", "application/json").body(body.to_string());
+            let body = redactor.publish(body)?;
+            let req = client.post(&url).headers(headers.clone()).header("content-type", "application/json").body(body);
             match self.request(req, cancel, on_text).await {
                 Err(e) if e.status == Some(400) => {
                     let m = e.message.chars().take(505).collect::<String>().to_lowercase();
@@ -760,14 +769,14 @@ mod tests {
     fn a_400_about_thinking_is_retried_once_without_it() {
         let bad = || Reply::json(400, r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#);
         let server = FakeServer::start(vec![bad(), ok("fine")]);
-        let r = run(&Anthropic::new(&server.base, "claude-opus-5-5", "k"), &with_thinking(), &[], &Cancel::new()).0.unwrap();
+        let r = run(&Anthropic::new(&server.base, "claude-opus-5-5", "fixture-provider-key"), &with_thinking(), &[], &Cancel::new()).0.unwrap();
         assert_eq!(r.turn.text, "fine");
         let b = bodies(&server);
         assert_eq!(b[0]["messages"][1]["content"][0]["type"], "thinking");
         assert_eq!(b[1]["messages"][1]["content"], json!([{"type": "text", "text": "a"}]));
         // the same error again is not retried a second time
         let server = FakeServer::start(vec![bad(), bad(), ok("never")]);
-        let e = run(&Anthropic::new(&server.base, "m", "k"), &with_thinking(), &[], &Cancel::new()).0.unwrap_err();
+        let e = run(&Anthropic::new(&server.base, "m", "fixture-provider-key"), &with_thinking(), &[], &Cancel::new()).0.unwrap_err();
         assert_eq!(e.status, Some(400));
         assert!(e.message.starts_with("400: messages.1.content.0"), "{}", e.message);
         assert_eq!(server.requests().len(), 2);
@@ -777,7 +786,7 @@ mod tests {
     fn a_400_about_effort_is_retried_once_without_it() {
         let bad = || Reply::json(400, r#"{"type":"error","error":{"type":"invalid_request_error","message":"output_config.effort: Input should be 'low', 'medium' or 'high'"}}"#);
         let server = FakeServer::start(vec![bad(), ok("fine")]);
-        let mut p = Anthropic::new(&server.base, "claude-sonnet-5-5", "k");
+        let mut p = Anthropic::new(&server.base, "claude-sonnet-5-5", "fixture-provider-key");
         p.effort = "max".into();
         assert_eq!(run(&p, &user("x"), &[], &Cancel::new()).0.unwrap().turn.text, "fine");
         let b = bodies(&server);
@@ -785,8 +794,26 @@ mod tests {
         assert!(b[1].get("output_config").is_none());
         // no effort set: nothing to drop, no retry
         let server = FakeServer::start(vec![bad(), ok("never")]);
-        assert_eq!(run(&Anthropic::new(&server.base, "m", "k"), &user("x"), &[], &Cancel::new()).0.unwrap_err().status, Some(400));
+        assert_eq!(run(&Anthropic::new(&server.base, "m", "fixture-provider-key"), &user("x"), &[], &Cancel::new()).0.unwrap_err().status, Some(400));
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn credential_text_is_redacted_and_signed_thinking_with_a_key_is_dropped() {
+        let key = "fixture-key-in-thinking-800";
+        let server = FakeServer::start(vec![ok("fine")]);
+        let history = [
+            Entry::User { text: format!("User supplied {key}") },
+            anthropic_turn(vec![
+                json!({"type":"thinking","thinking":key,"signature":"signature"}),
+                json!({"type":"text","text":format!("Echoed {key}")})
+            ]),
+            Entry::User { text: "Next".into() },
+        ];
+        run(&Anthropic::new(&server.base, "m", key), &history, &[], &Cancel::new()).0.unwrap();
+        let b = bodies(&server);
+        assert_eq!(b[0]["messages"][1]["content"], json!([{"type":"text","text":"Echoed [redacted key]"}]));
+        assert!(!server.requests()[0].body.contains(key));
     }
 
     #[test]
@@ -794,7 +821,7 @@ mod tests {
         let thinking = Reply::json(400, r#"{"error":{"message":"thinking blocks cannot be modified"}}"#);
         let effort = Reply::json(400, r#"{"error":{"message":"unknown effort level"}}"#);
         let server = FakeServer::start(vec![thinking, effort, ok("fine")]);
-        let mut p = Anthropic::new(&server.base, "claude-opus-5-5", "k");
+        let mut p = Anthropic::new(&server.base, "claude-opus-5-5", "fixture-provider-key");
         p.effort = "low".into();
         assert_eq!(run(&p, &with_thinking(), &[], &Cancel::new()).0.unwrap().turn.text, "fine");
         let b = bodies(&server);

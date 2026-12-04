@@ -603,9 +603,13 @@ pub fn forget_session() {
 }
 
 pub fn begin_pull(c: &std::sync::Arc<Client>) -> Option<PullJob> {
+    let now = c.server_now().map(|t| t.saturating_mul(1_000)).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    begin_pull_at(c, now)
+}
+
+fn begin_pull_at(c: &std::sync::Arc<Client>, now: i64) -> Option<PullJob> {
     let owner = c.state_key();
     if !FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).begin(&owner) { return None; }
-    let now = c.server_now().map(|t| t.saturating_mul(1_000)).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     let mut pulls = PULLS.lock().unwrap_or_else(|e| e.into_inner());
     let state = pulls.get_or_insert_with(Default::default).entry(owner.clone()).or_default();
     state.begin(c, now);
@@ -651,6 +655,11 @@ fn toast_arrivals(owner: &str, shares: Vec<Value>, events: Vec<Value>, new: &Has
 /// Keep arrivals on disk before allowing a toast or a server acknowledgement. The
 /// state advances only after the history is durable.
 pub fn store_pulled(c: &Client, login: &str, pulled: Pulled, quiet: bool, name_of: impl Fn(&Value) -> Option<String>) -> std::io::Result<()> {
+    store_pulled_at(c, login, pulled, quiet, chrono::Utc::now().timestamp_millis(), name_of)
+}
+
+fn store_pulled_at(c: &Client, login: &str, pulled: Pulled, quiet: bool, now: i64,
+    name_of: impl Fn(&Value) -> Option<String>) -> std::io::Result<()> {
     let owner = c.state_key();
     let mut pulls = PULLS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = pulls.as_mut().and_then(|p| p.get_mut(&owner)) else { return Ok(()) };
@@ -660,7 +669,7 @@ pub fn store_pulled(c: &Client, login: &str, pulled: Pulled, quiet: bool, name_o
     let shares = seen[0].fresh(&owner, shares.unwrap_or_default());
     let events = seen[1].fresh(&owner, events.unwrap_or_default());
     let new = if shares.is_empty() && events.is_empty() { HashSet::new() }
-        else { retain_durable(c, login, &shares, &events, &name_of)? };
+        else { retain_durable(c, login, &shares, &events, now, &name_of)? };
     state.seen = seen;
     for (i, cursor) in cursors.into_iter().enumerate() {
         if let Some(cursor) = cursor { state.cursors[i] = cursor; }
@@ -800,12 +809,11 @@ fn server_notice(id: &str) -> Option<ServerNotice> {
 pub fn notice_login(id: &str) -> Option<String> { server_notice(id).map(|(_, login, _, _, _)| login) }
 
 /// Add exactly one entry per server object and keep existing local read or dismiss state.
-fn retain_durable(c: &Client, login: &str, shares: &[Value], events: &[Value], name_of: &impl Fn(&Value) -> Option<String>)
+fn retain_durable(c: &Client, login: &str, shares: &[Value], events: &[Value], now: i64, name_of: &impl Fn(&Value) -> Option<String>)
     -> std::io::Result<HashSet<(&'static str, String)>>
 {
     let owner = c.state_key();
     let calendar_account = c.account_for(crate::calendar::CAL);
-    let now = chrono::Utc::now().timestamp_millis();
     update(c.login_key(), |centre| {
         centre.retain_server_notices(&owner, login, &c.account, &calendar_account, shares, events, now, name_of)
     })
@@ -813,7 +821,7 @@ fn retain_durable(c: &Client, login: &str, shares: &[Value], events: &[Value], n
 
 #[cfg(test)]
 pub fn retain_server_notices(c: &Client, login: &str, shares: &[Value], events: &[Value], name_of: impl Fn(&Value) -> Option<String>) {
-    retain_durable(c, login, shares, events, &name_of).expect("persist test fixture notice");
+    retain_durable(c, login, shares, events, chrono::Utc::now().timestamp_millis(), &name_of).expect("persist test fixture notice");
 }
 
 #[cfg(test)]
@@ -1275,11 +1283,10 @@ mod session_tests {
     #[test]
     fn fresh_notice_is_saved_while_its_acknowledgement_waits_for_the_toast() {
         let c = std::sync::Arc::new(Client::fake("https://notice-order.example.test", "A", &[], |_| panic!("no network")));
-        c.set_server_now(Some(5));
-        let job = begin_pull(&c).unwrap();
+        let job = begin_pull_at(&c, 5_000).unwrap();
         let note = json!({"id": "pending", "created": "1970-01-01T00:00:06Z", "type": "created", "event": {"title": "Meeting"}});
         let batches = [None, Some(Batch { next: Cursor::default(), notes: vec![note] })];
-        store_pulled(&c, "login", Pulled { batches }, false, |_| None).unwrap();
+        store_pulled_at(&c, "login", Pulled { batches }, false, job.now, |_| None).unwrap();
         finish_pull(&job.owner);
         center(c.login_key(), |centre| {
             let entry = centre.visible_to(Some(&job.owner)).find(|e| server_notice(&e.id).is_some_and(|key| key.0 == job.owner)).unwrap();

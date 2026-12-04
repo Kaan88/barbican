@@ -21,6 +21,7 @@ mod jmap;
 mod records;
 mod extras;
 mod writing;
+pub(crate) use writing::{OUTGOING_KEY, UNREADABLE_ATTACHMENT};
 
 #[cfg(test)]
 pub(crate) mod fake;
@@ -64,8 +65,7 @@ pub const MAX_IDS: usize = 100;
 /// The limit when neither the tool nor its risk gives one.
 pub const DEFAULT_LIMIT_MS: u64 = 60000;
 
-/// The risk levels (5.1). `risk` may be a function of the arguments, for tools that can read or
-/// write depending on the call (the JMAP one).
+/// Risk levels for the assistant tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Risk {
     /// looks something up (needs "look things up" on)
@@ -98,8 +98,7 @@ impl Risk {
         }
     }
 
-    /// Whether the call is one of the lookups (`isLookup`): read, ui, or a risk that depends on
-    /// the arguments.
+    /// Whether the call reads data or navigates in the window.
     pub fn is_lookup(self) -> bool {
         matches!(self, Risk::Read | Risk::Ui)
     }
@@ -107,30 +106,6 @@ impl Risk {
     /// Whether the call changes something (and so needs the action setting).
     pub fn is_action(self) -> bool {
         matches!(self, Risk::Change | Risk::Confirm)
-    }
-}
-
-/// The risk of a tool: fixed, or worked out from the call's arguments.
-#[derive(Clone, Copy)]
-pub enum RiskOf {
-    Fixed(Risk),
-    PerCall(fn(&Value) -> Risk),
-}
-
-impl RiskOf {
-    pub fn of(&self, args: &Value) -> Risk {
-        match self {
-            RiskOf::Fixed(r) => *r,
-            RiskOf::PerCall(f) => f(args),
-        }
-    }
-
-    /// `isLookup`: a per-call risk is always a lookup (it may be one), a fixed one when read or ui.
-    pub fn is_lookup(&self) -> bool {
-        match self {
-            RiskOf::Fixed(r) => r.is_lookup(),
-            RiskOf::PerCall(_) => true,
-        }
     }
 }
 
@@ -292,6 +267,10 @@ pub trait Host: Send + Sync + 'static {
     /// `approve(description, opts)`: true = do it. With `always: false` the panel shows a `Did:`
     /// card and answers true at once. On Stop the host must dismiss the card and release its wait.
     fn approve(&self, description: &str, opts: Approve<'_>, signal: &Cancel) -> bool;
+    /// A rejected action gets a transcript card with no approval controls.
+    fn refuse(&self, message: &str) {}
+    /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
+    fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.
     fn navigate(&self, target: &NavigationTarget) -> Result<Navigation, String> {
         Err("Window navigation is not available here.".into())
@@ -310,6 +289,9 @@ pub struct Approve<'a> {
     pub name: &'a str,
     /// The details box: pre-wrap, scrolls (5.7).
     pub details: Option<String>,
+    pub html_links: Option<String>,
+    /// Show the completed change and Undo instead of a provisional automatic card.
+    pub report_after: bool,
     /// The primary button's label (`confirmLabel`), else `Do it`.
     pub confirm_label: Option<String>,
     /// The danger style (red): a `confirm` tool.
@@ -321,7 +303,7 @@ pub struct Tool {
     pub name: &'static str,
     pub description: &'static str,
     pub parameters: Value,
-    pub risk: RiskOf,
+    pub risk: Risk,
     /// `describe`: the card's text; it can pin a resolved target into the execution arguments.
     /// `None` means `${name} ${json(args).slice(0, 300)}`.
     pub describe: Option<fn(&mut Value, &Ctx) -> Result<String, String>>,
@@ -336,10 +318,6 @@ pub struct Tool {
 }
 
 impl Tool {
-    pub fn risk_of(&self, args: &Value) -> Risk {
-        self.risk.of(args)
-    }
-
     pub fn is_lookup(&self) -> bool {
         self.risk.is_lookup()
     }
@@ -371,11 +349,13 @@ pub struct Outcome {
     pub draft_target: Option<mail::DraftTarget>,
     /// A verified destination to show as a link, never serialized into provider history.
     pub navigation: Option<(NavigationTarget, String)>,
+    /// Completed mailbox changes and their user-only reversal.
+    pub mail_change: Option<mail::MailChange>,
 }
 
 impl Outcome {
     pub fn ok(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: false, found: Vec::new(), draft_target: None, navigation: None }
+        Outcome { content: text.into(), is_error: false, found: Vec::new(), draft_target: None, navigation: None, mail_change: None }
     }
 
     fn deferred(target: NavigationTarget, label: &str) -> Outcome {
@@ -385,7 +365,7 @@ impl Outcome {
     }
 
     pub fn error(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: true, found: Vec::new(), draft_target: None, navigation: None }
+        Outcome { content: text.into(), is_error: true, found: Vec::new(), draft_target: None, navigation: None, mail_change: None }
     }
 }
 
@@ -587,13 +567,18 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
 }
 
 fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, String> {
+    if tool.name == "jmap_request" {
+        if let Err(message) = jmap::allowed_methods(&args) {
+            return Ok(Outcome::error(message));
+        }
+    }
     if calendar::task_only_tool(tool.name) && !ctx.tasks_enabled() {
         return Ok(Outcome::error(calendar::TASKS_OFF));
     }
     if tool.name == "remember" && !ctx.settings.memory {
         return Ok(Outcome::error("Remember notes for later chats is switched off in Settings."));
     }
-    let risk = tool.risk_of(&args);
+    let risk = tool.risk;
     let cancel = &ctx.signal;
 
     if risk.is_action() {
@@ -618,11 +603,15 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
             default_description(tool.name, &args)
         };
         let opts = Approve {
-            always: risk == Risk::Confirm || ctx.settings.actions != Actions::Auto,
+            always: risk == Risk::Confirm || ctx.settings.actions != Actions::Auto
+                || (tool.name == "copy_messages" && args["_crossAccount"] == true),
             name: tool.name,
             details: tool.details.and_then(|f| f(&args)),
+            report_after: matches!(tool.name, "archive_messages" | "move_messages" | "copy_messages")
+                || (tool.name == "mark_messages" && args["junk"].is_boolean()),
+            html_links: args["_prepared"]["htmlLinks"].as_str().map(str::to_owned),
             confirm_label: tool.confirm_label.and_then(|f| f(&args)),
-            danger: risk == Risk::Confirm,
+            danger: risk == Risk::Confirm || (tool.name == "copy_messages" && args["_crossAccount"] == true),
         };
         // The time the user takes to decide is not part of the tool execution budget.
         match wait_for_work(ctx, None, move |c| c.host.approve(&description, opts, &c.signal))? {
@@ -824,7 +813,7 @@ mod tests {
                 "archive_messages", "move_messages", "copy_messages", "mark_messages", "delete_messages", "create_tag"
             ]
         );
-        let risk = |n: &str| find(n).unwrap().risk_of(&Value::Null);
+        let risk = |n: &str| find(n).unwrap().risk;
         for n in ["search_mail", "list_messages", "read_message", "read_attachment", "list_folders", "list_accounts", "list_tags"] {
             assert_eq!(risk(n), Risk::Read, "{n}");
         }
@@ -841,20 +830,6 @@ mod tests {
         assert_eq!(find("search_mail").unwrap().limit_ms(Risk::Read), 90000);
         assert_eq!(find("create_tag").unwrap().limit_ms(Risk::Change), 20000);
         assert_eq!(find("delete_messages").unwrap().limit_ms(Risk::Confirm), 30000);
-        // a per-call risk is a lookup whatever it answers
-        let per = Tool {
-            name: "jmap_request",
-            description: "",
-            parameters: obj(json!({}), &[]),
-            risk: RiskOf::PerCall(|_| Risk::Change),
-            describe: None,
-            details: None,
-            confirm_label: None,
-            run: None,
-            timeout_ms: None,
-        };
-        assert!(per.is_lookup());
-        assert_eq!(per.risk_of(&Value::Null), Risk::Change);
     }
 
     #[test]
@@ -893,7 +868,8 @@ mod tests {
         for (actions, always) in [(Actions::Ask, true), (Actions::Auto, false)] {
             let s = settings(true, actions);
             let h = Arc::new(TestHost::new(true));
-            assert_eq!(run(&s, &h, "archive_messages", refs()), Outcome::ok("Archived."), "{actions:?}");
+            let result = run(&s, &h, "archive_messages", refs());
+            assert_eq!(result.content, format!("Archived {} to Ann Example/Archive.", if always { "1 message" } else { "0 messages" }), "{actions:?}");
             let asked = h.asked();
             assert_eq!(asked.len(), 1);
             assert_eq!(asked[0].description, "Archive “Lunch on Thursday”");
@@ -935,14 +911,14 @@ mod tests {
     }
 
     #[test]
-    fn per_call_risk_controls_execution_and_approval_metadata() {
+    fn a_confirm_tool_keeps_its_approval_metadata_after_preparation() {
         let host = Arc::new(TestHost::new(true));
         let ctx = ctx(&settings(false, Actions::Auto), host.clone());
         let tool = Tool {
             name: "mixed",
             description: "",
             parameters: obj(json!({}), &[]),
-            risk: RiskOf::PerCall(|a| if a["write"] == true { Risk::Confirm } else { Risk::Read }),
+            risk: Risk::Confirm,
             describe: Some(|a, _| {
                 // A prepared argument doesn't reclassify the original call.
                 a["write"] = json!(false);
@@ -953,11 +929,6 @@ mod tests {
             run: Some(|_, _| Ok(Outcome::ok("ran"))),
             timeout_ms: None,
         };
-        assert_eq!(
-            run_registered(&tool, json!({}), &ctx).unwrap(),
-            Outcome::error("Looking things up is switched off in the settings.")
-        );
-        assert!(host.asked().is_empty());
         assert_eq!(run_registered(&tool, json!({"write": true}), &ctx).unwrap(), Outcome::ok("ran"));
         let asked = host.asked();
         assert_eq!(asked.len(), 1);
@@ -1012,7 +983,7 @@ mod tests {
             name: "slow",
             description: "slow",
             parameters: obj(json!({}), &[]),
-            risk: RiskOf::Fixed(Risk::Change),
+            risk: Risk::Change,
             describe: None,
             details: None,
             confirm_label: None,
@@ -1109,7 +1080,7 @@ mod tests {
             name: "huge",
             description: "",
             parameters: obj(json!({}), &[]),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,
@@ -1132,7 +1103,7 @@ mod tests {
             name: "boom",
             description: "",
             parameters: obj(json!({}), &[]),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,
@@ -1152,9 +1123,8 @@ mod tests {
         most: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    fn blocking(method: &'static str) -> Blocking {
+    fn blocking(store: fake::Store, method: &'static str) -> Blocking {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let store = fake::store();
         let (entered_tx, entered) = mpsc::channel();
         let (release, release_rx) = mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
@@ -1186,6 +1156,12 @@ mod tests {
         call("delete_messages", json!({"ids": [fake::message("M1")], "permanent": true}))
     }
 
+    fn prepared_delete(ctx: &Ctx) -> Value {
+        let mut args = delete_permanently().args;
+        find("delete_messages").unwrap().describe.unwrap()(&mut args, ctx).unwrap();
+        args
+    }
+
     /// The tool with a short limit, for the timeout tests.
     fn quick(name: &str, ms: u64) -> Tool {
         let t = find(name).unwrap();
@@ -1196,7 +1172,7 @@ mod tests {
     fn stop_after_a_write_was_sent_is_outcome_unknown_not_cancelled() {
         // finding: Stop while the approved delete waits in the transport said "Stopped by the
         // user." although the delete then reached the server
-        let b = blocking("Email/set");
+        let b = blocking(fake::store(), "Email/set");
         let cancel = Cancel::new();
         let workers = Workers::new(4);
         let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&b.store, vec![])), cancel.clone())
@@ -1218,11 +1194,13 @@ mod tests {
 
     #[test]
     fn stop_before_the_write_never_sends_it() {
-        let b = blocking("Email/get");
+        let store = fake::store();
         let cancel = Cancel::new();
         let workers = Workers::new(4);
-        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&b.store, vec![])), cancel.clone())
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&store, vec![])), cancel.clone())
             .with_workers(workers.clone());
+        let prepared = prepared_delete(&ctx);
+        let b = blocking(store, "Email/get");
         let run = find("delete_messages").unwrap();
         let entered = b.entered;
         let stopper = std::thread::spawn(move || {
@@ -1230,7 +1208,7 @@ mod tests {
             cancel.cancel();
         });
         // past the approval: Stop comes while the tool checks the message
-        let out = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx).unwrap();
+        let out = run_limited(run, Risk::Confirm, run.run.unwrap(), prepared, &ctx).unwrap();
         stopper.join().unwrap();
         assert_eq!(out, Outcome::error(STOPPED));
         b.release.send(()).unwrap();
@@ -1243,10 +1221,12 @@ mod tests {
     fn repeated_timeouts_do_not_pile_up_workers_or_requests() {
         // finding: each timed-out call left its worker in the transport, and the next call sent
         // its own request beside it
-        let b = blocking("Email/get");
+        let store = fake::store();
         let workers = Workers::new(2);
-        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&b.store, vec![])), Cancel::new())
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&store, vec![])), Cancel::new())
             .with_workers(workers.clone());
+        let prepared = prepared_delete(&ctx);
+        let b = blocking(store, "Email/get");
         let read = quick("read_message", 100);
         for _ in 0..4 {
             let o = run_limited(&read, Risk::Read, read.run.unwrap(), json!({"id": fake::message("M1")}), &ctx).unwrap();
@@ -1257,7 +1237,7 @@ mod tests {
         assert_eq!(b.most.load(std::sync::atomic::Ordering::SeqCst), 1);
         // a change that timed out before sending anything says nothing was changed
         let delete = quick("delete_messages", 100);
-        let o = run_limited(&delete, Risk::Confirm, delete.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx).unwrap();
+        let o = run_limited(&delete, Risk::Confirm, delete.run.unwrap(), prepared, &ctx).unwrap();
         assert_eq!(o, Outcome::error(not_sent_text("delete_messages", 100)));
         b.release.send(()).unwrap();
         eventually("every worker ends", || workers.live() == 0);
@@ -1345,6 +1325,9 @@ mod tests {
         let other = fake::Store::new().account("a", "Other");
         let mail = Arc::new(mail::MailStore::new(vec![mail::Login::with_id(fake::LOGIN, store.client("a"))], vec![]));
         let before = mail::Mail::logins(mail.as_ref())[0].clone();
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new())
+            .with_workers(Workers::new(4));
+        let prepared = prepared_delete(&ctx);
         let (m, s, o) = (mail.clone(), store.clone(), other.clone());
         store.on_request(move |calls| {
             if calls[0][0] == "Email/get" {
@@ -1352,10 +1335,8 @@ mod tests {
                 m.set_logins(vec![mail::Login::with_id(fake::LOGIN, s.client("a")), mail::Login::with_id("l2", o.client("a"))]);
             }
         });
-        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new())
-            .with_workers(Workers::new(4));
         let run = find("delete_messages").unwrap();
-        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), prepared, &ctx);
         assert_eq!(r, Ok(Outcome::ok("Deleted permanently.")));
         let after = mail::Mail::logins(mail.as_ref());
         assert_eq!(after.len(), 2);
@@ -1374,15 +1355,16 @@ mod tests {
         // finding: the login resolved at the start of a call stayed usable after sign-out
         let store = fake::store();
         let mail = Arc::new(fake::mail(&store, vec![]));
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new());
+        let prepared = prepared_delete(&ctx);
         let m = mail.clone();
         store.on_request(move |calls| {
             if calls[0][0] == "Email/get" {
                 m.sign_out(fake::LOGIN);
             }
         });
-        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new());
         let run = find("delete_messages").unwrap();
-        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), prepared, &ctx);
         assert_eq!(r, Err(LOGGED_OUT.into()));
         assert!(store.calls("Email/set").is_empty(), "the signed-out login wrote");
         // the next call does not find the message's login at all
@@ -1392,19 +1374,21 @@ mod tests {
 
     #[test]
     fn a_new_sign_in_under_the_same_id_is_not_the_old_login() {
-        use crate::assistant::tools::mail::Mail;
+        use std::sync::atomic::{AtomicBool, Ordering};
         let store = fake::store();
         let mail = Arc::new(fake::mail(&store, vec![]));
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new());
+        let prepared = prepared_delete(&ctx);
         let (m, s) = (mail.clone(), store.clone());
+        let signed_in_again = AtomicBool::new(false);
         store.on_request(move |calls| {
-            if calls[0][0] == "Email/get" && m.logins().len() == 1 && s.calls("Email/get").is_empty() {
+            if calls[0][0] == "Email/get" && !signed_in_again.swap(true, Ordering::SeqCst) {
                 m.sign_out(fake::LOGIN);
                 m.sign_in(mail::Login::with_id(fake::LOGIN, s.client("a")));
             }
         });
-        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new());
         let run = find("delete_messages").unwrap();
-        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), prepared, &ctx);
         assert_eq!(r, Err(LOGGED_OUT.into()));
         assert!(store.calls("Email/set").is_empty());
         // a call that starts after the new sign-in uses it
@@ -1415,6 +1399,7 @@ mod tests {
     fn an_invalidated_context_sends_nothing_more() {
         let store = fake::store();
         let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let prepared = prepared_delete(&ctx);
         let held = std::sync::Mutex::new(ctx.clone());
         store.on_request(move |calls| {
             if calls[0][0] == "Email/get" {
@@ -1422,7 +1407,7 @@ mod tests {
             }
         });
         let run = find("delete_messages").unwrap();
-        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), prepared, &ctx);
         assert_eq!(r, Err(LOGGED_OUT.into()));
         assert!(store.calls("Email/set").is_empty());
         let before = store.requests().len();

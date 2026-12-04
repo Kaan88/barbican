@@ -1,6 +1,6 @@
 //! Assistant calendar and task tools over JSCalendar (5.9).
 use super::mail::{check_set, str_arg, Target};
-use super::{bool_, cap, json as pretty, obj, records, str_, Ctx, Outcome, Risk, RiskOf, Tool};
+use super::{bool_, cap, json as pretty, obj, records, str_, Ctx, Outcome, Risk, Tool};
 use crate::{calendar as cal, recurrence as recur};
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -39,11 +39,11 @@ fn require_tasks(ctx: &Ctx, task: bool) -> Result<(), String> {
 pub(super) fn tools() -> Vec<Tool> {
     let p = || str_("");
     let read = |name, description, parameters, run| Tool {
-        name, description, parameters, risk: RiskOf::Fixed(Risk::Read), describe: None,
+        name, description, parameters, risk: Risk::Read, describe: None,
         details: None, confirm_label: None, run: Some(run), timeout_ms: None,
     };
     let action = |name, description, parameters, risk, describe, run| Tool {
-        risk: RiskOf::Fixed(risk), describe: Some(describe), timeout_ms: Some(15_000),
+        risk, describe: Some(describe), timeout_ms: Some(15_000),
         ..read(name, description, parameters, run)
     };
     vec![

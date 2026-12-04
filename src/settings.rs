@@ -846,7 +846,6 @@ impl Settings {
     pub fn export(&self) -> Value {
         let desktop: Value = std::fs::read_to_string(crate::config_dir().join("settings.json")).ok()
             .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-        let desktop = crate::assistant::config::backup_value(desktop);
         let scope = crate::mail::folder_scope();
         let mut prefs = self.prefs.clone();
         for key in crate::folders::APPEARANCE_KEYS {
@@ -856,7 +855,7 @@ impl Settings {
                 prefs.remove(key);
             }
         }
-        json!({"app": "mdmail", "version": 1, "settings": prefs, "desktop": desktop})
+        crate::assistant::config::backup_value(json!({"app": "mdmail", "version": 1, "settings": prefs, "desktop": desktop}))
     }
 
     /// Accepts a mdmail export (`app: mdmail`), Bulwark's export with a `settings` object,

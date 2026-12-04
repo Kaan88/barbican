@@ -1,0 +1,45 @@
+mock = "mail-assistant-approval"
+theme = "dark"
+demo = "mockups"
+steps = [
+  "open 0", "sleep 3.0", "assistant open", "sleep 0.6",
+  "assistant send Move messages to projects.", "sleep 1.0",
+  "assistant state ?? \"undo_available\":true",
+  "sleep 0.8", "click 955 246", "sleep 0.4", "assistant state ?? \"undone\":true",
+  "assistant send Show the unconfirmed Trash move.", "sleep 0.8",
+  "assistant state ?? \"undo_available\":true", "assistant state ?? \"undone\":true", "hover 1100 650"
+]
+
+[[probe]]
+id = "assistant.panel"
+pkg = "M13"
+kind = "color"
+at = [1130, 540]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "assistant.composer"
+pkg = "M13"
+kind = "color"
+at = [1130, 743]
+token = "--field"
+tol = 3
+
+[[probe]]
+id = "assistant.undo-card"
+pkg = "M13"
+kind = "present"
+rect = [910, 199, 1270, 289]
+token = "--line"
+ctol = 4
+min = 160
+
+[[probe]]
+id = "assistant.uncertain-undo-card"
+pkg = "M13"
+kind = "present"
+rect = [910, 304, 1270, 406]
+token = "--line"
+ctol = 4
+min = 160

@@ -294,7 +294,7 @@ impl OpenAi {
         on_text: &mut dyn FnMut(&str),
         redactor: &super::redact::Redactor,
     ) -> Result<ChatOutcome, ProviderError> {
-        super::block_on(self.chat_async(system, history, tools, cancel, on_text))?
+        super::block_on(self.chat_async(system, history, tools, cancel, on_text, redactor))?
             .map_err(|e| http::display_error(e, redactor))
     }
 
@@ -305,6 +305,7 @@ impl OpenAi {
         tools: &[ToolDef],
         cancel: &Cancel,
         on_text: &mut dyn FnMut(&str),
+        redactor: &super::redact::Redactor,
     ) -> Result<ChatOutcome, ProviderError> {
         let url = format!("{}/chat/completions", self.base_url);
         http::check_url(&url)?;
@@ -318,7 +319,8 @@ impl OpenAi {
         loop {
             let use_tools = !tools.is_empty() && !no_tools(&self.no_tools_key());
             let body = request_body(&self.model, system, history, use_tools.then_some(tools));
-            let mut req = client.post(&url).header("content-type", "application/json").body(body.to_string());
+            let body = redactor.publish(body)?;
+            let mut req = client.post(&url).header("content-type", "application/json").body(body);
             if !key.is_empty() {
                 // bearer_auth marks the header as sensitive
                 req = req.bearer_auth(key);

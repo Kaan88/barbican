@@ -1,6 +1,6 @@
 //! Raw JMAP and window navigation tools (5.10–5.11).
-use super::mail::{self, str_arg, str_list_arg, BlobText, Login, Target};
-use super::{json as pretty, obj, records, str_, str_list, Ctx, Navigation, NavigationTarget, Outcome, Risk, RiskOf, Tool, MAX_RESULT};
+use super::mail::{self, str_arg, str_list_arg, Login, Target};
+use super::{json as pretty, obj, str_, str_list, Ctx, Navigation, NavigationTarget, Outcome, Risk, Tool, MAX_RESULT};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -9,11 +9,11 @@ pub(super) fn tools() -> Vec<Tool> {
     let p = || str_("");
     let account = || str_("JMAP account name, email or server key from jmap_accounts. The first login is used if omitted.");
     let read = |name, description, parameters, run| Tool {
-        name, description, parameters, risk: RiskOf::Fixed(Risk::Read), describe: None,
+        name, description, parameters, risk: Risk::Read, describe: None,
         details: None, confirm_label: None, run: Some(run), timeout_ms: None,
     };
     let ui = |name, description, parameters, run| Tool {
-        risk: RiskOf::Fixed(Risk::Ui),
+        risk: Risk::Ui,
         ..read(name, description, parameters, run)
     };
     vec![
@@ -24,25 +24,20 @@ pub(super) fn tools() -> Vec<Tool> {
         ui("open_address_book", "Open mdmail's Contacts view.", obj(json!({}), &[]), open_address_book),
         read("jmap_accounts", "List JMAP login keys, account ids, capabilities and limits. Use before jmap_request.",
             obj(json!({}), &[]), accounts),
+        read("jmap_request", "Read data through JMAP in one request, including ResultReferences. Use the named tools for changes.",
+            obj(json!({"account": account(), "calls": {"type": "array", "items": obj(json!({
+                "name": str_("A read-only JMAP method, for example Mailbox/get."),
+                "args": {"type": "object"}, "callId": p()
+            }), &["name"])}, "using": str_list("Extra capability URNs.")}), &["calls"]), request),
         Tool {
-            risk: RiskOf::PerCall(jmap_risk), describe: Some(describe_jmap),
-            details: Some(|a| Some(pretty(&a["_request"]))),
-            confirm_label: Some(|a| Some(if a["calls"].as_array().is_some_and(|calls| calls.iter().any(sends)) { "Send" } else { "Do it" }.into())),
-            timeout_ms: Some(90_000),
-            ..read("jmap_request", "Run JMAP method calls in one request, including ResultReferences. Changes follow the action setting. Sending or destroying always requires a click.",
-                obj(json!({"account": account(), "calls": {"type": "array", "items": obj(json!({
-                    "name": str_("JMAP method, for example Mailbox/get."),
-                    "args": {"type": "object"}, "callId": p()
-                }), &["name"])}, "using": str_list("Extra capability URNs.")}), &["calls"]), request)
+            risk: Risk::Confirm, describe: Some(describe_masked), details: Some(masked_details),
+            confirm_label: Some(|_| Some("Create address".into())),
+            ..read("create_masked_address", "Create an enabled masked address. The user always approves.",
+                obj(json!({"account": account(), "accountId": p(), "description": p(), "website": p()}), &[]),
+                create_masked)
         },
-        read("jmap_download", "Download a JMAP blob as text.",
+        read("jmap_download", "Preview a whole mail message by blob ID, with attachment placeholders. Use read_attachment to read attachment text.",
             obj(json!({"account": account(), "blobId": p(), "accountId": p(), "type": p()}), &["blobId"]), download),
-        Tool {
-            risk: RiskOf::Fixed(Risk::Confirm), describe: Some(describe_upload),
-            details: Some(|a| a["text"].as_str().map(str::to_owned)), timeout_ms: Some(90_000),
-            ..read("jmap_upload", "Upload text as a JMAP blob and get its blobId for a later request.",
-                obj(json!({"account": account(), "text": p(), "type": p(), "accountId": p()}), &["text"]), upload)
-        },
     ]
 }
 
@@ -140,102 +135,105 @@ fn select(a: &Value, ctx: &Ctx) -> Result<Target, String> {
     Ok(Target::for_account(login.clone(), account))
 }
 
-fn pinned(a: &Value, ctx: &Ctx) -> Result<Target, String> {
-    let p = &a["_target"];
-    let login = ctx.mail.logins().into_iter().find(|l| l.id == str_arg(p, "login")).ok_or(super::LOGGED_OUT)?;
-    let t = Target::for_account(login, str_arg(p, "account"));
-    if p["generation"].as_u64() != Some(t.generation()) { return Err(super::LOGGED_OUT.into()); }
-    Ok(t)
+pub(super) fn allowed_methods(a: &Value) -> Result<(), String> {
+    for call in a["calls"].as_array().into_iter().flatten() {
+        check_method(str_arg(call, "name"))?;
+        if write_arguments(&call["args"]) { return Err(READ_ONLY.into()); }
+        if str_arg(call, "name").eq_ignore_ascii_case("Email/get") && body_arguments(&call["args"]) {
+            return Err(BLOB_BODY.into());
+        }
+        if sensitive_reference(&call["args"]) {
+            return Err("Raw JMAP result references cannot select credential or security fields.".into());
+        }
+    }
+    Ok(())
 }
 
-fn truthy(v: &Value) -> bool {
-    if let Some(values) = v.as_array() { return !values.is_empty(); }
-    if let Some(value) = v.as_str() { return !value.is_empty(); }
-    if let Some(value) = v.as_f64() { return value != 0.0; }
-    *v != false && !v.is_null()
+const BLOB_BODY: &str = "Raw JMAP cannot read blob bodies. Use jmap_download or the named mail reading tools.";
+
+fn body_arguments(args: &Value) -> bool {
+    args.as_object().is_some_and(|fields| fields.iter().any(|(key, value)| {
+        match normalized_field(key).as_str() {
+            "fetchtextbodyvalues" | "fetchhtmlbodyvalues" | "fetchallbodyvalues" => value != &Value::Bool(false),
+            "properties" => key.starts_with('#') || value.as_array().is_some_and(|names| {
+                names.iter().any(|name| name.as_str().is_some_and(|name| normalized_field(name) == "bodyvalues"))
+            }),
+            _ => false,
+        }
+    }))
 }
 
-fn any_key(value: &Value, want: &impl Fn(&str, &Value, bool) -> bool) -> bool {
+const READ_ONLY: &str = "Raw JMAP is read-only. Use the named assistant tools to make changes.";
+
+fn normalized_field(field: &str) -> String {
+    field.chars().filter(char::is_ascii_alphanumeric).map(|ch| ch.to_ascii_lowercase()).collect()
+}
+
+fn write_arguments(value: &Value) -> bool {
     match value {
-        Value::Object(fields) => fields.iter().any(|(raw, v)| {
-            let key = raw.strip_prefix('#').unwrap_or(raw);
-            let reference = key != raw;
-            key.split('/').any(|part| {
-                want(&part.trim_start_matches('#').to_ascii_lowercase(), v, reference || part.starts_with('#'))
-            }) || any_key(v, want)
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            key.split('/').any(|part| matches!(normalized_field(part).as_str(),
+                "create" | "update" | "destroy" | "delete" | "purge" | "copy" | "import" | "upload"
+                | "send" | "ifinstate" | "patch" | "replace" | "remove" | "activate" | "deactivate"
+                | "sendschedulingmessages" | "ondestroyremoveemails" | "onsuccessdestroyoriginal"
+                | "onsuccessdestroyemail" | "onsuccessupdateemail" | "onsuccessactivatescript" | "onsuccessdeactivatescript"
+            ) || normalized_field(part).starts_with("onsuccess")) || write_arguments(value)
         }),
-        Value::Array(values) => values.iter().any(|v| any_key(v, want)),
+        Value::Array(values) => values.iter().any(write_arguments),
         _ => false,
     }
 }
 
-fn sends(call: &Value) -> bool {
-    str_arg(call, "name").eq_ignore_ascii_case("EmailSubmission/set") || any_key(&call["args"], &|key, v, reference| {
-        key == "sendschedulingmessages" && (reference || truthy(v))
-    })
-}
-
-fn read_method(method: &str) -> bool {
-    ["get", "query", "changes", "queryChanges", "parse", "lookup", "validate", "getAvailability", "echo"]
-        .iter().any(|name| method.eq_ignore_ascii_case(name))
-}
-
-fn routing(call: &Value) -> Option<&'static str> {
-    let (kind, method) = str_arg(call, "name").split_once('/')?;
-    if read_method(method) { return None; }
+fn check_method(name: &str) -> Result<(), String> {
+    let Some((kind, verb)) = name.split_once('/') else { return Err(READ_ONLY.into()); };
+    if kind.is_empty() || verb.contains('/') || name.chars().any(char::is_whitespace) { return Err(READ_ONLY.into()); }
     let kind = kind.to_ascii_lowercase();
-    let method = method.to_ascii_lowercase();
-    match kind.as_str() {
-        kind if kind.ends_with("identity") => Some("Changes where your mail goes or where recipients reply."),
-        "email" if matches!(method.as_str(), "set" | "copy") && any_key(&call["args"], &|key, value, reference| {
-            key == "create" && (reference || value.as_object().is_some_and(|items| !items.is_empty()))
-        }) => Some("Adds messages to a mailbox."),
-        "email" if method == "set" && update_has(call, &["mailboxids"]) => Some("Changes which folders show your mail."),
-        "mailbox" if method == "set" && update_has(call, &["parentid", "role"]) => Some("Changes a folder's position or its role in handling mail."),
-        "sievescript" => Some("Changes mail filtering and can change where your mail goes."),
-        "vacationresponse" => Some("Changes automatic replies sent from this account."),
-        "pushsubscription" => Some("Changes where this account sends push notifications."),
-        _ => {
-            let routing_term = |key: &str| {
-                ["share", "sharing", "forward", "redirect", "acl", "permission", "delegat", "subscription", "accesscontrol"]
-                    .iter().any(|term| key.contains(term))
-            };
-            if routing_term(&kind) || routing_term(&method)
-                || any_key(&call["args"], &|key, _, _| routing_term(key)) {
-                Some("Changes where your mail goes or who can access it.")
-            } else {
-                None
-            }
-        }
+    let verb = verb.to_ascii_lowercase();
+    let object = kind.rsplit([':', '.']).next().unwrap_or(&kind);
+    if object == "blob" || matches!((object, verb.as_str()), ("email", "parse") | ("sievescript", "get")) {
+        return Err(BLOB_BODY.into());
     }
+    let security_term = |part: &str| {
+        ["password", "apikey", "publickey", "privatekey", "credential", "security", "totp", "otp", "encryption", "authentication"]
+            .iter().any(|term| part.contains(term))
+    };
+    // Stalwart can add account-security extensions. Only known non-security extension
+    // objects belong in this tool.
+    let known_extension = matches!(kind.as_str(), "x:maskedemail" | "x:archiveditem" | "x:task"
+        | "x:metric" | "x:clusternode" | "x:coordinator" | "x:queuedmessage");
+    if security_term(&kind) || security_term(&verb) || (kind.starts_with("x:") && !known_extension) {
+        return Err("Account security and credential methods are unavailable to the assistant. Use the named assistant tools for supported changes.".into());
+    }
+    let read = matches!(verb.as_str(), "get" | "query" | "querychanges" | "changes" | "parse")
+        || matches!((kind.as_str(), verb.as_str()), ("core", "echo") | ("principal", "getavailability"));
+    if kind == "emailsubmission" || !read { return Err(READ_ONLY.into()); }
+    if kind == "pushsubscription" {
+        return Err("Push subscription details are unavailable through raw JMAP.".into());
+    }
+    Ok(())
 }
 
-fn update_has(call: &Value, keys: &[&str]) -> bool {
-    any_key(&call["args"]["update"], &|key, _, _| keys.contains(&key))
+fn secret_field(field: &str) -> bool {
+    let decoded = field.replace("~1", "/").replace("~0", "~");
+    sensitive_name(&decoded) || decoded.split(['/', '.']).any(sensitive_name)
 }
 
-pub(super) fn jmap_risk(a: &Value) -> Risk {
-    let mut risk = Risk::Read;
-    for call in a["calls"].as_array().into_iter().flatten() {
-        let name = str_arg(call, "name");
-        let method = name.rsplit_once('/').map_or("", |(_, method)| method);
-        if sends(call) || routing(call).is_some() || name.eq_ignore_ascii_case("Email/import")
-            || ["destroy", "delete", "purge"].iter().any(|verb| method.eq_ignore_ascii_case(verb))
-            || any_key(&call["args"], &|key, value, reference| {
-                matches!(key, "destroy" | "ondestroyremoveemails" | "onsuccessdestroyoriginal" | "onsuccessdestroyemail")
-                    && (reference || truthy(value))
-            }) {
-            return Risk::Confirm;
-        }
-        if !read_method(method) {
-            // A whole referenced write might contain sharing or forwarding fields.
-            if any_key(&call["args"], &|key, _, reference| reference && matches!(key, "create" | "update")) {
-                return Risk::Confirm;
-            }
-            risk = Risk::Change;
-        }
+fn sensitive_name(name: &str) -> bool {
+    let normalized = normalized_field(name);
+    ["privatekey", "secret", "password", "passwd", "token", "apikey", "credential", "pem", "verificationcode",
+        "passphrase", "otp", "authorization", "recoverycode", "backupcode", "bearer"]
+        .iter().any(|stem| normalized.contains(stem))
+        || ["key", "keys", "keymaterial"].iter().any(|suffix| normalized.ends_with(suffix))
+}
+
+fn sensitive_reference(args: &Value) -> bool {
+    match args {
+        Value::Object(fields) => fields.iter().any(|(field, value)| {
+            (field.starts_with('#') && value["path"].as_str().is_some_and(secret_field)) || sensitive_reference(value)
+        }),
+        Value::Array(values) => values.iter().any(sensitive_reference),
+        _ => false,
     }
-    risk
 }
 
 fn normalized_calls(a: &Value, maximum: usize) -> Result<Value, String> {
@@ -248,6 +246,7 @@ fn normalized_calls(a: &Value, maximum: usize) -> Result<Value, String> {
             || name.chars().any(char::is_whitespace) {
             return Err("Give each JMAP call a valid method name.".into());
         }
+        check_method(name)?;
         let args = match c.get("args") {
             None => json!({}),
             Some(a) if a.is_object() => a.clone(),
@@ -261,33 +260,6 @@ fn normalized_calls(a: &Value, maximum: usize) -> Result<Value, String> {
         Ok(json!([name, args, id]))
     }).collect::<Result<Vec<_>, String>>()?;
     Ok(json!(calls))
-}
-
-fn describe_jmap(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
-    let t = select(a, ctx)?;
-    a["_request"] = request_body(a, &t)?;
-    let count = |v: &Value| v.as_array().map(Vec::len).or_else(|| v.as_object().map(|o| o.len())).unwrap_or(0);
-    let calls = a["calls"].as_array().ok_or("Give JMAP calls.")?;
-    let names: Vec<_> = calls.iter().map(|call| {
-        let name = str_arg(call, "name");
-        let args = &call["args"];
-        if name.split_once('/').is_some_and(|(_, method)| method.eq_ignore_ascii_case("set")) {
-            format!("{name} (create {}, update {}, destroy {})", count(&args["create"]), count(&args["update"]),
-                count(&args["destroy"]) + usize::from(truthy(&args["#destroy"])))
-        } else { name.to_owned() }
-    }).collect();
-    let mut warnings = vec![];
-    if calls.iter().any(|call| {
-        let method = str_arg(call, "name").split_once('/').map_or("", |(_, method)| method);
-        !read_method(method) && any_key(&call["args"], &|key, _, reference| reference && matches!(key, "create" | "update"))
-    }) { warnings.push("Referenced changes may change where your mail goes or who can access it."); }
-    if calls.iter().any(sends) { warnings.push("This SENDS mail."); }
-    for warning in calls.iter().filter_map(routing) {
-        if !warnings.contains(&warning) { warnings.push(warning); }
-    }
-    let description = format!("JMAP on {}: {}. {}", login_label(&t), names.join(", "), warnings.join(" "));
-    a["_target"] = records::pin(&t);
-    Ok(description)
 }
 
 fn request_body(a: &Value, t: &Target) -> Result<Value, String> {
@@ -310,54 +282,158 @@ fn calendar_method(method: &str) -> bool {
 }
 
 fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
-    let write = jmap_risk(a).is_action();
-    let t = if write { pinned(a, ctx)? } else { select(a, ctx)? };
-    let payload = if write { a["_request"].clone() } else { request_body(a, &t)? };
+    allowed_methods(a)?;
+    let calendar = a["calls"].as_array().into_iter().flatten().any(|call| calendar_method(str_arg(call, "name")));
+    if calendar && !ctx.tasks_enabled() { return Err(CALENDAR_TOOLS_ONLY.into()); }
+    let t = select(a, ctx)?;
+    let payload = request_body(a, &t)?;
     let using: Vec<String> = serde_json::from_value(payload["using"].clone()).map_err(|e| e.to_string())?;
-    let calls = payload["methodCalls"].as_array().ok_or("Give JMAP calls.")?;
-    let calendar = calls.iter().any(|call| call[0].as_str().is_some_and(calendar_method));
-    let r = t.guarded(ctx, |before| {
-        // The account queue may have waited for approval or an earlier request.
+    let r = t.send(ctx, false, || {
         if calendar && !ctx.tasks_enabled() { return Err(CALENDAR_TOOLS_ONLY.into()); }
-        before(write)?;
-        let result = t.client.assistant_request(&using, &payload["methodCalls"])?;
-        if !write { ctx.checkpoint()?; }
-        Ok(result)
+        t.client.assistant_request(&using, &payload["methodCalls"])
     })?;
-    Ok(Outcome::ok(pretty(&json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]}))))
+    let mut result = json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]});
+    let redactor = ctx.settings.provider_redactor();
+    redactor.scrub(&mut result, &secret_field, true);
+    Ok(Outcome::ok(pretty(&result)))
+}
+
+fn describe_masked(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let t = select(a, ctx)?;
+    let (account, cap) = crate::masked::context(&t.client).ok_or("This account does not offer masked addresses.")?;
+    a["_maskedTarget"] = super::records::pin(&t);
+    a["_preparedMasked"] = crate::masked::create_args(&account, crate::masked::enabled_prop(cap),
+        str_arg(a, "description"), str_arg(a, "website"))["create"]["new"].clone();
+    Ok(format!("Create an enabled masked address on {}", login_label(&t)))
+}
+
+fn masked_details(a: &Value) -> Option<String> {
+    let fields = &a["_preparedMasked"];
+    let show = |field: &str| fields[field].as_str().map(super::super::context::one_line).unwrap_or_else(|| "(none)".into());
+    Some(format!("Website: {}\nDescription: {}", show("forDomain"), show("description")))
+}
+
+fn create_masked(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let target = &a["_maskedTarget"];
+    let t = mail::target_of(ctx.mail.as_ref(), str_arg(target, "login"), str_arg(target, "account"))?;
+    if target["generation"].as_u64() != Some(t.generation()) { return Err(super::LOGGED_OUT.into()); }
+    let fields = &a["_preparedMasked"];
+    let id = t.send(ctx, true, || crate::masked::create(&t.client, str_arg(fields, "description"), str_arg(fields, "forDomain"))
+        .map_err(|error| format!("Could not create a masked address ({}).", error.kind)))?;
+    Ok(Outcome::ok(format!("Created masked address {id}.")))
 }
 
 fn mime<'a>(a: &'a Value, fallback: &'a str) -> &'a str {
     a["type"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(fallback)
 }
 
-fn describe_upload(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
-    let text = a["text"].as_str().ok_or("Give text to upload.")?;
-    let t = select(a, ctx)?;
-    let description = format!("Upload {} characters ({}) to {}. A mail script can change where your mail goes.", text.chars().count(), mime(a, "text/plain"), login_label(&t));
-    a["_target"] = records::pin(&t);
-    Ok(description)
+pub(super) const BLOB_INSPECT_LIMIT: usize = 16 * 1024 * 1024;
+
+// Keep enough of the complete attachment to inspect JSON and match keys across the output boundary.
+struct InspectableBlob<'a> {
+    ctx: &'a Ctx,
+    bytes: Vec<u8>,
 }
 
-fn upload(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
-    let t = pinned(a, ctx)?;
-    let typ = mime(a, "text/plain");
-    let data = a["text"].as_str().ok_or("The reviewed upload is missing.")?.as_bytes().to_vec();
-    let (blob, size) = t.send(ctx, true, || t.client.upload_to(&t.account, data, typ))?;
-    Ok(Outcome::ok(pretty(&json!({"accountId": t.account, "blobId": blob, "type": typ, "size": size}))))
+impl std::io::Write for InspectableBlob<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.ctx.checkpoint().map_err(std::io::Error::other)?;
+        if bytes.len() > BLOB_INSPECT_LIMIT - self.bytes.len() {
+            return Err(std::io::Error::other("The attachment is too large to inspect safely."));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BlobRead { Message, Attachment }
+
+fn message_preview(bytes: &[u8]) -> Result<String, String> {
+    use mail_parser::{HeaderForm, MessageParser, MessagePart};
+    use std::fmt::Write;
+
+    fn append_part(out: &mut String, part: MessagePart<'_>) {
+        let headers = part.headers();
+        if part.has_problems() || headers.all("Content-Type").count() > 1
+            || (headers.get("Content-Type").is_some() && part.content_type().is_none()) {
+            out.push_str("[MIME part could not be inspected]\r\n");
+            return;
+        }
+        let declared_type = part.content_type();
+        let mime = declared_type.and_then(|typ| Some(format!("{}/{}", typ.ctype(), typ.subtype()?)));
+        let mime = mime.as_deref().unwrap_or(if part.is_text() { "text/plain" } else { "application/octet-stream" });
+        let attachment = part.is_attachment() || part.attachment_name().is_some() || part.is_message();
+        if !attachment && part.is_multipart() {
+            for child in part.children() { append_part(out, child); }
+        } else if !attachment && (mime.eq_ignore_ascii_case("text/plain") || mime.eq_ignore_ascii_case("text/html"))
+            && (part.in_text_body() || part.in_html_body()) {
+            if let Some(text) = part.text() {
+                out.push_str(&text);
+                if !text.ends_with('\n') { out.push_str("\r\n"); }
+            }
+        } else {
+            let name = part.attachment_name().unwrap_or("(unnamed)");
+            let line = super::super::context::one_line;
+            let _ = write!(out, "[Attachment: {} · {} · {} bytes]\r\n", line(name), line(mime), part.decoded_len());
+        }
+    }
+
+    let message = MessageParser::new().parse(bytes).ok_or("This blob is not a mail message. Use read_attachment for attachment text.")?;
+    let root = message.root_part();
+    let headers = root.headers();
+    if !["From", "To", "Subject", "Date", "Message-ID", "MIME-Version"].iter().any(|field| headers.get(*field).is_some()) {
+        return Err("This blob is not a mail message. Use read_attachment for attachment text.".into());
+    }
+    let mut out = String::new();
+    for header in headers {
+        let name = header.raw_name();
+        if secret_field(name) { continue; }
+        let value = header.parse_as(HeaderForm::Text);
+        if let Some(value) = value.value().as_text() {
+            let _ = write!(out, "{name}: {}\r\n", super::super::context::one_line(value));
+        }
+    }
+    out.push_str("\r\n");
+    append_part(&mut out, root);
+    Ok(out)
+}
+
+pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &str, read: BlobRead) -> Result<(u64, String, String), String> {
+    let mut body = InspectableBlob { ctx, bytes: Vec::new() };
+    let (size, content_type) = t.send(ctx, false, || t.client.download_to_with_type(&t.account, blob, name, typ, &mut body))?;
+    let redactor = ctx.settings.provider_redactor();
+    let mime = |typ: &str| typ.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let types = [mime(typ), mime(&content_type)];
+    let inspected = if matches!(read, BlobRead::Message) || name.to_ascii_lowercase().ends_with(".eml")
+        || types.iter().any(|typ| matches!(typ.as_str(), "message/rfc822" | "message/global")) {
+        redactor.outgoing_text(&message_preview(&body.bytes)?)
+    } else {
+        let source = String::from_utf8_lossy(&body.bytes);
+        let part_type = &types[0];
+        if part_type.ends_with("/json") || part_type.ends_with("+json") || name.to_ascii_lowercase().ends_with(".json") {
+            let json_text = source.strip_prefix('\u{feff}').unwrap_or(&source);
+            let mut value: Value = serde_json::from_str(json_text).map_err(|_| "The JSON attachment could not be inspected.")?;
+            redactor.scrub(&mut value, &secret_field, true);
+            value.to_string()
+        } else {
+            redactor.outgoing(&source)
+        }
+    };
+    Ok((size, redactor.outgoing(&content_type), inspected))
 }
 
 fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = select(a, ctx)?;
     let blob = a["blobId"].as_str().filter(|i| !i.is_empty()).ok_or("Give the blob id.")?;
-    let typ = mime(a, "application/octet-stream");
-    let mut body = BlobText::new(ctx);
-    let (size, content_type) = t.send(ctx, false, || t.client.download_to_with_type(&t.account, blob, "", typ, &mut body))?;
-    let (prefix, chars) = body.into_parts();
+    let (size, content_type, inspected) = inspect_blob(&t, ctx, blob, "", mime(a, "message/rfc822"), BlobRead::Message)?;
+    let chars = inspected.chars().count();
     let mut budget = MAX_RESULT.saturating_sub(pretty(&json!({
         "size": size, "text": "", "contentType": content_type, "truncated": false
     })).chars().count());
-    let text: String = prefix.chars().take_while(|c| {
+    let text: String = inspected.chars().take_while(|c| {
         // JSON escaping can grow one character to as many as six.
         let n = match c { '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2, '\0'..='\u{1f}' => 6, _ => 1 };
         if let Some(remainder) = budget.checked_sub(n) { budget = remainder; true } else { false }
@@ -385,16 +461,7 @@ mod tests {
             {"name":"CalendarEvent/query","args":{"accountId":"a"},"callId":"q"},
             {"name":"CalendarEvent/get","args":{"accountId":"a","#ids":reference}}
         ]});
-        let mut mixed = json!({"calls":[
-            {"name":"CalendarEvent/set","args":{"accountId":"a","update":{"event":{"title":"Changed event"}}}},
-            {"name":"CalendarEvent/get","args":{"accountId":"a","ids":["event"]}},
-            {"name":"Core/echo","args":{"value":"mixed batch"}}
-        ]});
-        ctx.tasks_override = Some(true);
-        describe_jmap(&mut mixed, &ctx).unwrap();
         ctx.tasks_override = Some(false);
-
-        assert_eq!(request(&mixed, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY);
         assert_eq!(request(&read, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY);
         for name in ["Calendar/get", "CalendarEvent/parse", "CalendarEventNotification/get", "ParticipantIdentity/get",
             "cAlEnDaR/gEt", "Task/get", "vendor.CalendarTask/get", "CalendarShare/get", "Principal/GETAvailability"] {
@@ -412,9 +479,6 @@ mod tests {
         ctx.tasks_override = Some(true);
         let returned = request(&read, &ctx).unwrap();
         assert!(returned.content.contains("Visible event"));
-        let returned = request(&mixed, &ctx).unwrap();
-        assert!(returned.content.contains("mixed batch"));
-        assert_eq!(store.calls("CalendarEvent/set").len(), 1);
         assert!(store.calls("CalendarEvent/get").iter().any(|args| args["#ids"] == reference));
     }
 }

@@ -2568,6 +2568,74 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Calendar can open a read-only shared event preview while the full calendar is loading. It refreshes the Tasks preference when opening Calendar and clears the recurrence notice when a revoked preview leaves no events.
 - The merged suite passed 2,256 unit tests and 2 integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across 12 light and dark background captures. Composites are under `review/img/v33-calendar/contacts-merge/`.
 
+## v34-aisafety — assistant safety review
+
+- Raw JMAP refuses account-security methods, asks for masked-address delivery changes and unrecognized writes, and scrubs secrets from returned fields. Query deletions resolve their IDs before approval, compare them again at execution, and send the approved IDs explicitly. Folder deletion shows up to eight names, checks descendants again, and uses mailbox state on writes.
+- Folder moves and copies to another account require approval. Automatic mail moves, copies, archive, and junk actions report the affected count and destination in the panel. Undo checks the fields the action changed and restores them through the original login. Saving a draft stays automatic.
+- Each turn reloads settings. Message subjects stay inside the email context, and changing messages during split-view restoration denies pending approvals. Card actions require fresh input and two verified frames. The send review shows Reply-To and has a disclosure for the prepared HTML links.
+- Provider requests redact configured keys. Settings rejects keys in non-secret fields and asks the user to re-enter any key whose saved origin is missing.
+- Windows verification passed 2,301 unit tests and two integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across eight light and dark captures, with the demo windows in the background. Composites are under `../review/img/v34-aisafety/`.
+- Toolkit request for markdown-shared-rs. Expose a successful-present callback with the frame’s damage so card controls can arm after a verified drawing.
+
+### Read-only raw JMAP and approval recheck
+
+- The owner made raw JMAP read-only. Writes, submission methods, write arguments and blob uploads are unavailable. Read requests retain result references, account-security exclusions and normalized secret-field scrubbing. Creating a masked address requires confirmation through the named tool, Settings and the composer.
+- Folder review lists the pinned message IDs. The tool removes only reviewed messages or their reviewed folder memberships, and the server must accept an empty-folder deletion. The card explains what happens if new mail arrives. Cross-account copy lists each pinned source ID and subject with the destination login, account and folder.
+- Each acknowledged mail batch posts its count, destination and Undo to the retained transcript, including replies that arrive after Stop or timeout. Split-view restoration compares the reader before and after the change, independently of the highlighted passage.
+- Memory notes are redacted before serialization. Settings exports scan both settings objects, and the final settings write rejects embedded configured keys. Provider requests keep their field names and refuse a configured key that collides with a protocol token. Composer headers are framed as untrusted email data.
+- Merged origin/main at `1f16055`. Windows verification passed 2,313 unit tests and two integration tests, with 43 ignored. The release built with zero warnings. All 46 mockshot probes passed across 14 background light and dark captures. Composites and capture logs are under `../review/img/v34-aisafety/recheck/`.
+
+### Live approvals and credential replay recheck
+
+- Live approval cards require hardware input and two screen-verified frames. The merged pin5 toolkit reports successful presentation before either frame can count. Only background demo sessions can use synthetic input or skip the screen sample.
+- Conversation history redacts configured keys when it stores user turns, model turns and tool results. Switching providers after deleting a credential replays the redacted history. Data member names are scrubbed, while fixed protocol fields stay intact.
+- Raw JMAP stays read-only. It refuses push subscriptions and result references to sensitive fields. Raw downloads scrub complete JSON before clipping the result, including private keys and verification codes. The assistant inspects attachments up to 16 MiB.
+- Folder deletion reviews every folder path and pins the IDs and names of each ancestor. A changed path or parent requires a fresh review. Masked-address approvals label the website and description from the prepared fields.
+- Merged origin/main at `3b9f75a`. Windows passed 2,358 unit tests and two integration tests, with 46 ignored. The release built with zero warnings. All 50 probes passed across 14 light and dark captures, with no foreground activation. Composites and the report are under `../review/img/v34-aisafety/round3/`.
+
+### Blob reads, guarded deletion and approval repaint
+
+- Raw JMAP refuses blob objects, Email/parse and Email/get requests for message body values. The named attachment reader and jmap_download share the 16 MiB inspector. Structured text is scrubbed before truncation, and sensitive field stems are blocked in result references.
+- Permanent deletion pins each message's mailbox memberships before review. Folder deletion also checks the reviewed paths before each batch and uses the same state-guarded delete. Restored messages and messages outside the approved memberships are preserved.
+- A failed or off-screen present clears all armed Assistant controls, even if the damage did not touch a button. Repainted controls are sampled, and rearming takes two verified presents. The activity log receives a redacted display copy of tool results.
+- Fetched origin/main at `3b9f75a`, already in the lane. Windows passed 2,366 unit tests and two integration tests, with 46 ignored. The release built with zero warnings. All 50 probes passed across 14 light and dark background captures with no foreground activation. Composites and the report are under `../review/img/v34-aisafety/round4/`.
+
+
+### Shared redaction, MIME previews and reversible folder deletion
+
+- Provider request payloads and Assistant transcript text use the same redaction boundary. Transcript rows also scrub activity details, selected passages, approval details and reply labels before display.
+- Raw message reads and raw JMAP downloads return MIME previews with decoded headers, plain text and HTML. Attachment payloads stay out of the preview. The named attachment reader inspects JSON using the declared part type or filename and reads INI as text.
+- Each card control needs two verified samples of its own rectangle. A failed or off-screen present clears armed controls.
+- Folder deletion moves reviewed messages to Trash and offers one Undo. The folder is removed only when it is empty and its path still matches the review. Undo restores surviving original folders or falls back to Inbox.
+- Fetched origin/main at `3b9f75a`, already included in the lane. Windows passed 2,369 unit tests and both integration tests, with 46 ignored. The release built with zero warnings.
+- The first light drawer capture briefly activated on the interactive desktop. The complete rerun launched and verified mdmail on an unswitched private Windows desktop. All 52 probes passed across 14 light and dark captures with no foreground activation. Both reports are under `../review/img/v34-aisafety/round5/`, with the verified composites in `verified/`.
+
+
+### Outgoing key refusals and Trash recovery
+
+- The assistant checks the exact prepared send or draft, including the envelope and text attachments. A configured key produces a composer-only refusal card with no approval button. The check runs again before submitting the prepared message.
+- Folder deletion records the expected and original memberships before each Trash batch. After a lost reply, a fresh read confirms which messages moved. Reconnection can finish that check and the transcript offers one Undo for the confirmed moves.
+- Composer writing help redacts the accumulated preview and final answer, including keys that span stream chunks.
+- Every approval control must fit inside the client area and one monitor. Provider publication refuses JSON numbers that match a configured key, including on replay after switching providers.
+- Fetched origin/main at `3b9f75a`, already included in the lane. The final Windows run passed 2,374 unit tests and two integration tests, with 46 ignored. The release built with zero warnings.
+- All 62 probes passed across 18 light and dark captures. The launcher placed every mdmail window on an unswitched private Windows desktop before startup, and no probe window took focus. The report and composites are under `../review/img/v34-aisafety/round6/verified/`.
+
+
+### Attachment checks, uncertain Trash Undo and stable tests
+
+- The Assistant checks literal key bytes in every outgoing attachment and inspects base64 and quoted-printable bodies. Missing, unreadable and over-cap blobs get the composer-only refusal for both Send and Save Draft.
+- A lost Trash reply leaves one immediately available Undo with the reviewed membership snapshots. The transcript says “Some of these may not have moved.” Undo checks the current memberships and skips messages still in their original folders.
+- Notice tests use a fixed clock and fresh stores. The test process also gets its own data root regardless of PID reuse. The fake writing provider releases each chunk after the test observes the previous preview.
+- Fetched origin/main at `3b9f75a`, already included in the lane. The full Windows suite passed 2,375 unit tests and two integration tests, with 46 ignored. The notice and composer suites passed 20 runs each, for 560 test executions. The release built with zero warnings.
+- All 56 probes passed across 16 light and dark captures. Every probe window started on an unswitched private desktop, and none took focus. The report and composites are under `../review/img/v34-aisafety/round7/verified/`.
+
+### Retryable Undo and charset-aware attachment inspection
+
+- The transcript retires only Undo entries confirmed by the server. An offline or partial attempt leaves Undo available. A Trash write that may still be in flight keeps its original warning and retry control until the user dismisses the card or closes the panel.
+- Send and Save Draft inspect charset-decoded text, including UTF-16 without a byte order mark. Inspection failures and detected keys show distinct composer-only refusals.
+- Fetched origin/main at `3b9f75a`. Merging reported the lane was already up to date. The full Windows suite passed 2,378 unit tests and two integration tests, with 46 ignored. The release built with zero warnings.
+- All 52 probes passed across 14 light and dark captures. Every probe window launched on an unswitched private desktop, and none took focus. The report and composites are under `../review/img/v34-aisafety/round8/verified/`.
+
 ## v34-datasafe
 
 - Calendar journals a successor UID and the intended split under the login’s profile before creating the successor. Recovery checks the UID at sign-in and on a calendar reload. The original is truncated only after the successor is confirmed and under the calendar state precondition. A concurrent edit to the original’s schedule leaves the split pending for review.

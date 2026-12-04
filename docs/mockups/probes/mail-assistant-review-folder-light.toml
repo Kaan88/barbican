@@ -1,0 +1,44 @@
+mock = "mail-assistant-approval"
+theme = "light"
+demo = "mockups"
+steps = [
+  "open 0", "sleep 3.0", "assistant open", "sleep 0.6",
+  "assistant send Delete the reviewed folder.", "sleep 1.6",
+  "assistant state ?? \"approval\":true",
+  "hover 1100 650"
+]
+
+[[probe]]
+id = "assistant.review-card"
+pkg = "M13"
+kind = "present"
+rect = [910, 199, 1270, 550]
+token = "--danger"
+ctol = 3
+min = 240
+
+[[probe]]
+id = "assistant.review-details"
+pkg = "M13"
+kind = "present"
+rect = [925, 220, 1250, 480]
+token = "--field"
+ctol = 3
+min = 2500
+
+[[probe]]
+id = "assistant.trash-undo-details"
+pkg = "M13"
+kind = "present"
+rect = [930, 408, 1245, 443]
+token = "--field"
+ctol = 3
+min = 5000
+
+[[probe]]
+id = "assistant.composer"
+pkg = "M13"
+kind = "color"
+at = [1130, 743]
+token = "--field"
+tol = 3
