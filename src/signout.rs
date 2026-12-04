@@ -192,7 +192,10 @@ pub fn wipe_login(id: &crate::oauth::LoginId) -> bool {
     done &= forget_owner(&roots.config.join(crate::reminders::STATE_FILE), &id.key).is_ok();
     done &= crate::assistant::memory::Store::profile().forget_account(&id.key).is_ok();
     crate::settings::with_live(|settings| {
-        let mut changed = crate::tags::store(&mut settings.prefs, &id.key, serde_json::Value::Null);
+        let mut changed = false;
+        for key in crate::settings::LOGIN_LIST_KEYS {
+            changed |= crate::settings::store_login_list(&mut settings.prefs, key, &id.key, serde_json::Value::Null);
+        }
         if let Some(colors) = settings.prefs.get_mut("sharedCalendarColors").and_then(serde_json::Value::as_object_mut) {
             let prefix = format!("{}|", id.key);
             let before = colors.len();

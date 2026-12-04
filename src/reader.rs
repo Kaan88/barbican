@@ -465,6 +465,7 @@ pub struct InviteRead {
     id: String,
     mine: Vec<String>,
     from: Option<String>,
+    other_sender_is_me: bool,
     auth: Vec<crate::auth::AuthResult>,
     has_auth: bool,
     res: Result<(Value, Method, String, Option<invite::CancelPlan>, Option<invite::Proposal>), String>,
@@ -479,6 +480,9 @@ pub fn load_invite(j: InviteJob) -> InviteRead {
     } else { j.active };
     mine.push(c2.username.clone());
     let from = j.from;
+    let other_sender_is_me = from.as_deref().is_some_and(|from| {
+        crate::other_addresses::for_login(c2.login_key()).iter().any(|a| a.eq_ignore_ascii_case(from.trim()))
+    });
     let res = invite::parse(c2, &j.blob).and_then(|(ev, m)| {
         // the stored copy carries the answer already given
         let stored = ev["uid"].as_str().and_then(|uid| invite::stored(c2, uid).ok().flatten());
@@ -494,20 +498,20 @@ pub fn load_invite(j: InviteJob) -> InviteRead {
         }
         Ok((ev, m, status, cancel, proposal))
     });
-    InviteRead { id: j.id, mine, from, auth: j.auth, has_auth: j.has_auth, res }
+    InviteRead { id: j.id, mine, from, other_sender_is_me, auth: j.auth, has_auth: j.has_auth, res }
 }
 
 /// An invitation was read: its banner shows it (UI thread). False when the message is no longer open.
 pub fn invite_loaded(r: InviteRead) -> bool {
     if !is_open(&r.id) { return false; }
-    let InviteRead { mine, from, auth, has_auth, res, .. } = r;
+    let InviteRead { mine, from, other_sender_is_me, auth, has_auth, res, .. } = r;
     ST.with(|s| if let Some(inv) = s.borrow_mut().invite.as_mut() {
         inv.loading = false;
         match res {
             Ok((ev, m, status, cancel, proposal)) => {
                 inv.organizer_me = invite::i_organize(&ev, &mine);
                 // a message the user sent is not assessed (Bulwark: !userIsSender)
-                let from_me = from.as_deref().is_some_and(|f| mine.iter().any(|x| x.eq_ignore_ascii_case(f)));
+                let from_me = other_sender_is_me || from.as_deref().is_some_and(|f| mine.iter().any(|x| x.eq_ignore_ascii_case(f)));
                 inv.trust = if from_me { None } else { invite::trust(&ev, &m, from.as_deref(), &auth, has_auth, &mine) };
                 inv.sender = from.clone(); inv.from_me = from_me; inv.cancel = cancel; inv.proposal = proposal;
                 inv.ev = ev; inv.method = m; inv.status = status; inv.mine = mine;
@@ -1222,8 +1226,12 @@ pub fn file_node(draft: bool, parent: Option<&str>, name: &str, blob: &str, mime
 /// What rules can be made from the open message: None when its account takes no rules.
 pub fn rule_subject() -> Option<crate::quick_rules::Subject> {
     let (m, id, c) = ST.with(|s| (s.borrow().msg.clone(), s.borrow().id.clone(), s.borrow().client.clone()));
-    if m.is_null() || mail::shared_account(&id).is_some() || !c.is_some_and(|c| c.has(SIEVE_CAP)) { return None; }
-    Some(crate::quick_rules::subject_of(&m, &crate::my_addrs_cached()))
+    if m.is_null() || mail::shared_account(&id).is_some() { return None; }
+    let c = c.filter(|c| c.has(SIEVE_CAP))?;
+    let mut mine = if c.login_key() == mail::view_login() { crate::my_addrs_cached() } else { Vec::new() };
+    mine.push(c.username.clone());
+    mine.extend(crate::other_addresses::for_login(c.login_key()));
+    Some(crate::quick_rules::subject_of(&m, &mine))
 }
 
 /// (id, name, parentId, role) of the account's folders.

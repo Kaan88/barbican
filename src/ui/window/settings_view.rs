@@ -146,7 +146,8 @@ impl Shell {
             None => Page::new(store, account),
         };
         let mut page = page;
-        if let Session::Live { client, .. } = &self.session { page.memory_login = client.login.as_ref().map(|id| id.key.clone()); }
+        let login = self.rec_account();
+        page.login = (!login.is_empty()).then_some(login);
         page.accounts_only = matches!(self.session, Session::SignIn(_));
         if page.accounts_only {
             page.tabs.retain(|tab| tab.id == "account");
@@ -449,6 +450,11 @@ impl Shell {
 
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        if let Some(result) = self.settings_page.as_mut().and_then(|p| p.edit_other_addresses(key)) {
+            self.status = result.err().unwrap_or_default();
+            cx.request_redraw_all();
+            return;
+        }
         match key {
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
                 if self.draft_open_blocked(cx) { return; }

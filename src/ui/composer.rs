@@ -432,7 +432,7 @@ impl Composer {
             sending: None,
             recovery: String::new(),
             last_focus: None,
-            own_domains: crate::trust::own_domains(&crate::own_addresses()),
+            own_domains: crate::trust::own_domains(&crate::identity_addresses()),
             discard_armed: None,
             atts_open: false,
             head_scroll: 0.0,
@@ -1388,7 +1388,7 @@ impl Composer {
         }
     }
 
-    /// The user's own addresses (the login's, every identity's, the sender's): a greeting never
+    /// The user's own addresses (including their other addresses and the sender): a greeting never
     /// names them (reply all leaves them out the same way).
     pub fn own_addresses(&self) -> Vec<String> {
         let mut own = crate::own_addresses();
