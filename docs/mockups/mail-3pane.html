@@ -49,15 +49,28 @@ tb.onclick=function(){t=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=
 })();
 </script>
 <script src="reader-states.js"></script>
+<template id="assistant-rail">
+  <button class="rail-btn" type="button" aria-label="Assistant" aria-keyshortcuts="Control+Shift+Y" title="Assistant (Ctrl+Shift+Y)">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2l1.2 3.1 3.1 1.2-3.1 1.2L8 10.7 6.8 7.5 3.7 6.3l3.1-1.2z M12.7 10l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z"/></svg>
+  </button>
+</template>
 <script>
-if (new URLSearchParams(location.search).has("assistant")) {
+const assistant = new URLSearchParams(location.search).get("assistant");
+if (assistant !== null) {
+  const rail = document.querySelector(".rail");
+  const button = document.getElementById("assistant-rail").content.firstElementChild.cloneNode(true);
+  button.classList.toggle("on", assistant === "open");
+  button.setAttribute("aria-pressed", assistant === "open");
+  rail.querySelector('[title="Notifications"]').before(button);
+}
+if (assistant === "open") {
   const content = document.querySelector(".content");
   content.style.marginRight = "380px";
+  content.style.overflow = "visible";
   const list = content.querySelector(".list");
   list.style.width = "294px";
-  const tools = content.querySelectorAll(".cmdbar > .btn");
-  for (const tool of Array.from(tools).slice(5, -1)) tool.style.display = "none";
 }
 </script>
+<script src="reader-drawer.js"></script>
 </body>
 </html>
