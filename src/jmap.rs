@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 const RETIRED_DRAFT_TTL: Duration = Duration::from_secs(3 * 60);
 const DRAFT_VERSION_PROPERTIES: &[&str] = &["id", "mailboxIds", "keywords", "blobId"];
+const MULTIPLE_OPERATION_EMAILS: &str = "The server returned multiple copies of this mail operation.";
 type RetiredDrafts = HashMap<String, HashMap<String, (Instant, Value)>>;
 pub(crate) type ProtectedDrafts = std::sync::Mutex<HashSet<String>>;
 
@@ -2104,7 +2105,9 @@ impl Client {
     fn operation_email_lookup(&self, message_id: &str, draft_only: bool) -> R<Option<String>> {
         let index = json!({"header": ["Message-ID", message_id]});
         let indexed = self.operation_email_matching(message_id, index);
-        if matches!(indexed, Ok(Some(_))) { return indexed; }
+        if matches!(indexed, Ok(Some(_))) || indexed.as_ref().is_err_and(|err| err == MULTIPLE_OPERATION_EMAILS) {
+            return indexed;
+        }
         // Stalwart's search index can lag a just-created message.
         // The draft keyword is in the live mailbox store.
         match self.operation_email_matching(message_id, json!({"hasKeyword": "$draft"}))? {
@@ -2124,7 +2127,7 @@ impl Client {
         let mut exact = messages.iter().filter(|m| m["messageId"].as_array()
             .is_some_and(|ids| ids.iter().any(|id| id == message_id)));
         let found = exact.next().and_then(|m| m["id"].as_str()).map(String::from);
-        if exact.next().is_some() { return Err("The server returned multiple copies of this mail operation.".into()); }
+        if exact.next().is_some() { return Err(MULTIPLE_OPERATION_EMAILS.into()); }
         Ok(found)
     }
 
@@ -2418,6 +2421,12 @@ impl Client {
             Some(Phase::Create) => {
                 // Submission was never attempted. Recover its server draft before saving.
                 let Some(id) = self.resolve_create(&mut op, SEND_UNKNOWN)? else { return Ok(RecoveredSend::None); };
+                if op.original.is_some() {
+                    let (_, copy) = self.draft_version(&id).map_err(|_| SEND_UNKNOWN)?;
+                    let drafts = self.role_ids().map_err(|_| SEND_UNKNOWN)?.remove("drafts");
+                    op.copy = copy.filter(|draft| drafts.as_ref().is_some_and(|folder|
+                        draft["mailboxIds"] == json!({folder.as_str(): true})));
+                }
                 Ok(match self.refused_send_copy(&mut op, &id, o)? {
                     Some(id) => RecoveredSend::Draft(id),
                     None => RecoveredSend::None,
@@ -4116,6 +4125,39 @@ mod tests {
         assert!(Operation::open(&client, "send", &outgoing, None).unwrap().phase.is_none());
         assert_eq!(client.send_message(&outgoing).unwrap(), None);
         assert_eq!(sent.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn recovery_after_a_lost_send_copy_reply_cleans_the_temporary_draft() {
+        let original = json!({"id":"original","mailboxIds":{"drafts":true},"keywords":{"$draft":true}});
+        let server_original = original.clone();
+        let client = Client::fake("https://recover-temporary.example.test", "a", &[], move |calls| {
+            let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+            Ok(vec![match method {
+                "Email/query" => json!([method, {"ids":["temporary"]}, tag]),
+                "Email/get" if args["ids"] == json!(["temporary"]) => json!([method, {"state":"fresh","list":[
+                    {"id":"temporary","mailboxIds":{"drafts":true},"keywords":{"$draft":true},
+                     "messageId":["lost-create@example.test"],"blobId":"temporary"}
+                ]}, tag]),
+                "Email/get" if args["ids"] == json!(["original"]) =>
+                    json!([method, {"state":"fresh","list":[server_original]}, tag]),
+                "Email/set" => {
+                    assert_eq!(args["ifInState"], "fresh");
+                    assert_eq!(args["destroy"], json!(["temporary"]));
+                    json!([method, {"destroyed":["temporary"]}, tag])
+                }
+                _ => composition_reply(method, tag).unwrap(),
+            }])
+        });
+        let outgoing = Outgoing { replaces_draft: Some("original".into()),
+            operation_scope: Some("recover-send-copy".into()), ..Default::default() };
+        let mut op = Operation::open(&client, "send", &outgoing, Some("original")).unwrap();
+        op.original = Some(original);
+        op.message_id = "lost-create@example.test".into();
+        op.begin(Phase::Create, Some("before-create".into())).unwrap();
+        drop(op);
+        assert!(matches!(client.recovered_send(&outgoing).unwrap(), RecoveredSend::None));
+        assert!(Operation::open(&client, "send", &outgoing, Some("original")).unwrap().phase.is_none());
     }
 
     #[test]

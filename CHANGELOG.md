@@ -13,9 +13,13 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Reconcile interrupted sends and draft saves, keep refused send copies available for editing, and preserve mail moved by another client when undoing Delete or Archive. Recover interrupted calendar splits with server-defaulted event fields.
 
+- Keep the Windows IME candidate window beside the composer caret as it moves. Add an opt-in editor preview for newly started paragraph drafts.
+
+- Reduce stale reader paint during Assistant drag-resize.
+
 - Check unfamiliar mail servers before signing in, keep saved sign-ins when moving an upgraded profile, and remove legacy saved sign-ins from Manage accounts.
 
-- Keep AI writing help streaming when the window loses focus. Show a skeleton while an HTML conversation card opens, preserve distinct link targets in fallback text, and keep delayed WebView events with their original card.
+- Keep AI writing help streaming when the window loses focus and dismiss it when the composer is closed or parked. Show a skeleton while an HTML conversation card opens, preserve distinct link targets in fallback text, and keep delayed WebView events with their original card.
 
 - Use message ownership when creating tags, show full nested paths in flat lists, and clarify tag deletion.
 

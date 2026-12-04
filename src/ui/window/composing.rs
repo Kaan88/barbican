@@ -485,6 +485,7 @@ impl Shell {
         // from Settings (Compose, a mailto): the composer is in the Mail view
         self.leave_settings();
         self.set_view(cx, RailItem::Mail);
+        self.comp_caret = None;
         self.composer = Some(c);
         self.refresh_protected_drafts();
         self.style_scan();
@@ -760,9 +761,11 @@ impl Shell {
     /// Closes the composer (nothing saved here: see `compose_close`).
     fn composer_gone(&mut self, cx: &mut Cx<'_, Msg>, discard_recovery: bool) {
         self.suspend_writing(cx);
-        let composer = self.composer.take();
-        if let Some(k) = composer.filter(|k| discard_recovery && !k.recovery.is_empty()) {
-            self.recovery_done(&k.recovery, compose::draft_account().as_deref());
+        if let Some(mut k) = self.composer.take() {
+            k.cancel_body_ime(cx);
+            if discard_recovery && !k.recovery.is_empty() {
+                self.recovery_done(&k.recovery, compose::draft_account().as_deref());
+            }
         }
         self.refresh_protected_drafts();
         if !self.recovery_slots_pending() { self.timers.cancel(Timer::Autosave); }
@@ -894,7 +897,7 @@ impl Shell {
                 Event::Key(key) if mdshared_ui::keys::types_text(key.mods) => key.text.as_deref(),
                 _ => None,
             }.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
-            let replacement = typed.filter(|_| focused == Some(CPart::Body) && !k.body.menu_open() && k.body.preedit().is_none())
+            let replacement = typed.filter(|_| !k.rich_body_active() && focused == Some(CPart::Body) && !k.body.menu_open() && !k.body_composing())
                 .map(|text| (k.body_replacement(k.body.selection()), text));
             let body_edit = if focused == Some(CPart::Body) && k.marker_text_input(event) {
                 AreaOutcome::Edited
@@ -1234,7 +1237,7 @@ impl Shell {
         use composer::SpellAction;
         use mdshared_ui::submenu::MarkedNode;
         let Some(composer) = self.composer.as_mut() else { return false };
-        if !composer.parts_rect(CPart::Body).contains(x, y) || composer.body.preedit().is_some() { return false; }
+        if !composer.parts_rect(CPart::Body).contains(x, y) || composer.body_composing() { return false; }
         let spelling = pointer.then(|| composer.spelling_at(x, y)).flatten();
         let has_spelling = spelling.is_some();
         let (range, word) = spelling.unwrap_or_default();
@@ -1249,7 +1252,7 @@ impl Shell {
         }
         items.extend(composer.body.context_menu().into_iter().enumerate().map(|(i, row)| {
             let mut item = Item::new(Pick::Spelling(range.clone(), word.clone(), SpellAction::Edit(row.id)), row.label)
-                .enabled(row.enabled);
+                .enabled(composer.body_menu_enabled(row.id, row.enabled));
             item.separator_before = (i == 0 && has_spelling) || row.separator_before;
             item.into()
         }));
@@ -2246,6 +2249,11 @@ impl Shell {
         let fld = |s: &str| match s { "to" => Some(Fld::To), "cc" => Some(Fld::Cc), "bcc" => Some(Fld::Bcc), "subject" => Some(Fld::Subject), _ => None };
         match verb {
             "new" => { self.compose_new(cx, arg, "", "", "", ""); "ok".into() }
+            "editor" if self.demo && matches!(arg, "rich" | "plain") => {
+                let Some(c) = self.composer.as_ref() else { return "error no composer".into(); };
+                let editor = if c.rich_body_active() { "rich" } else { "plain" };
+                if arg == editor { format!("ok {editor}") } else { format!("error expected {arg} composer, got {editor}") }
+            }
             "ai-menu" if self.demo && demo::mockups() => {
                 let Some(c) = self.composer.as_mut() else { return "error no composer".into() };
                 c.writing_enabled = true;
@@ -2272,7 +2280,7 @@ impl Shell {
                     "suggestions": k.sugg.as_ref().map(|s| s.list.iter().map(|x| crate::chips::suggestion_row(x).name).collect::<Vec<_>>()),
                     "highlight": k.highlight(),
                     "find": k.find.as_ref().map(|f| f.0.text().to_string()), "found": k.find_label(),
-                    "selection": k.body.selected_text(),
+                    "selection": k.body.selected_text(), "rich_body": k.rich_body_active(),
                     "suggestion": k.ghost_shown().map(|g| serde_json::json!({"insert": g.insert, "announce": g.announce()})),
                     "subject": k.text(Fld::Subject), "body": k.body.text(), "note": k.note, "busy": k.busy,
                     "dialog": k.dialog.as_ref().map(Dialog::title),

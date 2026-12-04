@@ -2888,6 +2888,34 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Keep the Assistant provider box, context label and Actions font metrics from the font pass alongside the settings Popover and transcript Feed. Both lane probe sets run on private desktops. Review captures are in `../review/img/v35-pin6/merge-42f4be7/`.
 
+## v35-rich1
+
+- Pin mdshared-ui, mdshared-app and mdshared-text to toolkit `3166581`. The host keeps default Reveal and picks up #254.
+- `MDMAIL_RICH_COMPOSE=1` opts new paragraph drafts into `richtext::block`. `rte::Editor` owns edits and undo. A plain projection supplies find, spelling, Smart Compose and writing help. Quotes, CID images and protected signatures use the existing composer. The default is the existing composer.
+- The new body uses one toolkit geometry for paint, hit tests, selection and IME. Cross-paragraph IME preedit uses a temporary joined layout. Escape leaves the original selection and a commit is one undo step. Both composers send the current candidate rectangle on every frame.
+- Windows hand check for both bodies: Japanese IME and Pinyin conversion, commit and cancellation, selection over a paragraph break, candidate placement after arrows/wheel and a DPI change, and dead keys and Win+. emoji. Flash recording is arranged separately by the owner.
+- Windows passed 2,275 unit tests and both integration tests, with 44 ignored. The release built without warnings. All 72 light and dark probes passed across the opt-in and default composers on unswitched private desktops. Keyboard selection, editing, Undo and Redo, Find, and the outgoing body passed in both modes. Review pairs are in ../review/img/v35-rich1/.
+### Review and merge from df1c8c3
+
+- Keep reopened and recovered drafts in the default composer. The opt-in editor projects its displayed bytes directly to Find, spelling and writing help, including linked Turkish text. Discarding preedit during an edit, body replacement or reload also cancels native composition.
+- Extend double-click and triple-click selections by whole words or paragraphs. Reveal the caret again after row measurement. Keep the default composer's native IME focus while a menu opens or a busy state hides the caret.
+- Support Shift+Insert paste, Ctrl+Insert copy and Shift+Delete cut in the opt-in body. Oversized clipboard text leaves the selection intact and shows a note. The current toolkit omits Insert from reduced key events, so the host's raw key hook supplies the two Insert shortcuts.
+- Windows passed 2,293 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All 92 light and dark probes passed across 16 unswitched private-desktop captures. Reports are in ../review/img/v35-rich1/review-follow-up/.
+
+### Merge at ac4c750
+
+- Merged nested tags and retained the reader-only #239 opt-out during Assistant drag-resize. Windows passed 2,303 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All 142 probes passed across 28 private-desktop captures in ../review/img/v35-rich1/merge-ac4c750/.
+
+### Merge at cee42bc
+
+- Merged the reader card skeleton, link targets in text fallback and writing-help focus fixes. Closing or parking a draft tears down the writing-help scope before the rich body cancels IME composition. The reader keeps the #239 opt-out during Assistant drag-resize.
+- Windows passed 2,310 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All 134 probes passed across 18 light and dark captures on unswitched private desktops in ../review/img/v35-rich1/merge-cee42bc/. The toolkit frame note uses the saved default Reveal open and close trials.
+
+### Merge at ab3ed96f
+
+- Integrated the off-domain sign-in review and saved sign-in lifecycle fixes. The login worker still verifies the account before offering live draft recovery. Reopened drafts use the default composer, and the reader keeps the #239 opt-out during Assistant drag-resize.
+- Windows passed 2,317 unit tests and both integration tests, with 44 ignored. Private-desktop review captures go in ../review/img/v35-rich1/merge-ab3ed96f/.
+
 ## v35-explorer — G-102
 
 - Explorer drops use client coordinates to reach the composer, a parked draft chip, or the Files folder under a row or tile. A drop elsewhere in Mail opens a draft when the composer is closed. With no client point, an open composer takes priority. Otherwise the current view supplies the default.
@@ -2978,3 +3006,5 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - SMTP queuing can precede Stalwart's submission record, and Stalwart may already have read the Email before deletion. Stop automatic status checks after two minutes and keep uncertain deliveries in the journal. With a verified recovery entry, save a separate draft before conditionally removing the send copy, then query again. A missing record and copy still leave delivery unconfirmed. An explicit cancellation lets the composer reuse its draft.
 - A bare 503 stays ambiguous even with Retry-After. A refusal clears unscoped send journals. Scoped retries finish guarded cleanup before making another temporary copy. Draft creation requires a known write state, and the Drafts scan can reconcile a missing header index.
 - Keep Original can remove a split successor after a lost reply when only Stalwart's default properties differ. Rejected-session editor changes stay in memory under their login when another account signs in.
+- Merged fetched main at `ba68d78f`. The full suite passed 2,345 tests. Four loopback Stalwart checks passed and restored Alice and Bob, including stale submission and Email write conditions and both choices after a lost calendar create reply.
+- The release built without warnings. All 26 visual probes and both interaction runs passed on private desktops. See `../review/img/v35-mailfix/fable2/`.

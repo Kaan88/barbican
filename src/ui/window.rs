@@ -1039,7 +1039,11 @@ impl Shell {
         self.flush_calendar_task(cx);
         // and the settings view, which shows the account's lines (U8)
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
-        if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
+        if let Some(mut c) = self.composer.take() {
+            c.cancel_body_ime(cx);
+            crate::compose::reset();
+            crate::autosave::reset();
+        }
         // parked drafts are this account's (on its server: a switch waits until they are saved)
         self.dock = dock::Dock::default();
         self.files_reset(cx);
@@ -3172,10 +3176,17 @@ impl Shell {
         self.sync_ime(cx);
     }
 
-    /// The input method follows the focus (search, email, server). It is told only once the
-    /// field has a rect (a form that was not drawn yet has none): until then it stays unsent and
-    /// the next event or frame sends it.
+    /// The input method follows the caret, including geometry changes while focus stays put.
+    /// The host ignores duplicate rectangles and reapplies them when the window's scale changes.
     fn sync_ime(&mut self, cx: &mut Cx<'_, Msg>) {
+        let rich = self.composer.as_ref().is_some_and(|c| c.rich_body_active());
+        let rich_has_input = self.focus.focused() == Some(Fid::Comp(super::composer::Part::Body))
+            && cx.focused() && self.view == RailItem::Mail && self.menu.is_none()
+            && !self.ai_has_keyboard()
+            && self.composer.as_ref().is_some_and(|c| c.writing.is_none() && c.busy.is_none());
+        if let Some(c) = self.composer.as_mut() {
+            if rich_has_input { c.flush_body_ime(cx); } else { c.cancel_body_ime(cx); }
+        }
         if let Some(popup) = self.composer.as_ref().and_then(|c| c.writing.as_ref()).filter(|_| self.view == RailItem::Mail) {
             self.ime = None;
             cx.set_ime_focus(if cx.focused() { popup.ime_rect() } else { None });
@@ -3187,11 +3198,17 @@ impl Shell {
             return;
         }
         let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
+        if matches!(want, Some(Fid::Comp(super::composer::Part::Body))) {
+            if let Some(area) = body_ime_update(self.comp_caret, rich, rich_has_input) {
+                self.ime = want;
+                cx.set_ime_focus(area);
+            }
+            return;
+        }
         if want == self.ime { return; }
         let caret = match want {
             Some(Fid::Search) => self.frame(cx).search.map(|r| self.search.text_rect(r)),
             Some(Fid::Comp(super::composer::Part::Field(f))) => self.composer.as_ref().and_then(|k| k.rect(super::composer::Part::Field(f)).map(|r| k.fields[f as usize].0.text_rect(r))),
-            Some(Fid::Comp(super::composer::Part::Body)) => self.comp_caret,
             Some(Fid::Comp(super::composer::Part::Find)) => self.composer.as_ref().and_then(|k| Some(k.find.as_ref()?.0.text_rect(k.rect(super::composer::Part::Find)?))),
             Some(Fid::Comp(_)) => None,
             Some(Fid::Sign(p @ signin::Part::Field(f))) => self.signin.rect(p).map(|r| self.signin.fields[f as usize].0.text_rect(r)),
@@ -5032,6 +5049,18 @@ impl App for Shell {
                 && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter)) {
             self.files_enter_released();
         }
+        if let WindowEvent::KeyboardInput { event, is_synthetic: false, .. } = event {
+            if event.state.is_pressed() && cx.focused()
+                && self.view == RailItem::Mail && self.menu.is_none() && !self.modal_open()
+                && !self.ai_has_keyboard()
+                && self.focus.focused() == Some(Fid::Comp(super::composer::Part::Body))
+                && self.composer.as_ref().is_some_and(|c| c.rich_body_active() && c.busy.is_none() && c.writing.is_none())
+            {
+                if let Some(key) = super::composer_rich::insert_shortcut(&event.logical_key, cx.mods(), event.repeat) {
+                    self.event(cx, Event::Key(key));
+                }
+            }
+        }
         // the host reduces no move: the window's place is saved after one
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
             self.ai_window_moved(cx);
@@ -5085,7 +5114,6 @@ impl App for Shell {
                 demo_hint: self.demo.then_some("Demo: any email, the password \u{201c}demo\u{201d}."),
             };
             signin::draw(p, &pal, &self.m, area, &mut self.signin, &look);
-            self.sync_ime(cx);
         } else {
             if meets(damage, f.rail) { self.draw_rail(cx, p, &f); }
             if meets(damage, f.side) || meets(damage, f.side_grip) {
@@ -5159,7 +5187,8 @@ impl App for Shell {
         // the tag ticks as the messages have them now (a reopened Tag submenu included)
         self.sync_tag_rows();
         self.draw_writing(p, &pal, Rect::new(0.0, 0.0, w, h));
-        if self.focus.scope() == Some(Fid::WritingCard) { self.declare_focus(&f); self.sync_ime(cx); }
+        if self.focus.scope() == Some(Fid::WritingCard) { self.declare_focus(&f); }
+        self.sync_ime(cx);
         if let Some(m) = self.menu.as_mut() {
             // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
             // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
@@ -5253,6 +5282,12 @@ fn list_menu_key_target(focus: Option<Fid>, cursor: Option<usize>) -> ListMenuKe
 
 pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt }
 
+// Outer None keeps the last native area while a plain body temporarily has no drawn caret.
+// The rich body's host composition is explicitly disabled when it loses input.
+fn body_ime_update(caret: Option<Rect>, rich: bool, rich_has_input: bool) -> Option<Option<Rect>> {
+    if rich { Some(caret.filter(|_| rich_has_input)) } else { caret.map(Some) }
+}
+
 fn light_page_hex(col: &Colours) -> String {
     let p = if col.pal.dark { crate::ui::metrics::branded(false).page } else { col.pal.page };
     format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2])
@@ -5342,6 +5377,18 @@ mod tests {
             let super::super::contacts_page::Act::Save(job) = sh.contacts.page.as_mut().unwrap().save() else { panic!("expected the restored contact"); };
             assert_eq!(job.form.given, "Unsaved contact");
         }
+
+    }
+
+    #[test]
+    fn a_plain_composer_keeps_ime_while_its_menu_or_busy_state_owns_input() {
+        use super::*;
+        let first = Rect::new(10.0, 11.0, 1.0, 16.0);
+        let next = Rect::new(21.0, 23.0, 1.0, 16.0);
+        assert_eq!(body_ime_update(Some(first), false, true), Some(Some(first)));
+        assert_eq!(body_ime_update(Some(next), false, false), Some(Some(next)));
+        assert_eq!(body_ime_update(None, false, false), None);
+        assert_eq!(body_ime_update(Some(next), true, false), Some(None));
     }
 
     #[test]
