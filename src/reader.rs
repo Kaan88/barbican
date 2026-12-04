@@ -341,7 +341,7 @@ pub fn is_showing(id: &str) -> bool { is_open(id) }
 #[derive(Default)]
 pub struct Followup {
     /// "Always send" read receipts: the message to send one for (its id the server's own).
-    pub auto_receipt: Option<Value>,
+    pub auto_receipt: Option<(Arc<Client>, Value)>,
     /// The Files folders are wanted for "Save to Files" ([`load_files`]).
     pub files: bool,
 }
@@ -357,7 +357,7 @@ pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snap
     let shared = mail::shared_account(id).is_some();
     let response = crate::settings::get_str(prefs, "readReceiptResponse", "ask");
     let other_login = mail::owner(id).is_some_and(|o| o != crate::unified::active_user());
-    let offer = !shared && crate::mdn::should_offer(m, &roles, &response) && !crate::mdn::sent_this_run(id);
+    let offer = !shared && crate::mdn::should_offer(m, &roles, &response) && !crate::mdn::sent_this_run(&c, id);
     // "Always send" is the active login's setting; another login's message asks instead, and so
     // does a receipt asked for an address other than the Return-Path (RFC 8098 §2.1)
     let auto = may_send_receipt && offer && response == "always" && !other_login && crate::mdn::auto_send_ok(m);
@@ -370,7 +370,7 @@ pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snap
     if auto {
         let mut m2 = m.clone();
         m2["id"] = json!(crate::unified::real_id(id));
-        f.auto_receipt = Some(m2);
+        f.auto_receipt = Some((c.clone(), m2));
     }
     f.files = m["attachments"].as_array().is_some_and(|a| !a.is_empty()) && c.has(FILES_CAP)
         && ST.with(|s| { let mut s = s.borrow_mut(); let want = !s.files_loading && s.files.is_none(); if want { s.files_loading = true; } want });
@@ -846,9 +846,6 @@ pub enum Carry {
 pub fn carry_plan(from: (&str, &str), to: (&str, &str)) -> Carry {
     if from.0 != to.0 { Carry::Transfer } else if from.1 != to.1 { Carry::Copy } else { Carry::Same }
 }
-
-/// The login a client signs in as: its server and user name.
-pub fn login_of(c: &Client) -> String { format!("{} {}", c.base, c.username) }
 
 /// Attachment `a` of a message read through `from` (the message's own client: its login and
 /// account) as a blob of account `to_acc` reached through `to` (blocking). A file inside a

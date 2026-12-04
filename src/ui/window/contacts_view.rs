@@ -359,10 +359,12 @@ impl Shell {
                             Ok(new_id) => {
                                 sh.contacts_close_editor();
                                 sh.contacts_card_written(cx, said, &new_id, true);
+                                sh.editor_save_done(cx, super::folder_menu::EditorKind::Contact, true);
                             }
                             Err(e) => {
                                 if let Some(p) = sh.contacts.page.as_mut() { p.busy = None; }
                                 sh.status = if e == contacts_x::CONTACT_CHANGED { e } else { format!("Could not save: {e}") };
+                                sh.editor_save_done(cx, super::folder_menu::EditorKind::Contact, false);
                                 cx.request_redraw_all();
                             }
                         }
@@ -371,7 +373,14 @@ impl Shell {
             }
             None => {
                 // the demo: the card is built the same way and kept in memory
-                let mut patch = match contacts_x::build_card(orig.as_ref(), &form, &fields) { Ok(p) => p, Err(e) => { self.status = e; return; } };
+                let mut patch = match contacts_x::build_card(orig.as_ref(), &form, &fields) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.status = e;
+                        self.editor_save_done(cx, super::folder_menu::EditorKind::Contact, false);
+                        return;
+                    }
+                };
                 let new_id = match &id {
                     Some(i) => {
                         if let Some(orig) = &orig { contacts_x::patch_contact(orig, &mut patch); }
@@ -393,11 +402,12 @@ impl Shell {
                 };
                 self.contacts_close_editor();
                 self.contacts_done(cx, said, Some(new_id));
+                self.editor_save_done(cx, super::folder_menu::EditorKind::Contact, true);
             }
         }
     }
 
-    fn contacts_close_editor(&mut self) { if let Some(p) = self.contacts.page.as_mut() { p.close_editor(); } }
+    pub(super) fn contacts_close_editor(&mut self) { if let Some(p) = self.contacts.page.as_mut() { p.close_editor(); } }
 
     pub(super) fn contacts_delete(&mut self, cx: &mut Cx<'_, Msg>, id: String) {
         let name = contacts::card(&id).map(|c| contacts::display_name(&c)).unwrap_or_default();

@@ -923,6 +923,7 @@ impl Shell {
     /// All switches to an existing row, including notification clicks, use the same guard.
     fn switch_account(&mut self, cx: &mut Cx<'_, Msg>, i: usize, then: Option<crate::notify::MailRef>) {
         let Some(account) = self.accounts.get(i).cloned() else { return; };
+        if !self.guard_editor_change(cx, dock::AccountChange::Switch(account.login.key.clone(), then.clone())) { return; }
         let Some(gen) = self.begin_account_transition(cx, format!("Switching to {}…", account.name)) else { return; };
         if self.demo {
             let delay = Duration::from_millis(std::env::var("MDMAIL_DEMO_SWITCH_DELAY_MS")
@@ -958,6 +959,7 @@ impl Shell {
     /// "Add account": this session is put aside (its account stays signed in) and the form comes
     /// up; Escape goes back to the account that was shown.
     fn add_account(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.guard_editor_change(cx, dock::AccountChange::Add) { return; }
         if self.begin_account_transition(cx, "Opening sign-in…".into()).is_none() { return; }
         self.finish_account_transition();
         self.signin = SignIn::default();
@@ -1014,6 +1016,7 @@ impl Shell {
         self.undo_stack.clear();
         self.clear_send_restore();
         self.comp.rcpt = None;
+        self.reset_masked_addresses();
         self.comp.ids_pending = None;
         self.comp.quitting = false;
         self.timers.cancel(Timer::QuitWait);
@@ -1044,6 +1047,7 @@ impl Shell {
             || crate::recovery::removed().is_ok_and(|(drafts, _)| !drafts.is_empty());
         if !status.is_empty() { self.signin.status = status.clone(); self.signin.error = true; }
         self.session = Session::SignIn(status);
+        self.timers.arm(Timer::SigninDiscovery, cx.now());
         self.focus.focus(Fid::Sign(signin::Part::Field(if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password })));
         cx.set_title("mdmail");
         self.update_badge(cx);
@@ -1096,9 +1100,17 @@ impl Shell {
     /// the user signs in again and keeps it.
     fn push_rejected(&mut self, cx: &mut Cx<'_, Msg>, c: &Arc<jmap::Client>) {
         if !self.is_live(c) { return; }
+        self.end_rejected_session(cx);
+    }
+
+    fn end_rejected_session(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.write_open_composer_recovery() {
+            self.status = format!("The server turned the saved sign-in down. {}", crate::recovery::WRITE_FAILED);
+            return cx.request_redraw_all();
+        }
         {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) { *g = None; }
+            if matches!(&self.session, Session::Live { client } if g.as_ref().is_some_and(|c| Arc::ptr_eq(client, c))) { *g = None; }
         }
         // what runs for the session stops (live sync, settings sync, the admin binding, the
         // other accounts' pool); the account's data on this computer stays
@@ -1112,6 +1124,7 @@ impl Shell {
     /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
     /// just shows the form.
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.guard_editor_change(cx, dock::AccountChange::SignOut) { return; }
         if !self.prepare_account_change(cx) { return; }
         self.leave_settings();
         match &self.session {
@@ -1138,6 +1151,32 @@ impl Shell {
             }
             _ => {}
         }
+    }
+
+    fn discover_signin_server(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.signed_out() || self.account_transition_active() { return; }
+        let Some((id, domain)) = self.signin.start_discovery() else { return };
+        let demo = self.demo;
+        std::thread::spawn(move || {
+            let host = if demo { Some("mail.example.com".into()) }
+                else { crate::jmap_discovery::discover(&domain) };
+            post::hop(move |sh, cx| {
+                if sh.signin.discovery_landed(id, host.as_deref(), cx.next_frame()) { cx.request_redraw_all(); }
+            });
+        });
+        cx.request_redraw_all();
+    }
+
+    fn submit_signin(&mut self, cx: &mut Cx<'_, Msg>, method: signin::Method) {
+        match self.signin.submit(method) {
+            Ok(Some(attempt)) => {
+                if method == signin::Method::Sso { self.focus.focus(Fid::Sign(signin::Part::Cancel)); }
+                self.sign_in(cx, attempt);
+            }
+            Ok(None) => self.discover_signin_server(cx),
+            Err(_) => {}
+        }
+        cx.request_redraw_all();
     }
 
     /// The sign-in form asked for `a`: the demo answers at once (the password "demo"); the
@@ -1179,20 +1218,7 @@ impl Shell {
                 });
             };
             let (server, user, res) = match a {
-                Attempt::Form { mut server, user, pass, totp, remember, discover } => {
-                    if discover {
-                        // the host is found WITHOUT the password; only then does it go there
-                        match jmap::probe(&server) {
-                            Ok(host) => {
-                                if !app::is_attempt(gen) { return fail("Sign-in cancelled.".into()); }
-                                server = host.clone();
-                                post::hop(move |sh, cx| {
-                                    if app::is_attempt(gen) && sh.signin.resolved_for(id, &host) { cx.request_redraw_all(); }
-                                });
-                            }
-                            Err(e) => return fail(e),
-                        }
-                    }
+                Attempt::Form { server, user, pass, totp, remember } => {
                     let r = app::sign_in_form(&server, &user, &pass, &totp, remember);
                     (server, user, r)
                 }
@@ -2878,8 +2904,6 @@ impl Shell {
             Part::Retry => self.retry_restore(cx),
             Part::Manage => self.manage_accounts(cx),
             Part::Field(f) => { self.focus.focus(Fid::Sign(Part::Field(f))); }
-            // the found server's address: its field comes back, to be edited
-            Part::ServerEdit => { self.signin.edit_server = true; self.focus.focus(Fid::Sign(Part::Field(signin::Field::Server))); }
             Part::ShowPassword => self.signin.toggle_password(),
             Part::Remember => self.signin.remember = !self.signin.remember,
             Part::CodeLink => {
@@ -2887,13 +2911,8 @@ impl Shell {
                 let to = if self.signin.show_code { Part::Field(signin::Field::Code) } else { Part::Field(signin::Field::Password) };
                 self.focus.focus(Fid::Sign(to));
             }
-            Part::SignIn => { if let Ok(a) = self.signin.submit() { self.sign_in(cx, a); } }
-            Part::Sso => {
-                if let Ok(a) = self.signin.sso() {
-                    self.focus.focus(Fid::Sign(Part::Cancel));
-                    self.sign_in(cx, a);
-                }
-            }
+            Part::SignIn => self.submit_signin(cx, signin::Method::Password),
+            Part::Sso => self.submit_signin(cx, signin::Method::Sso),
         }
         cx.request_redraw_all();
     }
@@ -2934,9 +2953,11 @@ impl Shell {
                     self.focus.pointer_used();
                     cx.request_redraw_all();
                 }
-                // the server line under the email follows what is typed
                 FieldOutcome::Edited => {
-                    if f == signin::Field::Email { self.signin.email_edited(); }
+                    if matches!(f, signin::Field::Email | signin::Field::Server) {
+                        self.signin.address_edited(f);
+                        self.timers.arm(Timer::SigninDiscovery, cx.now());
+                    }
                     if self.signin.error { self.signin.error = false; self.signin.status.clear(); }
                     cx.request_redraw_all();
                 }
@@ -3111,6 +3132,7 @@ impl Shell {
             },
             "screenshot" => "usage: screenshot PATH".into(),
             "shell" => self.describe(cx).to_string(),
+            "fixture-push-rejected" if self.demo => { self.end_rejected_session(cx); "ok".into() }
             // says `rest` on the status line, so as a toast (the toasts' probes)
             "toast" if !rest.is_empty() => { self.status = rest.into(); cx.request_redraw_all(); "ok".into() }
             "toast" => "usage: toast TEXT".into(),
@@ -3306,12 +3328,12 @@ impl Shell {
                 format!("toolbar {}", self.toolbar.setting())
             }
             "toolbar" => "usage: toolbar top|below-subject".into(),
-            // `signin found HOST`: the form after the email's domain answered at HOST
+            // Open the sign-in form. The demo's example.com discovery uses a fixture server.
             "signin" if self.demo => {
                 self.sign_in_needed(cx, String::new());
-                if let Some(h) = rest.strip_prefix("found ") { self.signin.resolved(h.trim()); }
                 "ok".into()
             }
+            "signin-server" if self.demo && self.signed_out() => self.signin.text(signin::Field::Server).into(),
             "signin" => "signin: the demo only".into(),
             "long" if self.demo => {
                 self.long_bytes = rest.parse::<usize>().unwrap_or(1_000_000).clamp(1, 20_000_000);
@@ -3452,7 +3474,6 @@ impl Shell {
             let mut v: Vec<signin::Part> = Vec::new();
             for fld in self.signin.shown() {
                 v.push(signin::Part::Field(fld));
-                if fld == signin::Field::Email && !self.signin.server_field() { v.push(signin::Part::ServerEdit); }
                 if fld == signin::Field::Password { v.push(signin::Part::ShowPassword); }
             }
             if self.signin.retry { v.insert(0, signin::Part::Retry); }
@@ -4160,6 +4181,9 @@ impl App for Shell {
     type Message = Msg;
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &mdshared_ui::host::Presented) {
+        if report.ok && report.on_screen && self.signed_out() && !self.account_transition_active() {
+            if let Some(method) = self.signin.server_presented(report.frame) { self.submit_signin(cx, method); }
+        }
         self.ai_frame_presented(cx, report);
         let Some(dialog) = self.rx.code.as_mut() else { return };
         let pointer = if self.background { Some(self.pointer) }
@@ -4241,6 +4265,10 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if self.editor_write_pending() {
+            if matches!(event, Event::Resize { .. } | Event::Scale(_)) { cx.request_redraw_all(); }
+            return;
+        }
         if self.account_transition_active() {
             use mdshared_ui::a11y::{self, accesskit::Action};
             self.ai.native_input.take();
@@ -4733,6 +4761,7 @@ impl App for Shell {
             Some(Timer::Tip) => self.tip_tick(cx),
             // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
             Some(Timer::Search) => self.run_search(cx, false),
+            Some(Timer::SigninDiscovery) => self.discover_signin_server(cx),
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
             Some(Timer::ConvMark) => { self.card_marks_due(cx); cx.request_redraw_all(); }
             Some(Timer::MarkRead) => {

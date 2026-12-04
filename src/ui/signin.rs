@@ -1,10 +1,10 @@
 //! The sign-in screen (the mockups' shell-sign-in; the old app's form): email, the server (found
-//! from the email's domain when left empty, as JMAP's `/.well-known/jmap` discovery does),
+//! from the email's domain when left empty),
 //! password with a show button, an optional code from an authenticator app, "Remember me",
 //! Sign in, and single sign-on in the browser. The model here holds the fields and decides what
 //! a press asks for (`Attempt`); the window runs the attempt on a worker through the real
 //! transport (`app::sign_in_form` / `app::sign_in_sso`), or the demo's made-up one, and hands
-//! the answer back with `landed`. Nothing here talks to a server, so tests run it with a fake.
+//! the answer back with `landed`. Discovery is a separate worker that only receives the domain.
 //!
 //! Not built: "Sign in with an access token" (mdmail has no token sign-in; the mockup's link
 //! waits for one). Single sign-on is built, so its building icon is drawn.
@@ -16,6 +16,7 @@ use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The form's fields, in Tab order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -27,14 +28,24 @@ impl Field {
 
 /// The other things on the form that take a press or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Part { Field(Field), ShowPassword, Remember, SignIn, Sso, CodeLink, Cancel, Retry, ServerEdit, Manage }
+pub enum Part { Field(Field), ShowPassword, Remember, SignIn, Sso, CodeLink, Cancel, Retry, Manage }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method { Password, Sso }
+
+#[derive(Default)]
+enum Discovery {
+    #[default]
+    Idle,
+    Looking(u64),
+    Missing,
+    Found { present_at: Option<u64> },
+}
 
 /// What a press of Sign in (or single sign-on) asks the transport for.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Attempt {
-    /// `discover`: the server was not typed but taken from the email's domain, so it is probed
-    /// (without credentials) before the password goes anywhere.
-    Form { server: String, user: String, pass: String, totp: String, remember: bool, discover: bool },
+    Form { server: String, user: String, pass: String, totp: String, remember: bool },
     Sso { server: String, user: String, remember: bool },
 }
 
@@ -42,9 +53,9 @@ pub enum Attempt {
 impl std::fmt::Debug for Attempt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Attempt::Form { server, user, remember, discover, .. } => f.debug_struct("Form")
+            Attempt::Form { server, user, remember, .. } => f.debug_struct("Form")
                 .field("server", server).field("user", user).field("pass", &"<hidden>").field("totp", &"<hidden>")
-                .field("remember", remember).field("discover", discover).finish(),
+                .field("remember", remember).finish(),
             Attempt::Sso { server, user, remember } => f.debug_struct("Sso").field("server", server).field("user", user).field("remember", remember).finish(),
         }
     }
@@ -62,11 +73,8 @@ pub struct SignIn {
     pub attempt: u64,
     /// The busy attempt is single sign-on in the browser (Cancel is offered).
     pub sso_busy: bool,
-    /// The host the email's domain was probed to (no credentials sent), shown in the server line.
-    pub resolved: Option<String>,
-    /// The found server's address is being edited: its field is shown (the mockup shows the
-    /// found host as a line, and the field only when it is asked for).
-    pub edit_server: bool,
+    discovery: Discovery,
+    waiting_for_server: Option<Method>,
     /// The saved sign-in could not be tried for lack of a network: "Try again" is offered.
     pub retry: bool,
     /// There are local saved sign-ins the user can manage without a connection.
@@ -83,14 +91,6 @@ impl Default for SignIn {
     fn default() -> SignIn { SignIn::new("", "") }
 }
 
-/// The server a sign-in goes to: the one typed, else the email's domain (discovery).
-pub fn server_for(server: &str, email: &str) -> Option<String> {
-    let s = server.trim();
-    if !s.is_empty() { return Some(s.to_string()); }
-    let domain = address_domain(email.trim())?;
-    Some(domain.to_ascii_lowercase())
-}
-
 impl SignIn {
     /// A form with the last server and user filled in (`login.txt`, as the old form had).
     pub fn new(server: &str, user: &str) -> SignIn {
@@ -98,11 +98,11 @@ impl SignIn {
         // records nothing, undo and redo do nothing and Ctrl+Z goes on to the window), and hiding
         // the password again forgets what was typed while it showed (toolkit #194)
         let mk = |ph: &str, timer: &'static str| (FramedField::new().with_undo().with_placeholder(ph), crate::ui::textin::input(timer));
-        let mut fields = [mk("you@example.com", "mdmail.field.signin-email"), mk("Found from your email", "mdmail.field.signin-server"), mk("Password", "mdmail.field.signin-password"), mk("6-digit code", "mdmail.field.signin-code")];
+        let mut fields = [mk("you@example.com", "mdmail.field.signin-email"), mk("mail.example.com", "mdmail.field.signin-server"), mk("Password", "mdmail.field.signin-password"), mk("6-digit code", "mdmail.field.signin-code")];
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, resolved: None, edit_server: false, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new() }
+        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new() }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }
@@ -111,13 +111,7 @@ impl SignIn {
 
     /// The fields shown (the code only after "I have a code from my authenticator app").
     pub fn shown(&self) -> Vec<Field> {
-        Field::ALL.into_iter().filter(|f| (*f != Field::Code || self.show_code) && (*f != Field::Server || self.server_field())).collect()
-    }
-
-    /// Whether the Server field is on the form: unless the email's domain answered and the
-    /// answer is as it was left, when a line says where the sign-in goes (the mockup).
-    pub fn server_field(&self) -> bool {
-        self.edit_server || self.resolved.as_deref() != Some(self.text(Field::Server).trim())
+        Field::ALL.into_iter().filter(|f| *f != Field::Code || self.show_code).collect()
     }
 
     pub fn toggle_password(&mut self) {
@@ -125,49 +119,49 @@ impl SignIn {
         self.fields[Field::Password as usize].0.field_mut().set_secret(!self.show_password);
     }
 
-    fn fail(&mut self, msg: &str) -> Result<Attempt, String> {
+    fn fail(&mut self, msg: &str) -> Result<Option<Attempt>, String> {
         self.status = msg.into();
         self.error = true;
         Err(msg.into())
     }
 
-    /// Sign in pressed (or Enter in a field): the attempt, or why not (shown on the form).
-    pub fn submit(&mut self) -> Result<Attempt, String> {
+    /// A submission can authenticate immediately, wait for discovery and display, or fail validation.
+    pub fn submit(&mut self, method: Method) -> Result<Option<Attempt>, String> {
         if self.busy { return Err("A sign-in is already running.".into()); }
         let user = self.text(Field::Email).trim().to_string();
-        if !valid_username(&user) { return self.fail("Enter your email address or username."); }
-        let typed = !self.text(Field::Server).trim().is_empty();
-        let Some(server) = server_for(self.text(Field::Server), &user) else {
-            return self.fail("Enter your mail server or use a full email address to find it.");
-        };
-        if let Err(e) = check_secure(&server) { return self.fail(&e); }
-        let pass = self.text(Field::Password).to_string();
-        if pass.is_empty() { return self.fail("Enter your password."); }
-        let totp = if self.show_code { self.text(Field::Code).trim().to_string() } else { String::new() };
-        self.busy = true;
-        self.attempt += 1;
-        self.error = false;
-        self.status = "Signing in\u{2026}".into();
-        Ok(Attempt::Form { server, user, pass, totp, remember: self.remember, discover: !typed })
-    }
-
-    /// Single sign-on pressed: the attempt, or why not.
-    pub fn sso(&mut self) -> Result<Attempt, String> {
-        if self.busy { return Err("A sign-in is already running.".into()); }
-        let user = self.text(Field::Email).trim().to_string();
-        if !user.is_empty() && !valid_username(&user) {
+        if (method == Method::Password || !user.is_empty()) && !valid_username(&user) {
             return self.fail("Enter your email address or username.");
         }
-        let Some(server) = server_for(self.text(Field::Server), &user) else {
-            return self.fail("Enter your server address first.");
-        };
-        if let Err(e) = check_secure(&server) { return self.fail(&e); }
+        let server = self.text(Field::Server).trim().to_string();
+        if server.is_empty() {
+            let Some(domain) = address_domain(&user) else {
+                return self.fail("Enter your mail server or use a full email address to find it.");
+            };
+            if matches!(self.discovery, Discovery::Missing) { return self.fail(&no_server(domain)); }
+        } else if let Err(e) = check_secure(&server) { return self.fail(&e); }
+        if method == Method::Password && self.text(Field::Password).is_empty() {
+            return self.fail("Enter your password.");
+        }
         self.busy = true;
-        self.attempt += 1;
-        self.sso_busy = true;
         self.error = false;
-        self.status = "Continue in your browser\u{2026}".into();
-        Ok(Attempt::Sso { server, user, remember: self.remember })
+        if server.is_empty() || matches!(self.discovery, Discovery::Found { present_at: Some(_) }) {
+            self.waiting_for_server = Some(method);
+            self.status.clear();
+            return Ok(None);
+        }
+        self.attempt += 1;
+        self.sso_busy = method == Method::Sso;
+        let remember = self.remember;
+        let attempt = if self.sso_busy {
+            self.status = "Continue in your browser…".into();
+            Attempt::Sso { server, user, remember }
+        } else {
+            self.status = "Signing in…".into();
+            let pass = self.text(Field::Password).to_string();
+            let totp = if self.show_code { self.text(Field::Code).trim().into() } else { String::new() };
+            Attempt::Form { server, user, pass, totp, remember }
+        };
+        Ok(Some(attempt))
     }
 
     /// The attempt's answer. A failure shows its message and keeps what was typed, but a code
@@ -200,40 +194,68 @@ impl SignIn {
         true
     }
 
-    /// `resolved`, for attempt `id` only.
-    pub fn resolved_for(&mut self, id: u64, host: &str) -> bool {
-        if id != self.attempt { return false; }
-        self.resolved(host);
+    fn domain(&self) -> Option<&str> { address_domain(self.text(Field::Email).trim()) }
+
+    /// A lookup can start only on an email with a blank Server field.
+    pub fn start_discovery(&mut self) -> Option<(u64, String)> {
+        if !matches!(self.discovery, Discovery::Idle) || !self.text(Field::Server).trim().is_empty() { return None; }
+        let domain = self.domain()?.to_ascii_lowercase();
+        // Distinguish callbacks even when the entire form has been replaced.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.discovery = Discovery::Looking(id);
+        Some((id, domain))
+    }
+
+    pub fn discovery_landed(&mut self, id: u64, host: Option<&str>, present_at: u64) -> bool {
+        if !matches!(self.discovery, Discovery::Looking(current) if current == id)
+            || !self.text(Field::Server).trim().is_empty() { return false; }
+        if let Some(host) = host {
+            self.set_text(Field::Server, host);
+            self.discovery = Discovery::Found { present_at: Some(present_at) };
+        } else {
+            self.discovery = Discovery::Missing;
+            if self.waiting_for_server.take().is_some() {
+                self.busy = false;
+                let message = no_server(self.domain().unwrap_or_default());
+                let _ = self.fail(&message);
+            }
+        }
         true
     }
 
-    /// The email's domain answered at `host` (probed without credentials): the form shows it, and
-    /// the sign-in goes there.
-    pub fn resolved(&mut self, host: &str) {
-        self.resolved = Some(host.to_string());
-        self.edit_server = false;
-        self.set_text(Field::Server, host);
-    }
-
-    /// The email changed: a server filled in by the probe is not the new address's.
-    pub fn email_edited(&mut self) {
-        self.edit_server = false;
-        if let Some(h) = self.resolved.take() {
-            if self.text(Field::Server) == h { self.set_text(Field::Server, ""); }
+    /// Only resume authentication once the frame containing the discovered server was presented.
+    pub fn server_presented(&mut self, frame: u64) -> Option<Method> {
+        if let Discovery::Found { present_at } = &mut self.discovery {
+            if present_at.is_some_and(|first| frame >= first) {
+                *present_at = None;
+                if let Some(method) = self.waiting_for_server.take() {
+                    self.busy = false;
+                    return Some(method);
+                }
+            }
         }
+        None
     }
 
-    /// The line under the email: where the sign-in will go, and whether it is known.
+    pub fn address_edited(&mut self, field: Field) {
+        if field == Field::Email && matches!(self.discovery, Discovery::Found { .. }) {
+            self.set_text(Field::Server, "");
+        }
+        self.discovery = Discovery::Idle;
+    }
+
+    /// The line under Server and whether it describes a successful discovery.
     pub fn server_hint(&self) -> (String, bool) {
-        let typed = self.text(Field::Server).trim();
-        match (server_for(typed, self.text(Field::Email)), typed.is_empty()) {
-            (Some(s), true) => (format!("Will try {s} (no password sent yet)"), true),
-            (Some(s), false) if self.resolved.as_deref() == Some(typed) => (format!("Found {s} from your email domain"), true),
-            (Some(_), false) => ("Server: as typed below".to_string(), true),
-            (None, _) if valid_username(self.text(Field::Email)) && !self.text(Field::Email).contains('@') =>
-                ("Enter the mail server for this username.".to_string(), false),
-            (None, _) => ("The server is found from your email domain.".to_string(), false),
-        }
+        let server = self.text(Field::Server).trim();
+        let hint = match self.discovery {
+            Discovery::Found { .. } => return (format!("Found {server} from your email"), true),
+            _ if !server.is_empty() => "",
+            Discovery::Looking(_) => "Searching for your mail server…",
+            Discovery::Missing => "Enter your server's address.",
+            _ => "Leave blank to find your mail server from your email.",
+        };
+        (hint.into(), false)
     }
 
     pub fn part_at(&self, x: f32, y: f32) -> Option<Part> {
@@ -244,10 +266,13 @@ impl SignIn {
     pub fn rect(&self, part: Part) -> Option<Rect> { self.parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r) }
 }
 
+fn no_server(domain: &str) -> String {
+    format!("Couldn't find a mail server for {domain}. Enter your server's address.")
+}
+
 /// The card's size, and where it goes in `area`.
-pub fn card(area: Rect, shown_code: bool, server_field: bool) -> Rect {
-    // the mockup's 530 with the server as a line; its field and the code's add theirs
-    let h = 530.0 + if server_field { 46.0 } else { 0.0 } + if shown_code { 62.0 } else { 0.0 };
+fn card(area: Rect, shown_code: bool) -> Rect {
+    let h = 576.0 + if shown_code { 62.0 } else { 0.0 };
     let w = 400.0f32.min(area.w - 32.0).max(260.0);
     Rect::new((area.cx() - w / 2.0).round(), (area.cy() - h / 2.0).round().max(area.y + 12.0), w, h)
 }
@@ -268,7 +293,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     use mdshared_ui::controls::{button, field};
     p.fill(area, pal.title);
     let area = if f.manage_accounts { Rect::new(area.x, area.y, area.w, area.h - 24.0) } else { area };
-    let mut c = card(area, f.show_code, f.server_field());
+    let mut c = card(area, f.show_code);
     if f.manage_accounts { c.h += 24.0; }
     let (line, ink) = if f.status.is_empty() {
         ("Use your mail account. mdmail talks to it over JMAP.".to_string(), pal.muted)
@@ -319,31 +344,12 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
             f.parts.insert(0, (Part::ShowPassword, eye));
         }
         y += fh;
-        if fld == Field::Email {
-            if !f.server_field() {
-                // the found host as a line, its address a link that brings the field back
-                let host = f.resolved.clone().unwrap_or_default();
-                let cy = y + 15.0;
-                p.icon(icons::CHECK_CIRCLE, 14.0, x + 7.0, cy, pal.muted);
-                let mut tx = x + 22.0;
-                let lead = "Server: ";
-                p.text(Face::Ui, m.text_small, tx, cy, lead, pal.muted, w - 22.0);
-                tx += p.measure(Face::Ui, m.text_small, lead);
-                let hw = p.measure(Face::Ui, m.text_small, &host);
-                let hr = Rect::new(tx - 2.0, cy - 10.0, hw + 4.0, 20.0);
-                p.text(Face::Ui, m.text_small, tx, cy, &host, pal.accent, hw + 2.0);
-                if look.hover == Some(Part::ServerEdit) { p.fill(Rect::new(tx, cy + 8.0, hw, 1.0), pal.accent); }
-                if focused(Part::ServerEdit) && look.ring { mdshared_ui::focus::draw_ring(p, pal, hr, 4.0); }
-                f.parts.push((Part::ServerEdit, hr));
-                p.text(Face::Ui, m.text_small, tx + hw, cy, ", found from your email domain", pal.muted, (w - (tx + hw - x)).max(0.0));
-                y += 38.5;
-            } else {
-                // where the sign-in will go
-                let (hint, known) = f.server_hint();
-                p.icon(icons::CHECK, 12.0, x + 6.0, y + 13.0, if known && f.resolved.is_some() { pal.accent } else { pal.faint });
-                p.text(Face::Ui, m.text_small, x + 18.0, y + 13.0, &hint, pal.muted, w - 18.0);
-                y += 24.0;
-            }
+        if fld == Field::Server {
+            let (hint, found) = f.server_hint();
+            let inset = if found { 18.0 } else { 0.0 };
+            if found { p.icon(icons::CHECK_CIRCLE, 14.0, x + 7.0, y + 13.0, pal.accent); }
+            p.text(Face::Ui, m.text_small, x + inset, y + 13.0, &hint, pal.muted, w - inset);
+            y += 24.0;
         } else {
             y += 12.0;
         }
@@ -362,7 +368,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
         hovered: look.hover == Some(part), pressed: look.pressed == Some(part), focused: focused(part) && look.ring,
         disabled: f.busy, high_contrast: look.high_contrast, ..button::Look::default()
     };
-    button::draw(p, pal, b, if f.busy { "Signing in\u{2026}" } else { "Sign in" }, button::Kind::Primary, button::Look { default: true, ..bl(Part::SignIn) });
+    button::draw(p, pal, b, if f.busy && f.waiting_for_server.is_none() { "Signing in…" } else { "Sign in" }, button::Kind::Primary, button::Look { default: true, ..bl(Part::SignIn) });
     f.parts.push((Part::SignIn, b));
     y += 54.0;
     // or
@@ -453,25 +459,28 @@ mod tests {
     }
 
     #[test]
-    fn the_server_is_found_from_the_email() {
-        assert_eq!(server_for("", "robin@Example.COM"), Some("example.com".into()));
-        assert_eq!(server_for(" mail.example.org ", "robin@example.com"), Some("mail.example.org".into()), "a typed server wins");
-        assert_eq!(server_for("", "robin"), None);
-        assert_eq!(server_for("", "robin@localhost"), None);
+    fn only_the_domain_is_given_to_discovery() {
+        let mut f = SignIn::new("", "robin@Example.COM");
+        assert_eq!(f.start_discovery().unwrap().1, "example.com");
+        assert!(f.start_discovery().is_none(), "only one lookup for the current address");
+        for email in ["robin", "robin@localhost", "robin@http:evil.com", "robin@evil.com/x"] {
+            assert!(SignIn::new("", email).start_discovery().is_none());
+        }
     }
 
     #[test]
     fn the_form_asks_for_what_it_needs_and_takes_the_answer() {
         let mut f = SignIn::new("", "");
-        assert!(f.submit().is_err());
+        assert!(f.submit(Method::Password).is_err());
         assert!(f.error && f.status.contains("email"));
         f.set_text(Field::Email, "robin@example.com");
-        assert_eq!(f.submit().unwrap_err(), "Enter your password.");
+        assert_eq!(f.submit(Method::Password).unwrap_err(), "Enter your password.");
+        f.set_text(Field::Server, "example.com");
         f.set_text(Field::Password, "wrong");
-        let a = f.submit().unwrap();
+        let a = f.submit(Method::Password).unwrap().unwrap();
         assert!(f.busy);
-        assert!(f.submit().is_err(), "one sign-in at a time");
-        assert_eq!(a, Attempt::Form { server: "example.com".into(), user: "robin@example.com".into(), pass: "wrong".into(), totp: String::new(), remember: true, discover: true });
+        assert!(f.submit(Method::Password).is_err(), "one sign-in at a time");
+        assert_eq!(a, Attempt::Form { server: "example.com".into(), user: "robin@example.com".into(), pass: "wrong".into(), totp: String::new(), remember: true });
         f.landed(fake(&a));
         assert!(!f.busy && f.error);
         assert_eq!(f.status, "Wrong username, password or 2FA code");
@@ -481,7 +490,7 @@ mod tests {
         f.set_text(Field::Code, " 123456 ");
         f.set_text(Field::Password, "right");
         f.remember = false;
-        let a = f.submit().unwrap();
+        let a = f.submit(Method::Password).unwrap().unwrap();
         assert!(matches!(&a, Attempt::Form { totp, remember: false, .. } if totp == "123456"));
         f.landed(fake(&a));
         assert!(!f.error && f.status.is_empty());
@@ -490,31 +499,75 @@ mod tests {
     }
 
     #[test]
-    fn a_found_server_is_a_line_until_it_is_edited() {
+    fn no_password_attempt_until_a_pass_and_a_visible_server_field() {
         let mut f = SignIn::new("", "robin@example.com");
-        assert!(f.server_field(), "before the probe the field is on the form");
-        f.resolved("example.com");
-        assert!(!f.server_field() && !f.shown().contains(&Field::Server));
-        f.edit_server = true;
+        f.set_text(Field::Password, "right");
+        assert_eq!(f.submit(Method::Password), Ok(None));
+        let (id, _) = f.start_discovery().unwrap();
+        assert!(f.server_presented(20).is_none());
+        assert!(f.discovery_landed(id, Some("mail.example.com:8443"), 21));
         assert!(f.shown().contains(&Field::Server));
-        f.email_edited();
-        assert!(f.server_field() && !f.edit_server);
+        assert_eq!(f.text(Field::Server), "mail.example.com:8443");
+        assert!(f.server_presented(20).is_none());
+        let method = f.server_presented(21).unwrap();
+        assert!(matches!(f.submit(method), Ok(Some(Attempt::Form { server, pass, .. }))
+            if server == "mail.example.com:8443" && pass == "right"));
     }
 
     #[test]
     fn a_typed_server_is_not_probed_and_the_probe_result_shows() {
         let mut f = SignIn::new("", "robin@example.com");
-        assert!(f.server_hint().0.starts_with("Will try example.com"));
-        f.set_text(Field::Password, "x");
-        assert!(matches!(f.submit().unwrap(), Attempt::Form { discover: true, .. }));
-        f.landed(Err("x".into()));
-        f.resolved("example.com");
-        assert_eq!(f.text(Field::Server), "example.com");
-        assert!(f.server_hint().0.starts_with("Found example.com"));
-        f.email_edited();
-        assert_eq!(f.text(Field::Server), "", "a probed server does not stay for another address");
+        let (id, _) = f.start_discovery().unwrap();
+        f.discovery_landed(id, Some("mail.example.com"), 1);
+        assert_eq!(f.server_hint().0, "Found mail.example.com from your email");
+        f.address_edited(Field::Email);
+        assert_eq!(f.text(Field::Server), "");
+        let (id, _) = f.start_discovery().unwrap();
         f.set_text(Field::Server, "mail.example.org");
-        assert!(matches!(f.submit().unwrap(), Attempt::Form { discover: false, .. }));
+        f.address_edited(Field::Server);
+        assert!(!f.discovery_landed(id, Some("mail.example.com"), 2));
+        assert!(f.start_discovery().is_none());
+        f.address_edited(Field::Email);
+        f.set_text(Field::Password, "x");
+        assert!(matches!(f.submit(Method::Password), Ok(Some(Attempt::Form { server, .. })) if server == "mail.example.org"));
+    }
+
+    #[test]
+    fn ignores_old_results_even_after_editing_back_or_recreating_the_form() {
+        let mut f = SignIn::new("", "robin@example.com");
+        let (old, _) = f.start_discovery().unwrap();
+        for address in ["robin@example.org", "robin@example.com"] {
+            f.set_text(Field::Email, address);
+            f.address_edited(Field::Email);
+        }
+        let (new, _) = f.start_discovery().unwrap();
+        assert!(!f.discovery_landed(old, Some("old.example.com"), 1));
+        assert_eq!(f.text(Field::Server), "");
+        f = SignIn::new("", "robin@example.com");
+        let (current, _) = f.start_discovery().unwrap();
+        assert!(!f.discovery_landed(new, Some("old.example.com"), 1));
+        assert!(f.discovery_landed(current, Some("mail.example.com"), 1));
+    }
+
+    #[test]
+    fn sso_uses_the_discovered_host_and_shows_the_missing_server_error() {
+        let mut f = SignIn::new("", "robin@example.com");
+        let (id, _) = f.start_discovery().unwrap();
+        assert_eq!(f.submit(Method::Sso), Ok(None));
+        assert!(!f.sso_busy);
+        assert!(f.discovery_landed(id, Some("jmap.example.com:8443"), 4));
+        let method = f.server_presented(4).unwrap();
+        assert_eq!(f.submit(method), Ok(Some(Attempt::Sso {
+            server: "jmap.example.com:8443".into(), user: "robin@example.com".into(), remember: true,
+        })));
+
+        let mut f = SignIn::new("", "robin@example.com");
+        assert_eq!(f.submit(Method::Sso), Ok(None));
+        let (id, _) = f.start_discovery().unwrap();
+        assert!(f.discovery_landed(id, None, 5));
+        assert!(!f.busy && !f.sso_busy && f.error);
+        assert_eq!(f.status, "Couldn't find a mail server for example.com. Enter your server's address.");
+        assert_eq!(f.submit(Method::Sso), Err(f.status.clone()));
     }
 
     #[test]
@@ -533,43 +586,41 @@ mod tests {
         assert!(check_secure("https:/mail.example.com").is_err());
         assert!(check_secure("https://http:evil.com").is_err());
         assert!(check_secure("HtTp://mail.example.com").is_err());
-        assert_eq!(server_for("", "robin@http:evil.com"), None);
-        assert_eq!(server_for("", "robin@evil.com/x"), None);
         let mut g = SignIn::new("", "robin@http:evil.com");
         g.set_text(Field::Password, "x");
-        assert!(g.submit().is_err() && !g.busy);
+        assert!(g.submit(Method::Password).is_err() && !g.busy);
         let mut f = SignIn::new("http://mail.example.com", "robin@example.com");
         f.set_text(Field::Password, "x");
-        assert!(f.submit().is_err() && f.error && !f.busy);
-        assert!(f.sso().is_err() && !f.busy);
+        assert!(f.submit(Method::Password).is_err() && f.error && !f.busy);
+        assert!(f.submit(Method::Sso).is_err() && !f.busy);
     }
 
     #[test]
     fn a_principal_without_a_domain_needs_an_explicit_server() {
         let mut form = SignIn::new("stalwart", "mail");
         form.set_text(Field::Password, "fixture");
-        assert!(matches!(form.submit(), Ok(Attempt::Form { user, server, discover: false, .. })
+        assert!(matches!(form.submit(Method::Password), Ok(Some(Attempt::Form { user, server, .. }))
             if user == "mail" && server == "stalwart"));
         let mut sso = SignIn::new("stalwart", "mail");
-        assert!(matches!(sso.sso(), Ok(Attempt::Sso { user, .. }) if user == "mail"));
+        assert!(matches!(sso.submit(Method::Sso), Ok(Some(Attempt::Sso { user, .. })) if user == "mail"));
         for address in ["mail", "mail@", "@example.test", "a@b@example.test", "a@example..test", "a b@example.test"] {
             let mut f = SignIn::new("", address);
             f.set_text(Field::Password, "fixture");
-            assert!(f.submit().is_err(), "{address}");
-            assert!(f.sso().is_err(), "{address}");
+            assert!(f.submit(Method::Password).is_err(), "{address}");
+            assert!(f.submit(Method::Sso).is_err(), "{address}");
             assert!(!f.busy);
         }
         for server in ["https://", "https:///mail.example.test", "https://u@mail.example.test", "mail.example.test:"] {
             let mut f = SignIn::new(server, "mail@example.test");
             f.set_text(Field::Password, "fixture");
-            assert!(f.submit().is_err(), "{server}");
-            assert!(f.sso().is_err(), "{server}");
+            assert!(f.submit(Method::Password).is_err(), "{server}");
+            assert!(f.submit(Method::Sso).is_err(), "{server}");
         }
     }
 
     #[test]
     fn the_password_is_not_in_the_debug_text() {
-        let a = Attempt::Form { server: "s".into(), user: "u".into(), pass: "hunter2".into(), totp: "123456".into(), remember: true, discover: false };
+        let a = Attempt::Form { server: "s".into(), user: "u".into(), pass: "hunter2".into(), totp: "123456".into(), remember: true };
         let t = format!("{a:?}");
         assert!(!t.contains("hunter2") && !t.contains("123456"));
     }
@@ -577,7 +628,7 @@ mod tests {
     #[test]
     fn single_sign_on_can_be_cancelled() {
         let mut f = SignIn::new("sso.example.com", "");
-        f.sso().unwrap();
+        f.submit(Method::Sso).unwrap().unwrap();
         assert!(f.busy && f.sso_busy);
         f.cancel();
         assert!(!f.busy && !f.sso_busy && f.error);
@@ -585,7 +636,7 @@ mod tests {
         // a password sign-in has no cancel
         f.set_text(Field::Email, "a@example.com");
         f.set_text(Field::Password, "x");
-        f.submit().unwrap();
+        f.submit(Method::Password).unwrap().unwrap();
         f.cancel();
         assert!(f.busy);
     }
@@ -593,20 +644,17 @@ mod tests {
     #[test]
     fn a_cancelled_attempt_cannot_leave_the_next_one_waiting() {
         let mut f = SignIn::new("sso.example.com", "robin@example.com");
-        f.sso().unwrap();
+        f.submit(Method::Sso).unwrap().unwrap();
         let sso = f.attempt;
         f.cancel();
         assert!(!f.busy);
-        f.set_text(Field::Server, "");
         f.set_text(Field::Password, "right");
-        let a = f.submit().unwrap();
+        let a = f.submit(Method::Password).unwrap().unwrap();
         let pw = f.attempt;
         assert_ne!(sso, pw);
         // the cancelled one's answer arrives late: it shows nothing and changes nothing
         assert!(!f.landed_for(sso, Err("Signed out meanwhile.".into())));
         assert!(f.busy && !f.error);
-        assert!(!f.resolved_for(sso, "other.example"));
-        assert_eq!(f.text(Field::Server), "");
         // the current one's answer always lands, whatever the session generation did meanwhile
         assert!(f.landed_for(pw, fake(&a)));
         assert!(!f.busy && !f.error);
@@ -615,9 +663,9 @@ mod tests {
     #[test]
     fn single_sign_on_needs_a_server() {
         let mut f = SignIn::new("", "");
-        assert!(f.sso().is_err());
+        assert!(f.submit(Method::Sso).is_err());
         f.set_text(Field::Server, "sso.example.com");
-        let a = f.sso().unwrap();
+        let a = f.submit(Method::Sso).unwrap().unwrap();
         assert_eq!(a, Attempt::Sso { server: "sso.example.com".into(), user: String::new(), remember: true });
         assert!(f.status.contains("browser"));
         f.landed(fake(&a));

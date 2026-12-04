@@ -177,6 +177,7 @@ fn days_in_month(d: NaiveDate) -> u32 {
 fn nth_name(n: i64) -> &'static str { match n { -1 => "last", 1 => "first", 2 => "second", 3 => "third", _ => "fourth" } }
 
 pub struct Editor {
+    initial: Option<Form>,
     event: Option<Value>,
     occ: Option<(String, NaiveDateTime, NaiveDateTime)>,
     occ_id: Option<String>,
@@ -253,6 +254,7 @@ impl Editor {
         let list: Vec<(String, String, Rgb)> = cals.iter().filter(|c| ce::writable(c, false) && c["_shared"] != true || (c["_shared"] == true && ce::writable(c, false)))
             .map(|c| (c["id"].as_str().unwrap_or("").to_string(), ce::calendar_label(c), super::calendar_page::color_of(cals, c["id"].as_str().unwrap_or("")))).collect();
         Editor {
+            initial: None,
             event: None, occ: None, occ_id: None, series: false,
             title: { let mut t = FramedField::new().with_undo().with_placeholder("Add a title").with_face(Face::Semibold); t.set_escape_clears(false); t },
             location: plain("Add a place or a link", ""), notes: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.cal-notes"), notes_rect: Rect::default(), send: true,
@@ -280,6 +282,7 @@ impl Editor {
         let c = cals.iter().find(|c| c["id"] == id.as_str());
         e.default_alerts = ce::editor_defaults(None, c, &id, all_day);
         e.reserved = ce::reserved_alert_ids(cals, &id, None);
+        e.initial = Some(e.form());
         e
     }
 
@@ -330,6 +333,7 @@ impl Editor {
         e.occ_id = Some(occ_id);
         e.occ = occ;
         e.event = Some(event);
+        e.initial = Some(e.form());
         e
     }
 
@@ -359,11 +363,17 @@ impl Editor {
         if one { e.repeat = 0; e.custom = None; }
         e.organizer = true;
         e.organizer_email = e.me.first().cloned().unwrap_or_default();
+        // The copy is unsaved even before another field changes.
+        e.initial = None;
         e
     }
 
     /// Whether this editor makes a new event (a new one or a copy) rather than changing one.
     pub fn is_new(&self) -> bool { self.event.is_none() }
+
+    pub fn has_unsaved_changes(&self) -> bool {
+        !self.guest_tf.text().trim().is_empty() || self.cust.is_some() || self.initial.as_ref() != Some(&self.form())
+    }
 
     /// The calendars the editor's list offers (tests).
     #[cfg(test)]

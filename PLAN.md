@@ -2797,6 +2797,21 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Tray Open and Quit apply immediately, including when a hidden sign-in form has a mailto waiting. New Message and Check Mail still wait for the account transition.
 - Draft saves compute missing attachment metadata from the files present in that revision. The warning clears only after the server confirms a save with the replacement, and removing it before saving keeps the original warning.
 
+## v34-crossacct
+
+- Post-export mail actions retain the exported reader row’s LoginId, JMAP account and message ID. Masked senders stay within the current login and account, and the read-receipt guard uses the resolved login, account and email ID in all views.
+- A switch with an edited contact or event offers Save, Discard and Cancel. Save uses the outgoing editor’s normal write and waits for confirmation. A rejected push session uses the switch’s synchronous composer recovery path before dropping the view.
+- Basic and OAuth logins to the same principal may share tags through settings sync. The owner accepted this behavior, as with shared calendar colors.
+- Windows passed 2,405 unit tests and two integration tests, with 46 ignored. The release built with zero warnings. All 44 probes passed across ten private-desktop captures. Both themes passed the notification-switch checks and push rejection recovery using fixture profiles. Comparisons are in `../review/img/v34-crossacct/`.
+
+## v34-discover
+
+- A blank Server field looks up the email domain's JMAP SRV records on Windows. It tries their HTTPS targets and ports by priority and weight, then tries the domain, mail subdomain and jmap subdomain. Each HTTPS probe gets a two-second deadline and uses the existing same-origin redirect rule.
+- The form debounces address edits, ignores outdated lookups, and shows the winning address in the editable Server field. Password and browser sign-in share discovery and wait for the discovered address to be presented. An explicit server goes directly to sign-in. If all candidates fail, the form asks for a server address.
+- Tests use a fake resolver, a fake prober and a Windows DNS record fixture. The private-desktop sign-in mockups use a demo server and an isolated profile. Review images are under `../review/img/v34-discover/`.
+- Windows passed 2,407 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All four light and dark mockshot probes passed. Background interaction also verified that editing the email preserves a typed server and that the form shows discovery after tray reopen.
+- Merged origin/main at `4fafcc2`. The merged Windows run passed 2,411 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All four light and dark sign-in probes passed on the private desktop. Review images are under `../review/img/v34-discover/merge-4fafcc2/`.
+
 ## v34-archive — personal Stalwart accounts
 
 - The archive starts at `4f58f5c`. Group commits and restoration steps are listed in [docs/ARCHIVE.md](docs/ARCHIVE.md). Existing server objects were left in place.
@@ -2804,3 +2819,6 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Mark unstarted work and archived parity rows `deferred`. Track outgoing phishing reports separately from the warning and link blocking kept for marked messages.
 - The full offline suite passed 2,252 unit tests and two integration tests, with 43 ignored. The release built with zero warnings. The privacy and parity checks passed, with 53 deferred parity rows.
 - The tagged baseline passed 264 probes across 46 screens, including the supplemental captures. The release passed 232 probes across 42 light and dark screens. Every app window ran on an unswitched private desktop. See `../review/img/v34-archive/` for both sets.
+- Merged main at `ca55834`. Kept sign-in discovery and the cross-account protections for read receipts, masked senders, post-export actions, editor saves and rejected-session draft recovery. The owner confirmed that only outbound phishing reporting is archived. Marked messages still show a warning and block links.
+- After the merge, Windows passed 2,262 unit tests and both integration tests, with 43 ignored. The release built without warnings, and the privacy and parity checks passed.
+- All 236 probes across 44 light and dark captures passed on the unswitched private desktop. Contact Save and Cancel, Calendar Save, Discard and Cancel, and rejected-session draft recovery also passed in both themes. Captures are in `../review/img/v34-archive/after-merge-ca55834/`.

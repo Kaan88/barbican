@@ -9,6 +9,16 @@ use crate::parked::{self, Save, Step, Then};
 use crate::compose;
 use crate::ui::composer::{self, Composer};
 use mdshared_ui::controls::button;
+use super::folder_menu::{Ask, EditorKind};
+
+pub(super) enum AccountChange {
+    Switch(String, Option<crate::notify::MailRef>),
+    Add,
+    Repair(Account),
+    SignOut,
+}
+
+struct EditorChange { source: String, editor: EditorKind, change: AccountChange }
 
 /// What the status line says when a composer was parked.
 pub(super) const PARKED_NOTE: &str = "Draft kept: its chip at the bottom brings it back.";
@@ -55,6 +65,7 @@ pub(super) struct Dock {
     /// An account switch or sign-out asked failed drafts to be saved again: their answer says
     /// whether it can go now.
     switch_wait: bool,
+    editor_change: Option<EditorChange>,
     /// The open composer's recovery entry (`crate::recovery`) and the content it holds.
     rec_written: Option<String>,
     rec_key: u64,
@@ -416,15 +427,104 @@ impl Shell {
 
     // ---------------- account switch, sign-out ----------------
 
+    pub(super) fn editor_change_pending(&self) -> bool { self.dock.editor_change.is_some() }
+
+    pub(super) fn editor_write_pending(&self) -> bool {
+        match self.dock.editor_change.as_ref().map(|pending| pending.editor) {
+            Some(EditorKind::Contact) => self.contacts.page.as_ref().is_some_and(|page| page.busy.is_some()),
+            Some(EditorKind::Calendar) => self.cal.page.as_ref().and_then(|page| page.editor.as_ref()).is_some_and(|editor| editor.busy),
+            None => false,
+        }
+    }
+
+    pub(super) fn guard_editor_change(&mut self, cx: &mut Cx<'_, Msg>, change: AccountChange) -> bool {
+        let contact = self.contacts.page.as_mut().filter(|page| page.editing());
+        let calendar = self.cal.page.as_ref().filter(|page| page.editor.is_some());
+        if self.dock.editor_change.is_some()
+            || contact.as_ref().is_some_and(|page| page.busy.is_some())
+            || calendar.is_some_and(|page| page.has_ask() || page.editor.as_ref().is_some_and(|editor| editor.busy))
+        {
+            self.status = "Finish saving your changes before changing accounts.".into();
+            cx.request_redraw_all();
+            return false;
+        }
+        let editor = if contact.is_some_and(|page| page.has_unsaved_changes()) {
+            EditorKind::Contact
+        } else if calendar.and_then(|page| page.editor.as_ref()).is_some_and(|editor| editor.has_unsaved_changes()) {
+            EditorKind::Calendar
+        } else { return true; };
+        self.dock.editor_change = Some(EditorChange { source: self.editor_change_source(), editor, change });
+        self.menu = None;
+        self.ask_open(Ask::SaveEditor(editor));
+        cx.request_redraw_all();
+        false
+    }
+
+    fn editor_change_source(&self) -> String {
+        match &self.session {
+            Session::Live { client } => client.state_key(),
+            _ => self.rec_account(),
+        }
+    }
+
+    pub(super) fn answer_editor_change(&mut self, cx: &mut Cx<'_, Msg>, editor: EditorKind, choice: crate::ui::confirm::SaveChoice) {
+        use crate::ui::confirm::SaveChoice;
+        let Some(pending) = self.dock.editor_change.take() else { return };
+        if pending.editor != editor || pending.source != self.editor_change_source() { return; }
+        match choice {
+            SaveChoice::Cancel => {}
+            SaveChoice::Discard => {
+                match editor {
+                    EditorKind::Contact => self.contacts_close_editor(),
+                    EditorKind::Calendar => if let Some(page) = self.cal.page.as_mut() { page.cancel_ask(); page.editor = None; },
+                }
+                self.resume_editor_change(cx, pending.change);
+            }
+            SaveChoice::Save => match editor {
+                EditorKind::Contact => {
+                    let Some(act) = self.contacts.page.as_mut().map(|page| page.save()) else { return };
+                    if matches!(act, crate::ui::contacts_page::Act::Save(_)) { self.dock.editor_change = Some(pending); }
+                    self.go_view(cx, RailItem::Contacts);
+                    self.contacts_act(cx, act);
+                }
+                EditorKind::Calendar => {
+                    let Some(page) = self.cal.page.as_mut() else { return };
+                    let act = page.press_save();
+                    if matches!(act, crate::ui::calendar_page::Act::Save(_)) || page.has_ask() { self.dock.editor_change = Some(pending); }
+                    self.go_view(cx, RailItem::Calendar);
+                    self.cal_act(cx, act);
+                }
+            },
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn editor_save_done(&mut self, cx: &mut Cx<'_, Msg>, editor: EditorKind, saved: bool) {
+        if self.dock.editor_change.as_ref().is_none_or(|pending| pending.editor != editor) { return; }
+        if let Some(pending) = self.dock.editor_change.take().filter(|pending| saved && pending.source == self.editor_change_source()) {
+            self.resume_editor_change(cx, pending.change);
+        }
+    }
+
+    fn resume_editor_change(&mut self, cx: &mut Cx<'_, Msg>, change: AccountChange) {
+        match change {
+            AccountChange::Switch(login, message) => {
+                if let Some(index) = self.accounts.iter().position(|row| row.login.key == login) {
+                    self.switch_account(cx, index, message);
+                } else { self.status = "That account is no longer available.".into(); }
+            }
+            AccountChange::Add => self.add_account(cx),
+            AccountChange::Repair(account) => self.repair_account_row(cx, &account),
+            AccountChange::SignOut => self.sign_out(cx),
+        }
+    }
+
     /// Every route that can leave or remove an account must let its drafts finish saving first.
     pub(super) fn prepare_account_change(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if self.switching || self.signing_out {
             self.status = "Still changing accounts. Wait for it to finish.".into();
-        } else if let Some(composer) = self.composer.as_mut() {
-            composer.sync_body();
-            let fields = composer.saved_form();
-            self.recovery_tick(compose::content_key(&fields), &fields);
-            self.status = if self.composer.as_ref().is_some_and(|composer| composer.recovery_failed) {
+        } else if self.composer.is_some() {
+            self.status = if !self.write_open_composer_recovery() {
                 crate::recovery::WRITE_FAILED.into()
             } else { "Send or close the message you are writing first.".into() };
         } else {
@@ -432,6 +532,15 @@ impl Shell {
         }
         cx.request_redraw_all();
         false
+    }
+
+    /// Flush the body and persist unsaved text under the outgoing login before leaving it.
+    pub(super) fn write_open_composer_recovery(&mut self) -> bool {
+        let Some(composer) = self.composer.as_mut() else { return true };
+        composer.sync_body();
+        let fields = composer.saved_form();
+        self.recovery_tick(compose::content_key(&fields), &fields);
+        self.composer.as_ref().is_none_or(|composer| !composer.recovery_failed)
     }
 
     /// An account switch or sign-out while parked drafts are not on the server: failed ones are
@@ -845,6 +954,41 @@ fn toast_bottom(h: f32, dock_top: Option<f32>, footer_top: Option<f32>, least: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_only_an_editor_note_still_requires_an_account_switch_decision() {
+        let mut contact = crate::ui::contacts_page::Page::new();
+        contact.start_new();
+        assert!(!contact.has_unsaved_changes());
+        let crate::ui::contacts_page::Mode::Edit(editor) = &mut contact.mode else { panic!("missing contact editor") };
+        editor.notes.set_text("Unsent contact notes");
+        assert!(contact.has_unsaved_changes());
+
+        let mut event = crate::ui::calendar_editor::Editor::edit(json!({"id":"event", "start":"2026-12-04T12:00:00", "duration":"PT1H"}),
+            "event".into(), None, &[], vec![]);
+        assert!(!event.has_unsaved_changes());
+        event.set_notes("Unsent event notes");
+        assert!(event.has_unsaved_changes());
+    }
+
+    #[test]
+    fn a_forced_account_exit_flushes_the_body_under_the_outgoing_login() {
+        let mut shell = Shell::new(true);
+        shell.session = Session::Demo { account: 0 };
+        crate::autosave::reset();
+        let opening = compose::start(compose::ComposeKind::New, None, "fixture@example.test", &[]);
+        let mut k = Composer::new("New message", "", &opening);
+        assert!(k.insert_body_text("Last keystrokes before the connection was rejected"));
+        k.body_dirty = true;
+        shell.composer = Some(k);
+        let login = shell.rec_account();
+        assert!(shell.write_open_composer_recovery());
+        let id = shell.composer.take().unwrap().recovery;
+        let entries = crate::recovery::left_for(&login, &[]);
+        assert!(entries.iter().any(|draft| draft.id == id && draft.text == "Last keystrokes before the connection was rejected"));
+        assert!(!crate::recovery::left_for(&shell.demo_login(1), &[]).iter().any(|draft| draft.id == id));
+        crate::recovery::remove_checked(&id).unwrap();
+    }
 
     #[test]
     fn recovery_protects_all_drafts_before_starting_any_saves() {

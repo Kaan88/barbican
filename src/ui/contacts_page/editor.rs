@@ -57,6 +57,7 @@ pub struct Editor {
     pub orig: Option<Value>,
     pub fields: Vec<Field>,
     form: Form,
+    initial: (Form, Vec<Field>, Option<String>),
     pub inputs: Vec<Inp>,
     pub notes: TextArea,
     notes_rect: Rect,
@@ -94,10 +95,12 @@ impl Editor {
         };
         let name = [form.given.as_str(), form.surname.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let has_photo = card.is_some_and(|c| c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo")));
+        let book = crate::contacts::default_book_in(&writable);
+        let initial = (form.clone(), fields.clone(), book.clone());
         let mut e = Editor {
             orig: card.cloned(), fields, notes: crate::ui::caret::style(TextArea::with_text(&form.notes)).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.contact-notes"),
-            form, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
-            book: crate::contacts::default_book_in(&writable), books, groups, error: None, scroll: 0.0, area: Rect::default(), content_h: 0.0,
+            form, initial, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
+            book, books, groups, error: None, scroll: 0.0, area: Rect::default(), content_h: 0.0,
             initials: String::new(), name_for_tile: name,
         };
         e.build_inputs();
@@ -106,6 +109,12 @@ impl Editor {
     }
 
     pub fn is_new(&self) -> bool { self.orig.is_none() }
+
+    pub fn has_unsaved_changes(&mut self) -> bool {
+        self.sync();
+        self.form != self.initial.0 || self.fields != self.initial.1 || self.book != self.initial.2
+            || !matches!(self.photo, PhotoEdit::Unchanged)
+    }
 
     /// Fills a new contact's first email row and first name (the message body's "Add to
     /// contacts": the address of a mail link and the name shown with it).

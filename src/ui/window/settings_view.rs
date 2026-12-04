@@ -647,7 +647,8 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) {
+    pub(super) fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) {
+        if !self.guard_editor_change(cx, dock::AccountChange::Repair(account.clone())) { return; }
         if !self.prepare_account_change(cx) { return; }
         if matches!(self.session, Session::SignIn(_)) { self.close_offline_accounts(cx); }
         else { self.add_account(cx); }
@@ -657,6 +658,7 @@ impl Shell {
         self.signin.manage_accounts = true;
         self.signin.repair_login = Some(account.login.key.clone());
         self.signin.status = "Check your email address or username and mail server, then sign in again.".into();
+        self.timers.arm(Timer::SigninDiscovery, cx.now());
         self.focus.focus(Fid::Sign(signin::Part::Field(if user.is_empty() { signin::Field::Email } else { signin::Field::Password })));
         cx.request_redraw_all();
     }

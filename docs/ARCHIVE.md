@@ -56,7 +56,7 @@ Parity rows: `G-051`, `G-054`, `S-externalSenderLabel`. Restore with `git revert
 
 Remove the report address and format, report menus and submission and undo flows. Delete `src/phish.rs` and `src/phishflow.rs`. Keep the reader warning and link blocking for messages marked `$phishing`.
 
-Parity rows: `G-050 (G-049 retained)`. Restore with `git revert 3df20f3` and reconcile later edits in the affected files.
+Group I archives only `G-050`. The owner confirmed that `G-049` stays active. Messages marked `$phishing` show a warning and block links. Restore with `git revert 3df20f3` and reconcile later edits in the affected files.
 
 ### J. Composer @mentions
 
@@ -108,20 +108,22 @@ Parity rows: `G-011`. Restore with `git revert 56d4c71` and reconcile later edit
 
 ## Restoring one group
 
-A three-way simulation from the archive branch found that C, I, K, L, N, P and Q apply without a textual conflict. The other groups need these files reconciled with subsequent removal commits.
+A three-way simulation after merging main at `ca55834` found that C, K, L, N and P revert without a textual conflict. Main added new conflict paths for E, J and Q. B, D and G already conflicted in files that main also changed. I now also conflicts in the parity file, where the owner confirmed G-049 stays active.
 
-| Group | Files that need reconciliation |
-| --- | --- |
-| A | `spec/parity.csv`, `src/app.rs` |
-| B | `src/contacts_x/activity.rs`, `src/ui/window/calendar_view.rs` |
-| D | `docs/mockups/index.html`, `src/reader.rs`, `src/ui/window/reading.rs` |
-| E | `src/livesync.rs`, `src/ui/window.rs` |
-| F | `docs/mockups/contacts-list-detail.html`, `docs/mockups/index.html` |
-| G | `spec/parity.csv`, `src/ui/window/composing.rs` |
-| H | `spec/parity.csv` |
-| J | `src/ui/window/composing.rs` |
-| M | `src/a11y.rs`, `src/settings.rs` |
-| O | `spec/parity.csv` |
+| Group | Files that need reconciliation | Conflict files also changed by main |
+| --- | --- | --- |
+| A | `spec/parity.csv`, `src/app.rs` | — |
+| B | `src/contacts_x/activity.rs`, `src/ui/window/calendar_view.rs` | `src/ui/window/calendar_view.rs` |
+| D | `docs/mockups/index.html`, `src/reader.rs`, `src/ui/window/reading.rs` | `src/reader.rs`, `src/ui/window/reading.rs` |
+| E | `src/livesync.rs`, `src/ui/timers.rs`, `src/ui/window.rs` | `src/ui/timers.rs`, `src/ui/window.rs` |
+| F | `docs/mockups/contacts-list-detail.html`, `docs/mockups/index.html` | — |
+| G | `spec/parity.csv`, `src/ui/window/composing.rs` | `src/ui/window/composing.rs` |
+| H | `spec/parity.csv` | — |
+| I | `spec/parity.csv` | — |
+| J | `src/ui/window.rs`, `src/ui/window/composing.rs` | `src/ui/window.rs`, `src/ui/window/composing.rs` |
+| M | `src/a11y.rs`, `src/settings.rs` | — |
+| O | `spec/parity.csv` | — |
+| Q | `src/ui/contacts_page/editor.rs` | `src/ui/contacts_page/editor.rs` |
 
 ## Safety and compatibility retained
 
@@ -135,7 +137,7 @@ A three-way simulation from the archive branch found that C, I, K, L, N, P and Q
 
 - Existing draft classification and recipient snapshots stay in the draft/recovery and retry paths. The rich editor engine, formatted drafts and signature editor stay in the plan.
 
-- The optional outbound phishing report is archived. Automatic approval review rejected removing link blocking. Existing marked messages continue to show a warning and block links.
+- The owner retained the warning and link blocking for messages marked as phishing. The archive covers outbound reporting.
 
 - The Assistant’s raw JMAP tool stays read-only. The Accounts lane’s LoginId storage and refresh guards remain in use.
 

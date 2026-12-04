@@ -2,7 +2,9 @@
 mock = "cal-event-editor"
 demo = "mockups"
 theme = "dark"
-steps = ["cal open", "cal view week", "cal goto 2026-11-26", "cal edit e-q3", "sleep 1"]
+steps = ["cal open", "cal view week", "cal goto 2026-11-26", "cal edit e-q3",
+    "cal title Unsaved fixture", "fixture-toast-account 1", 'drag-state ?? SaveEditor(Calendar)', "key Escape",
+    'cal state ?? Unsaved fixture', "cal cancel", "cal edit e-q3", "sleep 1"]
 
 [[probe]]
 id = "CAL.card-left"

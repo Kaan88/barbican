@@ -511,7 +511,12 @@ impl Page {
 
     pub fn close_editor(&mut self) { if self.editing() { self.mode = Mode::View; } }
 
-    fn save(&mut self) -> Act {
+    pub fn has_unsaved_changes(&mut self) -> bool {
+        let Mode::Edit(editor) = &mut self.mode else { return false };
+        editor.has_unsaved_changes()
+    }
+
+    pub fn save(&mut self) -> Act {
         let Mode::Edit(ed) = &mut self.mode else { return Act::None };
         match ed.collect() {
             Ok((form, fields)) => Act::Save(Box::new(SaveJob {

@@ -219,7 +219,7 @@ pub fn probe_verdict(base: &str, status: u16, www_authenticate: Option<&str>, bo
     let host = base.split("://").nth(1).unwrap_or(base).trim_end_matches('/').to_string();
     let looks_like_jmap = match status {
         // asks for Basic or Bearer credentials, as a JMAP server does
-        401 => www_authenticate.map(str::to_ascii_lowercase).is_some_and(|h| h.contains("basic") || h.contains("bearer")),
+        401 => www_authenticate.is_some_and(probe_auth_challenge),
         // a session resource: JSON with the core capability
         200 => body.is_some_and(|b| b["capabilities"]["urn:ietf:params:jmap:core"].is_object()),
         s => return Err(format!("No JMAP server found at {host} (/.well-known/jmap answered {s}). Enter your server's address.")),
@@ -227,19 +227,42 @@ pub fn probe_verdict(base: &str, status: u16, www_authenticate: Option<&str>, bo
     if looks_like_jmap { Ok(host) } else { Err(format!("{host} answered, but it does not look like a JMAP server. Enter your server's address.")) }
 }
 
-/// Finds the server for a sign-in whose address was not typed: asks `/.well-known/jmap` on
-/// `server` WITHOUT credentials (blocking), so the password goes nowhere before the host is known
-/// to be a JMAP server. The DNS SRV lookup (`_jmap._tcp`) is not done: nothing here resolves SRV.
+fn probe_auth_challenge(header: &str) -> bool {
+    let mut quoted = false;
+    let mut escaped = false;
+    header.split(|c| {
+        if escaped { escaped = false; return false; }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => return true,
+            _ => {}
+        }
+        false
+    }).any(|part| {
+        let part = part.trim();
+        let end = part.find(|c: char| c.is_ascii_whitespace() || c == '=').unwrap_or(part.len());
+        let (scheme, rest) = part.split_at(end);
+        !rest.trim_start().starts_with('=') && (scheme.eq_ignore_ascii_case("Basic") || scheme.eq_ignore_ascii_case("Bearer"))
+    })
+}
+
+fn probe_request(http: &reqwest::blocking::Client, url: &str, remaining: std::time::Duration) -> reqwest::blocking::RequestBuilder {
+    http.get(url).header("Accept", "application/json").timeout(remaining)
+}
+
+/// Probe a discovered HTTPS authority without credentials, with one deadline across redirects.
 pub fn probe(server: &str) -> R<String> {
-    let base = normalize_base(server);
-    let http = http_client(Some(std::time::Duration::from_secs(10)))?;
+    let base = format!("https://{server}");
+    let timeout = std::time::Duration::from_secs(2);
+    let http = http_client(Some(timeout))?;
+    let deadline = std::time::Instant::now() + timeout;
     let resp = crate::redirect::send(&format!("{base}/.well-known/jmap"), true,
-        |u| http.get(u).header("Accept", "application/json"))
-        .map_err(|e| format!("Could not reach {}: {e} Enter your server's address.", base.split("://").nth(1).unwrap_or(&base)))?;
+        |u| probe_request(&http, u, deadline.saturating_duration_since(std::time::Instant::now())))?;
     let status = resp.status().as_u16();
-    let www = resp.headers().get(reqwest::header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()).map(String::from);
+    let www = resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(", ");
     let body: Option<Value> = if status == 200 { resp.json().ok() } else { None };
-    probe_verdict(&base, status, www.as_deref(), body.as_ref())
+    probe_verdict(&base, status, Some(&www), body.as_ref())
 }
 
 /// With MDMAIL_JMAP_TRACE=<file>, append each request's method names and the response
@@ -3751,11 +3774,26 @@ mod tests {
         assert_eq!(probe_verdict("https://example.com", 401, Some("bearer"), None).unwrap(), "example.com");
         assert!(probe_verdict("https://example.com", 401, None, None).is_err(), "a bare 401 is any web server");
         assert!(probe_verdict("https://example.com", 401, Some("Negotiate"), None).is_err());
+        assert!(probe_verdict("https://example.com", 401, Some("Digest realm=\"test, Basic\""), None).is_err());
+        assert!(probe_verdict("https://example.com", 401, Some("Basicity"), None).is_err());
+        assert!(probe_verdict("https://example.com", 401, Some("Negotiate, bEaReR realm=\"jmap\""), None).is_ok());
         assert_eq!(probe_verdict("https://example.com", 200, None, Some(&session)).unwrap(), "example.com");
         assert!(probe_verdict("https://example.com", 200, None, Some(&json!({"hello": 1}))).is_err(), "a 200 page is not a session");
         assert!(probe_verdict("https://example.com", 200, None, None).is_err());
         assert!(probe_verdict("https://example.com", 404, Some("Basic"), None).unwrap_err().contains("No JMAP server"));
         assert!(probe_verdict("https://example.com", 500, None, None).is_err());
+    }
+
+    #[test]
+    fn discovery_request_has_no_credentials() {
+        let http = http_client(Some(std::time::Duration::from_secs(2))).unwrap();
+        let request = probe_request(&http, "https://mail.example.com:8443/.well-known/jmap", std::time::Duration::from_secs(1)).build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(request.url().port(), Some(8443));
+        assert_eq!(request.headers().len(), 1);
+        assert_eq!(request.headers()[reqwest::header::ACCEPT], "application/json");
+        assert!(request.body().is_none());
+        assert!(request.url().username().is_empty() && request.url().password().is_none());
     }
 
     #[test]
