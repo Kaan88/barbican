@@ -255,6 +255,16 @@ fn basic_credentials(header: &str) -> Option<(String, String)> {
     Some((u, p))
 }
 
+/// Account-level grants, with the primary mapping for servers that omit accountCapabilities.
+pub fn account_supports(session: &Value, cap: &str, account: &str) -> bool {
+    if account.is_empty() { return false; }
+    if let Some(accounts) = session["accounts"].as_object() {
+        let Some(record) = accounts.get(account) else { return false };
+        if let Some(caps) = record["accountCapabilities"].as_object() { return caps.contains_key(cap); }
+    }
+    session["primaryAccounts"][cap] == account
+}
+
 impl Client {
     /// Password (or app password) sign-in. `totp` is appended Stalwart-style as `password$code`.
     pub fn connect(server: &str, user: &str, pass: &str, totp: &str) -> R<Client> {
@@ -584,9 +594,12 @@ impl Client {
         self.session["primaryAccounts"][cap].as_str().map(String::from).unwrap_or_else(|| self.account.clone())
     }
 
-    pub fn current_primary_account(&self, cap: &str) -> String {
-        self.live.read().unwrap_or_else(|e| e.into_inner())["primaryAccounts"][cap].as_str()
-            .map(str::to_owned).unwrap_or_else(|| self.account_for(cap))
+    pub fn current_granted_account(&self, cap: &str, source: Option<&str>) -> Option<String> {
+        if self.is_rejected() { return None; }
+        let session = self.live.read().unwrap_or_else(|e| e.into_inner());
+        let account = source.or_else(|| session["primaryAccounts"][cap].as_str())
+            .unwrap_or_else(|| self.session["primaryAccounts"][cap].as_str().unwrap_or(&self.account));
+        account_supports(&session, cap, account).then(|| account.to_owned())
     }
 
     /// A capability's account-level object (RFC 8620 §2 accountCapabilities), falling back to the

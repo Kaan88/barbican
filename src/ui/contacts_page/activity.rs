@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -129,12 +129,12 @@ fn event_row(a: &Activity, i: usize) -> Option<&timeline::EventRow> {
 
 pub(super) fn detail_action(hit: Hit) -> bool {
     matches!(hit, Hit::MailPages | Hit::MailPrevious | Hit::MailNext | Hit::MailRetry | Hit::EventRetry | Hit::MailHeading | Hit::EventHeading
-        | Hit::ActivityMail(_) | Hit::ActivityEvent(_) | Hit::Related(_) | Hit::CreateRelated(_))
+        | Hit::ActivityMail(_) | Hit::ActivityEvent(_) | Hit::Related(_) | Hit::CreateRelated(_) | Hit::RetryRead)
 }
 
 impl Page {
     pub(super) fn sync_activity(&mut self) {
-        let key = self.detail.as_ref().filter(|d| !d.emails.is_empty() && !self.activity_reload.contains_key(&d.id)).and_then(|d| Some(ActivityKey {
+        let key = self.detail.as_ref().filter(|d| !d.emails.is_empty()).and_then(|d| Some(ActivityKey {
             account: d.account.clone(), contact: d.id.clone(), revision: contacts::card_revision(&d.id)?,
             addrs: timeline::addresses(&d.emails),
         }));
@@ -213,19 +213,6 @@ impl Page {
             self.pressed = None;
             if matches!(self.kb, Kb::Detail(_)) { self.kb = Kb::List; }
         }
-    }
-
-    /// Until a subsequent read confirms this write, the installed card may still be the old one.
-    pub fn await_activity_reload(&mut self, id: &str) {
-        self.activity_write += 1;
-        self.activity_reload.insert(id.into(), self.activity_write);
-        self.evict_activity_for(id);
-    }
-
-    pub fn activity_reload_snapshot(&self) -> HashMap<String, u64> { self.activity_reload.clone() }
-
-    pub fn confirm_activity_reload(&mut self, started: &HashMap<String, u64>, read: impl Fn(&str) -> bool) {
-        self.activity_reload.retain(|id, write| started.get(id) != Some(write) || !read(id));
     }
 
     pub fn activity_account(&self) -> Option<&str> { self.activity.as_ref().map(|a| a.key.account.as_str()) }
@@ -361,6 +348,7 @@ impl Page {
     }
 
     pub(super) fn activate_detail(&mut self, hit: Hit, anchor: Rect) -> Act {
+        if hit == Hit::RetryRead { return self.retry_saved_read(); }
         if let Hit::Related(i) | Hit::CreateRelated(i) = hit { return self.related_action(i, hit, anchor); }
         self.maintain_cached_activity();
         let Some(a) = self.activity.as_mut() else { return Act::None };
@@ -784,38 +772,40 @@ mod tests {
     }
 
     #[test]
-    fn saved_and_deleted_cards_wait_for_a_read_after_the_write() {
+    fn failed_saved_read_keeps_the_card_locked_and_retry_installs_the_fresh_card() {
         let mut p = page();
         let (before, _) = p.mail_wanted().unwrap();
-        let old_read = p.activity_reload_snapshot();
-        p.await_activity_reload("a");
+        p.await_saved_read("a");
         assert!(!before.current());
-        p.confirm_activity_reload(&old_read, |_| true);
+        assert_eq!(p.start_saved_reads(), ["a"]);
         p.refresh();
+        p.start_edit();
+        assert!(!p.editing());
         assert!(p.mail_wanted().is_none() && p.events_wanted().is_none());
-        let save_read = p.activity_reload_snapshot();
-        p.confirm_activity_reload(&save_read, |_| false);
-        p.refresh();
+        p.finish_saved_read("a", Err("Connection lost".into()));
+        assert!(matches!(p.saved_reads.get("a"), Some(SavedRead::Failed(e)) if e == "Connection lost"));
+        draw(&mut p);
+        assert!(p.activity_hit(Hit::RetryRead).is_some());
+        p.start_edit();
+        assert!(!p.editing() && p.detail.is_none());
         assert!(p.mail_wanted().is_none());
 
-        let mut cards = contacts::cards();
-        cards.iter_mut().find(|c| c["id"] == "a").unwrap()["emails"]["e"]["address"] = json!("new@example.test");
-        contacts::install(vec![], cards.clone());
-        p.confirm_activity_reload(&save_read, |id| id == "a");
-        p.refresh();
+        assert_eq!(p.key(&KeyName::Tab, Mods::default(), None), Act::Redraw);
+        assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::RetryRead);
+        assert_eq!(p.start_saved_reads(), ["a"]);
+        let mut card = contacts::card("a").unwrap();
+        card["emails"]["e"]["address"] = json!("new@example.test");
+        p.finish_saved_read("a", Ok(Some(card)));
         let (after, _) = p.mail_wanted().unwrap();
         assert_eq!(after.key.addrs, BTreeSet::from(["new@example.test".into()]));
-
-        p.await_activity_reload("a");
-        p.confirm_activity_reload(&save_read, |_| true);
-        p.refresh();
+        p.start_edit();
+        assert!(p.editing());
+        p.close_editor();
+        p.await_saved_read("a");
         assert!(!after.current());
         assert!(p.mail_wanted().is_none());
-        let delete_read = p.activity_reload_snapshot();
-        cards.retain(|c| c["id"] != "a");
-        contacts::install(vec![], cards);
-        p.confirm_activity_reload(&delete_read, |_| true);
-        p.refresh();
+        assert_eq!(p.start_saved_reads(), ["a"]);
+        p.finish_saved_read("a", Ok(None));
         assert_eq!(p.activity_account(), Some("account-b"));
     }
 

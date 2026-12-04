@@ -260,6 +260,31 @@ pub fn apply_live(ds: &[crate::livesync::Applied]) {
     install(books, all);
 }
 
+/// Read one card and the state it was read at, in its owning account.
+pub fn read_card(c: &Client, account: &str, id: &str) -> Result<(Option<Value>, String), String> {
+    let responses = c.call(json!([["ContactCard/get", {"accountId": account, "ids": [id]}, "g"]]))?;
+    let response = responses.first().ok_or("No contact response.")?;
+    if response[0] == "error" { return Err(crate::jmap::method_error(&response[1])); }
+    let data = &response[1];
+    let state = data["state"].as_str().ok_or("No contact state returned.")?;
+    if response[0] != "ContactCard/get" || data["accountId"] != account { return Err("Unexpected contact response.".into()); }
+    if let Some(card) = data["list"].as_array().into_iter().flatten().find(|card| card["id"] == id) {
+        return Ok((Some(namespace(card.clone(), &c.account_for(CAP), account)), state.into()));
+    }
+    if data["notFound"].as_array().is_some_and(|ids| ids.iter().any(|missing| missing == id)) {
+        return Ok((None, state.into()));
+    }
+    Err("The server did not return the contact.".into())
+}
+
+pub fn install_read_card(id: &str, card: Option<Value>) {
+    let mut all = cards();
+    all.extend(groups());
+    all.retain(|c| c["id"] != id);
+    all.extend(card);
+    install(books(), all);
+}
+
 /// The account the address books were loaded from.
 pub fn account() -> Option<String> { client().map(|c| c.account_for("urn:ietf:params:jmap:contacts")) }
 
@@ -270,7 +295,6 @@ pub struct Fetched {
     pub books: Vec<Value>,
     pub cards: Vec<Value>,
     pub states: Vec<(String, String, String)>,
-    pub read_accounts: Vec<String>,
     /// The server offers the directory (principals); hand to `contacts_x::set_has_principals` on
     /// the UI thread.
     pub has_principals: bool,
@@ -305,7 +329,6 @@ pub fn fetch(c: &Client) -> Option<Result<Fetched, String>> {
             match fetch_in(c, &account) {
                 Ok((books, cards, states)) => {
                     loaded = true;
-                    result.read_accounts.push(account.clone());
                     result.books.extend(books.into_iter().map(|v| namespace(v, &primary, &account)));
                     result.cards.extend(cards.into_iter().map(|v| namespace(v, &primary, &account)));
                     result.complete &= states.len() == 2;

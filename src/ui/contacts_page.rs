@@ -60,7 +60,7 @@ pub fn initials_of(name: &str) -> String {
 pub enum Hit {
     NewContact, SideRow(usize), SideHead(usize), SidePlus(usize),
     Search, SearchClear, SortBtn, MoreBtn, ListRow(usize),
-    Email, Edit, More, Star, CopyLine(usize), WriteLine(usize),
+    Email, Edit, More, Star, CopyLine(usize), WriteLine(usize), RetryRead,
     MailPages, MailPrevious, MailNext, MailRetry, EventRetry, MailHeading, EventHeading, ActivityMail(usize), ActivityEvent(usize),
     Related(usize), CreateRelated(usize),
     GroupEmail, GroupRename, GroupMore, GroupRemove(usize), GroupAdd, Suggest(usize),
@@ -111,6 +111,7 @@ pub enum Act {
     Reload,
     /// F5: read the address books and cards from the server again.
     Refetch,
+    RetryRead,
     /// Write to these addresses (the composer, the existing call).
     Write(Vec<String>),
     Copy(String),
@@ -158,6 +159,8 @@ pub enum Mode {
     Edit(Box<Editor>),
     Import(ImportPlan),
 }
+
+enum SavedRead { Waiting, InFlight, Failed(String) }
 
 struct Detail {
     id: String,
@@ -214,8 +217,7 @@ pub struct Page {
     want_photo: Option<(String, Value)>,
     activity: Option<activity::Activity>,
     activity_cache: Vec<activity::Activity>,
-    activity_reload: std::collections::HashMap<String, u64>,
-    activity_write: u64,
+    saved_reads: std::collections::HashMap<String, SavedRead>,
     activity_event_focus: Option<String>,
     reveal_activity_focus: bool,
     favs: std::collections::HashSet<String>,
@@ -251,7 +253,7 @@ impl Page {
             search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, activity: None, activity_cache: vec![], activity_event_focus: None, reveal_activity_focus: false, favs: Default::default(), dupes: vec![], folded: Default::default(),
-            activity_reload: Default::default(), activity_write: 0, hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
+            saved_reads: Default::default(), hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
         }
@@ -276,7 +278,7 @@ impl Page {
             if !r.header.is_empty() { self.ents.push(Ent::Letter(r.header.clone())); }
             self.ents.push(Ent::Row(i));
         }
-        if self.sel.as_ref().is_some_and(|s| !self.rows.iter().any(|r| &r.id == s)) { self.sel = None; }
+        if self.sel.as_ref().is_some_and(|s| !self.saved_reads.contains_key(s) && !self.rows.iter().any(|r| &r.id == s)) { self.sel = None; }
         if self.sel.is_none() && self.group.is_none() && !self.editing() { self.sel = self.rows.first().map(|r| r.id.clone()); }
         if self.filter() == "dupes:" { self.dupes = contacts_x::dupe_groups(); } else { self.dupes.clear(); }
         if let Some(g) = &self.group { if contacts::group_name(g).is_empty() { self.group = None; } }
@@ -302,6 +304,7 @@ impl Page {
             return;
         }
         let Some(id) = self.sel.clone() else { return };
+        if self.saved_reads.contains_key(&id) { return; }
         let Some(c) = contacts::card(&id) else { return };
         let today = chrono::Local::now().date_naive();
         // the address book(s) as outline chips, then the categories, then the groups
@@ -459,9 +462,46 @@ impl Page {
 
     pub fn start_edit(&mut self) {
         let Some(id) = self.sel.clone() else { return };
-        if self.group.is_some() { return; }
+        if self.group.is_some() || self.saved_reads.contains_key(&id) { return; }
         let Some(c) = contacts::card(&id) else { return };
         self.mode = Mode::Edit(Box::new(Editor::new(Some(&c))));
+    }
+
+    pub fn await_saved_read(&mut self, id: &str) {
+        self.saved_reads.insert(id.into(), SavedRead::Waiting);
+        self.evict_activity_for(id);
+        if self.sel.as_deref() == Some(id) {
+            self.detail_scroll = 0.0;
+            self.load_detail();
+        }
+    }
+
+    pub fn start_saved_reads(&mut self) -> Vec<String> {
+        self.saved_reads.iter_mut().filter_map(|(id, read)| {
+            if !matches!(read, SavedRead::Waiting) { return None; }
+            *read = SavedRead::InFlight;
+            Some(id.clone())
+        }).collect()
+    }
+
+    pub fn finish_saved_read(&mut self, id: &str, result: Result<Option<Value>, String>) {
+        if !matches!(self.saved_reads.get(id), Some(SavedRead::InFlight)) { return; }
+        match result {
+            Ok(card) => {
+                contacts::install_read_card(id, card);
+                self.saved_reads.remove(id);
+                if self.sel.as_deref() == Some(id) && self.kb == Kb::Detail(Hit::RetryRead) { self.kb = Kb::List; }
+            }
+            Err(e) => { self.saved_reads.insert(id.into(), SavedRead::Failed(e)); }
+        }
+        self.refresh();
+    }
+
+    fn retry_saved_read(&mut self) -> Act {
+        if let Some(read @ SavedRead::Failed(_)) = self.sel.as_ref().and_then(|id| self.saved_reads.get_mut(id)) {
+            *read = SavedRead::Waiting;
+            Act::RetryRead
+        } else { Act::None }
     }
 
     pub fn open_import(&mut self, plan: ImportPlan) { self.mode = Mode::Import(plan); }
@@ -537,6 +577,7 @@ impl Page {
 
     /// The menu of contact `id` (the details' More, and a row's right-click menu).
     fn contact_menu(&self, anchor: Rect, id: &str) -> Act {
+        if self.saved_reads.contains_key(id) { return Act::None; }
         let id = id.to_string();
         let mut v = vec![mi("Edit", MenuCmd::EditContact(id.clone())), mi("Export as vCard", MenuCmd::ExportOne(id.clone()))];
         let gs = contacts::groups_for(&id);
@@ -1139,6 +1180,20 @@ impl Page {
         } else if let Some(g) = self.gdata.take() {
             y = self.draw_group(p, cols, &g, x, y, w, m, focused);
             self.gdata = Some(g);
+        } else if let Some(read) = self.sel.as_ref().and_then(|id| self.saved_reads.get(id)) {
+            if let SavedRead::Failed(error) = read {
+                let message = format!("Could not refresh the contact: {error}");
+                p.paragraph(Face::Ui, text, x, y, w, &message, pal.muted);
+                y += p.paragraph_height(Face::Ui, text, w, &message) + 12.0;
+                let kind = button::Kind::Secondary;
+                let retry = Rect::new(x, y, button::width(p, "Retry", kind), 30.0);
+                button::draw(p, &pal, retry, "Retry", kind, self.look(Hit::RetryRead));
+                self.hits.push((Hit::RetryRead, retry));
+                y += retry.h;
+            } else {
+                p.text(Face::Ui, text, x, y + 10.0, "Refreshing contact…", pal.muted, w);
+                y += 24.0;
+            }
         } else if let Some(d) = self.detail.take() {
             y = self.draw_contact(p, cols, &d, x, y, w, m);
             self.detail = Some(d);

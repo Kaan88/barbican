@@ -15,16 +15,7 @@ fn available(client: &Client, cap: &str, account: &str) -> bool {
     !client.is_rejected() && client.has(cap) && account_supports(&client.session_snapshot(), cap, account)
 }
 
-/// Account-level grants in the latest session, including a capability's legacy primary mapping
-/// when there is no account capability object. An explicit account list is authoritative.
-pub fn account_supports(session: &Value, cap: &str, account: &str) -> bool {
-    if account.is_empty() { return false; }
-    if let Some(accounts) = session["accounts"].as_object() {
-        let Some(record) = accounts.get(account) else { return false };
-        if let Some(caps) = record["accountCapabilities"].as_object() { return caps.contains_key(cap); }
-    }
-    session["primaryAccounts"][cap] == account
-}
+pub use crate::jmap::account_supports;
 
 pub fn addresses(addrs: &[String]) -> BTreeSet<String> {
     addrs.iter().map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect()

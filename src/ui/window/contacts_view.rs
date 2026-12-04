@@ -121,7 +121,6 @@ impl Shell {
                     let c = client.clone();
                     let view = crate::livesync::View::Contacts;
                     let gen = crate::livesync::begin_load(view);
-                    let writes = self.contacts.page.as_ref().map(Page::activity_reload_snapshot).unwrap_or_default();
                     std::thread::spawn(move || {
                         let res = contacts::fetch(&c);
                         post::hop(move |sh, cx| {
@@ -131,11 +130,6 @@ impl Shell {
                                 Some(Ok(f)) => {
                                     if crate::livesync::loaded(view, &c.state_key(), &f.states, f.complete(), gen) {
                                         sh.pim_reconnect_pending.insert(view);
-                                    }
-                                    if let Some(p) = sh.contacts.page.as_mut() {
-                                        p.confirm_activity_reload(&writes, |id| {
-                                            f.read_accounts.contains(&contacts::server_ref(&c, id).0)
-                                        });
                                     }
                                     contacts::set_client(Some(c.clone()));
                                     contacts::install(f.books, f.cards);
@@ -149,6 +143,7 @@ impl Shell {
                                 None => sh.contacts.none = true,
                             }
                             sh.contacts_refresh();
+                            sh.contacts_read_saved();
                             if std::mem::take(&mut sh.contacts.again) { sh.contacts_load(true); }
                             sh.retry_pim_after_load(cx, view);
                             cx.request_redraw_all();
@@ -183,15 +178,46 @@ impl Shell {
     fn contacts_done(&mut self, cx: &mut Cx<'_, Msg>, said: String, select: Option<String>) {
         if let Some(p) = self.contacts.page.as_mut() {
             p.busy = None;
-            if let Some(id) = &select {
-                if matches!(self.session, Session::Live { .. }) { p.await_activity_reload(id); }
-                else { p.evict_activity_for(id); }
-            }
+            if let Some(id) = &select { p.evict_activity_for(id); }
         }
         self.status = said;
         if matches!(self.session, Session::Live { .. }) { self.contacts_load(true); } else { self.contacts_refresh(); }
         if let (Some(id), Some(p)) = (select, self.contacts.page.as_mut()) { p.select(&id); }
         cx.request_redraw_all();
+    }
+
+    fn contacts_card_written(&mut self, cx: &mut Cx<'_, Msg>, said: String, id: &str, select: bool) {
+        self.status = said;
+        if let Some(p) = self.contacts.page.as_mut() {
+            p.busy = None;
+            p.await_saved_read(id);
+            if select { p.select(id); }
+        }
+        self.contacts_read_saved();
+        cx.request_redraw_all();
+    }
+
+    fn contacts_read_saved(&mut self) {
+        // A bulk read started before the write must finish before the newer card is installed.
+        if self.contacts.loading { return; }
+        let Some(c) = self.live() else { return };
+        let Some(page) = self.contacts.page.as_mut() else { return };
+        for id in page.start_saved_reads() {
+            let c = c.clone();
+            std::thread::spawn(move || {
+                let (account, raw) = contacts::server_ref(&c, &id);
+                let result = contacts::read_card(&c, &account, &raw).map(|(card, _)| card);
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&c) { return; }
+                    let new_book = result.as_ref().ok().and_then(Option::as_ref).is_some_and(|card| {
+                        card["addressBookIds"].as_object().is_some_and(|books| books.keys().any(|book| contacts::book_info(book).is_none()))
+                    });
+                    if let Some(p) = sh.contacts.page.as_mut() { p.finish_saved_read(&id, result); }
+                    if new_book { sh.contacts_load(true); }
+                    cx.request_redraw_all();
+                });
+            });
+        }
     }
 
     // ---------------- events ----------------
@@ -266,6 +292,7 @@ impl Shell {
             Act::Redraw | Act::Reload => {}
             Act::ClearSearch => { self.search.clear(); }
             Act::Refetch => self.contacts_load(true),
+            Act::RetryRead => self.contacts_read_saved(),
             Act::Say(s) => self.status = s,
             Act::Copy(t) => { mail::copy_to_clipboard(&t); self.status = "Copied".into(); }
             Act::Write(to) => {
@@ -362,7 +389,7 @@ impl Shell {
                             Ok((new_id, groups)) => {
                                 let said = groups.err().map_or(said.clone(), |e| format!("{said}. Could not update the groups: {e}"));
                                 sh.contacts_close_editor();
-                                sh.contacts_done(cx, said, Some(new_id));
+                                sh.contacts_card_written(cx, said, &new_id, true);
                             }
                             Err(e) => { if let Some(p) = sh.contacts.page.as_mut() { p.busy = None; } sh.status = format!("Could not save: {e}"); cx.request_redraw_all(); }
                         }
@@ -416,8 +443,7 @@ impl Shell {
                         if !sh.is_live(&c) { return; }
                         match res {
                             Ok(()) => {
-                                if let Some(p) = sh.contacts.page.as_mut() { p.await_activity_reload(&id); }
-                                sh.contacts_done(cx, said, None);
+                                sh.contacts_card_written(cx, said, &id, false);
                             }
                             Err(e) => sh.contacts_failed(cx, format!("Could not delete: {e}")),
                         }
@@ -747,10 +773,6 @@ fn apply_patch(card: &mut Value, patch: &Value) {
                 continue 'patch;
             }
             cur = match cur {
-                Value::Array(values) => match key.parse::<usize>().ok().and_then(|i| values.get_mut(i)) {
-                    Some(item) => item,
-                    None => continue 'patch,
-                },
                 Value::Object(map) => map.entry(key).or_insert_with(|| json!({})),
                 _ => continue 'patch,
             };

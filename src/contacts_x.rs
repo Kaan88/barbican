@@ -269,6 +269,11 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
     let values = [&field.a, &field.b, &field.c, &field.d, &field.e];
     let before = [&old.a, &old.b, &old.c, &old.d, &old.e];
     let mut parts = address.get("components").and_then(Value::as_array).cloned().unwrap_or_default();
+    let full_only = !old.a.trim().is_empty() && old.a == field.a
+        && before[1..].iter().all(|v| v.is_empty())
+        && address.get("street").and_then(Value::as_str).is_none_or(str::is_empty)
+        && !parts.iter().any(|p| component_kind(p, crate::vcard::STREET_KINDS))
+        && ["full", "fullAddress"].iter().any(|k| address.get(*k).and_then(Value::as_str) == Some(old.a.as_str()));
     let mut structured = false;
     for ((key, old), value) in ["street", "locality", "region", "postcode", "country"].into_iter().zip(before).zip(values) {
         let value = value.trim();
@@ -289,7 +294,10 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
         let kind = if key == "street" { "name" } else { key };
         set_component(&mut parts, kinds, kind, "AddressComponent", value);
     }
-    if structured { address.insert("components".into(), json!(parts)); }
+    if structured {
+        if full_only { parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a})); }
+        address.insert("components".into(), json!(parts));
+    }
 }
 
 pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Map<String, Value>, String> {
@@ -471,16 +479,7 @@ pub fn patch_contact(orig: &Value, card: &mut Map<String, Value>) {
             }
             return;
         }
-        if path.ends_with("/components") || path.ends_with("/units") {
-            if let (Some(old), Some(new)) = (old.as_array(), new.as_array()) {
-                if old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a["kind"] == b["kind"]) {
-                    for (i, (a, b)) in old.iter().zip(new).enumerate() {
-                        diff(format!("{path}/{i}"), a, b, patch);
-                    }
-                    return;
-                }
-            }
-        }
+        // PatchObject paths can address object keys. An array is one property value.
         patch.insert(path, new.clone());
     }
     for (field, value) in std::mem::take(card) {
@@ -491,6 +490,98 @@ pub fn patch_contact(orig: &Value, card: &mut Map<String, Value>) {
             diff(field.clone(), &orig[&field], &value, card);
         }
     }
+}
+
+fn contains_array(v: &Value) -> bool {
+    v.is_array() || v.as_object().is_some_and(|m| m.values().any(contains_array))
+}
+
+/// Replay an editor change on the latest property, keeping the other data in that property.
+fn rebase_contact_value(before: &Value, edited: &Value, current: &Value) -> Result<Value, String> {
+    if before == edited { return Ok(current.clone()); }
+    if let Some(edited) = edited.as_array() {
+        let before = before.as_array().map(Vec::as_slice).unwrap_or_default();
+        let current = current.as_array().map(Vec::as_slice).unwrap_or_default();
+        return rebase_contact_array(before, edited, current).map(Value::Array);
+    }
+    if let Some(edited) = edited.as_object() {
+        let mut out = current.as_object().cloned().unwrap_or_default();
+        let empty = Map::new();
+        let before = before.as_object().unwrap_or(&empty);
+        for key in before.keys().filter(|k| !edited.contains_key(*k)) { out.remove(key); }
+        for (key, value) in edited {
+            let old = before.get(key).unwrap_or(&Value::Null);
+            if old != value { out.insert(key.clone(), rebase_contact_value(old, value, &current[key])?); }
+        }
+        return Ok(Value::Object(out));
+    }
+    Ok(edited.clone())
+}
+
+fn rebase_contact_array(before: &[Value], edited: &[Value], current: &[Value]) -> Result<Vec<Value>, String> {
+    let mut remaining: Vec<_> = edited.iter().map(Some).collect();
+    let mut changed = Vec::new();
+    for old in before {
+        if let Some(i) = remaining.iter().position(|v| *v == Some(old)) { remaining[i] = None; }
+        else { changed.push(old); }
+    }
+    let mut result: Vec<_> = current.iter().cloned().map(Some).collect();
+    let mut used = vec![false; current.len()];
+    for old in changed {
+        // The editor changes the value in place for each component kind (or the first org unit).
+        let mut replacements = remaining.iter().enumerate().filter_map(|(i, v)| {
+            v.filter(|v| v.is_object() && old.is_object() && v["kind"] == old["kind"]).map(|_| i)
+        });
+        let replacement = replacements.next();
+        let conflict = "A contact component changed while you were editing. Reopen the contact and try again.";
+        if replacements.next().is_some() { return Err(conflict.into()); }
+        let exact = current.iter().enumerate().position(|(i, v)| !used[i] && v == old);
+        let index = if let Some(i) = exact { i } else {
+            // Match the displayed value if only metadata changed on the server.
+            let label = if old["value"].is_string() { "value" } else { "name" };
+            let mut matches = current.iter().enumerate().filter(|(i, v)| {
+                !used[*i] && old[label].is_string() && old[label] == v[label] && old["kind"] == v["kind"]
+            }).map(|(i, _)| i);
+            let i = matches.next().ok_or(conflict)?;
+            if matches.next().is_some() { return Err(conflict.into()); }
+            i
+        };
+        used[index] = true;
+        result[index] = replacement.map(|i| {
+            rebase_contact_value(old, remaining[i].take().expect("unused component"), &current[index])
+        }).transpose()?;
+    }
+    Ok(result.into_iter().flatten().chain(remaining.into_iter().flatten().cloned()).collect())
+}
+
+fn update_contact(c: &Client, account: &str, id: &str, orig: &Value, patch: Map<String, Value>) -> Result<Vec<Value>, String> {
+    let paths: Vec<_> = patch.iter().filter_map(|(path, edited)| {
+        let ptr = format!("/{path}");
+        (contains_array(edited) || orig.pointer(&ptr).is_some_and(contains_array)).then_some((path, ptr))
+    }).collect();
+    if paths.is_empty() {
+        return c.call(json!([["ContactCard/set", {"accountId": account, "update": { id: patch }}, "s"]]));
+    }
+    for attempt in 0..2 {
+        let (live, state) = crate::contacts::read_card(c, account, id)?;
+        let live = live.ok_or("That contact is gone.")?;
+        let mut rebased = patch.clone();
+        for (path, ptr) in &paths {
+            let old = orig.pointer(ptr).unwrap_or(&Value::Null);
+            let current = live.pointer(ptr).unwrap_or(&Value::Null);
+            rebased.insert((*path).clone(), rebase_contact_value(old, &patch[*path], current)?);
+        }
+        #[cfg(test)]
+        if c.base == "http://127.0.0.1:18090" && std::env::var_os("MDMAIL_TEST_CONTACT_PATCH_TRACE").is_some() {
+            let shapes: Vec<_> = rebased.iter().map(|(path, value)| (path, if value.is_array() { "array" } else { "value" })).collect();
+            eprintln!("ContactCard/set with ifInState, properties {shapes:?}");
+        }
+        let result = c.request(json!([["ContactCard/set", {"accountId": account, "ifInState": state, "update": {id: rebased}}, "s"]]))?;
+        let mismatch = result.first().is_some_and(|r| (r[0] == "error" && r[1]["type"] == "stateMismatch")
+            || r[1]["notUpdated"][id]["type"] == "stateMismatch");
+        if !mismatch || attempt == 1 { return Ok(result); }
+    }
+    unreachable!()
 }
 
 /// The organisations after the form's organisation and department fields: the first
@@ -785,7 +876,7 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
                 let mut patch = card.clone();
                 patch_contact(orig.expect("an update has an original card"), &mut patch);
                 if patch.is_empty() { return Ok(crate::calendar::ns(&c.account_for(CAP), &acc, id)); }
-                c.call(json!([["ContactCard/set", {"accountId": acc, "update": { id.clone(): patch }}, "s"]]))?
+                update_contact(c, &acc, id, orig.expect("an update has an original card"), patch)?
             }
             None => {
                 let mut cc = card.clone();
@@ -798,14 +889,15 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
                 c.call(json!([["ContactCard/set", {"accountId": acc, "create": {"c": cc}}, "s"]]))?
             }
         };
-        if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+        let reply = r.first().ok_or("No response to the contact save.")?;
+        if reply[0] == "error" { return Err(crate::jmap::method_error(&reply[1])); }
         for k in ["notCreated", "notUpdated"] {
-            if let Some(e) = r[0][1][k].as_object().and_then(|m| m.values().next()) {
+            if let Some(e) = reply[1][k].as_object().and_then(|m| m.values().next()) {
                 let props = e["properties"].as_array().map(|p| p.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
                 return Err(format!("{}{}", crate::jmap::set_error(e), if props.starts_with("media") { "\u{1}media" } else { "" }));
             }
         }
-        let raw = r[0][1]["created"]["c"]["id"].as_str().or(id.as_ref().map(|(_, id)| id.as_str())).ok_or("No saved contact ID")?;
+        let raw = reply[1]["created"]["c"]["id"].as_str().or(id.as_ref().map(|(_, id)| id.as_str())).ok_or("No saved contact ID")?;
         Ok(crate::calendar::ns(&c.account_for(CAP), &acc, raw))
     };
     let res = match new_photo {
@@ -1254,13 +1346,71 @@ mod tests {
         let address = &edited["addresses"]["a"]["components"].as_array().unwrap();
         assert_eq!(address[..3], original["addresses"]["a"]["components"].as_array().unwrap()[..3]);
         assert_eq!(address[3]["value"], "Paris");
+        let addresses = edited["addresses"]["a"]["components"].clone();
+        let name = edited["name"]["components"].clone();
         patch_contact(&original, &mut edited);
         assert_eq!(Value::Object(edited), json!({
-            "addresses/a/components/3/value": "Paris",
-            "name/components/2/value": "Augusta",
+            "addresses/a/components": addresses,
+            "name/components": name,
             "name/full": "Lovelace, Augusta",
             "phones/p~11/number": "5550101"
         }));
+    }
+
+    #[test]
+    fn a_city_added_to_a_full_only_address_keeps_the_displayed_street() {
+        let original = json!({"name":{"full":"Ada"}, "addresses":{"home":{"full":"12 Example St, Apt 4"}}});
+        let (form, mut fields) = editor_of(Some(&original));
+        let address = fields.iter_mut().find(|f| f.section == "address").unwrap();
+        assert_eq!(address.a, "12 Example St, Apt 4");
+        address.b = "Paris".into();
+        let edited = build_card(Some(&original), &form, &fields).unwrap();
+        let (street, city, ..) = crate::vcard::address_parts(&edited["addresses"]["home"]);
+        assert_eq!((street.as_str(), city.as_str()), ("12 Example St, Apt 4", "Paris"));
+    }
+
+    #[test]
+    fn structured_save_rebases_and_retries_once_without_array_index_paths() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let orig = json!({"id":"card","name":{"full":"Ada Lovelace","components":[
+            {"kind":"given","value":"Ada"},{"kind":"surname","value":"Lovelace"}]},
+            "phones":{"p":{"number":"5550100","label":"Desk"}}});
+        for persistent_conflict in [false, true] {
+            let steps = Arc::new(AtomicUsize::new(0));
+            let count = steps.clone();
+            let baseline = orig.clone();
+            let client = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
+                let step = count.fetch_add(1, Ordering::SeqCst);
+                let state = format!("s{}", step / 2);
+                let head = &calls[0];
+                assert_eq!(head[1]["accountId"], "A");
+                if step % 2 == 0 {
+                    assert_eq!(head[0], "ContactCard/get");
+                    assert_eq!(head[1]["ids"], json!(["card"]));
+                    let mut latest = baseline.clone();
+                    latest["name"]["components"][0]["phonetic"] = json!("eɪdə");
+                    latest["name"]["components"][1]["phonetic"] = json!(if step == 0 { "first" } else { "second" });
+                    latest["name"]["components"].as_array_mut().unwrap().insert(0, json!({"kind":"title","value":"Dr."}));
+                    return Ok(vec![json!(["ContactCard/get", {"accountId":"A","state":state,"list":[latest]}, "g"])]);
+                }
+                assert_eq!(head[0], "ContactCard/set");
+                assert_eq!(head[1]["ifInState"], state);
+                assert_eq!(head[1]["update"]["card"], json!({
+                    "name/components":[{"kind":"title","value":"Dr."},{"kind":"given","value":"Augusta","phonetic":"eɪdə"},
+                        {"kind":"surname","value":"Lovelace","phonetic":if step == 1 { "first" } else { "second" }}],
+                    "name/full":"Augusta Lovelace", "phones/p/number":"5550101"
+                }));
+                if step == 1 || persistent_conflict { Ok(vec![json!(["error", {"type":"stateMismatch"}, "s"])]) }
+                else { Ok(vec![json!(["ContactCard/set", {"accountId":"A","updated":{"card":null}}, "s"])]) }
+            });
+            let (mut form, mut fields) = editor_of(Some(&orig));
+            form.given = "Augusta".into();
+            fields[0].a = "5550101".into();
+            let result = save_contact(&client, Some(&orig), &form, &fields, &PhotoEdit::Unchanged, None);
+            if persistent_conflict { assert!(result.unwrap_err().contains("changed")); }
+            else { assert_eq!(result.unwrap(), "card"); }
+            assert_eq!(steps.load(Ordering::SeqCst), 4);
+        }
     }
 
     #[test]

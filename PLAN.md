@@ -2418,3 +2418,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Personal sender photos use the login's primary Contacts account. Shared mail rows still use their source account.
 - Windows tests passed 2,224 unit tests and both integration tests, with 40 ignored. The nested-quotes timing test passed. On loopback Stalwart, a city edit preserved the apartment component, a given-name edit preserved surname metadata, and a number edit preserved a concurrent phone label. Both logins supplied distinct stored photos for the same address. Since the fixture uses one primary ID for Mail and Contacts, the split ID was modeled in the local lookup. Cleanup restored the original fixture IDs and counts.
 - The release build emitted zero warnings. All 56 probes passed across 12 background light and dark screens, and both click-throughs passed. Review images are in `../review/img/v33-contacts/round-4/`.
+
+### v33-contacts fourth review round
+
+- Cold event previews require calendar metadata before offering edits. Revoking their source grant clears the preview and closes a matching editor. Sender photos require the chosen account's current Contacts grant.
+- Contact saves replace affected arrays from a fresh ContactCard read, preserving concurrent changes to the other components. The write uses `ifInState` and retries one state mismatch. Map entries still use field paths, and adding a city carries forward the street shown for a full-only address.
+- A written contact stays closed to edits until its targeted read completes. A failed read shows an inline error and Retry for that contact.
+- Windows tests passed 2,226 unit tests and both integration tests, with 40 ignored. The Alice loopback save preserved a concurrently updated surname component and phone label, kept the apartment, and retained the full-only street after adding a city. The request log showed whole arrays at `name/components`, `addresses/a/components` and `addresses/only/components`, a leaf at `phones/p/number`, and the state precondition. Cleanup restored the starting fixture IDs and counts.
+- The release build emitted zero warnings. All 64 probes passed across 14 background light and dark screens. The contact save round-trip and the activity and related-person click-throughs passed in both themes. Review images are in `../review/img/v33-contacts/round-5/`.

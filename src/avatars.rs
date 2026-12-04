@@ -298,8 +298,11 @@ pub fn get(sender: &Sender, access: &Arc<Access>, contacts_loading: bool,
 }
 
 pub(crate) fn sender_contact_photo(owner: Option<&crate::jmap::Client>, shared: Option<&str>, email: &str) -> Option<ContactPhoto> {
-    if let Some(account) = shared { return crate::contacts::sender_photo(account, email); }
-    let account = owner.map(|c| c.current_primary_account(crate::contacts::CAP)).unwrap_or_default();
+    let account = match owner {
+        Some(c) => c.current_granted_account(crate::contacts::CAP, shared)?,
+        None if shared.is_none() => String::new(),
+        None => return None,
+    };
     crate::contacts::sender_photo(&account, email)
 }
 
@@ -941,8 +944,11 @@ mod tests {
     fn personal_sender_photos_use_primary_contacts_even_when_mail_has_a_different_id() {
         use crate::contacts;
         contacts::set_client(None);
-        let c = crate::jmap::Client::fake("https://mail.example.test", "mail", &[contacts::CAP], |_| panic!("local lookup"));
-        c.set_live_session(json!({"primaryAccounts":{(contacts::CAP):"contacts"}}));
+        let mut c = crate::jmap::Client::fake("https://mail.example.test", "mail", &[contacts::CAP], |_| panic!("local lookup"));
+        c.session["primaryAccounts"][contacts::CAP] = json!("contacts");
+        c.set_live_session(json!({"primaryAccounts":{(contacts::CAP):"contacts"},"accounts":{
+            "contacts":{"accountCapabilities":{(contacts::CAP):{}}}, "shared":{"accountCapabilities":{(contacts::CAP):{}}}
+        }}));
         contacts::install(vec![], ["mail", "contacts", "shared"].into_iter().map(|id| json!({
             "id":id, "_acc":id, "emails":{"e":{"address":"sender@example.test"}},
             "media":{"m":{"kind":"photo","blobId":id}}
@@ -950,6 +956,9 @@ mod tests {
         let photo = |source| sender_contact_photo(Some(&c), source, "sender@example.test").unwrap().media["blobId"].clone();
         assert_eq!(photo(None), "contacts");
         assert_eq!(photo(Some("shared")), "shared");
+        c.set_live_session(json!({"accounts":{"contacts":{"accountCapabilities":{}}, "shared":{"accountCapabilities":{}}}}));
+        assert!(sender_contact_photo(Some(&c), None, "sender@example.test").is_none());
+        assert!(sender_contact_photo(Some(&c), Some("shared"), "sender@example.test").is_none());
     }
 
     #[test]

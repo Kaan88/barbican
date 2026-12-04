@@ -2,7 +2,12 @@
 mock = "contacts-editor"
 theme = "dark"
 demo = "mockups"
-steps = ["contacts open", "contacts select 8", "contacts edit", "sleep 1"]
+steps = [
+    "contacts open", "contacts select 8", "contacts edit",
+    "contacts set 1 Hanna", "contacts save", 'contacts state ?? detail=Some("Hanna Ito")',
+    "contacts edit", "contacts set 1 Hana", "contacts save", 'contacts state ?? detail=Some("Hana Ito")',
+    "contacts select 0", "contacts select 8", "contacts edit", "sleep 6",
+]
 
 [[probe]]
 id = "C6.bar-foot"

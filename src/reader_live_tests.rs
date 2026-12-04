@@ -92,7 +92,8 @@ fn live_contact_structured_fields_and_split_photo() {
                 {"@type":"AddressComponent","kind":"number","value":"12"},
                 {"@type":"AddressComponent","kind":"name","value":"Main St"},
                 {"@type":"AddressComponent","kind":"apartment","value":"4B"},
-                {"@type":"AddressComponent","kind":"locality","value":"London"}]}},
+                {"@type":"AddressComponent","kind":"locality","value":"London"}]},
+                "only":{"@type":"Address","full":"25 Example Road, Apt 6"}},
             "phones":{"p":{"@type":"Phone","number":"+1 555 0100","label":"Desk"}},
             "emails":{"e":{"@type":"EmailAddress","address":email}},
             "media":{"m":{"@type":"Media","kind":"photo","uri":photo,"mediaType":"image/png"}}
@@ -101,9 +102,6 @@ fn live_contact_structured_fields_and_split_photo() {
     };
     let id = create(&alice, [250, 20, 25]);
     cleanup.0.push((&alice, id.clone()));
-    let bob_id = create(&bob, [20, 35, 250]);
-    cleanup.0.push((&bob, bob_id));
-
     let account = alice.account_for(contacts::CAP);
     let read = || alice.get_all("ContactCard/get", &account, &[json!(id)], None).unwrap().remove(0);
     let original = read();
@@ -111,21 +109,27 @@ fn live_contact_structured_fields_and_split_photo() {
     assert_eq!(original["addresses"]["a"]["components"][2]["kind"], "apartment");
     let (mut form, mut fields) = contacts_x::editor_of(Some(&original));
     form.given = "Augusta".into();
-    fields.iter_mut().find(|f| f.section == "address").unwrap().b = "Paris".into();
+    fields.iter_mut().find(|f| f.key.as_deref() == Some("a")).unwrap().b = "Paris".into();
+    let full = fields.iter_mut().find(|f| f.key.as_deref() == Some("only")).unwrap();
+    assert_eq!(full.a, "25 Example Road, Apt 6");
+    full.b = "Lyon".into();
     fields.iter_mut().find(|f| f.section == "phone").unwrap().a = "+1 555 0101".into();
-    contacts::patch_card(&alice, &id, json!({"phones/p/label":"Office"})).unwrap();
+    let mut concurrent_name = original["name"]["components"].clone();
+    concurrent_name[1]["phonetic"] = json!("lʌvleɪs-updated");
+    contacts::patch_card(&alice, &id, json!({"phones/p/label":"Office","name/components":concurrent_name})).unwrap();
     contacts_x::save_contact(&alice, Some(&original), &form, &fields, &contacts_x::PhotoEdit::Unchanged, None).unwrap();
     let saved = read();
     assert_eq!(saved["name"]["components"][0]["value"], "Augusta");
-    assert_eq!(saved["name"]["components"][1], original["name"]["components"][1]);
+    assert_eq!(saved["name"]["components"][1], concurrent_name[1]);
     let address = saved["addresses"]["a"]["components"].as_array().unwrap();
     assert_eq!(address[..3], original["addresses"]["a"]["components"].as_array().unwrap()[..3]);
     assert_eq!(address[3]["value"], "Paris");
+    let (street, city, ..) = crate::vcard::address_parts(&saved["addresses"]["only"]);
+    assert_eq!((street.as_str(), city.as_str()), ("25 Example Road, Apt 6", "Lyon"));
     assert_eq!(saved["phones"]["p"]["number"], "+1 555 0101");
     assert_eq!(saved["phones"]["p"]["label"], "Office");
 
-    let mut loaded = contacts::fetch(&alice).unwrap().unwrap();
-    loaded.cards.extend(contacts::fetch(&bob).unwrap().unwrap().cards);
+    let loaded = contacts::fetch(&alice).unwrap().unwrap();
     contacts::install(loaded.books, loaded.cards);
     // This test server may use one primary ID for Mail and Contacts. Model a distinct Mail
     // primary locally without directing any server request at a synthetic account.
@@ -135,13 +139,11 @@ fn live_contact_structured_fields_and_split_photo() {
     } else { alice.scoped(&alice.account) };
     assert_ne!(mail.account, account);
     let photo = avatars::sender_contact_photo(Some(&mail), None, &email).expect("personal photo under primary Contacts");
-    let shared = avatars::sender_contact_photo(Some(&mail), Some(&bob.account_for(contacts::CAP)), &email).expect("source-account photo");
     let pixel = |c: &Client, photo: &avatars::ContactPhoto| {
         let bytes = photo.bytes(Some(c)).expect("test photo");
         image::load_from_memory(&bytes).unwrap().to_rgb8().get_pixel(0, 0).0
     };
     assert_eq!(pixel(&alice, &photo), [250, 20, 25]);
-    assert_eq!(pixel(&bob, &shared), [20, 35, 250]);
     cleanup.remove().unwrap();
     let after = [fixture_snapshot(&alice), fixture_snapshot(&bob)];
     assert_eq!(before, after, "fixture IDs must be restored");

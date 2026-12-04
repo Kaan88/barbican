@@ -261,6 +261,7 @@ impl Shell {
         let Some(preview) = self.cal.contact_preview.take() else { return false };
         self.cal.events.retain(|event| event["id"] != preview.base);
         if let Some(page) = self.cal.page.as_mut() {
+            page.close_event_editor(&preview.base);
             if page.sel.as_deref().map(calendar::base_id) == Some(preview.base.as_str()) {
                 page.sel = None;
                 page.details = None;
@@ -279,14 +280,22 @@ impl Shell {
     }
 
     fn check_contact_preview_grant(&mut self) -> bool {
-        let (Some(preview), Session::Live { client, .. }) = (&self.cal.contact_preview, &self.session) else { return false };
-        let revoked = client.is_rejected() || !ContactPreview::allowed(&client.session_snapshot(), &preview.account);
-        revoked && self.clear_contact_preview()
+        let Session::Live { client, .. } = &self.session else { return false };
+        let editor = self.cal.page.as_ref().and_then(|p| p.editor.as_ref()).and_then(Editor::event_id);
+        let shared = editor.and_then(|id| id.split_once('~').map(|(account, _)| (id, account)));
+        if self.cal.contact_preview.is_none() && shared.is_none() { return false; }
+        let snapshot = if client.is_rejected() { Value::Null } else { client.session_snapshot() };
+        let closed = if let Some((id, _)) = shared.filter(|(_, a)| !jmap::account_supports(&snapshot, calendar::CAL, a)) {
+            let id = id.to_owned();
+            self.cal.page.as_mut().is_some_and(|p| p.close_event_editor(&id))
+        } else { false };
+        let revoked = self.cal.contact_preview.as_ref().is_some_and(|p| !ContactPreview::allowed(&snapshot, &p.account));
+        (revoked && self.clear_contact_preview()) || closed
     }
 
     pub(super) fn calendar_activity_push(&mut self, c: &jmap::Client, push: Option<&crate::livesync::ActivityPush>) {
         let snapshot = if c.is_rejected() { Value::Null } else { c.session_snapshot() };
-        if self.invalidate_contact_preview(&snapshot, push.map(|p| &p.calendar)) { self.cal_sync(); }
+        if self.invalidate_contact_preview(&snapshot, push.map(|p| &p.calendar)) || self.check_contact_preview_grant() { self.cal_sync(); }
     }
 
     fn select_global_event(&mut self) {
@@ -513,6 +522,9 @@ impl Shell {
 
     /// Opens the editor on an occurrence (a plain event: its own times).
     fn cal_open_editor(&mut self, id: &str) -> Result<(), String> {
+        if let (Some((account, _)), Some(client)) = (id.split_once('~'), self.cal_live()) {
+            if client.current_granted_account(calendar::CAL, Some(account)).is_none() { return Err("That calendar is no longer available.".into()); }
+        }
         let (master, occ) = self.cal_event(id).ok_or("That event is gone.")?;
         let cal = calendar::first_calendar(&master);
         if !self.cal.page.as_ref().is_some_and(|p| p.writable(&cal)) { return Err("This calendar is read-only.".into()); }
@@ -1480,13 +1492,16 @@ mod tests {
 
     #[test]
     fn shared_contact_event_opens_when_the_primary_calendar_load_failed() {
-        let shell = cold_shared_preview();
+        let mut shell = cold_shared_preview();
         assert!(!shell.cal.loaded);
         assert!(shell.cal.error.is_some());
         let page = shell.cal.page.as_ref().unwrap();
         assert_eq!(page.sel.as_deref(), Some("shared~event"));
         assert_eq!(page.details.as_ref().unwrap().title, "Shared event");
+        assert!(!page.details.as_ref().unwrap().editable);
         assert!(page.note.is_none());
+        assert_eq!(shell.cal_open_editor("shared~event"), Err("This calendar is read-only.".into()));
+        assert!(shell.cal.page.as_ref().unwrap().editor.is_none());
     }
 
     #[test]
@@ -1502,10 +1517,13 @@ mod tests {
         let other = crate::livesync::ActivityPush { calendar: unrelated, ..Default::default() };
         shell.calendar_activity_push(&client, Some(&other));
         assert!(shell.cal_event("shared~event").is_some());
+        let (event, _) = shell.cal_event("shared~event").unwrap();
+        shell.cal.page.as_mut().unwrap().editor = Some(Editor::edit(event, "shared~event".into(), None, &[], vec![]));
         client.set_live_session(revoked);
         shell.cal_sync();
         let page = shell.cal.page.as_ref().unwrap();
         assert!(page.sel.is_none() && page.details.is_none() && page.occs.is_empty());
+        assert!(page.editor.is_none());
         assert!(page.note.is_some());
         assert!(shell.cal_event("shared~event").is_none());
 
