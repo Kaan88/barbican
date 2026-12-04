@@ -402,7 +402,7 @@ impl Flow<'_, '_> {
         page.height = rect.bottom();
     }
 
-    fn approval(&mut self, page: &mut Page, w: f32, card: &Approval, approved: Option<bool>, automatic: bool) {
+    fn approval(&mut self, page: &mut Page, w: f32, card: &Approval, approved: Option<bool>, automatic: bool, links_open: bool) {
         let pal = self.pal;
         let pending = !automatic && approved.is_none();
         let (fill, line) = if pending {
@@ -415,6 +415,17 @@ impl Flow<'_, '_> {
             self.text(&mut content, 6.0, 5.0, w - 34.0, details, self.font(self.size - 1.0, pal.text));
             let extent = content.height + 5.0;
             self.scroller(page, 10.0, page.height + 7.0, w - 20.0, extent.min(240.0), content, extent, false, false);
+        }
+        if let Some(links) = &card.html_links {
+            let label = if links_open { "⌄  HTML links" } else { "›  HTML links" };
+            page.control(Rect::new(10.0, page.height + 6.0, w - 20.0, 23.0),
+                Hit::HtmlLinks(self.row), label, button::Kind::Subtle, true);
+            if links_open {
+                let mut content = Page::new();
+                self.text(&mut content, 6.0, 5.0, w - 34.0, links, self.font(self.size - 1.0, pal.text));
+                let extent = content.height + 5.0;
+                self.scroller(page, 10.0, page.height + 3.0, w - 20.0, extent.min(140.0), content, extent, false, false);
+            }
         }
         if pending {
             let kind = if card.danger { button::Kind::Destructive } else { button::Kind::Primary };
@@ -570,9 +581,26 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
             page.items.insert(0, Item { rect: Rect::new(x, 0.0, width, page.height), shape: Shape::Bubble });
         }
         Row::Answer { .. } => unreachable!("answer rows have an incremental layout"),
-        Row::Step { call, result, expanded } => {
+        Row::Step { call, result, expanded, undo_status } => {
             if let Some((_, label)) = &result.navigation {
                 page.control(Rect::new(0.0, 0.0, w, 23.0), Hit::Navigate(i), label, button::Kind::Subtle, true);
+                return page;
+            }
+            if let Some(change) = &result.mail_change {
+                flow.text(&mut page, 10.0, 7.0, w - 20.0, &change.summary, small);
+                if result.is_error {
+                    let y = page.height + 4.0;
+                    let error = result.content.strip_prefix(&format!("{}. ", change.summary)).unwrap_or(&result.content);
+                    flow.text(&mut page, 10.0, y, w - 20.0, error, Font { ink: pal.danger, ..small });
+                }
+                if let Some(status) = undo_status {
+                    let y = page.height + 4.0;
+                    flow.text(&mut page, 10.0, y, w - 20.0, status, small);
+                } else if change.can_undo() {
+                    page.control(Rect::new(10.0, page.height + 4.0, 60.0, 23.0), Hit::Undo(i),
+                        "Undo", button::Kind::Subtle, true);
+                }
+                page.background(Rect::new(0.0, 0.0, w, page.height + 7.0), 8.0, pal.page, pal.line);
                 return page;
             }
             let name = step_label(&call.name);
@@ -602,7 +630,7 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
                 }
             }
         }
-        Row::Approval { card, approved, automatic } => flow.approval(&mut page, w, card, *approved, *automatic),
+        Row::Approval { card, approved, automatic, links_open } => flow.approval(&mut page, w, card, *approved, *automatic, *links_open),
         Row::Error(error) => {
             flow.text(&mut page, 10.0, 6.0, w - 20.0, error, Font { ink: pal.danger, ..small });
             page.background(Rect::new(0.0, 0.0, w, page.height + 6.0), 8.0, pal.page, pal.danger);

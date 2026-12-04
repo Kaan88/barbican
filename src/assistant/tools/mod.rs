@@ -310,6 +310,9 @@ pub struct Approve<'a> {
     pub name: &'a str,
     /// The details box: pre-wrap, scrolls (5.7).
     pub details: Option<String>,
+    pub html_links: Option<String>,
+    /// Show the completed change and Undo instead of a provisional automatic card.
+    pub report_after: bool,
     /// The primary button's label (`confirmLabel`), else `Do it`.
     pub confirm_label: Option<String>,
     /// The danger style (red): a `confirm` tool.
@@ -371,11 +374,13 @@ pub struct Outcome {
     pub draft_target: Option<mail::DraftTarget>,
     /// A verified destination to show as a link, never serialized into provider history.
     pub navigation: Option<(NavigationTarget, String)>,
+    /// Completed mailbox changes and their user-only reversal.
+    pub mail_change: Option<mail::MailChange>,
 }
 
 impl Outcome {
     pub fn ok(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: false, found: Vec::new(), draft_target: None, navigation: None }
+        Outcome { content: text.into(), is_error: false, found: Vec::new(), draft_target: None, navigation: None, mail_change: None }
     }
 
     fn deferred(target: NavigationTarget, label: &str) -> Outcome {
@@ -385,7 +390,7 @@ impl Outcome {
     }
 
     pub fn error(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: true, found: Vec::new(), draft_target: None, navigation: None }
+        Outcome { content: text.into(), is_error: true, found: Vec::new(), draft_target: None, navigation: None, mail_change: None }
     }
 }
 
@@ -587,6 +592,11 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
 }
 
 fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, String> {
+    if tool.name == "jmap_request" {
+        if let Err(message) = jmap::allowed_methods(&args) {
+            return Ok(Outcome::error(message));
+        }
+    }
     if calendar::task_only_tool(tool.name) && !ctx.tasks_enabled() {
         return Ok(Outcome::error(calendar::TASKS_OFF));
     }
@@ -618,11 +628,15 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
             default_description(tool.name, &args)
         };
         let opts = Approve {
-            always: risk == Risk::Confirm || ctx.settings.actions != Actions::Auto,
+            always: risk == Risk::Confirm || ctx.settings.actions != Actions::Auto
+                || (tool.name == "copy_messages" && args["_crossAccount"] == true),
             name: tool.name,
             details: tool.details.and_then(|f| f(&args)),
+            report_after: matches!(tool.name, "archive_messages" | "move_messages" | "copy_messages")
+                || (tool.name == "mark_messages" && args["junk"].is_boolean()),
+            html_links: args["_prepared"]["htmlLinks"].as_str().map(str::to_owned),
             confirm_label: tool.confirm_label.and_then(|f| f(&args)),
-            danger: risk == Risk::Confirm,
+            danger: risk == Risk::Confirm || (tool.name == "copy_messages" && args["_crossAccount"] == true),
         };
         // The time the user takes to decide is not part of the tool execution budget.
         match wait_for_work(ctx, None, move |c| c.host.approve(&description, opts, &c.signal))? {
@@ -893,7 +907,8 @@ mod tests {
         for (actions, always) in [(Actions::Ask, true), (Actions::Auto, false)] {
             let s = settings(true, actions);
             let h = Arc::new(TestHost::new(true));
-            assert_eq!(run(&s, &h, "archive_messages", refs()), Outcome::ok("Archived."), "{actions:?}");
+            let result = run(&s, &h, "archive_messages", refs());
+            assert_eq!(result.content, format!("Archived {} to Ann Example/Archive.", if always { "1 message" } else { "0 messages" }), "{actions:?}");
             let asked = h.asked();
             assert_eq!(asked.len(), 1);
             assert_eq!(asked[0].description, "Archive “Lunch on Thursday”");

@@ -1436,7 +1436,7 @@ impl Shell {
     }
 
     fn close_reader_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
-        if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode); }
+        if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode, None); }
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
         self.reader.many_unread = self.sel_unread();
@@ -1527,15 +1527,15 @@ impl Shell {
         self.open_message_in(cx, id, may_mark_read, may_send_receipt, OpenMode::Activate);
     }
 
-    fn reader_context_changed(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+    fn reader_context_changed(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode, next_row: Option<&str>) {
         match mode {
             OpenMode::Activate => self.ai_context_changed(cx),
-            OpenMode::LayoutPreview => self.ai_preview_changed(),
+            OpenMode::LayoutPreview => self.ai_preview_changed(next_row),
         }
     }
 
     fn open_message_in(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool, mode: OpenMode) {
-        if self.reader.guard.current() != Some(id) { self.reader_context_changed(cx, mode); }
+        if self.reader.guard.current() != Some(id) { self.reader_context_changed(cx, mode, Some(id)); }
         // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
@@ -3938,6 +3938,8 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        self.ai.input = self.ai.native_input.take().or_else(|| self.background
+            .then(|| super::code_dialog::InputTime::new(cx.now(), None)));
         if matches!(event, Event::Resize { .. } | Event::Scale(_)) {
             if self.focus.is_focused(Fid::PageTools) && self.tips.restore_tool.is_none() {
                 self.tips.restore_tool = self.page_tool().map(|t| t.0);
@@ -4426,13 +4428,13 @@ impl App for Shell {
     }
 
     fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
-        if let Some(d) = self.rx.code.as_mut() {
-            // Stamp the original OS event before host focus reconciliation can dispatch other events.
-            use winit::event::WindowEvent;
-            d.native_input = matches!(event, WindowEvent::KeyboardInput { is_synthetic: false, .. }
-                | WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. })
-                .then(|| crate::ui::code_dialog::InputTime::native(cx.now()));
-        }
+        // Stamp the original OS event before host focus reconciliation can dispatch other events.
+        use winit::event::WindowEvent;
+        let input = matches!(event, WindowEvent::KeyboardInput { is_synthetic: false, .. }
+            | WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. })
+            .then(|| super::code_dialog::InputTime::native(cx.now()));
+        self.ai.native_input = input;
+        if let Some(d) = self.rx.code.as_mut() { d.native_input = input; }
         if matches!(event, winit::event::WindowEvent::KeyboardInput { event, .. }
             if event.state == winit::event::ElementState::Released
                 && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter)) {
@@ -4583,7 +4585,7 @@ impl App for Shell {
                 ].into_iter().flatten().chain(self.toast_rects())
                     .filter(|r| r.w > 0.0 && r.h > 0.0 && meets(*r, f.assistant)).collect()
             };
-            self.finish_ai_frame(cx, &f, damage, covered);
+            self.finish_ai_frame(cx, p, &f, damage, covered);
         }
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }

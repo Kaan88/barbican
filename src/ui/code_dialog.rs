@@ -101,7 +101,7 @@ fn lay(p: &mut Painter, preview: &Preview, cell: f32, show_points: bool) -> Laid
     out
 }
 
-fn answer_delay(double_click_ms: u32) -> Duration {
+pub(crate) fn answer_delay(double_click_ms: u32) -> Duration {
     crate::ui::actions::RISKY_GAP.max(Duration::from_millis(u64::from(double_click_ms) + 150))
 }
 
@@ -121,6 +121,19 @@ impl InputTime {
         #[cfg(not(windows))]
         let tick = None;
         Self::new(now, tick)
+    }
+
+    pub(crate) fn frame(now: Instant) -> Self {
+        #[cfg(windows)]
+        let tick = Some(unsafe { windows::Win32::System::SystemInformation::GetTickCount() });
+        #[cfg(not(windows))]
+        let tick = None;
+        Self::new(now, tick)
+    }
+
+    pub(crate) fn settled_after(self, earlier: Self, delay: Duration) -> bool {
+        self.now.saturating_duration_since(earlier.now) >= delay
+            && self.queued_elapsed(earlier).is_none_or(|elapsed| i64::from(elapsed) >= delay.as_millis() as i64)
     }
 
     fn queued_elapsed(self, earlier: Self) -> Option<i32> {
@@ -175,14 +188,8 @@ impl CodeDialog {
     }
 
     pub fn frame_done(&mut self, stamp: Instant, now: Instant, verified: bool, pointer: Option<(f32, f32)>) -> bool {
-        #[cfg(windows)]
-        let (tick, double_click_ms) = unsafe {
-            use windows::Win32::{System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::GetDoubleClickTime};
-            (Some(GetTickCount()), GetDoubleClickTime())
-        };
-        #[cfg(not(windows))]
-        let (tick, double_click_ms) = (None, 0);
-        self.confirm_frame(stamp, InputTime::new(now, tick), double_click_ms, verified, pointer)
+        let double_click_ms = mdshared_ui::platform::double_click_time().as_millis() as u32;
+        self.confirm_frame(stamp, InputTime::frame(now), double_click_ms, verified, pointer)
     }
 
     pub fn wait_for_frame(&mut self, stamp: Instant) {
@@ -227,8 +234,7 @@ impl CodeDialog {
 
     fn settled(&self, input: InputTime, clicks: u32) -> bool {
         clicks == 1 && self.pending_frame.is_none() && self.presented.as_ref().is_some_and(|frame| {
-            input.now.saturating_duration_since(frame.at.now) >= frame.delay
-                && input.queued_elapsed(frame.at).is_none_or(|elapsed| i64::from(elapsed) >= frame.delay.as_millis() as i64)
+            input.settled_after(frame.at, frame.delay)
         })
     }
 
@@ -529,6 +535,10 @@ pub struct FrameSample {
 
 impl FrameSample {
     pub fn paint(p: &mut Painter, geo: Geo, scale: f32, field: [u8; 3]) -> Self {
+        Self::paint_at(p, geo.gutter.x + 4.0, geo.gutter.bottom() - 4.0, scale, field)
+    }
+
+    pub(crate) fn paint_at(p: &mut Painter, x: f32, y: f32, scale: f32, field: [u8; 3]) -> Self {
         #[cfg(windows)]
         {
             use std::sync::atomic::{AtomicU32, Ordering};
@@ -536,13 +546,13 @@ impl FrameSample {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let color = [field[0] ^ ((n & 7) + 1) as u8, field[1] ^ ((n >> 3) & 15) as u8,
                 field[2] ^ ((n >> 7) & 15) as u8];
-            let x = ((geo.gutter.x + 4.0) * scale).round();
-            let y = ((geo.gutter.bottom() - 4.0) * scale).round();
+            let x = (x * scale).round();
+            let y = (y * scale).round();
             p.fill(Rect::new((x - 1.0) / scale, (y - 1.0) / scale, 3.0 / scale, 3.0 / scale), color);
             Self { pixel: (x as i32, y as i32), color }
         }
         #[cfg(not(windows))]
-        { let _ = (p, geo, scale, field); Self {} }
+        { let _ = (p, x, y, scale, field); Self {} }
     }
 
     pub fn verified(&self, window: &winit::window::Window) -> bool {

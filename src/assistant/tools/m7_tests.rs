@@ -1,4 +1,4 @@
-use super::{fake, run_tool, Ctx, Host, Outcome};
+use super::{fake, run_tool, Approve, Ctx, Host, Outcome};
 use crate::assistant::{config::{Actions, Settings}, Cancel, ToolCall};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -122,4 +122,47 @@ fn verified_forward_target_comes_from_the_fetched_original() {
     assert!(target.sender.contains("bob@example.test"));
     assert!(!target.account_name.is_empty());
     assert!(target.forward);
+}
+
+#[test]
+fn moving_a_folder_asks_in_automatic_and_saving_a_draft_does_not() {
+    let store = drafts();
+    let host = Arc::new(fake::TestHost::new(true));
+    let ctx = context(&store, Actions::Auto, host.clone());
+    run(&ctx, "move_folder", json!({"folder":"Clients","destination":"Trash"})).unwrap();
+    run(&ctx, "save_draft", compose_args()).unwrap();
+    let asked = host.asked();
+    assert!(asked[0].always && asked[0].danger);
+    assert!(!asked[1].always && !asked[1].danger);
+    assert_eq!(store.calls("Mailbox/set").len(), 1);
+    assert_eq!(store.calls("Email/set").len(), 1);
+    assert!(store.calls("EmailSubmission/set").is_empty());
+}
+
+#[test]
+fn folder_deletions_show_descendants_and_refuse_if_the_tree_grows() {
+    struct AddFolder(fake::Store);
+    impl Host for AddFolder {
+        fn approve(&self, description: &str, opts: Approve<'_>, _: &Cancel) -> bool {
+            assert!(opts.always);
+            assert!(description.contains("“Child 0”") && description.contains("and "));
+            assert!(description.contains("more") && !description.contains("Late child"));
+            self.0.clone().mailbox("a", json!({"id":"late","name":"Late child","parentId":"work"}));
+            true
+        }
+    }
+    for raw in [false, true] {
+        let mut store = fake::store();
+        for i in 0..10 {
+            store = store.mailbox("a", json!({"id":format!("child{i}"),"name":format!("Child {i}"),"parentId":"work"}));
+        }
+        let ctx = context(&store, Actions::Auto, Arc::new(AddFolder(store.clone())));
+        let result = if raw {
+            run(&ctx, "jmap_request", json!({"calls":[{"name":"Mailbox/set","args":{"accountId":"a","destroy":["work"]}}]}))
+        } else {
+            run(&ctx, "delete_folder", json!({"folder":"Clients"}))
+        };
+        assert!(result.unwrap_err().contains("changed"));
+        assert!(store.calls("Mailbox/set").is_empty());
+    }
 }

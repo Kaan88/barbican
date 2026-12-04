@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- The assistant blocks raw credential methods, redacts configured API keys, reviews pinned deletions, and offers Undo for mail transfers. Send cards show Reply-To and reveal HTML link destinations.
+
 - Open popups and the focused assistant get keyboard input before Mail shortcuts, so a shortcut typed in the assistant cannot change the message or dismiss a pending approval.
 
 - Popups receive input before the assistant. Covered approval buttons wait until visible again, and scrolling a pressed card out of view cancels the press. Escape stays with the focused assistant during resize, and F6 reaches it as soon as it returns.

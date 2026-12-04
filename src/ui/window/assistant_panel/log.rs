@@ -8,8 +8,8 @@ pub(super) type ReplyTarget = tools::mail::DraftTarget;
 pub(super) enum Row {
     User { text: String, passage: String },
     Answer { text: String, reply: Option<ReplyTarget> },
-    Step { call: ai::ToolCall, result: tools::Outcome, expanded: bool },
-    Approval { card: Approval, approved: Option<bool>, automatic: bool },
+    Step { call: ai::ToolCall, result: tools::Outcome, expanded: bool, undo_status: Option<String> },
+    Approval { card: Approval, approved: Option<bool>, automatic: bool, links_open: bool },
     Error(String),
     Copy { start: usize },
 }
@@ -29,6 +29,7 @@ pub(super) struct Log {
     pub max_scroll: f32,
     pub dirty: Option<usize>,
     pub end: f32,
+    pub undo_mail: std::collections::HashMap<usize, Arc<AppMail>>,
 }
 
 impl Log {
@@ -62,12 +63,12 @@ impl Log {
             AnswerEvent::TurnStart => self.finish_segment(),
             AnswerEvent::Step { call, result } => {
                 self.finish_segment();
-                self.push(Row::Step { call, result, expanded: false });
+                self.push(Row::Step { call, result, expanded: false, undo_status: None });
             }
             AnswerEvent::Approval(card) => {
                 self.finish_segment();
                 let automatic = card.reply.is_none();
-                let index = self.push(Row::Approval { card, approved: None, automatic });
+                let index = self.push(Row::Approval { card, approved: None, automatic, links_open: false });
                 if !automatic && self.pending.is_none() { self.pending = Some(index); }
             }
             AnswerEvent::Error(error) => {
@@ -95,6 +96,20 @@ impl Log {
     pub fn toggle(&mut self, i: usize) {
         if let Some(Entry { row: Row::Step { expanded, .. }, .. }) = self.rows.get_mut(i) {
             *expanded = !*expanded;
+            self.changed(i);
+        }
+    }
+
+    pub fn set_undo_status(&mut self, i: usize, status: String) {
+        if let Some(Entry { row: Row::Step { undo_status, .. }, .. }) = self.rows.get_mut(i) {
+            *undo_status = Some(status);
+            self.changed(i);
+        }
+    }
+
+    pub fn toggle_links(&mut self, i: usize) {
+        if let Some(Entry { row: Row::Approval { links_open, .. }, .. }) = self.rows.get_mut(i) {
+            *links_open = !*links_open;
             self.changed(i);
         }
     }
@@ -163,7 +178,7 @@ mod tests {
     #[test]
     fn keyboard_refocus_reveals_the_pending_card_without_answering_it() {
         let (event, reply) = approval_event("Send", tools::Approve {
-            name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+            report_after: false, html_links: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
         });
         let mut log = Log::default();
         log.event(event, None);

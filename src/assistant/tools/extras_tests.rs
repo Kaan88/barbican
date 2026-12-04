@@ -102,7 +102,7 @@ fn approved_local_tools_change_only_the_reviewed_setting_and_send_memory_in_a_la
     let server = FakeServer::start(vec![reply(), reply()]);
     let provider = Provider { id: "openai".into(), title: None, kind: Kind::OpenAi,
         label: "Test".into(), model: "test-model".into(), base_url: format!("{}/v1", server.base) };
-    let mut convo = Conversation::new((*off.settings).clone(), "Reader");
+    let mut convo = Conversation::new("Reader");
     convo.send(&provider, &off, "first", None, "", |_| {}).unwrap();
     profile.store.delete(&profile.key, note).unwrap();
     convo.send(&provider, &off, "next", None, "", |_| {}).unwrap();

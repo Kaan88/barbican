@@ -70,3 +70,11 @@
   background: transparent; border: 0; font: inherit; font-size: 12px; padding: 0 6px;
 }
 .assistant-submit { border-radius: 50%; background: var(--accent); color: var(--on-accent); width: 28px; }
+
+.assistant-links { margin: 4px 0 8px; color: var(--muted); font-size: 12px; }
+.assistant-links summary { display: block; padding: 3px 5px; text-align: center; color: var(--text); cursor: pointer; }
+.assistant-links summary::before { content: "›"; margin-right: 7px; }
+.assistant-links[open] summary::before { content: "⌄"; }
+.assistant-links pre { max-height: 140px; }
+.assistant-card.transfer { background: var(--page); border-color: var(--line); color: var(--muted); font-size: 12px; }
+.assistant-card.transfer .btn { margin-top: 4px; height: 23px; }

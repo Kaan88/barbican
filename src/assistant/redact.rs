@@ -37,10 +37,10 @@ impl Redactor {
         hits
     }
 
-    fn redact(&self, text: &str, prefixes: bool) -> String {
+    fn redact(&self, text: &str, prefixes: bool, preferred_mask: &str) -> String {
         let mut hits = self.hits(text, prefixes);
         if hits.is_empty() { return text.into(); }
-        let mask = ["•••", "***", "███", ""].into_iter().find(|mask| !self.contains_key(mask)).unwrap();
+        let mask = [preferred_mask, "•••", "***", "███", ""].into_iter().find(|mask| !self.contains_key(mask)).unwrap();
         hits.sort_unstable_by_key(|r| r.start);
         let (mut out, mut end) = (String::new(), 0);
         for hit in hits {
@@ -56,10 +56,56 @@ impl Redactor {
     }
 
     /// Display messages hide full keys and any provider echo of a prefix of 16 characters or more.
-    pub fn text(&self, text: &str) -> String { self.redact(text, true) }
+    pub fn text(&self, text: &str) -> String { self.redact(text, true, "•••") }
 
     /// Model names only hide exact occurrences of a configured key.
-    pub fn model_name(&self, name: &str) -> String { self.redact(name, false) }
+    pub fn model_name(&self, name: &str) -> String { self.redact(name, false, "•••") }
+
+    pub(super) fn outgoing(&self, text: &str) -> String {
+        self.redact(text, false, "[redacted key]")
+    }
+
+    pub(super) fn outgoing_body(&self, body: &mut serde_json::Value) -> bool {
+        !self.keys.is_empty() && self.scrub(body, &|_| false, true)
+    }
+
+    pub(super) fn scrub(&self, value: &mut serde_json::Value, secret_field: &impl Fn(&str) -> bool, embedded_json: bool) -> bool {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => {
+                if embedded_json && text.trim_start().starts_with(['{', '[']) {
+                    if let Ok(mut nested) = serde_json::from_str(text) {
+                        if self.scrub(&mut nested, secret_field, false) {
+                            *text = nested.to_string();
+                            return true;
+                        }
+                    }
+                }
+                let safe = self.outgoing(text);
+                let changed = safe != *text;
+                *text = safe;
+                changed
+            }
+            Value::Array(values) => values.iter_mut().fold(false, |changed, value| {
+                self.scrub(value, secret_field, embedded_json) || changed
+            }),
+            Value::Object(fields) => {
+                let mut changed = false;
+                for (key, mut value) in std::mem::take(fields) {
+                    if secret_field(&key) {
+                        changed = true;
+                        continue;
+                    }
+                    let safe = self.outgoing(&key);
+                    changed |= safe != key;
+                    changed |= self.scrub(&mut value, secret_field, embedded_json);
+                    fields.insert(safe, value);
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
 
     pub fn json_text(&self, text: &str) -> String {
         use serde_json::Value;

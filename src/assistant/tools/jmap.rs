@@ -26,7 +26,7 @@ pub(super) fn tools() -> Vec<Tool> {
             obj(json!({}), &[]), accounts),
         Tool {
             risk: RiskOf::PerCall(jmap_risk), describe: Some(describe_jmap),
-            details: Some(|a| Some(pretty(&a["_request"]))),
+            details: Some(jmap_details),
             confirm_label: Some(|a| Some(if a["calls"].as_array().is_some_and(|calls| calls.iter().any(sends)) { "Send" } else { "Do it" }.into())),
             timeout_ms: Some(90_000),
             ..read("jmap_request", "Run JMAP method calls in one request, including ResultReferences. Changes follow the action setting. Sending or destroying always requires a click.",
@@ -148,6 +148,41 @@ fn pinned(a: &Value, ctx: &Ctx) -> Result<Target, String> {
     Ok(t)
 }
 
+pub(super) fn allowed_methods(a: &Value) -> Result<(), String> {
+    for call in a["calls"].as_array().into_iter().flatten() {
+        check_method(str_arg(call, "name"))?;
+    }
+    Ok(())
+}
+
+fn check_method(name: &str) -> Result<(), String> {
+    let Some((kind, verb)) = name.split_once('/') else { return Ok(()) };
+    let kind = kind.to_ascii_lowercase();
+    let verb = verb.to_ascii_lowercase();
+    let security_term = |part: &str| {
+        ["password", "apikey", "publickey", "privatekey", "credential", "security", "totp", "otp", "encryption", "authentication"]
+            .iter().any(|term| part.contains(term))
+    };
+    // Stalwart can add account-security extensions. Only known non-security extension
+    // objects belong in this tool.
+    let known_extension = matches!(kind.as_str(), "x:maskedemail" | "x:archiveditem" | "x:task"
+        | "x:metric" | "x:clusternode" | "x:coordinator" | "x:queuedmessage");
+    if security_term(&kind) || security_term(&verb) || (kind.starts_with("x:") && !known_extension) {
+        return Err("Account security and credential methods are unavailable to the assistant.".into());
+    }
+    Ok(())
+}
+
+fn secret_field(field: &str) -> bool {
+    field.split('/').any(|part| {
+        let normalized: String = part.chars().filter(char::is_ascii_alphanumeric).map(|ch| ch.to_ascii_lowercase()).collect();
+        ["password", "passphrase", "secret", "token", "otp", "authorization", "credential", "recoverycode", "backupcode", "bearer"].iter().any(|term| normalized.contains(term))
+            || ["key", "keys", "apikey", "publickey", "privatekey", "accesskey", "signingkey", "encryptionkey", "keymaterial"]
+                .iter().any(|term| normalized == *term || (*term != "key" && *term != "keys" && normalized.contains(term)))
+            || part.ends_with("Key") || part.ends_with("Keys")
+    })
+}
+
 fn truthy(v: &Value) -> bool {
     if let Some(values) = v.as_array() { return !values.is_empty(); }
     if let Some(value) = v.as_str() { return !value.is_empty(); }
@@ -192,6 +227,8 @@ fn routing(call: &Value) -> Option<&'static str> {
         }) => Some("Adds messages to a mailbox."),
         "email" if method == "set" && update_has(call, &["mailboxids"]) => Some("Changes which folders show your mail."),
         "mailbox" if method == "set" && update_has(call, &["parentid", "role"]) => Some("Changes a folder's position or its role in handling mail."),
+        "x:maskedemail" if method == "set" && update_has(call, &["enable", "enabled", "disabled", "isenabled", "status", "email", "fordomain"]) =>
+            Some("Changes delivery to a masked address."),
         "sievescript" => Some("Changes mail filtering and can change where your mail goes."),
         "vacationresponse" => Some("Changes automatic replies sent from this account."),
         "pushsubscription" => Some("Changes where this account sends push notifications."),
@@ -232,6 +269,11 @@ pub(super) fn jmap_risk(a: &Value) -> Risk {
             if any_key(&call["args"], &|key, _, reference| reference && matches!(key, "create" | "update")) {
                 return Risk::Confirm;
             }
+            let ordinary = ["Email/set", "Email/copy", "Mailbox/set", "ContactCard/set", "AddressBook/set", "CalendarEvent/set",
+                "Calendar/set", "x:MaskedEmail/set"];
+            if !ordinary.iter().any(|known| name.eq_ignore_ascii_case(known)) {
+                return Risk::Confirm;
+            }
             risk = Risk::Change;
         }
     }
@@ -248,6 +290,7 @@ fn normalized_calls(a: &Value, maximum: usize) -> Result<Value, String> {
             || name.chars().any(char::is_whitespace) {
             return Err("Give each JMAP call a valid method name.".into());
         }
+        check_method(name)?;
         let args = match c.get("args") {
             None => json!({}),
             Some(a) if a.is_object() => a.clone(),
@@ -265,7 +308,10 @@ fn normalized_calls(a: &Value, maximum: usize) -> Result<Value, String> {
 
 fn describe_jmap(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let t = select(a, ctx)?;
-    a["_request"] = request_body(a, &t)?;
+    let payload = request_body(a, &t)?;
+    let plan = t.guarded(ctx, |before| review_deletions(&t, ctx, &payload, before))?;
+    a["_request"] = payload;
+    a["_deletions"] = deletion_targets(&plan);
     let count = |v: &Value| v.as_array().map(Vec::len).or_else(|| v.as_object().map(|o| o.len())).unwrap_or(0);
     let calls = a["calls"].as_array().ok_or("Give JMAP calls.")?;
     let names: Vec<_> = calls.iter().map(|call| {
@@ -285,7 +331,13 @@ fn describe_jmap(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     for warning in calls.iter().filter_map(routing) {
         if !warnings.contains(&warning) { warnings.push(warning); }
     }
-    let description = format!("JMAP on {}: {}. {}", login_label(&t), names.join(", "), warnings.join(" "));
+    let mut description = format!("JMAP on {}: {}. {}", login_label(&t), names.join(", "), warnings.join(" "));
+    for deletion in plan {
+        description.push_str(&format!(" Delete {}.", if deletion.ids.len() == 1 { "1 reviewed ID".into() } else { format!("{} reviewed IDs", deletion.ids.len()) }));
+        if !deletion.folder_names.is_empty() {
+            description.push_str(&format!(" Folders: {}.", super::folders::folder_names(&deletion.folder_names)));
+        }
+    }
     a["_target"] = records::pin(&t);
     Ok(description)
 }
@@ -309,22 +361,142 @@ fn calendar_method(method: &str) -> bool {
         || (kind == "principal" && action.eq_ignore_ascii_case("getAvailability"))
 }
 
+struct Deletion {
+    call: usize,
+    ids: Vec<String>,
+    folder_ids: Vec<String>,
+    folder_names: Vec<String>,
+    state: Option<String>,
+}
+
+fn deletion_targets(plan: &[Deletion]) -> Value {
+    json!(plan.iter().map(|item| json!({
+        "call": item.call, "ids": item.ids, "folderIds": item.folder_ids, "folderNames": item.folder_names
+    })).collect::<Vec<_>>())
+}
+
+fn jmap_details(a: &Value) -> Option<String> {
+    let mut details = pretty(&a["_request"]);
+    if let Some(plan) = a["_deletions"].as_array().filter(|plan| !plan.is_empty()) {
+        let mut reviewed = String::from("Reviewed deletion IDs:\n");
+        for deletion in plan {
+            if let Some(ids) = deletion["ids"].as_array() {
+                reviewed.push_str(&pretty(&json!(ids)));
+                reviewed.push('\n');
+            }
+        }
+        details.insert_str(0, &reviewed);
+    }
+    Some(details)
+}
+
+fn requested_ids(value: &Value) -> Result<Vec<String>, String> {
+    let mut ids: Vec<String> = serde_json::from_value(value.clone()).map_err(|_| "The deletion did not resolve to a list of IDs.")?;
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.iter().any(|id| id.is_empty() || id.starts_with('#')) {
+        return Err("Deletion needs existing, explicit IDs.".into());
+    }
+    Ok(ids)
+}
+
+fn review_deletions(t: &Target, ctx: &Ctx, payload: &Value, before: &dyn Fn(bool) -> Result<(), String>) -> Result<Vec<Deletion>, String> {
+    let calls = payload["methodCalls"].as_array().ok_or("Give JMAP calls.")?;
+    let using: Vec<String> = serde_json::from_value(payload["using"].clone()).map_err(|e| e.to_string())?;
+    if calls.iter().any(|call| call[0].as_str().is_some_and(calendar_method)) && !ctx.tasks_enabled() {
+        return Err(CALENDAR_TOOLS_ONLY.into());
+    }
+    let mut plan = Vec::new();
+    for (index, call) in calls.iter().enumerate() {
+        let args = &call[1];
+        let kind = call[0].as_str().and_then(|name| name.split_once('/')).map(|(kind, _)| kind).unwrap_or("");
+        let reference = args.get("#destroy");
+        let mailbox = kind.eq_ignore_ascii_case("Mailbox") && args.get("destroy").is_some_and(truthy);
+        if reference.is_none() && !mailbox { continue; }
+        let account = args["accountId"].as_str().ok_or("Give the accountId for the deletion.")?;
+        let (ids, state) = if let Some(reference) = reference {
+            let name = format!("{kind}/query");
+            let source = calls[..index].iter().find(|source| source[2] == reference["resultOf"]
+                && source[0] == name && source[0] == reference["name"]
+                && source[1]["accountId"] == account && !any_key(&source[1], &|_, _, is_ref| is_ref))
+                .filter(|_| reference["path"] == "/ids" && args.get("destroy").is_none())
+                .ok_or("Deletion references must point to an earlier independent query for IDs in the same account.")?;
+            before(false)?;
+            let get = format!("{kind}/get");
+            // A set-state taken before the query also guards changes between this check and
+            // the final write. The query's own queryState is a different token.
+            let calls = json!([[get, {"accountId": account, "ids": [], "properties": ["id"]}, "state"]]);
+            let baseline = t.client.assistant_request(&using, &calls)?;
+            let baseline = &baseline["methodResponses"][0];
+            let state = baseline[1]["state"].as_str().filter(|_| baseline[0] == get && baseline[1]["accountId"] == account)
+                .ok_or("The server did not provide a state for the deletion query.")?;
+            before(false)?;
+            let response = t.client.assistant_request(&using, &json!([source]))?;
+            let result = &response["methodResponses"][0];
+            if result[0] != name || result[2] != source[2] || result[1]["accountId"] != account {
+                return Err("The server did not resolve the deletion query.".into());
+            }
+            (requested_ids(&result[1]["ids"])?, Some(state.into()))
+        } else {
+            (requested_ids(&args["destroy"])?, None)
+        };
+        let mut deletion = Deletion { call: index, ids, folder_ids: Vec::new(), folder_names: Vec::new(), state };
+        if kind.eq_ignore_ascii_case("Mailbox") {
+            before(false)?;
+            let (folders, state) = t.client.scoped(account).mailboxes_with_state()?;
+            let state = state.ok_or("The server did not provide a state for the folder tree.")?;
+            deletion.state.get_or_insert(state);
+            for id in &deletion.ids {
+                let subtree = super::folders::deletion_tree(&folders, id)?;
+                deletion.folder_ids.extend(subtree);
+            }
+            deletion.folder_ids.sort_unstable();
+            deletion.folder_ids.dedup();
+            deletion.folder_names = super::folders::names_for_ids(&folders, &deletion.folder_ids);
+        }
+        plan.push(deletion);
+    }
+    Ok(plan)
+}
+
 fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let write = jmap_risk(a).is_action();
     let t = if write { pinned(a, ctx)? } else { select(a, ctx)? };
-    let payload = if write { a["_request"].clone() } else { request_body(a, &t)? };
+    let mut payload = if write { a["_request"].clone() } else { request_body(a, &t)? };
     let using: Vec<String> = serde_json::from_value(payload["using"].clone()).map_err(|e| e.to_string())?;
     let calls = payload["methodCalls"].as_array().ok_or("Give JMAP calls.")?;
+    for call in calls { check_method(call[0].as_str().unwrap_or(""))?; }
     let calendar = calls.iter().any(|call| call[0].as_str().is_some_and(calendar_method));
     let r = t.guarded(ctx, |before| {
         // The account queue may have waited for approval or an earlier request.
         if calendar && !ctx.tasks_enabled() { return Err(CALENDAR_TOOLS_ONLY.into()); }
+        if write {
+            let approved = a["_deletions"].as_array().ok_or("Missing reviewed deletion targets.")?;
+            if !approved.is_empty() {
+                let current = review_deletions(&t, ctx, &payload, before)?;
+                if deletion_targets(&current) != a["_deletions"] {
+                    return Err("The deletion targets changed during approval. Review them again.".into());
+                }
+                for deletion in current {
+                    let args = payload["methodCalls"][deletion.call][1].as_object_mut().ok_or("Missing reviewed deletion arguments.")?;
+                    if args.remove("#destroy").is_some() {
+                        args.insert("destroy".into(), json!(deletion.ids));
+                    }
+                    if let Some(state) = deletion.state {
+                        args.entry("ifInState").or_insert(json!(state));
+                    }
+                }
+            }
+        }
         before(write)?;
         let result = t.client.assistant_request(&using, &payload["methodCalls"])?;
         if !write { ctx.checkpoint()?; }
         Ok(result)
     })?;
-    Ok(Outcome::ok(pretty(&json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]}))))
+    if write { ctx.folders.clear(); }
+    let mut result = json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]});
+    ctx.settings.provider_redactor().scrub(&mut result, &secret_field, true);
+    Ok(Outcome::ok(pretty(&result)))
 }
 
 fn mime<'a>(a: &'a Value, fallback: &'a str) -> &'a str {

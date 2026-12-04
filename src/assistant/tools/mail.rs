@@ -738,8 +738,9 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "copy_messages",
-            description: "Copy messages to another folder.",
-            parameters: obj(json!({"ids": ids_schema(), "folder": str_("")}), &["ids", "folder"]),
+            description: "Copy messages to another folder. Copying to another account requires approval.",
+            parameters: obj(json!({"ids": ids_schema(), "folder": str_("Folder name, path or ID."),
+                "destinationAccount": str_("Optional destination account name, ID or login from list_accounts.")}), &["ids", "folder"]),
             risk: RiskOf::Fixed(Risk::Change),
             describe: Some(|a, ctx| describe_transfer(a, ctx, "Copy")),
             details: None,
@@ -1468,81 +1469,254 @@ fn role_folder(ctx: &Ctx, t: &Target, role: &str) -> Result<Option<String>, Stri
     Ok(first)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct MailChange {
+    pub summary: String,
+    undo: Vec<MailUndo>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MailUndo {
+    login: String,
+    account: String,
+    generation: u64,
+    id: String,
+    // The exact fields this action changed. A null restore means a newly copied message.
+    expected: Value,
+    restore: Value,
+}
+
+impl MailChange {
+    pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
+
+    pub(crate) fn demo() -> Self {
+        Self { summary: "Moved 2 messages to Alex Morgan/Projects".into(), undo: vec![MailUndo {
+            login: String::new(), account: String::new(), generation: 0, id: String::new(),
+            expected: Value::Null, restore: Value::Null,
+        }] }
+    }
+
+    pub fn undo(&self, ctx: &Ctx) -> Result<(), String> {
+        let mut failed = 0;
+        for change in &self.undo {
+            if change.undo(ctx).is_err() { failed += 1; }
+        }
+        if failed == 0 { return Ok(()); }
+        Err(format!("Undid {} of {} messages. The remaining messages changed or could not be updated.",
+            self.undo.len() - failed, self.undo.len()))
+    }
+}
+
+fn original_value(row: &Value, field: &str) -> Value {
+    // JMAP patch paths use JSON Pointer escaping but omit the initial slash.
+    row.pointer(&format!("/{field}")).cloned().unwrap_or(Value::Null)
+}
+
+impl MailUndo {
+    fn new(t: &Target, id: &str, expected: Value, restore: Value) -> Self {
+        Self { login: t.login.clone(), account: t.account.clone(), generation: t.generation(), id: id.into(), expected, restore }
+    }
+
+    fn undo(&self, ctx: &Ctx) -> Result<(), String> {
+        let t = target_of(ctx.mail.as_ref(), &self.login, &self.account)?;
+        if t.generation() != self.generation { return Err(LOGGED_OUT.into()); }
+        t.guarded(ctx, |before| {
+            let (rows, state) = transfer_rows(&t, &[self.id.clone()], before)?;
+            let row = &rows[0];
+            if self.expected.as_object().is_none_or(|fields| fields.iter().any(|(field, value)| original_value(row, field) != *value)) {
+                return Err("The message changed after this action.".into());
+            }
+            let mut args = if self.restore.is_null() {
+                json!({"destroy": [self.id]})
+            } else {
+                json!({"update": {(&self.id): self.restore}})
+            };
+            args["accountId"] = json!(self.account);
+            args["ifInState"] = json!(state);
+            before(true)?;
+            let reply = t.client.call(json!([["Email/set", args, "s"]]))?;
+            check_set(&reply[0][1], &[self.id.clone()], self.restore.is_null())
+        })
+    }
+}
+
+fn transfer_rows(t: &Target, ids: &[String], before: &dyn Fn(bool) -> Result<(), String>) -> Result<(Vec<Value>, String), String> {
+    before(false)?;
+    let response = t.client.call(json!([["Email/get", {
+        "accountId": t.account, "ids": ids, "properties": ["id", "mailboxIds", "keywords"]
+    }, "g"]]))?;
+    let result = &response[0][1];
+    let rows = result["list"].as_array().ok_or("The server returned no messages.")?;
+    let state = result["state"].as_str().ok_or("The server did not provide the message state.")?;
+    let ordered = ids.iter().map(|id| rows.iter().find(|row| row["id"] == *id).cloned()
+        .ok_or_else(|| gone(MessageRef { login: &t.login, account: &t.account, id }))).collect::<Result<_, _>>()?;
+    Ok((ordered, state.into()))
+}
+
+fn transfer_update(ctx: &Ctx, t: &Target, ids: &[String], folder: &str, copy: bool, flags: &Map<String, Value>, undo: &mut Vec<MailUndo>) -> Result<(), String> {
+    let mut patch = flags.clone();
+    if copy {
+        patch.insert(format!("mailboxIds/{}", folder.replace('~', "~0").replace('/', "~1")), json!(true));
+    } else {
+        patch.insert("mailboxIds".into(), json!({ (folder): true }));
+    }
+    for chunk in ids.chunks(t.client.max_set().min(t.client.max_get())) {
+        t.guarded(ctx, |before| {
+            let (rows, state) = transfer_rows(t, chunk, before)?;
+            let mut updates = Map::new();
+            let mut pending = Vec::new();
+            for (id, row) in chunk.iter().zip(rows) {
+                let mut expected = Map::new();
+                let mut restore = Map::new();
+                for (field, value) in &patch {
+                    let original = original_value(&row, field);
+                    if original != *value {
+                        expected.insert(field.clone(), value.clone());
+                        restore.insert(field.clone(), original);
+                    }
+                }
+                if !restore.is_empty() {
+                    updates.insert(id.clone(), json!(expected));
+                    pending.push(MailUndo::new(t, id, json!(expected), json!(restore)));
+                }
+            }
+            let changed: Vec<_> = pending.iter().map(|item| item.id.clone()).collect();
+            if changed.is_empty() { return Ok(()); }
+            before(true)?;
+            let response = t.client.call(json!([["Email/set", {
+                "accountId": t.account, "ifInState": state, "update": updates
+            }, "s"]]))?;
+            let response = &response[0][1];
+            undo.extend(pending.into_iter().filter(|item| response["updated"].get(&item.id).is_some()
+                && response["notUpdated"].get(&item.id).is_none()));
+            check_set(response, &changed, false)
+        })?;
+    }
+    Ok(())
+}
+
+fn transfer_result(verb: &str, destinations: &[String], undo: Vec<MailUndo>, result: Result<(), String>) -> Result<Outcome, String> {
+    if let (true, Err(message)) = (undo.is_empty(), &result) { return Err(message.clone()); }
+    let count = undo.len();
+    let noun = if count == 1 { "message" } else { "messages" };
+    let summary = format!("{verb} {count} {noun} to {}", destinations.join(", "));
+    let mut outcome = match result {
+        Ok(()) => Outcome::ok(format!("{summary}.")),
+        Err(message) => Outcome::error(format!("{summary}. {message}")),
+    };
+    outcome.mail_change = Some(MailChange { summary, undo });
+    Ok(outcome)
+}
+
 fn archive_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let groups = groups(&message_ids(a)?, ctx)?;
     check_messages(ctx, &groups)?;
-    for (t, ids) in groups {
-        let folder = match role_folder(ctx, &t, "archive")? {
-            Some(folder) => folder,
-            None => {
-                // Like mdmail's manual Archive action, create the role the first time.
-                let r = t.request(ctx, "Mailbox/set", json!({"create": {
-                    "a": {"name": "Archive", "role": "archive", "parentId": null, "isSubscribed": true}
-                }}))?;
-                ctx.folders.clear();
-                r["created"]["a"]["id"].as_str().ok_or("The server did not confirm that it created Archive.")?.to_owned()
-            }
-        };
-        update(ctx, &t, &ids, &json!({"mailboxIds": { (folder): true }}))?;
-    }
-    Ok(Outcome::ok("Archived."))
+    let mut undo = Vec::new();
+    let mut destinations = Vec::new();
+    let result = (|| {
+        for (t, ids) in groups {
+            let folder = match role_folder(ctx, &t, "archive")? {
+                Some(folder) => folder,
+                None => {
+                    let r = t.request(ctx, "Mailbox/set", json!({"create": {
+                        "a": {"name": "Archive", "role": "archive", "parentId": null, "isSubscribed": true}
+                    }}))?;
+                    ctx.folders.clear();
+                    r["created"]["a"]["id"].as_str().ok_or("The server did not confirm that it created Archive.")?.to_owned()
+                }
+            };
+            destinations.push(transfer_label(ctx, &t, &folder)?);
+            transfer_update(ctx, &t, &ids, &folder, false, &Map::new(), &mut undo)?;
+        }
+        Ok(())
+    })();
+    transfer_result("Archived", &destinations, undo, result)
 }
 
-fn destination(ctx: &Ctx, groups: &[(Target, Vec<String>)], spec: &str) -> Result<Folder, String> {
-    let [(target, _)] = groups else {
-        return Err("Move or copy messages from one account at a time.".into());
-    };
-    let want = spec.trim_matches('/').to_lowercase();
+fn transfer_label(ctx: &Ctx, target: &Target, id: &str) -> Result<String, String> {
+    let account = account_name(&target.client, &target.account);
     let folders = ctx.folders.get(ctx)?;
-    let mut matches: Vec<_> = folders.into_iter().filter(|f| f.login == target.login && f.account == target.account)
-        .filter_map(|f| Some((folder_score(&f, spec, &want)?, f))).collect();
-    matches.sort_by_key(|(score, _)| *score);
-    match matches.as_slice() {
-        [] => Err(format!("No folder called \"{spec}\" in the message account. Use list_folders.")),
-        [(a, _), (b, _), ..] if a == b => Err(format!("More than one folder matches \"{spec}\". Use an exact folder id or path from list_folders.")),
-        _ => Ok(matches.swap_remove(0).1),
-    }
+    let path = folders.iter().find(|f| f.id == id && f.account == target.account && f.login == target.login)
+        .map_or(id, |folder| &folder.path);
+    Ok(context::one_line(&format!("{account}{path}")))
 }
 
 fn describe_transfer(a: &mut Value, ctx: &Ctx, verb: &str) -> Result<String, String> {
     let ids = message_ids(a)?;
-    let folder = destination(ctx, &groups(&ids, ctx)?, str_arg(a, "folder"))?;
-    let label = context::one_line(str_arg(a, "folder"));
-    let resolved = context::one_line(&folder.path);
-    let account = context::one_line(&folder.account_name);
-    // Overwrite any model value; execute in the originally resolved folder, even if it is
-    // renamed, or the cache expires, while the user is deciding.
-    a["_resolvedFolder"] = json!({"id": folder.id, "path": folder.path});
-    Ok(format!("{verb} {} to {label} ({account}{resolved})", subjects(&ids, ctx)?))
+    let groups = groups(&ids, ctx)?;
+    let [(source, _)] = groups.as_slice() else { return Err("Move or copy messages from one account at a time.".into()); };
+    let spec = str_arg(a, "folder");
+    let want = spec.trim_matches('/').to_lowercase();
+    let account_spec = str_arg(a, "destinationAccount");
+    let logins = ctx.mail.logins();
+    let mut matches: Vec<_> = ctx.folders.get(ctx)?.into_iter().filter_map(|f| {
+        let same = f.login == source.login && f.account == source.account;
+        if (verb == "Move" && !same) || (!account_spec.is_empty() && !logins.iter().any(|login| {
+            login.id == f.login && account_matches(login, &f.account, account_spec)
+        })) { return None; }
+        Some(((!same, folder_score(&f, spec, &want)?), f))
+    }).collect();
+    matches.sort_by_key(|(score, _)| *score);
+    let label = context::one_line(spec);
+    let folder = match matches.as_slice() {
+        [] => return Err(format!("No folder called \"{spec}\" matches. Use list_folders.")),
+        [(a, _), (b, _), ..] if a == b => return Err("More than one folder matches. Give the destination account and exact folder path.".into()),
+        [(_, folder), ..] => folder,
+    };
+    let dest = target_of(ctx.mail.as_ref(), &folder.login, &folder.account)?;
+    let cross = source.login != dest.login || source.account != dest.account;
+    let destination = context::one_line(&format!("{}{}", folder.account_name, folder.path));
+    a["_resolvedFolder"] = json!({"id": folder.id, "label": destination, "login": dest.login, "account": dest.account,
+        "generation": dest.generation(), "sourceGeneration": source.generation()});
+    a["_crossAccount"] = json!(cross);
+    Ok(format!("{verb} {} to {label} ({destination})", subjects(&ids, ctx)?))
 }
 
-fn approved_folder(a: &Value) -> Result<(&str, &str), String> {
-    let value = &a["_resolvedFolder"];
-    value["id"].as_str().zip(value["path"].as_str()).ok_or_else(|| "The destination was not approved.".into())
-}
+fn move_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> { transfer_messages(a, ctx, false) }
+fn copy_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> { transfer_messages(a, ctx, true) }
 
-fn move_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
-    let groups = groups(&message_ids(a)?, ctx)?;
-    let (folder, path) = approved_folder(a)?;
-    check_messages(ctx, &groups)?;
-    for (t, ids) in groups {
-        update(ctx, &t, &ids, &json!({"mailboxIds": { (folder): true }}))?;
+struct CopySide<'a> { ctx: &'a Ctx, target: &'a Target }
+
+impl crate::copymsg::Side for CopySide<'_> {
+    fn call(&self, calls: Value) -> Result<Vec<Value>, String> {
+        let read = calls[0][0] == "Email/get";
+        self.target.send(self.ctx, !read, || self.target.client.call(calls))
     }
-    Ok(Outcome::ok(format!("Moved to {path}.")))
+
+    fn download(&self, account: &str, blob: &str) -> Result<Vec<u8>, String> {
+        self.target.send(self.ctx, false, || self.target.client.download_capped(account, blob, "message/rfc822", 64 * 1024 * 1024))
+    }
+
+    fn upload(&self, account: &str, data: Vec<u8>) -> Result<String, String> {
+        self.target.send(self.ctx, true, || self.target.client.upload_to(account, data, "message/rfc822").map(|(id, _)| id))
+    }
 }
 
-fn copy_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+fn transfer_messages(a: &Value, ctx: &Ctx, copy: bool) -> Result<Outcome, String> {
     let groups = groups(&message_ids(a)?, ctx)?;
-    let (folder, path) = approved_folder(a)?;
-    check_messages(ctx, &groups)?;
-    for (t, ids) in groups {
-        // a copy in JMAP is the message in a second mailbox, kept where it was
-        let mut patch = Map::new();
-        patch.insert(format!("mailboxIds/{}", folder.replace('~', "~0").replace('/', "~1")), json!(true));
-        let patch = Value::Object(patch);
-        update(ctx, &t, &ids, &patch)?;
+    let [(source, ids)] = groups.as_slice() else { return Err("Missing source account.".into()); };
+    let approved = &a["_resolvedFolder"];
+    let dest = target_of(ctx.mail.as_ref(), str_arg(approved, "login"), str_arg(approved, "account"))?;
+    if Some(source.generation()) != approved["sourceGeneration"].as_u64() || Some(dest.generation()) != approved["generation"].as_u64() {
+        return Err(LOGGED_OUT.into());
     }
-    Ok(Outcome::ok(format!("Copied to {path}.")))
+    check_messages(ctx, &groups)?;
+    let folder = str_arg(approved, "id");
+    let mut undo = Vec::new();
+    let result = if a["_crossAccount"] == true {
+        use crate::copymsg::{self, Dest, Place};
+        let from = Place { login: source.login.clone(), account: source.account.clone() };
+        let to = Dest { place: Place { login: dest.login.clone(), account: dest.account.clone() }, mailbox: folder.into() };
+        let route = copymsg::route(&from, &to.place);
+        ids.iter().try_for_each(|id| {
+            let new_id = copymsg::copy_one(&CopySide { ctx, target: source }, &CopySide { ctx, target: &dest }, route, &from, &to, id, true)?;
+            undo.push(MailUndo::new(&dest, &new_id, json!({"mailboxIds": { (folder): true }}), Value::Null));
+            Ok(())
+        })
+    } else {
+        transfer_update(ctx, source, ids, folder, copy, &Map::new(), &mut undo)
+    };
+    transfer_result(if copy { "Copied" } else { "Moved" }, &[str_arg(approved, "label").into()], undo, result)
 }
 
 fn describe_mark(a: &Value, ctx: &Ctx) -> Result<String, String> {
@@ -1606,12 +1780,19 @@ fn mark_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             let role = if is_junk { "junk" } else { "inbox" };
             role_folder(ctx, t, role)?.map(Some).ok_or_else(|| format!("This account has no {role} folder."))
         }).collect::<Result<Vec<_>, String>>()?;
-        for ((t, ids), folder) in groups.into_iter().zip(destinations) {
-            let mut patch = Value::Object(patch.clone());
-            if let Some(folder) = folder {
-                patch["mailboxIds"] = json!({(folder): true});
-            }
-            update(ctx, &t, &ids, &patch)?;
+        let mut destinations = groups.into_iter().zip(destinations);
+        if junk.is_some() {
+            let mut labels = Vec::new();
+            let mut undo = Vec::new();
+            let result = destinations.try_for_each(|((t, ids), folder)| {
+                let folder = folder.ok_or("The junk destination is missing.")?;
+                labels.push(transfer_label(ctx, &t, &folder)?);
+                transfer_update(ctx, &t, &ids, &folder, false, &patch, &mut undo)
+            });
+            return transfer_result("Moved", &labels, undo, result);
+        }
+        for ((t, ids), _) in destinations {
+            update(ctx, &t, &ids, &Value::Object(patch.clone()))?;
         }
     }
     Ok(Outcome::ok("Done."))
@@ -1669,7 +1850,7 @@ fn create_tag(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assistant::config::Settings;
+    use crate::assistant::config::{Actions, Settings};
     use crate::assistant::tools::fake::{self, TestHost};
     use crate::assistant::tools::{run_tool, Ctx};
     use crate::assistant::sse::Cancel;
@@ -2023,18 +2204,18 @@ mod tests {
     #[test]
     fn archive_move_and_copy() {
         let f = Fixture::new();
-        assert_eq!(f.call("archive_messages", json!({"ids": [fake::message("M1")]})), Outcome::ok("Archived."));
+        assert_eq!(f.call("archive_messages", json!({"ids": [fake::message("M1")]}) ).content, "Archived 1 message to Ann Example/Archive.");
         assert_eq!(f.store.email_of("a", "M1")["mailboxIds"], json!({"archive": true}));
         assert_eq!(f.host.asked()[0].description, "Archive “Lunch on Thursday”");
 
         assert_eq!(f.call("move_messages", json!({
             "ids": [fake::message("M1")], "folder": "Clients", "_resolvedFolder": {"id": "trash", "path": "/Trash"}
-        })), Outcome::ok("Moved to /Inbox/Clients."));
+        })).content, "Moved 1 message to Ann Example/Inbox/Clients.");
         assert_eq!(f.store.email_of("a", "M1")["mailboxIds"], json!({"work": true}));
         assert_eq!(f.host.asked()[1].description, "Move “Lunch on Thursday” to Clients (Ann Example/Inbox/Clients)");
 
         // a copy is the message in a second mailbox
-        assert_eq!(f.call("copy_messages", json!({"ids": [fake::message("M2")], "folder": "Archive"})), Outcome::ok("Copied to /Archive."));
+        assert_eq!(f.call("copy_messages", json!({"ids": [fake::message("M2")], "folder": "Archive"})).content, "Copied 1 message to Ann Example/Archive.");
         assert_eq!(f.store.email_of("a", "M2")["mailboxIds"], json!({"inbox": true, "archive": true}));
         assert_eq!(f.host.asked()[2].description, "Copy “Invoice 42” to Archive (Ann Example/Archive)");
         assert_eq!(f.host.asked()[2].always, true, "Ask is the default");
@@ -2058,13 +2239,69 @@ mod tests {
     }
 
     #[test]
+    fn automatic_transfers_report_counts_destinations_and_can_be_undone() {
+        for (name, args, destination) in [
+            ("move_messages", json!({"folder": "Clients"}), "/Inbox/Clients"),
+            ("copy_messages", json!({"folder": "Clients"}), "/Inbox/Clients"),
+            ("archive_messages", json!({}), "/Archive"),
+            ("mark_messages", json!({"junk": true}), "/Junk"),
+        ] {
+            let store = fake::store().mailbox("a", json!({"id":"junk","name":"Junk","role":"junk"}));
+            let host = Arc::new(fake::TestHost::new(true));
+            let ctx = Ctx::new(&Settings { actions: Actions::Auto, ..Settings::default() },
+                host.clone(), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+            let before = store.email_of("a", "M1");
+            let mut args = args;
+            args["ids"] = json!([fake::message("M1"), fake::message("M1")]);
+            let result = super::super::run_tool(&ToolCall { id:"transfer".into(), name:name.into(), args, invalid:false }, &ctx).unwrap();
+            let change = result.mail_change.unwrap();
+            assert!(change.summary.contains(&format!("1 message to Ann Example{destination}")), "{}", change.summary);
+            assert!(change.can_undo() && !host.asked()[0].always);
+            // Undo preserves unrelated changes made after the assistant action.
+            let target = target_of(ctx.mail.as_ref(), "l1", "a").unwrap();
+            update(&ctx, &target, &["M1".into()], &json!({"keywords/$flagged":true})).unwrap();
+            change.undo(&ctx).unwrap();
+            let after = store.email_of("a", "M1");
+            assert_eq!(after["mailboxIds"], before["mailboxIds"]);
+            assert_eq!(after["keywords"]["$junk"], before["keywords"]["$junk"]);
+            assert_eq!(after["keywords"]["$flagged"], true);
+        }
+    }
+
+    #[test]
+    fn copying_to_another_account_asks_and_undo_removes_only_the_copy() {
+        let store = fake::store().account("b", "Shared")
+            .mailbox("b", json!({"id":"elsewhere","name":"Clients"}));
+        let args = json!({"folder":"Clients","destinationAccount":"b","ids":[fake::message("M1")]});
+        let original = store.email_of("a", "M1");
+        for approved in [false, true] {
+            let host = Arc::new(fake::TestHost::new(approved));
+            let ctx = Ctx::new(&Settings { actions: Actions::Auto, ..Settings::default() },
+                host.clone(), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+            let result = super::super::run_tool(&ToolCall { id:"copy".into(), name:"copy_messages".into(),
+                args:args.clone(), invalid:false }, &ctx).unwrap();
+            assert!(host.asked()[0].always && host.asked()[0].description.contains("Shared/Clients"));
+            if approved {
+                let change = result.mail_change.unwrap();
+                assert_eq!(change.summary, "Copied 1 message to Shared/Clients");
+                assert_eq!(store.emails("b").len(), 1);
+                change.undo(&ctx).unwrap();
+                assert!(store.emails("b").is_empty());
+            } else {
+                assert!(result.content.contains("skipped") && store.calls("Email/copy").is_empty());
+            }
+            assert_eq!(store.email_of("a", "M1"), original);
+        }
+    }
+
+    #[test]
     fn archive_creates_the_missing_role_and_invalidates_the_folder_cache() {
         let f = Fixture::with(fake::Store::new()
             .account("a", "Ann Example")
             .mailbox("a", json!({"id": "inbox", "name": "Inbox", "role": "inbox"}))
             .email("a", fake::email("M1", "inbox", "ann@example.test", "me@example.test", "Hello", "2026-11-25T09:05:00Z", "Hi.", &[])));
         assert_eq!(f.json("list_folders", json!({})).as_array().unwrap().len(), 1);
-        assert_eq!(f.call("archive_messages", json!({"ids": [fake::message("M1")]})), Outcome::ok("Archived."));
+        assert_eq!(f.call("archive_messages", json!({"ids": [fake::message("M1")]}) ).content, "Archived 1 message to Ann Example/Archive.");
         let folders = f.json("list_folders", json!({}));
         let archive = folders.as_array().unwrap().iter().find(|r| r["specialUse"] == "archive").unwrap();
         let archive_id = archive["id"].as_str().unwrap();
@@ -2079,7 +2316,7 @@ mod tests {
             "mark_messages",
             json!({"ids": [fake::message("M2")], "read": true, "flagged": true, "junk": false, "addTags": ["Work"], "removeTags": ["Red"]}),
         );
-        assert_eq!(o, Outcome::ok("Done."));
+        assert_eq!(o.content, "Moved 1 message to Ann Example/Inbox.");
         let m = f.store.email_of("a", "M2");
         assert_eq!(m["keywords"]["$seen"], true);
         assert_eq!(m["keywords"]["$flagged"], true);
@@ -2119,12 +2356,12 @@ mod tests {
         assert!(f.store.calls("Email/set").is_empty());
 
         let f = Fixture::with(fake::store().mailbox("a", json!({"id": "junk", "name": "Junk", "role": "junk"})));
-        assert_eq!(f.call("mark_messages", args), Outcome::ok("Done."));
+        assert_eq!(f.call("mark_messages", args).content, "Moved 1 message to Ann Example/Junk.");
         let marked = f.store.email_of("a", "M2");
         assert_eq!(marked["mailboxIds"], json!({"junk": true}));
         assert_eq!(marked["keywords"]["$junk"], true);
         assert_eq!(marked["keywords"]["$seen"], true);
-        assert_eq!(f.call("mark_messages", json!({"ids": [fake::message("M2")], "junk": false})), Outcome::ok("Done."));
+        assert_eq!(f.call("mark_messages", json!({"ids": [fake::message("M2")], "junk": false})).content, "Moved 1 message to Ann Example/Inbox.");
         let unmarked = f.store.email_of("a", "M2");
         assert_eq!(unmarked["mailboxIds"], json!({"inbox": true}));
         assert!(unmarked["keywords"]["$junk"].is_null());
@@ -2347,7 +2584,7 @@ mod tests {
             fake::email("M5", "inbox", "Cy <cy@example.test>", "me@example.test", "", "2026-11-01T09:00:00Z", "No subject.", &[]),
         );
         let f = Fixture::with(store);
-        assert_eq!(f.call("archive_messages", json!({"ids": [fake::message("M5")]})), Outcome::ok("Archived."));
+        assert_eq!(f.call("archive_messages", json!({"ids": [fake::message("M5")]}) ).content, "Archived 1 message to Ann Example/Archive.");
         assert_eq!(f.host.asked()[0].description, "Archive “(no subject)”");
     }
 
@@ -2374,7 +2611,7 @@ mod tests {
             let c = ToolCall { id: "c".into(), name: "archive_messages".into(), args: json!({"ids": [id]}), invalid: false };
             run_tool(&c, &ctx).unwrap()
         };
-        assert_eq!(call(json!({"id": "M1", "account": "a", "login": "l2"})), Outcome::ok("Archived."));
+        assert_eq!(call(json!({"id": "M1", "account": "a", "login": "l2"})).content, "Archived 1 message to Other/Archive.");
         assert_eq!(other.email_of("a", "M1")["mailboxIds"], json!({"archive": true}));
         assert_eq!(store.email_of("a", "M1")["mailboxIds"], json!({"inbox": true}), "the other server's M1 is untouched");
         assert_eq!(host.asked()[0].description, "Archive “Other server”");

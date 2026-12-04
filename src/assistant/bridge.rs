@@ -66,7 +66,7 @@ impl Server {
                         let (used, handling, serial) = (used.clone(), handling.clone(), serial.clone());
                         if let Ok(worker) = std::thread::Builder::new().name("assistant-mcp-peer".into()).spawn(move || {
                             let _ = connection(socket, &expected, |rpc| {
-                                dispatch(rpc, &tools, |call| {
+                                let mut response = dispatch(rpc, &tools, |call| {
                                     let _serial = serial.lock().unwrap_or_else(|e| e.into_inner());
                                     used.store(true, Ordering::Release);
                                     handling.store(true, Ordering::Release);
@@ -76,7 +76,14 @@ impl Server {
                                     let _ = step.send((call, result.clone()));
                                     handling.store(false, Ordering::Release);
                                     result
-                                })
+                                });
+                                let redactor = ctx.settings.provider_redactor();
+                                if let Some(result) = response.get_mut("result") {
+                                    redactor.outgoing_body(result);
+                                } else if let Some(error) = response.get_mut("error") {
+                                    redactor.outgoing_body(error);
+                                }
+                                response
                             });
                         }) { workers.push(worker); }
                     }

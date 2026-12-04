@@ -165,6 +165,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     let mut description = format!("{verb} {label}{subject}{to} from {}", message.from);
     let mut calls = vec![];
     let mut details = None;
+    let mut links = None;
     if intent == Intent::Open {
         description.push_str(" in the composer (not sent)");
     } else {
@@ -172,6 +173,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
         let email = jmap::build_email_object(&message, &ident, drafts, true, &t.client.username)?;
         details = Some(prepared_details(&email, &message, &extra));
+        if intent == Intent::Send { links = html_link_details(&email); }
         calls.push(json!(["Email/set", {"accountId": t.account, "create": {"d": email}}, "e"]));
         if intent == Intent::Send {
             let sent = roles.get("sent").ok_or("No Sent folder.")?;
@@ -194,7 +196,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         "login": t.login, "account": t.account, "generation": t.generation(),
         "identity": message.identity_id, "from": message.from,
         "to": fields.to, "cc": fields.cc, "bcc": fields.bcc, "subject": fields.subject,
-        "original": original, "details": details, "calls": calls,
+        "original": original, "details": details, "htmlLinks": links, "calls": calls,
         "answering": message.answering, "forwarding": message.forwarding,
     });
     Ok(description)
@@ -207,8 +209,8 @@ fn prepared_details(email: &Value, outgoing: &jmap::Outgoing, extra: &[String]) 
     let addresses = |key: &str| crate::assistant::context::addresses(&email[key]).join(", ");
     let bcc = [addresses("bcc")].into_iter().filter(|s| !s.is_empty())
         .chain(extra.iter().cloned()).collect::<Vec<_>>().join(", ");
-    let mut detail = format!("From: {}\nSubject: {}\nTo: {}\nCc: {}\nBcc: {bcc}\n",
-        addresses("from"), str_arg(email, "subject"), addresses("to"), addresses("cc"));
+    let mut detail = format!("From: {}\nSubject: {}\nTo: {}\nCc: {}\nBcc: {bcc}\nReply-To: {}\n",
+        addresses("from"), str_arg(email, "subject"), addresses("to"), addresses("cc"), addresses("replyTo"));
     fn parts(part: &Value, email: &Value, outgoing: &jmap::Outgoing, detail: &mut String) {
         use std::fmt::Write;
         if let Some(children) = part["subParts"].as_array() {
@@ -229,6 +231,17 @@ fn prepared_details(email: &Value, outgoing: &jmap::Outgoing, extra: &[String]) 
     // The builder gives the plain-text alternative the part id "t".
     let _ = write!(detail, "\n{}", str_arg(&email["bodyValues"]["t"], "value"));
     detail
+}
+
+fn html_link_details(email: &Value) -> Option<String> {
+    let html = email["bodyValues"]["h"]["value"].as_str()?;
+    let links = rte::html::outgoing_links(html);
+    if links.is_empty() { return Some("No links in the HTML body.".into()); }
+    Some(links.into_iter().map(|(label, url)| {
+        let label = crate::assistant::context::one_line(&label);
+        let label = if label.is_empty() { "(no visible text)" } else { &label };
+        format!("{label}\n{}", crate::assistant::context::one_line(&url))
+    }).collect::<Vec<_>>().join("\n\n"))
 }
 
 fn details(a: &Value) -> Option<String> { a["_prepared"]["details"].as_str().map(str::to_owned) }
@@ -297,7 +310,7 @@ fn send_card_enumerates_only_the_parts_in_the_prepared_message() {
         blob_id: blob_id.into(), name: name.into(), mime: mime.into(), size,
     };
     let outgoing = jmap::Outgoing {
-        text: "Body".into(), html: Some(r#"<p>Body</p><img src="cid:used@example.test">"#.into()),
+        text: "Body".into(), html: Some(r#"<p>Body</p><img src="cid:used@example.test"><a href="https://actual.example.test/?a=1&amp;b=2"><b>Visible</b> label</a><a href="mailto:reply@example.test">Reply</a>"#.into()),
         inline: vec![
             ("used@example.test".into(), attachment("img", "inline.png", "image/png", 1537)),
             ("unused@example.test".into(), attachment("orphan", "unused.png", "image/png", 27)),
@@ -305,11 +318,15 @@ fn send_card_enumerates_only_the_parts_in_the_prepared_message() {
         attachments: vec![attachment("doc", "agenda.pdf", "application/pdf", 4096)],
         ..Default::default()
     };
-    let email = jmap::build_email_object(&outgoing, &json!({"email": "sender@example.test"}), "drafts", true, "sender@example.test").unwrap();
+    let email = jmap::build_email_object(&outgoing, &json!({"email": "sender@example.test", "replyTo": [{"email": "reply@example.test"}]}), "drafts", true, "sender@example.test").unwrap();
     let details = prepared_details(&email, &outgoing, &[]);
     assert!(details.contains("Plain-text body (4 bytes)\nHTML body ("));
     assert!(details.contains("Inline image: inline.png (image/png, 1537 bytes)"));
     assert!(details.contains("Attachment: agenda.pdf (application/pdf, 4096 bytes)"));
     assert!(!details.contains("unused.png"));
+    assert!(details.contains("Reply-To: reply@example.test"));
     assert!(details.ends_with("\n\nBody"));
+    assert_eq!(html_link_details(&email).as_deref(), Some(
+        "Visible label\nhttps://actual.example.test/?a=1&b=2\n\nReply\nmailto:reply@example.test"
+    ));
 }

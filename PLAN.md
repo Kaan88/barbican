@@ -2516,3 +2516,12 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Calendar can open a read-only shared event preview while the full calendar is loading. It refreshes the Tasks preference when opening Calendar and clears the recurrence notice when a revoked preview leaves no events.
 - The merged suite passed 2,256 unit tests and 2 integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across 12 light and dark background captures. Composites are under `review/img/v33-calendar/contacts-merge/`.
+
+## v34-aisafety — assistant safety review
+
+- Raw JMAP refuses account-security methods, asks for masked-address delivery changes and unrecognized writes, and scrubs secrets from returned fields. Query deletions resolve their IDs before approval, compare them again at execution, and send the approved IDs explicitly. Folder deletion shows up to eight names, checks descendants again, and uses mailbox state on writes.
+- Folder moves and copies to another account require approval. Automatic mail moves, copies, archive, and junk actions report the affected count and destination in the panel. Undo checks the fields the action changed and restores them through the original login. Saving a draft stays automatic.
+- Each turn reloads settings. Message subjects stay inside the email context, and changing messages during split-view restoration denies pending approvals. Card actions require fresh input and two verified frames. The send review shows Reply-To and has a disclosure for the prepared HTML links.
+- Provider requests redact configured keys. Settings rejects keys in non-secret fields and asks the user to re-enter any key whose saved origin is missing.
+- Windows verification passed 2,301 unit tests and two integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across eight light and dark captures, with the demo windows in the background. Composites are under `../review/img/v34-aisafety/`.
+- Toolkit request for markdown-shared-rs. Expose a successful-present callback with the frame’s damage so card controls can arm after a verified drawing.

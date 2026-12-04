@@ -1,0 +1,45 @@
+mock = "mail-assistant-approval"
+theme = "dark"
+demo = "mockups"
+steps = [
+  "open 0", "sleep 3.0", "assistant open", "sleep 0.6",
+  "assistant send Send an email about the project review.",
+  "sleep 1.0", "assistant state ?? \"approval\":true",
+  "key Shift+Tab", "key Shift+Tab", "key Shift+Tab", "key Enter",
+  "assistant state ?? \"html_links_open\":true",
+  "assistant state ?? \"approval\":true", "hover 1100 650"
+]
+
+[[probe]]
+id = "assistant.panel"
+pkg = "M13"
+kind = "color"
+at = [1130, 540]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "assistant.composer"
+pkg = "M13"
+kind = "color"
+at = [1130, 743]
+token = "--field"
+tol = 3
+
+[[probe]]
+id = "assistant.send-card"
+pkg = "M13"
+kind = "present"
+rect = [910, 178, 1270, 480]
+token = "--danger"
+ctol = 3
+min = 240
+
+[[probe]]
+id = "assistant.link-destinations"
+pkg = "M13"
+kind = "present"
+rect = [927, 381, 1220, 461]
+token = "--text"
+ctol = 30
+min = 80

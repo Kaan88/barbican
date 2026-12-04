@@ -343,6 +343,21 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 }
                 json!([name, {"accountId": account, "state": "s1", "list": list, "notFound": missing}, id])
             }
+            "Email/copy" => {
+                let from = args["fromAccountId"].as_str().unwrap_or("");
+                let source = state.accounts.iter().find(|a| a.id == from).map(|a| a.emails.clone()).unwrap_or_default();
+                let mut rows = Map::new();
+                for (cid, item) in args["create"].as_object().into_iter().flatten() {
+                    if let Some(original) = source.iter().find(|row| row["id"] == item["id"]) {
+                        let mut copy = original.clone();
+                        copy["mailboxIds"] = item["mailboxIds"].clone();
+                        copy["keywords"] = item["keywords"].clone();
+                        rows.insert(cid.clone(), copy);
+                    }
+                }
+                let created = create_rows(&mut state.account_mut(&account).emails, &json!({"create":rows}), "copied");
+                json!([name, {"accountId": account, "created": created}, id])
+            }
             "Email/set" => {
                 let denied = state.denied.clone();
                 let acc = state.account_mut(&account);
@@ -388,7 +403,9 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
             }
             "Mailbox/set" => {
                 let acc = state.account_mut(&account);
-                json!([name, set_rows(&mut acc.mailboxes, args, "mb"), id])
+                let mut result = set_rows(&mut acc.mailboxes, args, "mb");
+                result["newState"] = json!("s1");
+                json!([name, result, id])
             }
             "EmailSubmission/set" => json!([name, {"accountId": account, "created": {"s": {"id": "submission1"}}}, id]),
             "AddressBook/get" | "ContactCard/get" | "Calendar/get" | "CalendarEvent/get" => {

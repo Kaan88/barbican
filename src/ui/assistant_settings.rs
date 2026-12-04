@@ -137,15 +137,20 @@ pub fn rows(s: &Settings, revealed: &[bool; 2]) -> Vec<SettingRow> {
     let note = "Uncheck models to hide them. If every model is unchecked, the default is offered.";
     let exe = if cfg!(windows) { "Path to claude.exe" } else { "Path to claude" };
     let store = format!("Stored in {}. Ctrl+Shift+U shows or hides the key.", crate::platform::keystore_name());
+    let key_note = |kind, normal: &str| {
+        if s.key_needs_reentry(kind) {
+            "Re-enter this key. The saved key has no verified address.".to_owned()
+        } else { normal.to_owned() }
+    };
     let mut rows = vec![
         section("OpenAI-compatible service", "OpenAI, Ollama, LM Studio, OpenRouter or any service that speaks the Chat Completions API."),
         text("ai.openaiBaseUrl", "API address", "Include /v1. For Ollama use http://localhost:11434/v1. Leave blank to disable.", &s.openai_base_url),
-        password("ai.openaiKey", &format!("{store} Ollama needs no key."), &s.openai_key, revealed[0]),
+        password("ai.openaiKey", &key_note(Kind::OpenAi, &format!("{store} Ollama needs no key.")), if s.key_needs_reentry(Kind::OpenAi) { "" } else { &s.openai_key }, revealed[0]),
         text("ai.openaiModel", "Model", "For example, gpt-4o-mini or qwen2.5:7b on Ollama.", &s.openai_model),
         action("ai.test.openai", "OpenAI-compatible connection", "", "Test connection"),
         section("Anthropic", "Connect to the Messages API or a compatible gateway."),
         text("ai.anthropicBaseUrl", "API address", "https://api.anthropic.com/v1", &s.anthropic_base_url),
-        password("ai.anthropicKey", &store, &s.anthropic_key, revealed[1]),
+        password("ai.anthropicKey", &key_note(Kind::Anthropic, &store), if s.key_needs_reentry(Kind::Anthropic) { "" } else { &s.anthropic_key }, revealed[1]),
         text("ai.anthropicModel", "Model", "For example, claude-haiku-5-5 or claude-sonnet-5-5.", &s.anthropic_model),
         action("ai.test.anthropic", "Anthropic connection", "", "Test connection"),
         section("Anthropic models in the panel’s menu", note),
@@ -185,6 +190,15 @@ pub fn rows(s: &Settings, revealed: &[bool; 2]) -> Vec<SettingRow> {
 mod tests {
     use super::*;
     use crate::assistant::fake::{FakeServer, Reply};
+
+    #[test]
+    fn settings_explain_that_an_originless_key_needs_reentry() {
+        let settings = Settings::load_from(&serde_json::json!({"assistant": {"openaiBaseUrl": "https://example.test/v1"}}),
+            &|name| (name == "ai-openai-key").then(|| "synthetic-old-key".into()));
+        let row = rows(&settings, &[true, false]).into_iter().find(|row| row.key == "ai.openaiKey").unwrap();
+        assert!(row.desc.contains("Re-enter") && row.desc.contains("no verified address"));
+        assert!(row.text.is_empty());
+    }
 
     #[test]
     fn settings_test_button_checks_unsaved_values_and_times_out() {

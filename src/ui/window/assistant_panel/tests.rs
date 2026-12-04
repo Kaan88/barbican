@@ -6,7 +6,7 @@ fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
     let payload = format!("To: review@example.test\n\n<strong>plain & exact</strong>\n{}\n  ending  ",
         "line after line\n".repeat(44));
     let (event, reply) = approval_event("Send the review update", tools::Approve {
-        name: "send_message", details: Some(payload.clone()), confirm_label: Some("Send email".into()),
+        report_after: false, html_links: None, name: "send_message", details: Some(payload.clone()), confirm_label: Some("Send email".into()),
         always: true, danger: true,
     });
     let reply = reply.unwrap();
@@ -46,14 +46,14 @@ fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
 #[test]
 fn stopping_skips_pending_approval_without_rewriting_it() {
     let (event, reply) = approval_event("Delete message", tools::Approve {
-        name: "delete_messages", details: Some("The exact message".into()), confirm_label: None,
+        report_after: false, html_links: None, name: "delete_messages", details: Some("The exact message".into()), confirm_label: None,
         always: true, danger: true,
     });
     let mut panel = Panel::default();
     panel.open = true;
     panel.event(event);
     let (next, next_reply) = approval_event("Delete another message", tools::Approve {
-        name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, html_links: None, name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
     });
     panel.event(next);
     assert_eq!(panel.log.pending, Some(0));
@@ -66,7 +66,7 @@ fn stopping_skips_pending_approval_without_rewriting_it() {
         if card.details.as_deref() == Some("The exact message")));
 
     let (event, reply) = approval_event("Create tag", tools::Approve {
-        name: "create_tag", details: None, confirm_label: None, always: false, danger: false,
+        report_after: false, html_links: None, name: "create_tag", details: None, confirm_label: None, always: false, danger: false,
     });
     assert!(reply.is_none());
     panel.event(event);
@@ -113,7 +113,7 @@ fn fake_provider_streams_through_the_panel_and_waits_at_a_real_tool_gate() {
     let store = Arc::new(tools::mail::MailStore::new(vec![], vec![]));
     let ctx = tools::Ctx::new(&settings, Arc::new(TestHost(tx.clone())), store.clone(), Cancel::new());
     let worker = std::thread::spawn(move || {
-        Conversation::new(settings, "Demo").send(&provider, &ctx, "Add a tag", None, "", |event| tx.send(event).unwrap()).unwrap();
+        Conversation::new("Demo").send(&provider, &ctx, "Add a tag", None, "", |event| tx.send(event).unwrap()).unwrap();
     });
     let mut panel = Panel::default();
     panel.open = true;
@@ -153,7 +153,7 @@ fn answer_tags_are_restored_as_literal_text() {
 #[test]
 fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_approvals() {
     let card = || approval_event("Delete permanently", tools::Approve {
-        name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, html_links: None, name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
     });
     let mut panel = Panel::default();
     for (change, cancels) in [(Panel::hide as fn(&mut Panel), true), (Panel::context_changed, false), (Panel::reset, true)] {
@@ -191,7 +191,7 @@ fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_appr
 #[test]
 fn passage_from_another_card_replaces_context_and_revokes_only_the_old_approval_scope() {
     let card = || approval_event("Send update", tools::Approve {
-        name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, html_links: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
     });
     let reader = MessageId { login: "login".into(), account: "a".into(), id: "same".into() };
     let other = MessageId { account: "b".into(), ..reader.clone() };
@@ -351,9 +351,9 @@ fn pane_shortcut_refocuses_before_it_closes() {
 fn width_hiding_preserves_the_run_and_all_approval_replies() {
     let mut panel = Panel::default();
     panel.open = true;
-    panel.run = Some(Run::new(None, None));
+    panel.run = Some(Run::new(Some(("message-a".into(), None)), None));
     let card = || approval_event("Send the update", tools::Approve {
-        name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, html_links: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
     });
     let (event, reply) = card();
     panel.event(event);
@@ -365,13 +365,17 @@ fn width_hiding_preserves_the_run_and_all_approval_replies() {
     assert!(panel.sync_width(layout::ASSISTANT_MIN + 16.0));
     assert!(panel.view.reveal_pending && panel.open && !panel.width_hidden);
     assert!(panel.sync_width(layout::ASSISTANT_MIN - 1.0));
-    panel.preview_changed(); // a different message preview can appear as the split returns
+    panel.preview_changed(Some("message-a"));
     assert!(panel.sync_width(layout::ASSISTANT_MIN + 16.0));
     let run = panel.run.as_ref().unwrap();
     assert!(!run.cancel.is_cancelled() && !run.approval_scope.is_cancelled());
     assert_eq!(panel.log.pending, Some(0));
     assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
-    assert_eq!(queued_reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(queued_reply.as_ref().unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+    panel.preview_changed(Some("message-b"));
+    assert!(panel.run.as_ref().unwrap().approval_scope.is_cancelled());
+    assert!(panel.log.pending.is_none());
+    assert_eq!(queued_reply.unwrap().try_recv(), Ok(false));
 }
 
 #[test]

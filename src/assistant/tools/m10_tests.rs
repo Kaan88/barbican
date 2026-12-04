@@ -36,6 +36,7 @@ fn jmap_classification_and_no_approval_no_write() {
         let h = Arc::new(fake::TestHost::new(false));
         let ctx = context(&store, Actions::Ask, h.clone());
         if risk.is_action() {
+            if args["calls"][0]["args"].get("#destroy").is_some() { continue; }
             assert!(call(&ctx, "jmap_request", args.clone()).contains("skipped"));
             assert_eq!(h.asked()[0].danger, risk == Risk::Confirm);
             assert!(store.requests().is_empty());
@@ -204,7 +205,6 @@ fn automatic_requires_approval_for_folder_changes_and_case_varied_methods() {
         ("Mailbox/set", json!({"update":{"b":{"#parentId":reference}}})),
         ("Mailbox/set", json!({"update":{"b/parentId":null}})),
         ("Mailbox/set", json!({"update":{"b/role":"junk"}})),
-        ("Mailbox/set", json!({"destroy":["b"]})),
         ("ParticipantIdentity/set", json!({"update":{"p":{"replyTo":"bob@barbican.test"}}})),
         ("emailSubmission/SET", json!({"create":{"s":{"emailId":"m"}}})),
         ("emaiL/IMPORT", json!({})),
@@ -229,4 +229,92 @@ fn automatic_requires_approval_for_folder_changes_and_case_varied_methods() {
     for (name, patch) in [("Email/set", json!({"keywords/$seen":true})), ("Mailbox/set", json!({"name":"Renamed"}))] {
         assert_eq!(super::jmap::jmap_risk(&json!({"calls":[{"name":name,"args":{"update":{"id":patch}}}]})), Risk::Change);
     }
+}
+
+#[test]
+fn raw_jmap_refuses_security_methods_before_dispatch_in_every_mode() {
+    for actions in [Actions::Off, Actions::Ask, Actions::Auto] {
+        let store = fake::store();
+        let host = Arc::new(fake::TestHost::new(true));
+        let ctx = context(&store, actions, host.clone());
+        for name in ["x:AppPassword/query", "X:ApiKey/set", "x:AccountPassword/get", "x:TOTP/set",
+            "x:OTP/get", "x:PublicKey/get", "x:AccountSettings/set", "x:FutureAccountMethod/get",
+            "Credential/set", "Account/changePassword"] {
+            let result = call(&ctx, "jmap_request", json!({"account":"must-not-look-up@example.test", "calls":[
+                {"name":"Core/echo", "args":{"ok":true}}, {"name":name}
+            ]}));
+            assert!(result.contains("unavailable to the assistant"), "{name}: {result}");
+        }
+        assert!(host.asked().is_empty() && store.requests().is_empty());
+    }
+}
+
+#[test]
+fn raw_mask_delivery_and_unknown_writes_always_ask() {
+    for (name, args) in [
+        ("x:MaskedEmail/set", json!({"update":{"m":{"enable":false}}})),
+        ("x:MaskedEmail/set", json!({"update":{"m":{"enabled":true}}})),
+        ("x:MaskedEmail/set", json!({"destroy":["m"]})),
+        ("EntirelyNew/set", json!({"update":{"id":{"custom":true}}})),
+        ("Email/futureWrite", json!({})),
+    ] {
+        let store = fake::store();
+        let host = Arc::new(fake::TestHost::new(false));
+        let ctx = context(&store, Actions::Auto, host.clone());
+        assert!(call(&ctx, "jmap_request", json!({"calls":[{"name":name, "args":args}]})).contains("skipped"));
+        assert!(host.asked()[0].always && host.asked()[0].danger && store.requests().is_empty());
+    }
+}
+
+#[test]
+fn raw_results_drop_secret_fields_and_scrub_configured_keys() {
+    let store = fake::store();
+    let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(true)));
+    let settings = Arc::make_mut(&mut ctx.settings);
+    settings.openai_key = "synthetic-key-90244".into();
+    settings.anthropic_key = "another-key-13199".into();
+    let result = call(&ctx, "jmap_request", json!({"calls":[{"name":"Core/echo", "args":{
+        "password":"fake-password-01", "credentials":[{"value":"fake-secret-02"}],
+        "nested":[{"refreshToken":"fake-token-03","private_key":"fake-private-04","otpAuth":"fake-otp-05",
+            "sshKey":"fake-key-06", "keys":["fake-key-07"], "ordinary":"from synthetic-key-90244"}],
+        "another-key-13199":"retained", "accountId":"a"
+    }}]}));
+    assert!(!result.contains("fake-") && !result.contains("synthetic-key-90244") && !result.contains("another-key-13199"));
+    let r: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(r["responses"][0][1], json!({"nested":[{"ordinary":"from [redacted key]"}],
+        "[redacted key]":"retained", "accountId":"a"}));
+}
+
+#[test]
+fn raw_query_deletion_previews_and_pins_ids_and_refuses_a_changed_query() {
+    let args = json!({"calls":[
+        {"name":"Email/query","callId":"q","args":{"accountId":"a","limit":1}},
+        {"name":"Email/set","args":{"accountId":"a","#destroy":{"resultOf":"q","name":"Email/query","path":"/ids"}}}
+    ]});
+    let store = fake::store();
+    let read = store.emails("a").into_iter().max_by_key(|mail| mail["receivedAt"].as_str().unwrap_or_default().to_owned()).unwrap();
+    struct ApproveAndInsert(fake::Store, String);
+    impl Host for ApproveAndInsert {
+        fn approve(&self, description: &str, opts: Approve<'_>, _: &Cancel) -> bool {
+            assert!(description.contains("Delete 1 reviewed ID"));
+            assert!(opts.details.unwrap().lines().take(4).any(|line| line.contains(&self.1)));
+            assert!(self.0.calls("Email/set").is_empty());
+            self.0.clone().email("a", fake::email("late", "inbox", "a@example.test", "b@example.test",
+                "Late", "2026-11-30T11:00:00Z", "", &[]));
+            true
+        }
+    }
+    let newest = read["id"].as_str().unwrap().into();
+    let ctx = context(&store, Actions::Auto, Arc::new(ApproveAndInsert(store.clone(), newest)));
+    let response = run_tool(&ToolCall { id:"test".into(), name:"jmap_request".into(), args:args.clone(), invalid:false }, &ctx);
+    assert!(response.unwrap_err().contains("targets changed"));
+    assert!(store.calls("Email/set").is_empty());
+
+    let host = Arc::new(fake::TestHost::new(true));
+    let ctx = context(&store, Actions::Auto, host);
+    call(&ctx, "jmap_request", args);
+    let writes = store.calls("Email/set");
+    assert_eq!(writes[0]["destroy"], json!(["late"]));
+    assert!(writes[0].get("#destroy").is_none());
+    assert_eq!(writes[0]["ifInState"], "s1");
 }

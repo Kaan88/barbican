@@ -22,7 +22,7 @@ enum DraftAction { Reply, ReplyAll, Forward, New, Copy }
 enum Hit {
     Prompt, Transcript, Send, Stop, Close, Reset, Settings, Actions, Provider, Effort, ClearSelection, Chip(usize),
     Skip(usize), Approve(usize), Step(usize), Found(usize, usize), Draft(usize, usize, DraftAction),
-    Copy(usize), Link(view::Piece, usize, usize), Navigate(usize), ConfirmClose,
+    Copy(usize), Link(view::Piece, usize, usize), Navigate(usize), HtmlLinks(usize), Undo(usize), ConfirmClose,
 }
 
 #[derive(PartialEq, Eq)]
@@ -35,12 +35,13 @@ struct Run {
     navigation: NavigationScope,
     context: Option<(String, Option<MessageId>)>,
     passage_subject: Option<String>,
+    mail: Option<Arc<AppMail>>,
 }
 
 impl Run {
     fn new(context: Option<(String, Option<MessageId>)>, passage_subject: Option<String>) -> Self {
         Self { id: Arc::new(()), cancel: Cancel::new(), approval_scope: Cancel::new(),
-            navigation: NavigationScope::Current, context, passage_subject }
+            navigation: NavigationScope::Current, context, passage_subject, mail: None }
     }
 
     fn matches_passage(&self, passage: &Passage) -> bool {
@@ -74,6 +75,8 @@ pub(super) struct Panel {
     reply: Option<ReplyTarget>,
     selection: Option<Passage>,
     view: view::View,
+    pub(super) native_input: Option<crate::ui::code_dialog::InputTime>,
+    pub(super) input: Option<crate::ui::code_dialog::InputTime>,
 }
 
 struct Passage {
@@ -94,7 +97,7 @@ impl Default for Panel {
                 .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.assistant"),
             settings: config::Settings::default(), providers: vec![], preferred: None,
             log: Log::default(), run: None, conversation: None, reply: None, selection: None,
-            view: view::View::default(),
+            view: view::View::default(), native_input: None, input: None,
         }
     }
 }
@@ -157,10 +160,17 @@ impl Panel {
 
     fn context_changed(&mut self) {
         self.deny_approvals();
-        self.preview_changed();
+        self.clear_preview();
     }
 
-    fn preview_changed(&mut self) {
+    fn preview_changed(&mut self, next_row: Option<&str>) {
+        if self.run.as_ref().is_some_and(|run| run.context.as_ref().map(|(row, _)| row.as_str()) != next_row) {
+            self.deny_approvals();
+        }
+        self.clear_preview();
+    }
+
+    fn clear_preview(&mut self) {
         self.supersede_navigation();
         if let Some(run) = self.run.as_mut() { run.passage_subject = None; }
         self.selection = None;
@@ -218,7 +228,14 @@ impl Panel {
                 self.reply = Some(target.clone());
             }
         }
+        let undo = matches!(&event, AnswerEvent::Step { result, .. }
+            if result.mail_change.as_ref().is_some_and(tools::mail::MailChange::can_undo));
         self.log.event(event, self.reply.as_ref());
+        if undo {
+            if let Some(mail) = self.run.as_ref().and_then(|run| run.mail.clone()) {
+                self.log.undo_mail.insert(self.log.rows.len() - 1, mail);
+            }
+        }
     }
 }
 
@@ -421,7 +438,7 @@ impl UiHost {
 fn approval_event(description: &str, opts: tools::Approve<'_>) -> (AnswerEvent, Option<mpsc::Receiver<bool>>) {
     let (tx, rx) = mpsc::channel();
     let event = AnswerEvent::Approval(Approval {
-        description: description.into(), details: opts.details, danger: opts.danger,
+        description: description.into(), details: opts.details, html_links: opts.html_links, danger: opts.danger,
         confirm_label: opts.confirm_label.unwrap_or_else(|| "Do it".into()),
         reply: opts.always.then_some(tx),
     });
@@ -433,6 +450,7 @@ impl tools::Host for UiHost {
         if self.cancel.is_cancelled() || self.approval_scope.is_cancelled() || signal.is_cancelled() || !app::is_current(self.generation) {
             return false;
         }
+        let report_after = opts.report_after;
         let (event, reply) = approval_event(description, opts);
         if let Some(rx) = reply {
             return self.emit(event) && self.wait(rx, signal).unwrap_or(false);
@@ -442,7 +460,7 @@ impl tools::Host for UiHost {
         let signal = signal.clone();
         self.on_window(move |sh, cx| {
             if !sh.ai.accepts_approval() || signal.is_cancelled() { return Err(tools::STOPPED.into()); }
-            sh.ai.event(event);
+            if !report_after { sh.ai.event(event); }
             sh.ai_redraw(cx);
             Ok(())
         }).is_ok()
@@ -693,7 +711,7 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(super) fn ai_preview_changed(&mut self) { self.ai.preview_changed(); }
+    pub(super) fn ai_preview_changed(&mut self, next_row: Option<&str>) { self.ai.preview_changed(next_row); }
 
     pub(super) fn ai_command(&mut self, cx: &mut Cx<'_, Msg>, rest: &str) -> String {
         if !self.demo || !crate::automation::enabled() { return "error demo only".into(); }
@@ -708,6 +726,11 @@ impl Shell {
             "state" => return json!({
                 "open": self.ai_panel_visible(&self.frame(cx)), "requested": self.ai.open, "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
+                "html_links_open": self.ai.log.rows.iter().any(|entry| matches!(&entry.row, Row::Approval { links_open: true, .. })),
+                "undo_available": self.ai.log.rows.iter().any(|entry| matches!(&entry.row,
+                    Row::Step { result, undo_status: None, .. } if result.mail_change.as_ref().is_some_and(tools::mail::MailChange::can_undo))),
+                "undone": self.ai.log.rows.iter().any(|entry| matches!(&entry.row,
+                    Row::Step { undo_status: Some(status), .. } if status == "Undone")),
                 "close_confirmation": self.ai.log.pending.is_some() && self.ai.view.close_confirmation == self.ai.log.pending,
                 "dock_focused": self.ai_has_keyboard() && self.ai.view.focus == Some(Hit::Transcript),
                 "navigation_links": self.ai.log.rows.iter().filter(|entry| matches!(&entry.row,
@@ -741,6 +764,7 @@ impl Shell {
     fn ai_send(&mut self, cx: &mut Cx<'_, Msg>) {
         let text = self.ai.prompt.text().trim().to_owned();
         if text.is_empty() { return; }
+        if !self.demo { self.ai.configure(config::Settings::load()); }
         let expanded = text.strip_prefix('/').and_then(|name| {
             config::saved_prompts(&self.ai.settings).into_iter().find(|(label, _)| label.eq_ignore_ascii_case(name.trim())).map(|(_, prompt)| prompt)
         }).unwrap_or_else(|| text.clone());
@@ -749,6 +773,7 @@ impl Shell {
 
     fn ai_send_text(&mut self, cx: &mut Cx<'_, Msg>, label: String, text: String) {
         if self.ai.run.is_some() || self.switching || self.signing_out { return; }
+        if !self.demo { self.ai.configure(config::Settings::load()); }
         let Some(provider) = self.ai.provider() else { return; };
         let settings = self.ai.settings.clone();
         let sources = self.ai_sources();
@@ -773,9 +798,11 @@ impl Shell {
         }
         let opened = opened.map(|(id, _)| id);
         let conversation = self.ai.conversation.take();
-        let run = Run::new(visible.map(|row| (row, opened.clone())), passage_subject);
+        let mut run = Run::new(visible.map(|row| (row, opened.clone())), passage_subject);
         let (id, cancel, approval_scope) = (run.id.clone(), run.cancel.clone(), run.approval_scope.clone());
         let generation = app::session_gen();
+        let mail = (!self.demo).then(|| Arc::new(AppMail::new(generation, sources)));
+        run.mail = mail.clone();
         self.ai.run = Some(run);
         self.ai.prompt.set_text("");
         self.ai.prompt.close_menu();
@@ -795,16 +822,12 @@ impl Shell {
                 ai_finished(id, generation, conversation);
                 return;
             }
-            let identity = sources[0].1.username.clone();
-            let mut convo = conversation.unwrap_or_else(|| Conversation::new(settings.clone(), &identity));
-            convo.settings.effort = settings.effort;
-            convo.settings.openai_key = settings.openai_key;
-            convo.settings.anthropic_key = settings.anthropic_key;
-            convo.settings.claude_path = settings.claude_path;
-            let mail = Arc::new(AppMail::new(generation, sources));
+            let mail = mail.expect("Live assistant mail");
+            let identity = &mail.list[0].1.username;
+            let mut convo = conversation.unwrap_or_else(|| Conversation::new(identity));
             let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope,
                 login: mail.list[0].2.id.clone(), events: Default::default() });
-            let ctx = tools::Ctx::new(&convo.settings, host.clone(), mail, cancel);
+            let ctx = tools::Ctx::new(&settings, host.clone(), mail, cancel);
             let open = opened.as_ref().map(|message| context::OpenMessage { message: message.message(), subject: &subject });
             let _ = convo.send(&provider, &ctx, &text, open, &selection, |event| { host.emit(event); });
             ctx.invalidate();
@@ -836,14 +859,22 @@ fn demo_answer(host: Arc<UiHost>, text: &str, cancel: &Cancel) {
         host.emit(AnswerEvent::Text("I prepared the review update. Please check the recipients and text below.".into()));
         if host.approve("Send the review update", tools::Approve {
             name: "send_message",
+            report_after: false,
+            html_links: Some("Project agenda\nhttps://example.test/review-agenda\n\nJoin the review\nhttps://meet.example.test/project".into()),
             details: Some("To: review@example.test
 Subject: Project review
+Reply-To: replies@example.test
 
 The project review is on Thursday.".into()),
             confirm_label: Some("Send email".into()), always: true, danger: true,
         }, cancel) {
             host.emit(AnswerEvent::Text("The demo recorded your approval.".into()));
         }
+    } else if prompt == "move messages to projects." {
+        let call = ai::ToolCall { id: "demo".into(), name: "move_messages".into(), args: json!({}), invalid: false };
+        let mut result = tools::Outcome::ok("Moved 2 messages to Alex Morgan/Projects.");
+        result.mail_change = Some(tools::mail::MailChange::demo());
+        host.emit(AnswerEvent::Step { call, result });
     } else if prompt == "open the address book." {
         // Give the background probe a chance to navigate before the fake tool returns.
         std::thread::sleep(Duration::from_millis(750));

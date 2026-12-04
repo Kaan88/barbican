@@ -14,7 +14,7 @@ pub(super) fn tools() -> Vec<Tool> {
             Risk::Change, describe_rename, None, edit),
         ("move_folder", "Move a mail folder into another folder.",
             obj(json!({"folder": folder(), "destination": folder()}), &["folder", "destination"]),
-            Risk::Change, describe_move, None, edit),
+            Risk::Confirm, describe_move, None, edit),
         ("delete_folder", "Delete a mail folder and everything in it. The user is always asked first.",
             obj(json!({"folder": folder()}), &["folder"]),
             Risk::Confirm, describe_delete, Some(delete_label as fn(&Value) -> Option<String>), delete),
@@ -125,16 +125,36 @@ fn edit(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     Ok(Outcome::ok(format!("{verb} to {}.", str_arg(a, "_path"))))
 }
 
+pub(super) fn deletion_tree(boxes: &[Value], id: &str) -> Result<Vec<String>, String> {
+    if !boxes.iter().any(|b| b["id"] == id) { return Err("The folder no longer exists.".into()); }
+    if crate::folders::subtree_has_role(boxes, id) {
+        return Err("The folder tree includes a system folder (Inbox, Sent, Archive…), which cannot be deleted.".into());
+    }
+    Ok(crate::folders::subtree(boxes, id))
+}
+
+pub(super) fn names_for_ids(boxes: &[Value], ids: &[String]) -> Vec<String> {
+    ids.iter().filter_map(|id| boxes.iter().find(|b| b["id"] == *id))
+        .map(|b| crate::assistant::context::one_line(b["name"].as_str().unwrap_or("(unnamed)"))).collect()
+}
+
+pub(super) fn folder_names(names: &[String]) -> String {
+    let mut label = names.iter().take(8).map(|name| format!("“{name}”")).collect::<Vec<_>>().join(", ");
+    if names.len() > 8 { label.push_str(&format!(" and {} more", names.len() - 8)); }
+    label
+}
+
 fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let f = pin(a, ctx)?;
     let t = target(ctx, &a["_folder"])?;
     let boxes = t.send(ctx, false, || t.client.mailboxes())?;
-    if !boxes.iter().any(|b| b["id"] == f.id) { return Err("The folder no longer exists.".into()); }
-    if crate::folders::subtree_has_role(&boxes, &f.id) {
-        return Err("It holds a system folder (Inbox, Sent, Archive...), which is not deleted.".into());
-    }
-    let ids = crate::folders::subtree(&boxes, &f.id);
-    let children = if ids.len() > 1 { format!(", including {} subfolders", ids.len() - 1) } else { String::new() };
+    let ids = deletion_tree(&boxes, &f.id)?;
+    let descendants = names_for_ids(&boxes, &ids[1..]);
+    let children = if descendants.is_empty() { String::new() }
+        else { format!(", including {}", folder_names(&descendants)) };
+    let mut review_ids = ids.clone();
+    review_ids.sort_unstable();
+    a["_names"] = json!(names_for_ids(&boxes, &review_ids));
     a["_destroy"] = json!(ids);
     Ok(format!("Delete the folder {} with all its messages{children}", label(&f)))
 }
@@ -143,19 +163,35 @@ fn delete_label(_: &Value) -> Option<String> { Some("Delete folder".into()) }
 
 fn delete(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = target(ctx, &a["_folder"])?;
-    let ids: Vec<String> = serde_json::from_value(a["_destroy"].clone()).map_err(|_| "Missing approved folders.")?;
-    let boxes = t.send(ctx, false, || t.client.mailboxes())?;
-    let id = str_arg(&a["_folder"], "id");
-    if !boxes.iter().any(|b| b["id"] == id) || crate::folders::subtree_has_role(&boxes, id)
-        || crate::folders::subtree(&boxes, id) != ids {
-        return Err("The folder tree changed during approval. Check it before retrying.".into());
-    }
-    for id in ids.into_iter().rev() {
-        let r = t.request(ctx, "Mailbox/set", json!({"destroy": [id], "onDestroyRemoveEmails": true}));
-        ctx.folders.clear();
-        check_set(&r?, &[id], true)?;
-    }
-    Ok(Outcome::ok("Folder deleted."))
+    let mut ids: Vec<String> = serde_json::from_value(a["_destroy"].clone()).map_err(|_| "Missing approved folders.")?;
+    t.guarded(ctx, |before| {
+        before(false)?;
+        let (boxes, mut state) = t.client.mailboxes_with_state()?;
+        let id = str_arg(&a["_folder"], "id");
+        let mut current = deletion_tree(&boxes, id)
+            .map_err(|_| "The folder tree changed during approval. Check it before retrying.")?;
+        // Compare membership independently of any ordering chosen by the server.
+        ids.sort_unstable();
+        let mut current_ids = current.clone();
+        current_ids.sort_unstable();
+        let names = names_for_ids(&boxes, &ids);
+        if current_ids != ids || json!(names) != a["_names"] {
+            return Err("The folder tree changed during approval. Check it before retrying.".into());
+        }
+        current.reverse();
+        for id in current {
+            let mut args = json!({"accountId": t.account, "destroy": [id], "onDestroyRemoveEmails": true});
+            args["ifInState"] = json!(state.ok_or("The server did not provide a state for the folder tree.")?);
+            before(true)?;
+            let reply = t.client.call(json!([["Mailbox/set", args, "m"]]));
+            ctx.folders.clear();
+            let reply = reply?;
+            let result = &reply[0][1];
+            check_set(result, &[id], true)?;
+            state = result["newState"].as_str().map(str::to_owned);
+        }
+        Ok(Outcome::ok("Folder deleted."))
+    })
 }
 
 fn describe_read(a: &mut Value, ctx: &Ctx) -> Result<String, String> {

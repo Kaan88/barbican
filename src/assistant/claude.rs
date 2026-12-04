@@ -285,7 +285,7 @@ impl Session {
             let ctx = ctx.ok_or_else(|| ProviderError::new("Confirm the configured Claude executable in an assistant chat."))?;
             let location = path.to_string_lossy();
             if !ctx.host.approve("Run this Claude executable on your computer? It will receive this conversation.",
-                Approve { name: "Claude executable", details: Some(location.into_owned()), confirm_label: Some("Run executable".into()), always: true, danger: true }, cancel) {
+                Approve { report_after: false, html_links: None, name: "Claude executable", details: Some(location.into_owned()), confirm_label: Some("Run executable".into()), always: true, danger: true }, cancel) {
                 return Err(ProviderError::new("The Claude executable was not approved."));
             }
             self.approved_cli = Some(path.clone());
@@ -366,7 +366,7 @@ fn ping_path(path: &Path, cancel: &Cancel) -> Result<String, ProviderError> {
     Ok(version.trim().to_owned())
 }
 
-fn transcript(history: &[Entry]) -> String {
+fn transcript(history: &[Entry], redactor: &super::redact::Redactor) -> String {
     let mut out = vec![];
     // A provider reply or a tool result must not be able to close the transcript wrapper.
     let tag = regex::Regex::new(r"(?i)<(\s*)/(\s*)(user|assistant|tool_result)\b").expect("static transcript tag");
@@ -377,7 +377,9 @@ fn transcript(history: &[Entry]) -> String {
             Entry::Assistant(a) => out.push(format!("<assistant>\n{}\n</assistant>", safe(&a.text))),
             Entry::Tool { results } => out.extend(results.iter().map(|r| {
                 let name = r.name.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
-                let text: String = r.content.chars().take(4000).collect();
+                let mut content = serde_json::Value::String(r.content.clone());
+                redactor.outgoing_body(&mut content);
+                let text: String = content.as_str().unwrap_or("").chars().take(4000).collect();
                 format!("<tool_result name=\"{name}\">\n{}\n</tool_result>", safe(&text))
             })),
         }
@@ -385,7 +387,7 @@ fn transcript(history: &[Entry]) -> String {
     out.join("\n\n")
 }
 
-fn prompt(history: &[Entry], use_resume: bool) -> Result<(String, Option<String>), ProviderError> {
+fn prompt(history: &[Entry], use_resume: bool, redactor: &super::redact::Redactor) -> Result<(String, Option<String>), ProviderError> {
     let Some((Entry::User { text }, earlier)) = history.split_last() else {
         return Err(ProviderError::new("Claude Code needs a user message."));
     };
@@ -397,7 +399,7 @@ fn prompt(history: &[Entry], use_resume: bool) -> Result<(String, Option<String>
         }
     }
     if earlier.is_empty() { return Ok((text.clone(), None)); }
-    Ok((format!("Earlier in this conversation:\n\n{}\n\nThe user now says:\n{text}", transcript(earlier)), None))
+    Ok((format!("Earlier in this conversation:\n\n{}\n\nThe user now says:\n{text}", transcript(earlier, redactor)), None))
 }
 
 struct ChildTail {
@@ -601,8 +603,14 @@ impl Sink for Observed<'_> {
 
 fn run_with_path(path: &Path, workspace: &Workspace, settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
     tools_ctx: Option<&Ctx>, cancel: &Cancel, sink: &mut dyn Sink) -> Result<ChatOutcome, ProviderError> {
+    let redactor = settings.provider_redactor();
+    settings.validate_provider(provider, &redactor)?;
+    let system = redactor.outgoing(system);
     let persistence = workspace.project.is_some() || cfg!(test);
-    let (mut text, mut resume) = prompt(history, persistence)?;
+    let (mut text, mut resume) = prompt(history, persistence, &redactor)?;
+    if resume.as_deref().is_some_and(|session| redactor.contains_key(session)) {
+        (text, resume) = prompt(history, false, &redactor)?;
+    }
     let defs = tools_ctx.map(|ctx| tools::tools_for(&ctx.settings)).unwrap_or_default();
     loop {
         if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
@@ -611,12 +619,12 @@ fn run_with_path(path: &Path, workspace: &Workspace, settings: &Settings, provid
             Some(ctx) => Some(Server::start(ctx, &defs, tx).map_err(io_error)?),
             None => None,
         };
-        let mut cmd = command(path, workspace, system, &provider.model, &settings.effort, resume.as_deref(), server.as_ref())?;
+        let mut cmd = command(path, workspace, &system, &provider.model, &settings.effort, resume.as_deref(), server.as_ref())?;
         if !persistence { cmd.arg("--no-session-persistence"); }
         #[cfg(test)]
         if let Some(home) = &workspace.home { cmd.env("HOME", home).env("USERPROFILE", home); }
         let mut observed = Observed { sink, text: false };
-        let result = run_child(&mut cmd, text, server.as_ref(), cancel, rx, &mut observed);
+        let result = run_child(&mut cmd, redactor.outgoing(&text), server.as_ref(), cancel, rx, &mut observed);
         let used_tool = server.as_ref().map(|s| s.used_tool.clone());
         let result = result.map_err(|mut e| {
             if let Some(server) = &server { e.message = e.message.replace(&server.token, "[redacted]"); }
@@ -628,7 +636,7 @@ fn run_with_path(path: &Path, workspace: &Workspace, settings: &Settings, provid
             let msg = e.message.to_ascii_lowercase();
             !e.is_aborted() && ["session", "conversation", "resume"].iter().any(|word| msg.contains(word))
         }) && resume.is_some() && may_replay {
-            (text, resume) = prompt(history, false)?;
+            (text, resume) = prompt(history, false, &redactor)?;
             continue;
         }
         return result;
