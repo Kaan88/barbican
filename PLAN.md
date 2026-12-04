@@ -2410,6 +2410,14 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Toolkit ask for #215. When a visible child moves or shrinks, write the current parent bitmap into the exposed strip of its old slot before applying placement. Exclude pixels occupied by other visible children.
 - The full suite passed 2,197 unit tests and two integration tests, with 38 ignored. Release built with zero warnings and all 20 light and dark mockshot probes passed.
 
+### v33-pin4 pin11 validation
+
+- Merged `33d0545`, then the small-window and AI rail tips `242acd1` and `ed5e78f`. Kept the toolkit pin and the upstream accessibility feature, layout, and input changes.
+- Restored direct Assistant layout. Scoped the GDI write to freshly drawn parent strips exposed by Assistant opening and resizing, sidebar dragging, and conversation scrolling. The native adapter clips the write to the area outside its now-positioned children. Close uses main's move-before-present order without adding a still or primer to that path.
+- The two guarded runs per build on `ed5e78f` main and the candidate gave 3/44 and 4/44 opening flashes, 8/88 and 4/88 resize flashes, and 12/44 and 21/44 close clips. Main's two close runs were 5/22 and 7/22. The candidate ran 9/22 and 12/22. The older `aaf3849` close runs measured 12/22 and 15/22. The close clip remains a follow-up and the evidence did not establish parity. Pin10 remains installed while the pin11 promotion is held.
+- The list splitter and card scroll each recorded 2/24 on main and 1/12 on the candidate. The sidebar splitter and fold/unfold had zero flashes. The candidate had no blank Assistant returns in 132 opening and resize captures. Raw timelines, crops and mockshots are in `../review/img/v33-pin4/index.md`.
+- The full suite passed 2,295 unit tests and both integration tests, with 43 ignored. The release built with zero warnings. Both use the dedicated lane target and throwaway test state.
+
 ## v33-airail
 
 - The Assistant button sits above Notifications and shows its selected state while the Mail panel is visible. Its click and keyboard activation share Ctrl+Shift+Y, including focus and the pending-approval close prompt.

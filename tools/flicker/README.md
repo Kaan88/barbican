@@ -43,7 +43,7 @@ visible. Compare the part of each old slot outside the new slots with the final 
 theme and lets the page return by itself. Both alternate from the starting theme.
 
 `MDMAIL_FLICKER_NO_PRIME=1` (automation runs only) disables the GDI primer for Files and the
-exposed reader or card strip during Assistant dock changes, sidebar dragging, and
+exposed reader or card strip during Assistant opening and resizing, sidebar dragging, and
 conversation scrolling. Use the same switch for reader and card A/B on earlier executables.
 
 What the in-app recording cannot see: the frosted chrome under Mica is keyed only while the window

@@ -9,7 +9,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.
 
-- Refresh exposed message pixels as the Assistant dock changes, the sidebar is dragged or a conversation scrolls. Keep spelling underlines aligned when scrolling a short composer.
+- Refresh exposed message pixels as Assistant opens or resizes, the sidebar is dragged or a conversation scrolls. Keep spelling underlines aligned when scrolling a short composer.
 
 
 - The Assistant drawer keeps its place in the full-width reader as other actions move into More. Both Assistant buttons stay selected when space is tight, and pending approvals wait until the window is wide enough.

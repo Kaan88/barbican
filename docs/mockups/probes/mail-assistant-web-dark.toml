@@ -19,6 +19,6 @@ tol = 3
 id = "assistant.web-header"
 pkg = "M13"
 kind = "color"
-at = [950, 60]
+at = [950, 104]
 token = "--bar"
 tol = 3

@@ -365,8 +365,9 @@ impl Shell {
         let scroll = self.reader.scroll.offset().1;
         let previous_scroll = std::mem::replace(&mut self.rx.conversation_scroll, scroll);
         let conversation_moved = self.reader.conv.is_some() && scroll != previous_scroll;
-        let prime = (width != previous || self.side.dragging() || conversation_moved).then_some((bmp, damage));
-        self.place_card_webs(cx, shown, prime);
+        let closing_assistant = previous > 0.0 && width == 0.0;
+        let prime = ((width > 0.0 && width != previous) || self.side.dragging() || conversation_moved).then_some((bmp, damage));
+        self.place_card_webs(cx, shown, prime, closing_assistant);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
         let on = shown && self.reader.html && self.reader.is_ready();
@@ -378,8 +379,9 @@ impl Shell {
         }
         let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), self.rx.covered);
         w.place(cx, slot.unwrap_or_default(), place);
-        if let (Some(slot), Some((bmp, damage)), Some(Place::Shown), Place::Shown) = (slot, prime, self.rx.place, place) {
-            w.prime_exposed_after_move(slot, cx.scale(), bmp, damage);
+        if let (Some(slot), Some(Place::Shown), Place::Shown) = (slot, self.rx.place, place) {
+            if closing_assistant { w.move_before_present(slot, cx.scale()); }
+            else if let Some((bmp, damage)) = prime { w.prime_exposed_after_move(slot, cx.scale(), bmp, damage); }
         }
         self.rx.place = Some(place);
     }

@@ -315,6 +315,7 @@ mod imp {
         file: bool,
         visible: Cell<bool>,
         bounds: Cell<Option<DeviceBounds>>,
+        moved_before_present: Cell<Option<DeviceBounds>>,
         move_prime: RefCell<Option<(DeviceBounds, Vec<PrimePiece>)>>,
     }
 
@@ -340,18 +341,20 @@ mod imp {
 
     impl SetBounds for WryBounds {
         fn set_device_bounds(&self, b: DeviceBounds) -> bool {
-            let pending = self.move_prime.take();
+            let pending = self.move_prime.take().filter(|(target, _)| *target == b);
+            if self.moved_before_present.take() == Some(b) { return true; }
             let Some(w) = self.webview.upgrade() else { return false; };
-            if w.set_bounds(wry::Rect { position: PhysicalPosition::new(b.x, b.y).into(), size: PhysicalSize::new(b.width as u32, b.height as u32).into() }).is_err() {
+            if let Some((_, pieces)) = pending {
+                let hwnd = HWND(w.hwnd().0 as _);
+                // Wry sets the controller's bounds and queues an asynchronous window move. Here
+                // the move must finish first so the parent DC clips the new slot, not the old one.
+                if !move_synchronously(&w, b) { return false; }
+                // Write after the move, so the native copy of the child keeps its own pixels.
+                for piece in pieces { paint_child_pixels(hwnd, piece.rect, &piece.bgra, true); }
+            } else if w.set_bounds(wry::Rect { position: PhysicalPosition::new(b.x, b.y).into(), size: PhysicalSize::new(b.width as u32, b.height as u32).into() }).is_err() {
                 return false;
             }
             self.bounds.set(Some(b));
-            if let Some((_, pieces)) = pending.filter(|(target, _)| *target == b) {
-                let hwnd = HWND(w.hwnd().0 as _);
-                // The child has moved. Writing the old strip now avoids copying its new parent
-                // pixels into the moving child. The DC protects every child in its current slot.
-                for piece in pieces { paint_child_pixels(hwnd, piece.rect, &piece.bgra, true); }
-            }
             true
         }
 
@@ -370,6 +373,23 @@ mod imp {
                 }
             }
         }
+    }
+
+    fn move_synchronously(w: &WebView, b: DeviceBounds) -> bool {
+        use windows::Win32::Foundation::RECT;
+        let hwnd = HWND(w.hwnd().0 as _);
+        // SAFETY: this UI thread owns the controller and its container HWND.
+        unsafe {
+            w.controller().SetBounds(RECT { left: 0, top: 0, right: b.width, bottom: b.height })
+                .and_then(|()| SetWindowPos(hwnd, None, b.x, b.y, b.width, b.height, SWP_NOACTIVATE | SWP_NOZORDER))
+                .is_ok()
+        }
+    }
+
+    fn device_bounds(slot: Rect, scale: f32) -> DeviceBounds {
+        let edge = |v: f32| (v * scale).round() as i32;
+        let (x, y) = (edge(slot.x), edge(slot.y));
+        DeviceBounds { x, y, width: edge(slot.right()).saturating_sub(x), height: edge(slot.bottom()).saturating_sub(y) }
     }
 
     const FILE_ORIGIN: &str = "https://mdmail-file.localhost";
@@ -778,7 +798,7 @@ mod imp {
             if let Some(file) = &file { lock_file(&view, file, locked.clone()).map_err(refused)?; }
             let adapter = Rc::new(WryBounds {
                 webview: Rc::downgrade(&view), file: file.is_some(), visible: Cell::new(false),
-                bounds: Cell::new(None), move_prime: RefCell::new(None),
+                bounds: Cell::new(None), moved_before_present: Cell::new(None), move_prime: RefCell::new(None),
             });
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
@@ -923,13 +943,26 @@ mod imp {
             let _ = cx.place_child(self.id, slot, vis);
         }
 
+        /// Assistant close follows the older host's order for a shown-to-shown child. Once the
+        /// child has moved, the host clips its reveal to the child already in the destination.
+        /// The queued placement still updates the host's record of the slot.
+        pub fn move_before_present(&self, slot: Rect, scale: f32) {
+            let target = device_bounds(slot, scale);
+            if self._adapter.bounds.get() == Some(target) || target.width <= 0 || target.height <= 0 { return; }
+            if move_synchronously(&self.view, target) {
+                self._adapter.bounds.set(Some(target));
+                self._adapter.moved_before_present.set(Some(target));
+            }
+        }
+
         /// Retain the parent pixels exposed by a shown-to-shown resize for the placement adapter.
         pub fn prime_exposed_after_move(&self, slot: Rect, scale: f32, bmp: &mdshared_text::Bitmap, damage: Rect) {
             let Some(old) = self._adapter.bounds.get() else { return; };
             let edge = |v: f32| (v * scale).round() as i32;
-            let (l, t, r, b) = (edge(slot.x), edge(slot.y), edge(slot.right()), edge(slot.bottom()));
-            let target = DeviceBounds { x: l, y: t, width: r.saturating_sub(l), height: b.saturating_sub(t) };
+            let target = device_bounds(slot, scale);
             if target == old || target.width <= 0 || target.height <= 0 { return; }
+            let (l, t) = (target.x, target.y);
+            let (r, b) = (l.saturating_add(target.width), t.saturating_add(target.height));
             let (x0, y0) = (old.x, old.y);
             let (x1, y1) = (x0.saturating_add(old.width), y0.saturating_add(old.height));
             let middle_top = t.clamp(y0, y1);
@@ -1105,6 +1138,7 @@ impl MailWeb {
     pub fn prime(&self, _still: &(u32, u32, Vec<u8>)) {}
     pub fn prime_show(&self, _slot: Rect, _scale: f32, _bmp: &mdshared_text::Bitmap) {}
     pub fn prime_exposed_after_move(&self, _slot: Rect, _scale: f32, _bmp: &mdshared_text::Bitmap, _damage: Rect) {}
+    pub fn move_before_present(&self, _slot: Rect, _scale: f32) {}
     pub fn preview(&mut self) -> Result<u64, String> { Err("no HTML view".into()) }
     pub fn focus(&self, _into: bool) {}
     pub fn forget(self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}
