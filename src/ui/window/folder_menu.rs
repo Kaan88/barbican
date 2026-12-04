@@ -627,7 +627,7 @@ impl Shell {
             Ask::FolderRole { label, .. } => ("Change folder role?".into(), label.clone(), "Change role"),
             Ask::SendWithoutRecovery { .. } => (
                 "Send without local recovery?".into(),
-                "The recovery copy couldn’t be written. You can keep editing or send anyway.".into(),
+                "Could not write the recovery copy on this device.".into(),
                 "Send anyway",
             ),
             Ask::AfterFolderExport { ids, action, .. } => (

@@ -2548,3 +2548,4 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Ambiguous submission responses retain the operation journal and leave Send in checking. A pre-dispatch failure clears its create journal. A confirmed lost reply retires a previous draft only while its journaled version still matches.
 - Recovered edits get a separate draft when the earlier send is confirmed. Undo Send retry belongs to its submission. Restored draft IDs, attachments and subsequent writes stay in the submission account.
 - Retention reads the server’s folder roles before every destroy batch. A failed pre-send recovery write leaves the composer editable and requires a fresh write or explicit Send anyway.
+- The Retry toast stays available through other notifications. After the oldest pending restore succeeds, Retry advances to the next submission.

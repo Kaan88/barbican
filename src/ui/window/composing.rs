@@ -2501,6 +2501,7 @@ impl Shell {
                 }
                 "ok".into()
             },
+            "retry-visible" if self.demo => serde_json::json!(self.visible_send_retry()).to_string(),
             "undo-retries" if self.demo => {
                 let mut keys = self.comp.undo_retry.keys().copied().collect::<Vec<_>>();
                 keys.sort_unstable();

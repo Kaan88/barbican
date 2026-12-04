@@ -5,7 +5,8 @@ steps = ["composer new bob@barbican.test", "composer set subject Held message", 
          'composer state ?? "undo_link":true', "composer fail-undo-restore", "composer undo", "composer state ?? server kept the message",
          "composer new alice@barbican.test", "composer set subject Second held message", "composer set body Another message.",
          "composer send", 'composer state ?? "undo_link":true', "composer fail-undo-restore", "composer undo",
-         "composer undo-retries ?? [1,2]", "composer retry-undo 1", "composer undo-retries ?? [2]", "sleep 0.8"]
+         "composer undo-retries ?? [1,2]", "sleep 0.5", "composer retry-visible ?? 1", "composer retry-undo 1",
+         "composer undo-retries ?? [2]", "sleep 0.8", "composer retry-visible ?? 2"]
 
 [[probe]]
 id = "mailsafe.undo-retry-action"
