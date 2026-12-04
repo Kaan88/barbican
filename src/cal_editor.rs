@@ -403,8 +403,9 @@ pub fn truncate_patch(master: &Value, rid: &str) -> (Map<String, Value>, Map<Str
 
 /// The new series "this and following" becomes (Bulwark followingSeriesData): the old one's
 /// details with the editor's changes, from the occurrence on, with what is left of its COUNT
-/// (or the editor's new rule), a UID of its own and every attendee asked again.
-pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me: &[String]) -> Map<String, Value> {
+/// (or the editor's new rule), a UID of its own and every attendee asked again. Also returns
+/// the number of future exceptions left out of the successor.
+pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me: &[String]) -> (Map<String, Value>, usize) {
     const KEEP: [&str; 18] = ["title", "description", "descriptionContentType", "locations", "virtualLocations", "links", "keywords", "categories", "color",
         "locale", "status", "freeBusyStatus", "privacy", "calendarIds", "useDefaultAlerts", "duration", "timeZone", "showWithoutTime"];
     let mut n = Map::new();
@@ -418,21 +419,10 @@ pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me
         if RULE_KEYS.contains(&k.as_str()) || k == "recurrenceOverrides" || k == "excludedRecurrenceRules" { continue; }
         if v.is_null() { n.remove(k); } else { n.insert(k.clone(), v.clone()); }
     }
+    let split = parse_local(rid).unwrap_or_default();
+    let next_start = n.get("start").and_then(Value::as_str).and_then(parse_local).unwrap_or(split);
     let rules = if let Some(rule) = changed_rule { rule.clone() } else {
         let start = master["start"].as_str().and_then(parse_local).unwrap_or_default();
-        let split = parse_local(rid).unwrap_or_default();
-        let next_start = n.get("start").and_then(Value::as_str).and_then(parse_local).unwrap_or(split);
-        // EXDATEs and modified instances are both stored as overrides. The split instance is
-        // already represented by the successor's edited fields, so only later keys move over.
-        if let Some(overrides) = master["recurrenceOverrides"].as_object() {
-            let shift = next_start - split;
-            let future: Map<_, _> = overrides.iter().filter_map(|(key, value)| {
-                let date = parse_local(key).filter(|date| *date > split)?;
-                let key = if shift.is_zero() { key.clone() } else { fmt_local(date.checked_add_signed(shift)?) };
-                Some((key, value.clone()))
-            }).collect();
-            if !future.is_empty() { n.insert("recurrenceOverrides".into(), Value::Object(future)); }
-        }
         Value::Array(recurrence::rules(master).iter().cloned().map(|mut r| {
             if let Some(c) = r["count"].as_i64() {
                 r["count"] = json!((c - recurrence::occurrences_before(start, &Rule::parse(&r), split)).max(1));
@@ -441,12 +431,28 @@ pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me
         }).collect())
     };
     let rules = rule_value(key, rules);
+    let mut dropped = 0;
+    if let Some(overrides) = master["recurrenceOverrides"].as_object() {
+        let rule_values = if rules.is_object() { std::slice::from_ref(&rules) } else { rules.as_array().map(Vec::as_slice).unwrap_or_default() };
+        let rules: Vec<_> = rule_values.iter().take(recurrence::MAX_RULES).map(Rule::parse).collect();
+        let clock_shift = next_start.time() - split.time();
+        let mut future = Map::new();
+        for (key, value) in overrides {
+            let Some(original) = parse_local(key).filter(|date| *date > split) else { continue };
+            // Keep the original date, even when the new DTSTART is on a different weekday.
+            let candidate = original.date().and_time(original.time().overflowing_add_signed(clock_shift).0);
+            if changed_rule.is_none() && rules.iter().any(|rule| recurrence::has_rule_start(next_start, rule, candidate)) {
+                future.insert(if candidate == original { key.clone() } else { fmt_local(candidate) }, value.clone());
+            } else { dropped += 1; }
+        }
+        if !future.is_empty() { n.insert("recurrenceOverrides".into(), Value::Object(future)); }
+    }
     if !rules.is_null() { n.insert(key.into(), rules); }
     if !n.contains_key("start") { n.insert("start".into(), json!(rid)); }
     n.insert("uid".into(), json!(calendar::new_uid()));
     n.insert("@type".into(), json!("Event"));
     if let Some(p) = n.get("participants").cloned() { n.insert("participants".into(), asked_again(&p, me)); }
-    n
+    (n, dropped)
 }
 
 /// The series update of "all events" (Bulwark seriesUpdatesFromOccurrence): the series moves by
@@ -637,7 +643,7 @@ pub fn effective_scope(master: &Value, rid: &str, choice: i32) -> i32 {
 /// Save an edit of occurrence `rid` of series `master` in `choice`'s scope (blocking). `data` is
 /// what the editor built, `occ_start` the occurrence's start as opened.
 #[allow(clippy::too_many_arguments)]
-pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, send: bool, choice: i32, occ_start: Option<NaiveDateTime>, me: &[String]) -> Result<(), String> {
+pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, send: bool, choice: i32, occ_start: Option<NaiveDateTime>, me: &[String]) -> Result<usize, String> {
     let mid = master["id"].as_str().unwrap_or("").to_string();
     // the occurrence's new start on the series' own clock
     let series_zone = master["timeZone"].as_str().map(String::from);
@@ -649,11 +655,11 @@ pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Val
     match effective_scope(master, rid, choice) {
         0 => {
             let ov = occurrence_override(master, rid, data, new_start);
-            update(c, &mid, override_patch(master, rid, ov), send)
+            update(c, &mid, override_patch(master, rid, ov), send).map(|_| 0)
         }
         1 => {
             let (trunc, restore) = truncate_patch(master, rid);
-            let mut next = following_series(master, rid, data, me);
+            let (mut next, dropped) = following_series(master, rid, data, me);
             next.insert("start".into(), json!(fmt_local(form_start)));
             if let Some(ci) = next.get("calendarIds").cloned() { next.insert("calendarIds".into(), calendar::server_calendar_ids(&ci)); }
             update(c, &mid, trunc, send)?;
@@ -662,12 +668,12 @@ pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Val
                 let _ = update(c, &mid, restore, false);
                 return Err(e);
             }
-            Ok(())
+            Ok(dropped)
         }
         _ => {
             let mut d = data.clone();
             d.insert("start".into(), json!(fmt_local(new_start)));
-            update(c, &mid, series_update(master, occ_start.unwrap_or(new_start), &d), send)
+            update(c, &mid, series_update(master, occ_start.unwrap_or(new_start), &d), send).map(|_| 0)
         }
     }
 }
@@ -861,7 +867,7 @@ mod tests {
         assert!(t["recurrenceRules"][0].get("count").is_none());
         assert!(t.contains_key("recurrenceOverrides/2026-11-06T09:00:00") && !t.contains_key("recurrenceOverrides/2026-11-03T09:00:00"));
         assert_eq!(restore["recurrenceRules"][0]["count"], 10);
-        let n = following_series(&master, "2026-11-05T09:00:00", &data, &["me@x.org".into()]);
+        let (n, _) = following_series(&master, "2026-11-05T09:00:00", &data, &["me@x.org".into()]);
         assert_eq!(n["recurrenceRules"][0]["count"], 7);
         assert_eq!(n["title"], "Stand-up (moved)");
         assert_ne!(n["uid"], "u1");
@@ -896,7 +902,7 @@ mod tests {
         let (data, _) = build_data(&edit, Some(&master), None);
         assert_eq!(data["recurrenceRule"]["frequency"], "weekly");
         assert!(data.get("recurrenceRules").is_none());
-        let following = following_series(&master, split, &data, &[]);
+        let (following, _) = following_series(&master, split, &data, &[]);
         assert_eq!(following["recurrenceRule"]["count"], 3);
         assert!(following.get("recurrenceRules").is_none());
         edit.repeat = 0;
@@ -920,7 +926,9 @@ mod tests {
             assert_eq!(patch.get(&format!("recurrenceOverrides/{date}")), Some(&Value::Null));
         }
         let mut edit = json!({"title":"Edited successor", "start":"2026-12-15T10:00:00", "recurrenceRule":{"frequency":"weekly"}});
-        let next = Value::Object(following_series(&master, split, edit.as_object().unwrap(), &[]));
+        let (next, dropped) = following_series(&master, split, edit.as_object().unwrap(), &[]);
+        let next = Value::Object(next);
+        assert_eq!(dropped, 0);
         assert_eq!(next["recurrenceOverrides"], json!({
             "2026-12-22T10:00:00":{"excluded":true}, "2026-12-29T10:00:00":{"title":"Future override"}
         }));
@@ -929,7 +937,33 @@ mod tests {
         let occurrences = recurrence::occurrences(&next, from, to);
         assert_eq!(occurrences.iter().map(|o| fmt_local(o.start)).collect::<Vec<_>>(), ["2026-12-15T10:00:00", "2026-12-29T10:00:00"]);
         edit["recurrenceRule"]["frequency"] = json!("daily");
-        assert!(!following_series(&master, split, edit.as_object().unwrap(), &[]).contains_key("recurrenceOverrides"));
+        assert!(!following_series(&master, split, edit.as_object().unwrap(), &[]).0.contains_key("recurrenceOverrides"));
+    }
+
+    #[test]
+    fn moving_a_split_keeps_matching_exception_dates_and_counts_lost_dates() {
+        let mut master = json!({"start":"2026-12-07T09:00:00", "duration":"PT1H",
+            "recurrenceRule":{"frequency":"weekly", "byDay":[{"day":"mo"}]},
+            "recurrenceOverrides": {
+                "2026-12-21T09:00:00":{"excluded":true},
+                "2026-12-28T09:00:00":{"title":"Monday override"},
+                "2026-12-29T09:00:00":{"title":"Extra date"}
+            }});
+        let data = json!({"start":"2026-12-15T10:00:00"});
+        let split = "2026-12-14T09:00:00";
+        let (next, lost) = following_series(&master, split, data.as_object().unwrap(), &[]);
+        assert_eq!(lost, 1);
+        let next = Value::Object(next);
+        assert_eq!(next["recurrenceOverrides"], json!({
+            "2026-12-21T10:00:00":{"excluded":true}, "2026-12-28T10:00:00":{"title":"Monday override"}
+        }));
+        let from = parse_local("2026-12-21T00:00:00").unwrap();
+        let to = parse_local("2026-12-30T00:00:00").unwrap();
+        assert_eq!(recurrence::occurrences(&next, from, to).iter().map(|o| fmt_local(o.start)).collect::<Vec<_>>(), ["2026-12-28T10:00:00"]);
+        master["recurrenceRule"] = json!({"frequency":"weekly"});
+        let (implicit, lost) = following_series(&master, split, data.as_object().unwrap(), &[]);
+        assert_eq!(lost, 2);
+        assert_eq!(implicit["recurrenceOverrides"], json!({"2026-12-29T10:00:00":{"title":"Extra date"}}));
     }
 
     #[test]

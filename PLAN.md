@@ -2421,3 +2421,9 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - An import write with an unknown outcome stays in the review as “Waiting for result” with retry disabled. Check results confirms a matching UID in the original target calendar. An empty lookup leaves the row waiting. Confirmed refusals can be retried after a UID lookup.
 - Agenda uses the viewport below the recurrence notice to determine its scroll limit. Import review supports Page Up, Page Down, Home, End, and dragging the toolkit scrollbar thumb.
 - The full suite passed 2,225 tests. The release built with zero warnings, and all 38 probes passed across 14 light and dark captures. The large import probes also dragged to the last row. The window stayed in the background. Composites are under `review/img/v33-calendar/round4/`.
+
+### Review round 5
+
+- Calendar checks uncertain imports automatically after the request ends and a ten-second grace period passes. A matching UID in the original target confirms the write. A missing UID makes the row retryable, and Retry checks the UID again. Manual Check results is still available.
+- The Tasks-off raw JMAP gate includes Principal/getAvailability. When moving a series split, exceptions keep their original dates on the successor's schedule, and the save confirmation reports how many were dropped. The import review releases its scrollbar thumb on focus or capture loss.
+- All 2,227 tests passed. The release built with zero warnings. All 6 probes passed across 4 light and dark background captures. Composites are under `review/img/v33-calendar/round5/`.

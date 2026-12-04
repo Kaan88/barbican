@@ -3729,6 +3729,11 @@ impl App for Shell {
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
+        if matches!(event, Event::Focus(false) | Event::PressLost { .. })
+            && self.cal.page.as_mut().and_then(|p| p.dlg.as_mut()).is_some_and(super::cal_dialogs::Dlg::cancel_grab)
+        {
+            cx.request_redraw_all();
+        }
         if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
@@ -4087,6 +4092,7 @@ impl App for Shell {
             Some(Timer::SaveLayout) => self.save_layout(cx),
             Some(Timer::Prefetch) => self.prefetch_hovered(),
             // the preview's wait or its grace ran out; a grace may hand over to another event's wait
+            Some(Timer::CalImportResult) => self.cal_check_import_results(cx, true),
             Some(Timer::CalPeek) => {
                 let (changed, arm) = match self.cal.page.as_mut() { Some(p) => (p.peek_fire(), p.take_peek_arm()), None => (false, None) };
                 if let Some(ms) = arm { self.timers.arm_in(Timer::CalPeek, cx.now(), std::time::Duration::from_millis(ms)); }

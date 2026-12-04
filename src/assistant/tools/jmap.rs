@@ -303,9 +303,10 @@ const CALENDAR_TOOLS_ONLY: &str =
     "Calendar Tasks is off. Use the calendar tools for events. Raw JMAP calendar and task methods are disabled.";
 
 fn calendar_method(method: &str) -> bool {
-    let Some((kind, _)) = method.split_once('/') else { return false };
+    let Some((kind, action)) = method.split_once('/') else { return false };
     let kind = kind.rsplit([':', '.']).next().unwrap_or(kind).to_ascii_lowercase();
     kind.contains("calendar") || kind.contains("task") || matches!(kind.as_str(), "participantidentity" | "schedulingidentity" | "todo" | "vtodo")
+        || (kind == "principal" && action.eq_ignore_ascii_case("getAvailability"))
 }
 
 fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -396,11 +397,13 @@ mod tests {
         assert_eq!(request(&mixed, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY);
         assert_eq!(request(&read, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY);
         for name in ["Calendar/get", "CalendarEvent/parse", "CalendarEventNotification/get", "ParticipantIdentity/get",
-            "cAlEnDaR/gEt", "Task/get", "vendor.CalendarTask/get", "CalendarShare/get"] {
+            "cAlEnDaR/gEt", "Task/get", "vendor.CalendarTask/get", "CalendarShare/get", "Principal/GETAvailability"] {
             let raw = json!({"calls":[{"name":name, "args":{"properties":["title"]}}]});
             assert_eq!(request(&raw, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY, "{name}");
         }
         assert!(store.requests().is_empty());
+        assert!(!calendar_method("Principal/get"));
+        assert!(!calendar_method("Principal/query"));
         let echo = json!({"calls":[{"name":"Core/echo","args":{"value":"still allowed"}}]});
         assert!(request(&echo, &ctx).unwrap().content.contains("still allowed"));
         let typed = super::super::calendar::tools().into_iter().find(|t| t.name == "list_events").unwrap();

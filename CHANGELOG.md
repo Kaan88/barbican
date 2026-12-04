@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Calendar automatically checks uncertain imports before offering Retry. Moving a series split preserves exceptions on dates that still recur and reports how many were dropped.
+
 - Calendar series splits keep future cancellations and overrides. Import reviews support paging and a draggable scrollbar, and wait for confirmation of uncertain writes. With Tasks off, the assistant uses its calendar tools for events.
 
 - Calendar imports accept 20,000 events and keep unresolved rows available for retry. The editor supports Stalwart’s imported repeat rules, and Calendar warns when it omits occurrences. Turning Tasks off also blocks task access through raw assistant JMAP requests.

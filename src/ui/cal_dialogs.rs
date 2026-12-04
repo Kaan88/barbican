@@ -29,12 +29,14 @@ use mdshared_ui::textfield::FieldInput;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// A row of the import's event list, and the height of a field or dropdown.
 const ROW: f32 = 32.0;
 /// Rows of the event list before it scrolls.
 const LIST_ROWS: usize = 6;
 const FAILURE_ROWS: usize = 3;
+pub const IMPORT_RESULT_GRACE: Duration = Duration::from_secs(10);
 const IMPORT_W: f32 = 520.0;
 const SUB_W: f32 = 460.0;
 /// The refresh choices' labels, in `cal_extra::SUB_INTERVALS` order (Bulwark interval_*).
@@ -68,7 +70,7 @@ pub struct ImportDlg {
     rows: Vec<(String, String)>,
     visible: Vec<usize>,
     failures: HashMap<usize, crate::cal_extra::ImportFailure>,
-    waiting: HashMap<usize, String>,
+    waiting: HashMap<usize, (String, Instant)>,
     result: Option<String>,
     pub picked: Vec<bool>,
     /// The calendars it can go to: id, name, colour.
@@ -165,13 +167,13 @@ impl ImportDlg {
         format!("{action} {n} event{}", if n == 1 { "" } else { "s" })
     }
 
-    pub fn retain_failures(&mut self, submitted: &[usize], target: &str, outcome: crate::cal_extra::Imported) -> bool {
+    pub fn retain_failures(&mut self, submitted: &[usize], target: &str, outcome: crate::cal_extra::Imported, finished: Instant) -> bool {
         let mut summary = crate::cal_extra::import_summary(&outcome);
         for &i in submitted { self.failures.remove(&i); }
         let pending = self.failures.len();
         for (i, reason) in outcome.failed {
             if let Some(&row) = submitted.get(i) {
-                if reason.unconfirmed { self.waiting.insert(row, target.to_owned()); }
+                if reason.unconfirmed { self.waiting.insert(row, (target.to_owned(), finished + IMPORT_RESULT_GRACE)); }
                 self.failures.insert(row, reason);
             }
         }
@@ -185,22 +187,38 @@ impl ImportDlg {
         !self.failures.is_empty()
     }
 
-    pub fn pending_results(&self) -> Vec<crate::cal_extra::PendingImport> {
-        self.waiting.iter().filter_map(|(&row, target)| {
+    pub fn next_result_check(&self) -> Option<Instant> { self.waiting.values().map(|(_, due)| *due).min() }
+
+    pub fn pending_results(&self, due_by: Option<Instant>) -> Vec<crate::cal_extra::PendingImport> {
+        self.waiting.iter().filter_map(|(&row, (target, due))| {
+            if due_by.is_some_and(|now| *due > now) { return None; }
             let uid = self.events[row]["uid"].as_str().filter(|uid| !uid.is_empty())?;
             Some(crate::cal_extra::PendingImport { row, target: target.clone(), uid: uid.to_owned() })
         }).collect()
     }
 
-    pub fn finish_check(&mut self, confirmed: &[usize]) -> bool {
-        for i in confirmed {
-            if self.waiting.remove(i).is_some() { self.failures.remove(i); }
+    pub fn finish_check(&mut self, checked: &[crate::cal_extra::PendingImport], confirmed: &[usize], checked_at: Instant) -> bool {
+        let confirmed: std::collections::HashSet<_> = confirmed.iter().copied().collect();
+        let mut missing = 0;
+        for item in checked {
+            let row = item.row;
+            if confirmed.contains(&row) {
+                self.waiting.remove(&row);
+                self.failures.remove(&row);
+            } else if self.waiting.get(&row).is_some_and(|(_, due)| *due <= checked_at) {
+                self.waiting.remove(&row);
+                self.failures.insert(row, crate::cal_extra::ImportFailure { message: "Not created".into(), unconfirmed: false });
+                self.picked[row] = true;
+                missing += 1;
+            }
         }
         self.visible.retain(|i| self.failures.contains_key(i));
         self.scroll_to(self.first);
         self.checking = false;
-        self.result = Some(if self.waiting.is_empty() { format!("{} confirmed.", confirmed.len()) }
-            else { format!("{} confirmed, {} still waiting for result.", confirmed.len(), self.waiting.len()) });
+        let mut summary = format!("{} confirmed", confirmed.len());
+        if missing > 0 { summary += &format!(", {missing} not created"); }
+        if !self.waiting.is_empty() { summary += &format!(", {} still waiting for result", self.waiting.len()); }
+        self.result = Some(format!("{summary}."));
         !self.failures.is_empty()
     }
 
@@ -374,6 +392,14 @@ impl Dlg {
         let changed = h != self.hover;
         self.hover = h;
         changed
+    }
+
+    pub fn cancel_grab(&mut self) -> bool {
+        let Dialog::Import(d) = &mut self.d else { return false };
+        if d.grab.take().is_none() { return false; }
+        self.pressed = None;
+        self.hover = None;
+        true
     }
 
     pub fn press(&mut self, x: f32, y: f32) -> DAct {
@@ -846,7 +872,7 @@ mod tests {
     fn partial_results_offer_only_the_refused_events_on_retry() {
         let mut d = import();
         let refused = |i| (i, crate::cal_extra::ImportFailure { message: "Could not link: refused".into(), unconfirmed: false });
-        d.retain_failures(&[0, 1], "c1", crate::cal_extra::Imported { created: 1, failed: vec![refused(1)], ..Default::default() });
+        d.retain_failures(&[0, 1], "c1", crate::cal_extra::Imported { created: 1, failed: vec![refused(1)], ..Default::default() }, Instant::now());
         assert_eq!(d.visible, [1]);
         assert_eq!(d.failures[&1].message, "Could not link: refused");
         assert_eq!(d.ok_label(), "Retry 1 event");
@@ -857,17 +883,17 @@ mod tests {
     fn selective_retries_keep_unsubmitted_failures_and_close_after_the_last_success() {
         let mut d = import();
         let failure = |i, message: &str| (i, crate::cal_extra::ImportFailure { message: message.into(), unconfirmed: false });
-        assert!(d.retain_failures(&[0, 1], "c1", crate::cal_extra::Imported { failed: vec![failure(0, "A"), failure(1, "B")], ..Default::default() }));
+        assert!(d.retain_failures(&[0, 1], "c1", crate::cal_extra::Imported { failed: vec![failure(0, "A"), failure(1, "B")], ..Default::default() }, Instant::now()));
         d.picked[1] = false;
-        assert!(d.retain_failures(&[0], "c1", crate::cal_extra::Imported { failed: vec![failure(0, "A again")], ..Default::default() }));
+        assert!(d.retain_failures(&[0], "c1", crate::cal_extra::Imported { failed: vec![failure(0, "A again")], ..Default::default() }, Instant::now()));
         assert_eq!(d.failures[&0].message, "A again");
         assert_eq!(d.failures[&1].message, "B");
-        assert!(d.retain_failures(&[0], "c1", crate::cal_extra::Imported { created: 1, ..Default::default() }));
+        assert!(d.retain_failures(&[0], "c1", crate::cal_extra::Imported { created: 1, ..Default::default() }, Instant::now()));
         assert_eq!(d.visible, [1]);
         assert_eq!(d.submit(), DAct::None, "B remains unchecked until chosen");
         d.toggle_all();
         assert_eq!(d.submit(), DAct::Import { target: "c1".into(), keep_alerts: true, picked: vec![1] });
-        assert!(!d.retain_failures(&[1], "c1", crate::cal_extra::Imported { created: 1, ..Default::default() }));
+        assert!(!d.retain_failures(&[1], "c1", crate::cal_extra::Imported { created: 1, ..Default::default() }, Instant::now()));
     }
 
     #[test]
@@ -875,19 +901,37 @@ mod tests {
         let mut d = import();
         let waiting = crate::cal_extra::ImportFailure { message: "Waiting for result".into(), unconfirmed: true };
         let refused = crate::cal_extra::ImportFailure { message: "Refused".into(), unconfirmed: false };
-        assert!(d.retain_failures(&[0, 1], "original", crate::cal_extra::Imported { failed: vec![(0, waiting), (1, refused)], ..Default::default() }));
-        assert_eq!(d.pending_results()[0].target, "original");
-        assert_eq!(d.pending_results()[0].uid, "offsite");
+        assert!(d.retain_failures(&[0, 1], "original", crate::cal_extra::Imported { failed: vec![(0, waiting), (1, refused)], ..Default::default() }, Instant::now()));
+        assert_eq!(d.pending_results(None)[0].target, "original");
+        assert_eq!(d.pending_results(None)[0].uid, "offsite");
         d.toggle_all();
         d.toggle_all();
         assert_eq!(d.submit(), DAct::Import { target: "c1".into(), keep_alerts: true, picked: vec![1] });
-        assert!(d.retain_failures(&[1], "c1", crate::cal_extra::Imported { created: 1, ..Default::default() }));
-        assert!(d.finish_check(&[]));
+        assert!(d.retain_failures(&[1], "c1", crate::cal_extra::Imported { created: 1, ..Default::default() }, Instant::now()));
+        let pending = d.pending_results(None);
+        assert!(d.finish_check(&pending, &[], Instant::now()));
         assert_eq!(d.submit(), DAct::None);
         let mut dlg = Dlg::new(Dialog::Import(d));
         assert_eq!(dlg.key(&KeyName::Enter, Mods::default(), None, false), DAct::CheckImportResults);
         let Dialog::Import(d) = &mut dlg.d else { unreachable!() };
-        assert!(!d.finish_check(&[0]));
+        assert!(!d.finish_check(&pending, &[0], Instant::now()));
+    }
+
+    #[test]
+    fn the_automatic_check_only_releases_missing_rows_after_the_grace_period() {
+        let mut d = import();
+        let now = Instant::now();
+        let due = now + IMPORT_RESULT_GRACE;
+        let failure = crate::cal_extra::ImportFailure { message: "Waiting for result".into(), unconfirmed: true };
+        d.retain_failures(&[0], "c1", crate::cal_extra::Imported { failed: vec![(0, failure)], ..Default::default() }, now);
+        assert_eq!(d.next_result_check(), Some(due));
+        assert!(d.pending_results(Some(due - Duration::from_millis(1))).is_empty());
+        let pending = d.pending_results(Some(due));
+        assert_eq!(pending.len(), 1);
+        assert!(d.finish_check(&pending, &[], due));
+        assert_eq!(d.next_result_check(), None);
+        assert_eq!(d.failures[&0].message, "Not created");
+        assert_eq!(d.submit(), DAct::Import { target: "c1".into(), keep_alerts: true, picked: vec![0] });
     }
 
     #[test]
@@ -907,6 +951,10 @@ mod tests {
         g.draw(&mut painter, &colours.pal, win, &Metrics::DEFAULT, false);
         let Dialog::Import(state) = &g.d else { unreachable!() };
         let (track, thumb) = state.scrollbar().unwrap();
+        g.press(thumb.cx(), thumb.cy());
+        assert!(g.cancel_grab());
+        g.pointer_move(thumb.cx(), track.bottom());
+        assert_eq!(first(&g), 0, "movement after focus or capture loss does not drag the thumb");
         g.press(thumb.cx(), thumb.cy());
         assert!(g.pointer_move(thumb.cx(), track.bottom()));
         g.release(thumb.cx(), track.bottom());

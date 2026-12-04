@@ -1543,10 +1543,7 @@ impl Page {
                 if let Some(super::cal_dialogs::Dialog::Import(d)) = self.dlg.as_mut().map(|g| &mut g.d) { d.busy = true; d.error = None; }
                 Act::ImportRun { target, keep_alerts, picked }
             }
-            DAct::CheckImportResults => {
-                if let Some(super::cal_dialogs::Dialog::Import(d)) = self.dlg.as_mut().map(|g| &mut g.d) { d.checking = true; d.error = None; }
-                Act::CheckImportResults
-            }
+            DAct::CheckImportResults => Act::CheckImportResults,
             DAct::Subscribe { id, url, name, color, interval } => {
                 if let Some(super::cal_dialogs::Dialog::Subscribe(s)) = self.dlg.as_mut().map(|g| &mut g.d) { s.busy = true; s.error = None; }
                 Act::SubscribeRun { id, url, name, color, interval }
