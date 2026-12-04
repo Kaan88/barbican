@@ -1,8 +1,14 @@
-# B6 sign-in (F/shell-sign-in): card 400 x 530.
+# B6 sign-in (F/shell-sign-in): card 400 x 576.
 mock = "shell-sign-in"
 demo = "mockups"
 theme = "dark"
-steps = ["signin found example.com", "close-to-tray on", "window close", 'desk ?? "hidden":true', "tray open", 'desk ?? "hidden":false', "sleep 0.8"]
+steps = [
+  "signin", "sleep 0.8", "signin-server ?? mail.example.com",
+  "click 520 367", "key Ctrl+A", "type custom.example.org",
+  "click 520 307", "key Ctrl+A", "type robin@example.org", "sleep 0.8", "signin-server ?? custom.example.org",
+  "signin", "close-to-tray on", "window close", 'desk ?? "hidden":true',
+  "tray open", 'desk ?? "hidden":false', "sleep 0.8", "signin-server ?? mail.example.com",
+]
 
 [[probe]]
 id = "B6.card-w"
@@ -15,3 +21,14 @@ token = "--popup"
 ctol = 2
 expect = 400
 tol = 6
+
+[[probe]]
+id = "B6.server-field-h"
+pkg = "B6"
+kind = "span"
+axis = "y"
+at = [760, 360]
+token = "--field"
+ctol = 1
+expect = 26
+tol = 2

@@ -659,6 +659,7 @@ impl Shell {
         self.signin.manage_accounts = true;
         self.signin.repair_login = Some(account.login.key.clone());
         self.signin.status = "Check your email address or username and mail server, then sign in again.".into();
+        self.timers.arm(Timer::SigninDiscovery, cx.now());
         self.focus.focus(Fid::Sign(signin::Part::Field(if user.is_empty() { signin::Field::Email } else { signin::Field::Password })));
         cx.request_redraw_all();
     }
