@@ -1,0 +1,18 @@
+# A bonus occurrence has a disabled split option, and recovery opens the original series.
+mock = "cal-week"
+demo = "mockups"
+theme = "dark"
+steps = ["cal open", "cal view week", "cal demo split-review", "cal edit s-standup|2026-11-25T09:00:00", "cal save", 'cal state ?? This occurrence is outside the main repeat rule.', "sleep 0.35", "hover 640 400", "sleep 1.1", 'shell ?? This occurrence is outside the main repeat rule.', "key 2", 'cal state ?? "ask":true', "cal cancel", "sleep 0.3", "cal review-original", 'cal state ?? "start":"2026-11-02 09:00:00"', "cal cancel", 'cal state ?? "split_review":true']
+
+[[probe]]
+id = "CAL.header"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 30
+to = 50
+token = "--line"
+ctol = 3
+expect = 40
+tol = 1

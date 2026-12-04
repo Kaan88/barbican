@@ -101,7 +101,7 @@ pub enum Fid {
     EmptyAction,
     TransferCancel,
     GTitle, GRail, GSide, GList, GReader, GAssistant, GSign,
-    Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader, Assistant,
+    Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader, Assistant, AssistantDrawer,
     /// A part of the sign-in form.
     Sign(signin::Part),
     /// A part of the composer.
@@ -146,6 +146,7 @@ enum Target {
     RowControl(usize, mlist::RowAction),
     /// A button of the reader's toolbar.
     Tool(Tool),
+    AssistantDrawer,
     /// Another part of the reader (banner buttons, cards, conversation rows).
     Part(rp::Part),
     /// A part of the sign-in form.
@@ -208,6 +209,7 @@ pub struct Shell {
     background: bool,
     session: Session,
     ai: assistant_panel::Panel,
+    assistant_configured: bool,
     accounts: Vec<Account>,
     /// A switch to another live account is running on its worker (a second one waits), and the
     /// message to open once it lands.
@@ -432,6 +434,7 @@ impl Shell {
             background: background::wanted(),
             session: Session::Restoring,
             ai: Default::default(),
+            assistant_configured: Self::read_assistant_configured(demo),
             accounts: Vec::new(),
             switching: false,
             switch_then: None,
@@ -565,6 +568,12 @@ impl Shell {
             let (mail, grip, panel) = layout::assistant_frame(f.content, width, other);
             f.assistant = panel;
             f.assistant_grip = grip;
+            if self.reader_drawer_on() {
+                for r in [&mut f.assistant, &mut f.assistant_grip] {
+                    r.y += self.m.toolbar_h;
+                    r.h = (r.h - self.m.toolbar_h).max(0.0);
+                }
+            }
             if self.list_only() {
                 f.list = mail;
                 f.reader = mail;
@@ -1058,14 +1067,13 @@ impl Shell {
         if client.has(crate::calendar::CAL) {
             let source = client.clone();
             std::thread::spawn(move || {
-                if let Err(error) = crate::cal_editor::reconcile_split(&source) {
-                    post::hop(move |shell, cx| {
-                        if shell.is_live(&source) {
-                            shell.status = error;
-                            cx.request_redraw_all();
-                        }
-                    });
-                }
+                let recovery = crate::cal_editor::reconcile_split(&source);
+                post::hop(move |shell, cx| {
+                    if shell.is_live(&source) {
+                        shell.cal_split_recovery(recovery);
+                        cx.request_redraw_all();
+                    }
+                });
             });
         }
         // the rail's Admin: an admin key kept for this server and account
@@ -1963,9 +1971,12 @@ impl Shell {
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if !self.auto_sidebar() && self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
         if mail && !self.list_only() && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
+        if let Some(bar) = self.reader_drawer_bar(&f).filter(|bar| bar.contains(x, y)) {
+            if rp::assistant_drawer_rect(bar).contains(x, y) { return Some(Target::AssistantDrawer); }
+            return if self.reader_toolbar() == ToolbarAt::Top { self.reader_toolbar_target(x, y) } else { None };
+        }
         if self.reader_shown() && f.reader.contains(x, y) {
-            if self.reader.on_reply_menu(x, y) { return Some(Target::Part(rp::Part::ReplyMenu)); }
-            if let Some(t) = self.reader.tool_at(x, y) { return Some(Target::Tool(t)); }
+            if let Some(t) = self.reader_toolbar_target(x, y) { return Some(t); }
             if let Some(p) = self.reader.part_at(x, y) { return Some(Target::Part(p)); }
         }
         if self.list_shown() {
@@ -1986,7 +1997,7 @@ impl Shell {
             }
         }
         if f.rail.contains(x, y) {
-            return layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| Target::Rail(i));
+            return self.rail_items(f.rail).into_iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| Target::Rail(i));
         }
         if f.side.contains(x, y) && self.has_folders() {
             if self.folded() {
@@ -2003,6 +2014,25 @@ impl Shell {
             return self.tree.outline.row_at(s.tree, self.m.row_pitch, self.tree_scroll, x, y).map(Target::TreeRow);
         }
         None
+    }
+
+    fn reader_toolbar(&self) -> ToolbarAt {
+        if self.reading && self.responsive.single { ToolbarAt::Top } else { self.toolbar }
+    }
+
+    fn reader_tool_pane(&self, f: &Frame) -> Rect {
+        if self.reader_toolbar() == ToolbarAt::Top {
+            self.reader_drawer_bar(f).map_or(f.reader, |bar| {
+                Rect::new(bar.x, bar.y, bar.w, f.reader.h)
+            })
+        } else {
+            f.reader
+        }
+    }
+
+    fn reader_toolbar_target(&self, x: f32, y: f32) -> Option<Target> {
+        if self.reader.on_reply_menu(x, y) { return Some(Target::Part(rp::Part::ReplyMenu)); }
+        self.reader.tool_at(x, y).map(Target::Tool)
     }
 
     /// The open sidebar's parts with the head and meter as set now.
@@ -2023,13 +2053,14 @@ impl Shell {
             // nothing on them changes with the pointer
             Target::Title | Target::Search => Rect::default(),
             Target::Caption(b) => layout::caption(w, match b { WinButton::Close => 0, WinButton::Max => 1, _ => 2 }),
-            Target::Rail(i) => layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(x, _)| *x == i)?.1,
+            Target::Rail(i) => self.rail_items(f.rail).into_iter().find(|(x, _)| *x == i)?.1,
             Target::Head if !self.folded() => side.head,
             Target::Compose => if self.folded() { strip.compose } else { side.compose },
             Target::Fold => if self.folded() { strip.unfold } else { side.fold },
             Target::TreeRow(i) => self.tree.outline.rect(side.tree, self.m.row_pitch, self.tree_scroll, i)?,
             Target::ListRow(r) | Target::RowControl(r, _) => self.mlist.row_rect(self.list_body(&f), r)?,
             Target::Tool(t) => self.reader.tool_rect(t)?.inset(-2.0),
+            Target::AssistantDrawer => rp::assistant_drawer_rect(self.reader_drawer_bar(&f)?).inset(-2.0),
             Target::Part(rp::Part::ReplyMenu) => self.reader.tool_rect(Tool::ReplyAll)?.inset(-2.0),
             Target::Part(p) => self.reader.part_rect(p)?.inset(-2.0),
             Target::Sign(p) => self.signin.rect(p)?.inset(-4.0),
@@ -2195,9 +2226,12 @@ impl Shell {
             Target::Caption(WinButton::Max) => cx.toggle_maximize(),
             Target::Caption(WinButton::Min) => cx.minimize(),
             Target::Rail(RailItem::Account) => {
-                let r = layout::rail_items(self.frame(cx).rail, &self.m, self.admin_on()).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
+                let r = self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
+            Target::Rail(RailItem::Assistant) if self.assistant_rail_on() => self.ai_toggle(cx),
+            Target::AssistantDrawer if self.reader_drawer_on() => self.ai_toggle(cx),
+            Target::AssistantDrawer => {},
             Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
             Target::Rail(RailItem::Settings) => self.open_settings(cx),
             Target::Rail(RailItem::Files) => self.open_files(cx),
@@ -2460,17 +2494,20 @@ impl Shell {
             KeyName::Escape => {}
             _ => match focused {
                 Some(Fid::List) => self.list_key(cx, &name, k.mods),
+                Some(Fid::AssistantDrawer) if plain && !k.repeat && matches!(name, KeyName::Enter | KeyName::Space) => {
+                    self.activate(cx, Target::AssistantDrawer);
+                }
                 Some(Fid::ReaderTool(t)) if matches!(name, KeyName::Enter | KeyName::Space) => {
                     if !k.repeat { self.tool(cx, t); }
                 }
-                Some(Fid::Reader | Fid::ReaderTool(_)) => self.reader_key(cx, &name, k.mods),
+                Some(Fid::Reader | Fid::ReaderTool(_) | Fid::AssistantDrawer) => self.reader_key(cx, &name, k.mods),
                 Some(Fid::Sign(p)) => self.sign_key(cx, p, &name),
                 Some(Fid::Tree) if !self.folded() => self.tree_key(cx, &name),
                 Some(Fid::Tree) => self.strip_key(cx, &name),
                 Some(Fid::Rail(it)) => match name {
                     KeyName::Enter | KeyName::Space => self.activate(cx, Target::Rail(it)),
                     KeyName::Down | KeyName::Up => {
-                        let all: Vec<RailItem> = RailItem::all(self.admin_on());
+                        let all = RailItem::all(self.admin_on(), self.assistant_rail_on());
                         let i = all.iter().position(|x| *x == it).unwrap_or(0);
                         let j = if name == KeyName::Down { (i + 1) % all.len() } else { (i + all.len() - 1) % all.len() };
                         self.focus.focus(Fid::Rail(all[j]));
@@ -2991,7 +3028,7 @@ impl Shell {
             },
             "menu" => {
                 let r = if self.folded() || !self.show_head || rest == "rail" {
-                    layout::rail_items(self.frame(cx).rail, &self.m, self.admin_on()).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()
+                    self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()
                 } else {
                     self.side_parts(self.frame(cx).side).head
                 };
@@ -3246,10 +3283,12 @@ impl Shell {
         let admin = self.admin_on();
         let admin_view = self.admin_view();
         let files_side = files_side || (admin_view && !folded);
+        let assistant_rail = self.assistant_rail_on();
+        let assistant_drawer = self.reader_drawer_on();
         let assistant = self.ai_panel_visible(frame);
         let reader_tools: Vec<_> = [Tool::Back, Tool::More].into_iter().filter(|&t| reader
             && match t { Tool::Back => self.reading, _ => self.reader.is_ready() }
-            && self.reader.tool_in_view(t, frame.reader).is_some()).collect();
+            && self.reader.tool_in_view(t, self.reader_tool_pane(frame)).is_some()).collect();
         if let Some(Fid::ReaderTool(t)) = self.focus.focused() {
             if reader && !reader_tools.contains(&t) { self.move_layout_focus(Fid::Reader); }
         }
@@ -3259,7 +3298,7 @@ impl Shell {
         // signed out the form is the only thing under the title row
         for p in &sign { f.add_in_group(Fid::GSign, Fid::Sign(*p)); }
         if sign.is_empty() {
-            for it in RailItem::all(admin) { f.add_in_group(Fid::GRail, Fid::Rail(it)); }
+            for it in RailItem::all(admin, assistant_rail) { f.add_in_group(Fid::GRail, Fid::Rail(it)); }
         }
         // the settings view's page list and the Files view's own sidebar (drawn and handled by
         // the page, one stop for the whole page) take the side pane: the head, Compose and the
@@ -3279,6 +3318,7 @@ impl Shell {
         if empty_action { f.add_in_group(Fid::GList, Fid::EmptyAction); }
         if reader {
             for t in reader_tools { f.add_in_group(Fid::GReader, Fid::ReaderTool(t)); }
+            if assistant_drawer { f.add_in_group(Fid::GReader, Fid::AssistantDrawer); }
             f.add_in_group(Fid::GReader, Fid::Reader);
         }
         if assistant { f.add_in_group(Fid::GAssistant, Fid::Assistant); }
@@ -3301,7 +3341,7 @@ impl Shell {
     fn focus_rect(&self, cx: &Cx<'_, Msg>, id: Fid) -> Option<Rect> {
         let f = self.frame(cx);
         match id {
-            Fid::Rail(i) => layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(x, _)| *x == i).map(|(_, r)| r),
+            Fid::Rail(i) => self.rail_items(f.rail).into_iter().find(|(x, _)| *x == i).map(|(_, r)| r),
             Fid::Head => Some(self.side_parts(f.side).head),
             Fid::Comp(p) => self.composer.as_ref().and_then(|k| k.rect(p)),
             Fid::Compose if self.folded() => Some(layout::strip_parts(f.side, &self.m).compose),
@@ -3323,7 +3363,8 @@ impl Shell {
             Fid::List if self.mlist.sel.cursor().is_some() => None,
             Fid::List => Some(f.list.inset(4.0)),
             Fid::Reader => Some(f.reader.inset(4.0)),
-            Fid::ReaderTool(t) => self.reader.tool_in_view(t, f.reader),
+            Fid::AssistantDrawer => self.reader_drawer_bar(&f).map(rp::assistant_drawer_rect),
+            Fid::ReaderTool(t) => self.reader.tool_in_view(t, self.reader_tool_pane(&f)),
             Fid::ListHead(p) => self.head_rect(p),
             Fid::EmptyAction => self.empty_btn,
             Fid::PageTools => self.page_tool().map(|t| t.2),
@@ -3407,13 +3448,17 @@ impl Shell {
         mlist::draw_tile(p, &self.col, r, name, &initials(name));
     }
 
+    fn rail_items(&self, rail: Rect) -> Vec<(RailItem, Rect)> {
+        layout::rail_items(rail, &self.m, self.admin_on(), self.assistant_rail_on())
+    }
+
     fn draw_rail(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         let pal = self.col.pal;
         let m = self.m;
         p.fill(f.rail, pal.title);
         cx.frost(p, f.rail);
         let inbox_unread = self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0);
-        for (it, r) in layout::rail_items(f.rail, &m, self.admin_on()) {
+        for (it, r) in self.rail_items(f.rail) {
             let t = Target::Rail(it);
             if it == RailItem::Account {
                 self.button_fill(p, r, t, false);
@@ -3422,7 +3467,8 @@ impl Shell {
                 if name.is_empty() { p.icon(it.icon(), m.rail_icon, r.cx(), r.cy(), pal.text); } else { self.avatar(p, a, &name); }
                 continue;
             }
-            let on = it == self.view && (it.is_view() || it == RailItem::Settings);
+            let on = it == self.view && (it.is_view() || it == RailItem::Settings)
+                || it == RailItem::Assistant && self.ai_open_intent();
             // the kit's .rail-btn: the hover fill, none for a press (`.rail-btn:hover` only)
             if on { self.button_fill(p, r, t, true); } else if self.hover == Some(t) { p.rbox(r, self.m.radius, pal.hover); }
             if on {
@@ -3696,10 +3742,11 @@ impl Shell {
             crate::avatars::clear_surface(crate::avatars::Surface::Reader);
             p.fill(f.reader, pal.page);
             states::reader_skeleton(p, &pal, f.reader);
-        } else if self.reader_shown() && meets(damage, f.reader) {
+        } else if self.reader_shown() && (meets(damage, f.reader) || self.reader_drawer_bar(f).is_some_and(|bar| meets(damage, bar))) {
             let (px, py) = self.content_pointer();
             let look = rp::Look {
-                toolbar: if self.reading && self.responsive.single { ToolbarAt::Top } else { self.toolbar },
+                toolbar: self.reader_toolbar(),
+                assistant_bar: self.reader_drawer_bar(f),
                 back: self.reading,
                 focused: self.focus.is_focused(Fid::Reader) && focused,
                 pointer_in: f.reader.contains(px, py),
@@ -3802,7 +3849,7 @@ fn reader_back_chord(key: &KeyPress) -> bool {
 
 fn responsive_focus(before: Option<Fid>, reader: bool, back: bool, folded: bool) -> Option<Fid> {
     match before {
-        Some(Fid::Reader | Fid::ReaderTool(_)) if !reader => Some(Fid::List),
+        Some(Fid::Reader | Fid::ReaderTool(_) | Fid::AssistantDrawer) if !reader => Some(Fid::List),
         Some(Fid::ReaderTool(Tool::Back)) if !back => Some(Fid::Reader),
         Some(Fid::Head) if folded => Some(Fid::Tree),
         _ => before,
@@ -3922,6 +3969,28 @@ fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate
 impl App for Shell {
     type Message = Msg;
 
+    fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut mdshared_ui::a11y::Tree) -> mdshared_ui::a11y::accesskit::NodeId {
+        use mdshared_ui::a11y::{self, accesskit::Toggled};
+        let root = tree.root();
+        let mut children = Vec::new();
+        let mut focus = root;
+        for (fid, label, author) in [
+            (Fid::Rail(RailItem::Assistant), RailItem::Assistant.label(), "rail.assistant"),
+            (Fid::AssistantDrawer, "Assistant panel", "reader.assistant"),
+        ] {
+            let Some(r) = self.focus_rect(cx, fid) else { continue };
+            let id = a11y::id(author);
+            let mut node = a11y::button(label, "", r, self.modal_open() || self.cal_modal());
+            node.set_toggled(if self.ai_open_intent() { Toggled::True } else { Toggled::False });
+            node.set_keyboard_shortcut(super::tips::ASSISTANT_KEY);
+            tree.add(id, node);
+            children.push(id);
+            if self.focus.is_focused(fid) { focus = id; }
+        }
+        tree.add(root, a11y::window(cx.title(), cx.scale(), children));
+        focus
+    }
+
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         post::attach(cx.proxy());
         crate::avatars::sweep_startup();
@@ -3963,6 +4032,27 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if let Event::Action(action) = &event {
+            use mdshared_ui::a11y::{self, accesskit::Action};
+            let control = if action.target_node == a11y::id("reader.assistant") && self.reader_drawer_on() {
+                Some((Fid::AssistantDrawer, Target::AssistantDrawer))
+            } else if action.target_node == a11y::id("rail.assistant") && self.assistant_rail_on() {
+                Some((Fid::Rail(RailItem::Assistant), Target::Rail(RailItem::Assistant)))
+            } else { None };
+            if let Some((fid, target)) = control.filter(|_| !self.modal_open() && !self.cal_modal()) {
+                match action.action {
+                    Action::Click => self.activate(cx, target),
+                    Action::Focus => {
+                        self.focus.focus(fid);
+                        self.focus.key_used();
+                    }
+                    _ => return,
+                }
+                self.after(cx);
+                cx.request_redraw_all();
+            }
+            return;
+        }
         if matches!(event, Event::Resize { .. } | Event::Scale(_)) {
             if self.focus.is_focused(Fid::PageTools) && self.tips.restore_tool.is_none() {
                 self.tips.restore_tool = self.page_tool().map(|t| t.0);
@@ -4216,7 +4306,10 @@ impl App for Shell {
                     Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete))
                         | Target::RowControl(_, mlist::RowAction::Delete)) if clicks > 1 => { self.pressed = None; }
                     Some(t) => {
-                        if let Target::Rail(i) = t { self.focus.focus(Fid::Rail(i)); }
+                        // The Assistant toggle needs the panel's focus as it was before the click.
+                        if let Target::Rail(i) = t {
+                            if i != RailItem::Assistant { self.focus.focus(Fid::Rail(i)); }
+                        }
                         // a card, a divider or another part of the reader: the keys (n / p, Enter) are the reader's next
                         if let Target::Part(_) = t { self.focus.focus(Fid::Reader); }
                         // a pointer press takes the keyboard's ring away from the conversation's cards
@@ -4522,7 +4615,8 @@ impl App for Shell {
                     splitter::draw(p, &pal, self.side.rects(layout::body(w, h, &self.m), Axis::Horizontal), Axis::Horizontal, hot);
                 }
             }
-            if meets(damage, f.mail_area()) {
+            let assistant_bar = self.reader_drawer_bar(&f);
+            if meets(damage, f.mail_area()) || assistant_bar.is_some_and(|bar| meets(damage, bar)) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
                 self.draw_content(p, &f, damage, focused, hc, cx.anim());
                 if let Some(Fid::ListHead(part)) = self.focus.focused() {
@@ -4540,6 +4634,11 @@ impl App for Shell {
             }
             if meets(damage, f.assistant) && f.assistant.w > 0.0 && f.assistant.h > 0.0 {
                 self.draw_ai(cx, p, &f);
+            }
+            if let Some(bar) = assistant_bar.filter(|bar| meets(damage, *bar)) {
+                let rect = rp::assistant_drawer_rect(bar);
+                self.button_fill(p, rect, Target::AssistantDrawer, self.ai_open_intent());
+                p.icon(icons::SIDEBAR_RIGHT, self.m.icon, rect.cx(), rect.cy(), pal.text);
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
             if self.dock_shown() {

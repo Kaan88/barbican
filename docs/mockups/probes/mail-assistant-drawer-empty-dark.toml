@@ -1,0 +1,30 @@
+mock = "shell-empty"
+theme = "dark"
+demo = "mockups"
+steps = [
+  "state empty",
+  "assistant state ?? \"drawer\":true",
+  "click 1256 63",
+  "sleep 0.3",
+  "assistant state ?? \"open\":true",
+  "click 1256 63",
+  "assistant state ?? \"open\":false",
+  "hover 600 20"
+]
+
+[[probe]]
+id = "drawer.glyph"
+pkg = "V33"
+kind = "present"
+rect = [1248, 55, 1265, 71]
+token = "--text"
+ctol = 9
+min = 12
+
+[[probe]]
+id = "drawer.empty-bar"
+pkg = "V33"
+kind = "color"
+at = [1256, 84]
+token = "--line"
+tol = 3

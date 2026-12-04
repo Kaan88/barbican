@@ -1,7 +1,7 @@
 /* M13, docked beside the reader on the same window surface. */
 .reference-mail { position: absolute; width: 1440px; height: 920px; left: -80px; top: -56px; border: 0; }
 .assistant-panel {
-  position: absolute; inset: calc(var(--chrome-title-h) + 1px) 0 0 auto;
+  position: absolute; inset: calc(var(--chrome-title-h) + 1px + var(--chrome-bar-h)) 0 0 auto;
   box-sizing: border-box; width: 380px; display: flex; flex-direction: column;
   border-left: 1px solid var(--line); background: var(--page); color: var(--text);
   font-size: 13px; line-height: 1.4;

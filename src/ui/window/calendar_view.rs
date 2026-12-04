@@ -26,10 +26,13 @@ pub(super) struct CalUi {
     /// Calendars outside `cals` (the birthday calendar) the user hid.
     hidden_extra: HashSet<String>,
     prefs: Option<calendar::CalPrefs>,
+    /// Notes writes outlive the page and keep their original login, even when a reply arrives late.
+    notes_by_login: std::collections::HashMap<String, std::rc::Rc<std::cell::RefCell<cp::TaskNotes>>>,
     pub(super) loaded: bool,
     pub(super) loading: bool,
     no_calendar: bool,
     error: Option<String>,
+    split_review: Vec<String>,
     /// A reload was asked for while one ran.
     pub(super) again: bool,
     search_event: Option<String>,
@@ -185,11 +188,22 @@ impl Shell {
     /// A dialog of the Calendar screen is up.
     pub(super) fn cal_modal(&self) -> bool { self.cal_on() && self.cal.modal() }
 
-    /// Another session or account: nothing of the last one's calendar is kept.
+    /// Reset the calendar snapshot and keep each login's unacknowledged Notes writes.
     pub(super) fn cal_reset(&mut self) {
         let view = self.cal.page.is_some();
-        self.cal = CalUi::default();
+        self.cal = CalUi { notes_by_login: std::mem::take(&mut self.cal.notes_by_login), ..CalUi::default() };
         if view { self.cal.page = Some(self.cal_new_page()); }
+    }
+
+    fn cal_bind_notes(&mut self) {
+        let login = match &self.session {
+            Session::Live { client, .. } => client.state_key(),
+            Session::Demo { account } => format!("demo:{account}"),
+            _ => return,
+        };
+        if let Some(page) = self.cal.page.as_mut() {
+            page.task_notes = self.cal.notes_by_login.entry(login).or_default().clone();
+        }
     }
 
     pub(super) fn cal_today(&self) -> (NaiveDate, NaiveDateTime) {
@@ -379,7 +393,7 @@ impl Shell {
                     let view = crate::livesync::View::Calendar;
                     let gen = crate::livesync::begin_load(view);
                     std::thread::spawn(move || {
-                        let split_error = cal_editor::reconcile_split(&c).err();
+                        let split_recovery = cal_editor::reconcile_split(&c);
                         let res = calendar::fetch_all(&c);
                         let recs = cal_extra::subscriptions(&c);
                         let subs = cal_extra::subscription_calendars(&recs);
@@ -411,7 +425,7 @@ impl Shell {
                             sh.cal_sync();
                             sh.cal_open_pending_file();
                             if sh.status == REREAD { sh.status.clear(); }
-                            if let Some(error) = split_error { sh.status = error; }
+                            sh.cal_split_recovery(split_recovery);
                             if std::mem::take(&mut sh.cal.again) { sh.cal_load(true); }
                             // the feeds whose interval has passed are read again (Bulwark on opening the calendar)
                             else { sh.cal_feeds(None); }
@@ -448,7 +462,14 @@ impl Shell {
     }
 
     /// The page takes the held calendars and events: the sidebar's list and the occurrences.
+    pub(super) fn cal_split_recovery(&mut self, result: cal_editor::SplitRecovery) {
+        self.cal.split_review = result.review;
+        if let Some(page) = self.cal.page.as_mut() { page.split_review = !self.cal.split_review.is_empty(); }
+        if let Some(error) = result.error { self.status = error; }
+    }
+
     pub(super) fn cal_sync(&mut self) {
+        self.cal_bind_notes();
         self.check_contact_preview_grant();
         let note = if self.cal.contact_preview.is_some() { None }
             else if self.cal.no_calendar { Some("This server has no calendar. Calendar needs a server with JMAP calendars, such as Stalwart.".to_string()) }
@@ -461,6 +482,7 @@ impl Shell {
         let mock = demo::mockups();
         let Some(page) = self.cal.page.as_mut() else { return };
         page.note = note;
+        page.split_review = !self.cal.split_review.is_empty();
         page.loading = loading;
         let pending = page.apply_prefs(&prefs, mock);
         page.fmt = crate::cal_fmt::DateFmt::new(crate::cal_fmt::Region::of(&crate::settings::date_locale()), prefs.h12);
@@ -494,6 +516,8 @@ impl Shell {
         let me = self.cal_me();
         let has_events = self.cal.has_events();
         let Some(page) = self.cal.page.as_mut() else { return };
+        page.split_masters = self.cal.events.iter().filter(|e| !recurrence::rules(e).is_empty() || e["recurrenceOverrides"].is_object())
+            .filter_map(|e| Some((e["id"].as_str()?.into(), cal_editor::split_schedule(e)))).collect();
         // the user's answers to invitations and the events' own colours (the menu and the views)
         page.rsvp_of = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)?.1))).collect();
         page.ev_colors = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::event_color(e).map(|c| [c.red(), c.green(), c.blue()])?))).collect();
@@ -688,6 +712,12 @@ impl Shell {
             }
             Act::New(s, e, all_day) => if let Err(t) = self.cal_open_new(s, e, all_day) { self.status = t; },
             Act::Edit(id) => if let Err(t) = self.cal_open_editor(&id) { self.status = t; },
+            Act::ReviewSplit => if let Some(id) = self.cal.split_review.first().cloned() {
+                match self.cal_open_editor(&id) {
+                    Ok(()) => self.cal.split_review.rotate_left(1),
+                    Err(error) => self.status = error,
+                }
+            },
             Act::Select(id) => {
                 let d = if id.is_empty() { None } else { self.cal_details(&id) };
                 if let Some(p) = self.cal.page.as_mut() { p.details = d; }
@@ -754,6 +784,7 @@ impl Shell {
     /// Runs a change: on the server through the write queue, or on the demo's events. The page
     /// shows "Saving..." until it is done; `ok` is the status line after it.
     fn cal_write(&mut self, op: Op, ok: String) {
+        self.cal_bind_notes();
         let note = match (&op, self.cal.page.as_mut()) {
             (Op::TaskPatch(id, patch), Some(page)) => patch.get("description").and_then(Value::as_str)
                 .map(|text| (id.clone(), text.to_string(), page.note_submitted(id, text))),
@@ -780,7 +811,15 @@ impl Shell {
                     .map(|n| written.store(n, std::sync::atomic::Ordering::Relaxed));
                 let done = move |res: writeq::Res| {
                     post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
+                        if !sh.is_live(&c) {
+                            if let Some((id, _, ticket)) = note {
+                                if let Some(notes) = sh.cal.notes_by_login.get(&c.state_key()) {
+                                    notes.borrow_mut().finish(&id, ticket, res.is_ok());
+                                }
+                            }
+                            return;
+                        }
+                        sh.cal_bind_notes();
                         let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
                         sh.cal_written(res, message, save, note);
                         cx.request_redraw_all();
@@ -1218,7 +1257,12 @@ impl Shell {
                         let at = find(&self.cal.events, e["id"].as_str().unwrap_or("")).ok_or("That event is gone.")?;
                         let master = self.cal.events[at].clone();
                         let (steps, dropped) = match (&out.occ, out.series) {
-                            (Some((rid, start, _)), true) => plan_save(&master, rid, &data, scope, Some(*start), me),
+                            (Some((rid, start, _)), true) => {
+                                if cal_editor::effective_scope(&master, rid, scope) == 1 {
+                                    if let Some(reason) = cal_editor::split_edit_refusal(&master, rid, &data) { return Err(reason.into()); }
+                                }
+                                plan_save(&master, rid, &data, scope, Some(*start), me)
+                            },
                             _ => (vec![Step::Update(master["id"].as_str().unwrap_or("").to_string(), data)], 0),
                         };
                         self.cal_steps(steps);
@@ -1233,7 +1277,10 @@ impl Shell {
                 match calendar::rid_of(&id) {
                     Some(r) => match cal_editor::effective_scope(&master, r, scope) {
                         0 => self.cal_steps(vec![Step::Update(master["id"].as_str().unwrap_or("").into(), cal_editor::override_patch(&master, r, json!({"excluded": true})))]),
-                        1 => self.cal_steps(vec![Step::Update(master["id"].as_str().unwrap_or("").into(), cal_editor::truncate_patch(&master, r))]),
+                        1 => {
+                            if let Some(reason) = cal_editor::split_date_refusal(&master, r) { return Err(reason.into()); }
+                            self.cal_steps(vec![Step::Update(master["id"].as_str().unwrap_or("").into(), cal_editor::truncate_patch(&master, r))])
+                        },
                         _ => { self.cal.events.remove(at); }
                     },
                     None => { self.cal.events.remove(at); }
@@ -1589,6 +1636,21 @@ impl Shell {
                 self.cal.events.push(json!({"id":"demo-dense", "title":"Dense repeating event", "start":format!("{today}T00:00:00"),
                     "duration":"PT1M", "recurrenceRule":{"frequency":"minutely"}, "calendarIds":{"c-personal":true}}));
                 Act::Range
+            }
+            "demo" if arg == "split-review" => {
+                if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
+                let Some(series) = self.cal.events.iter_mut().find(|event| event["id"] == "s-standup") else {
+                    return "error no demo series".into();
+                };
+                series["recurrenceOverrides"] = json!({"2026-11-25T09:00:00":{}});
+                self.cal_split_recovery(cal_editor::SplitRecovery { review: vec!["s-standup".into()], error: None });
+                Act::Range
+            }
+            "review-original" if demo::mockups() => {
+                let page = self.cal.page.as_mut().unwrap();
+                let Some(button) = page.split_review_button() else { return "error no review button".into(); };
+                page.press(button.cx(), button.cy(), 1);
+                page.release(button.cx(), button.cy())
             }
             "demo" if arg == "split-exceptions" => {
                 if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
@@ -2052,6 +2114,41 @@ mod tests {
         assert_eq!(e["title"], "New");
         assert_eq!(e["recurrenceOverrides"]["2026-11-09T09:00:00"]["excluded"], true);
         assert!(e["recurrenceOverrides"].get("2026-11-02T09:00:00").is_none());
+    }
+
+    #[test]
+    fn notes_follow_the_login_across_page_resets_and_ignore_old_acknowledgements() {
+        let mut shell = Shell::new(true);
+        let install = |shell: &mut Shell, account| {
+            shell.cal_reset();
+            shell.session = Session::Demo { account };
+            if shell.cal.page.is_none() { shell.cal.page = Some(shell.cal_new_page()); }
+            shell.cal_bind_notes();
+            let page = shell.cal.page.as_mut().unwrap();
+            let mut item = cal_extra::TaskItem { id: "same-task-id".into(), ..Default::default() };
+            item.form.title = "Task".into();
+            item.form.notes = "From server".into();
+            page.tasks = vec![item];
+            page.select_task(Some("same-task-id".into()));
+        };
+        install(&mut shell, 0);
+        let page = shell.cal.page.as_mut().unwrap();
+        let old = page.note_submitted("same-task-id", "First");
+        let latest = page.note_submitted("same-task-id", "Keep Alice's text");
+        install(&mut shell, 1);
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes"], "From server");
+        let alice = shell.cal.notes_by_login["demo:0"].clone();
+        assert!(!alice.borrow_mut().finish("same-task-id", old, true));
+        assert!(alice.borrow_mut().finish("same-task-id", latest, false));
+        install(&mut shell, 0);
+        let page = shell.cal.page.as_mut().unwrap();
+        assert_eq!(page.panel_summary().unwrap()["notes"], "Keep Alice's text");
+        let Act::TaskPatch(_, patch) = page.close_task_panel() else { panic!("failed notes should be available to retry") };
+        assert_eq!(patch["description"], "Keep Alice's text");
+        install(&mut shell, 1);
+        assert!(alice.borrow_mut().finish("same-task-id", latest, true));
+        install(&mut shell, 0);
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes"], "From server");
     }
 
     #[test]

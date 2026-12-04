@@ -346,6 +346,35 @@ fn pane_shortcut_refocuses_before_it_closes() {
     assert_eq!(panel_shortcut(true, true), Shortcut::Close);
 }
 
+#[test]
+fn reader_drawer_uses_rail_visibility_in_mail_even_without_a_message() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.demo = false;
+    shell.pane_off = false;
+    shell.assistant_configured = false;
+    assert!(!shell.reader_drawer_on());
+
+    shell.assistant_configured = true;
+    shell.reader.clear(0);
+    assert!(shell.reader_drawer_on());
+    shell.reader.shown = rp::Shown::Ready;
+    assert!(shell.reader_drawer_on());
+
+    shell.responsive = layout::Responsive::at(520.0);
+    assert!(!shell.reader_drawer_on());
+    shell.reading = true;
+    assert!(shell.reader_drawer_on());
+
+    shell.ai.open = true;
+    assert!(shell.ai.sync_width(416.0 - shell.m.reader_min));
+    assert!(!shell.ai_fits_layout(416.0 - shell.m.reader_min));
+    assert!(shell.ai_open_intent());
+
+    shell.view = RailItem::Calendar;
+    assert!(shell.assistant_rail_on());
+    assert!(!shell.reader_drawer_on());
+}
 
 #[test]
 fn width_hiding_preserves_the_run_and_all_approval_replies() {

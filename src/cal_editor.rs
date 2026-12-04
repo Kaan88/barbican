@@ -457,7 +457,7 @@ pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me
             let remaining: Vec<_> = exclusions.iter().filter_map(|rule| {
                 let mut rule = rule.clone();
                 if let Some(count) = rule["count"].as_i64() {
-                    let left = count - recurrence::occurrences_before(start, &Rule::parse(&rule), split);
+                    let left = count - recurrence::exclusions_before(start, &Rule::parse(&rule), split);
                     if left <= 0 { return None; }
                     rule["count"] = json!(left);
                 }
@@ -705,7 +705,7 @@ fn split_journal(c: &Client, id: &str) -> std::path::PathBuf {
     split_journals(c).join(format!("{:x}.json", Sha256::digest(id)))
 }
 
-fn split_schedule(event: &Value) -> Value {
+pub(crate) fn split_schedule(event: &Value) -> Value {
     let mut schedule = Map::new();
     for key in ["uid", "start", "timeZone", "showWithoutTime", "recurrenceRule", "recurrenceRules",
         "excludedRecurrenceRules", "recurrenceOverrides", "calendarIds"] {
@@ -749,9 +749,49 @@ fn read_split_original(c: &Client, account: &str, id: &str) -> Result<(Option<Va
     Ok((events.iter().find(|event| event["id"] == id).cloned(), state.into()))
 }
 
-/// Verifies the create by UID and guards the truncation with the state from before that lookup.
-/// A lost create or update reply leaves enough information to finish the same split.
-fn finish_split(c: &Client, path: &std::path::Path, pending: &Value) -> Result<usize, String> {
+pub(crate) const SPLIT_REVIEW_NOTICE: &str = "This and following was interrupted — review the series";
+
+#[derive(Debug)]
+enum SplitError { Review(String), Failed(String) }
+
+impl From<String> for SplitError {
+    fn from(error: String) -> Self { Self::Failed(error) }
+}
+
+impl From<&str> for SplitError {
+    fn from(error: &str) -> Self { Self::Failed(error.into()) }
+}
+
+impl SplitError {
+    fn message(self) -> String {
+        match self { Self::Review(_) => SPLIT_REVIEW_NOTICE.into(), Self::Failed(error) => error }
+    }
+}
+
+fn same_successor_schedule(actual: &Value, planned: &Value) -> bool {
+    fn rules(values: &[Value]) -> Vec<Value> {
+        values.iter().cloned().map(|mut rule| {
+            if let Some(rule) = rule.as_object_mut() {
+                rule.remove("@type");
+                if rule.get("interval").is_some_and(|interval| *interval == 1) { rule.remove("interval"); }
+                if let Some(days) = rule.get_mut("byDay").and_then(Value::as_array_mut) {
+                    for day in days { if let Some(day) = day.as_object_mut() { day.remove("@type"); } }
+                }
+            }
+            rule
+        }).collect()
+    }
+    let exclusions = |event: &Value| rules(event["excludedRecurrenceRules"].as_array().map_or(&[], Vec::as_slice));
+    let a = split_schedule(actual);
+    let b = split_schedule(planned);
+    (actual["showWithoutTime"] == true) == (planned["showWithoutTime"] == true)
+        && ["start", "timeZone", "recurrenceOverrides"].iter().all(|&key| a[key] == b[key])
+        && rules(recurrence::rules(actual)) == rules(recurrence::rules(planned))
+        && exclusions(actual) == exclusions(planned)
+}
+
+/// Check the successor's schedule and guard truncation with the state from before the UID lookup.
+fn finish_split(c: &Client, path: &std::path::Path, pending: &Value) -> Result<usize, SplitError> {
     let field = |key: &str| pending[key].as_str().ok_or("The pending calendar split is incomplete.");
     let account = field("account")?;
     let id = field("id")?;
@@ -762,33 +802,41 @@ fn finish_split(c: &Client, path: &std::path::Path, pending: &Value) -> Result<u
     calendar::apply_event_patch(&mut after, patch);
     let after = split_schedule(&after);
 
+    let review = || SplitError::Review(calendar::ns(&c.account_for(calendar::CAL), account, id));
     let lookup = || {
         let (original, state) = read_split_original(c, account, id)?;
-        let successor = crate::cal_extra::lookup_uids(c, account, &[uid])?.iter().any(|(found, _, _)| found == uid);
-        Ok::<_, String>((original, state, successor))
+        let ids = c.query_all("CalendarEvent/query", account, json!({"filter":{"uid":uid}}))?;
+        let events = c.get_all("CalendarEvent/get", account, &ids, None)?;
+        let successor = match (ids.as_slice(), events.as_slice()) {
+            ([], []) => None,
+            ([_], [event]) if event["uid"] == uid => Some(event.clone()),
+            _ => return Err(review()),
+        };
+        Ok::<_, SplitError>((original, state, successor))
     };
     let can_truncate = |original: &Value| {
         let current = split_schedule(original);
         if current == after { Ok(false) }
         else if current == pending["before"] { Ok(true) }
-        else { Err("The original series changed while the split was pending. Both series will be kept if the successor was created.") }
+        else { Err(review()) }
     };
 
-    let (mut original, mut state, mut exists) = lookup()?;
-    if !exists {
+    let (mut original, mut state, mut successor) = lookup()?;
+    if successor.is_none() {
         let event = original.as_ref().ok_or("The original calendar series is gone.")?;
-        can_truncate(event)?;
+        if !can_truncate(event)? { return clear_split(path, pending); }
+        validate_split_plan(pending).map_err(|_| review())?;
         let reply = c.request(json!([["CalendarEvent/set", {"accountId": account, "ifInState": state,
             "sendSchedulingMessages": send, "create": {"e": pending["next"]}}, "s"]]));
-        (original, state, exists) = lookup()?;
-        if !exists {
+        (original, state, successor) = lookup()?;
+        if successor.is_none() {
             // A confirmed item refusal lets the user correct the edit. Transport and
             // method errors leave the journal for another reconciliation by UID.
             if let Ok(r) = reply {
                 if let Some(error) = r.first().and_then(|r| r[1]["notCreated"].get("e"))
                     .filter(|error| error["type"] != "alreadyExists") {
                     std::fs::remove_file(path).map_err(|e| format!("Could not clear the pending calendar split: {e}"))?;
-                    return Err(crate::jmap::set_error(error));
+                    return Err(crate::jmap::set_error(error).into());
                 }
             }
             return Err("The calendar split is waiting for the server to confirm the successor.".into());
@@ -796,8 +844,18 @@ fn finish_split(c: &Client, path: &std::path::Path, pending: &Value) -> Result<u
     }
 
     if let Some(original) = original {
-        if can_truncate(&original)? { update_in_state(c, account, id, patch.clone(), send, Some(&state))?; }
+        if can_truncate(&original)? {
+            validate_split_plan(pending).map_err(|_| review())?;
+            if !successor.as_ref().is_some_and(|event| same_successor_schedule(event, &pending["next"])) {
+                return Err(review());
+            }
+            update_in_state(c, account, id, patch.clone(), send, Some(&state))?;
+        }
     }
+    clear_split(path, pending)
+}
+
+fn clear_split(path: &std::path::Path, pending: &Value) -> Result<usize, SplitError> {
     std::fs::remove_file(path).map_err(|e| format!("Could not clear the pending calendar split: {e}"))?;
     Ok(pending["dropped"].as_u64().unwrap_or(0) as usize)
 }
@@ -805,37 +863,49 @@ fn finish_split(c: &Client, path: &std::path::Path, pending: &Value) -> Result<u
 fn save_split(c: &Client, path: &std::path::Path, pending: &Value) -> Result<usize, String> {
     let _lock = SPLIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = read_split(path)? {
-        let dropped = finish_split(c, path, &existing)?;
+        let dropped = finish_split(c, path, &existing).map_err(SplitError::message)?;
         let mut previous = existing;
         previous["next"]["uid"] = pending["next"]["uid"].clone();
         if &previous == pending { return Ok(dropped); }
         return Err("An earlier split was recovered. Reopen the event to make further changes.".into());
     }
     write_split(path, pending)?;
-    finish_split(c, path, pending)
+    finish_split(c, path, pending).map_err(SplitError::message)
 }
 
-/// Finish an interrupted split before displaying the next server snapshot.
-pub(crate) fn reconcile_split(c: &Client) -> Result<(), String> {
-    let mut entries = match std::fs::read_dir(split_journals(c)) {
+#[derive(Default)]
+pub(crate) struct SplitRecovery {
+    pub review: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Finish interrupted splits before displaying the next server snapshot.
+pub(crate) fn reconcile_split(c: &Client) -> SplitRecovery {
+    let mut result = SplitRecovery::default();
+    let entries = match std::fs::read_dir(split_journals(c)) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("Could not find pending calendar splits: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return result,
+        Err(error) => {
+            result.error = Some(format!("Could not find pending calendar splits: {error}"));
+            return result;
+        }
     };
-    let mut result = Ok(());
-    for entry in &mut entries {
+    for entry in entries {
         match entry {
-            Ok(entry) if entry.path().extension().is_some_and(|ext| ext == "json") => {
-                if let Err(error) = reconcile_split_at(c, &entry.path()) { result = Err(error); }
-            }
-            Err(error) => result = Err(format!("Could not read a pending calendar split: {error}")),
+            Ok(entry) if entry.path().extension().is_some_and(|ext| ext == "json") => match reconcile_split_at(c, &entry.path()) {
+                Err(SplitError::Review(id)) => result.review.push(id),
+                Err(SplitError::Failed(error)) => result.error = Some(error),
+                Ok(()) => {}
+            },
+            Err(error) => result.error = Some(format!("Could not read a pending calendar split: {error}")),
             _ => {}
         }
     }
+    result.review.sort();
     result
 }
 
-fn reconcile_split_at(c: &Client, path: &std::path::Path) -> Result<(), String> {
+fn reconcile_split_at(c: &Client, path: &std::path::Path) -> Result<(), SplitError> {
     let _lock = SPLIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pending) = read_split(path)? { finish_split(c, path, &pending)?; }
     Ok(())
@@ -847,6 +917,78 @@ fn split_plan(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, 
     let (account, id) = server_ref(c, master["id"].as_str().unwrap_or(""));
     json!({"account": account, "id": id, "rid": rid, "before": split_schedule(master),
         "truncate": truncate_patch(master, rid), "next": next, "send": send, "dropped": dropped})
+}
+
+const SPLIT_EXTRA: &str = "This occurrence is outside the main repeat rule.";
+pub(crate) const SPLIT_EXCLUSION: &str = "Splitting here would change the exclusion rules.";
+
+pub(crate) fn split_date_refusal(master: &Value, rid: &str) -> Option<&'static str> {
+    let Some(at) = parse_local(rid) else { return Some(SPLIT_EXTRA) };
+    let Some(start) = master["start"].as_str().and_then(parse_local) else { return Some(SPLIT_EXTRA) };
+    let rules = recurrence::rules(master);
+    if !rules.first().is_some_and(|rule| recurrence::has_rule_start(start, &Rule::parse(rule), at))
+        || master["recurrenceOverrides"][rid]["excluded"] == true {
+        return Some(SPLIT_EXTRA);
+    }
+    None
+}
+
+pub(crate) fn has_exclusion_rules(master: &Value) -> bool {
+    master["excludedRecurrenceRules"].as_array().is_some_and(|rules| !rules.is_empty())
+}
+
+pub(crate) fn split_edit_refusal(master: &Value, rid: &str, data: &Map<String, Value>) -> Option<&'static str> {
+    if let Some(reason) = split_date_refusal(master, rid) { return Some(reason); }
+    if !has_exclusion_rules(master) { return None; }
+    let key = rule_key(master);
+    if rule_edit(data, key).is_some_and(|rule| !recurrence::same_rules(rule, &master[key])) {
+        return Some(SPLIT_EXCLUSION);
+    }
+    split_alignment_refusal(master, rid, data.get("start").and_then(Value::as_str).unwrap_or(rid),
+        data.get("timeZone").unwrap_or(&master["timeZone"]).as_str(),
+        data.get("showWithoutTime").unwrap_or(&master["showWithoutTime"]) == &json!(true))
+}
+
+/// Check the implicit calendar and clock fields an EXRULE takes from DTSTART.
+fn split_alignment_refusal(master: &Value, rid: &str, next: &str, zone: Option<&str>, all_day: bool) -> Option<&'static str> {
+    use chrono::Datelike;
+    if !has_exclusion_rules(master) { return None; }
+    let start = master["start"].as_str().and_then(parse_local)?;
+    let next_at = parse_local(next)?;
+    if next != rid || master["timeZone"].as_str() != zone || (master["showWithoutTime"] == true) != all_day {
+        return Some(SPLIT_EXCLUSION);
+    }
+    let unsafe_anchor = master["excludedRecurrenceRules"].as_array().into_iter().flatten().any(|raw| {
+        let rule = Rule::parse(raw);
+        if rule.interval > 1 || start.time() != next_at.time() { return true; }
+        if ["byWeekNo", "byYearDay", "byHour", "byMinute", "bySecond"].iter().any(|key| raw.get(*key).is_some()) {
+            return true;
+        }
+        let implicit_day = rule.by_day.is_empty() && rule.by_month_day.is_empty();
+        match rule.freq.as_str() {
+            "daily" | "hourly" | "minutely" => false,
+            "weekly" => rule.by_day.is_empty() && start.weekday() != next_at.weekday(),
+            "monthly" => implicit_day && start.day() != next_at.day(),
+            "yearly" => {
+                let yearly_ordinal = rule.by_month.is_empty() && rule.by_month_day.is_empty() && rule.by_day.iter().any(|(_, n)| n.is_some());
+                (!yearly_ordinal && rule.by_month.is_empty() && start.month() != next_at.month())
+                    || (implicit_day && start.day() != next_at.day())
+            }
+            _ => true,
+        }
+    });
+    unsafe_anchor.then_some(SPLIT_EXCLUSION)
+}
+
+fn validate_split_plan(pending: &Value) -> Result<(), &'static str> {
+    let master = &pending["before"];
+    let next = &pending["next"];
+    let rid = pending["rid"].as_str().ok_or(SPLIT_EXTRA)?;
+    let start = next["start"].as_str().ok_or(SPLIT_EXTRA)?;
+    if let Some(reason) = split_date_refusal(master, rid).or_else(|| {
+        split_alignment_refusal(master, rid, start, next["timeZone"].as_str(), next["showWithoutTime"] == true)
+    }) { return Err(reason); }
+    Ok(())
 }
 
 /// The scope of a series edit or delete: 0 this occurrence, 1 this and following, 2 all. "This
@@ -874,16 +1016,7 @@ pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Val
             update(c, &mid, override_patch(master, rid, ov), send).map(|_| 0)
         }
         1 => {
-            let at = parse_local(rid).ok_or("The occurrence has no recurrence date.")?;
-            let start = master["start"].as_str().and_then(parse_local).ok_or("The original series has no start.")?;
-            let exists = if let Some(override_) = master["recurrenceOverrides"].get(rid) {
-                override_["excluded"] != true
-            } else {
-                let covers = |rule: &Value| recurrence::has_rule_start(start, &Rule::parse(rule), at);
-                recurrence::rules(master).iter().any(covers)
-                    && !master["excludedRecurrenceRules"].as_array().into_iter().flatten().any(covers)
-            };
-            if !exists { return Err("This occurrence changed elsewhere. Reopen the event to edit it.".into()); }
+            if let Some(reason) = split_edit_refusal(master, rid, data) { return Err(reason.into()); }
             save_split(c, &split_journal(c, &mid), &split_plan(c, master, rid, data, send, me))
         }
         _ => {
@@ -899,7 +1032,10 @@ pub fn delete_scoped(c: &Client, master: &Value, rid: &str, send: bool, choice: 
     let mid = master["id"].as_str().unwrap_or("").to_string();
     match effective_scope(master, rid, choice) {
         0 => update(c, &mid, override_patch(master, rid, json!({"excluded": true})), send),
-        1 => update(c, &mid, truncate_patch(master, rid), send),
+        1 => {
+            if let Some(reason) = split_date_refusal(master, rid) { return Err(reason.into()); }
+            update(c, &mid, truncate_patch(master, rid), send)
+        },
         _ => destroy(c, &mid, send),
     }
 }
@@ -1046,6 +1182,68 @@ mod tests {
 
 
     #[test]
+    fn recovery_compares_the_successor_schedule_and_never_recreates_after_truncation() {
+        let master = json!({"id":"original","uid":"first","start":"2040-02-07T09:00:00",
+            "recurrenceRule":{"frequency":"weekly"},"calendarIds":{"calendar":true},
+            "excludedRecurrenceRules":[{"frequency":"monthly","byDay":[{"day":"mo","nthOfPeriod":1}]}],
+            "recurrenceOverrides":{"2040-02-19T09:00:00":{}}});
+        let rid = "2040-02-14T09:00:00";
+        let data = json!({"start":rid});
+        let planner = Client::fake("https://example.test", "alice", &[calendar::CAL], |_| panic!("only planning"));
+        let pending = split_plan(&planner, &master, rid, data.as_object().unwrap(), false, &[]);
+        for mismatch in ["recurrenceRule", "excludedRecurrenceRules", "recurrenceOverrides", "deleted"] {
+            let mut original = master.clone();
+            let mut successor = pending["next"].clone();
+            successor["id"] = json!("next");
+            let deleted = mismatch == "deleted";
+            if deleted {
+                calendar::apply_event_patch(&mut original, pending["truncate"].as_object().unwrap());
+            } else {
+                successor.as_object_mut().unwrap().remove(mismatch);
+            }
+            let client = Client::fake("https://example.test", "alice", &[calendar::CAL], move |calls| {
+                let call = &calls[0];
+                let payload = match call[0].as_str().unwrap() {
+                    "CalendarEvent/query" => json!({"ids":if deleted {vec![]} else {vec!["next"]}}),
+                    "CalendarEvent/get" if call[1]["ids"][0] == "original" => json!({"state":"s1","list":[original]}),
+                    "CalendarEvent/get" => json!({"state":"s1","list":[successor]}),
+                    method => panic!("unexpected write: {method}"),
+                };
+                Ok(vec![json!([call[0], payload, call[2]])])
+            });
+            let path = std::env::temp_dir().join(format!("mdmail-split-{}.json", calendar::new_uid()));
+            write_split(&path, &pending).unwrap();
+            let result = reconcile_split_at(&client, &path);
+            if deleted {
+                result.unwrap();
+                assert!(!path.exists());
+            } else {
+                assert!(matches!(result, Err(SplitError::Review(id)) if id == "original"), "{mismatch}");
+                assert_eq!(read_split(&path).unwrap(), Some(pending.clone()));
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn bonus_occurrences_and_reanchored_exclusions_refuse_splits_before_writing() {
+        let mut master = json!({"id":"series","uid":"original","start":"2040-02-06T09:00:00",
+            "recurrenceRule":{"frequency":"weekly"},"recurrenceOverrides":{"2040-02-08T09:00:00":{}}});
+        let c = Client::fake("https://example.test", "alice", &[calendar::CAL], |_| panic!("a refused split cannot send a request"));
+        let refused = |master: &Value, rid| {
+            let data = json!({"start":rid});
+            save_scoped(&c, master, rid, data.as_object().unwrap(), false, 1, None, &[]).unwrap_err()
+        };
+        assert_eq!(refused(&master, "2040-02-08T09:00:00"), SPLIT_EXTRA);
+        master["excludedRecurrenceRules"] = json!([{"frequency":"daily","interval":2}]);
+        assert_eq!(refused(&master, "2040-02-13T09:00:00"), SPLIT_EXCLUSION);
+        master["excludedRecurrenceRules"] = json!([{"frequency":"monthly"}]);
+        assert_eq!(refused(&master, "2040-02-13T09:00:00"), SPLIT_EXCLUSION);
+        master["excludedRecurrenceRules"] = json!([{"frequency":"monthly","byMonthDay":[20]}]);
+        assert!(split_edit_refusal(&master, "2040-02-13T09:00:00", &Map::new()).is_none());
+    }
+
+    #[test]
     #[ignore = "uses the local Stalwart fixture"]
     fn live_calendar_datasafe_restores_alice_and_bob() {
         let connect = |user, password| {
@@ -1112,8 +1310,8 @@ mod tests {
             if read(&original)?["recurrenceRule"].get("until").is_some() {
                 return Err("The original was truncated before successor confirmation.".into());
             }
-            reconcile_split_at(&alice, &path)?;
-            reconcile_split_at(&alice, &path)?;
+            reconcile_split_at(&alice, &path).map_err(SplitError::message)?;
+            reconcile_split_at(&alice, &path).map_err(SplitError::message)?;
             let successors = crate::cal_extra::lookup_uids(&alice, &account, &[pending["next"]["uid"].as_str().unwrap()])?;
             if successors.len() != 1 || successors[0].1 != next { return Err("The split produced a duplicate successor.".into()); }
             Ok((read(&original)?, read(&next)?, event["excludedRecurrenceRules"].clone()))

@@ -671,16 +671,24 @@ fn params_str(p: &[String]) -> String { if p.is_empty() { String::new() } else {
 fn vals(c: &Value, k: &str) -> Vec<Value> { c[k].as_object().map(|o| o.values().cloned().collect()).unwrap_or_default() }
 
 /// Text of one address entry: its components or flat RFC 9553 / legacy fields.
-pub(crate) const STREET_KINDS: &[&str] = &["number", "name", "block", "building", "floor", "apartment", "room", "extension", "direction", "landmark", "postOfficeBox", "subdistrict", "district"];
+pub(crate) const STREET_KINDS: &[&str] = &["number", "name", "block", "building", "floor", "room", "direction", "landmark", "subdistrict", "district"];
 
-pub fn address_parts(a: &Value) -> (String, String, String, String, String) {
-    let comp = |kinds: &[&str]| -> String {
-        a["components"].as_array().map(|c| c.iter().filter(|x| x["kind"].as_str().is_some_and(|k| kinds.contains(&k))).filter_map(|x| x["value"].as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default()
+pub fn address_parts(a: &Value) -> (String, String, String, String, String) { address_parts_for(a, false) }
+
+pub(crate) fn address_detail_parts(a: &Value) -> (String, String, String, String, String) { address_parts_for(a, true) }
+
+fn address_parts_for(a: &Value, show_all_street_parts: bool) -> (String, String, String, String, String) {
+    let comp = |kinds: &[&str], include_details: bool| -> String {
+        a["components"].as_array().into_iter().flatten()
+            .filter(|part| part["kind"].as_str().is_some_and(|kind| kinds.contains(&kind)
+                || (include_details && matches!(kind, "postOfficeBox" | "apartment" | "extension"))))
+            .filter_map(|part| part["value"].as_str()).collect::<Vec<_>>().join(" ")
     };
     let flat = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let or = |a: String, b: String| if a.is_empty() { b } else { a };
-    (or(flat("street"), comp(STREET_KINDS)),
-     or(flat("locality"), comp(&["locality"])), or(flat("region"), comp(&["region"])), or(flat("postcode"), comp(&["postcode"])), or(flat("country"), comp(&["country"])))
+    (or(flat("street"), comp(STREET_KINDS, show_all_street_parts)),
+     or(flat("locality"), comp(&["locality"], false)), or(flat("region"), comp(&["region"], false)),
+     or(flat("postcode"), comp(&["postcode"], false)), or(flat("country"), comp(&["country"], false)))
 }
 
 fn one(c: &Value) -> String {
@@ -738,15 +746,16 @@ fn one(c: &Value) -> String {
             if let Some(value) = a[flat].as_str().filter(|s| !s.is_empty()) { return encode_value(value); }
             let components = a["components"].as_array().into_iter().flatten();
             if kind == "name" {
-                let street: Vec<_> = components.filter(|c| c["kind"].as_str().is_some_and(|k| STREET_KINDS.contains(&k)
-                    && k != "postOfficeBox" && k != "apartment")).filter_map(|c| c["value"].as_str()).collect();
+                let street: Vec<_> = components.filter(|c| c["kind"].as_str().is_some_and(|k| STREET_KINDS.contains(&k)))
+                    .filter_map(|c| c["value"].as_str()).collect();
                 // Preserve a vCard street list when there are only street-name components.
                 let names_only = a["components"].as_array().into_iter().flatten().all(|c| c["kind"].as_str()
-                    .is_none_or(|k| !STREET_KINDS.contains(&k) || matches!(k, "name" | "postOfficeBox" | "apartment")));
+                    .is_none_or(|k| !STREET_KINDS.contains(&k) || k == "name"));
                 if !names_only { return encode_value(&street.join(" ")); }
                 return street.into_iter().map(encode_value).collect::<Vec<_>>().join(",");
             }
-            components.filter(|c| c["kind"] == kind).filter_map(|c| c["value"].as_str())
+            components.filter(|c| c["kind"] == kind || (kind == "apartment" && c["kind"] == "extension"))
+                .filter_map(|c| c["value"].as_str())
                 .map(encode_value).collect::<Vec<_>>().join(",")
         }).collect();
         if parts.iter().all(String::is_empty) {

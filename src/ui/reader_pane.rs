@@ -778,11 +778,13 @@ impl Reader {
 
     /// The pane's other part at a point (banner buttons, cards, conversation rows).
     pub fn part_at(&self, x: f32, y: f32) -> Option<Part> {
-        if !self.geo.view.contains(x, y) && !self.geo.tools.iter().any(|(_, r)| r.contains(x, y)) { return None; }
+        if !self.geo.view.contains(x, y) { return None; }
         self.geo.parts.iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
     }
 
-    pub fn part_rect(&self, p: Part) -> Option<Rect> { self.geo.parts.iter().find(|(x, _)| *x == p).map(|(_, r)| *r) }
+    pub fn part_rect(&self, p: Part) -> Option<Rect> {
+        self.geo.parts.iter().filter(|(part, _)| *part == p).find_map(|(_, r)| clip_to_view(*r, self.geo.view))
+    }
 
     /// Where the HTML view goes this frame (on screen, clipped to the view); None when the body
     /// is not shown in it.
@@ -990,6 +992,8 @@ impl Clamped for mdshared_ui::viewport::Viewport {
 /// How the pane is drawn just now.
 pub struct Look {
     pub toolbar: ToolbarAt,
+    /// The top bar shared with the Assistant drawer, ending at the content's right edge.
+    pub assistant_bar: Option<Rect>,
     /// The pane is off and the message took the list's place: a Back button leads the toolbar.
     pub back: bool,
     pub focused: bool,
@@ -1013,6 +1017,14 @@ const LABEL_ORDER: [Tool; 10] = [Tool::Reply, Tool::Move, Tool::Archive, Tool::D
 const TOOL_BTN: f32 = 32.0;
 const TOOL_GAP: f32 = 2.0;
 const TOOL_PAD: f32 = 8.0;
+
+pub(super) fn assistant_drawer_rect(bar: Rect) -> Rect {
+    Rect::new(bar.right() - TOOL_PAD - TOOL_BTN, bar.cy() - TOOL_BTN / 2.0, TOOL_BTN, TOOL_BTN)
+}
+
+fn reserve_assistant_drawer(bar: Rect) -> Rect {
+    Rect::new(bar.x, bar.y, (bar.w - TOOL_BTN - TOOL_GAP).max(0.0), bar.h)
+}
 
 fn tool_cost(t: Tool) -> f32 {
     TOOL_BTN + TOOL_GAP + match t {
@@ -1336,6 +1348,21 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut R
     let t0 = Instant::now();
     let fresh = rd.fresh;
     draw_pane(p, cols, m, area, rd, look, sender_look);
+    let top_tools = look.toolbar == ToolbarAt::Top && !rd.is_empty();
+    if top_tools || look.assistant_bar.is_some() {
+        let bar = look.assistant_bar.unwrap_or(Rect::new(area.x, area.y, area.w, m.toolbar_h));
+        p.fill(bar, cols.pal.page);
+        if top_tools {
+            let tools_bar = if look.assistant_bar.is_some() {
+                reserve_assistant_drawer(bar)
+            } else { bar };
+            let Toolbar { buttons, labelled, hidden } = toolbar(p, m, tools_bar, look.back, look.labels);
+            rd.geo.tools = buttons;
+            rd.geo.hidden_tools = hidden;
+            draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
+        }
+        p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), cols.pal.line);
+    }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     rd.draw_ms = Some(ms);
     // a new body's first frame: shaping, its lines and the paint (the long-mail timing)
@@ -1365,15 +1392,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // the toolbar on top, or under the subject
     let top = look.toolbar == ToolbarAt::Top;
     let mut view = area;
-    if top {
-        let bar = Rect::new(area.x, area.y, area.w, m.toolbar_h);
-        // the same in a conversation as for one message (Settings > Show toolbar labels)
-        let Toolbar { buttons, labelled, hidden } = toolbar(p, m, bar, look.back, look.labels);
-        rd.geo.tools = buttons;
-        rd.geo.hidden_tools = hidden;
-        draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
-        p.fill(Rect::new(area.x, bar.bottom() - 1.0, area.w, 1.0), pal.line);
-        view = Rect::new(area.x, bar.bottom(), area.w, (area.h - m.toolbar_h).max(0.0));
+    if top || look.assistant_bar.is_some() {
+        view = Rect::new(area.x, area.y + m.toolbar_h, area.w, (area.h - m.toolbar_h).max(0.0));
     }
     rd.geo.view = view;
     rd.geo.parts.clear();
@@ -1549,7 +1569,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
         let Toolbar { buttons, labelled, hidden } = toolbar(p, m, bar, look.back, look.labels);
         draw_tools(p, cols, m, &buttons, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
-        rd.geo.tools = buttons.into_iter().map(|(t, r)| (t, to_screen(r))).collect();
+        rd.geo.tools = buttons.into_iter().filter_map(|(t, r)| clip_to_view(to_screen(r), view).map(|r| (t, r))).collect();
         rd.geo.hidden_tools = hidden;
     }
     let geo_c = CardGeo { w, pad, bx, bw, view, focused: look.focused, senders: sender_look };
@@ -1631,11 +1651,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 }
                 if web_live {
                     let sr = to_screen(body_r);
-                    let (x0, y0) = (sr.x.max(view.x), sr.y.max(view.y));
-                    let (x1, y1) = (sr.right().min(view.right()), sr.bottom().min(view.bottom()));
-                    rd.geo.web = (x1 - x0 > 1.0 && y1 - y0 > 1.0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0));
+                    rd.geo.web = clip_to_view(sr, view).filter(|r| r.w > 1.0 && r.h > 1.0);
                     // the page scrolls itself to the part of it the view shows
-                    if conv { rd.page_top = (y0 - sr.y).max(0.0); }
+                    if conv { rd.page_top = rd.geo.web.map_or(0.0, |slot| slot.y - sr.y); }
                 }
             }
             Shown::Ready => {
@@ -1757,7 +1775,15 @@ const PAGE_MAX: f32 = 60_000.0;
 struct CardGeo<'a> { w: f32, pad: f32, bx: f32, bw: f32, view: Rect, focused: bool, senders: &'a super::senders::Look }
 
 fn on_screen(r: Rect, view: Rect) -> bool {
-    r.right() > view.x && r.x < view.right() && r.bottom() > view.y && r.y < view.bottom()
+    clip_to_view(r, view).is_some()
+}
+
+fn clip_to_view(r: Rect, view: Rect) -> Option<Rect> {
+    let x = r.x.max(view.x);
+    let y = r.y.max(view.y);
+    let w = r.right().min(view.right()) - x;
+    let h = r.bottom().min(view.bottom()) - y;
+    (w > 0.0 && h > 0.0).then(|| Rect::new(x, y, w, h))
 }
 
 struct FromLine {
@@ -2001,9 +2027,9 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
                 // on screen: cut to the view and to the card, the page scrolled to the part that shows
                 let sr = to_screen(slot);
                 let cr = to_screen(r);
-                let (x0, y0) = (sr.x.max(g.view.x), sr.y.max(g.view.y).max(cr.y));
-                let (x1, y1) = (sr.right().min(g.view.right()), sr.bottom().min(g.view.bottom()).min(cr.bottom()));
-                if x1 - x0 > 1.0 && y1 - y0 > 1.0 { rd.card_slots.push(CardSlot { id: id.clone(), slot: Rect::new(x0, y0, x1 - x0, y1 - y0), top: (y0 - sr.y).max(0.0) }); }
+                if let Some(slot) = clip_to_view(sr, g.view).and_then(|s| clip_to_view(s, cr)).filter(|s| s.w > 1.0 && s.h > 1.0) {
+                    rd.card_slots.push(CardSlot { id: id.clone(), slot, top: slot.y - sr.y });
+                }
             }
         }
         Shown::Ready if b.text.text().is_empty() => { p.text(Face::Ui, m.text, tx, body_r.y + 10.0, "This message has no text.", pal.muted, g.bw); }
@@ -2165,7 +2191,44 @@ mod tests {
         assert!(toolbar_split(320.0, 90.0).1.len() > hidden.len());
     }
     use super::*;
+
+    #[test]
+    fn scrolled_reader_parts_and_web_children_are_clipped_to_the_viewport() {
+        let view = Rect::new(600.0, 85.0, 300.0, 600.0);
+        let clipped_at_top = Rect::new(615.0, 69.0, 55.0, 32.0);
+        let below = Rect::new(650.0, 690.0, 55.0, 32.0);
+        let mut reader = Reader::new();
+        reader.geo.view = view;
+        reader.geo.tools.push((Tool::More, Rect::new(615.0, 45.0, 55.0, 35.0)));
+        reader.geo.parts = vec![(Part::Att(0), clipped_at_top), (Part::CardAtt(1, 0), below)];
+
+        assert_eq!(reader.part_at(630.0, 75.0), None);
+        assert_eq!(reader.part_at(630.0, 92.0), Some(Part::Att(0)));
+        assert_eq!(reader.part_rect(Part::Att(0)), Some(Rect::new(615.0, 85.0, 55.0, 16.0)));
+        assert_eq!(reader.part_at(660.0, 698.0), None);
+        assert_eq!(reader.part_rect(Part::CardAtt(1, 0)), None);
+
+        // The same clipping sets the actual native child bounds for links and Copy code.
+        assert_eq!(clip_to_view(clipped_at_top, view).unwrap().y, view.y);
+        assert_eq!(clip_to_view(below, view), None);
+        assert_eq!(clip_to_view(Rect::new(580.0, 85.0, 40.0, 120.0), view),
+            Some(Rect::new(600.0, 85.0, 20.0, 120.0)));
+    }
     use serde_json::json;
+
+    #[test]
+    fn the_compact_toolbar_reserves_the_rightmost_slot_for_the_drawer() {
+        let bar = Rect::new(104.0, 40.0, 416.0, 46.0);
+        let tools = reserve_assistant_drawer(bar);
+        let drawer = assistant_drawer_rect(bar);
+        let more = Rect::new(tools.right() - TOOL_PAD - TOOL_BTN, drawer.y, TOOL_BTN, TOOL_BTN);
+        assert_eq!(drawer.right(), bar.right() - TOOL_PAD);
+        assert_eq!(more.right() + TOOL_GAP, drawer.x);
+        let (_, hidden_before) = toolbar_split(bar.w, 76.0);
+        let (_, hidden_after) = toolbar_split(tools.w, 76.0);
+        assert!(hidden_after.len() > hidden_before.len());
+        assert!(hidden_after.contains(&Tool::Spam));
+    }
 
     #[test]
     fn a_toolbar_scrolled_out_of_its_pane_is_not_keyboard_visible() {

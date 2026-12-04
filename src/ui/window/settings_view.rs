@@ -299,6 +299,7 @@ impl Shell {
     /// After an import or a reset: what the window read at start follows, and the page is read
     /// again (its rows and its list).
     fn settings_reapply(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.refresh_assistant_rail();
         // Start with Windows follows the new value (a live session only: never from a test run)
         if self.settings_page.as_ref().is_some_and(|p| p.store) {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
@@ -517,6 +518,7 @@ impl Shell {
             else { cx.cancel_timer(ASSISTANT_SAVED_TIMER); }
             page.ai_revealed = [false; 2];
             page.load();
+            self.refresh_assistant_rail();
             cx.request_redraw_all();
             return;
         }

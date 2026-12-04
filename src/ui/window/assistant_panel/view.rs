@@ -1,10 +1,10 @@
 //! Dock chrome, native input and hit geometry. Transcript layouts are cached per row.
 use super::*;
+use crate::ui::icons::SPARKLE;
 use mdshared_ui::{cursor::Cursor, menu, scroll, textarea::AreaColors, tooltip::Over};
 use parley_panel::{Affinity, Cursor as TextCursor, Selection};
 use std::time::Instant;
 
-const SPARKLE: &str = "M8 2l1.2 3.1 3.1 1.2-3.1 1.2L8 10.7 6.8 7.5 3.7 6.3l3.1-1.2z M12.7 10l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z";
 const RESET: &str = "M2.5 6a5.8 5.8 0 1 1 0 4M2.5 2.5V6H6";
 const SETTINGS: &str = "M6.8 2h2.4l.4 1.7 1.2.7 1.7-.5 1.2 2.1-1.2 1.2v1.5l1.2 1.2-1.2 2.1-1.7-.5-1.2.7-.4 1.8H6.8l-.4-1.8-1.2-.7-1.7.5-1.2-2.1 1.2-1.2V7.2L2.3 6l1.2-2.1 1.7.5 1.2-.7z M10 8a2 2 0 1 1-4 0 2 2 0 0 1 4 0z";
 const CHEVRON: &str = "M4 6l4 4 4-4";
@@ -1295,6 +1295,9 @@ impl Shell {
                 if !used && self.ai.view.body.contains(pointer.0, pointer.1) { self.ai.log.scroll_by(-dy); }
             }
             Event::Text(_) | Event::Preedit(_) if has_keyboard => {}
+            // The rail toggles on release and uses the panel's current keyboard focus.
+            Event::Press { x, y, button: Button::Left, .. }
+                if matches!(self.target(cx, x, y), Some(Target::Rail(RailItem::Assistant) | Target::AssistantDrawer)) => return false,
             Event::Press { .. } | Event::ChildFocus(Some(_)) => {
                 if has_keyboard {
                     self.ai_leave_keyboard(cx);

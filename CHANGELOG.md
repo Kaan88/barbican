@@ -7,7 +7,19 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Interrupted calendar splits open the original for review when the successor’s schedule differs. Split choices protect extra dates and exclusion rules. Settings keeps each login’s unsent edits, and task notes survive account switches. Editing a contact street preserves its PO box and extended address.
+
 - Calendar confirms a split’s successor before truncating the original and recovers interrupted splits. Event edits preserve other calendar links and unchanged splits keep recurring exclusions and extra dates. Turning Tasks off submits focused notes and keeps failed edits available. Contact saves guard concurrent changes, vCards round-trip all address fields, and settings import and sync preserve unrelated changes.
+
+- The Assistant drawer keeps its place in the full-width reader as other actions move into More. Both Assistant buttons stay selected when space is tight, and pending approvals wait until the window is wide enough.
+
+- Links in expanded conversation cards work when the main message is collapsed or scrolled away.
+
+- Keep scrolled reader actions inside their visible area. Assistant buttons check for saved keys without reading or migrating them, and keyless OpenAI-compatible endpoints can use LAN hostnames.
+
+- Toggle the Assistant drawer from the top-right of the reader, including when no message is selected. The button stays in place as the drawer opens, and crowded message actions move into More.
+
+- Open the Assistant from the sidebar when an AI provider is configured. The button opens Mail when needed and uses the same focus and close behavior as Ctrl+Shift+Y.
 
 - Open popups and the focused assistant get keyboard input before Mail shortcuts, so a shortcut typed in the assistant cannot change the message or dismiss a pending approval.
 

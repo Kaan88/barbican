@@ -305,21 +305,21 @@ fn apply_set_pos(mut v: Vec<NaiveDateTime>, pos: &[i64]) -> Vec<NaiveDateTime> {
 /// Occurrence starts (wall clock of the event's zone) of one rule from `start`, up to `to`
 /// (exclusive). The start itself is always the first occurrence (RFC 5545 §3.8.5.3; COUNT counts it).
 pub fn rule_starts(start: NaiveDateTime, r: &Rule, to: NaiveDateTime, max: usize) -> Vec<NaiveDateTime> {
-    rule_starts_in(start, r, start, to, max).0
+    rule_starts_in(start, r, start, to, max, true).0
 }
 
 pub(crate) fn has_rule_start(start: NaiveDateTime, rule: &Rule, at: NaiveDateTime) -> bool {
     at >= start && at.checked_add_signed(Duration::nanoseconds(1))
-        .is_some_and(|end| !rule_starts_in(start, rule, at, end, 1).0.is_empty())
+        .is_some_and(|end| !rule_starts_in(start, rule, at, end, 1, true).0.is_empty())
 }
 
-fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: NaiveDateTime, max: usize) -> (Vec<NaiveDateTime>, bool) {
+fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: NaiveDateTime, max: usize, seed: bool) -> (Vec<NaiveDateTime>, bool) {
     let mut out = Vec::new();
     if start >= to || from >= to || max == 0 { return (out, false); }
-    if start >= from { out.push(start); }
-    if r.count == Some(1) { return (out, false); }
+    if seed && start >= from { out.push(start); }
+    if seed && r.count == Some(1) { return (out, false); }
     let t = start.time();
-    let mut n = 1i64;
+    let mut n = i64::from(seed);
     let interval = r.interval.max(1);
     let past = |d| d >= to || r.until.is_some_and(|u| d > u);
     // COUNT needs the occurrences before the requested window. Other rules can seek to it.
@@ -391,7 +391,7 @@ fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: Naive
             _ => break,
         };
         for c in cands {
-            if c <= start { continue; }
+            if c < start || (seed && c == start) { continue; }
             if past(c) || r.count.is_some_and(|k| n >= k) { break 'outer; }
             n += 1;
             if c >= from {
@@ -448,15 +448,15 @@ pub(crate) fn occurrences_with_limit(e: &Value, from: NaiveDateTime, to: NaiveDa
             .map(|end| Occurrence { start, end, rid: None, patch: None }).into_iter().collect(), limited);
     }
     let lower = from.checked_sub_signed(dur).unwrap_or(NaiveDateTime::MIN);
-    let mut expand = |rule: &Value| {
+    let mut expand = |rule: &Value, seed| {
         limited |= SELECTORS.iter().any(|key| rule.get(*key).and_then(Value::as_array).is_some_and(|s| s.len() > MAX_SELECTOR_ENTRIES));
-        let (starts, bounded) = rule_starts_in(start, &Rule::parse(rule), lower, to, MAX_STARTS_IN_WINDOW);
+        let (starts, bounded) = rule_starts_in(start, &Rule::parse(rule), lower, to, MAX_STARTS_IN_WINDOW, seed);
         limited |= bounded;
         starts
     };
-    let mut starts: BTreeSet<_> = rules.iter().take(MAX_RULES).flat_map(&mut expand).collect();
+    let mut starts: BTreeSet<_> = rules.iter().take(MAX_RULES).flat_map(|rule| expand(rule, true)).collect();
     if rules.is_empty() { starts.insert(start); }
-    let excl: HashSet<_> = excluded.iter().take(MAX_RULES.saturating_sub(rules.len())).flat_map(expand).collect();
+    let excl: HashSet<_> = excluded.iter().take(MAX_RULES.saturating_sub(rules.len())).flat_map(|rule| expand(rule, false)).collect();
     starts.retain(|s| !excl.contains(s));
     // An override can add an occurrence or move one into the window from a distant date.
     starts.extend(overrides.keys().copied());
@@ -478,6 +478,10 @@ pub fn occurrences_before(series_start: NaiveDateTime, rule: &Rule, split: Naive
     let mut r = rule.clone();
     r.count = None;
     rule_starts(series_start, &r, split, 1_000_000).len() as i64
+}
+
+pub(crate) fn exclusions_before(start: NaiveDateTime, rule: &Rule, split: NaiveDateTime) -> i64 {
+    rule_starts_in(start, rule, start, split, 1_000_000, false).0.len() as i64
 }
 
 #[cfg(test)]

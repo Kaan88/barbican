@@ -288,7 +288,7 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
         }
         structured = true;
         if key == "street" || value.is_empty() {
-            // The single Street field represents this whole group of components.
+            // Replace the street's components while leaving the PO box and extended address in place.
             parts.retain(|part| !component_kind(part, kinds));
         }
         let kind = if key == "street" { "name" } else { key };
@@ -609,7 +609,7 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
         v.push(line("PHONE", &l, p["number"].as_str().unwrap_or(""), "tel", ""));
     }
     for (_, a) in entries(c, "addresses") {
-        let (st, loc, reg, pc, co) = crate::vcard::address_parts(&a);
+        let (st, loc, reg, pc, co) = crate::vcard::address_detail_parts(&a);
         let city = [pc.as_str(), loc.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let mut text = [st.as_str(), city.as_str(), reg.as_str(), co.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("\n");
         if text.is_empty() { text = a["full"].as_str().or(a["fullAddress"].as_str()).unwrap_or("").to_string(); }
@@ -1301,6 +1301,18 @@ mod tests {
         let edited = build_card(Some(&original), &form, &fields).unwrap();
         let (street, city, ..) = crate::vcard::address_parts(&edited["addresses"]["home"]);
         assert_eq!((street.as_str(), city.as_str()), ("12 Example St, Apt 4", "Paris"));
+    }
+
+    #[test]
+    fn editing_a_vcard_street_keeps_the_po_box_and_extended_components() {
+        let original = crate::vcard::parse("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nADR:Box 3;Apt 7;Old Street;Paris;;;France\r\nEND:VCARD\r\n").remove(0);
+        let (form, mut fields) = editor_of(Some(&original));
+        let address = fields.iter_mut().find(|field| field.section == "address").unwrap();
+        assert_eq!(address.a, "Old Street");
+        address.a = "New Street".into();
+        let edited = Value::Object(build_card(Some(&original), &form, &fields).unwrap());
+        let exported = crate::vcard::generate(&[edited]);
+        assert!(exported.contains("ADR:Box 3;Apt 7;New Street;Paris;;;France"), "{exported}");
     }
 
     #[test]

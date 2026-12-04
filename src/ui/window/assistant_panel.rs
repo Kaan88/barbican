@@ -608,6 +608,10 @@ impl Shell {
     fn ai_open(&mut self, cx: &mut Cx<'_, Msg>) {
         if !matches!(self.session, Session::Live { .. } | Session::Demo { .. })
             || self.switching || self.signing_out || self.modal_open() || self.cal_modal() { return; }
+        if self.ai_open_intent() {
+            self.ai_reveal(cx);
+            return;
+        }
         let settings = if self.demo {
             config::Settings {
                 openai_base_url: "http://127.0.0.1:1/v1".into(), openai_model: "Demo".into(),
@@ -622,8 +626,12 @@ impl Shell {
         self.ai.open = true;
         self.ai.view.invalidate_geometry();
         self.ai_sync_width(cx);
+        self.ai_reveal(cx);
+    }
+
+    fn ai_reveal(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.frame(cx).assistant.w <= 0.0 {
-            self.status = "The AI assistant will open when the window is wide enough.".into();
+            self.status = "Widen the window to show the assistant.".into();
             return cx.request_redraw_all();
         }
         if self.ai.run.is_some() { self.ai_wake(cx); }
@@ -632,6 +640,28 @@ impl Shell {
 
     pub(super) fn ai_enabled(&self) -> bool {
         self.demo || !crate::ai::Config::load_local().hidden
+    }
+
+    pub(super) fn read_assistant_configured(demo: bool) -> bool {
+        !demo && !crate::automation::enabled() && config::assistant_configured()
+    }
+
+    pub(super) fn refresh_assistant_rail(&mut self) {
+        self.assistant_configured = Self::read_assistant_configured(self.demo);
+    }
+
+    pub(super) fn assistant_rail_on(&self) -> bool {
+        !self.signed_out() && if self.demo { self.ai_enabled() } else { self.assistant_configured }
+    }
+
+    pub(super) fn reader_drawer_on(&self) -> bool {
+        self.assistant_rail_on() && self.reader_shown() && self.forced != states::Forced::Error
+    }
+
+    pub(super) fn reader_drawer_bar(&self, f: &Frame) -> Option<Rect> {
+        self.reader_drawer_on().then(|| Rect::new(
+            f.reader.x, f.reader.y, f.content.right() - f.reader.x, self.m.toolbar_h,
+        ))
     }
 
     pub(super) fn ai_passage(&mut self, cx: &mut Cx<'_, Msg>, source: String, message: Option<Value>,
@@ -659,8 +689,12 @@ impl Shell {
         self.view == RailItem::Mail && self.composer.is_none() && !self.signed_out()
     }
 
+    pub(super) fn ai_open_intent(&self) -> bool {
+        self.ai.open && self.ai_available_view()
+    }
+
     pub(super) fn ai_fits_layout(&self, room: f32) -> bool {
-        self.ai.open && self.ai_available_view() && !self.ai.width_hidden && room >= layout::ASSISTANT_MIN
+        self.ai_open_intent() && !self.ai.width_hidden && room >= layout::ASSISTANT_MIN
     }
 
     pub(super) fn ai_panel_visible(&self, frame: &Frame) -> bool {
@@ -707,6 +741,7 @@ impl Shell {
             }
             "state" => return json!({
                 "open": self.ai_panel_visible(&self.frame(cx)), "requested": self.ai.open, "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
+                "drawer": self.reader_drawer_on(), "controls_active": self.ai_open_intent(),
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
                 "close_confirmation": self.ai.log.pending.is_some() && self.ai.view.close_confirmation == self.ai.log.pending,
                 "dock_focused": self.ai_has_keyboard() && self.ai.view.focus == Some(Hit::Transcript),
