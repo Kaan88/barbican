@@ -1275,7 +1275,7 @@ impl Settings {
                 out.push(row("section", "", "Sub-addressing", "Use a tag to make variations of an address. Your mail server determines which delimiter it accepts."));
                 out.push(text("text", "subAddressDelimiter", "Sub-address delimiter", "One punctuation character, usually +, as in name+shopping@example.com.", &self.str("subAddressDelimiter", "+")));
             }
-            "ai" => out.extend(crate::ui::assistant_settings::rows(&crate::ui::assistant_settings::for_file(), &[false; 2])),
+            "ai" => out.extend(crate::ui::assistant_settings::rows(&crate::ui::assistant_settings::for_file())),
             // About & backup: sync, the backup file, fixing problems, updates, the admin key, the version
             "backup" => {
                 out.push(row("section", "", "Settings sync", ""));

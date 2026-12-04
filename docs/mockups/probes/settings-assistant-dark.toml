@@ -1,7 +1,19 @@
 mock = "settings-assistant"
 theme = "dark"
 demo = "mockups"
-steps = ["settings tab ai", "sleep 0.7", "settings rows ?? ai.test.openai"]
+steps = [
+    "settings tab ai", "sleep 0.7", "click 140 61", "type model",
+    'settings state ?? "search_has_text":true', "key Escape", "key-repeat Escape",
+    'settings state ?? "search_has_text":false', 'settings state ?? "find":true',
+    "key Escape", 'settings state ?? "find":false',
+    "settings tab ai", "settings lines ai.instructions", "settings lines-set Synthetic draft",
+    "key-repeat Escape", 'settings state ?? "lines":true', "key Escape", 'settings state ?? "lines":false',
+    "sleep 0.3", "settings rows ?? password ai.openaiKey",
+    "settings press ai.openaiKey", "key Ctrl+Shift+U", "settings ai-key-shown ai.openaiKey ?? true",
+    "key Ctrl+Shift+U", "settings ai-key-shown ai.openaiKey ?? false",
+    "type synthetic-demo-key",
+    "settings press ai.test.openai ?? Assistant setup is unavailable in this session.",
+]
 
 [[probe]]
 id = "M15.page"

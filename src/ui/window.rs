@@ -5066,6 +5066,7 @@ impl App for Shell {
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        let _selection = super::selection::frame(cx.high_contrast());
         if self.account_transition_active() {
             self.draw_account_transition(cx, p, damage);
             return;

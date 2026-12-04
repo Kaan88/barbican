@@ -904,7 +904,7 @@ impl Page {
             let ok_w = button::width(p, "OK", button::Kind::Primary);
             let cancel_w = button::width(p, "Cancel", button::Kind::Secondary);
             let fr = Rect::new(row.x + 96.0, row.cy() - 15.0, (row.w - 96.0 - ok_w - cancel_w - 24.0).clamp(60.0, 420.0), 30.0);
-            field::draw(p, pal, fr, &mut e.field, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused, fr));
+            crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut e.field, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused, fr));
             self.hits.push((Hit::Field, fr));
             let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, 30.0);
             button::draw(p, pal, okr, "OK", button::Kind::Primary, button::Look { hovered: self.hover == Some(Hit::EditOk), ..Default::default() });
@@ -1054,7 +1054,7 @@ impl Page {
             let ok_w = button::width(p, "OK", button::Kind::Primary);
             let cancel_w = button::width(p, "Cancel", button::Kind::Secondary);
             let fr = Rect::new(row.x + 96.0, row.cy() - 15.0, (row.w - 96.0 - ok_w - cancel_w - 24.0).clamp(60.0, 420.0), 30.0);
-            field::draw(p, pal, fr, &mut e.field, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused, fr));
+            crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut e.field, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused, fr));
             self.hits.push((Hit::Field, fr));
             let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, 30.0);
             button::draw(p, pal, okr, "OK", button::Kind::Primary, button::Look { hovered: self.hover == Some(Hit::EditOk), ..Default::default() });

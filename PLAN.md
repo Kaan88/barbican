@@ -3099,3 +3099,46 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
   layouts. The common gate yields 3/22 on main light and 5/22 on matrix light. Matrix light
   and dark together reproduce 9/44 wrong-origin, 11/44 translated and 6/44 blank opens.
   The pin7 follow-up did not start a new visible capture.
+
+## v35-pin8 — toolkit 266a94c
+
+- All three Cargo pins use 266a94c8fff01f20e28bfc759bc1a66424d6442e from toolkit main.
+- #265 pairs dismissal with the button that caused it. Both writing help and the Assistant gear
+  use Popover::on_event, which routes the button and forwards a release while the popover is
+  closed. The Settings shell forwards event repeat to Form::key_with_repeat and lets the form
+  dismiss its own combo, choice and colour popups. Combo and suggestion replacement undo takes
+  its selection from the toolkit.
+- #247 uses Windows Highlight and HighlightText for plain reader messages and cards, the rich
+  composer through the block background and selected text passes, plain text areas, and the
+  text fields mdmail draws. App-framed fields retain the toolkit frame and repaint only the
+  selected text band in high contrast. Toolkit-owned Form fields, number and combo controls,
+  token fields, menu filters, palette query fields, property-grid values, and date/time/colour
+  picker fields still use the toolkit's old blend. The pixel test uses both toolkit contrast palettes.
+- #246 marks model rows as checkboxes with model codes, resets marks on ordinary switches and
+  applies redacted status in the form after row loads. #243 puts Show/Hide and Test connection
+  on the API-key row, retaining password semantics even while visible. The test button checks
+  the unsaved draft through the provider, with redacted progress and results on the row.
+  The pinned Save bar keeps its separate feedback.
+- #257 adds RichView host routing and timers. Assistant transcript selection is deferred to
+  slice F. The reader still keeps child order during splitter drags and uses plain Reveal.
+- #263 adds row-identity checks for asynchronous submenu results. Cross-account copy now
+  checks the requested row id and path as well as menu generation. Narrow property grids
+  keep lead icons within the label column. Contacts uses the toolkit's grid. TextMetrics
+  and RowMetrics constructors are additive. The Cargo profile and Unix confinement fixes
+  are outside mdmail's updater and process paths.
+- 2,358 Cargo tests, a warning-free release build, the parity check and 38 probes on 16 private
+  desktop screens passed. Native Windows contrast was outside the harness. Both toolkit contrast
+  palettes passed the offline reader selection test.
+
+### Pin8 review follow-up
+
+- M1 consumes the form control action before applying text and commits a focus change at release
+  or cancel. That preserves the original click when the text edit rebuilds the form.
+- M2 and L7 protect multi-line drafts and Settings search from held Escape. The TextArea test
+  routes the repeated key through the toolkit before checking the app guard.
+- L3 gives completed provider feedback six seconds. The API-key re-entry warning stays visible
+  during feedback, and the original help returns after expiration.
+- L4 repaints selected reader text only for lines inside the active painter clip. L5 shares the
+  Windows selection pair for one draw and skips the native color query in normal contrast.
+- Fetched and merged origin/main at 86ad5e13, which was already included. The full 2,364-test
+  suite, warning-free release, parity check, and 26 probes across 12 private-desktop screens passed.

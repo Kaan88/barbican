@@ -1712,7 +1712,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                         rd.geo.lines_for = Some(key);
                     }
                     if !rd.source_mode { body_highlights(p, &pal, body_r, &rd.geo.lines, rd.body.text()); }
-                    seltext::draw(p, &pal, body_r, face, m.text_body, &rd.body, look.focused);
+                    super::selection::draw_reader_text(p, &pal, body_r, face, m.text_body, &rd.body, look.focused, look.high_contrast);
                     // the quoted reply, as the mock has it: a bar and small muted text (drawn over the plain lines)
                     let shown_quote = if rd.source_mode { None } else if rd.quote_at.is_some() { if rd.quote_open { rd.quote_at } else { None } } else { quote_start(rd.body.text()) };
                     if let Some(q) = shown_quote { draw_quote_lines(p, &pal, m, body_r, rd.body.text(), &rd.geo.lines, q, if conv { card_fill(&pal) } else { pal.page }); }
@@ -2079,7 +2079,8 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
         }
         Shown::Ready if b.text.text().is_empty() => { p.text(Face::Ui, m.text, tx, body_r.y + 10.0, "This message has no text.", pal.muted, g.bw); }
         Shown::Ready => {
-            seltext::draw(p, &pal, body_r, Face::Ui, m.text_body, &b.text, g.focused && rd.sel_card.as_deref() == Some(id.as_str()));
+            super::selection::draw_reader_text(p, &pal, body_r, Face::Ui, m.text_body, &b.text,
+                g.focused && rd.sel_card.as_deref() == Some(id.as_str()), g.senders.high_contrast);
             let key = (g.bw.to_bits(), b.text.text().len());
             if b.lines_for != Some(key) {
                 b.lines = seltext::lines(p, &pal, g.bw, Face::Ui, m.text_body, &b.text);

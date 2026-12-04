@@ -433,7 +433,7 @@ impl Popup {
             self.output_rect = Rect::new(x, y + 107.0, w, 144.0);
             p.frame(self.output_rect, 5.0, pal.field, pal.line);
             let a = area(self.output_rect, p.scale);
-            self.output.draw(p, a, &colors, self.focus == Control::Result, false);
+            self.output.draw_highlighted(p, a, &colors, super::selection::highlight(pal, false), self.focus == Control::Result, false);
             self.output.draw_bars(p, pal, a, true);
             self.parts.push((Control::Result, self.output_rect, true));
             if !self.error.is_empty() {
@@ -452,7 +452,7 @@ impl Popup {
         p.frame(self.ask_rect, 5.0, pal.field, if self.focus == Control::Ask { pal.accent } else { pal.line });
         let a = area(self.ask_rect, p.scale);
         let focused = self.focus == Control::Ask;
-        self.ask.draw(p, a, &colors, focused, super::caret::on(focused, self.ask_rect));
+        self.ask.draw_highlighted(p, a, &colors, super::selection::highlight(pal, false), focused, super::caret::on(focused, self.ask_rect));
         self.parts.push((Control::Ask, self.ask_rect, true));
         self.button(p, pal, r(0.0, 167.0, 100.0), Control::Write, "Write draft", Primary, true);
         heading(p, "Rewrite", 216.0);
@@ -466,7 +466,7 @@ impl Popup {
         self.button(p, pal, r(w - 100.0, 262.0, 100.0), Control::ChangeTone, "Change tone", Secondary, true);
         self.custom.rect = r(0.0, 296.0, w - 84.0);
         let focused = self.focus == Control::Custom;
-        field::draw(p, pal, self.custom.rect, &mut self.custom.field, field::Look { focused, ..Default::default() }, super::caret::on(focused, self.custom.rect));
+        crate::ui::fieldstyle::draw_framed(p, pal, self.custom.rect, &mut self.custom.field, field::Look { focused, ..Default::default() }, super::caret::on(focused, self.custom.rect));
         self.parts.push((Control::Custom, self.custom.rect, true));
         self.button(p, pal, r(w - 77.0, 296.0, 77.0), Control::CustomRewrite, "Rewrite", Secondary, true);
         self.language_rect = r(0.0, 330.0, w - 86.0);

@@ -62,6 +62,7 @@ pub mod reader_pane;
 pub mod thread_view;
 pub mod shot;
 pub mod settings_page;
+mod selection;
 pub mod signin;
 pub mod skeleton;
 pub mod states;

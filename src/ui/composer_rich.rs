@@ -497,6 +497,7 @@ impl RichBody {
         p: &mut Painter,
         area: Area,
         palette: &Palette,
+        hc: bool,
         focused: bool,
         on: bool,
         hot: bool,
@@ -515,7 +516,8 @@ impl RichBody {
         let line = translate(active.caret_line_box(caret), view.x, y);
         let candidate = ime::candidate_area(active.ime_area().map_or(rect, |r| translate(r, view.x, y)), view);
         let mut rows = Vec::new();
-        let colors = BlockColors::from_palette(palette);
+        let (selection_pal, hc) = super::selection::palette(palette, hc);
+        let colors = BlockColors::from_palette(palette).high_contrast(&selection_pal, hc);
         for i in self.row_at(self.scroll)..self.heights.len() {
             let y = view.y + self.tops[i] - self.scroll;
             if y >= view.bottom() {

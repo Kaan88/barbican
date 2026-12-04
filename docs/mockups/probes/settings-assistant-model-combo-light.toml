@@ -1,7 +1,7 @@
 mock = "settings-assistant"
 theme = "light"
 demo = "mockups"
-steps = ["settings tab ai", "sleep 0.6", "settings scroll 730", "sleep 0.6", "click 921 266", "key-repeat F4", 'settings state ?? "popup":false', "key F4", 'settings state ?? "popup":true', "key Escape", 'settings state ?? "popup":false', "key Alt+Down", 'settings state ?? "popup":true', "key Ctrl+S", 'settings state ?? "popup":false', "settings state ?? Assistant setup is unavailable in this session.", "click 921 266", "key Alt+Down", 'settings state ?? "popup":true']
+steps = ["settings tab ai", "sleep 0.6", "settings scroll 652", "sleep 0.6", "settings press ai.claudeModel", "key-repeat F4", 'settings state ?? "popup":false', "key F4", 'settings state ?? "popup":true', "key Escape", "key-repeat Escape", 'settings state ?? "popup":false', "key Alt+Down", 'settings state ?? "popup":true', "key Ctrl+S", 'settings state ?? "popup":false', "settings state ?? Assistant setup is unavailable in this session.", "settings press ai.claudeModel", "key Alt+Down", 'settings state ?? "popup":true']
 
 [[probe]]
 id = "M3a.model-list-fill"
