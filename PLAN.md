@@ -2906,6 +2906,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Merged nested tags and retained the reader-only #239 opt-out during Assistant drag-resize. Windows passed 2,303 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All 142 probes passed across 28 private-desktop captures in ../review/img/v35-rich1/merge-ac4c750/.
 
+### Merge at cee42bc
+
+- Merged the reader card skeleton, link targets in text fallback and writing-help focus fixes. Closing or parking a draft tears down the writing-help scope before the rich body cancels IME composition. The reader keeps the #239 opt-out during Assistant drag-resize.
+- Windows passed 2,310 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All 134 probes passed across 18 light and dark captures on unswitched private desktops in ../review/img/v35-rich1/merge-cee42bc/. The toolkit frame note uses the saved default Reveal open and close trials.
+
 ## v35-explorer — G-102
 
 - Explorer drops use client coordinates to reach the composer, a parked draft chip, or the Files folder under a row or tile. A drop elsewhere in Mail opens a draft when the composer is closed. With no client point, an open composer takes priority. Otherwise the current view supplies the default.
@@ -2920,3 +2925,16 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Windows checks name-surrogate reparse tags on an attribute handle, then opens ordinary data streams for cloud and deduplication filters. WebView2 drops use the child event point and its origin in the app window, with separate hover state for each native surface.
 - A refused drop shows a note above the blocking UI. Calendar guards menus, drags, the task overlay and its editor. A positionless drop uses an open composer in any view or the current view's own default.
 - Windows passed 2,281 unit tests and both integration tests, with 44 ignored. The release built without warnings. All 24 probes passed across 14 private-desktop captures, including parked-upload quit refusal through window Close. See `../review/img/v35-explorer/review-follow-up/`. The native WebView2 drop and cloud-provider hydration still need hand verification.
+
+## v35-readerfix
+
+- Window focus loss keeps AI writing help open and lets its stream finish. Save-and-close, Close, Discard and Park clear the writing card, its focus scope and its timer immediately. The Assistant gear consumes Alt+Left while its settings are open.
+- Expanded HTML cards reserve their reader page before drawing. A reserved card shows the page skeleton until its WebView reveals the body. Other cards use HTML-derived text until space opens. Distinct link targets appear once as “label (url)”.
+- Card links, body menus and keys belong to the show that produced them. Screenshot replies must match the request, owner and show before their pixels can be used.
+- Toolkit audit for `cc79afc..562bbfb`. `Focus::tab` and `Sections` have identical implementations. Legacy `pop_scope` keeps its previous restoration rule. Returning scopes choose a declared Tab stop and fall back to that stop's former neighbour if it disappears on the next frame. Popover focus loss closes by default, and a consumed dismiss press resets the next click count. The writing card now keeps its state on focus loss and tears down its returning scope explicitly when suspended.
+- The range also adds Explorer's opt-in client-point drop batches and applies synthetic italic shear without changing advances. This app keeps the host's default Reveal order. The shared mixed-checkbox mark keeps its geometry and toggle rule. The present result change documents softbuffer's BitBlt limitation. Existing selector, rail, badge, table and information-bar calls keep their prior default appearance. The new rich text geometry and other controls are opt-in, and `mdshared-app` has no runtime source changes in this range.
+- Light and dark private-desktop captures are in `../review/img/v35-readerfix/`.
+
+### Merge at ac4c750
+
+- Keep the reader card and writing-help fixes alongside the nested tags tree, tag management and the tag picker’s New tag action. Review captures are in `../review/img/v35-readerfix/merge-ac4c750/`.

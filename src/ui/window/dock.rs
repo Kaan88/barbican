@@ -157,10 +157,9 @@ impl Shell {
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
         out.operation_scope = Some(k.recovery.clone());
         let doc = crate::rte::doc();
+        self.suspend_writing(cx);
         let Some(mut comp) = self.composer.take() else { return true };
         comp.cancel_body_ime(cx);
-        comp.suspend_writing();
-        cx.cancel_timer(crate::ui::composer_writing::TIMER);
         self.dock.seq += 1;
         let id = self.dock.seq;
         let unsaved = save == Save::Unsaved;
