@@ -42,9 +42,9 @@ visible. Compare the part of each old slot outside the new slots with the final 
 `park-restyle-return` verifies the first menu is closed and the page is still parked, then switches
 theme and lets the page return by itself. Both alternate from the starting theme.
 
-`MDMAIL_FLICKER_NO_PRIME=1` (automation runs only) turns off `MailWeb::prime` and `prime_show`.
-Since v33-pin4 the remaining call sites are in Files. Use the same switch for reader and card
-A/B on earlier executables.
+`MDMAIL_FLICKER_NO_PRIME=1` (automation runs only) disables the GDI primer for Files and the
+exposed reader or card strip during Assistant opening and resize. Use the same switch for
+reader and card A/B on earlier executables.
 
 What the in-app recording cannot see: the frosted chrome under Mica is keyed only while the window
 has the focus, and a background test window never does. The Settings hover fix is shown by

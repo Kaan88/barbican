@@ -9,7 +9,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.
 
-- Keep the message visible while opening or widening Assistant and keep spelling underlines aligned when scrolling a short composer.
+- Refresh exposed message pixels when opening or resizing the Assistant dock, and keep spelling underlines aligned when scrolling a short composer.
 
 - Contact edits stop when a structured field changed elsewhere, keeping the editor open, and a newer Contacts refresh takes precedence over an older post-save read.
 

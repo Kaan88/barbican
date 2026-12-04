@@ -1021,13 +1021,6 @@ impl Shell {
         true
     }
 
-    fn ai_park_if_widening(&mut self, cx: &mut Cx<'_, Msg>, frame: &Frame, preferred: f32) {
-        let (_, _, panel) = self.assistant_frame(frame.content, preferred);
-        if panel.w > frame.assistant.w {
-            self.park_web_for_assistant_layout(cx, reading::AssistantBeforeLayout::Width(frame.assistant.w));
-        }
-    }
-
     pub(in crate::ui::window) fn ai_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if let Event::Key(k) = event {
             if matches!(k.name, Some(KeyName::Char('y' | 'Y'))) && k.mods.ctrl && k.mods.shift && !k.mods.alt {
@@ -1104,27 +1097,22 @@ impl Shell {
         match *event {
             Event::Press { x, y, button: Button::Left, clicks, .. } if f.assistant_grip.contains(x, y) => {
                 if clicks == 2 {
-                    self.ai_park_if_widening(cx, &f, layout::ASSISTANT_DEFAULT);
                     self.saved.assistant_width = Some(layout::ASSISTANT_DEFAULT);
                     self.save_layout(cx);
                 } else { self.ai.view.grip = Some(Grip { offset: x - f.assistant.x, width: None }); }
                 cx.request_redraw_all();
             }
             Event::PointerMove { x, .. } if resizing => {
-                let grip = self.ai.view.grip.as_ref().unwrap();
+                let grip = self.ai.view.grip.as_mut().unwrap();
                 let wanted = layout::assistant_width(f.assistant.right() - x + grip.offset);
                 if grip.width != Some(wanted) {
-                    self.ai_park_if_widening(cx, &f, wanted);
-                    self.ai.view.grip.as_mut().unwrap().width = Some(wanted);
+                    grip.width = Some(wanted);
                     cx.request_redraw_all();
                 }
                 cx.set_cursor(Cursor::ResizeEw);
             }
             Event::Release { button: Button::Left, .. } | Event::PressLost { button: Button::Left } if resizing => {
                 let released = matches!(event, Event::Release { .. });
-                if !released {
-                    self.ai_park_if_widening(cx, &f, self.saved.assistant_width.unwrap_or(layout::ASSISTANT_DEFAULT));
-                }
                 if let Some(width) = self.ai.view.finish_drag(released) {
                     self.saved.assistant_width = Some(width);
                     self.save_layout(cx);

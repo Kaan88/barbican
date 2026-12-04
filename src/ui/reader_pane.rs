@@ -544,8 +544,6 @@ pub struct Reader {
     pub card_page_w: f32,
     /// The cards' pages show their stills (a popup over them, a screenshot).
     pub card_stills: bool,
-    /// Crop a parked still to the new slot while opening or widening the assistant.
-    pub crop_stills: bool,
     /// The card whose text is being selected (None: the open message's).
     pub sel_card: Option<String>,
     /// A card that came in (a reply sent, a message arrived): it is brought into view.
@@ -612,7 +610,6 @@ impl Reader {
             card_slots: Vec::new(),
             card_page_w: 0.0,
             card_stills: false,
-            crop_stills: false,
             sel_card: None,
             reveal_new: None,
             scroll_goal: None,
@@ -1711,29 +1708,16 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     s.restore(p);
     // the page's still while the view is parked (a popup over it, a screenshot)
     if let (true, Some(slot), Some((iw, ih, px))) = (web && rd.show_still, rd.geo.web, rd.still.as_ref()) {
-        draw_still(p, slot, *iw, *ih, px, rd.crop_stills);
+        p.image(px, *iw, *ih, slot, 0.0, 1.0);
     }
     // and the other cards' pages
     if rd.card_stills {
         for cs in &rd.card_slots {
-            if let Some((iw, ih, px)) = rd.cards.get(&cs.id).and_then(|b| b.still.as_ref()) {
-                draw_still(p, cs.slot, *iw, *ih, px, rd.crop_stills);
-            }
+            if let Some((iw, ih, px)) = rd.cards.get(&cs.id).and_then(|b| b.still.as_ref()) { p.image(px, *iw, *ih, cs.slot, 0.0, 1.0); }
         }
     }
     p.restore(clip);
     mdshared_ui::scrollarea::draw_bars(p, &pal, view, &rd.scroll, look.pointer_in);
-}
-
-fn draw_still(p: &mut Painter, slot: Rect, w: u32, h: u32, px: &[u8], crop: bool) {
-    if crop {
-        let clip = p.clip(slot);
-        let actual = Rect::new(slot.x, slot.y, w as f32 / p.scale, h as f32 / p.scale);
-        p.image(px, w, h, actual, 0.0, 1.0);
-        p.restore(clip);
-    } else {
-        p.image(px, w, h, slot, 0.0, 1.0);
-    }
 }
 
 /// What shows under a card brought into view: the gap and the reply bar.

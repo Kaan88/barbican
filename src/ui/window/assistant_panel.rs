@@ -592,7 +592,6 @@ impl Shell {
         if self.view != RailItem::Mail || self.composer.is_some() { return; }
         self.menu = None;
         self.ai.configure(settings);
-        if !self.ai_visible() { self.park_web_for_assistant_layout(cx, reading::AssistantBeforeLayout::Closed); }
         self.ai.open = true;
         self.ai.view.invalidate_geometry();
         if self.ai.run.is_some() { self.ai_wake(cx); }
@@ -626,10 +625,6 @@ impl Shell {
 
     pub(super) fn ai_visible(&self) -> bool {
         self.ai.open && self.view == RailItem::Mail && self.composer.is_none() && !self.signed_out()
-    }
-
-    pub(super) fn ai_resizing(&self) -> bool {
-        self.ai.view.drag_width().is_some()
     }
 
     pub(super) fn ai_command(&mut self, cx: &mut Cx<'_, Msg>, rest: &str) -> String {

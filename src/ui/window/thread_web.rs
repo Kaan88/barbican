@@ -1060,7 +1060,7 @@ impl Shell {
     /// After the frame: each card page in its slot (scrolled to the part that shows), parked under
     /// a popup or when its card is off screen, hidden when it shows nothing; and the open
     /// message's page told whether it is in a conversation and how far it is scrolled.
-    pub(super) fn place_card_webs(&mut self, cx: &mut Cx<'_, Msg>, on: bool) {
+    pub(super) fn place_card_webs(&mut self, cx: &mut Cx<'_, Msg>, on: bool, resize_prime: Option<&mdshared_text::Bitmap>) {
         let conv = self.reader.conv.is_some();
         if !conv { self.rx.cards.marks.clear(); self.rx.cards.queue.clear(); self.rx.cards.unseen.clear(); self.rx.cards.to_mark.clear(); }
         else { self.conv_seen_now(cx); self.conv_marks_in_view(cx); }
@@ -1082,6 +1082,9 @@ impl Shell {
                     if (s.top - w.at).abs() >= 0.5 { w.web.at(s.top); w.at = s.top; }
                     let p = webview::placement(s.slot, true, covered);
                     w.web.place(cx, s.slot, p);
+                    if let (Some(bmp), Some(Place::Shown), Place::Shown) = (resize_prime, w.place, p) {
+                        w.web.prime_exposed_after_move(s.slot, cx.scale(), bmp);
+                    }
                     p
                 }
                 // alive off screen while the conversation shows (it keeps its height); hidden
@@ -1105,19 +1108,14 @@ impl Shell {
         for w in self.rx.cards.webs.iter_mut() { if w.owner.is_some() { w.release(&bg); } }
     }
 
-    /// Capture the shown card pages before the host parks them. Returns whether every such
-    /// page supplied a still.
-    pub(super) fn capture_card_stills(&mut self, cx: &Cx<'_, Msg>) -> bool {
-        let mut complete = true;
+    /// Capture the shown card pages before the host parks them.
+    pub(super) fn capture_card_stills(&mut self, cx: &Cx<'_, Msg>) {
         for w in &self.rx.cards.webs {
             if w.place != Some(Place::Shown) { continue; }
             if let (Some(img), Some(b)) = (w.web.capture(cx), w.owner.as_ref().and_then(|o| self.reader.cards.get_mut(o))) {
                 b.still = Some(img);
-            } else {
-                complete = false;
             }
         }
-        complete
     }
 
     /// The shows of the open message's page and of the card pages, as one number: it changes
