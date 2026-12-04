@@ -346,6 +346,8 @@ pub struct Outcome {
     pub is_error: bool,
     /// Search step metadata for the host, never put into the provider's tool history.
     pub found: Vec<mail::FoundMessage>,
+    /// Mail context and its observed keyword policy, kept out of provider history.
+    pub link_source: Option<(mail::MessageId, Option<bool>)>,
     /// Verified compose context for the host, never serialized into provider history.
     pub draft_target: Option<mail::DraftTarget>,
     /// A verified destination to show as a link, never serialized into provider history.
@@ -356,7 +358,7 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn ok(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: false, found: Vec::new(), draft_target: None, navigation: None, mail_change: None }
+        Outcome { content: text.into(), is_error: false, found: Vec::new(), link_source: None, draft_target: None, navigation: None, mail_change: None }
     }
 
     fn deferred(target: NavigationTarget, label: &str) -> Outcome {
@@ -366,7 +368,7 @@ impl Outcome {
     }
 
     pub fn error(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: true, found: Vec::new(), draft_target: None, navigation: None, mail_change: None }
+        Outcome { is_error: true, ..Self::ok(text) }
     }
 }
 

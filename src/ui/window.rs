@@ -5223,6 +5223,7 @@ impl App for Shell {
             };
             self.finish_ai_frame(cx, p, &f, damage, covered);
         }
+        self.ai_sync_accessibility(cx, &f);
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }

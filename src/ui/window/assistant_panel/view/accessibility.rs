@@ -1,5 +1,29 @@
 //! AccessKit nodes and action routing for the assistant panel.
 use super::*;
+use mdshared_ui::a11y::accesskit::{Node, NodeId};
+
+pub(super) struct Stamp {
+    revision: u64,
+    announcement: u64,
+    focus: Option<Hit>,
+    disabled: bool,
+    location: (Rect, Rect, f32, f64),
+    controls: Vec<(Hit, Rect)>,
+    prompt: String,
+}
+
+pub(super) struct Nodes {
+    entries: Vec<(NodeId, Node)>,
+    region: NodeId,
+    focus: Option<NodeId>,
+}
+
+impl Nodes {
+    fn add_to(&self, tree: &mut mdshared_ui::a11y::Tree) -> (NodeId, Option<NodeId>) {
+        for (id, node) in &self.entries { tree.add(*id, node.clone()); }
+        (self.region, self.focus)
+    }
+}
 
 fn approval_node(label: &str, author: &str, rect: Rect) -> mdshared_ui::a11y::accesskit::Node {
     use mdshared_ui::a11y::{self, accesskit::Action};
@@ -9,16 +33,43 @@ fn approval_node(label: &str, author: &str, rect: Rect) -> mdshared_ui::a11y::ac
 }
 
 impl Panel {
+    pub(super) fn accessibility_dirty(&mut self, panel: Option<Rect>, scale: f32, focused: bool, disabled: bool) -> bool {
+        let view = &mut self.view;
+        let Some(panel) = panel else {
+            view.a11y_nodes = None;
+            return view.a11y_stamp.take().is_some();
+        };
+        let revision = self.log.accessibility_revision;
+        let announcement = self.announcement_id;
+        let focus = view.focus.filter(|_| focused);
+        let location = (panel, view.body, scale, self.log.feed.scroll());
+        let prompt = self.prompt.text();
+        if view.a11y_stamp.as_ref().is_some_and(|old| old.revision == revision && old.announcement == announcement
+            && old.focus == focus && old.disabled == disabled && old.location == location
+            && old.controls == view.hit_rects && old.prompt == prompt)
+        {
+            return false;
+        }
+        view.a11y_stamp = Some(Stamp { revision, announcement, focus, disabled, location,
+            controls: view.hit_rects.clone(), prompt: prompt.into() });
+        view.a11y_nodes = None;
+        true
+    }
+
     pub(super) fn accessible_approval_focus(&mut self, hit: Hit, invoke: bool) -> bool {
         let (Hit::Approve(i) | Hit::Skip(i)) = hit else { return false; };
+        if !self.prompt.text().is_empty() { return false; }
         if !self.log.rows.get(i).is_some_and(|entry| matches!(&entry.row, Row::Approval { card, .. } if card.reply.is_some())) {
             return false;
         }
         self.view.pressed = None;
+        self.prompt.set_preedit(None);
+        self.view.ime = false;
+        self.view.card_painted.remove(&hit);
+        self.view.card_samples.retain(|(control, ..)| *control != hit);
         self.view.focus = Some(hit);
         if !self.view.control_visible(hit) {
-            let bottom = self.log.feed.top(i) + f64::from(self.log.feed.height(i));
-            self.log.feed.scroll_to(bottom + 4.0 - f64::from(self.log.feed.view()));
+            self.log.reveal_approval(i);
         }
         if invoke {
             self.announce(if matches!(hit, Hit::Approve(_)) { "Press Enter to approve" } else { "Press Enter to skip" });
@@ -26,16 +77,26 @@ impl Panel {
         true
     }
 
-    pub(super) fn accessibility_tree(&mut self, panel: Rect, focused: bool, disabled: bool, tree: &mut mdshared_ui::a11y::Tree)
-        -> (mdshared_ui::a11y::accesskit::NodeId, Option<mdshared_ui::a11y::accesskit::NodeId>)
-    {
+    pub(super) fn accessibility_tree(&mut self, panel: Rect, scale: f32, focused: bool, disabled: bool, tree: &mut mdshared_ui::a11y::Tree)
+        -> (NodeId, Option<NodeId>) {
+        self.accessibility_dirty(Some(panel), scale, focused, disabled);
+        if self.view.a11y_nodes.is_none() {
+            self.view.a11y_nodes = Some(self.build_accessibility_nodes(panel, focused, disabled));
+        }
+        self.view.a11y_nodes.as_ref().unwrap().add_to(tree)
+    }
+
+    fn build_accessibility_nodes(&mut self, panel: Rect, focused: bool, disabled: bool) -> Nodes {
         use mdshared_ui::a11y::{self, accesskit::{Action, Role}};
         let view = &mut self.view;
+        #[cfg(test)]
+        { view.a11y_builds += 1; }
         view.accessible.clear();
+        let mut entries = Vec::new();
         let mut actual_focus = None;
-        let mut add = |tree: &mut a11y::Tree, author: &str, node, hit, row| {
+        let mut add = |author: &str, node, hit, row| {
             let id = a11y::id(author);
-            tree.add(id, node);
+            entries.push((id, node));
             if let Some(hit) = hit {
                 view.accessible.insert(id, (hit, row));
                 if focused && view.focus == Some(hit) { actual_focus = Some(id); }
@@ -50,7 +111,7 @@ impl Panel {
         ] {
             let Some(rect) = view.hit_rects.iter().find_map(|(h, r)| (*h == hit).then_some(*r)) else { continue; };
             let author = format!("assistant.{hit:?}");
-            children.push(add(tree, &author, a11y::button(label, &author, rect, disabled), Some(hit), None));
+            children.push(add(&author, a11y::button(label, &author, rect, disabled), Some(hit), None));
         }
         let mut rows = Vec::new();
         let mut message = 0;
@@ -67,15 +128,16 @@ impl Panel {
                         _ => ("Assistant", ""),
                     };
                     let text = entry.page.as_ref().map_or_else(|| fallback.to_owned(), render::Page::readable);
+                    let text = if self.log.redactor.contains_key(&text) { self.log.safe_text(&text) } else { text };
                     let text_author = format!("{author}.text");
-                    content.push(add(tree, &text_author, a11y::text(&text, &text_author, visible), None, None));
+                    content.push(add(&text_author, a11y::text(&text, &text_author, visible), None, None));
                     if let Some(page) = &entry.page {
                         for (piece, id, name) in page.link_labels() {
                             let hit = Hit::Link(index, piece, id);
                             let link_author = format!("{author}.link.{piece}.{id}");
                             let rect = view.hit_rects.iter().find_map(|(h, rect)| (*h == hit).then_some(*rect));
                             let link = a11y::link(name, &link_author, rect.unwrap_or_default(), disabled || rect.is_none());
-                            content.push(add(tree, &link_author, link, Some(hit), Some(entry.id)));
+                            content.push(add(&link_author, link, Some(hit), Some(entry.id)));
                         }
                     }
                     format!("{speaker}, message {message}")
@@ -84,7 +146,7 @@ impl Panel {
                     for (suffix, details) in [("payload", card.details.as_deref()), ("urls", card.html_links.as_deref())] {
                         if let Some(details) = details {
                             let key = format!("{author}.{suffix}");
-                            content.push(add(tree, &key, a11y::text(details, &key, visible), None, None));
+                            content.push(add(&key, a11y::text(details, &key, visible), None, None));
                         }
                     }
                     if card.reply.is_some() {
@@ -94,7 +156,7 @@ impl Panel {
                             let rect = view.hit_rects.iter().find_map(|(h, r)| (*h == hit).then_some(*r)).unwrap_or(visible);
                             let mut node = approval_node(name, &key, rect);
                             if disabled { node.set_disabled(); }
-                            content.push(add(tree, &key, node, Some(hit), Some(entry.id)));
+                            content.push(add(&key, node, Some(hit), Some(entry.id)));
                         }
                     }
                     card.description.clone()
@@ -109,46 +171,57 @@ impl Panel {
                     let author = format!("{author}.{hit:?}");
                     let mut node = a11y::button(label, &author, at.unwrap_or(visible), disabled || !enabled);
                     if card_action(*hit) { node.remove_action(Action::Click); }
-                    content.push(add(tree, &author, node, Some(*hit), Some(entry.id)));
+                    content.push(add(&author, node, Some(*hit), Some(entry.id)));
                 }
             }
             if !label.is_empty() || !content.is_empty() {
-                rows.push(add(tree, &author, a11y::group(&label, &author, visible, content), None, None));
+                rows.push(add(&author, a11y::group(&label, &author, visible, content), None, None));
             }
         }
         let mut transcript = a11y::group("Transcript", "assistant.transcript", view.body, rows);
         if !disabled { transcript.add_action(Action::Focus); }
-        children.push(add(tree, "assistant.transcript", transcript, Some(Hit::Transcript), None));
+        children.push(add("assistant.transcript", transcript, Some(Hit::Transcript), None));
         if let Some(area) = view.input {
             let prompt = a11y::text_area("Message to assistant", "assistant.prompt", area.rect, self.prompt.text(), disabled);
-            children.push(add(tree, "assistant.prompt", prompt, Some(Hit::Prompt), None));
+            children.push(add("assistant.prompt", prompt, Some(Hit::Prompt), None));
         }
         for (hit, name) in [(Hit::Send, "Send"), (Hit::Stop, "Stop"), (Hit::Actions, "Actions"),
             (Hit::ClearSelection, "Clear highlighted passage"), (Hit::OpenAiSettings, "Open AI settings")] {
             let Some(rect) = view.hit_rects.iter().find_map(|(h, r)| (*h == hit).then_some(*r)) else { continue; };
             let author = format!("assistant.{hit:?}");
-            children.push(add(tree, &author, a11y::button(name, &author, rect, disabled), Some(hit), None));
+            children.push(add(&author, a11y::button(name, &author, rect, disabled), Some(hit), None));
         }
         for (id, text) in &self.announcements {
             let author = format!("assistant.announcement.{id}");
-            children.push(add(tree, &author, a11y::live_text(text, &author, Rect::default()), None, None));
+            children.push(add(&author, a11y::live_text(text, &author, Rect::default()), None, None));
         }
         let mut node = a11y::group("Assistant conversation", "assistant.panel", panel, children);
         node.set_role(Role::Region);
-        let region = add(tree, "assistant.panel", node, None, None);
-        (region, actual_focus)
+        let region = add("assistant.panel", node, None, None);
+        Nodes { entries, region, focus: actual_focus }
     }
 }
 
 impl Shell {
+    fn ai_accessibility_disabled(&self) -> bool {
+        self.modal_open() || self.cal_modal() || self.menu.is_some()
+            || self.ai.view.menu.is_some() || self.ai_settings_popover_open() || self.ai.prompt.menu_open()
+    }
+
+    pub(in crate::ui::window) fn ai_sync_accessibility(&mut self, cx: &mut Cx<'_, Msg>, frame: &Frame) {
+        let panel = self.ai_panel_visible(frame).then_some(frame.assistant);
+        let focused = self.ai_has_keyboard();
+        let disabled = self.ai_accessibility_disabled();
+        if self.ai.accessibility_dirty(panel, cx.scale(), focused, disabled) { cx.accessibility_changed(); }
+    }
+
     pub(in crate::ui::window) fn ai_accessibility(&mut self, cx: &Cx<'_, Msg>, tree: &mut mdshared_ui::a11y::Tree)
         -> Option<(mdshared_ui::a11y::accesskit::NodeId, Option<mdshared_ui::a11y::accesskit::NodeId>)>
     {
         let frame = self.frame(cx);
         if !self.ai_panel_visible(&frame) { self.ai.view.accessible.clear(); return None; }
-        let disabled = self.modal_open() || self.cal_modal() || self.menu.is_some()
-            || self.ai.view.menu.is_some() || self.ai_settings_popover_open() || self.ai.prompt.menu_open();
-        Some(self.ai.accessibility_tree(frame.assistant, self.ai_has_keyboard(), disabled, tree))
+        let disabled = self.ai_accessibility_disabled();
+        Some(self.ai.accessibility_tree(frame.assistant, cx.scale(), self.ai_has_keyboard(), disabled, tree))
     }
 
     pub(in crate::ui::window) fn ai_access_action(&mut self, cx: &mut Cx<'_, Msg>, req: &mdshared_ui::a11y::accesskit::ActionRequest) -> bool {
@@ -166,11 +239,12 @@ impl Shell {
         let approval = matches!(hit, Hit::Approve(_) | Hit::Skip(_));
         if approval && matches!(req.action, Action::Click | Action::Focus) {
             if self.ai.accessible_approval_focus(hit, req.action == Action::Click) {
+                crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
+                cx.cancel_ime_composition();
                 self.ai_focus_pane(cx);
                 self.ai.view.focus = Some(hit);
                 self.ai.view.reveal_pending = false;
                 self.focus.key_used();
-                cx.accessibility_changed();
                 self.ai_redraw(cx);
             }
             return true;
@@ -179,7 +253,9 @@ impl Shell {
             Action::Focus => {
                 if let Some(row) = hit.feed_row() {
                     let next = self.ai.log.feed.rect(self.ai.view.body, row);
-                    if intersection(self.ai.view.body, next).h == 0.0 { self.ai.log.feed.reveal(row); }
+                    if intersection(self.ai.view.body, next).h == 0.0 {
+                        self.ai.log.scroll_for_focus(|feed| { feed.reveal(row); });
+                    }
                 }
                 self.ai_focus_pane(cx);
                 self.focus.key_used();
@@ -202,7 +278,6 @@ impl Shell {
             }
             _ => {}
         }
-        cx.accessibility_changed();
         self.ai_redraw(cx);
         true
     }

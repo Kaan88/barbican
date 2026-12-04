@@ -98,21 +98,21 @@ pub(super) struct Entry {
     pub id: u64,
     pub revision: u64,
     pub rich: Option<mdshared_ui::seltext::rich::RichView>,
-    pub source: LinkSource,
     pub style: Option<(f32, f32, f32, Palette, bool)>,
 }
 
 pub(super) struct Log {
     pub id: Arc<()>,
-    redactor: Redactor,
+    pub(super) redactor: Redactor,
     pub rows: Vec<Entry>,
     pub streaming: Option<usize>,
     pub pending: Option<usize>,
     pub feed: Feed,
     pub dirty: Option<usize>,
     pub layouts: std::cell::RefCell<transcript::Layouts>,
-    pub source: LinkSource,
+    pub sources: LinkSources,
     pub redactions: u64,
+    pub accessibility_revision: u64,
     pub undo_mail: std::collections::HashMap<usize, Arc<AppMail>>,
     undo_attempts: std::collections::HashMap<usize, Arc<()>>,
 }
@@ -124,7 +124,7 @@ impl Default for Log {
         Self {
             id: Arc::new(()), redactor: Redactor::default(), rows: Vec::new(),
             streaming: None, pending: None, dirty: None, undo_mail: Default::default(), undo_attempts: Default::default(),
-            feed, layouts: Default::default(), source: LinkSource::ContextFree, redactions: 0,
+            feed, layouts: Default::default(), sources: Default::default(), redactions: 0, accessibility_revision: 0,
         }
     }
 }
@@ -154,7 +154,7 @@ impl Log {
         let rich = matches!(&row, Row::User { .. } | Row::Answer { .. }).then(|| {
             mdshared_ui::seltext::rich::RichView::new().select_across(true).timer_name(transcript::TIMER)
         });
-        self.rows.push(Entry { row, page: None, id, revision: 0, rich, source: self.source.clone(), style: None });
+        self.rows.push(Entry { row, page: None, id, revision: 0, rich, style: None });
         self.feed.push(0.0);
         self.changed(index);
         index
@@ -167,6 +167,7 @@ impl Log {
     }
 
     pub(super) fn mark_dirty(&mut self, i: usize) {
+        self.accessibility_revision += 1;
         self.dirty = Some(self.dirty.map_or(i, |old| old.min(i)));
     }
 
@@ -285,6 +286,7 @@ impl Log {
         let mut previous = std::mem::take(self);
         self.id = previous.id;
         self.redactor = previous.redactor;
+        self.accessibility_revision = previous.accessibility_revision + 1;
         for (index, entry) in previous.rows.into_iter().enumerate() {
             if !entry.row.transfer().is_some_and(|(change, _)| change.can_undo()) { continue; }
             if self.rows.is_empty() { self.push(Row::UndoHistory); }
@@ -315,27 +317,62 @@ impl Log {
 
     pub fn reveal_pending(&mut self) {
         let Some(i) = self.pending else { return };
+        self.reveal_approval(i);
+    }
+
+    pub fn reveal_approval(&mut self, i: usize) {
         let top = self.feed.top(i);
         let bottom = top + f64::from(self.feed.height(i));
         let view = f64::from(self.feed.view());
         if top < self.feed.scroll() || bottom > self.feed.scroll() + view {
             // Keep the approval controls at the foot of a preview within view.
-            self.feed.scroll_to(bottom + 4.0 - view);
+            self.scroll_for_focus(|feed| { feed.scroll_to(bottom + 4.0 - view); });
         }
+    }
+
+    pub fn scroll_for_focus(&mut self, scroll: impl FnOnce(&mut Feed)) {
+        // Feed's opt-in detaches on movement within the stick slop. Focus placement is
+        // programmatic, so use the usual slop while placing a previously following feed.
+        let following = self.feed.is_stuck();
+        if following { self.feed.set_unstick_on_any_user_scroll(false); }
+        scroll(&mut self.feed);
+        if following { self.feed.set_unstick_on_any_user_scroll(true); }
     }
 
     pub fn copy_answer(&self, i: usize) -> Option<String> {
         let Row::Copy { start } = self.rows.get(i)?.row else { return None; };
-        Some(self.rows[start..i].iter().filter_map(|entry| match &entry.row {
+        Some(self.safe_text(&self.rows[start..i].iter().filter_map(|entry| match &entry.row {
             Row::Answer { text, .. } => Some(super::visible_text(text)),
             _ => None,
-        }).collect::<Vec<_>>().join("\n\n"))
+        }).collect::<Vec<_>>().join("\n\n")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revealing_pending_approval_within_slop_keeps_the_feed_following() {
+        let mut log = Log::default();
+        log.feed.set_view(100.0);
+        let (approval, _) = approval_event("Review", tools::Approve {
+            report_after: false, html_links: None, name: "send_message", details: None,
+            confirm_label: None, always: true, danger: true,
+        });
+        log.event(approval, None);
+        log.feed.set_height(0, 115.0);
+        let next = log.push(Row::UndoHistory);
+        log.feed.set_height(next, 20.0);
+        let end = log.feed.scroll();
+        log.reveal_pending();
+        assert!(log.feed.scroll() < end);
+        assert!(log.feed.is_stuck());
+        log.feed.set_tail(32.0);
+        assert_eq!(log.feed.scroll(), log.feed.max_scroll());
+        log.feed.scroll_by(-6.0);
+        assert!(!log.feed.is_stuck());
+    }
 
     #[test]
     fn wheel_key_and_thumb_detach_inside_the_old_slop_through_completion() {

@@ -11,7 +11,7 @@ use log::{UndoStatus, Log, ReplyTarget, Row};
 use super::*;
 use crate::assistant::{
     self as ai, config, context, conversation::{AnswerEvent, Approval, Conversation},
-    tools::{self, Host, Navigation, NavigationTarget, mail::{Login, Mail, MessageId}}, Cancel,
+    tools::{self, Host, Navigation, NavigationTarget, mail::{Login, Mail, MessageId, message_links_off}}, Cancel,
 };
 use mdshared_ui::{controls::button, textarea::{Area, TabKey, TextArea}, theme::Palette};
 use ai::prompts::{self, MenuItem};
@@ -102,27 +102,24 @@ struct Passage {
     text: String,
     message: Option<Arc<Value>>,
     identity: Option<MessageId>,
+    links_off: bool,
 }
 
-#[derive(Clone)]
-enum LinkSource {
-    ContextFree,
-    Unknown,
-    Message { identity: MessageId, row: String, carried: bool },
+#[derive(Default)]
+struct LinkSources {
+    members: HashMap<MessageId, (Option<String>, Option<bool>)>,
+    unresolved: bool,
 }
 
-impl LinkSource {
-    fn without_new_message(&self, retained_conversation: bool) -> Self {
-        if retained_conversation { self.clone() } else { Self::ContextFree }
-    }
+fn combine_policy(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    a.into_iter().chain(b).reduce(|a, b| a || b)
+}
 
-    fn blocked(&self, latest: Option<(&MessageId, bool)>) -> bool {
-        match self {
-            Self::ContextFree => false,
-            Self::Unknown => true,
-            Self::Message { identity, carried, .. } => *carried
-                || latest.is_none_or(|(current, off)| current != identity || off),
-        }
+impl LinkSources {
+    fn record(&mut self, identity: MessageId, row: Option<String>, verdict: Option<bool>) {
+        let (old_row, old_verdict) = self.members.entry(identity).or_default();
+        if row.is_some() { *old_row = row; }
+        *old_verdict = combine_policy(*old_verdict, verdict);
     }
 }
 
@@ -151,7 +148,7 @@ impl Panel {
         if self.settings.default_provider != settings.default_provider || self.settings.claude_model != settings.claude_model {
             self.preferred = None;
         }
-        if self.log.set_redactor(settings.provider_redactor()) { self.view.invalidate_geometry(); }
+        if self.log.set_redactor(settings.provider_redactor()) { self.view.invalidate_geometry(&mut self.log); }
         self.providers = config::available_providers(&settings);
         self.settings = settings;
     }
@@ -187,7 +184,7 @@ impl Panel {
         let hidden = self.open && room < layout::ASSISTANT_MIN + resume_margin;
         if self.width_hidden == hidden { return false; }
         self.width_hidden = hidden;
-        if hidden { self.view.hide(); }
+        if hidden { self.view.hide(&mut self.log); }
         else { self.view.reveal_pending = self.log.pending.is_some(); }
         true
     }
@@ -196,7 +193,7 @@ impl Panel {
         self.stop();
         self.open = false;
         self.width_hidden = false;
-        self.view.hide();
+        self.view.hide(&mut self.log);
     }
 
     pub(super) fn supersede_navigation(&mut self) {
@@ -221,14 +218,14 @@ impl Panel {
         self.supersede_navigation();
         if let Some(run) = self.run.as_mut() { run.passage_subject = None; }
         self.selection = None;
-        self.view.invalidate_geometry();
+        self.view.invalidate_geometry(&mut self.log);
     }
 
     fn suspend(&mut self) {
         self.context_changed();
         self.open = false;
         self.width_hidden = false;
-        self.view.hide();
+        self.view.hide(&mut self.log);
     }
 
     fn set_passage(&mut self, passage: Passage) {
@@ -260,7 +257,7 @@ impl Panel {
         self.announcements.clear();
         self.log.set_redactor(self.settings.provider_redactor());
         self.prompt.set_text("");
-        self.view.clear_log();
+        self.view.clear_log(&mut self.log);
         self.view.focus = Some(Hit::Prompt);
     }
 
@@ -280,6 +277,12 @@ impl Panel {
             event => event,
         };
         if let AnswerEvent::Step { result, .. } = &event {
+            if let Some((message, off)) = &result.link_source {
+                self.log.sources.record(message.clone(), None, *off);
+            }
+            for found in &result.found {
+                self.log.sources.record(found.message.clone(), None, message_links_off(&found.header));
+            }
             if let Some(target) = &result.draft_target {
                 self.reply = Some(target.clone());
             }
@@ -293,7 +296,7 @@ impl Panel {
         }
         let redactions = self.log.redactions;
         self.log.event(event, self.reply.as_ref());
-        if redactions != self.log.redactions { self.view.invalidate_geometry(); }
+        if redactions != self.log.redactions { self.view.invalidate_geometry(&mut self.log); }
         if undo {
             if let Some(mail) = self.run.as_ref().and_then(|run| run.mail.clone()) {
                 self.log.undo_mail.insert(self.log.rows.len() - 1, mail);
@@ -346,6 +349,16 @@ fn row_identity<'a>(row: &str, sources: &'a Sources) -> Option<(MessageId, &'a j
     let (_, client) = sources.iter().find(|(id, _)| id == login)?;
     let id = MessageId { login: Login::id_for(client), account: shared.unwrap_or(&client.account).into(), id: email.into() };
     Some((id, client))
+}
+
+fn ai_message_row(message: &MessageId, sources: &Sources) -> Option<String> {
+    let (user, client) = sources.iter().find(|(_, c)| Login::id_for(c) == message.login)?;
+    let shared = (client.account != message.account).then_some(message.account.as_str());
+    Some(if shared.is_none() && sources.first().is_some_and(|(active, _)| active == user) {
+        message.id.clone()
+    } else {
+        crate::unified::row_id(user, shared, &message.id)
+    })
 }
 
 fn reader_draft_target(wanted: &MessageId, loaded: &MessageId, original: &Value, client: &jmap::Client) -> Option<ReplyTarget> {
@@ -598,6 +611,11 @@ impl Shell {
     fn ai_dispatch_navigation(&mut self, cx: &mut Cx<'_, Msg>, target: &NavigationTarget) -> Result<Navigation, String> {
         if !self.ai.run.as_mut().is_some_and(Run::begin_navigation) { return Ok(Navigation::Deferred); }
         let result = self.ai_navigate(cx, target);
+        if let (Ok(()), NavigationTarget::Message(message)) = (&result, target) {
+            let row = ai_message_row(message, &self.ai_sources());
+            let verdict = row.as_deref().and_then(|row| self.ai_message_policy(row));
+            self.ai.log.sources.record(message.clone(), row, verdict);
+        }
         if let Some(run) = &mut self.ai.run { run.end_navigation(); }
         result.map(|()| Navigation::Opened)
     }
@@ -605,12 +623,7 @@ impl Shell {
     fn ai_navigate(&mut self, cx: &mut Cx<'_, Msg>, target: &NavigationTarget) -> Result<(), String> {
         match target {
             NavigationTarget::Message(message) => {
-                let sources = self.ai_sources();
-                let (user, client) = sources.iter().find(|(_, c)| Login::id_for(c) == message.login)
-                    .ok_or(tools::LOGGED_OUT)?;
-                let shared = (client.account != message.account).then_some(message.account.as_str());
-                let row = if shared.is_none() && sources.first().is_some_and(|(active, _)| active == user) { message.id.clone() }
-                    else { crate::unified::row_id(user, shared, &message.id) };
+                let row = ai_message_row(message, &self.ai_sources()).ok_or(tools::LOGGED_OUT)?;
                 self.go_view(cx, RailItem::Mail);
                 if self.view != RailItem::Mail || self.composer.is_some() {
                     return Err("Close or park the composer to show that message.".into());
@@ -713,7 +726,7 @@ impl Shell {
     pub(super) fn ai_leave_keyboard(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai_close_settings_popover();
         self.ai_cancel_press();
-        self.ai.view.blur();
+        self.ai.view.blur(&mut self.ai.log);
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
         self.ime = None;
         cx.set_ime_focus(None);
@@ -743,7 +756,7 @@ impl Shell {
         self.menu = None;
         self.ai.configure(settings);
         self.ai.open = true;
-        self.ai.view.invalidate_geometry();
+        self.ai.view.invalidate_geometry(&mut self.ai.log);
         self.ai_sync_width(cx);
         self.ai_reveal(cx);
     }
@@ -784,7 +797,7 @@ impl Shell {
     }
 
     pub(super) fn ai_passage(&mut self, cx: &mut Cx<'_, Msg>, source: String, message: Option<Value>,
-        text: &str, action: prompts::PassageAsk) {
+        text: &str, links_off: bool, action: prompts::PassageAsk) {
         let Some(reader) = self.reader.guard.current().map(str::to_owned) else { return; };
         if !self.ai_input_visible(cx) { self.ai_open(cx); }
         if self.frame(cx).assistant.w <= 0.0 { return; }
@@ -794,7 +807,7 @@ impl Shell {
         self.ai.set_passage(Passage {
             reader_row: reader, source_row: source, subject, message: message.map(Arc::new),
             text: ai::redact::safe_prefix(&self.ai.log.safe_text(text), context::MAX_PASSAGE).to_owned(),
-            identity,
+            identity, links_off,
         });
         self.ai_focus_pane(cx);
         if let Some(prompt) = prompts::passage_prompt(action, &self.ai.settings) {
@@ -830,7 +843,7 @@ impl Shell {
 
     pub(super) fn ai_hide_unplaced(&mut self, cx: &mut Cx<'_, Msg>, frame: &Frame) {
         if frame.assistant.w > 0.0 && frame.assistant.h > 0.0 { return; }
-        if self.ai.view.forget_unplaced_panel(frame.assistant) || self.focus.is_focused(Fid::Assistant) {
+        if self.ai.view.forget_unplaced_panel(frame.assistant, &mut self.ai.log) || self.focus.is_focused(Fid::Assistant) {
             self.ai_clear_focus(cx);
         }
     }
@@ -860,7 +873,7 @@ impl Shell {
                 self.ai.prompt.set_text(text);
                 self.ai_send(cx);
             }
-            "text-fixture" | "text-chunk" | "text-finish" | "text-approval" | "text-probe" | "text-state"
+            "text-fixture" | "text-chunk" | "text-finish" | "text-approval" | "text-probe" | "text-state" | "text-review"
                 if self.background => return self.ai_text_fixture(cx, verb, text),
             "state" => return json!({
                 "open": self.ai_panel_visible(&self.frame(cx)), "requested": self.ai.open, "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
@@ -908,34 +921,62 @@ impl Shell {
 
     fn ai_link_identity(&self, row: &str, sources: &Sources) -> Option<MessageId> {
         if let Session::Demo { account } = self.session {
-            return Some(MessageId { login: "demo".into(), account: account.to_string(), id: row.into() });
+            return Some(match crate::unified::parse_row(row) {
+                Some((login, shared, id)) => MessageId { login: login.into(), account: shared.unwrap_or("").into(), id: id.into() },
+                None => MessageId { login: "demo".into(), account: account.to_string(), id: row.into() },
+            });
         }
         row_identity(row, sources).map(|(identity, _)| identity)
     }
 
     fn ai_message_policy(&self, row: &str) -> Option<bool> {
         let on_reader = self.rx.shown_row.as_deref() == Some(row) && self.reader.guard.current() == Some(row);
-        let known = |message: &Value| message["keywords"].is_object().then(|| crate::ui::actions::links_off_at_open(message, false));
-        let reader = on_reader.then(|| self.rx.msg.as_deref()).flatten().and_then(known);
-        let card = self.reader.cards.get(row).and_then(|card| card.msg.as_deref()).and_then(known);
-        let list = mail::email(row).as_ref().and_then(known);
+        let reader = on_reader.then(|| self.rx.msg.as_deref()).flatten().and_then(message_links_off);
+        let card = self.reader.cards.get(row).and_then(|card| card.msg.as_deref()).and_then(message_links_off);
+        let list = mail::email(row).as_ref().and_then(message_links_off);
         let carried = (on_reader && crate::mailview::links_off()) || self.card_page(row).is_some_and(|page| page.2);
         [reader, card, list, carried.then_some(true)].into_iter().flatten().reduce(|a, b| a || b)
     }
 
-    pub(super) fn ai_note_links_off(&mut self, row: &str) {
+    pub(super) fn ai_note_link_policy(&mut self, row: &str, verdict: Option<bool>) {
+        if verdict.is_none() || self.ai.log.sources.members.is_empty() { return; }
         let Some(identity) = self.ai_link_identity(row, &self.ai_sources()) else { return; };
-        for source in std::iter::once(&mut self.ai.log.source).chain(self.ai.log.rows.iter_mut().map(|entry| &mut entry.source)) {
-            if let LinkSource::Message { identity: source_id, carried, .. } = source {
-                if *source_id == identity { *carried = true; }
-            }
+        if let Some((_, known)) = self.ai.log.sources.members.get_mut(&identity) {
+            *known = combine_policy(*known, verdict);
         }
     }
 
-    fn ai_link_off(&self, source: &LinkSource) -> bool {
-        let LinkSource::Message { row, .. } = source else { return source.blocked(None); };
-        let actual = self.ai_link_identity(row, &self.ai_sources());
-        source.blocked(actual.as_ref().zip(self.ai_message_policy(row)))
+    fn ai_link_off(&self) -> bool {
+        let chat = &self.ai.log.sources;
+        if chat.unresolved { return true; }
+        if chat.members.is_empty() { return false; }
+        let sources = self.ai_sources();
+        chat.members.iter().any(|(identity, (stored_row, observed))| {
+            if *observed == Some(true) { return true; }
+            let canonical = if self.demo { None } else { ai_message_row(identity, &sources) };
+            let current = self.reader.guard.current();
+            let latest = [current, stored_row.as_deref(), canonical.as_deref()].into_iter().flatten()
+                .filter(|row| self.ai_link_identity(row, &sources).as_ref() == Some(identity))
+                .filter_map(|row| self.ai_message_policy(row)).reduce(|a, b| a || b);
+            combine_policy(*observed, latest).unwrap_or(true)
+        })
+    }
+
+    fn ai_record_turn_source(&mut self, sources: &Sources) {
+        let shown = self.reader.guard.current();
+        let passage = self.ai.passage(shown);
+        let Some(row) = passage.map(|p| p.source_row.as_str()).or(shown) else { return; };
+        let current = self.ai_link_identity(row, sources);
+        let Some(identity) = passage.and_then(|p| p.identity.clone()).or_else(|| current.clone()) else {
+            self.ai.log.sources.unresolved = true;
+            return;
+        };
+        let saved = passage.and_then(|p| {
+            combine_policy(p.message.as_deref().and_then(message_links_off), p.links_off.then_some(true))
+        });
+        let latest = (current.as_ref() == Some(&identity)).then(|| self.ai_message_policy(row)).flatten();
+        let off = combine_policy(latest, saved);
+        self.ai.log.sources.record(identity, Some(row.to_owned()), off);
     }
 
     fn ai_send(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -955,6 +996,7 @@ impl Shell {
         let settings = self.ai.settings.clone();
         let sources = self.ai_sources();
         if !self.demo && sources.is_empty() { return; }
+        self.ai_record_turn_source(&sources);
         let shown = self.reader.guard.current().map(str::to_owned);
         let passage = self.ai.passage(shown.as_deref());
         let visible = passage.map(|p| p.source_row.clone()).or(shown);
@@ -968,22 +1010,11 @@ impl Shell {
             (self.shown_assistant_identity(), self.rx.msg.as_deref())
         };
         let opened = visible.as_deref().and_then(|row| row_identity(row, &sources));
-        let source = match visible.as_deref() {
-            None => self.ai.log.source.without_new_message(self.ai.conversation.is_some()),
-            Some(row) => self.ai_link_identity(row, &sources).map_or(LinkSource::Unknown, |identity| {
-                let carried = self.ai_message_policy(row)
-                    .or_else(|| original.filter(|m| m["keywords"].is_object())
-                        .map(|m| crate::ui::actions::links_off_at_open(m, false)))
-                    .unwrap_or(true);
-                LinkSource::Message { identity, row: row.into(), carried }
-            }),
-        };
         if visible.is_some() {
             self.ai.reply = opened.as_ref().and_then(|(id, client)| {
                 reader_draft_target(id, loaded_id.as_ref()?, original?, client)
             });
         }
-        self.ai.log.source = source;
         let opened = opened.map(|(id, _)| id);
         let conversation = self.ai.conversation.take();
         let mut run = Run::new(visible.map(|row| (row, opened.clone())), passage_subject);
@@ -1044,7 +1075,13 @@ fn ai_finished(id: Arc<()>, generation: u64, conversation: Option<Conversation>)
 /// All state lives in the demo profile and no provider is contacted.
 fn demo_answer(host: Arc<UiHost>, text: &str, cancel: &Cancel) {
     let prompt = text.to_ascii_lowercase();
-    if prompt == "send the message with a key." {
+    if prompt == "review link." {
+        host.emit(AnswerEvent::Text("[Review fixture](https://example.test/policy)".into()));
+    } else if prompt == "review key." {
+        host.emit(AnswerEvent::Text("[**preview-key**-alpha-2026](https://example.test/hidden)\n\n[Other link](https://example.test/safe)".into()));
+    } else if prompt == "review lists." {
+        host.emit(AnswerEvent::Text("- [Read](https://a.test)\n+ [Pay](https://b.test)".into()));
+    } else if prompt == "send the message with a key." {
         host.refuse(tools::OUTGOING_KEY);
     } else if prompt == "send the message with an unreadable attachment." {
         host.refuse(tools::UNREADABLE_ATTACHMENT);

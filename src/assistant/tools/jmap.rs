@@ -46,14 +46,19 @@ fn open_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let target = mail::resolve(&*ctx.mail, msg.message())?;
     let destination = NavigationTarget::Message(msg.clone());
     if target.send(ctx, false, || ctx.host.navigate(&destination))? == Navigation::Opened {
-        return Ok(Outcome::ok("Opened in the reader."));
+        let mut result = Outcome::ok("Opened in the reader.");
+        result.link_source = Some((msg, None));
+        return Ok(result);
     }
     let headers = target.send(ctx, false, || target.client.get_all(
-        "Email/get", &target.account, &[json!(msg.id)], Some(&json!(["id", "subject"]))
+        "Email/get", &target.account, &[json!(msg.id)], Some(&json!(["id", "subject", "keywords"]))
     )).unwrap_or_default();
-    let subject = headers.iter().find(|m| m["id"] == msg.id).and_then(|m| m["subject"].as_str())
+    let header = headers.iter().find(|m| m["id"] == msg.id);
+    let subject = header.and_then(|m| m["subject"].as_str())
         .filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
-    Ok(Outcome::deferred(destination, subject))
+    let mut result = Outcome::deferred(destination, subject);
+    result.link_source = Some((msg, header.and_then(mail::message_links_off)));
+    Ok(result)
 }
 
 fn show_folder(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {

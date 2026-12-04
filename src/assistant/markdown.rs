@@ -684,6 +684,7 @@ fn render_list(dom: &mut Dom, lines: &[String], mut i: usize, container: usize, 
                 flush_item(dom, &mut lvl, level);
             }
             if stack.is_empty() {
+                if container == 0 { dom.root_line = i; }
                 let mut lvl = new_list(dom, container, ordered, number, ind, content);
                 lvl.marker = marker.clone();
                 stack.push(lvl);
@@ -708,6 +709,7 @@ fn render_list(dom: &mut Dom, lines: &[String], mut i: usize, container: usize, 
                     flush_item(dom, top, level);
                     if top.marker != marker {
                         let parent = top.parent;
+                        if parent == 0 { dom.root_line = i; }
                         *top = new_list(dom, parent, ordered, number, ind, content);
                     }
                 }

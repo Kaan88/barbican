@@ -173,6 +173,7 @@ pub(super) struct Page {
     revision: Option<(u64, bool)>,
     frozen: Option<Frozen>,
     projection: Option<(Vec<Item>, f32)>,
+    selection_changed: bool,
     #[cfg(test)]
     parses: usize,
 }
@@ -180,6 +181,8 @@ pub(super) struct Page {
 #[derive(Clone)]
 struct Frozen {
     items: Vec<Item>,
+    range: Endpoints,
+    value: String,
     first: usize,
     last: usize,
     source_end: usize,
@@ -190,7 +193,7 @@ struct Frozen {
 impl Page {
     pub(super) fn new() -> Self {
         Self { items: vec![], height: 0.0, prefix: Prefix::default(), answer_len: 0, fence: None,
-            source: 0, revision: None, frozen: None, projection: None,
+            source: 0, revision: None, frozen: None, projection: None, selection_changed: false,
             #[cfg(test)]
             parses: 0,
         }
@@ -241,8 +244,15 @@ impl Page {
     }
 
     pub fn needs_update(&self, revision: u64, streaming: bool, selected: bool) -> bool {
-        self.revision != Some((revision, streaming)) || (self.frozen.is_some() && !selected)
+        self.revision != Some((revision, streaming)) || self.frozen.is_some() && (!selected || self.selection_changed)
     }
+
+    pub fn selection_changed(&mut self) -> bool {
+        self.selection_changed = self.frozen.is_some();
+        self.selection_changed
+    }
+
+    pub fn has_frozen_selection(&self) -> bool { self.frozen.is_some() }
 
     pub fn keep_layouts(&mut self, cache: &std::cell::RefCell<transcript::Layouts>, keep: bool) {
         fn walk(items: &mut [Item], cache: &std::cell::RefCell<transcript::Layouts>, keep: bool) {
@@ -288,6 +298,8 @@ struct Flow<'a, 'p> {
     draft_failure: Option<(usize, DraftAction, &'a str)>,
     row_id: u64,
     cache: Option<&'a std::cell::RefCell<transcript::Layouts>>,
+    redactor: &'a ai::redact::Redactor,
+    redacted: &'a Cell<bool>,
     source: usize,
     next_key: Cell<u32>,
 }
@@ -317,7 +329,20 @@ impl Flow<'_, '_> {
         self.rich(page, x, y, Some(w), Rich { text: content.into(), ..Default::default() }, font, Alignment::Start, true);
     }
 
-    fn shape(&self, rich: Rich, font: Font, width: Option<f32>, align: Alignment, selectable: bool) -> Text {
+    fn shape(&self, mut rich: Rich, font: Font, width: Option<f32>, align: Alignment, selectable: bool) -> Text {
+        if self.redactor.contains_key(&rich.text) {
+            // Markdown can join runs into a key that was absent from the provider bytes.
+            // Offsets into the original text no longer describe styles or link targets.
+            rich.text = self.redactor.outgoing_text(&rich.text);
+            rich.spans.clear();
+            rich.links.clear();
+            self.redacted.set(true);
+        }
+        rich.links.retain(|(_, href)| {
+            if !self.redactor.contains_key(href) { return true; }
+            self.redacted.set(true);
+            false
+        });
         let scale = self.p.scale;
         let key = self.key();
         let accent = self.pal.accent;
@@ -717,18 +742,19 @@ fn restore_fence_line(source: &str, fence: &FencePreview, line: &str, advance: O
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_answer(p: &mut Painter, pal: Palette, i: usize, page: &mut Page, row: &Row,
     w: f32, size: f32, hc: bool, streaming: bool, draft_failure: Option<(usize, DraftAction, &str)>) {
-    update(p, pal, i, 0, None, page, row, w, size, hc, streaming, draft_failure);
+    update(p, pal, i, 0, None, &Default::default(), page, row, w, size, hc, streaming, draft_failure);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn update(p: &mut Painter, pal: Palette, i: usize, row_id: u64, cache: Option<&std::cell::RefCell<transcript::Layouts>>,
-    page: &mut Page, row: &Row, w: f32, size: f32, hc: bool, streaming: bool,
-    draft_failure: Option<(usize, DraftAction, &str)>) {
-    let Row::Answer { text, reply } = row else { return; };
+    redactor: &ai::redact::Redactor, page: &mut Page, row: &Row, w: f32, size: f32, hc: bool, streaming: bool,
+    draft_failure: Option<(usize, DraftAction, &str)>) -> bool {
+    let Row::Answer { text, reply } = row else { return false; };
     page.answer_len = text.len();
+    let redacted = Cell::new(false);
     let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: page.prefix.drafts, reply: reply.as_ref(), draft_failure,
-        row_id, cache, source: 0, next_key: Cell::new(0) };
-    if flow.append_fence(page, text, streaming, true) { return; }
+        row_id, cache, redactor, redacted: &redacted, source: 0, next_key: Cell::new(0) };
+    if flow.append_fence(page, text, streaming, true) { return redacted.get(); }
     let start = page.prefix;
     page.items.truncate(start.shapes);
     page.height = start.height;
@@ -755,11 +781,12 @@ fn update(p: &mut Painter, pal: Palette, i: usize, row_id: u64, cache: Option<&s
     }
     if let Some((line, syntax)) = open_fence {
         let body_start = start.bytes + after_lines(tail, line);
-        if body_start == text.len() && text.ends_with('\r') { return; }
+        if body_start == text.len() && text.ends_with('\r') { return redacted.get(); }
         flow.block(page, start.bytes + after_lines(tail, line - 1));
         flow.begin_fence(page, syntax, body_start, w);
         flow.append_fence(page, text, streaming, true);
     }
+    redacted.get()
 }
 
 pub(super) fn draft_text(text: &str, index: usize) -> Option<String> {
@@ -782,19 +809,20 @@ pub(super) fn draft_text(text: &str, index: usize) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, size: f32, hc: bool,
     draft_failure: Option<(usize, DraftAction, &str)>) -> Page {
-    make_row(p, pal, i, 0, None, row, w, size, hc, draft_failure)
+    make_row(p, pal, i, 0, None, &Default::default(), row, w, size, hc, draft_failure)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn make_row(p: &mut Painter, pal: Palette, i: usize, row_id: u64, cache: Option<&std::cell::RefCell<transcript::Layouts>>,
-    row: &Row, w: f32, size: f32, hc: bool, draft_failure: Option<(usize, DraftAction, &str)>) -> Page {
+    redactor: &ai::redact::Redactor, row: &Row, w: f32, size: f32, hc: bool, draft_failure: Option<(usize, DraftAction, &str)>) -> Page {
     let mut page = Page::new();
     if matches!(row, Row::Answer { .. }) {
-        update(p, pal, i, row_id, cache, &mut page, row, w, size, hc, false, draft_failure);
+        update(p, pal, i, row_id, cache, redactor, &mut page, row, w, size, hc, false, draft_failure);
         return page;
     }
+    let redacted = Cell::new(false);
     let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: 0, reply: None, draft_failure,
-        row_id, cache, source: 0, next_key: Cell::new(0) };
+        row_id, cache, redactor, redacted: &redacted, source: 0, next_key: Cell::new(0) };
     let font = flow.font(size, pal.text);
     let small = flow.font(size - 1.0, pal.muted);
     match row {
@@ -868,41 +896,53 @@ fn make_row(p: &mut Painter, pal: Palette, i: usize, row_id: u64, cache: Option<
 /// Keep the presentation that owns the selected endpoints while the canonical parse advances.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn measure(p: &mut Painter, pal: Palette, index: usize, entry: &mut log::Entry,
-    cache: &std::cell::RefCell<transcript::Layouts>, width: f32, size: f32, hc: bool, streaming: bool,
-    failure: Option<(usize, DraftAction, &str)>) -> f32 {
+    cache: &std::cell::RefCell<transcript::Layouts>, redactor: &ai::redact::Redactor, width: f32, size: f32, hc: bool, streaming: bool,
+    dragging: bool, failure: Option<(usize, DraftAction, &str)>) -> (f32, bool) {
     let style = (width, size, p.scale, pal, hc);
     let old_style = entry.style;
     entry.style = Some(style);
-    let Some(view) = &entry.rich else {
+    let Some(view) = &mut entry.rich else {
         if old_style != Some(style) || entry.page.is_none() {
-            entry.page = Some(make_row(p, pal, index, entry.id, Some(cache), &entry.row, width, size, hc, failure));
+            entry.page = Some(make_row(p, pal, index, entry.id, Some(cache), redactor, &entry.row, width, size, hc, failure));
         }
         let page = entry.page.as_mut().unwrap();
         page.keep_layouts(cache, true);
-        return page.height;
+        return (page.height, false);
     };
     let selected = view.has_selection();
-    if entry.page.as_ref().is_some_and(|page| old_style == Some(style) && !page.needs_update(entry.revision, streaming, selected)) {
+    if entry.page.as_ref().is_some_and(|page| old_style == Some(style) && !page.needs_update(entry.revision, streaming, selected || dragging)) {
         let page = entry.page.as_mut().unwrap();
         page.keep_layouts(cache, true);
-        return page.shown_height();
+        return (page.shown_height(), false);
     }
     let mut page = entry.page.take().unwrap_or_else(Page::new);
     let old_scale = old_style.map_or(p.scale, |(_, _, scale, _, _)| scale);
-    let snapshot = selected.then(|| selection_snapshot(view, &page, old_scale)).flatten();
-    let mut frozen = selected.then(|| page.frozen.take()).flatten();
+    let mut snapshot = selected.then(|| selection_snapshot(view, &page, old_scale)).flatten();
+    let mut frozen = page.frozen.take().filter(|old| {
+        snapshot.as_ref().map_or(dragging, |(now, _)| now.range == old.range && now.value == old.value)
+    });
     page.projection = None;
+    page.selection_changed = false;
     if old_style != Some(style) { page = Page::new(); }
+    let mut redacted = false;
     if let Row::Answer { text, reply } = &entry.row {
         if page.revision != Some((entry.revision, streaming)) {
-            update(p, pal, index, entry.id, Some(cache), &mut page, &entry.row, width, size, hc, streaming, failure);
+            redacted = update(p, pal, index, entry.id, Some(cache), redactor, &mut page, &entry.row, width, size, hc, streaming, failure);
+        }
+        if redacted {
+            view.clear_selection();
+            view.cancel();
+            cache.borrow_mut().forget(entry.id);
+            frozen = None;
+            snapshot = None;
         }
         if frozen.is_none() {
-            if let Some((range, value, scopes, before)) = snapshot {
+            if let Some((before, scopes)) = snapshot {
+                let range = before.range;
                 let geometry = transcript::RowFlow::new(&page.items, 0.0, 0.0);
                 let flow = geometry.flow(p.scale);
                 let actual = selection_scrollers(&geometry, range);
-                if view.selection(&flow) != Some(range) || actual != scopes || view.selected_text(&flow) != value {
+                if view.selection(&flow) != Some(range) || actual != scopes || view.selected_text(&flow) != before.value {
                     frozen = Some(before);
                 }
             }
@@ -911,21 +951,31 @@ pub(super) fn measure(p: &mut Painter, pal: Palette, index: usize, entry: &mut l
             if old_style != Some(style) {
                 let incomplete = Row::Answer { text: text[..keep.source_end].into(), reply: reply.clone() };
                 let mut at_width = Page::new();
-                update(p, pal, index, entry.id, Some(cache), &mut at_width, &incomplete, width, size, hc,
+                update(p, pal, index, entry.id, Some(cache), redactor, &mut at_width, &incomplete, width, size, hc,
                     keep.streaming, failure);
-                keep.items = at_width.items.into_iter().filter(|item| (keep.first..=keep.last).contains(&item.source)).collect();
+                let pieces = transcript::RowFlow::new(&keep.items, 0.0, 0.0).pieces.iter().map(|piece| piece.key()).collect();
+                keep.items = selected_items(&at_width.items, keep.first, keep.last, &pieces);
             }
-            page.projection = Some(project_frozen(p, pal, index, entry.id, cache, &page.items, keep, text, width, size, hc, streaming));
+            let (items, height, projection_redacted) =
+                project_frozen(p, pal, index, entry.id, cache, redactor, &page.items, keep, text, width, size, hc, streaming);
+            if projection_redacted {
+                view.clear_selection();
+                view.cancel();
+                frozen = None;
+                redacted = true;
+            } else {
+                page.projection = Some((items, height));
+            }
         }
     } else {
-        page = make_row(p, pal, index, entry.id, Some(cache), &entry.row, width, size, hc, failure);
+        page = make_row(p, pal, index, entry.id, Some(cache), redactor, &entry.row, width, size, hc, failure);
     }
     page.frozen = frozen;
     page.revision = Some((entry.revision, streaming));
     page.keep_layouts(cache, true);
     let height = page.shown_height();
     entry.page = Some(page);
-    height
+    (height, redacted)
 }
 
 type Endpoints = ((u64, usize), (u64, usize));
@@ -938,22 +988,41 @@ fn selection_scrollers(geometry: &transcript::RowFlow<'_>, (a, b): Endpoints) ->
 }
 
 fn selection_snapshot(view: &mdshared_ui::seltext::rich::RichView, page: &Page, scale: f32)
-    -> Option<(Endpoints, String, Vec<(u64, Option<u64>)>, Frozen)> {
+    -> Option<(Frozen, Vec<(u64, Option<u64>)>)> {
     let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
     let flow = geometry.flow(scale);
     let range = view.selection(&flow)?;
     let first = (range.0.0 >> 32) as usize;
     let last = (range.1.0 >> 32) as usize;
     let source_end = page.shown().iter().find(|item| item.source > last).map_or(page.answer_len, |item| item.source);
-    let items = page.shown().iter().filter(|item| (first..=last).contains(&item.source)).cloned().collect();
-    let fence = page.fence.as_ref().filter(|fence| fence.source == last).cloned();
-    let frozen = Frozen { items, first, last, source_end, fence, streaming: page.revision.is_some_and(|(_, streaming)| streaming) };
-    Some((range, view.selected_text(&flow), selection_scrollers(&geometry, range), frozen))
+    let scopes = selection_scrollers(&geometry, range);
+    let pieces = scopes.iter().map(|(key, _)| *key).collect();
+    let items = selected_items(page.shown(), first, last, &pieces);
+    let fence = page.fence.as_ref().or_else(|| page.frozen.as_ref()?.fence.as_ref())
+        .filter(|fence| fence.source == last).cloned();
+    let frozen = Frozen { items, range, value: view.selected_text(&flow), first, last, source_end, fence,
+        streaming: page.revision.is_some_and(|(_, streaming)| streaming) };
+    Some((frozen, scopes))
+}
+
+/// Keep only the affected text in a scroller. Its unselected lines come from the current parse.
+fn selected_items(items: &[Item], first: usize, last: usize, pieces: &HashSet<u64>) -> Vec<Item> {
+    items.iter().filter(|item| (first..=last).contains(&item.source)).map(|item| {
+        let Shape::Scroll { children, extent, horizontal, ordered_lines, key } = &item.shape else {
+            return item.clone();
+        };
+        let children = children.iter().filter(|child| match &child.shape {
+            Shape::Text(text) => text.key.is_some_and(|key| pieces.contains(&key)),
+            _ => false,
+        }).cloned().collect();
+        Item { rect: item.rect, source: item.source,
+            shape: Shape::Scroll { children, extent: *extent, horizontal: *horizontal, ordered_lines: *ordered_lines, key: *key } }
+    }).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn project_frozen(p: &mut Painter, pal: Palette, row: usize, row_id: u64, cache: &std::cell::RefCell<transcript::Layouts>,
-    canonical: &[Item], frozen: &Frozen, source: &str, width: f32, size: f32, hc: bool, streaming: bool) -> (Vec<Item>, f32) {
+    redactor: &ai::redact::Redactor, canonical: &[Item], frozen: &Frozen, source: &str, width: f32, size: f32, hc: bool, streaming: bool) -> (Vec<Item>, f32, bool) {
     fn add_group(page: &mut Page, source: &[Item]) {
         let Some(top) = source.iter().map(|item| item.rect.y).min_by(f32::total_cmp) else { return; };
         let delta = if page.items.is_empty() { 0.0 } else { page.height + 8.0 } - top;
@@ -968,8 +1037,10 @@ fn project_frozen(p: &mut Painter, pal: Palette, row: usize, row_id: u64, cache:
     let end = canonical.partition_point(|item| item.source <= frozen.last);
     let new_boundary = canonical.get(end).map_or(source.len(), |item| item.source);
     add_group(&mut result, &canonical[..start]);
+    let redacted = Cell::new(false);
     let mut flow = Flow { p, pal, size, row, high_contrast: hc, draft_count: 0, reply: None, draft_failure: None,
-        row_id, cache: Some(cache), source: frozen.last, next_key: Cell::new(u32::MAX - 1) };
+        row_id, cache: Some(cache), redactor, redacted: &redacted, source: frozen.last,
+        next_key: Cell::new(0x8000_0000 | (frozen.source_end as u32 & 0x3fff_ffff)) };
     if let Some(fence) = &frozen.fence {
         let old_block = frozen.items.iter().find_map(|item| match &item.shape {
             Shape::Scroll { children, .. } if item.source == frozen.last => Some(children),
@@ -984,21 +1055,7 @@ fn project_frozen(p: &mut Painter, pal: Palette, row: usize, row_id: u64, cache:
         let item = &mut result.items[n - 1];
         if let (Some(old_block), Shape::Scroll { children, extent, .. }) = (old_block, &mut item.shape) {
             let top = item.rect.y;
-            for (i, old) in old_block.iter().enumerate() {
-                let Shape::Text(old_text) = &old.shape else { continue; };
-                if old_text.key.is_none() { continue; }
-                if let Some(new) = children.get_mut(i) {
-                    if matches!(&new.shape, Shape::Text(new_text) if !new_text.text.starts_with(&old_text.text)) {
-                        let y = new.rect.y;
-                        *new = old.clone();
-                        new.rect.y = y;
-                        *extent = extent.max(new.rect.right() + 8.0);
-                    }
-                } else {
-                    children.push(old.clone());
-                    *extent = extent.max(old.rect.right() + 8.0);
-                }
-            }
+            restore_selected_children(children, old_block, extent);
             if let Some(last) = children.last() {
                 item.rect.h = last.rect.bottom() + 6.0 + bar_band(width, *extent);
                 result.height = top + item.rect.h;
@@ -1006,7 +1063,19 @@ fn project_frozen(p: &mut Painter, pal: Palette, row: usize, row_id: u64, cache:
             }
         }
     } else {
-        add_group(&mut result, &frozen.items);
+        let mut group = frozen.items.clone();
+        for item in &mut group {
+            let Shape::Scroll { children, extent, key, .. } = &mut item.shape else { continue; };
+            if let Some((current, width)) = canonical[start..end].iter().find_map(|item| match &item.shape {
+                Shape::Scroll { children, extent, key: new_key, .. } if new_key == key => Some((children, extent)),
+                _ => None,
+            }) {
+                let affected = std::mem::replace(children, current.clone());
+                *extent = extent.max(*width);
+                restore_selected_children(children, &affected, extent);
+            }
+        }
+        add_group(&mut result, &group);
         let added = visible_text(source.get(frozen.source_end..new_boundary).unwrap_or(""));
         if !added.is_empty() {
             result.source = frozen.last;
@@ -1015,7 +1084,26 @@ fn project_frozen(p: &mut Painter, pal: Palette, row: usize, row_id: u64, cache:
         }
     }
     add_group(&mut result, &canonical[end..]);
-    (result.items, result.height)
+    (result.items, result.height, redacted.get())
+}
+
+fn restore_selected_children(children: &mut Vec<Item>, affected: &[Item], extent: &mut f32) {
+    let key = |item: &Item| match &item.shape { Shape::Text(text) => text.key, _ => None };
+    let mut left: HashMap<_, _> = affected.iter().filter_map(|item| Some((key(item)?, item))).collect();
+    for item in children.iter_mut() {
+        let Some(old) = key(item).and_then(|key| left.remove(&key)) else { continue; };
+        if let (Shape::Text(shown), Shape::Text(previous)) = (&item.shape, &old.shape) {
+            if shown.text.starts_with(&previous.text) { continue; }
+            let y = item.rect.y;
+            *item = old.clone();
+            item.rect.y = y;
+            *extent = extent.max(item.rect.right() + 8.0);
+        }
+    }
+    let mut missing = left.into_values().cloned().collect::<Vec<_>>();
+    missing.sort_by(|a, b| a.rect.y.total_cmp(&b.rect.y).then_with(|| a.rect.x.total_cmp(&b.rect.x)));
+    for item in &missing { *extent = extent.max(item.rect.right() + 8.0); }
+    children.extend(missing);
 }
 
 
@@ -1116,6 +1204,129 @@ mod rich_tests {
     use super::*;
     use mdshared_ui::seltext::rich::{RichView, Target};
 
+    fn select_word(log: &mut Log, word: &str, scale: f32) {
+        let entry = &mut log.rows[0];
+        let page = entry.page.as_mut().unwrap();
+        let item = page.shown().iter().find(|item| matches!(&item.shape, Shape::Text(t) if t.text.contains(word))).unwrap();
+        let Shape::Text(text) = &item.shape else { unreachable!() };
+        let start = text.text.find(word).unwrap();
+        let layout = text.layout.as_deref().unwrap();
+        let cursor = |i| parley_panel::Cursor::from_byte_index(layout, i, parley_panel::Affinity::Downstream);
+        let fragment = parley_panel::Selection::new(cursor(start), cursor(start + word.len())).geometry(layout)[0].0;
+        let x = item.rect.x + (fragment.x0 + fragment.x1) as f32 / (2.0 * scale);
+        let y = item.rect.y + (fragment.y0 + fragment.y1) as f32 / (2.0 * scale);
+        let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+        let flow = geometry.flow(scale);
+        let view = entry.rich.as_mut().unwrap();
+        view.press(&flow, x, y, Mods::default(), 2, std::time::Instant::now());
+        view.release(&flow, x, y);
+        assert_eq!(view.selected_text(&flow), word);
+        page.selection_changed();
+    }
+
+    #[test]
+    fn second_selection_replaces_the_old_frozen_range() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.event(AnswerEvent::Text("**Thursday".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            select_word(&mut log, "Thursday", p.scale);
+            log.event(AnswerEvent::Text("**\n\n**Friday".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            assert!(log.rows[0].page.as_ref().unwrap().has_frozen_selection());
+
+            select_word(&mut log, "Friday", p.scale);
+            log.event(AnswerEvent::Text("**".into()), None);
+            log.event(AnswerEvent::Done, None);
+            measure_answer(p, &mut log, 270.0);
+            let entry = &log.rows[0];
+            let page = entry.page.as_ref().unwrap();
+            let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+            assert_eq!(entry.rich.as_ref().unwrap().selected_text(&geometry.flow(p.scale)), "Friday");
+            assert!(page.readable().starts_with("Thursday\n"));
+        }, 1.0);
+    }
+
+    #[test]
+    fn newly_assembled_key_invalidates_a_frozen_projection_before_selection_or_link_layout() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.set_redactor(ai::redact::Redactor::new(["preview-key-alpha-2026"]));
+            log.event(AnswerEvent::Text("**Thursday".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            select_word(&mut log, "Thursday", p.scale);
+            log.event(AnswerEvent::Text("**\n\n[**preview-key**-alpha".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            assert!(log.rows[0].page.as_ref().unwrap().has_frozen_selection());
+            log.event(AnswerEvent::Text("-2026](https://example.test/hidden)".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            let entry = &log.rows[0];
+            let page = entry.page.as_ref().unwrap();
+            let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+            let view = entry.rich.as_ref().unwrap();
+            assert!(!page.has_frozen_selection());
+            assert_eq!(view.selected_text(&geometry.flow(p.scale)), "");
+            assert!(view.targets(&geometry.flow(p.scale)).is_empty());
+            assert_eq!(page.readable(), "Thursday\n[redacted key]");
+        }, 1.0);
+    }
+
+    #[test]
+    fn selection_snapshot_retains_one_piece_in_a_long_scroller() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.event(AnswerEvent::Text(format!("~~~email\n{}Target", "unchanged line\n".repeat(500))), None);
+            measure_answer(p, &mut log, 270.0);
+            let entry = &mut log.rows[0];
+            let page = entry.page.as_ref().unwrap();
+            let scroll = page.shown().iter().find(|item| matches!(item.shape, Shape::Scroll { .. })).unwrap();
+            let Shape::Scroll { children, .. } = &scroll.shape else { unreachable!() };
+            assert!(children.len() > 500);
+            let line = children.last().unwrap();
+            let x = scroll.rect.x + line.rect.x + 13.0;
+            let y = scroll.rect.y + line.rect.cy();
+            let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+            let flow = geometry.flow(p.scale);
+            let view = entry.rich.as_mut().unwrap();
+            view.press(&flow, x, y, Mods::default(), 2, std::time::Instant::now());
+            view.release(&flow, x, y);
+            let (snapshot, _) = selection_snapshot(view, page, p.scale).unwrap();
+            assert_eq!(snapshot.value, "Target");
+            let saved: usize = snapshot.items.iter().map(|item| match &item.shape {
+                Shape::Scroll { children, .. } => children.len(),
+                _ => 0,
+            }).sum();
+            assert_eq!(saved, 1);
+            log.event(AnswerEvent::Text("\n~~~".into()), None);
+            log.event(AnswerEvent::Done, None);
+            measure_answer(p, &mut log, 270.0);
+            let page = log.rows[0].page.as_ref().unwrap();
+            assert!(page.readable().starts_with(&"unchanged line\n".repeat(500)));
+        }, 1.0);
+    }
+
+    #[test]
+    fn sibling_lists_keep_distinct_link_hit_targets() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.event(AnswerEvent::Text("- [Read](https://a.test)\n+ [Pay](https://b.test)".into()), None);
+            log.event(AnswerEvent::Done, None);
+            measure_answer(p, &mut log, 270.0);
+            let entry = &mut log.rows[0];
+            let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), 0.0, 0.0);
+            let flow = geometry.flow(p.scale);
+            let view = entry.rich.as_mut().unwrap();
+            let targets = view.targets(&flow);
+            assert_eq!(targets.len(), 2);
+            assert_ne!(targets[0].target, targets[1].target);
+            let pay = &targets[1];
+            let (x, y) = (pay.rects[0].cx(), pay.rects[0].cy());
+            view.press(&flow, x, y, Mods::default(), 1, std::time::Instant::now());
+            let mdshared_ui::seltext::rich::Outcome::Activated(target) = view.release(&flow, x, y) else { panic!("Pay did not activate") };
+            assert_eq!(geometry.link(target), Some(("Pay", "https://b.test")));
+        }, 1.0);
+    }
+
     fn painter_test(check: impl FnOnce(&mut Painter<'_>), scale: f32) {
         let mut bitmap = mdshared_text::Bitmap::new(680, 440);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -1124,7 +1335,7 @@ mod rich_tests {
 
     fn measure_answer(p: &mut Painter, log: &mut Log, width: f32) {
         let entry = &mut log.rows[0];
-        let height = measure(p, mdshared_ui::theme::LIGHT, 0, entry, &log.layouts, width, 13.0, false, log.streaming == Some(0), None);
+        let (height, _) = measure(p, mdshared_ui::theme::LIGHT, 0, entry, &log.layouts, &log.redactor, width, 13.0, false, log.streaming == Some(0), false, None);
         log.feed.set_height(0, height);
     }
 

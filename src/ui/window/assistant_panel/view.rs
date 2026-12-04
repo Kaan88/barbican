@@ -84,6 +84,10 @@ pub(super) struct View {
     demo_anchor: Option<(usize, f64)>,
     demo_contrast: bool,
     accessible: HashMap<mdshared_ui::a11y::accesskit::NodeId, (Hit, Option<u64>)>,
+    a11y_stamp: Option<accessibility::Stamp>,
+    a11y_nodes: Option<accessibility::Nodes>,
+    #[cfg(test)]
+    a11y_builds: usize,
     bars: Vec<Scrollbar>,
     offsets: HashMap<ScrollId, f32>,
     bar_drag: Option<(ScrollId, f32)>,
@@ -99,15 +103,24 @@ pub(super) struct View {
 }
 
 impl View {
-    pub fn blur(&mut self) {
+    fn cancel_rich(&mut self, log: &mut Log) {
+        self.armed_link = None;
+        let timer = self.timer_row.take();
+        if let Some(id) = self.drag_row.take().or(timer) {
+            if let Some(view) = log.rows.iter_mut().find(|entry| entry.id == id).and_then(|entry| entry.rich.as_mut()) {
+                view.cancel();
+            }
+        }
+    }
+
+    pub fn blur(&mut self, log: &mut Log) {
+        self.cancel_rich(log);
         self.focus = None;
         self.reveal_pending = false;
         self.close_confirmation = None;
         self.pressed = None;
         self.menu = None;
         if let Some(popup) = self.settings_popover.as_mut() { popup.close(); }
-        self.drag_row = None;
-        self.armed_link = None;
         self.bar_drag = None;
         self.ime = false;
         self.caret = None;
@@ -143,41 +156,41 @@ impl View {
 
     pub fn cancel_draft_load(&mut self) { self.draft_load = None; }
 
-    pub fn invalidate_geometry(&mut self) {
+    pub fn invalidate_geometry(&mut self, log: &mut Log) {
+        self.cancel_rich(log);
         self.pressed = None;
         self.hit_rects.clear();
         self.card_painted.clear();
         self.card_samples.clear();
         self.links.clear();
         self.accessible.clear();
+        self.a11y_nodes = None;
         self.rich_rows.clear();
         self.bars.clear();
         self.input = None;
         self.caret = None;
         self.context = None;
         self.selection_tip = None;
-        self.drag_row = None;
         self.hover_row = None;
-        self.armed_link = None;
         self.bar_drag = None;
         self.menu = None;
         self.menu_row = None;
     }
 
-    pub fn hide(&mut self) {
+    pub fn hide(&mut self, log: &mut Log) {
         self.presented = None;
         self.covered.clear();
         self.focus_after_draw = false;
-        self.blur();
-        self.invalidate_geometry();
+        self.blur(log);
+        self.invalidate_geometry(log);
         self.cancel_draft_load();
         self.grip = None;
     }
 
-    pub(super) fn forget_unplaced_panel(&mut self, panel: Rect) -> bool {
+    pub(super) fn forget_unplaced_panel(&mut self, panel: Rect, log: &mut Log) -> bool {
         if panel.w > 0.0 && panel.h > 0.0 { return false; }
         let had_panel = self.is_presented() || self.focus.is_some() || self.focus_after_draw;
-        if had_panel { self.hide(); }
+        if had_panel { self.hide(log); }
         had_panel
     }
 
@@ -279,9 +292,9 @@ impl View {
         (self.hit(x, y) == Some(pressed) && self.action_ready(pressed, input, guard_time)).then_some(pressed)
     }
 
-    pub fn clear_log(&mut self) {
-        self.blur();
-        self.invalidate_geometry();
+    pub fn clear_log(&mut self, log: &mut Log) {
+        self.blur(log);
+        self.invalidate_geometry(log);
         self.grip = None;
         self.active_row = None;
         self.timer_row = None;
@@ -707,12 +720,19 @@ impl Shell {
             let width = body.w - 24.0;
             let failure = paint.view.draft_failure.as_ref().map(|(i, n, action, message)| (*i, *n, *action, message.as_str()));
             let mut measured = std::collections::BTreeSet::new();
+            let mut masked_rows = Vec::new();
+            let drag_row = paint.view.drag_row;
             let mut measure = |i: usize, log: &mut Log, p: &mut Painter| {
                 if !measured.insert(i) { return; }
                 let failure = failure.filter(|(row, ..)| *row == i).map(|(_, n, action, message)| (n, action, message));
-                let height = render::measure(p, pal, i, &mut log.rows[i], &log.layouts, width, size, hc,
-                    log.streaming == Some(i), failure);
-                log.feed.set_height(i, height);
+                let dragging = drag_row == Some(log.rows[i].id);
+                let (height, masked) = render::measure(p, pal, i, &mut log.rows[i], &log.layouts, &log.redactor, width, size, hc,
+                    log.streaming == Some(i), dragging, failure);
+                if masked {
+                    masked_rows.push(log.rows[i].id);
+                    log.accessibility_revision += 1;
+                }
+                if log.feed.set_height(i, height) { log.accessibility_revision += 1; }
             };
             if let Some(first) = log.dirty.take() {
                 for i in first..log.rows.len() {
@@ -735,6 +755,13 @@ impl Shell {
                 let visible = log.feed.visible();
                 for i in visible.clone() { measure(i, log, paint.p); }
                 if visible == log.feed.visible() { break; }
+            }
+            if paint.view.menu_row.is_some_and(|id| masked_rows.contains(&id)) {
+                paint.view.menu = None;
+                paint.view.menu_row = None;
+            }
+            if paint.view.drag_row.is_some_and(|id| masked_rows.contains(&id)) {
+                paint.view.cancel_rich(log);
             }
             for i in log.feed.visible() {
                 let entry = &mut log.rows[i];
@@ -827,7 +854,6 @@ impl Shell {
     pub(in crate::ui::window) fn finish_ai_frame(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame, damage: Rect, covered: Vec<Rect>) {
         let was_ready = self.ai_presented_in(f);
         let (repaint, samples) = self.ai.view.record_geometry(f.assistant, damage, covered, self.ai.prompt.menu_open());
-        cx.accessibility_changed();
         let hardware = !self.demo_approval_automation();
         self.ai.view.card_samples = samples.into_iter().map(|(hit, rect)| {
             let sample = hardware.then(|| FrameSample::paint_at(p, rect.x + rect.w.min(6.0) / 2.0,
@@ -867,12 +893,7 @@ impl Shell {
 
     pub(in crate::ui::window) fn ai_cancel_press(&mut self) {
         self.ai.view.pressed = None;
-        self.ai.view.armed_link = None;
-        if let Some(id) = self.ai.view.drag_row.take().or(self.ai.view.timer_row) {
-            if let Some(view) = self.ai.log.rows.iter_mut().find(|entry| entry.id == id).and_then(|entry| entry.rich.as_mut()) {
-                view.cancel();
-            }
-        }
+        self.ai.view.cancel_rich(&mut self.ai.log);
     }
 
     pub(in crate::ui::window) fn ai_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
@@ -1145,6 +1166,11 @@ impl Shell {
     }
 
     fn ai_write_clipboard(&mut self, text: &str) -> bool {
+        let safe;
+        let text = if self.ai.log.redactor.contains_key(text) {
+            safe = self.ai.log.safe_text(text);
+            &safe
+        } else { text };
         if self.demo && self.background {
             self.ai.view.demo_copy = Some(text.into());
             true
@@ -1155,7 +1181,7 @@ impl Shell {
 
     fn ai_draft(&mut self, cx: &mut Cx<'_, Msg>, row: usize, n: usize, action: DraftAction) {
         let Some(log::Entry { row: Row::Answer { text, reply }, .. }) = self.ai.log.rows.get(row) else { return; };
-        let Some(text) = render::draft_text(text, n) else { return; };
+        let Some(text) = render::draft_text(text, n).map(|text| self.ai.log.safe_text(&text)) else { return; };
         let reply = reply.clone();
         if action == DraftAction::Copy {
             self.ai_copy(cx, Hit::Draft(row, n, action), &text);
@@ -1248,9 +1274,13 @@ impl Shell {
     }
 
     fn ai_active_row(&self) -> Option<PresentedRow> {
-        self.ai.view.active_row.and_then(|id| self.ai_rich_row(id))
-            .or_else(|| self.ai.view.rich_rows.iter().copied()
-                .find(|row| intersection(self.ai.view.body, row.rect).h > 0.0))
+        let link_row = match self.ai.view.focus {
+            Some(Hit::Link(index, ..)) => self.ai.log.rows.get(index).map(|entry| entry.id),
+            _ => None,
+        };
+        link_row.into_iter().chain(self.ai.view.active_row)
+            .chain(self.ai.view.rich_rows.iter().filter(|row| intersection(self.ai.view.body, row.rect).h > 0.0).map(|row| row.id))
+            .find_map(|id| self.ai_rich_row(id))
     }
 
     fn ai_use_row(&mut self, id: u64) {
@@ -1266,17 +1296,23 @@ impl Shell {
     fn ai_enter_transcript(&mut self) {
         let visible = |row: &PresentedRow| intersection(self.ai.view.body, row.rect).h > 0.0;
         let next = self.ai.view.active_row.and_then(|id| self.ai_rich_row(id)).filter(visible)
-            .or_else(|| self.ai.view.rich_rows.iter().copied().find(visible));
+            .or_else(|| self.ai.view.rich_rows.iter().filter(|row| visible(row)).find_map(|row| self.ai_rich_row(row.id)));
         if let Some(row) = next { self.ai_use_row(row.id); }
     }
 
     fn ai_row_event(&mut self, cx: &mut Cx<'_, Msg>, row: PresentedRow, event: &Event) -> Outcome {
         let entry = &mut self.ai.log.rows[row.index];
-        let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
+        let page = entry.page.as_mut().unwrap();
+        let watching = page.has_frozen_selection();
+        let geometry = transcript::RowFlow::new(page.shown(), row.rect.x + 12.0, row.rect.y);
         let flow = geometry.flow(row.scale);
         let view = entry.rich.as_mut().unwrap();
+        let before = watching.then(|| view.selection(&flow));
         let outcome = view.on_event(cx, &flow, event);
         self.ai.view.timer_row = view.deadline().map(|_| row.id);
+        if before.is_some_and(|old| old != view.selection(&flow)) && page.selection_changed() {
+            self.ai.log.mark_dirty(row.index);
+        }
         outcome
     }
 
@@ -1292,7 +1328,7 @@ impl Shell {
         let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
         let Some(href) = geometry.presented_href(target, expected) else { return; };
         let href = href.to_owned();
-        let off = self.ai_link_off(&entry.source);
+        let off = self.ai_link_off();
         if let rich::Target::Link { piece, id } = target {
             self.ai.view.focus = Some(Hit::Link(row.index, piece, id));
         }
@@ -1325,7 +1361,11 @@ impl Shell {
         self.ai_use_row(row.id);
         let entry = &mut self.ai.log.rows[row.index];
         let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
-        entry.rich.as_mut().unwrap().select_all(&geometry.flow(row.scale));
+        if entry.rich.as_mut().unwrap().select_all(&geometry.flow(row.scale))
+            && entry.page.as_mut().unwrap().selection_changed()
+        {
+            self.ai.log.mark_dirty(row.index);
+        }
     }
 
 
@@ -1345,8 +1385,9 @@ impl Shell {
             order.sort_by(|(a, ar), (b, br)| {
                 let section = |hit: Hit, rect: &Rect| match hit {
                     Hit::Transcript => 1,
-                    Hit::Prompt => 3,
-                    Hit::Send | Hit::Stop => 4,
+                    Hit::Actions | Hit::ClearSelection => 3,
+                    Hit::Prompt => 4,
+                    Hit::Send | Hit::Stop => 5,
                     _ if hit.feed_row().is_some() || rect.y >= v.body.y => 2,
                     _ => 0,
                 };
@@ -1375,7 +1416,7 @@ impl Shell {
                 .map(|row| (row, rich::Target::Link { piece, id }))
         } else { None };
         if k.mods.ctrl && !k.mods.alt && matches!(name, KeyName::Char('a' | 'A' | 'c' | 'C')) {
-            if let Some(row) = target.map(|(row, _)| row).or_else(|| self.ai_active_row()) {
+            if let Some(row) = self.ai_active_row() {
                 self.ai_use_row(row.id);
                 let name = if matches!(name, KeyName::Char('a' | 'A')) { KeyName::Char('a') } else { KeyName::Char('c') };
                 let key = Event::Key(KeyPress { name: Some(name), ..k.clone() });
@@ -1691,7 +1732,7 @@ mod tests {
         let response = response.unwrap();
         let area = Rect::new(0.0, 0.0, 300.0, 400.0);
         let mut tree = a11y::Tree::new(a11y::id("test"));
-        let (region, _) = panel.accessibility_tree(area, true, false, &mut tree);
+        let (region, _) = panel.accessibility_tree(area, 1.0, true, false, &mut tree);
         tree.add(tree.root(), a11y::window("Test", 1.0, vec![region]));
         let node = a11y::id(&format!("assistant.row.{}.approve", panel.log.rows[0].id));
         let update = tree.end(tree.root());
@@ -1706,6 +1747,94 @@ mod tests {
         assert_eq!(panel.log.pending, Some(0));
         assert_eq!(response.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(panel.view.keyboard_action(&activation_key(KeyName::Enter), None, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn accesskit_approval_focus_respects_the_prompt_and_requires_a_new_painted_delay() {
+        let mut panel = Panel::default();
+        panel.open = true;
+        let (event, reply) = approval_event("Approve the review", tools::Approve {
+            report_after: false, html_links: None, name: "send_message", details: None,
+            confirm_label: None, always: true, danger: true,
+        });
+        panel.event(event);
+        let hit = Hit::Approve(0);
+        let panel_rect = Rect::new(0.0, 0.0, 300.0, 300.0);
+        let rect = Rect::new(10.0, 10.0, 70.0, 25.0);
+        let start = Instant::now();
+        let guard = Duration::from_millis(500);
+        let enter = activation_key(KeyName::Enter);
+        panel.view.hit_rects.push((hit, rect));
+        panel.view.record_draw(panel_rect, panel_rect, start, vec![], false);
+        panel.view.focus = Some(Hit::Prompt);
+        panel.prompt.set_text("unsent text");
+        assert!(!panel.accessible_approval_focus(hit, false));
+        assert_eq!(panel.view.focus, Some(Hit::Prompt));
+        panel.prompt.set_text("");
+        panel.prompt.set_preedit(mdshared_ui::textfield::Preedit::new("か".into(), Some((0, 3))));
+        panel.view.ime = true;
+        assert!(panel.accessible_approval_focus(hit, false));
+        assert!(panel.prompt.preedit().is_none());
+        assert!(!panel.view.ime);
+        let queued = Some(InputTime::new(start + 2 * guard, None));
+        assert_eq!(panel.view.keyboard_action(&enter, queued, guard), None);
+        panel.view.record_draw(panel_rect, panel_rect, start + 2 * guard, vec![], false);
+        assert_eq!(panel.view.keyboard_action(&enter, queued, guard), None);
+        let deliberate = Some(InputTime::new(start + 3 * guard, None));
+        assert_eq!(panel.view.keyboard_action(&enter, deliberate, guard), Some(hit));
+        assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn unchanged_frames_rebuild_no_accesskit_nodes() {
+        use mdshared_ui::a11y;
+        let mut panel = Panel::default();
+        let rect = Rect::new(0.0, 0.0, 300.0, 400.0);
+        let mut tree = a11y::Tree::new(a11y::id("assistant.test"));
+        let rebuild = |panel: &mut Panel, tree: &mut a11y::Tree, area, focused| {
+            let changed = panel.accessibility_dirty(Some(area), 1.0, focused, false);
+            tree.begin();
+            let (region, focus) = panel.accessibility_tree(area, 1.0, focused, false, tree);
+            tree.add(tree.root(), a11y::window("Test", 1.0, vec![region]));
+            tree.end(focus.unwrap_or(tree.root()));
+            changed
+        };
+        assert!(rebuild(&mut panel, &mut tree, rect, true));
+        for _ in 0..60 { assert!(!rebuild(&mut panel, &mut tree, rect, true)); }
+        assert_eq!(panel.view.a11y_builds, 1);
+        panel.event(AnswerEvent::Text("A streamed answer".into()));
+        assert!(rebuild(&mut panel, &mut tree, rect, true));
+        panel.view.focus = Some(Hit::Transcript);
+        assert!(rebuild(&mut panel, &mut tree, rect, true));
+        panel.view.body = rect;
+        assert!(rebuild(&mut panel, &mut tree, rect, true));
+        assert_eq!(panel.view.a11y_builds, 4);
+    }
+
+    #[test]
+    fn invalidating_or_blurring_cancels_an_armed_richview_drag() {
+        for blur in [false, true] {
+            let mut panel = Panel::default();
+            panel.event(AnswerEvent::Text("[Target](https://example.test)".into()));
+            let mut bitmap = mdshared_text::Bitmap::new(400, 400);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+            let entry = &mut panel.log.rows[0];
+            let page = render::row(&mut painter, mdshared_ui::theme::LIGHT, 0, &entry.row, 300.0, 13.0, false, None);
+            let geometry = transcript::RowFlow::new(page.shown(), 12.0, 20.0);
+            let flow = geometry.flow(1.0);
+            let rich = entry.rich.as_mut().unwrap();
+            let rect = rich.targets(&flow)[0].rects[0];
+            let (x, y) = (rect.cx(), rect.cy());
+            let now = Instant::now();
+            rich.press(&flow, x, y, Mods::default(), 1, now);
+            panel.view.drag_row = Some(entry.id);
+            if blur { panel.view.blur(&mut panel.log); } else { panel.view.invalidate_geometry(&mut panel.log); }
+            let rich = panel.log.rows[0].rich.as_mut().unwrap();
+            assert!(!rich.release(&flow, x, y).taken());
+            rich.pointer_move(&flow, x + 80.0, y, now);
+            assert!(!rich.has_selection());
+        }
     }
 
     #[test]
@@ -1933,7 +2062,7 @@ mod tests {
             assert_eq!(sh.ai.width_hidden, !dpi_settling);
             assert!(!sh.ai_fits_layout(narrow_room));
             assert!(!sh.ai.view.presented_in(Rect::default()));
-            sh.ai.view.forget_unplaced_panel(Rect::default());
+            sh.ai.view.forget_unplaced_panel(Rect::default(), &mut sh.ai.log);
             assert!(sh.ai.view.focus.is_none());
 
             for key in [KeyName::Enter, KeyName::Space] {
@@ -2049,7 +2178,7 @@ mod tests {
     fn hiding_or_losing_a_splitter_grab_cannot_commit_the_trial_width() {
         let mut view = View { grip: Some(Grip { offset: 2.0, width: Some(525.0) }), ..View::default() };
         view.add(Hit::Send, Rect::new(0.0, 0.0, 40.0, 20.0), true);
-        view.hide();
+        view.hide(&mut Log::default());
         assert_eq!(view.hit(3.0, 3.0), None);
         assert_eq!(view.drag_width(), None);
         assert_eq!(view.finish_drag(true), None);

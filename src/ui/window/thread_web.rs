@@ -1068,7 +1068,7 @@ impl Shell {
             let images = self.rx.cards.images.contains(&id);
             let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &prefs);
             let links_off = crate::ui::actions::links_off_at_open(&m, false);
-            if links_off { self.ai_note_links_off(&id); }
+            self.ai_note_link_policy(&id, crate::assistant::tools::mail::message_links_off(&m));
             let w = &mut self.rx.cards.webs[at];
             w.web.set_links_off(links_off);
             w.seq = w.web.show(&html, script, &page_bg);

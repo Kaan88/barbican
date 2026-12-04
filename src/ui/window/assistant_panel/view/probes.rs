@@ -8,6 +8,44 @@ impl Shell {
             (first, feed.scroll() - feed.top(first))
         };
         match verb {
+            "text-review" => {
+                match arg {
+                    "reader-a" | "reader-b" => {
+                        let off = arg == "reader-a";
+                        let id = crate::unified::row_id("demo-review", Some(if off { "a" } else { "b" }), "shared-id");
+                        let keywords = if off { json!({"$phishing": true}) } else { json!({}) };
+                        let message = json!({"id": id, "threadId": arg, "keywords": keywords, "subject": "Review fixture"});
+                        let old = std::mem::replace(&mut self.rx.demo_thread, vec![message]);
+                        self.open_message_with_policy(cx, &id, false, false);
+                        self.rx.demo_thread = old;
+                    }
+                    "close-reader" => self.close_reader(cx),
+                    "reset" => self.ai_click(cx, Hit::Reset),
+                    "passage-blocked" => {
+                        let Some(row) = self.reader.guard.current().map(str::to_owned) else { return "error reader unavailable".into(); };
+                        let message = self.rx.msg.as_deref().cloned();
+                        self.ai_passage(cx, row, message, "Highlighted text", true, prompts::PassageAsk::Ask);
+                    }
+                    "configure-key" => {
+                        self.ai.log.set_redactor(ai::redact::Redactor::new(["preview-key-alpha-2026"]));
+                    }
+                    "menu-key" => self.event(cx, Event::MenuKey { mods: Mods::default(), repeat: false }),
+                    "stale-copy" => {
+                        let Some(row) = self.ai_active_row() else { return "error no transcript row".into(); };
+                        self.ai_draft_error(row.index, 0, DraftAction::New, "Demo stale layout".into());
+                        self.ai.view.rich_rows.retain(|item| item.id == row.id);
+                        self.ai.view.active_row = None;
+                        self.ai.view.focus = Some(Hit::Transcript);
+                        self.ai.view.demo_copy = None;
+                        for key in ['a', 'c'] {
+                            self.event(cx, Event::Key(KeyPress { name: Some(KeyName::Char(key)),
+                                mods: Mods { ctrl: true, ..Mods::default() }, text: None, repeat: false }));
+                        }
+                        self.event(cx, Event::MenuKey { mods: Mods::default(), repeat: false });
+                    }
+                    _ => return "error unknown review fixture".into(),
+                }
+            }
             "text-fixture" => {
                 self.ai.new_chat();
                 self.ai.open = true;
@@ -45,16 +83,21 @@ impl Shell {
                 let (index, offset) = scroll_anchor(&self.ai.log.feed);
                 let mut tree = mdshared_ui::a11y::Tree::new(mdshared_ui::a11y::id("assistant.demo"));
                 let rect = self.frame(cx).assistant;
-                let (region, focused) = self.ai.accessibility_tree(rect, self.ai_has_keyboard(), false, &mut tree);
+                let (region, focused) = self.ai.accessibility_tree(rect, cx.scale(), self.ai_has_keyboard(), false, &mut tree);
                 tree.add(tree.root(), mdshared_ui::a11y::window("Demo", cx.scale(), vec![region]));
-                let names = tree.end(focused.unwrap_or(region)).nodes.into_iter()
-                    .filter_map(|(_, node)| node.label().filter(|label| !label.is_empty()).map(str::to_owned)).collect::<Vec<_>>();
+                let nodes = tree.end(focused.unwrap_or(region)).nodes;
+                let names = nodes.iter().filter_map(|(_, node)| node.label().filter(|label| !label.is_empty()).map(str::to_owned)).collect::<Vec<_>>();
                 return json!({
                     "focus": format!("{:?}", self.ai.view.focus), "copy": self.ai.view.demo_copy,
                     "selected": selected, "stuck": self.ai.log.feed.is_stuck(),
                     "off_bottom": self.ai.log.feed.max_scroll() - self.ai.log.feed.scroll(),
                     "anchor_held": self.ai.view.demo_anchor.is_some_and(|(row, old)| row == index && (old - offset).abs() <= 0.5),
                     "approval": self.ai.log.pending.is_some(), "link": self.rx.links.last(), "names": names,
+                    "link_count": self.rx.links.len(),
+                    "sources": self.ai.log.sources.members.len(),
+                    "a11y_masked": nodes.iter().any(|(_, node)| node.value().is_some_and(|value| value.contains("[redacted key]"))),
+                    "a11y_key": nodes.iter().any(|(_, node)| [node.label(), node.value()].into_iter().flatten()
+                        .any(|value| self.ai.log.redactor.contains_key(value))),
                     "code_scrolled": self.ai.log.rows.iter().any(|entry| entry.page.as_ref().zip(entry.rich.as_ref())
                         .is_some_and(|(page, view)| page.shown().iter().any(|item| {
                             matches!(item.shape, render::Shape::Scroll { key: Some(key), .. } if view.offset(key) > 0.0)
@@ -76,8 +119,8 @@ impl Shell {
                             let (_, r) = self.ai.view.hit_rects.iter().find(|(hit, _)| matches!(hit, Hit::Copy(_)))?;
                             Some((r.x + r.w / 2.0, r.cy(), r.x + r.w / 2.0, r.cy()))
                         }
-                        "link" => {
-                            let (hit, _) = self.ai.view.links.first()?;
+                        "link" | "link-last" => {
+                            let (hit, _) = if arg == "link" { self.ai.view.links.first()? } else { self.ai.view.links.last()? };
                             let Hit::Link(i, piece, id) = *hit else { return None; };
                             let row = self.ai_rich_row(self.ai.log.rows[i].id)?;
                             let entry = &self.ai.log.rows[i];

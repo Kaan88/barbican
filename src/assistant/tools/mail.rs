@@ -373,11 +373,15 @@ pub fn folder_of<'a>(m: &Value, folders: &'a [Folder], login: &str, account: &st
 // ---------------------------------------------------------------- resolving a message
 
 /// One message as a tool works on it: the three ids of its `<email>` tag.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MessageId {
     pub login: String,
     pub account: String,
     pub id: String,
+}
+
+pub(crate) fn message_links_off(message: &Value) -> Option<bool> {
+    message["keywords"].as_object().map(|keywords| keywords.get("$phishing") == Some(&Value::Bool(true)))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1072,15 +1076,16 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let raw = bool_arg(a, "raw") == Some(true);
     let headers = bool_arg(a, "headers") == Some(true);
     if raw {
-        let m = message_get(ctx, &t, &id, json!({"properties": ["id", "blobId", "subject", "from"]}))?;
+        let m = message_get(ctx, &t, &id, json!({"properties": ["id", "blobId", "subject", "from", "keywords"]}))?;
         let blob = m["blobId"].as_str().filter(|s| !s.is_empty()).ok_or("This message has no source to download.")?;
         let (_, _, source) = super::jmap::inspect_blob(&t, ctx, blob, "message.eml", "message/rfc822", None, super::jmap::BlobRead::Message)?;
         let mut result = Outcome::ok(truncate_blob(source, MAX_RESULT));
+        result.link_source = Some((id.clone(), message_links_off(&m)));
         result.draft_target = DraftTarget::verified(id, &m, &t.client, false);
         return Ok(result);
     }
     let mut props: Vec<&str> = context::EMAIL_PROPERTIES.to_vec();
-    props.push("mailboxIds");
+    props.extend(["mailboxIds", "keywords"]);
     if headers {
         props.push("headers");
     }
@@ -1099,6 +1104,7 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         out.push_str(&all_headers(&m, &redactor));
     }
     let mut result = Outcome::ok(out);
+    result.link_source = Some((id.clone(), message_links_off(&m)));
     result.draft_target = DraftTarget::verified(id, &m, &t.client, false);
     Ok(result)
 }
@@ -2219,7 +2225,8 @@ mod tests {
         assert_eq!(o.content, "Return-Path: <ann@example.test>\r\nSubject: Lunch on Thursday\r\n\r\nHi,\r\nlunch on Thursday?\r\n");
         assert!(!o.content.contains("<email"));
         assert_eq!(f.call("read_message", json!({"id": fake::message("M1"), "raw": true, "headers": true})), o);
-        assert_eq!(f.store.calls("Email/get").last().unwrap()["properties"], json!(["id", "blobId", "subject", "from"]));
+        assert_eq!(f.store.calls("Email/get").last().unwrap()["properties"], json!(["id", "blobId", "subject", "from", "keywords"]));
+        assert_eq!(o.link_source.as_ref().and_then(|(_, off)| *off), Some(false));
         let target = o.draft_target.unwrap();
         assert_eq!(target.message.id, "M1");
         assert_eq!(target.subject, "Lunch on Thursday");

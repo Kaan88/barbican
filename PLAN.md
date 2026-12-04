@@ -25,6 +25,27 @@ record.
   The 100% private-desktop run passed 58 interaction assertions and six visual probes across
   light, dark and both toolkit high-contrast palettes. The demo kept approval pending.
   Review captures are in `../review/img/v35-aitext/`.
+
+### v35-aitext review fixes
+
+- Reader messages, selected passages and the mail returned by search, read and open tools
+  contribute account-qualified sources for the life of the chat. Any blocked source
+  blocks activation through the reader. An unresolved policy also blocks activation.
+- The renderer masks credentials that Markdown joins across styled runs before shaping
+  or publishing link spans. Redaction invalidates affected selections, and a second
+  selection owns its own provisional text. Selection snapshots retain the affected
+  scroller pieces.
+- AccessKit focus respects unsent prompt text and requires fresh verified paint before
+  an approval can accept hardware input. Stable frames reuse the accessibility tree.
+- Transcript links intentionally stay outside the approval hardware-input guard. Their
+  activation still passes through the reader's source policy. Composer controls follow
+  transcript links and cards in Tab order, and programmatic approval reveal preserves
+  bottom following within the Feed's slop.
+- Fetched and merged origin/main at dfca6482, which was already included. The full suite
+  passed 2,380 unit tests and two integration tests, with 47 ignored.
+- The release built without warnings. At 100%, the five private-desktop screens passed
+  80 interaction assertions and seven visual probes. No window took the foreground.
+  Review captures are in `../review/img/v35-aitext/review-fixes/`.
 - Toolkit asks are high-contrast selection colors for RichView, validated selection endpoints
   for immediate Markdown reformatting, an optional RichLayouts adapter, and an accessibility
   activation path with trusted input provenance.

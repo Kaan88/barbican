@@ -1,21 +1,39 @@
 use super::*;
 
-#[test]
-fn answer_link_policy_keeps_the_original_account_and_carried_block() {
-    let identity = MessageId { login: "login".into(), account: "account-a".into(), id: "same-id".into() };
-    let unrelated = MessageId { account: "account-b".into(), ..identity.clone() };
-    let source = |carried| LinkSource::Message { identity: identity.clone(), row: "row".into(), carried };
-    assert!(source(true).blocked(Some((&identity, false))));
-    assert!(source(false).blocked(Some((&unrelated, false))));
-    assert!(source(false).blocked(Some((&identity, true))));
-    assert!(source(false).blocked(None));
-    assert!(!source(false).blocked(Some((&identity, false))));
-    assert!(LinkSource::Unknown.blocked(None));
-    assert!(!LinkSource::ContextFree.blocked(None));
-    assert!(source(true).without_new_message(true).blocked(Some((&identity, false))));
-    assert!(!source(true).without_new_message(false).blocked(None));
-}
 use ai::fake::{FakeServer, Reply};
+
+#[test]
+fn actual_mail_tool_results_constrain_following_answers() {
+    use tools::fake;
+    struct DeferredHost;
+    impl tools::Host for DeferredHost {
+        fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { false }
+        fn navigate(&self, _: &NavigationTarget) -> Result<Navigation, String> { Ok(Navigation::Deferred) }
+    }
+    let mut message = fake::email("blocked", "inbox", "a@example.test", "b@example.test", "Phishing fixture",
+        "2026-11-25T09:05:00Z", "Read this fixture", &[]);
+    message["keywords"] = json!({"$phishing": true});
+    let store = fake::store().email("a", message);
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(DeferredHost),
+        Arc::new(fake::mail(&store, Vec::new())), Cancel::new());
+    for (name, args) in [
+        ("search_mail", json!({"subject":"Phishing fixture"})),
+        ("read_message", json!({"id":fake::message("blocked")})),
+        ("open_message", json!({"id":fake::message("blocked")})),
+    ] {
+        let mut shell = Shell::new(true);
+        let call = ai::ToolCall { name: name.into(), id: "tool".into(), args, invalid: false };
+        let result = tools::run_tool(&call, &ctx).unwrap();
+        assert!(!result.is_error, "{name}: {}", result.content);
+        shell.ai.event(AnswerEvent::Step { call, result });
+        shell.ai.event(AnswerEvent::Text("[The message's link](https://example.test)".into()));
+        shell.ai.event(AnswerEvent::Done);
+        assert!(shell.ai_link_off(), "{name}");
+        assert_eq!(shell.ai.log.sources.members.len(), 1, "{name}");
+        shell.ai.new_chat();
+        assert!(!shell.ai_link_off(), "{name}");
+    }
+}
 
 #[test]
 fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
@@ -291,7 +309,7 @@ fn passage_from_another_card_replaces_context_and_revokes_only_the_old_approval_
     panel.event(event);
     let passage = |id, row: &str, subject: &str| Passage {
         reader_row: "row-a".into(), source_row: row.into(), subject: subject.into(),
-        text: "Highlighted words".into(), message: None, identity: Some(id),
+        text: "Highlighted words".into(), message: None, identity: Some(id), links_off: false,
     };
     panel.set_passage(passage(reader, "alternate-row-a", "Subject A"));
     assert!(panel.accepts_approval());
