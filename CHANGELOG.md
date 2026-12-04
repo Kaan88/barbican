@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Keep HTML available in conversation cards when a reader page frees up, and derive fallback text from the HTML so Outlook signature markup stays out of the body.
+
 - Find your JMAP server from your email using DNS SRV and common mail hostnames. Sign-in shows the server it found before password or browser authentication.
 
 - Keep post-export mail actions, masked senders, and read receipts on their own login and account. Ask before switching away from edited contacts or events, and preserve the open draft when the server rejects a session.

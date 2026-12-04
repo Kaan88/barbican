@@ -760,10 +760,8 @@ impl Shell {
     pub(super) fn card_images(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|k| k.id.clone()) else { return };
         self.rx.cards.images.insert(id.clone());
-        // the page is blanked before it is free: another card taking it never shows this HTML
-        let bg = crate::mailview::reader_bg();
-        if let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.owner.as_deref() == Some(id.as_str())) { w.release(&bg); }
-        if let Some(b) = self.reader.cards.get_mut(&id) { b.images_blocked = false; b.page_shown = false; }
+        // Invalidate the rendered page so the next placement reloads it for the same owner.
+        if let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.owner.as_deref() == Some(id.as_str())) { w.bg.clear(); }
         cx.request_redraw_all();
     }
 
@@ -783,7 +781,8 @@ impl Shell {
         let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
         match &self.session {
             Session::Demo { .. } => {
-                let m = demo::body(id, self.demo_now).or_else(|| crate::ui::demo_mock::thread_body(id, self.demo_now))
+                let m = self.rx.demo_thread.iter().find(|m| m["id"] == id).cloned()
+                    .or_else(|| demo::body(id, self.demo_now)).or_else(|| crate::ui::demo_mock::thread_body(id, self.demo_now))
                     .or_else(|| self.demo_out.thread.iter().find(|m| m["id"] == id).cloned());
                 let res = m.map(|mut m| {
                     if self.rx.reader_fixture { crate::tnef::demo_message(&mut m); }
@@ -863,12 +862,10 @@ impl Shell {
     /// for it (an answer, a draft).
     fn card_landed(&mut self, cx: &mut Cx<'_, Msg>, id: &str, res: Result<(Arc<Value>, crate::Prepared), String>, hide_inline: bool) {
         let me = self.me();
-        let html = res.as_ref().is_ok_and(|(_, p)| p.html.is_some()) && self.cards_web_ok();
         match res {
             Ok((m, prep)) => {
-                let blocked = prep.remote && !self.rx.cards.images.contains(id) && !crate::allow_remote(false, &m);
                 if let Some(b) = self.reader.cards.get_mut(id) {
-                    b.landed(m.clone(), &me, hide_inline, html, blocked);
+                    b.landed(m.clone(), &me, hide_inline);
                     b.head.avatar_sender.id = id.into();
                 }
                 self.rx.cards.prepared.insert(id.to_string(), prep);
@@ -974,13 +971,16 @@ impl Shell {
         if let Some(w) = self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)) { w.web.set_links_off(true); }
     }
 
-    /// Before the frame: the expanded cards with an HTML body each get a page (a free one, or a
-    /// new one up to [`POOL_MAX`]); a page whose card closed (or a theme change) is blanked for
-    /// the next. Pages past the limit leave their card showing its text.
+    /// Reconcile the pool with the expanded HTML cards. A card showing fallback text stays
+    /// eligible for the next available page.
     fn card_pages(&mut self, cx: &mut Cx<'_, Msg>) {
-        let want: Vec<String> = self.reader.other_open().into_iter().filter(|id| self.reader.cards.get(id).is_some_and(|b| b.html && b.state == rp::Shown::Ready)).collect();
+        let want: Vec<String> = self.reader.other_open().into_iter().filter(|id| {
+            self.reader.cards.get(id).is_some_and(|b| b.state == rp::Shown::Ready)
+                && self.rx.cards.prepared.get(id).is_some_and(|p| p.html.is_some())
+        }).collect();
         let bg = crate::mailview::reader_bg();
         let prefs = settings::snapshot();
+        let mut layout_changed = false;
         for w in self.rx.cards.webs.iter_mut() {
             let wanted = w.owner.as_ref().is_some_and(|o| want.contains(o));
             // a theme change: the page is shown again in the new colours and fades in over its
@@ -998,9 +998,9 @@ impl Shell {
             }
             let keep = wanted && w.bg == bg;
             if !keep && w.owner.is_some() {
-                if let Some(b) = w.owner.take().and_then(|o| self.reader.cards.get_mut(&o)) { b.page_shown = false; b.page_h = None; }
-                w.web.blank(&bg);
-                w.at = 0.0;
+                if let Some(b) = w.owner.as_ref().and_then(|o| self.reader.cards.get_mut(o)) { b.release_page(); }
+                w.release(&bg);
+                layout_changed = true;
             }
         }
         for id in want {
@@ -1008,12 +1008,12 @@ impl Shell {
             let free = self.rx.cards.webs.iter().position(|w| w.owner.is_none());
             let at = match free {
                 Some(k) => k,
-                None if self.rx.cards.webs.len() < POOL_MAX && self.rx.cards.error.is_none() => match self.new_card_web(cx) {
+                None if self.rx.cards.webs.len() < POOL_MAX && self.cards_web_ok() => match self.new_card_web(cx) {
                     Some(k) => k,
                     None => break,
                 },
-                // no page left: the card shows its text
-                None => { if let Some(b) = self.reader.cards.get_mut(&id) { b.html = false; } continue; }
+                // The remaining cards show fallback text until a page frees.
+                None => break,
             };
             let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) else { continue };
             let images = self.rx.cards.images.contains(&id);
@@ -1024,8 +1024,10 @@ impl Shell {
             w.owner = Some(id.clone());
             w.bg = bg.clone();
             w.at = 0.0;
-            if let Some(b) = self.reader.cards.get_mut(&id) { b.images_blocked = blocked; b.page_h = None; b.page_shown = false; }
+            if let Some(b) = self.reader.cards.get_mut(&id) { b.html = true; b.images_blocked = blocked; }
+            layout_changed = true;
         }
+        if layout_changed { cx.request_redraw_all(); }
     }
 
     /// A new card page (hidden until a card takes it); None when WebView2 refused (the cards
@@ -1109,7 +1111,12 @@ impl Shell {
     /// Every card page blanked and freed.
     pub(super) fn release_card_pages(&mut self) {
         let bg = crate::mailview::reader_bg();
-        for w in self.rx.cards.webs.iter_mut() { if w.owner.is_some() { w.release(&bg); } }
+        for w in self.rx.cards.webs.iter_mut() {
+            if let Some(id) = w.owner.as_ref() {
+                if let Some(b) = self.reader.cards.get_mut(id) { b.release_page(); }
+                w.release(&bg);
+            }
+        }
     }
 
     /// A popup just opened over the card pages: each takes its still first (as the open
