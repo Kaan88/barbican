@@ -459,6 +459,13 @@ impl Page {
     /// Whether a dropdown's menu or a colour picker is open (the form says; only the menu's fade reads it).
     pub fn dropdown_open(&self) -> bool { self.form.popup_open() }
 
+    /// Dismiss a form popup without choosing an item or moving focus.
+    pub fn dismiss_popup(&mut self) -> bool {
+        if !self.form.popup_open() { return false; }
+        let _ = self.form.key(&KeyName::Escape, Mods::default(), None);
+        !self.form.popup_open()
+    }
+
     fn title_of(&self, id: &str) -> String { self.tabs.iter().find(|t| t.id == id).map(|t| t.label.clone()).unwrap_or_default() }
 
     /// The search field's text changed: the list keeps the pages with a match (in the page's
@@ -1648,6 +1655,41 @@ mod tests {
         assert_eq!(identity_action(&page.rows[0], 1), Act::IdentAction { key: "server.ident.delete:alias".into(), asks: false });
         page.rows[0].options.retain(|v| v != IDENT_DELETE);
         assert_eq!(identity_action(&page.rows[0], 1), Act::None);
+    }
+
+    #[test]
+    fn identity_overflow_pointer_escape_and_focus_after_reload() {
+        let mut page = Page::new(false, settings::Account::default());
+        page.srv = Some(crate::server_settings::demo_identities());
+        assert!(page.open_id("account"));
+        let i = page.rows.iter().position(|r| r.key == "server.ident.edit:i2").unwrap();
+        let fi = page.form_index(i).unwrap();
+        let mut bmp = mdshared_text::Bitmap::new(1280, 1600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let bounds = Rect::new(0.0, 0.0, 1280.0, 1600.0);
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, bounds, true);
+        let more = page.form.slot_rect(fi, Slot::More);
+        assert_eq!(page.press(more.cx(), more.cy(), Mods::default(), 1), Act::Redraw);
+        assert_eq!(page.release(more.cx(), more.cy()), Act::Redraw);
+        assert!(page.dropdown_open());
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, bounds, true);
+        let mut menu = mdshared_ui::menu::Menu::new_marked(identity_items(&page.rows[i].options), more.right(), more.bottom() + 4.0, true);
+        menu.place_in(&mut Painter::new(&mut bmp, &mut gfx, 1.0), bounds);
+        let first = menu.row_rect(0);
+        page.press(first.cx(), first.cy(), Mods::default(), 1);
+        assert_eq!(page.release(first.cx(), first.cy()), Act::IdentAction { key: "server.ident.primary:i2".into(), asks: false });
+        assert_eq!(page.form.focus_slot(), Some((i as u32, Slot::More)));
+        page.load();
+        assert_eq!(page.form.focus_slot(), Some((i as u32, Slot::More)));
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, bounds, true);
+        assert_eq!(page.open_identity_menu(i), Act::Redraw);
+        assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
+        assert!(!page.dropdown_open());
+        assert_eq!(page.form.focus_slot(), Some((i as u32, Slot::More)));
+        assert_eq!(page.open_identity_menu(i), Act::Redraw);
+        assert!(page.dismiss_popup());
+        assert!(!page.dropdown_open());
     }
 
     /// v32-flicker: the nav row's hover fade over the frosted side pane, as the screen shows it:

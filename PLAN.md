@@ -12,6 +12,9 @@ record.
 - The pinned Cascade has no filter row or custom content host for the Move picker. Toolkit ask:
   support a focusable editable search row or host-supplied submenu content, with layout, pointer,
   keyboard and dismissal routing, so typing, arrows, Enter and Escape remain available.
+- Toolkit ask: propagate `Form::set_high_contrast` to the `RowControls::more_items_full` menu,
+  or expose its menu for the host to set high contrast. The pinned Form applies that setting only
+  to combo lists; the address overflow highlight otherwise loses its high-contrast treatment.
 - Calendar dropdowns already share `calendar_dropdown::Drop`; the pinned toolkit has no equivalent
   host focus policy. Palette uses the shaped pointer and query edit-menu routes. The TextArea draws
   its own menu, but the composer's extended menu combines spelling, rich-body edit actions and AI

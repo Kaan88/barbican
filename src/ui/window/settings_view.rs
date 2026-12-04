@@ -11,6 +11,10 @@ use mdshared_ui::textarea::Outcome as AreaOutcome;
 pub(super) const SETTINGS_TEXT_TIMER: &str = "mdmail.field.settings-row";
 const ASSISTANT_SAVED_TIMER: &str = "mdmail.field.settings-assistant-saved";
 
+fn escape_clears_status(name: &KeyName, status: &str, popup_open: bool) -> bool {
+    *name == KeyName::Escape && !status.is_empty() && !popup_open
+}
+
 /// The settings that change how a message list row reads: a change builds the rows again.
 const LIST_KEYS: [&str; 12] = [
     "groupListByDate", "showPreview", "dateFormat", "dateLocale", "timeFormat", "showTagChips", "showAttachmentChips",
@@ -897,7 +901,9 @@ impl Shell {
         let ours = |x: f32, y: f32| content.contains(x, y) || side.contains(x, y);
         let keyed = self.focus.focused() == Some(Fid::Settings);
         let page = self.settings_page.as_mut().unwrap();
-        if matches!(event, Event::Focus(false)) && page.form.close_combo() { cx.request_redraw_all(); }
+        if (matches!(event, Event::Focus(false))
+            || matches!(event, Event::Press { x, y, .. } if !ours(*x, *y)))
+            && page.dismiss_popup() { cx.request_redraw_all(); }
         // the multi-line editor's text area: its presses, typing, menus and input method
         if let Some(area) = page.lines_area(self.m.text, cx.scale()) {
             let l = page.lines.as_mut().unwrap();
@@ -1018,7 +1024,7 @@ impl Shell {
                 let combo_key = page.combo_activation_key(&name, k.mods);
                 // Leave the other function keys with the window.
                 if matches!(name, KeyName::F(_)) && !combo_key { return false; }
-                if name == KeyName::Escape && !self.status.is_empty() { self.status.clear(); cx.request_redraw_all(); return true; }
+                if escape_clears_status(&name, &self.status, page.dropdown_open()) { self.status.clear(); cx.request_redraw_all(); return true; }
                 if k.repeat && (combo_key || page.repeats_activation(&name)) { return true; }
                 page.key(&name, k.mods, k.text.as_deref())
             }
@@ -1130,6 +1136,7 @@ impl Shell {
                     "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
                     _ => r.text.clone(),
                 }, r.label)).collect::<Vec<_>>().join(" | "),
+            "popup" => if page.dropdown_open() { "open".into() } else { "closed".into() },
             // set N on|off|<choice index>|<text>: as the form would report it
             "set" => {
                 let (n, v) = arg.split_once(' ').unwrap_or((arg, ""));
@@ -1259,6 +1266,29 @@ pub(super) fn server_queue(job: Box<dyn FnOnce() + Send>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn escape_dismisses_an_armed_menu_before_clearing_status() {
+        use super::*;
+        let mut page = Page::new(false, settings::Account::default());
+        page.srv = Some(crate::server_settings::demo_identities());
+        assert!(page.open_id("account"));
+        let i = page.rows.iter().position(|r| r.key == "server.ident.edit:i2").unwrap();
+        page.rows[i].options.push(crate::server_settings::IDENT_ARMED.into());
+        page.form.show_with_controls(i as u32, mdshared_ui::settings::RowControls::new().more_items_full([
+            Item::new((), "Set as primary").into(), Item::new((), "Click again to delete").danger()
+        ]));
+        let mut bmp = mdshared_text::Bitmap::new(1280, 1200);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
+            Rect::new(0.0, 0.0, 1280.0, 1200.0), true);
+        assert_eq!(page.open_identity_menu(i), Act::Redraw);
+        for status in ["Saved.", "Open the menu and choose Delete again to delete this address."] {
+            assert!(!escape_clears_status(&KeyName::Escape, status, page.dropdown_open()));
+        }
+        assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
+        assert!(!page.dropdown_open());
+        assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open()));
+    }
     #[test]
     fn the_write_queue_survives_a_panicking_job_and_keeps_its_order() {
         let (tx, rx) = std::sync::mpsc::channel();
