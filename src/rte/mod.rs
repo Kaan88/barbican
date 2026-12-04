@@ -84,6 +84,7 @@ pub fn ai_replace(text: &str, whole: bool) { with(|e| e.replace_text(text, whole
 pub(crate) fn replace_projected(
     doc: &Doc, projected: &Doc, body: &str, range: std::ops::Range<usize>, text: &str,
 ) -> Option<Doc> {
+    if !crate::compose::rich_editor_enabled() { return legacy_replace_projected(doc.clone(), projected, body, range, text); }
     let mut start = None;
     let mut end = None;
     for (index, span) in quote::visible_blocks(projected, body) {
@@ -105,6 +106,41 @@ pub(crate) fn replace_projected(
         || (a.b != b.b && touched.iter().any(model::Block::has_body_formatting)) { return None; }
     let mut editor = Editor::new(doc.clone());
     editor.replace_suggestion(a, b, text, past_link);
+    Some(editor.doc)
+}
+
+fn legacy_replace_projected(
+    doc: Doc, projected: &Doc, body: &str, range: std::ops::Range<usize>, text: &str,
+) -> Option<Doc> {
+    let mut offset = 0;
+    let mut start = None;
+    let mut end = None;
+    for (index, part) in html::text_parts(projected) {
+        let part = quote::clean(&part);
+        let block = &doc.blocks[index];
+        let last = offset + part.len();
+        let mapped = |point: usize| {
+            if !(offset..=last).contains(&point) || block.kind.is_atomic() || block.kind.is_cell() {
+                return None;
+            }
+            let raw = block.text();
+            let from = point - offset;
+            if from == 0 { return Some(Pos::new(index, 0)); }
+            if from == part.len() { return Some(Pos::new(index, raw.len())); }
+            let prefix = part.strip_suffix(&raw)?.len();
+            let byte = from.checked_sub(prefix)?;
+            raw.is_char_boundary(byte).then(|| Pos::new(index, byte))
+        };
+        if body.get(offset..last) != Some(part.as_str()) { break; }
+        start = start.or_else(|| mapped(range.start));
+        end = end.or_else(|| mapped(range.end));
+        if start.is_some() && end.is_some() { break; }
+        offset = last + 1;
+    }
+    let (a, b) = (start?, end?);
+    if doc.blocks[a.b..=b.b].iter().any(|b| b.kind.is_atomic() || b.kind.is_cell()) { return None; }
+    let mut editor = Editor::new(doc);
+    editor.replace_suggestion(a, b, text, false);
     Some(editor.doc)
 }
 

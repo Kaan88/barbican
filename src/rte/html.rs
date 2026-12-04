@@ -423,6 +423,7 @@ pub fn import(html: &str) -> Vec<Block> {
 }
 
 fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
+    let rich = crate::compose::rich_editor_enabled();
     let mut b = Builder {
         blocks: vec![], cur: None, marks: vec![], lists: vec![], quote: 0, pre: 0, aligns: vec![], table: None,
         table_depth: 0, next_table: 0, heading: None, pending_space: false,
@@ -454,11 +455,11 @@ fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
                     }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         b.block_break();
-                        if b.in_cell() { continue; }
+                        if rich && b.in_cell() { continue; }
                         b.flush();
                         b.heading = Some((n.as_bytes()[1] - b'0').min(3));
                         b.aligns.push((n.to_string(), align.unwrap_or(b.align())));
-                        b.ensure();
+                        if rich { b.ensure(); }
                     }
                     "blockquote" => { b.block_break(); b.flush(); b.quote += 1; }
                     "pre" => { b.block_break(); b.flush(); b.pre += 1; }
@@ -468,7 +469,7 @@ fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
                         b.flush();
                         // The exporter may supply an invisible parent for an orphaned nested
                         // list. It supplies depth, never an editable bullet of its own.
-                        if attr(&attrs, "style") == Some("list-style:none") { continue; }
+                        if rich && attr(&attrs, "style") == Some("list-style:none") { continue; }
                         let mut blk = Block::new(if b.lists.last().copied().unwrap_or(false) { Kind::Ordered } else { Kind::Bullet });
                         blk.indent = b.lists.len().saturating_sub(1) as u8;
                         blk.align = b.align();
@@ -521,9 +522,9 @@ fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
                     "a" => {
                         let href = attr(&attrs, "href").map(String::from);
                         b.push_marks(n, |m| {
-                            m.link = href.filter(|href| safe_html_link(href));
+                            m.link = href.filter(|href| if rich { safe_html_link(href) } else { !href.is_empty() && !href.starts_with('#') });
                             // The exporter's default link paint is separate from explicit marks.
-                            if attr(&attrs, "style") != Some("color:#2563eb;text-decoration:underline") {
+                            if !rich || attr(&attrs, "style") != Some("color:#2563eb;text-decoration:underline") {
                                 inline_style(m, &attrs);
                             }
                         })
@@ -559,7 +560,7 @@ fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
                         b.pop_to(n);
                     }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                        if b.in_cell() { b.block_break(); continue; }
+                        if rich && b.in_cell() { b.block_break(); continue; }
                         b.flush();
                         b.heading = None;
                         if let Some(i) = b.aligns.iter().rposition(|(t, _)| t == n) { b.aligns.truncate(i); }
@@ -584,7 +585,7 @@ fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
     b.flush();
     let mut blocks = b.blocks;
     // drop leading/trailing empty paragraphs produced by wrappers
-    if !preserve_empty_tail {
+    if !rich || !preserve_empty_tail {
         while blocks.len() > 1 && blocks.last().is_some_and(|x| x.kind == Kind::Para && x.is_empty()) { blocks.pop(); }
     }
     pad_tables(&mut blocks);
@@ -657,6 +658,7 @@ const CODE_STYLE: &str = "font-family:Consolas,'Courier New',monospace;backgroun
 pub fn runs_html(runs: &[Run], in_code: bool) -> String {
     let mut h = String::new();
     let mut prev_space = true;
+    let rich = crate::compose::rich_editor_enabled();
     for r in runs {
         let m = &r.marks;
         let mut t = if in_code {
@@ -672,7 +674,7 @@ pub fn runs_html(runs: &[Run], in_code: bool) -> String {
         if let Some(c) = &m.highlight { style.push_str(&format!("background-color:{c};")); }
         if let Some(s) = m.size { style.push_str(&format!("font-size:{s}px;")); }
         if !style.is_empty() { t = format!("<span style=\"{style}\">{t}</span>"); }
-        if let Some(l) = m.link.as_deref().filter(|link| safe_html_link(link)) {
+        if let Some(l) = m.link.as_deref().filter(|link| !rich || safe_html_link(link)) {
             let c = m.color.as_deref().unwrap_or(LINK_COLOR);
             t = format!("<a href=\"{}\" style=\"color:{c};text-decoration:underline\">{t}</a>", esc_attr(l));
         }
@@ -704,6 +706,7 @@ const BODY_WRAPPER: &str = "<div style=\"font-family:'Segoe UI',-apple-system,Ro
 /// Export the document as an email-safe HTML body (all styles inline).
 pub fn export(doc: &Doc) -> String {
     let bl = &doc.blocks;
+    let rich = crate::compose::rich_editor_enabled();
     let mut h = String::from(BODY_WRAPPER);
     let mut i = 0;
     while i < bl.len() {
@@ -717,19 +720,25 @@ pub fn export(doc: &Doc) -> String {
                 i += 2;
             }
             Kind::Para => {
-                let inner = block_html(b, true);
+                let inner = if rich { block_html(b, true) } else {
+                    let inner = runs_html(&b.runs, false);
+                    if inner.is_empty() || b.text().ends_with('\n') { format!("{inner}<br>") } else { inner }
+                };
                 h.push_str(&format!("<p style=\"margin:4px 0;{al}\">{inner}</p>"));
                 i += 1;
             }
             Kind::Heading(l) => {
                 let (size, weight) = match l { 1 => (24, 700), 2 => (20, 600), _ => (17, 600) };
-                h.push_str(&format!("<h{l} style=\"font-size:{size}px;font-weight:{weight};line-height:1.3;margin:8px 0;{al}\">{}</h{l}>", block_html(b, true)));
+                h.push_str(&format!("<h{l} style=\"font-size:{size}px;font-weight:{weight};line-height:1.3;margin:8px 0;{al}\">{}</h{l}>", if rich { block_html(b, true) } else { runs_html(&b.runs, false) }));
                 i += 1;
             }
             Kind::Quote => {
                 h.push_str("<blockquote style=\"margin:8px 0;padding:0 0 0 16px;border-left:3px solid #d4d4d8;color:#52525b\">");
                 while i < bl.len() && bl[i].kind == Kind::Quote {
-                    let inner = block_html(&bl[i], true);
+                    let inner = if rich { block_html(&bl[i], true) } else {
+                        let inner = runs_html(&bl[i].runs, false);
+                        if inner.is_empty() { "<br>".into() } else { inner }
+                    };
                     let al = align_style(bl[i].align);
                     h.push_str(&format!("<p style=\"margin:4px 0;{al}\">{inner}</p>"));
                     i += 1;
@@ -770,7 +779,7 @@ pub fn export(doc: &Doc) -> String {
                         stack.push(k);
                     }
                     let al = align_style(it.align);
-                    h.push_str(&format!("<li style=\"margin:2px 0;{al}\">{}", block_html(it, false)));
+                    h.push_str(&format!("<li style=\"margin:2px 0;{al}\">{}", if rich { block_html(it, false) } else { runs_html(&it.runs, false) }));
                     i += 1;
                 }
                 while let Some(k) = stack.pop() { h.push_str(if k == Kind::Ordered { "</li></ol>" } else { "</li></ul>" }); }
@@ -918,6 +927,7 @@ pub(crate) fn projected_offset(doc: &Doc, index: usize, point: usize) -> Option<
 
 /// Text projected by each editable block or atomic group, indexed into the source document.
 pub(crate) fn text_parts(doc: &Doc) -> Vec<(usize, String)> {
+    if !crate::compose::rich_editor_enabled() { return legacy_text_parts(doc); }
     let bl = &doc.blocks;
     let mut out = vec![];
     let mut i = 0;
@@ -934,6 +944,50 @@ pub(crate) fn text_parts(doc: &Doc) -> Vec<(usize, String)> {
                         visit_run_text(&c.runs, |s, _| text.push_str(s));
                         text.replace('\n', " ")
                     }).collect::<Vec<_>>().join(" | ")
+                }).collect::<Vec<_>>().join("\n");
+                out.push((i, table));
+                i = r.end;
+                continue;
+            }
+            Kind::Image(img) => format!("[{}]", if img.alt.is_empty() { if img.name.is_empty() { "image" } else { &img.name } } else { &img.alt }),
+            Kind::Quoted { text, cite: true, .. } if text.is_empty() => { i += 1; continue; }
+            Kind::Quoted { text, cite, .. } => {
+                if *cite { text.lines().map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") }).collect::<Vec<_>>().join("\n") }
+                else { text.clone() }
+            }
+            Kind::Rule => "----------".into(),
+        };
+        out.push((i, part));
+        i += 1;
+    }
+    out
+}
+
+fn legacy_text_parts(doc: &Doc) -> Vec<(usize, String)> {
+    let bl = &doc.blocks;
+    let mut out = vec![];
+    let runs_text = |runs: &[Run]| -> String {
+        runs.iter().map(|r| match &r.marks.link {
+            Some(l) if l.trim_start_matches("mailto:") != r.text.trim() && !r.text.contains(l.as_str()) => format!("{} <{l}>", r.text),
+            _ => r.text.clone(),
+        }).collect()
+    };
+    let mut i = 0;
+    while i < bl.len() {
+        let b = &bl[i];
+        let part = match &b.kind {
+            Kind::Para | Kind::Code | Kind::Heading(_) => runs_text(&b.runs),
+            Kind::Quote => runs_text(&b.runs).split('\n').map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"),
+            Kind::Bullet | Kind::Ordered => {
+                let pad = "   ".repeat(b.indent as usize);
+                let marker = if b.kind == Kind::Ordered { format!("{}. ", doc.ordinal(i)) } else { "- ".into() };
+                let t = runs_text(&b.runs).replace('\n', &format!("\n{pad}  "));
+                format!("{pad}{marker}{t}")
+            }
+            Kind::Cell { .. } => {
+                let r = doc.table_range(i).unwrap_or(i..i + 1);
+                let table = doc.table_grid(&r).into_iter().map(|row| {
+                    row.iter().map(|c| runs_text(&c.runs).replace('\n', " ")).collect::<Vec<_>>().join(" | ")
                 }).collect::<Vec<_>>().join("\n");
                 out.push((i, table));
                 i = r.end;
@@ -1010,6 +1064,7 @@ mod tests {
 
     #[test]
     fn heading_placeholders_are_preserved_without_opening_a_second_table_cell() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let h = Doc { blocks: vec![Block::new(Kind::Heading(1)), Block::new(Kind::Heading(3))] };
         let output = export(&h);
         assert!(output.contains("<br></h1>") && output.contains("<br></h3>"));
@@ -1023,6 +1078,7 @@ mod tests {
 
     #[test]
     fn spacer_list_item_is_not_imported_as_an_editable_bullet() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let blocks = import("<ul><li style=\"list-style:none\"><ul><li>Nested</li></ul></li></ul>");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].text(), "Nested");
@@ -1031,6 +1087,7 @@ mod tests {
 
     #[test]
     fn html_and_draft_round_trip_existing_links_without_dangerous_schemes() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         for href in ["javascript:alert(1)", "JavA\tScript:alert(1)", "data:text/plain,hello", "file:///unsafe", "vbscript:bad"] {
             let html = format!("<p><a href=\"{href}\">Text</a></p>");
             assert!(import(&html)[0].runs[0].marks.link.is_none(), "{href}");
@@ -1376,6 +1433,10 @@ pub fn token_in(dir: &std::path::Path) -> String {
 /// The secret of this installation's draft marks: a mail's author cannot know it, so a received
 /// message cannot plant a mark that a reopened draft would believe. Kept in the config folder.
 fn mark_token() -> &'static str {
+    #[cfg(test)]
+    if std::thread::current().name().is_some_and(|name| name.ends_with("flag_off_matches_dfca648_outgoing")) {
+        return "00112233445566778899aabbccddeeff";
+    }
     static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     T.get_or_init(|| {
         #[cfg(test)]
@@ -1391,7 +1452,9 @@ fn fwd_close() -> String { format!("<!--/bb-fwd:{}-->", mark_token()) }
 
 /// A saved draft's HTML cleaned (as [`clean_quoted_html`]) with this installation's marks kept.
 pub fn clean_draft_html(h: &str) -> String {
-    super::sanitize::draft(h, &[open_mark(), fwd_open(), fwd_close()]).trim().to_string()
+    let marks = [open_mark(), fwd_open(), fwd_close()];
+    if crate::compose::rich_editor_enabled() { super::sanitize::draft(h, &marks) }
+    else { super::sanitize::quoted_with(h, &marks) }.trim().to_string()
 }
 
 /// `h` without the marks only a draft carries (a sent message has no use for them): every

@@ -1024,6 +1024,7 @@ mod tests {
 
     #[test]
     fn all_three_heading_levels_have_distinct_display_sizes() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         use crate::rte::model::Block;
         let blocks = (1..=3).map(|n| Block::with_text(Kind::Heading(n), "Başlık", Default::default())).collect();
         let body = RichBody::new(Doc { blocks });
@@ -1034,6 +1035,7 @@ mod tests {
 
     #[test]
     fn backspace_at_a_formatted_block_start_unstyles_without_merging() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         use crate::rte::model::Block;
         let mut gfx = Gfx::new();
         for kind in [Kind::Heading(2), Kind::Quote, Kind::Bullet, Kind::Ordered] {

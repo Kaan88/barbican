@@ -156,8 +156,23 @@ pub fn list_text(v: &Value) -> String {
 pub fn clean_signature_html(html: &str) -> String {
     if html.trim().is_empty() { return String::new(); }
     let first = crate::mailview::sanitize_mail_html_opts(html, false);
-    let blocks = crate::rte::html::import(&first);
+    let mut blocks = crate::rte::html::import(&first);
+    if !crate::compose::rich_editor_enabled() { for b in &mut blocks {
+        for r in &mut b.runs {
+            if r.marks.link.as_deref().is_some_and(|l| !safe_link(l)) { r.marks.link = None; }
+        }
+    }
+    }
     crate::rte::html::export(&crate::rte::model::Doc { blocks })
+}
+
+/// A link a signature may keep: no scheme (relative), or http, https, mailto, tel or cid.
+fn safe_link(href: &str) -> bool {
+    let h: String = href.chars().filter(|c| !c.is_control() && !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    match h.find([':', '/', '?', '#']) {
+        Some(i) if h.as_bytes()[i] == b':' => ["http", "https", "mailto", "tel", "cid"].contains(&&h[..i]),
+        _ => true,
+    }
 }
 
 /// textFromSignatureHtml: the plain-text part a save sends with a formatted signature.
@@ -607,6 +622,7 @@ mod tests {
 
     #[test]
     fn a_formatted_signature_keeps_existing_phone_relative_and_cid_links() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         for href in ["tel:+15550100", "contact/card", "cid:card@example.test"] {
             let html = format!(r#"<p><a href="{href}">Contact</a></p>"#);
             let cleaned = clean_signature_html(&html);

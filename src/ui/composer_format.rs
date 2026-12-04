@@ -123,14 +123,15 @@ impl Format {
     pub fn enabled(self, editor: &Editor) -> bool {
         match self {
             Self::Indent => editor.can_indent(1),
-            Self::Outdent => editor.doc.blocks[editor.block_range()].iter().any(|b| b.kind.is_list() && b.indent > 0),
+            Self::Outdent => editor.can_indent(-1),
             _ => true,
         }
     }
 
     pub fn enabled_shortcut(key: &KeyPress, editor: &Editor, list_shortcuts: bool) -> Option<Self> {
         Self::shortcut(key, list_shortcuts)
-            .filter(|command| command.enabled(editor))
+            .filter(|command| command.enabled(editor) && (*command != Self::Outdent
+                || editor.doc.blocks[editor.block_range()].iter().any(|b| b.kind.is_list() && b.indent > 0)))
     }
 
     fn active(self, editor: &Editor, marks: &Marks) -> bool {
@@ -351,6 +352,7 @@ mod tests {
 
     #[test]
     fn each_inline_toggle_updates_selection_and_is_one_undo_step() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         for (mark, tag) in [(Mark::Bold, "strong"), (Mark::Italic, "em"), (Mark::Underline, "u"),
             (Mark::Strike, "s"), (Mark::Code, "code")] {
             let mut editor = edit("İşık here");
@@ -376,6 +378,7 @@ mod tests {
 
     #[test]
     fn pending_marks_are_undoable_and_group_separately_from_typing() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let mut editor = edit("");
         Format::Mark(Mark::Bold).apply(&mut editor);
         editor.edit_text(editor.sel, "a", crate::rte::editor::EditKind::Typing);
@@ -393,6 +396,7 @@ mod tests {
 
     #[test]
     fn headings_body_quote_and_clear_round_trip_with_selection_and_undo() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let mut editor = edit("Title\nNext");
         editor.select(Pos::new(0, 0), Pos::new(1, 0));
         for n in 1..=3 {
@@ -422,6 +426,7 @@ mod tests {
 
     #[test]
     fn lists_indent_outdent_and_continuation_keep_valid_nested_html() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         for (format, kind) in [(Format::Bullet, Kind::Bullet), (Format::Ordered, Kind::Ordered)] {
             let mut editor = edit("First\nSecond\nThird");
             editor.select_all();
@@ -455,6 +460,7 @@ mod tests {
 
     #[test]
     fn a_soft_return_in_each_formatted_block_survives_html_export() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         for style in [Format::Heading(3), Format::Bullet, Format::Ordered, Format::Quote] {
             let mut editor = edit("A line");
             style.apply(&mut editor);
@@ -467,6 +473,7 @@ mod tests {
 
     #[test]
     fn links_insert_edit_remove_and_round_trip_without_duplicating_the_plain_target() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let url = link_url("example.test/path?a=1&b=2").unwrap();
         let mut editor = edit("Bir ışık");
         editor.select(Pos::new(0, 0), Pos::new(0, 3));
@@ -498,6 +505,7 @@ mod tests {
 
     #[test]
     fn link_input_requires_web_or_mail_and_keeps_the_form_open_on_invalid_input() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         for bad in ["file:///x.txt", "javascript:alert(1)", "data:text/html,example", "https://user@example.test", "https://ex ample.test"] {
             assert_eq!(link_url(bad), None, "{bad}");
         }
@@ -518,6 +526,7 @@ mod tests {
 
     #[test]
     fn formatting_shortcuts_work_with_turkish_i_and_leave_altgr_alone() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let key = |name, ctrl, shift, alt| KeyPress {
             name: Some(name), mods: Mods { ctrl, shift, alt, control: false },
             text: None, repeat: false,
@@ -544,6 +553,7 @@ mod tests {
 
     #[test]
     fn disabled_list_shortcuts_leave_tab_available_for_focus_navigation() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let mut editor = Editor::new(Doc { blocks: crate::rte::html::import("<ul><li>First</li><li>Second</li></ul><p>After</p>") });
         let tab = KeyPress { name: Some(KeyName::Tab), mods: Mods::default(), text: None, repeat: false };
         assert_eq!(Format::enabled_shortcut(&tab, &editor, true), None);
@@ -552,6 +562,10 @@ mod tests {
         assert_eq!(Format::enabled_shortcut(&tab, &editor, false), None);
         let shift_tab = KeyPress { mods: Mods { shift: true, ..Mods::default() }, ..tab.clone() };
         assert_eq!(Format::enabled_shortcut(&shift_tab, &editor, true), None);
+        let mut toolbar = Editor::new(editor.doc.clone());
+        assert!(Format::Outdent.enabled(&toolbar));
+        Format::Outdent.apply(&mut toolbar);
+        assert_eq!(toolbar.doc.blocks[0].kind, Kind::Para);
         // Selection ends at the following paragraph, which the toolbar excludes.
         editor.select(Pos::new(1, 0), Pos::new(2, 0));
         assert_eq!(Format::enabled_shortcut(&tab, &editor, true), Some(Format::Indent));
@@ -562,6 +576,7 @@ mod tests {
 
     #[test]
     fn link_timers_find_the_address_and_only_the_editable_text_field() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let mut dialog = LinkDialog::new("Label", "example.test", true, false);
         assert_eq!(dialog.timer_field("mdmail.field.compose-link-text").unwrap().0.text(), "Label");
         assert_eq!(dialog.timer_field("mdmail.field.compose-link-address").unwrap().0.text(), "example.test");

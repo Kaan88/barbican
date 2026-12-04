@@ -336,12 +336,14 @@ fn id_ok(v: &str) -> bool {
 
 /// The sanitized form of `h`: every comment goes, the composer's own marks too (an original is
 /// somebody else's text and must not carry them).
-pub fn quoted(h: &str) -> String { clean(h, None) }
+pub fn quoted(h: &str) -> String { quoted_with(h, &[]) }
+
+pub fn quoted_with(h: &str, marks: &[String]) -> String { clean(h, marks, false) }
 
 /// A draft keeps its own marks and existing safe links.
-pub fn draft(h: &str, marks: &[String]) -> String { clean(h, Some(marks)) }
+pub fn draft(h: &str, marks: &[String]) -> String { clean(h, marks, true) }
 
-fn clean(h: &str, draft_marks: Option<&[String]>) -> String {
+fn clean(h: &str, draft_marks: &[String], rich: bool) -> String {
     let mut out = String::with_capacity(h.len());
     let mut skip: Option<(String, usize)> = None;
     let mut quote_depth = 0usize;
@@ -354,7 +356,7 @@ fn clean(h: &str, draft_marks: Option<&[String]>) -> String {
         };
         if skip.is_none() { out.push_str(&h[i..lt]); }
         let rest = &h[lt..];
-        if let Some(c) = draft_marks.unwrap_or_default().iter().find(|c| rest.starts_with(c.as_str())) {
+        if let Some(c) = draft_marks.iter().find(|c| rest.starts_with(c.as_str())) {
             if skip.is_none() {
                 if c.starts_with("<!--bb-fwd:") { forwarded = true; }
                 if c.starts_with("<!--/bb-fwd:") { forwarded = false; }
@@ -413,7 +415,7 @@ fn clean(h: &str, draft_marks: Option<&[String]>) -> String {
             if !VOID.contains(&name.as_str()) { out.push_str(&format!("</{name}>")); }
             continue;
         }
-        let own_links = draft_marks.is_some() && quote_depth == 0 && !forwarded;
+        let own_links = rich && quote_depth == 0 && !forwarded;
         let kept = attributes(&name, attrs, own_links);
         if name == "blockquote" && (quote_depth != 0 || kept.iter().any(|(k, v)| k == "type" && v == "cite")) {
             quote_depth += 1;
@@ -431,7 +433,7 @@ fn clean(h: &str, draft_marks: Option<&[String]>) -> String {
         out.push('<');
         out.push_str(&name);
         for (k, v) in &kept {
-            let value = if k == "href" && draft_marks.is_some() { attr_text(&v.replace('&', "&amp;")) } else { attr_text(v) };
+            let value = if k == "href" && rich { attr_text(&v.replace('&', "&amp;")) } else { attr_text(v) };
             out.push_str(&format!(" {k}=\"{value}\""));
         }
         out.push('>');
