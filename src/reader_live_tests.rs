@@ -788,7 +788,23 @@ fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_accou
         let mut fixture = ReviewFixture { client: &bob, ids: vec![] };
         let sending = jmap::Outgoing { to: alice.username.clone(), subject: tag, text: "Held in Bob's account.".into(),
             hold_seconds: 120, ..Default::default() };
-        let sid = bob.send_message(&sending).unwrap().expect("held submission");
+        let acknowledged = Arc::new(std::sync::Mutex::new(None));
+        let reply_id = acknowledged.clone();
+        let source = bob.clone();
+        let sender = Client::fake(URL, &bob.account, &[], move |calls| {
+            let replies = source.request(calls.clone())?;
+            if calls[0][0] == "EmailSubmission/set" {
+                if let Some(id) = replies[0][1]["created"]["s"]["id"].as_str() {
+                    assert!(reply_id.lock().unwrap().replace(id.to_string()).is_none(), "one submission");
+                    return Err("simulated lost submission acknowledgement".into());
+                }
+            }
+            Ok(replies)
+        });
+        sender.set_live_session(bob.session_snapshot());
+        assert!(sender.max_delayed_send() >= 120, "the fixture must hold the message for cancellation");
+        let result = sender.send_message(&sending);
+        let sid = acknowledged.lock().unwrap().take().expect("the server accepted a held submission");
         struct Cancel<'a>(&'a Client, &'a str);
         impl Drop for Cancel<'_> {
             fn drop(&mut self) {
@@ -802,6 +818,7 @@ fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_accou
         let received = bob.call(json!([["EmailSubmission/get", {"accountId": bob.account, "ids": [&sid]}, "g"]])).unwrap();
         let id = received[0][1]["list"][0]["emailId"].as_str().unwrap().to_string();
         fixture.ids.push(id.clone());
+        assert_eq!(result.unwrap().as_deref(), Some(sid.as_str()), "reconciled the lost submission by querying Stalwart");
 
         // Expose the two real loopback accounts as different mail and submission targets.
         // Any draft request against the default account fails this test before reaching it.
@@ -831,7 +848,7 @@ fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_accou
         let to_discard = crate::compose::take_draft_id().unwrap();
         assert_eq!(client.in_account(account.as_deref()).destroy(&[to_discard]).unwrap(), 1);
         assert_eq!(bob.email_mailboxes(&replacement).unwrap(), None);
-        eprintln!("PASS cross-account cancellation, replacement and discard stayed in Bob's account");
+        eprintln!("PASS lost reply reconciled, and cancellation, replacement and discard stayed in Bob's account");
     }
     assert_eq!([fixture_snapshot(&alice), fixture_snapshot(&bob)], baseline);
 }

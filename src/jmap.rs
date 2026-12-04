@@ -683,34 +683,44 @@ impl Client {
         let api = absolute(&self.base, self.live.read().unwrap()["apiUrl"].as_str().unwrap_or(""));
         api_url_ok(&self.base, &api)?;
         // the header this request goes out with: a password change may swap it while we wait
-        let send_with = |auth: String| {
+        let send_with = |auth: String, attempted: &mut bool| {
             let _p = self.requests.enter();
-            crate::redirect::send(&api, false, |u| self.http.post(u).header("Authorization", auth.clone())
+            crate::redirect::send_tracked(&api, false, attempted, |u| self.http.post(u).header("Authorization", auth.clone())
                 .header("Content-Type", "application/json").header("Accept", "application/json").body(body.clone()))
         };
         let sent = self.auth_header();
-        let send = || send_with(self.auth_header());
-        *attempted = true;
-        let mut resp = send_with(sent.clone())?;
+        let mut resp = send_with(sent.clone(), attempted)?;
         if resp.status() == 401 && self.oauth.is_some() {
             *attempted = false;
             self.renew()?;
-            *attempted = true;
-            resp = send()?;
+            resp = send_with(self.auth_header(), attempted)?;
         } else if resp.status() == 401 && retry_after_401(&sent, &self.auth_header()) {
             // answered 401 for the old password while the new one was being set: not a dead session
-            resp = send()?;
+            *attempted = false;
+            resp = send_with(self.auth_header(), attempted)?;
         }
         if matches!(resp.status().as_u16(), 429 | 503) && read_only(calls) {
             let wait = resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2).min(10);
             std::thread::sleep(std::time::Duration::from_secs(wait));
-            resp = send()?;
+            resp = send_with(self.auth_header(), attempted)?;
         }
-        if resp.status().as_u16() >= 400 { *status = Some(resp.status().as_u16()); }
         match resp.status().as_u16() {
-            401 => return Err(self.reject()),
-            429 => return Err("The server is rate limiting requests; try again shortly.".into()),
+            401 => { *status = Some(401); return Err(self.reject()); }
+            s @ (429 | 503) => {
+                let retry_after = resp.headers().contains_key("Retry-After");
+                let text = resp.text().map_err(e)?;
+                let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+                if value["methodResponses"].is_array() { return Ok(value); }
+                let problem = value["type"].as_str().and_then(|ty| ty.rsplit(':').next());
+                if s == 429 || retry_after || text.trim().is_empty()
+                    || matches!(problem, Some("limit" | "rateLimit" | "serverUnavailable" | "blank")) {
+                    *status = Some(s);
+                }
+                return Err(if s == 429 { "The server is rate limiting requests; try again shortly.".into() }
+                    else { problem_message(s, &value) });
+            }
             s if s >= 400 => {
+                *status = Some(s);
                 let v: Value = resp.json().unwrap_or(json!({}));
                 return Err(problem_message(s, &v));
             }
@@ -2074,11 +2084,11 @@ impl Client {
         }
     }
 
-    fn retry_retired_drafts(&self, current: &str, replacing: Option<&str>, protected: &ProtectedDrafts) {
+    fn retry_retired_drafts(&self, current: &str, protected: &ProtectedDrafts) {
         let pending = self.retired_drafts.lock().unwrap_or_else(|e| e.into_inner())
             .remove(&self.account).unwrap_or_default();
         for (id, (at, expected)) in pending {
-            if at.elapsed() >= RETIRED_DRAFT_TTL || id == current || Some(id.as_str()) == replacing { continue; }
+            if at.elapsed() >= RETIRED_DRAFT_TTL || id == current { continue; }
             if !self.try_retire_draft(&id, &expected, || protected.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)) {
                 self.queue_retirement(&id, at, expected);
             }
@@ -2086,15 +2096,23 @@ impl Client {
     }
     pub(crate) fn operation_email(&self, message_id: &str) -> R<Option<String>> {
         let index = json!({"header": ["Message-ID", message_id]});
-        if let Ok(Some(id)) = self.operation_email_matching(message_id, index) { return Ok(Some(id)); }
-        // Stalwart's search index can lag a just-created message or omit header indexing.
+        let indexed = self.operation_email_matching(message_id, index);
+        if matches!(indexed, Ok(Some(_))) { return indexed; }
+        // Stalwart's search index can lag a just-created message.
         // The draft keyword is in the live mailbox store.
-        self.operation_email_matching(message_id, json!({"hasKeyword": "$draft"}))
+        match self.operation_email_matching(message_id, json!({"hasKeyword": "$draft"}))? {
+            Some(id) => Ok(Some(id)),
+            None => indexed,
+        }
     }
 
     fn operation_email_matching(&self, message_id: &str, filter: Value) -> R<Option<String>> {
         let ids = self.query_all("Email/query", &self.account, json!({"filter": filter}))?;
         let messages = self.get_all("Email/get", &self.account, &ids, Some(&json!(["id", "messageId"])))?;
+        if messages.len() != ids.len() || messages.iter().any(|message|
+            !ids.contains(&message["id"]) || message.get("messageId").is_none()) {
+            return Err("The server did not confirm the messages in the operation lookup.".into());
+        }
         let mut exact = messages.iter().filter(|m| m["messageId"].as_array()
             .is_some_and(|ids| ids.iter().any(|id| id == message_id)));
         let found = exact.next().and_then(|m| m["id"].as_str()).map(String::from);
@@ -2108,16 +2126,80 @@ impl Client {
         let (mut status, mut attempted) = (None, false);
         match self.post_full_tracked(&json!(self.caps), &calls, &mut status, &mut attempted) {
             Ok(reply) => Ok(reply["methodResponses"].as_array().cloned()),
-            Err(error) if !attempted || matches!(status, Some(401 | 403 | 413)) => Err(error),
+            Err(error) if !attempted || matches!(status, Some(401 | 403 | 413 | 429 | 503)) => Err(error),
             Err(_) => Ok(None),
         }
     }
 
-    fn operation_submission(&self, account: &str, email: &str) -> R<Option<String>> {
-        let ids = self.query_all("EmailSubmission/query", account, json!({"filter": {"emailIds": [email]}}))?;
+    fn operation_state(&self, method: &str, account: &str) -> R<String> {
+        let replies = self.call(json!([[method, {"accountId": account, "ids": [], "properties": ["id"]}, "state"]]))?;
+        replies.first().filter(|r| r[0] == method && r[2] == "state").and_then(|r| r[1]["state"].as_str())
+            .map(String::from).ok_or_else(|| "The server did not return the operation state.".into())
+    }
+
+    fn resolve_create(&self, op: &mut Operation, unknown: &str) -> R<Option<String>> {
+        let state = self.operation_state("Email/get", &self.account).ok();
+        if let Some(id) = self.operation_email(&op.message_id).map_err(|_| unknown)? { return Ok(Some(id)); }
+        let now = chrono::Utc::now().timestamp();
+        let advanced = op.dispatch_state.as_ref().zip(state.as_ref()).is_some_and(|(before, after)| before != after);
+        if advanced || op.missing_since.is_some_and(|at| now.saturating_sub(at) >= 120) {
+            op.clear_checked().map_err(|_| unknown)?;
+            return Ok(None);
+        }
+        if op.missing_since.is_none() || (op.dispatch_state.is_none() && state.is_some()) {
+            op.missing_since.get_or_insert(now);
+            if op.dispatch_state.is_none() { op.dispatch_state = state; }
+            op.record(Phase::Create).map_err(|_| unknown)?;
+        }
+        Err(unknown.into())
+    }
+
+    fn operation_submission(&self, account: &str, emails: &[String]) -> R<Option<String>> {
+        let ids = self.query_all("EmailSubmission/query", account, json!({"filter": {"emailIds": emails}}))?;
+        if ids.is_empty() { return Ok(None); }
         let matches = self.get_all("EmailSubmission/get", account, &ids, Some(&json!(["id", "emailId", "undoStatus"])))?;
-        Ok(matches.iter().find(|s| s["emailId"] == email && matches!(s["undoStatus"].as_str(), Some("pending" | "final")))
-            .and_then(|s| s["id"].as_str()).map(String::from))
+        matches.iter().find(|s| s["emailId"].as_str().is_some_and(|email| emails.iter().any(|id| id == email))
+            && matches!(s["undoStatus"].as_str(), Some("pending" | "final")))
+            .and_then(|s| s["id"].as_str()).map(|id| Some(id.into())).ok_or_else(|| SEND_UNKNOWN.into())
+    }
+
+    fn resolve_submission(&self, op: &mut Operation, account: &str, email: &str) -> R<Option<String>> {
+        // Read state before looking for an accepted submission. An empty query at the
+        // original state cannot rule out an outstanding request.
+        let state = self.operation_state("EmailSubmission/get", account).ok();
+        let ids = [email.to_string()];
+        if let Some(id) = self.operation_submission(account, &ids).map_err(|_| SEND_UNKNOWN)? { return Ok(Some(id)); }
+        let Some(state) = state else { return Err(SEND_UNKNOWN.into()); };
+        let Some(before) = &op.dispatch_state else {
+            op.begin(Phase::Submit(email.into()), Some(state)).map_err(|_| SEND_UNKNOWN)?;
+            return Err(SEND_UNKNOWN.into());
+        };
+        if *before == state { return Err(SEND_UNKNOWN.into()); }
+        if let Some(other) = self.operation_email(&op.message_id).map_err(|_| SEND_UNKNOWN)?.filter(|id| id != email) {
+            if let Some(id) = self.operation_submission(account, &[other]).map_err(|_| SEND_UNKNOWN)? { return Ok(Some(id)); }
+        }
+        // The success patch removes the draft keyword. If the copy left Drafts or was
+        // removed, an empty submission lookup alone cannot distinguish later cleanup.
+        if !self.draft_version(email).is_ok_and(|(_, draft)| draft.is_some()) { return Err(SEND_UNKNOWN.into()); }
+        Ok(None)
+    }
+
+    fn refused_send_copy(&self, op: &mut Operation, id: &str, original: Option<&str>) -> R<Option<String>> {
+        op.record(Phase::Saved(id.into())).map_err(|_| SEND_UNKNOWN)?;
+        let Some(original) = original.filter(|_| op.original.is_some()) else { return Ok(Some(id.into())); };
+        match self.draft_version(original) {
+            Ok((_, None)) => return Ok(Some(id.into())),
+            Ok((state, Some(_))) => {
+                if let Some(copy) = &op.copy {
+                    if self.draft_version(id).is_ok_and(|(now, current)| now == state && current.as_ref() == Some(copy)) {
+                        let _ = self.destroy_draft_in_state(id, &state);
+                    }
+                }
+            }
+            Err(_) => return Ok(None), // Retry cleanup from the journal after a successful read.
+        }
+        op.clear_checked().map_err(|_| SEND_UNKNOWN)?;
+        Ok(None)
     }
 
     /// None is an explicit state mismatch. A missing reply is looked up by Message-ID.
@@ -2125,9 +2207,10 @@ impl Client {
         -> R<Option<(String, Option<String>)>>
     {
         email["messageId"] = json!([op.message_id]);
+        let baseline = state.map(String::from).or_else(|| self.operation_state("Email/get", &self.account).ok());
         let mut args = json!({"accountId": self.account, "create": {"d": email}});
-        if let Some(state) = state { args["ifInState"] = json!(state); }
-        op.record(Phase::Create)?;
+        if let Some(state) = &baseline { args["ifInState"] = json!(state); }
+        op.begin(Phase::Create, baseline)?;
         let replies = self.operation_request(json!([["Email/set", args, "e"]]));
         let replies = match replies {
             Ok(replies) => replies,
@@ -2151,7 +2234,8 @@ impl Client {
                 }
             }
         }
-        self.operation_email(&op.message_id).ok().flatten().map(|id| Some((id, None))).ok_or_else(|| unknown.into())
+        self.resolve_create(op, unknown)?.map(|id| Some((id, None)))
+            .ok_or_else(|| "The server did not create the draft. Try again.".into())
     }
 
     fn retire_journaled_draft(&self, op: &Operation, replacement: &str) {
@@ -2164,11 +2248,14 @@ impl Client {
     pub fn save_draft(&self, o: &Outgoing, replace: Option<&str>, protected: &ProtectedDrafts) -> R<String> {
         let mut op = Operation::open(self, "draft", o, replace)?;
         let mut previous_operation = None;
-        let reconciled = if op.phase.is_some() {
-            let id = match &op.phase {
-                Some(Phase::Saved(id)) => id.clone(),
-                _ => self.operation_email(&op.message_id).ok().flatten().ok_or(DRAFT_UNKNOWN)?,
-            };
+        let was_pending = op.phase.is_some();
+        let found = match op.phase.clone() {
+            Some(Phase::Saved(id)) => Some(id),
+            Some(Phase::Create) => self.resolve_create(&mut op, DRAFT_UNKNOWN)?,
+            Some(_) => return Err(DRAFT_UNKNOWN.into()),
+            None => None,
+        };
+        let reconciled = if let Some(id) = found {
             let (_, list) = self.email_snapshot(std::slice::from_ref(&id), &["id", "keywords"])?;
             let still_draft = list.iter().any(|m| m["id"] == id && m["keywords"]["$draft"] == true);
             if !still_draft && matches!(op.phase, Some(Phase::Create)) {
@@ -2176,6 +2263,7 @@ impl Client {
             }
             if still_draft && op.same_content {
                 self.retire_journaled_draft(&op, &id);
+                self.retry_retired_drafts(&id, protected);
                 if o.operation_scope.is_some() { op.record(Phase::Saved(id.clone()))?; }
                 else { op.clear(); }
                 return Ok(id);
@@ -2189,7 +2277,7 @@ impl Client {
         let ident = self.pick_identity_for(&o.from, o.from_override.as_ref().map(|f| f.1.as_str()), o.identity_id.as_deref())?;
         let roles = self.role_ids()?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
-        let mut op = if reconciled.is_some() {
+        let mut op = if was_pending {
             drop(op);
             Operation::open(self, "draft", o, replace)?
         } else { op };
@@ -2234,7 +2322,7 @@ impl Client {
             if let Some(previous) = &previous_operation {
                 if let Some(old) = previous["id"].as_str().filter(|old| *old != id) { self.retire_draft(old, previous); }
             }
-            self.retry_retired_drafts(&id, replace, protected);
+            self.retry_retired_drafts(&id, protected);
             return Ok(id);
         }
         Err("The original draft kept changing. Try saving again.".into())
@@ -2254,20 +2342,32 @@ impl Client {
     pub(crate) fn recovered_send(&self, o: &Outgoing) -> R<RecoveredSend> {
         if o.operation_scope.is_none() { return Ok(RecoveredSend::None); }
         let mut op = Operation::open(self, "send", o, o.replaces_draft.as_deref())?;
-        match &op.phase {
+        match op.phase.clone() {
             None => Ok(RecoveredSend::None),
             Some(Phase::Create) => {
                 // Submission was never attempted. Recover its server draft before saving.
-                let id = self.operation_email(&op.message_id).ok().flatten().ok_or(SEND_UNKNOWN)?;
-                op.clear();
-                Ok(RecoveredSend::Draft(id))
+                let Some(id) = self.resolve_create(&mut op, SEND_UNKNOWN)? else { return Ok(RecoveredSend::None); };
+                Ok(match self.refused_send_copy(&mut op, &id, o.replaces_draft.as_deref())? {
+                    Some(id) => RecoveredSend::Draft(id),
+                    None => RecoveredSend::None,
+                })
             }
             Some(Phase::Sent(_)) => Ok(RecoveredSend::Sent { same_content: op.same_draft }),
-            Some(Phase::Saved(_)) => Err(SEND_UNKNOWN.into()),
+            Some(Phase::Saved(id)) => {
+                Ok(match self.refused_send_copy(&mut op, &id, o.replaces_draft.as_deref())? {
+                    Some(id) => RecoveredSend::Draft(id),
+                    None => RecoveredSend::None,
+                })
+            }
             Some(Phase::Submit(email)) => {
                 let account = self.account_for("urn:ietf:params:jmap:submission");
-                let sid = self.operation_submission(&account, email).ok().flatten().ok_or(SEND_UNKNOWN)?;
-                if op.same_draft { self.retire_journaled_draft(&op, email); }
+                let Some(sid) = self.resolve_submission(&mut op, &account, &email)? else {
+                    return Ok(match self.refused_send_copy(&mut op, &email, o.replaces_draft.as_deref())? {
+                        Some(id) => RecoveredSend::Draft(id),
+                        None => RecoveredSend::None,
+                    });
+                };
+                if op.same_draft { self.retire_journaled_draft(&op, &email); }
                 let _ = op.record(Phase::Sent(sid));
                 Ok(RecoveredSend::Sent { same_content: op.same_draft })
             }
@@ -2291,11 +2391,21 @@ impl Client {
     /// Send: create in Drafts, submit (with HOLDFOR for delayed/undo send), then move to Sent.
     /// Returns the submission id (for undo) when the server holds it.
     pub fn send_message(&self, o: &Outgoing) -> R<Option<String>> {
+        self.send_message_with_draft(o, &mut None)
+    }
+
+    pub(crate) fn send_message_with_draft(&self, o: &Outgoing, adopted: &mut Option<String>) -> R<Option<String>> {
         let mut op = Operation::open(self, "send", o, o.replaces_draft.as_deref())?;
         let sub_acc = self.account_for("urn:ietf:params:jmap:submission");
-        let confirmed_submission = match &op.phase {
-            Some(Phase::Sent(id)) => Some(id.clone()),
-            Some(Phase::Submit(email)) => Some(self.operation_submission(&sub_acc, email).ok().flatten().ok_or(SEND_UNKNOWN)?),
+        let confirmed_submission = match op.phase.clone() {
+            Some(Phase::Sent(id)) => Some(id),
+            Some(Phase::Submit(email)) => match self.resolve_submission(&mut op, &sub_acc, &email)? {
+                Some(id) => Some(id),
+                None => {
+                    *adopted = self.refused_send_copy(&mut op, &email, o.replaces_draft.as_deref())?;
+                    return Err("The server did not accept the message. Try Send again.".into());
+                }
+            },
             _ => None,
         };
         if let Some(sid) = confirmed_submission {
@@ -2305,10 +2415,25 @@ impl Client {
             else { op.clear(); }
             return Ok((o.hold_seconds > 0 || o.send_at.is_some()).then_some(sid));
         }
-        let recovered = if op.phase.is_some() {
-            let id = self.operation_email(&op.message_id).ok().flatten().ok_or(SEND_UNKNOWN)?;
+        let saved_copy = match &op.phase { Some(Phase::Saved(id)) => Some(id.clone()), _ => None };
+        let recovered = if let Some(id) = saved_copy.filter(|_| o.replaces_draft.is_some()) {
+            // Send the current, approved draft version after a definite refusal.
+            self.refused_send_copy(&mut op, &id, o.replaces_draft.as_deref())?;
+            op.clear_checked().map_err(|_| SEND_UNKNOWN)?;
+            drop(op);
+            op = Operation::open(self, "send", o, o.replaces_draft.as_deref())?;
+            None
+        } else if op.phase.is_some() {
+            let found = match &op.phase {
+                Some(Phase::Saved(id)) => Some(id.clone()),
+                _ => self.resolve_create(&mut op, SEND_UNKNOWN)?,
+            };
+            let Some(id) = found else {
+                return Err("The server did not create the send copy. Try Send again.".into());
+            };
             if !op.same_content {
-                op.clear();
+                op.clear_checked().map_err(|_| SEND_UNKNOWN)?;
+                if o.replaces_draft.is_none() { *adopted = Some(id); }
                 return Err("The earlier version was found in Drafts. Review your changes before sending again.".into());
             }
             Some(id)
@@ -2349,28 +2474,41 @@ impl Client {
             "keywords/$draft": null
         }});
         if recovered.is_none() {
-            op.original = o.replaces_draft.as_deref().and_then(|id| self.draft_version(id).ok()?.1);
+            op.original = match o.replaces_draft.as_deref() {
+                Some(id) => self.draft_version(id)?.1,
+                None => None,
+            };
         }
-        let original = op.original.clone();
         let (draft_copy, copy_state) = match recovered {
             Some(id) => (id, None),
-            None => self.create_operation_email(&mut op, email, None, SEND_UNKNOWN)?
-                .ok_or("The mail changed before creating the send copy.")?,
-        };
-        let discard_refused_copy = || {
-            // A definite refusal leaves the original draft available. Keep the send
-            // copy if it is the only server copy or its Email state is uncertain.
-            if let (Some(old), Some(state)) = (original.as_ref().and_then(|m| m["id"].as_str()), &copy_state) {
-                if self.draft_version(old).is_ok_and(|(now, draft)| &now == state && draft.is_some()) {
-                    let _ = self.destroy_draft_in_state(&draft_copy, state);
+            None => {
+                // Retry definite state conflicts only, using the fresh state for each create.
+                let mut created = None;
+                for _ in 0..4 {
+                    created = self.create_operation_email(&mut op, email.clone(), None, SEND_UNKNOWN)?;
+                    if created.is_some() { break; }
                 }
+                created.ok_or("The mail kept changing before creating the send copy.")?
             }
         };
-        // The Email ID identifies the one submission attempt across transport errors.
-        op.record(Phase::Submit(draft_copy.clone()))?;
+        if let Some(acknowledged) = copy_state.filter(|_| op.original.is_some()) {
+            if let Ok((state, copy)) = self.draft_version(&draft_copy) {
+                if state == acknowledged { op.copy = copy; }
+            }
+        }
+        let sub_state = match self.operation_state("EmailSubmission/get", &sub_acc) {
+            Ok(state) => state,
+            Err(error) => {
+                *adopted = self.refused_send_copy(&mut op, &draft_copy, o.replaces_draft.as_deref())?;
+                return Err(error);
+            }
+        };
+        // The state precondition also prevents a delayed request from being accepted
+        // after a reconciliation read has observed a later submission state.
+        op.begin(Phase::Submit(draft_copy.clone()), Some(sub_state.clone()))?;
         let submit = |sender: &str| -> R<Option<Value>> {
             let replies = self.operation_request(json!([["EmailSubmission/set", {
-                "accountId": sub_acc,
+                "accountId": sub_acc, "ifInState": sub_state,
                 "create": {"s": submission(&draft_copy, sender)},
                 "onSuccessUpdateEmail": on_success
             }, "s"]]));
@@ -2389,21 +2527,23 @@ impl Client {
         {
             response = submit(&identity_mail_from);
         }
-        let sid = match response {
-            Ok(None) => self.operation_submission(&sub_acc, &draft_copy).ok().flatten().ok_or(SEND_UNKNOWN)?,
+        let submission = match response {
+            Ok(None) => self.resolve_submission(&mut op, &sub_acc, &draft_copy)?
+                .ok_or_else(|| "The server did not accept the message. Try Send again.".into()),
             Ok(Some(reply)) => {
                 if let Some(limit) = rejected_hold_limit(&reply["notCreated"]["s"]) {
                     self.hold_limit.fetch_min(limit, std::sync::atomic::Ordering::Relaxed);
-                    op.clear();
-                    discard_refused_copy();
-                    return Err(hold_limit_error(limit));
-                }
-                match created_id(&reply, "s") {
-                    Ok(id) => id,
-                    Err(error) => { op.clear(); discard_refused_copy(); return Err(error); }
-                }
+                    Err(hold_limit_error(limit))
+                } else { created_id(&reply, "s") }
             }
-            Err(error) => { op.clear(); discard_refused_copy(); return Err(error); }
+            Err(error) => Err(error),
+        };
+        let sid = match submission {
+            Ok(id) => id,
+            Err(error) => {
+                *adopted = self.refused_send_copy(&mut op, &draft_copy, o.replaces_draft.as_deref())?;
+                return Err(error);
+            }
         };
         self.retire_journaled_draft(&op, &draft_copy);
         if o.operation_scope.is_some() { let _ = op.record(Phase::Sent(sid.clone())); }
@@ -2956,7 +3096,7 @@ pub fn parse_addresses(s: &str) -> Vec<Value> {
     }).collect()
 }
 
-fn definite_write_refusal(error: &Value) -> bool {
+pub(crate) fn definite_write_refusal(error: &Value) -> bool {
     matches!(error["type"].as_str(), Some("stateMismatch" | "invalidArguments" | "invalidProperties"
         | "unknownMethod" | "accountNotFound" | "accountNotSupportedByMethod" | "accountReadOnly"
         | "forbidden" | "forbiddenToSend" | "invalidEmail" | "tooManyRecipients" | "noRecipients"
@@ -3405,6 +3545,9 @@ mod tests {
     use super::*;
 
     fn composition_reply(method: &str, tag: &Value) -> Option<Value> {
+        if tag == "state" && matches!(method, "Email/get" | "EmailSubmission/get") {
+            return Some(json!([method, {"state": "initial", "list": []}, tag]));
+        }
         match method {
             "Mailbox/get" => Some(json!([method, {"list": [
                 {"id": "drafts", "role": "drafts"}, {"id": "sent", "role": "sent"}
@@ -3530,6 +3673,130 @@ mod tests {
     }
 
     #[test]
+    fn operation_http_replies_distinguish_non_dispatch_from_bad_gateway() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for status in [None, Some(429), Some(503), Some(502)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let mut client = Client::fake(&base, "a", &[], |_| unreachable!());
+            client.fake = None;
+            let server = if let Some(status) = status {
+                Some(std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = [0; 4096];
+                    assert!(stream.read(&mut request).unwrap() > 0);
+                    write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }))
+            } else {
+                drop(listener);
+                None
+            };
+            let result = client.operation_request(json!([["Email/set", {}, "d"]]));
+            match status {
+                None => assert!(result.unwrap_err().starts_with(crate::redirect::NO_CONNECTION)),
+                Some(502) => assert_eq!(result.unwrap(), None, "a bad gateway is ambiguous"),
+                Some(status) => assert!(result.is_err(), "{status} refused before processing"),
+            }
+            if let Some(server) = server { server.join().unwrap(); }
+        }
+    }
+
+    #[test]
+    fn a_missing_timed_out_create_unblocks_autosave_and_restore() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for advance in [true, false] {
+            let state = Arc::new(AtomicUsize::new(0));
+            let server_state = state.clone();
+            let creates = Arc::new(AtomicUsize::new(0));
+            let server_creates = creates.clone();
+            let account = if advance { "changed" } else { "stable" };
+            let client = Client::fake("https://missing-draft.example.test", account, &[], move |calls| {
+                let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+                let state = server_state.load(Ordering::Relaxed).to_string();
+                Ok(vec![match method {
+                    "Email/get" => json!([method, {"state": state, "list": []}, tag]),
+                    "Email/query" => json!([method, {"ids": []}, tag]),
+                    "Email/set" => {
+                        assert_eq!(args["ifInState"], state);
+                        if server_creates.fetch_add(1, Ordering::Relaxed) == 0 { return Err("The request timed out.".into()); }
+                        json!([method, {"created": {"d": {"id": "saved"}}}, tag])
+                    }
+                    _ => composition_reply(method, tag).unwrap(),
+                }])
+            });
+            let outgoing = Outgoing { operation_scope: Some("missing-create".into()), ..Default::default() };
+            assert_eq!(client.save_draft(&outgoing, None, &Default::default()).unwrap_err(), DRAFT_UNKNOWN);
+            let mut op = Operation::open(&client, "draft", &outgoing, None).unwrap();
+            let original_id = op.message_id.clone();
+            assert!(op.missing_since.is_some());
+            if advance { state.store(1, Ordering::Relaxed); }
+            else { op.missing_since = Some(chrono::Utc::now().timestamp() - 121); op.record(Phase::Create).unwrap(); }
+            drop(op);
+            assert_eq!(client.save_draft(&outgoing, None, &Default::default()).unwrap(), "saved");
+            let op = Operation::open(&client, "draft", &outgoing, None).unwrap();
+            assert_ne!(op.message_id, original_id);
+            assert_eq!(creates.load(Ordering::Relaxed), 2);
+            let mut recovery = Operation::open(&client, "send", &outgoing, None).unwrap();
+            recovery.begin(Phase::Create, Some("different-state".into())).unwrap();
+            drop(recovery);
+            assert!(matches!(client.recovered_send(&outgoing).unwrap(), RecoveredSend::None));
+        }
+    }
+
+    #[test]
+    fn a_timed_out_submit_needs_advanced_submission_state_and_adopts_the_only_draft() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let advanced = Arc::new(AtomicBool::new(false));
+        let observed = advanced.clone();
+        let submits = Arc::new(AtomicUsize::new(0));
+        let writes = submits.clone();
+        let client = Client::fake("https://missing-submission.example.test", "mail", &[], move |calls| {
+            let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+            Ok(vec![match method {
+                "EmailSubmission/get" => json!([method, {"state": if observed.load(Ordering::Relaxed) { "advanced" } else { "pre" }, "list": []}, tag]),
+                "EmailSubmission/query" => {
+                    assert_eq!(args["filter"]["emailIds"], json!(["send-copy"]));
+                    json!([method, {"ids": []}, tag])
+                }
+                "EmailSubmission/set" => {
+                    assert_eq!(args["ifInState"], "pre");
+                    writes.fetch_add(1, Ordering::Relaxed);
+                    return Err("The request timed out.".into());
+                }
+                "Email/query" => json!([method, {"ids": []}, tag]),
+                "Email/get" if args["ids"] == json!(["send-copy"]) => json!([method, {"state": "email-advanced", "list": [
+                    {"id": "send-copy", "mailboxIds": {"drafts": true}, "keywords": {"$draft": true}, "blobId": "copy"}
+                ]}, tag]),
+                "Email/get" => json!([method, {"state": "email-advanced", "list": []}, tag]),
+                "Email/set" if args["destroy"].is_array() => {
+                    assert_eq!(args["ifInState"], "saved");
+                    assert_eq!(args["destroy"], json!(["send-copy"]));
+                    json!([method, {"destroyed": ["send-copy"]}, tag])
+                }
+                "Email/set" if writes.load(Ordering::Relaxed) > 0 => {
+                    assert_eq!(args["ifInState"], "email-advanced");
+                    json!([method, {"newState": "saved", "created": {"d": {"id": "edited"}}}, tag])
+                }
+                "Email/set" => json!([method, {"created": {"d": {"id": "send-copy"}}}, tag]),
+                _ => composition_reply(method, tag).unwrap(),
+            }])
+        });
+        let outgoing = Outgoing { to: "bob@example.test".into(), operation_scope: Some("unknown-submit".into()), ..Default::default() };
+        let mut adopted = None;
+        assert_eq!(client.send_message_with_draft(&outgoing, &mut adopted).unwrap_err(), SEND_UNKNOWN);
+        assert!(adopted.is_none());
+        assert_eq!(client.recovered_send(&outgoing).err().as_deref(), Some(SEND_UNKNOWN));
+        advanced.store(true, Ordering::Relaxed);
+        assert!(client.send_message_with_draft(&outgoing, &mut adopted).unwrap_err().contains("Try Send again"));
+        assert_eq!(adopted.as_deref(), Some("send-copy"));
+        assert!(matches!(client.recovered_send(&outgoing).unwrap(), RecoveredSend::Draft(id) if id == "send-copy"));
+        assert_eq!(client.save_draft(&outgoing, adopted.as_deref(), &Default::default()).unwrap(), "edited");
+        assert_eq!(submits.load(Ordering::Relaxed), 1, "reconciliation never repeats a submit");
+    }
+
+    #[test]
     fn an_oversized_local_create_leaves_the_next_save_free_to_create() {
         let client = Client::fake("https://local-rejection.example.test", "a", &[], |calls| {
             let call = &calls[0];
@@ -3599,27 +3866,38 @@ mod tests {
             ("forbiddenFrom", "may not send from"),
             ("tooLarge", "too large"),
         ] {
-            assert_submission_refusal(kind, message);
+            assert_submission_refusal(kind, message, false);
         }
+        assert_submission_refusal("invalidRecipients", "recipients are invalid", true);
     }
 
-    fn assert_submission_refusal(kind: &'static str, message: &str) {
+    fn assert_submission_refusal(kind: &'static str, message: &str, modified_copy: bool) {
         let requests = std::sync::atomic::AtomicUsize::new(0);
-        let client = Client::fake("https://send-refused.example.test", kind, &[], move |calls| {
+        let copy_destroys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let destroys = copy_destroys.clone();
+        let account = format!("{kind}-{modified_copy}");
+        let client = Client::fake("https://send-refused.example.test", &account, &[], move |calls| {
             let call = &calls[0];
             let method = call[0].as_str().unwrap();
             let tag = &call[2];
             let args = &call[1];
             Ok(vec![match method {
-                "Email/get" => json!([method, {"state": "s2", "list": [{"id": "original", "keywords": {"$draft": true}}]}, tag]),
+                "Email/get" if tag != "state" => {
+                    let id = args["ids"][0].as_str().unwrap();
+                    let state = if requests.load(std::sync::atomic::Ordering::Relaxed) == 0 { "s2" } else { "s3" };
+                    let blob = if modified_copy && id == "temporary" && state == "s3" { "edited" } else { id };
+                    json!([method, {"state": state, "list": [{"id": id, "keywords": {"$draft": true},
+                        "mailboxIds": {"drafts": true}, "blobId": blob}]}, tag])
+                }
                 "Email/set" if args["create"].is_object() => json!([method, {"newState": "s2", "created": {"d": {"id": "temporary"}}}, tag]),
                 "EmailSubmission/set" if requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 =>
                     json!([method, {"notCreated": {"s": {"type": kind}}}, tag]),
                 "EmailSubmission/set" => json!([method, {"created": {"s": {"id": "submitted"}}}, tag]),
                 "Email/set" => {
-                    assert_eq!(args["ifInState"], "s2");
+                    assert_eq!(args["ifInState"], "s3", "the write uses the fresh state");
                     let destroyed = if requests.load(std::sync::atomic::Ordering::Relaxed) == 1 { "temporary" } else { "original" };
                     assert_eq!(args["destroy"], json!([destroyed]));
+                    if destroyed == "temporary" { destroys.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                     json!([method, {"destroyed": [destroyed]}, tag])
                 }
                 _ => composition_reply(method, tag).unwrap(),
@@ -3628,6 +3906,7 @@ mod tests {
         let outgoing = Outgoing { to: "bob@example.test".into(), replaces_draft: Some("original".into()),
             subject: "Explicitly refused".into(), ..Default::default() };
         assert!(client.send_message(&outgoing).unwrap_err().contains(message));
+        assert_eq!(copy_destroys.load(std::sync::atomic::Ordering::Relaxed), usize::from(!modified_copy));
         assert_eq!(client.send_message(&outgoing).unwrap(), None);
     }
 
@@ -3695,7 +3974,7 @@ mod tests {
                     assert_eq!(args["create"]["s"]["emailId"], "copy");
                     match method_error {
                         Some(kind) => Ok(vec![json!(["error", {"type": kind}, tag])]),
-                        None => Err("Connection lost after submission".into()),
+                        None => Err("The request timed out.".into()),
                     }
                 }
                 "EmailSubmission/query" => {
@@ -3750,12 +4029,37 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
         let queued = Instant::now() - RETIRED_DRAFT_TTL;
         client.retired_drafts.lock().unwrap().get_mut("a").unwrap().insert("expired".into(), (queued, Value::Null));
-        client.retry_retired_drafts("new", Some("open"), &ProtectedDrafts::new(HashSet::from(["retired".into()])));
+        client.retry_retired_drafts("new", &ProtectedDrafts::new(HashSet::from(["retired".into()])));
+        assert!(client.retired_drafts.lock().unwrap()["a"].contains_key("retired"));
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
-        client.retry_retired_drafts("new", Some("open"), &ProtectedDrafts::default());
+        client.retry_retired_drafts("new", &ProtectedDrafts::default());
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
-        client.retry_retired_drafts("newer", None, &ProtectedDrafts::default());
+        client.retry_retired_drafts("newer", &ProtectedDrafts::default());
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_queued_retirement_for_this_save_retries_after_its_replacement_is_acknowledged() {
+        let client = Client::fake("https://retry-replaced.example.test", "a", &[], |calls| {
+            let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+            Ok(vec![match method {
+                "Email/get" => json!([method, {"state": "fresh", "list": [
+                    {"id": "replaced", "mailboxIds": {"drafts": true}, "keywords": {"$draft": true}, "blobId": "old"}
+                ]}, tag]),
+                "Email/set" if args["create"].is_object() => json!([method, {"newState": "created",
+                    "created": {"d": {"id": "replacement"}}}, tag]),
+                "Email/set" if args["ifInState"] == "created" => json!(["error", {"type": "stateMismatch"}, tag]),
+                "Email/set" => {
+                    assert_eq!(args["ifInState"], "fresh");
+                    assert_eq!(args["destroy"], json!(["replaced"]));
+                    json!([method, {"destroyed": ["replaced"]}, tag])
+                }
+                _ => composition_reply(method, tag).unwrap(),
+            }])
+        });
+        client.defer_retirement("replaced", Instant::now());
+        assert_eq!(client.save_draft(&Outgoing::default(), Some("replaced"), &Default::default()).unwrap(), "replacement");
+        assert!(!client.retired_drafts.lock().unwrap().contains_key("a"));
     }
 
     #[test]
@@ -3768,7 +4072,7 @@ mod tests {
             Ok(vec![json!(["Email/get", {"state": "s1", "list": [{"id": "opened", "keywords": {"$draft": true}}]}, "g"])])
         });
         c.queue_retirement("opened", Instant::now(), json!({"id": "opened", "keywords": {"$draft": true}}));
-        c.retry_retired_drafts("new", None, &protected);
+        c.retry_retired_drafts("new", &protected);
         assert!(c.retired_drafts.lock().unwrap()["a"].contains_key("opened"));
     }
 

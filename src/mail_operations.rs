@@ -34,6 +34,9 @@ pub(crate) struct Operation {
     pub same_content: bool,
     pub same_draft: bool,
     pub original: Option<Value>,
+    pub copy: Option<Value>,
+    pub dispatch_state: Option<String>,
+    pub missing_since: Option<i64>,
     pub phase: Option<Phase>,
 }
 
@@ -76,7 +79,8 @@ impl Operation {
         let unknown = if kind == "send" { SEND_UNKNOWN } else { DRAFT_UNKNOWN };
         if !ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) { return Err(unknown.into()); }
         let mut op = Self { path, message_id: String::new(), content, draft_content,
-            same_content: true, same_draft: true, original: None, phase: None };
+            same_content: true, same_draft: true, original: None, copy: None,
+            dispatch_state: None, missing_since: None, phase: None };
         match std::fs::read_to_string(&op.path) {
             Ok(text) => {
                 let data: Value = serde_json::from_str(&text).map_err(|_| unknown)?;
@@ -89,6 +93,9 @@ impl Operation {
                 op.content = stored.to_string();
                 op.draft_content = data["draftContent"].as_str().unwrap_or("").to_string();
                 op.original = data["original"].as_object().map(|object| Value::Object(object.clone()));
+                op.copy = data["copy"].as_object().cloned().map(Value::Object);
+                op.dispatch_state = data["dispatchState"].as_str().map(String::from);
+                op.missing_since = data["missingSince"].as_i64();
                 op.phase = Some(match data["phase"].as_str() {
                     Some("create") => Phase::Create,
                     Some("submit") => Phase::Submit(object_id(&data).ok_or(invalid)?.into()),
@@ -116,16 +123,30 @@ impl Operation {
             Phase::Sent(id) => ("sent", Some(id)),
         };
         let data = json!({"messageId": self.message_id, "content": self.content, "draftContent": self.draft_content,
-            "phase": name, "emailId": email, "original": self.original});
+            "phase": name, "emailId": email, "original": self.original, "copy": self.copy,
+            "dispatchState": self.dispatch_state, "missingSince": self.missing_since});
         crate::settings::write_text(&self.path, &data.to_string()).map_err(|_| "Could not save the mail operation on this device.")?;
         self.phase = Some(phase);
         Ok(())
     }
 
-    pub fn clear(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        self.phase = None;
+    pub fn begin(&mut self, phase: Phase, state: Option<String>) -> Result<(), String> {
+        self.dispatch_state = state;
+        self.missing_since = None;
+        self.record(phase)
     }
+
+    pub fn clear_checked(&mut self) -> std::io::Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.phase = None;
+        Ok(())
+    }
+
+    pub fn clear(&mut self) { let _ = self.clear_checked(); }
 }
 
 fn object_id(data: &Value) -> Option<&str> { data["emailId"].as_str().filter(|id| !id.is_empty()) }

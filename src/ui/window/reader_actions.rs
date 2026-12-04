@@ -88,8 +88,11 @@ fn restore_conversation_batch(w: &jmap::Client, batch: &[(String, Value)], share
         let mut skipped = 0;
         let mut eligible = Vec::new();
         for (id, patch) in batch {
-            let still_there = patch["__restoreDestination"].as_str().is_some_and(|destination|
-                by_id.get(id.as_str()).is_some_and(|m| m["mailboxIds"][destination] == true));
+            let destination = &patch["__restoreDestination"];
+            let still_there = by_id.get(id.as_str()).is_some_and(|m| {
+                if let Some(folder) = destination.as_str() { m["mailboxIds"][folder] == true }
+                else { destination.is_object() && m["mailboxIds"] == *destination }
+            });
             if !still_there {
                 skipped += 1;
                 continue;
@@ -218,6 +221,11 @@ mod row_source_tests {
                     "Email/get" => json!([name, {"state": "s", "list": [{
                         "id": "m1", "mailboxIds": {format!("trash-{acct}"): true}
                     }]}, c[2]]),
+                    "Email/set" if c[1]["update"].is_object() && !c[1]["update"].as_object().unwrap().is_empty() => {
+                        let updated: serde_json::Map<_, _> = c[1]["update"].as_object().unwrap().keys()
+                            .map(|id| (id.clone(), Value::Null)).collect();
+                        json!([name, {"updated": updated}, c[2]])
+                    }
                     "Email/set" if c[1]["destroy"].is_array() => json!([name, {"destroyed": c[1]["destroy"]}, c[2]]),
                     _ => json!([name, {"updated": {}}, c[2]]),
                 });
@@ -268,6 +276,53 @@ mod row_source_tests {
         ];
         assert_eq!(restore_conversation(&client, &patches, false).unwrap(), 1);
     }
+    #[test]
+    fn plain_delete_and_dated_archive_undo_leave_later_folder_changes_alone() {
+        for action in ["delete", "archive"] {
+            let target = if action == "delete" { "trash" } else { "year" };
+            let client = jmap::Client::fake("https://plain-undo.example.test", "A", &[], move |req| {
+                let args = &req[0][1];
+                let tag = &req[0][2];
+                Ok(vec![match req[0][0].as_str() {
+                    Some("Mailbox/get") => json!(["Mailbox/get", {"list": [
+                        {"id": "trash", "role": "trash"}, {"id": "archive", "role": "archive"},
+                        {"id": "year", "parentId": "archive", "name": "2040"}
+                    ]}, tag]),
+                    Some("Email/set") if args["ifInState"].is_null() => {
+                        assert_eq!(args["update"]["kept"]["mailboxIds"], json!({target: true}));
+                        json!(["Email/set", {"updated": {"kept": null, "moved": null}}, tag])
+                    }
+                    Some("Email/get") => json!(["Email/get", {"state": "fresh", "list": [
+                        {"id": "kept", "mailboxIds": {target: true}},
+                        {"id": "moved", "mailboxIds": {target: true, "other": true}}
+                    ]}, tag]),
+                    Some("Email/set") => {
+                        assert_eq!(args["ifInState"], "fresh");
+                        assert_eq!(args["update"], json!({"kept": {"mailboxIds": {"inbox": true}}}));
+                        json!(["Email/set", {"updated": {"kept": null}}, tag])
+                    }
+                    _ => panic!("unexpected request {req}"),
+                }])
+            });
+            let mut plan = plan(action, None);
+            plan.ids = vec!["kept".into(), "moved".into()];
+            if action == "archive" {
+                plan.archive_mode = "year".into();
+                plan.received = plan.ids.iter().map(|id| (id.clone(), "2040-02-07T00:00:00Z".into())).collect();
+            }
+            mail::apply_remote_record(&client, &mut plan).unwrap();
+            assert!(plan.failures.is_empty());
+            let rows = plan.ids.iter().enumerate().map(|(i, id)| (i, json!({"id": id, "mailboxIds": {"inbox": true}}))).collect();
+            let mut stack = crate::undo::Stack::default();
+            let undo = crate::undo::capture(action, rows, 0, vec![], None, false, false).unwrap();
+            let seq = stack.push(crate::undo::Entry::Mail(undo), std::time::Instant::now());
+            stack.completed(seq, &plan.ids, &plan.restore_patches, &plan.restore_destinations);
+            let undo = stack.get(seq).and_then(|entry| match entry { crate::undo::Entry::Mail(u) => Some(u), _ => None }).unwrap();
+            let groups = undo_groups(undo, &["inbox".into()], None);
+            assert_eq!(restore_conversation(&client, &groups[0].1, false).unwrap(), 1);
+        }
+    }
+
     #[test]
     fn a_shared_rows_mark_read_and_next_action_share_one_lane_in_order() {
         let log: Calls = Default::default();

@@ -109,7 +109,7 @@ impl Shell {
     /// every account before anything changes, as an action is). The reason; None: it can go.
     fn undo_refused(&self, u: &MailUndo) -> Option<String> {
         if !matches!(self.session, Session::Live { .. }) { return None; }
-        if !u.pending.is_empty() { return Some("The conversation change is still being confirmed.".into()); }
+        if !u.pending.is_empty() { return Some("The mail change is still being confirmed.".into()); }
         undo_refusal(u, |g| {
             let client = self.write_client(g)?;
             if g.first().is_some_and(|id| crate::shared_mail::is_shared(id)) {
@@ -131,7 +131,7 @@ impl Shell {
         self.rx.last = format!("undo {} {}", u.action, u.ids().join(","));
         if u.rows.iter().any(|(_, m)| m.get("__restoreDestination").is_some()) {
             if let Session::Live { client } = &self.session {
-                self.undo_conversation_move(cx, &u, client.clone(), client.login_key().to_owned());
+                self.undo_guarded_move(cx, &u, client.clone(), client.login_key().to_owned());
                 return;
             }
         }
@@ -158,8 +158,8 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// Wait for the server's current memberships before restoring conversation moves.
-    fn undo_conversation_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo, client: Arc<jmap::Client>, user: String) {
+    /// Wait for the server's current memberships before restoring moves with recorded destinations.
+    fn undo_guarded_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo, client: Arc<jmap::Client>, user: String) {
         use super::reader_actions::{pool_login, queue_restore, undo_groups, RestoreGuard};
         let loaded = mail::mailboxes().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect::<Vec<_>>();
         let inbox = mail::role_folder("inbox");

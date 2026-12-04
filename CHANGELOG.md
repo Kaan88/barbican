@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Reconcile interrupted sends and draft saves, keep refused send copies available for editing, and preserve mail moved by another client when undoing Delete or Archive. Recover interrupted calendar splits with server-defaulted event fields.
+
 - Drop files from Explorer onto a message, a folder in Files, Calendar or Contacts. A drop in Mail opens a new draft when no composer is open.
 - Explorer continues attaching after individual file failures, identifies each skipped file, and explains when an open dialog or editor blocks a drop. On Windows, file reads allow cloud placeholders and reject redirecting links.
 

@@ -556,6 +556,7 @@ mod tests {
         let remote = server.clone();
         let client = crate::jmap::Client::fake("https://fixture.example.test", "A", &[], move |calls| {
             Ok(calls.as_array().unwrap().iter().map(|call| match call[0].as_str().unwrap() {
+                "Email/get" if call[2] == "state" => json!([call[0], {"state":"initial", "list":[]}, call[2]]),
                 "Identity/get" => json!(["Identity/get", {"list":[{"id":"i","email":"ann@example.test"}]}, call[2]]),
                 "Mailbox/get" => json!(["Mailbox/get", {"list":[{"id":"d","role":"drafts"}]}, call[2]]),
                 "Email/set" if call[1]["create"].is_object() => {

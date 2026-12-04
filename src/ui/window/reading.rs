@@ -858,7 +858,9 @@ impl Shell {
             let mut undo: Option<crate::undo::MailUndo> = None;
             for (_, g) in groups {
                 let mut p = actions::run_resolved_rows(&g, action, &folder, &open, &ids, expanded);
-                if expanded && !self.demo { if let Some(u) = p.undo.as_mut() { u.pending = g.clone(); } }
+                if (expanded || matches!(p.plan.action.as_str(), "delete" | "archive")) && !self.demo {
+                    if let Some(u) = p.undo.as_mut() { u.pending = g.clone(); }
+                }
                 if let Some(u) = p.undo.take() { match undo.as_mut() { Some(all) => all.merge(u), None => undo = Some(u) } }
                 planned.push((p, g));
             }
@@ -877,7 +879,9 @@ impl Shell {
             return true;
         }
         let mut p = actions::run_resolved_rows(&ids, action, &folder, &open, &ids, expanded);
-        if expanded && !self.demo { if let Some(u) = p.undo.as_mut() { u.pending = ids.clone(); } }
+        if (expanded || matches!(p.plan.action.as_str(), "delete" | "archive")) && !self.demo {
+            if let Some(u) = p.undo.as_mut() { u.pending = ids.clone(); }
+        }
         self.status.clear();
         let seq = self.record_undo(p.undo.take());
         self.applied(cx, p, &ids, seq);

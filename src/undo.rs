@@ -168,10 +168,9 @@ impl Stack {
             for (_, message) in &mut u.rows {
                 if let Some(row) = message["id"].as_str().filter(|row| ids.contains(row)) {
                     let real = crate::unified::real_id(row);
-                    if let (Some(receipt), Some(destination)) = (receipts.get(real), destinations.get(real)) {
-                        message["__scopedRestore"] = receipt.clone();
-                        message["__restoreDestination"] = destination.clone();
-                    }
+                    let (receipt, destination) = (receipts.get(real), destinations.get(real));
+                    if let Some(receipt) = receipt { message["__scopedRestore"] = receipt.clone(); }
+                    if let Some(destination) = destination { message["__restoreDestination"] = destination.clone(); }
                 }
             }
         }

@@ -671,7 +671,11 @@ impl Shell {
     /// The composer went (sent, discarded, or saved and closed): its recovery entry goes.
     pub(super) fn recovery_done(&mut self, id: &str, account: Option<&str>) {
         if crate::recovery::remove_checked(id).is_ok() {
-            if let Session::Live { client, .. } = &self.session { client.in_account(account).acknowledge_mail_operation("draft", id); }
+            if let Session::Live { client, .. } = &self.session {
+                let client = client.in_account(account);
+                client.acknowledge_mail_operation("draft", id);
+                client.acknowledge_mail_operation("send", id);
+            }
         }
         if self.dock.rec_written.as_deref() == Some(id) { self.dock.rec_written = None; }
         self.dock.rec_key = 0;

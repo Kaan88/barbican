@@ -1695,7 +1695,8 @@ impl Shell {
         self.timers.arm(Timer::SendWait, cx.now());
         std::thread::spawn(move || {
             let writing = c.in_account(pending.outgoing.mail_account.as_deref());
-            let result = writing.send_message(&pending.outgoing);
+            let mut adopted = None;
+            let result = writing.send_message_with_draft(&pending.outgoing, &mut adopted);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) || crate::autosave::gen() != pending.gen { return; }
                 if result.as_ref().is_err_and(|error| error == crate::mail_operations::SEND_UNKNOWN) {
@@ -1709,6 +1710,12 @@ impl Shell {
                     sh.timers.arm_in(Timer::SendWait, cx.now(), Duration::from_secs(8));
                     cx.request_redraw_all();
                     return;
+                }
+                if let Some(id) = adopted {
+                    let location = jmap::DraftLocation { account: writing.account.clone(), id };
+                    compose::set_draft_location(&location, pending.gen);
+                    sh.refresh_protected_drafts();
+                    sh.timers.arm(Timer::Autosave, cx.now());
                 }
                 let acknowledge = result.is_ok();
                 let scope = pending.outgoing.operation_scope;
