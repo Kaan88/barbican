@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Settings: My other addresses</title>
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<style>
+.set-page { background: var(--page); border-radius: 8px 0 0 0; }
+.sidebar > .set-item { margin-top: 6px; }
+.other-addresses .set-row { min-height: 39px; padding: 5px 14px; }
+.other-addresses .field { width: 230px; }
+.other-addresses .btn { min-width: 80px; }
+</style>
+</head>
+<body>
+<div class="mk"><a href="index.html">&larr; All mockups</a><span class="mk-t">Settings: My other addresses</span><button id="mk-theme" aria-pressed="false">Dark</button></div>
+<div class="stage"><div class="win" id="win">
+<header class="titlebar"><span class="appmark"><i class="ic ic-mail"></i>mdmail</span><span class="field search "><i class="ic ic-search"></i><span class="ph">Search mail</span><span class="end"><span class="kbd">/</span></span></span><span class="capbtns"><span class="capbtn"><i class="ic ic-win-min s10"></i></span><span class="capbtn"><i class="ic ic-win-max s10"></i></span><span class="capbtn close"><i class="ic ic-win-close s10"></i></span></span></header><div class="winbody"><nav class="rail"><span class="rail-btn" title="Mail"><i class="ic ic-mail s20"></i><span class="badge">12</span></span><span class="rail-btn" title="Calendar"><i class="ic ic-calendar s20"></i></span><span class="rail-btn" title="Contacts"><i class="ic ic-contacts s20"></i></span><span class="rail-btn" title="Files"><i class="ic ic-folder s20"></i></span><span class="spacer"></span><span class="rail-btn" title="Notifications"><i class="ic ic-bell s20"></i><span class="dot"></span></span><span class="rail-btn on" title="Settings"><i class="ic ic-gear s20"></i></span><span class="rail-btn" title="Robin Ashgrove"><span class="av t8 s28 ">RA</span></span></nav>
+<aside class="sidebar" style="gap:2px">
+  <div style="padding:4px 2px 8px"><span class="field search"><i class="ic ic-search"></i><span>my other addresses</span><span class="end"><i class="ic ic-close s10"></i></span></span></div>
+  <div class="set-item on"><i class="ic ic-user"></i><span>Account &amp; addresses</span></div>
+</aside>
+<main class="set-page">
+  <div class="vstack" style="gap:4px;max-width:820px">
+    <h1 class="set-h1">Account &amp; addresses</h1>
+    <span class="muted">The account you are looking at, the addresses you send from, and your other accounts.</span>
+  </div>
+  <section class="other-addresses" style="max-width:820px">
+    <h2 class="set-h2">My other addresses</h2>
+    <p class="muted small" style="margin:-4px 0 6px">Addresses that are also you, such as a personal Gmail. Reply all leaves them out.</p>
+    <div class="set-card">
+      <div class="set-row"><span class="lbl"><span>personal@example.org</span></span><span class="ctl"><span class="btn std sm">Remove</span></span></div>
+      <div class="set-row"><span class="lbl"><span>Email address</span></span><span class="ctl"><span class="field focus"><span class="ph">you@example.com</span></span></span></div>
+      <div class="set-row"><span class="lbl"><span>Save this address</span></span><span class="ctl"><span class="btn std sm">Add</span></span></div>
+    </div>
+  </section>
+</main>
+</div></div></div>
+<script>
+(function(){var h=document.documentElement,q=location.hash;
+function rd(k){try{return localStorage.getItem(k)}catch(e){return null}}function wr(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+var t=/dark/.test(q)?'dark':(/light/.test(q)?'light':(rd('bb-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')));
+h.dataset.theme=t;var tb=document.getElementById('mk-theme');tb.setAttribute('aria-pressed',t==='dark');
+tb.onclick=function(){t=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=t;wr('bb-theme',t);tb.setAttribute('aria-pressed',t==='dark')};
+})();
+</script>
+</body>
+</html>

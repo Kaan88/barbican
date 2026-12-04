@@ -7,6 +7,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Preserve existing group references when merging contacts and keep the split occurrence’s changes when editing this and following events. Verify the Assistant’s chosen address book and account before approval. Refresh All mail settings immediately and retain pending changes from older settings versions.
+
+- Add My other addresses under Account & addresses. Reply all leaves those addresses out, and replies to mail you sent from one go to the original recipients.
+
 - Find your JMAP server from your email using DNS SRV and common mail hostnames. Sign-in shows the server it found before password or browser authentication.
 
 - Keep post-export mail actions, masked senders, and read receipts on their own login and account. Ask before switching away from edited contacts or events, and preserve the open draft when the server rejects a session.

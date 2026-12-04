@@ -241,7 +241,7 @@ impl Shell {
         else { ComposeKind::New };
         let original = p.get("original").filter(|m| m.is_object());
         let (me, _) = self.compose_login();
-        let mut opening = compose::start(kind, original, &me, &self.me());
+        let mut opening = compose::start_for_login(kind, original, &me, &crate::identity_addresses(), &self.rec_account());
         let str_ = |k| p[k].as_str().unwrap_or_default().to_owned();
         opening.to = str_("to");
         opening.cc = str_("cc");
@@ -316,7 +316,7 @@ impl Shell {
     pub(super) fn compose_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, id: &str, m: &serde_json::Value) {
         if self.composer_busy(cx) { return; }
         let (me, _) = self.compose_login();
-        let o = compose::start(kind.compose(), Some(m), &me, &self.me());
+        let o = compose::start_for_login(kind.compose(), Some(m), &me, &crate::identity_addresses(), &self.rec_account());
         let of = m["id"].as_str().unwrap_or("").to_string();
         self.rx.last = format!("compose {} to={} cc={} subject={}", kind.label(), o.to, o.cc, o.subject);
         // Bulwark replyUnderMessage: under the message in the reading pane (not with the pane

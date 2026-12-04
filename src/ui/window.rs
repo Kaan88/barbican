@@ -3944,7 +3944,6 @@ impl Shell {
             pictures: !self.signing_out,
             junk_folder: self.searching.is_none() && self.open.as_deref().is_some_and(|id| mail::mailbox_role(id) == "junk"),
             contacts_loading: self.contacts.sender_photos_loading(),
-
             high_contrast: hc,
         };
         senders.access.update();
@@ -4253,6 +4252,7 @@ impl App for Shell {
             crate::settings_sync::init(&prefs.prefs, Box::new(|| {
                 post::hop(|shell, cx| {
                     shell.cal_sync();
+                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == "account") { page.load(); }
                     cx.request_redraw_all();
                 });
             }));

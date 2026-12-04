@@ -895,8 +895,12 @@ pub fn file_node(draft: bool, parent: Option<&str>, name: &str, blob: &str, mime
 /// What rules can be made from the open message: None when its account takes no rules.
 pub fn rule_subject() -> Option<crate::quick_rules::Subject> {
     let (m, id, c) = ST.with(|s| (s.borrow().msg.clone(), s.borrow().id.clone(), s.borrow().client.clone()));
-    if m.is_null() || mail::shared_account(&id).is_some() || !c.is_some_and(|c| c.has(SIEVE_CAP)) { return None; }
-    Some(crate::quick_rules::subject_of(&m, &crate::my_addrs_cached()))
+    if m.is_null() || mail::shared_account(&id).is_some() { return None; }
+    let c = c.filter(|c| c.has(SIEVE_CAP))?;
+    let mut mine = if c.login_key() == mail::view_login() { crate::my_addrs_cached() } else { Vec::new() };
+    mine.push(c.username.clone());
+    mine.extend(crate::other_addresses::for_login(c.login_key()));
+    Some(crate::quick_rules::subject_of(&m, &mine))
 }
 
 /// (id, name, parentId, role) of the account's folders.

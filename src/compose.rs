@@ -294,8 +294,8 @@ fn forwarded_from(m: &Value, own: &[String]) -> Vec<String> {
 
 /// Who Reply all to `m` goes to: (To, Cc) as (name, address). To is the Reply-To (else the
 /// sender) and the original's To; Cc is its Cc. A message the user sent themselves is answered
-/// to its own To and Cc (Gmail). Never back to the user: the login `me`, every identity in
-/// `mine`, the alias the message was delivered to and the address a genuine forward reached
+/// to its own To and Cc (Gmail). Never back to the user: the login `me`, identities and other
+/// addresses in `mine`, the alias the message was delivered to and the address a genuine forward reached
 /// them from (`forwarded_from`). The composer and the reply bar's placeholder both use it.
 pub fn reply_all_recipients(m: &Value, me: &str, mine: &[String]) -> (Vec<(String, String)>, Vec<(String, String)>) {
     let pair = |x: &Value| (x["name"].as_str().unwrap_or("").to_string(), x["email"].as_str().unwrap_or("").to_string());
@@ -383,6 +383,8 @@ pub struct ReplyFrom {
     recipients: Vec<String>,
     /// Delivered-To and friends.
     delivered: Vec<String>,
+    /// Other addresses can match the user without becoming an inferred From override.
+    other_addresses: Vec<String>,
     /// Forwards never take the catch-all match.
     forward: bool,
     /// Display names the original gave its recipients (lowercased address, name): the name a
@@ -438,14 +440,20 @@ pub(crate) fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, m
     if let Some(s) = &r.self_sent {
         if let Some(i) = reply_identity(ids, std::slice::from_ref(s)) { return Some((i, None)); }
     }
-    if let Some(i) = reply_identity(ids, &r.recipients) { return Some((i, None)); }
+    let eligible = |address: &String| {
+        let address = address.trim().to_lowercase();
+        !r.other_addresses.contains(&address) || emails.contains(&address)
+    };
+    let recipients: Vec<_> = r.recipients.iter().filter(|a| eligible(a)).cloned().collect();
+    let delivered: Vec<_> = r.delivered.iter().filter(|a| eligible(a)).cloned().collect();
+    if let Some(i) = reply_identity(ids, &recipients) { return Some((i, None)); }
     if auto && !r.forward && match_mode == "domain" {
-        if let Some((i, email)) = catch_all_identity(&emails, &r.recipients).or_else(|| catch_all_identity(&emails, &r.delivered)) {
+        if let Some((i, email)) = catch_all_identity(&emails, &recipients).or_else(|| catch_all_identity(&emails, &delivered)) {
             let name = r.names.iter().find(|(e, _)| *e == email.to_lowercase()).map(|(_, n)| n.clone()).unwrap_or_default();
             return Some((i, Some((name, email))));
         }
     }
-    reply_identity(ids, &r.delivered).map(|i| (i, None))
+    reply_identity(ids, &delivered).map(|i| (i, None))
 }
 
 /// Take the identities just read for the composing account (`username`, `base`: the
@@ -650,8 +658,16 @@ pub struct Opening {
 
 /// Start a new message, a reply, reply-all or forward of `m`: resets the composer, puts the
 /// quote into the editor and keeps the threading and carried attachments. `me`: the signed-in
-/// login; `mine`: the user's own addresses.
+/// login; `mine`: the login's sending identities.
 pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) -> Opening {
+    start_with_other_addresses(kind, m, me, mine, Vec::new())
+}
+
+pub fn start_for_login(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], login: &str) -> Opening {
+    start_with_other_addresses(kind, m, me, mine, crate::other_addresses::for_login(login))
+}
+
+fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], other_addresses: Vec<String>) -> Opening {
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
     ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); });
@@ -665,6 +681,7 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
                 self_sent: mine.iter().any(|a| a.eq_ignore_ascii_case(&sender)).then_some(sender),
                 recipients: all.iter().filter_map(|x| x["email"].as_str().map(String::from)).collect(),
                 delivered: delivery_addresses(m),
+                other_addresses,
                 forward: matches!(kind, ComposeKind::Forward),
                 names: all.iter().filter_map(|x| Some((x["email"].as_str()?.trim().to_lowercase(), x["name"].as_str().unwrap_or("").trim().to_string()))).collect(),
                 draft_from: None,
@@ -704,12 +721,13 @@ pub fn start(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String]) ->
                 ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = atts; s.saved_attachment_count = 0; s.quoted_inline = inline; s.forwarding = true; s.answering = m["id"].as_str().filter(|_| m["__jmap"].is_null()).map(String::from); });
             }
             ComposeKind::Reply | ComposeKind::ReplyAll => {
+                let own: Vec<_> = mine.iter().chain(&o.reply.other_addresses).cloned().collect();
                 let fmt = |v: Vec<(String, String)>| -> Vec<String> { v.iter().map(|(n, e)| format_recipient(n, e)).collect() };
                 let (to, cc) = match kind {
-                    ComposeKind::ReplyAll => { let (t, c) = reply_all_recipients(m, &me, mine); (fmt(t), fmt(c)) }
+                    ComposeKind::ReplyAll => { let (t, c) = reply_all_recipients(m, &me, &own); (fmt(t), fmt(c)) }
                     // Reply to the user's own message goes to the people it went to (Gmail)
-                    _ if sent_by_me(m, &me, mine) => {
-                        (fmt(reply_all_recipients(m, &me, mine).0), Vec::new())
+                    _ if sent_by_me(m, &me, &own) => {
+                        (fmt(reply_all_recipients(m, &me, &own).0), Vec::new())
                     }
                     _ => {
                         let src = if m["replyTo"].as_array().is_some_and(|a| !a.is_empty()) { &m["replyTo"] } else { &m["from"] };
@@ -1655,6 +1673,36 @@ line two"), "{t:?}");
 
     fn ids() -> Vec<Value> {
         vec![json!({"email": "me@a.com"}), json!({"email": "info@b.org"}), json!({"email": "me+news@a.com"})]
+    }
+
+    #[test]
+    fn other_addresses_match_the_sender_and_recipients_without_changing_from() {
+        let me = "me@server.test";
+        let other = "personal@example.com";
+        let identities = vec![json!({"id": "default", "email": me}), json!({"id": "work", "email": "alias@example.com"})];
+        let sending = vec![me.into(), "alias@example.com".into()];
+        set_ordered_identities(&identities, &ReplyFrom::default());
+        let original_from_list = from_list();
+        let mut m = json!({"from":[{"email":"sender@else.test"}],
+            "to":[{"email":"someone@else.test"},{"email":"PERSONAL@example.com"}],
+            "replyTo":[{"email":"redirect@else.test"}]});
+        let reply = start_with_other_addresses(ComposeKind::ReplyAll, Some(&m), me, &sending, vec![other.into()]);
+        assert_eq!(reply.to, "redirect@else.test, someone@else.test");
+        // The other address shares an identity's domain, but must not become a catch-all From.
+        assert_eq!(resolve_reply_identity(&identities, &reply.reply, true, "domain"), None);
+        let mut delivery = m.clone();
+        delivery["to"] = json!([{"email":"someone@else.test"}]);
+        delivery["headers"] = json!([{"name":"Delivered-To","value":other}]);
+        let delivered = start_with_other_addresses(ComposeKind::ReplyAll, Some(&delivery), me, &sending, vec![other.into()]);
+        assert_eq!(resolve_reply_identity(&identities, &delivered.reply, true, "domain"), None);
+        assert_eq!(set_ordered_identities(&identities, &reply.reply), (0, None));
+        assert_eq!(from_list(), original_from_list);
+
+        m["from"] = json!([{"email":other}]);
+        let mine = vec![other.into()];
+        assert!(sent_by_me(&m, me, &mine));
+        assert_eq!(start_with_other_addresses(ComposeKind::Reply, Some(&m), me, &sending, mine.clone()).to, "someone@else.test");
+        assert_eq!(start_with_other_addresses(ComposeKind::ReplyAll, Some(&m), me, &sending, mine).to, "someone@else.test");
     }
 
     #[test]

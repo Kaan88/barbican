@@ -876,10 +876,12 @@ impl Settings {
         let scope = crate::mail::folder_scope();
         let mut prefs = self.prefs.clone();
         let login = crate::mail::view_login();
-        if let Some(tags) = crate::tags::value_for(self.prefs.get(crate::tags::KEY), &login) {
-            prefs.insert(crate::tags::KEY.into(), tags.clone());
-        } else {
-            prefs.remove(crate::tags::KEY);
+        for key in LOGIN_LIST_KEYS {
+            if let Some(list) = login_list(self.prefs.get(key), &login) {
+                prefs.insert(key.into(), list.clone());
+            } else {
+                prefs.remove(key);
+            }
         }
         for key in crate::folders::APPEARANCE_KEYS {
             if let Some(map) = crate::folders::appearance_map(self.prefs.get(key), &scope) {
@@ -910,7 +912,7 @@ impl Settings {
             let mut o = v.as_object().cloned().ok_or_else(not_export)?;
             drop_plugin_keys(&mut o);
             let kinds = self.known_kinds();
-            let known = o.keys().filter(|k| kinds.contains_key(k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) || k.as_str() == crate::tags::KEY).count();
+            let known = o.keys().filter(|k| kinds.contains_key(k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) || LOGIN_LIST_KEYS.contains(&k.as_str())).count();
             if !o.contains_key("explicitSettings") && known == 0 && !o.keys().any(|key| retired_key(key)) { return Err(not_export()); }
             o
         };
@@ -941,15 +943,19 @@ impl Settings {
             }
         }
         let login = crate::mail::view_login();
-        let tags = kept.remove(crate::tags::KEY).filter(|_| {
-            if login.is_empty() { dropped += 1; return false; }
-            true
-        });
-        if kept.is_empty() && tags.is_none() {
+        let mut imported_list = false;
+        for key in LOGIN_LIST_KEYS {
+            if let Some(value) = kept.remove(key) {
+                if login.is_empty() { dropped += 1; } else {
+                    store_login_list(&mut self.prefs, key, &login, value);
+                    imported_list = true;
+                }
+            }
+        }
+        if kept.is_empty() && !imported_list {
             return if retired > 0 { Ok(ImportSummary { retired, omitted: dropped, applied: false }) }
                 else { Err("No setting in this file could be used.".into()) };
         }
-        if let Some(tags) = tags { crate::tags::store(&mut self.prefs, &login, tags); }
         for key in [crate::shared_mail::ALL_FOLDERS,
             crate::identities::KEY_PREFERRED, "sharedCalendarColors"] {
             if let Some(Value::Object(imported)) = kept.get_mut(key) {
@@ -1010,6 +1016,10 @@ impl Settings {
         let mut kept = Map::new();
         let mut dropped = 0;
         for (k, v) in imported {
+            if k == crate::other_addresses::KEY {
+                if let Some(list) = crate::other_addresses::checked(&v) { kept.insert(k, list); } else { dropped += 1; }
+                continue;
+            }
             let ok = match kinds.get(&k).map(String::as_str) {
                 // the keys kept with the AI key: never from a file
                 _ if k.starts_with("ai.") || matches!(k.as_str(), "admin.key" | "spam.showClean" | "desktop.renderMode") => false,
@@ -1928,6 +1938,27 @@ fn apply_trusted(prefs: &mut Map<String, Value>, f: impl FnOnce(&mut Vec<String>
 /// Write one Bulwark-keyed pref (a value with no settings row, such as sharedCalendarColors).
 pub fn set_pref(key: &str, value: Value) {
     update_pref(key, |_| value);
+}
+
+/// One login's list in a preference keyed by LoginId. The wire and backup use just the list.
+pub(crate) const LOGIN_LIST_KEYS: [&str; 2] = [crate::tags::KEY, crate::other_addresses::KEY];
+
+pub(crate) fn login_list<'a>(value: Option<&'a Value>, login: &str) -> Option<&'a Value> {
+    value?.get(login).filter(|entry| entry.is_array())
+}
+
+pub(crate) fn store_login_list(prefs: &mut Map<String, Value>, key: &str, login: &str, list: Value) -> bool {
+    if login.is_empty() { return false; }
+    let mut all = prefs.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+    if list.is_null() {
+        if all.remove(login).is_none() { return false; }
+    } else if all.get(login) == Some(&list) {
+        return false;
+    } else {
+        all.insert(login.to_owned(), list);
+    }
+    if all.is_empty() { prefs.remove(key); } else { prefs.insert(key.into(), Value::Object(all)); }
+    true
 }
 
 /// Change one pref from its current value (`f` gets it, or None): on the live settings under their

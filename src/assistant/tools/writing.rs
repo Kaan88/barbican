@@ -217,7 +217,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     // These editor states are thread-local. The tool's prepare worker starts with a fresh
     // editor, so this reuses normal quoting, reply-all and attachment handling without
     // changing whatever the user has open on the UI thread.
-    let defaults = compose::start(kind, original.as_ref(), &t.client.username, &mine);
+    let defaults = compose::start_for_login(kind, original.as_ref(), &t.client.username, &mine, t.client.login_key());
     let body = str_arg(a, "body");
     if !body.is_empty() {
         let mut doc = rte::doc();

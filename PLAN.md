@@ -2812,6 +2812,12 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Windows passed 2,407 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All four light and dark mockshot probes passed. Background interaction also verified that editing the email preserves a typed server and that the form shows discovery after tray reopen.
 - Merged origin/main at `4fafcc2`. The merged Windows run passed 2,411 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All four light and dark sign-in probes passed on the private desktop. Review images are under `../review/img/v34-discover/merge-4fafcc2/`.
 
+## v34-alsome
+
+- Account & addresses has a My other addresses list with Add, Remove, and plain email validation. Preferences are keyed by LoginId. The wire format and settings backup carry only the selected login's list. Pending edits follow that login, and account removal clears its local list.
+- Reply and Reply all recognize the addresses as the user. Reader labels, quick rules, and composer greetings use them for matching. From choices come from JMAP identities and the existing manual controls. Automatic Delivered-To and catch-all From selection skip an address from this list unless it is already a sending identity. Organization-domain warnings and calendar sending identities still use the login and JMAP identities.
+- Windows passed 2,414 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All six private-desktop probes passed across both themes. Demo interaction exercised invalid input, Add, and Remove. Review images are in `../review/img/v34-alsome/`.
+
 ## v34-archive — personal Stalwart accounts
 
 - The archive starts at `4f58f5c`. Group commits and restoration steps are listed in [docs/ARCHIVE.md](docs/ARCHIVE.md). Existing server objects were left in place.
@@ -2822,3 +2828,6 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Merged main at `ca55834`. Kept sign-in discovery and the cross-account protections for read receipts, masked senders, post-export actions, editor saves and rejected-session draft recovery. The owner confirmed that only outbound phishing reporting is archived. Marked messages still show a warning and block links.
 - After the merge, Windows passed 2,262 unit tests and both integration tests, with 43 ignored. The release built without warnings, and the privacy and parity checks passed.
 - All 236 probes across 44 light and dark captures passed on the unswitched private desktop. Contact Save and Cancel, Calendar Save, Discard and Cancel, and rejected-session draft recovery also passed in both themes. Captures are in `../review/img/v34-archive/after-merge-ca55834/`.
+- The archive review follow-up protects contact-group references during duplicate merges, retains the split occurrence’s exception when editing a recurring event, and verifies the Assistant’s destination before asking for approval. All mail refreshes the current settings tab. Older backups can skip retired keys, and a pending retired setting remains in its original login’s sync journal until acknowledged.
+- Merged `f844c26` and kept My other addresses scoped to the login. The release’s offline suite passed 2,271 unit tests and two integration tests, with 43 ignored.
+- The release built without warnings and passed privacy and parity validation with 53 deferred rows. All 162 probes passed across 20 light and dark captures on the unswitched private desktop, including the All mail Show/Hide regression and My other addresses. Captures are in `../review/img/v34-archive/after-merge-f844c26/`.
