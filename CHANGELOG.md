@@ -9,9 +9,16 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Keep HTML available in conversation cards when a reader page frees up, and derive fallback text from the HTML so Outlook signature markup stays out of the body.
 
+- Preserve existing group references when merging contacts and keep the split occurrence’s changes when editing this and following events. Verify the Assistant’s chosen address book and account before approval. Refresh All mail settings immediately and retain pending changes from older settings versions.
+
+- Add My other addresses under Account & addresses. Reply all leaves those addresses out, and replies to mail you sent from one go to the original recipients.
+
 - Find your JMAP server from your email using DNS SRV and common mail hostnames. Sign-in shows the server it found before password or browser authentication.
 
 - Keep post-export mail actions, masked senders, and read receipts on their own login and account. Ask before switching away from edited contacts or events, and preserve the open draft when the server rejects a session.
+
+- Archive shared mailboxes, calendars and address books, file sharing, meeting invitations, group contacts and team notices. Keep unified mail across personal logins, personal calendars and files, and local notices.
+- Archive email templates, contact activity, sender and recipient organisation warnings, outbound phishing reports, composer mentions, archive-specific appearance controls and vacation calendar blocks. Messages marked as phishing still show a warning and block links.
 
 - Keep confirmed saves out of Recover drafts after a failed cleanup, make tray Open and Quit available during account changes, and clear missing-attachment warnings only after a save includes the replacement.
 

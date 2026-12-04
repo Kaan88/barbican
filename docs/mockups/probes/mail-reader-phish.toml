@@ -1,10 +1,11 @@
-mock = "mail-3pane"
+mock = "mail-reader-banners"
 theme = "dark"
-steps = ["open 0", "ctx list", "menu-pick Report phishing", "sleep 0.6"]
+demo = "mockups-banners"
+steps = ['open 0', 'sleep 0.6', 'reader ?? "links_off":true', 'reader ?? Its links are turned off']
 
 [[probe]]
-id = "reader.phish-confirm"
-kind = "present"
-rect = [450, 340, 830, 456]
-token = "--popup"
-min = 2000
+id = "reader.warning-page"
+kind = "color"
+at = [1260, 130]
+token = "--page"
+tol = 4

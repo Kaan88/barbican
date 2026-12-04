@@ -2812,9 +2812,30 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Windows passed 2,407 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All four light and dark mockshot probes passed. Background interaction also verified that editing the email preserves a typed server and that the form shows discovery after tray reopen.
 - Merged origin/main at `4fafcc2`. The merged Windows run passed 2,411 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All four light and dark sign-in probes passed on the private desktop. Review images are under `../review/img/v34-discover/merge-4fafcc2/`.
 
+## v34-alsome
+
+- Account & addresses has a My other addresses list with Add, Remove, and plain email validation. Preferences are keyed by LoginId. The wire format and settings backup carry only the selected login's list. Pending edits follow that login, and account removal clears its local list.
+- Reply and Reply all recognize the addresses as the user. Reader labels, quick rules, and composer greetings use them for matching. From choices come from JMAP identities and the existing manual controls. Automatic Delivered-To and catch-all From selection skip an address from this list unless it is already a sending identity. Organization-domain warnings and calendar sending identities still use the login and JMAP identities.
+- Windows passed 2,414 unit tests and both integration tests, with 46 ignored. The release built with zero warnings. All six private-desktop probes passed across both themes. Demo interaction exercised invalid input, Add, and Remove. Review images are in `../review/img/v34-alsome/`.
+
+## v34-archive — personal Stalwart accounts
+
+- The archive starts at `4f58f5c`. Group commits and restoration steps are listed in [docs/ARCHIVE.md](docs/ARCHIVE.md). Existing server objects were left in place.
+- Retain settings sync, LoginId ownership and the recovery and send safeguards for saved drafts. The rich composer, formatted drafts and signature editor stay in scope.
+- Mark unstarted work and archived parity rows `deferred`. Track outgoing phishing reports separately from the warning and link blocking kept for marked messages.
+- The full offline suite passed 2,252 unit tests and two integration tests, with 43 ignored. The release built with zero warnings. The privacy and parity checks passed, with 53 deferred parity rows.
+- The tagged baseline passed 264 probes across 46 screens, including the supplemental captures. The release passed 232 probes across 42 light and dark screens. Every app window ran on an unswitched private desktop. See `../review/img/v34-archive/` for both sets.
+- Merged main at `ca55834`. Kept sign-in discovery and the cross-account protections for read receipts, masked senders, post-export actions, editor saves and rejected-session draft recovery. The owner confirmed that only outbound phishing reporting is archived. Marked messages still show a warning and block links.
+- After the merge, Windows passed 2,262 unit tests and both integration tests, with 43 ignored. The release built without warnings, and the privacy and parity checks passed.
+- All 236 probes across 44 light and dark captures passed on the unswitched private desktop. Contact Save and Cancel, Calendar Save, Discard and Cancel, and rejected-session draft recovery also passed in both themes. Captures are in `../review/img/v34-archive/after-merge-ca55834/`.
+- The archive review follow-up protects contact-group references during duplicate merges, retains the split occurrence’s exception when editing a recurring event, and verifies the Assistant’s destination before asking for approval. All mail refreshes the current settings tab. Older backups can skip retired keys, and a pending retired setting remains in its original login’s sync journal until acknowledged.
+- Merged `f844c26` and kept My other addresses scoped to the login. The release’s offline suite passed 2,271 unit tests and two integration tests, with 43 ignored.
+- The release built without warnings and passed privacy and parity validation with 53 deferred rows. All 162 probes passed across 20 light and dark captures on the unswitched private desktop, including the All mail Show/Hide regression and My other addresses. Captures are in `../review/img/v34-archive/after-merge-f844c26/`.
+
 ## v34-htmlcard
 
 - The six-page conversation pool previously cleared a card's HTML flag when full, excluding that open card from all later allocation passes. Stalwart returned the nested HTML and CID in the single-message and 2-, 4-, and 8-message fixtures. The overflow card in the eight-message conversation displayed the sender's Outlook plain-text signature even after a page freed up.
 - Expanded cards stay eligible while prepared HTML is available. A released WebView can now go to a waiting card, and the reader and cards use text converted from the HTML when a WebView is unavailable. The Reading preference for explicitly selecting plain text still applies.
 - `cargo test live_outlook_html_cards -- --ignored --nocapture` exercises the actual reader-fetch path against loopback. With `MDMAIL_LIVE_OUT` set to an existing directory it exports the four thread sizes for `tools/mockshot/htmlcard_probe.py` to replay on an unswitched private desktop. The pinned toolkit supplies the WebView and capture APIs.
 - Windows passed 2,411 unit tests and both integration tests with 47 ignored. The explicit loopback test passed and removed all 15 fixture messages. The release built with zero warnings. The release passed 12 mockshot probes and replayed all four fixture sizes in both themes, including the fallback and automatic promotion. Review comparisons are in `../review/img/v34-htmlcard/`.
+- Merged `97a5751`. Windows passed 2,271 unit tests and both integration tests with 44 ignored. The Outlook fixture passed against loopback and restored both account inventories. The warning-free release passed all 12 mockshot probes and all eight private-desktop reader and card scenarios. Captures are in `../review/img/v34-htmlcard/merge-97a5751/`.

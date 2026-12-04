@@ -15,7 +15,6 @@ fn glyph(action: &str) -> &'static str {
         "archive" => icons::ARCHIVE,
         "delete" => icons::DELETE,
         "spam" | "notspam" => icons::SPAM,
-        "phish" => icons::SHIELD,
         "star" | "unstar" => icons::STAR,
         "read" | "unread" => icons::UNREAD,
         a if a.starts_with("tag:") || a.starts_with("untag:") => icons::TAG,
@@ -154,9 +153,7 @@ impl Shell {
             all
         };
         if sent {
-            self.status = if u.action == "phish" && !self.demo {
-                "Restoring message. The phishing report was already sent.".into()
-            } else { "Action undone".into() };
+            self.status = "Action undone".into();
         }
         cx.request_redraw_all();
     }
@@ -206,7 +203,6 @@ impl Shell {
     /// through the login and lane its action went through (`queue_restore`), never through the
     /// account on screen. True when every account's part was sent.
     fn undo_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo) -> bool {
-        let phish = u.action == "phish";
         if mail::restore_rows(u.generation, &u.rows) {
             self.mlist.rebuild(mail::list_rows());
             // the rows came back above what the list kept in view: the first of them shows
@@ -214,11 +210,6 @@ impl Shell {
         }
         actions::undo_counts(&u.deltas);
         self.folders_changed(cx);
-        if phish && self.demo {
-            for id in u.ids() { self.demo_out.gone.remove(&id); }
-            self.clear_phishing_mark(cx, &u.ids());
-            return true;
-        }
         let Session::Live { client } = &self.session else { return true };
         let (session, user) = (client.clone(), client.login_key().to_owned());
         let loaded: Vec<String> = mail::mailboxes().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
@@ -229,17 +220,12 @@ impl Shell {
             if patches.is_empty() { mail::unkeep(&ids); self.mlist.rebuild(mail::list_rows()); continue; }
             let (c, restored, kept_before) = (session.clone(), ids.clone(), u.kept.clone());
             use super::reader_actions::RestoreGuard;
-            let guard = if phish { RestoreGuard::Phishing } else { RestoreGuard::None };
+            let guard = RestoreGuard::None;
             let queued = super::reader_actions::queue_restore(crate::writeq::global(), &session, &user, &ids, patches, guard, super::reader_actions::pool_login, move |res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     match res {
                         Ok(_) => {
-                            if phish {
-                                crate::bodycache::with(|b| for id in &restored { b.remove(&c.state_key(), id); });
-                                sh.clear_phishing_mark(cx, &restored);
-                                sh.status = "Message restored. The phishing report was already sent.".into();
-                            }
                             // kept until a sync begun from now on lands, then the server's list decides
                             mail::undo_written(&restored, &kept_before);
                             sh.writes_ok(); sh.reload_folders(); sh.sync_list();
@@ -267,18 +253,6 @@ impl Shell {
             }
         }
         all
-    }
-
-    fn clear_phishing_mark(&mut self, cx: &mut Cx<'_, Msg>, ids: &[String]) {
-        mail::patch_local(ids, |m| {
-            if let Some(keywords) = m["keywords"].as_object_mut() { keywords.remove(crate::phish::KEYWORD); }
-        });
-        self.mlist.rebuild(mail::list_rows());
-        if let Some(id) = self.command_reader_id().filter(|id| ids.iter().any(|i| i == *id)).map(String::from) {
-            self.open_message(cx, &id);
-        } else {
-            self.conv_refresh(cx);
-        }
     }
 
     /// The automation channel: `undo` (Ctrl+Z), `undo list` (the stack and the Undo toasts up),

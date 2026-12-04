@@ -44,7 +44,7 @@ id = "C4.row-sel-h"
 pkg = "C4"
 kind = "span"
 axis = "y"
-at = [700, 291]
+at = [765, 291]
 token = "--on"
 ctol = 4
 expect = 28
@@ -112,12 +112,11 @@ id = "C4.side-sel-h"
 pkg = "C4"
 kind = "span"
 axis = "y"
-at = [250, 336]
+at = [250, 320]
 token = "--on"
 ctol = 4
 expect = 28
 tol = 1
-on_mock = { at = [250, 306] }
 
 [[probe]]
 id = "C4.upload-w"

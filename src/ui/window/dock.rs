@@ -110,7 +110,6 @@ impl Shell {
         }
         k.sync_body();
         k.sugg = None;
-        k.mention = None;
         k.disarm();
         // a chosen identity is kept by its address: the list may be read again in another order
         if k.from_chosen && k.from_override.is_none() {
@@ -371,7 +370,6 @@ impl Shell {
         self.menu = None;
         self.rx.draft = None;
         self.load_recipients();
-        self.load_mention_directory();
         self.load_inline_previews();
         // parked before its identities came (or recovered): read them again; a From the user
         // picked stays (`identities_loaded` keeps a chosen one)

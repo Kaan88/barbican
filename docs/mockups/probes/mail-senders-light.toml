@@ -1,6 +1,6 @@
 mock = "mail-senders"
 theme = "light"
-steps = ["settings open", "settings tab privacy", "settings set externalContentPolicy 2", "settings set senderFavicons on", "settings set gravatarAvatars on", "settings set externalSenderLabel on", "settings set spam.showClean on", "settings close", "open 3", "sleep 1.2"]
+steps = ["settings open", "settings tab privacy", "settings set externalContentPolicy 2", "settings set senderFavicons on", "settings set gravatarAvatars on", "settings set spam.showClean on", "settings close", "open 3", "sleep 1.2"]
 
 [[probe]]
 id = "sender.contact-photo"
@@ -29,10 +29,10 @@ min = 140
 [[probe]]
 id = "sender.external-list"
 pkg = "A3"
-kind = "present"
+kind = "absent"
 rect = [405, 189, 580, 223]
 token = "--warning-fill"
-min = 270
+max = 0
 
 [[probe]]
 id = "sender.bimi-logo-reader"
@@ -54,10 +54,10 @@ min = 8
 [[probe]]
 id = "sender.external-reader"
 pkg = "A2"
-kind = "present"
+kind = "absent"
 rect = [930, 129, 1080, 164]
 token = "--warning-fill"
-min = 270
+max = 0
 
 [[probe]]
 id = "sender.clean-score"

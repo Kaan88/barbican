@@ -153,7 +153,7 @@ fn a_tag_is_named_by_its_label_else_its_last_part() {
 
 /// A tag's colour (the user's tags, src/tags.rs; an unknown keyword is grey).
 fn tag_color(defs: &[crate::tags::TagDef], id: &str) -> Color {
-    rgb(crate::a11y::color(defs.iter().find(|t| t.id == id).map(|t| crate::tags::color_rgb(&t.color)).unwrap_or(0x9ca3af)))
+    rgb(defs.iter().find(|t| t.id == id).map(|t| crate::tags::color_rgb(&t.color)).unwrap_or(0x9ca3af))
 }
 
 // ---------------- folders ----------------
@@ -208,10 +208,10 @@ pub fn source_folder_rows(list: &[Value]) -> Vec<(String, String, i32, &'static 
 }
 
 fn role_color(role: &str) -> Color {
-    rgb(crate::a11y::color(match role {
+    rgb(match role {
         "inbox" => 0x818cf8, "drafts" => 0xa78bfa, "sent" => 0x34d399, "archive" => 0xf59e0b,
         "junk" => 0xf87171, "trash" => 0xa1a1aa, _ => 0xd4d4d4,
-    }))
+    })
 }
 
 pub(crate) fn count_text(role: &str, unread: i64, total: i64) -> String {
@@ -552,7 +552,7 @@ pub fn tag_rows() -> Vec<Tag> {
     TAG_COUNTS.with(|c| {
         let c = c.borrow();
         rows.into_iter().map(|r| Tag {
-            color: rgb(crate::a11y::color(crate::tags::color_rgb(&r.def.color))),
+            color: rgb(crate::tags::color_rgb(&r.def.color)),
             count: c.get(&r.def.id).filter(|n| **n > 0).map(|n| n.to_string()).unwrap_or_default(),
             id: r.def.id, name: r.def.label, depth: r.depth, chevron: r.chevron,
         }).collect()
@@ -669,11 +669,6 @@ fn filter_in_junk(filter: &Value) -> bool {
     filter["inMailbox"].as_str().is_some_and(|id| mailbox_role(id) == "junk")
 }
 
-pub fn from_addresses(m: &Value) -> Vec<String> {
-    m["from"].as_array().into_iter().flatten()
-        .filter_map(|f| f["email"].as_str().map(String::from)).collect()
-}
-
 pub fn in_junk(m: &Value) -> bool {
     m["keywords"]["$junk"] == true || message_roles(m["id"].as_str().unwrap_or(""), m).iter().any(|role| role == "junk")
 }
@@ -727,7 +722,6 @@ pub struct Mail {
     pub hl: bool,
     pub hl_subject: String,
     pub hl_preview: String,
-    pub from_addresses: Vec<String>,
     pub avatar_sender: crate::avatars::Sender,
 }
 
@@ -813,7 +807,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     let tint_from = tags.first().copied();
     let (tags, tag_names) = if ctx.lp.tag_chips { (tags, tag_names) } else { (vec![], vec![]) };
     let acct = m["__account"].as_str().filter(|_| ctx.unified).unwrap_or("");
-    let acct_color = if acct.is_empty() { None } else { Some(rgb(crate::a11y::color(crate::unified::account_color(acct)))) };
+    let acct_color = if acct.is_empty() { None } else { Some(rgb(crate::unified::account_color(acct))) };
     let row_tint = if let (true, Some(c)) = (ctx.mark == "tint", acct_color) { c.with_alpha(0.10) } else if ctx.lp.tint_rows { tint_from.map(|c| c.with_alpha(0.12)).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)) } else { Color::from_argb_u8(0, 0, 0, 0) };
     // one-time codes only for fresh mail (Bulwark: received within the last day)
     let fresh = t.as_ref().is_some_and(|t| { let age = Local::now().signed_duration_since(*t); age.num_minutes() >= -5 && age.num_hours() <= 24 });
@@ -859,7 +853,6 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         hl: hl.is_some(),
         hl_subject: hl.as_ref().map(|h| h.0.clone()).unwrap_or_default(),
         hl_preview: hl.map(|h| h.1).unwrap_or_default(),
-        from_addresses: from_addresses(m),
         avatar_sender: avatar_sender(m, ctx.junk),
     }
 }
@@ -2179,13 +2172,6 @@ pub fn remove_local(ids: &[String]) {
     });
 }
 
-/// A message reported as phishing was filed in Junk by the server (phish::report): the list drops
-/// it, the folder counts follow, and the reader goes back to the list, as "Report spam" does.
-/// The reported message is marked `$phishing` in the list copy (it stays where it is).
-pub fn mark_phishing_local(id: &str) {
-    patch_local(&[id.to_string()], |m| m["keywords"][crate::phish::KEYWORD] = json!(true));
-}
-
 pub fn sort_demo_pins() {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
@@ -3144,7 +3130,6 @@ mod tests {
         assert_eq!(a.hl_preview, b.hl_preview, "{what}: hl-preview");
         assert_eq!(a.tags, b.tags, "{what}: tags");
         assert_eq!(a.files, b.files, "{what}: files");
-        assert_eq!(a.from_addresses, b.from_addresses, "{what}: from addresses");
         assert_eq!(a.avatar_sender, b.avatar_sender, "{what}: avatar sender");
     }
 
@@ -3462,7 +3447,6 @@ mod tests {
         vary!("tags", tags, vec![Color::from_argb_u8(255, 1, 1, 1)]);
         vary!("tag-names", tag_names, vec!["Work".to_string()]);
         vary!("files", files, vec!["x.pdf".to_string()]);
-        vary!("from-addresses", from_addresses, vec!["one@example.test".into()]);
         vary!("avatar-sender", avatar_sender, crate::avatars::Sender { junk: true, ..Default::default() });
         for (name, changed) in variants {
             assert!(!same_row(&base, &changed), "same_row misses {name}");

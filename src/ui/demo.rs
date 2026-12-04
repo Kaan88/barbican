@@ -276,10 +276,9 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
 pub fn recipients() -> crate::recipients::Sources {
     let addr = |n: &str| format!("{}@example.com", n.split(' ').next().unwrap_or("x").to_lowercase());
     let contacts: Vec<(String, String)> = PEOPLE.iter().map(|n| (n.to_string(), addr(n))).collect();
-    let team = PEOPLE[..3].iter().map(|n| crate::recipients::Recipient { name: n.to_string(), email: addr(n), group: None }).collect();
     crate::recipients::Sources {
         contacts,
-        groups: vec![("demo-group-team".into(), "Project team".into(), team)],
+        groups: vec![],
         recent: vec![("".into(), "orders@shop.example.net".into()), ("Quinn Avery".into(), "quinn@partner.example.org".into())],
     }
 }
@@ -385,7 +384,7 @@ fn special(v: &mut Value, k: usize, me: (&str, &str)) {
             v["from"] = json!([{"name": "Example Bank Security", "email": "security@examp1e-bank.example.net"}]);
             v["subject"] = json!("Action required: confirm your account today");
             v["preview"] = json!("We noticed unusual sign-in activity. Confirm your details within 24 hours or your account will be suspended.");
-            v["keywords"][crate::phish::KEYWORD] = json!(true);
+            v["keywords"]["$phishing"] = json!(true);
             v["headers"] = json!([{"name": "X-Spam-Status", "value": "Yes, score=8.4 required=5.0"}, {"name": "X-Spam-Flag", "value": "YES"}]);
             // a name that runs a program behind a harmless-looking one (the "Open anyway?" check)
             v["hasAttachment"] = json!(true);
@@ -449,18 +448,6 @@ fn special_html(m: &Value, k: usize, me: &str) -> Option<String> {
         4 => format!("<html><body style=\"{font}\"><p>Lovely, thank you! Can you send the one by the lake?</p></body></html>"),
         _ => format!("<html><body style=\"{font}\"><p>We had a great time. I will send the photos once I have sorted them.</p><p>Hana</p></body></html>"),
     })
-}
-
-/// The invitation of the demo's invite message (the event as the server would read it).
-pub fn invite_event(id: &str, now: i64) -> Option<Value> {
-    let (mailbox, k) = id.rsplit_once("-m")?;
-    if !mailbox.ends_with("-inbox") || ((k != "2" || mockups()) && !(k == "0" && mockup_banners())) { return None; }
-    let at = chrono::DateTime::from_timestamp(now + 3 * 24 * 3600, 0)?.format("%Y-%m-%dT10:00:00").to_string();
-    Some(json!({"title": "Design review", "start": at, "duration": "PT1H", "timeZone": "Etc/UTC",
-        "locations": {"l1": {"name": "Room 3.14, third floor"}},
-        "participants": {
-            "o": {"name": "Delia Marsh", "email": "delia@example.org", "roles": {"owner": true, "attendee": true}, "participationStatus": "accepted"},
-            "me": {"name": "Robin Ashgrove", "email": "robin@example.com", "roles": {"attendee": true}, "participationStatus": "needs-action"}}}))
 }
 
 /// A made-up picture for a demo blob (no download): sky over water, as PNG bytes.
@@ -661,9 +648,6 @@ pub fn files(account: usize) -> Option<Vec<Value>> {
         "id": id, "parentId": parent, "name": name, "@type": "File", "blobId": format!("demo-{id}"), "size": size,
         "mediaType": crate::compose::mime_for(name), "created": "2026-11-09T10:00:00Z", "modified": format!("2026-11-{day:02}T14:05:00Z"),
     });
-    // two people on a node: the details panel says "Shared with 2 people"
-    let shared = |mut n: Value| { n["shareWith"] = json!({"p1": {"mayRead": true, "mayWrite": true}, "p2": {"mayRead": true}}); n };
-    let from_other = |mut n: Value| { n["sharedFrom"] = json!("demo-team"); n };
     Some(vec![
         dir("fd-projects", None, "Projects"),
         dir("fd-photos", None, "Photos"),
@@ -683,18 +667,15 @@ pub fn files(account: usize) -> Option<Vec<Value>> {
         file("ff-7", Some("fd-photos"), "Harbour.jpg", 3_204_998, 3),
         file("ff-8", Some("fd-photos"), "Team lunch.png", 1_877_002, 14),
         file("ff-9", Some("fd-trash"), "old draft.txt", 912, 2),
-        shared(file("fo-1", Some("fd-offsite"), "lake-house.jpg", 2_400_000, 30)),
+        file("fo-1", Some("fd-offsite"), "lake-house.jpg", 2_400_000, 30),
         file("fo-2", Some("fd-offsite"), "lake-house-2.jpg", 1_900_000, 30),
-        shared(file("fo-3", Some("fd-offsite"), "venue-quotes.pdf", 412_000, 29)),
+        file("fo-3", Some("fd-offsite"), "venue-quotes.pdf", 412_000, 29),
         file("fo-4", Some("fd-offsite"), "budget-offsite.xlsx", 64_000, 23),
         file("fo-5", Some("fd-offsite"), "agenda.docx", 38_000, 23),
         file("fo-6", Some("fd-offsite"), "forest-walk.mp4", 88_000_000, 22),
         file("fo-7", Some("fd-offsite"), "map-route.png", 640_000, 22),
         file("fo-8", Some("fd-offsite"), "signatures.zip", 3_100_000, 12),
         file("fo-9", Some("fd-offsite"), "notes.txt", 2_000, 10),
-        // what another account shares with this one (the sidebar's "Shared with me")
-        from_other(dir("fs-1", None, "Team handbook")),
-        from_other(file("fs-2", Some("fs-1"), "Onboarding.pdf", 220_000, 15)),
     ])
 }
 

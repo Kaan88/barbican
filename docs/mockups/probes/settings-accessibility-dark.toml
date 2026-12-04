@@ -1,0 +1,11 @@
+mock = "settings-shell"
+theme = "dark"
+demo = "mockups"
+steps = ["settings open", "settings tab accessibility", "settings rows ?? readingWidth", "sleep 0.8"]
+
+[[probe]]
+id = "settings.page-fill"
+kind = "color"
+at = [1180, 780]
+token = "--page"
+tol = 4

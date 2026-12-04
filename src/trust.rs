@@ -1,6 +1,4 @@
-//! Reader safety: remote content per sender, the "External" sender label and the confirm
-//! before sending outside the organisation. The decisions are pure functions; the callers
-//! (reader, settings, composer) only gather their inputs.
+//! Reader safety and remote content policy per sender.
 //!
 //! Bulwark references (1.21.2):
 //! * `stores/settings-store.ts:444` `ExternalContentPolicy = 'ask' | 'block' | 'allow'`, default
@@ -11,10 +9,6 @@
 //!   load; otherwise `block` blocks, `ask` blocks until this message is allowed, `allow` never
 //!   blocks. The banner (:6332-6375) offers "Load external content" only under `ask`, and
 //!   "Trust sender" only when the sender is not flagged as forged.
-//! * `lib/external-mail.ts` "who is outside the organisation" (Bulwark's own switches for the
-//!   chip and the confirm are admin policy, `organisation.externalMail`; mdmail has no admin
-//!   policy, so it keeps them as the user's settings `externalSenderLabel` and
-//!   `externalRecipientConfirm`, see docs/from-csharp/spec/decisions.md D-262).
 use serde_json::{json, Map, Value};
 
 // ---------------------------------------------------------------- remote content policy
@@ -22,8 +16,6 @@ use serde_json::{json, Map, Value};
 /// Settings key and values are Bulwark's, so a settings export moves between the apps.
 pub const POLICY_KEY: &str = "externalContentPolicy";
 pub const TRUSTED_KEY: &str = "trustedSenders";
-pub const SENDER_LABEL_KEY: &str = "externalSenderLabel";
-pub const RECIPIENT_CONFIRM_KEY: &str = "externalRecipientConfirm";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContentPolicy { Ask, Block, Allow }
@@ -176,73 +168,6 @@ pub fn domain_matches(domain: &str, internal: &[String]) -> bool {
     internal.iter().any(|e| d == *e || d.ends_with(&format!(".{e}")))
 }
 
-/// Whether mail to `address` leaves the organisation. With no known domain nothing is external
-/// (nobody can be told apart), and an address without a domain is not counted
-/// (external-mail.ts:70).
-pub fn is_external_address(address: &str, internal: &[String]) -> bool {
-    if internal.is_empty() { return false; }
-    let d = domain_of(address);
-    !d.is_empty() && !domain_matches(&d, internal)
-}
-
-/// The "External" chip for a message: its From is outside the organisation, or has no domain
-/// at all ("CEO <ceo>": no organisation sends like that, external-mail.ts:118). Off when the
-/// setting is off or no own domain is known.
-pub fn external_sender(from: &str, internal: &[String], label_on: bool) -> bool {
-    if !label_on || internal.is_empty() { return false; }
-    let d = domain_of(from);
-    d.is_empty() || !domain_matches(&d, internal)
-}
-
-/// Any From address outside the own domains makes the message external.
-pub fn external_senders(from: &[String], internal: &[String], label_on: bool) -> bool {
-    label_on && from.iter().any(|e| !e.trim().is_empty() && external_sender(e, internal, true))
-}
-
-#[test]
-fn sender_labels_use_login_and_alias_domains_for_every_from_address() {
-    let own = own_domains(&["me@work.test".into(), "alias@another.test".into()]);
-    let mut from = vec!["sender@eu.WORK.test".into(), "someone@another.test".into(), " ".into()];
-    assert!(!external_senders(&from, &own, true));
-    from.push("external@notanother.test".into());
-    assert!(external_senders(&from, &own, true));
-    assert!(!external_senders(&from, &own, false));
-    assert!(!external_senders(&from, &[], true));
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExternalRecipient {
-    /// "To", "Cc" or "Bcc": the first field the address appears in.
-    pub field: &'static str,
-    pub address: String,
-}
-
-/// The recipients outside the organisation, each address once, in To, Cc, Bcc order
-/// (external-mail.ts:83 `externalRecipients`). The lists are the raw field texts.
-pub fn external_recipients(to: &str, cc: &str, bcc: &str, internal: &[String]) -> Vec<ExternalRecipient> {
-    let mut out: Vec<ExternalRecipient> = vec![];
-    let mut seen: Vec<String> = vec![];
-    for (field, text) in [("To", to), ("Cc", cc), ("Bcc", bcc)] {
-        for r in crate::recipients::parse_list(text) {
-            let key = sender_key(&r.email);
-            if key.is_empty() || seen.contains(&key) { continue; }
-            seen.push(key);
-            if is_external_address(&r.email, internal) { out.push(ExternalRecipient { field, address: r.email.trim().to_string() }); }
-        }
-    }
-    out
-}
-
-/// The pre-send warning text for external recipients; None when the setting is off or nobody is
-/// external. `advice` is the composer's "press Send again" line for the action being taken.
-pub fn recipient_warning(on: bool, to: &str, cc: &str, bcc: &str, internal: &[String], advice: &str) -> Option<String> {
-    if !on { return None; }
-    let ext = external_recipients(to, cc, bcc, internal);
-    if ext.is_empty() { return None; }
-    let list: Vec<String> = ext.iter().map(|r| format!("{} ({})", r.address, r.field)).collect();
-    Some(format!("This message goes outside your organisation to {}. {advice}", list.join(", ")))
-}
-
 /// Bulwark hides "Trust sender" whenever `getSenderVerification` is non-null (email-viewer.tsx:6369,
 /// lib/email-headers.ts:132-161): the server's Authentication-Results failed for the From, or
 /// they exist but none ties the message to the From domain. With no results at all there is
@@ -267,8 +192,6 @@ mod tests {
     use super::*;
 
     fn map(v: Value) -> Map<String, Value> { v.as_object().unwrap().clone() }
-    fn own() -> Vec<String> { own_domains(&["me@example.test".into(), "Me <me@alt.example.test>".into()]) }
-
     #[test]
     fn policy_reads_bulwark_values_and_falls_back_safely() {
         assert_eq!(policy(&map(json!({})), false), ContentPolicy::Ask);
@@ -324,49 +247,6 @@ mod tests {
         assert_eq!(parse_list("A@x.test\n b@y.test, c@z.test;junk\n\nA@x.test\nhalf@"), vec!["a@x.test", "b@y.test", "c@z.test"]);
         assert_eq!(parse_list(&list_text(&["a@x.test".into(), "b@y.test".into()])), vec!["a@x.test", "b@y.test"]);
         assert!(parse_list("").is_empty());
-    }
-
-    #[test]
-    fn external_addresses() {
-        let own = own();
-        assert!(!is_external_address("x@example.test", &own));
-        assert!(!is_external_address("X@EU.Example.TEST", &own), "subdomain of an own domain");
-        assert!(!is_external_address("x@alt.example.test", &own));
-        assert!(is_external_address("x@other.test", &own));
-        assert!(is_external_address("x@notexample.test", &own), "suffix without a dot is another domain");
-        assert!(!is_external_address("nodomain", &own), "no domain: not counted");
-        assert!(!is_external_address("x@other.test", &[]), "no own domain known: nobody is external");
-        assert_eq!(domain_of("Name <a@Bücher.test>"), "xn--bcher-kva.test");
-        assert_eq!(own_domains(&["a@x.test".into(), "b@X.test".into(), "junk".into()]), vec!["x.test"]);
-    }
-
-    #[test]
-    fn sender_chip() {
-        let own = own();
-        assert!(external_sender("Ann <ann@other.test>", &own, true));
-        assert!(!external_sender("Ann <ann@other.test>", &own, false), "setting off");
-        assert!(!external_sender("ann@example.test", &own, true));
-        assert!(external_sender("CEO <ceo>", &own, true), "a From without a domain counts as external");
-        assert!(!external_sender("ann@other.test", &[], true), "no own domain known");
-    }
-
-    #[test]
-    fn external_recipients_listed_once_in_field_order() {
-        let own = own();
-        let r = external_recipients("a@example.test, Bob <bob@other.test>", "BOB@other.test, c@third.test", "d@eu.example.test, e@fourth.test", &own);
-        let got: Vec<(&str, &str)> = r.iter().map(|x| (x.field, x.address.as_str())).collect();
-        assert_eq!(got, vec![("To", "bob@other.test"), ("Cc", "c@third.test"), ("Bcc", "e@fourth.test")]);
-        assert!(external_recipients("a@example.test", "", "", &own).is_empty());
-    }
-
-    #[test]
-    fn recipient_warning_text_and_switch() {
-        let own = own();
-        let advice = "Press Send again to send anyway.";
-        assert!(recipient_warning(false, "x@other.test", "", "", &own, advice).is_none(), "off by default");
-        assert!(recipient_warning(true, "a@example.test", "", "", &own, advice).is_none());
-        let w = recipient_warning(true, "x@other.test", "y@third.test", "", &own, advice).unwrap();
-        assert!(w.contains("x@other.test (To)") && w.contains("y@third.test (Cc)") && w.ends_with(advice), "{w}");
     }
 
     #[test]

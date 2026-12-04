@@ -54,7 +54,6 @@ const G_STAR: &str = "\u{E734}";
 const G_STARRED: &str = "\u{E735}";
 const G_TAG: &str = "\u{E8EC}";
 const G_SPAM: &str = "\u{E8F8}";
-const G_PHISH: &str = "\u{E7BA}";
 const G_MORE: &str = "\u{E712}";
 const G_OPEN: &str = "\u{E8A7}";
 const G_DOWNLOAD: &str = "\u{E896}";
@@ -145,21 +144,6 @@ pub fn confirm_label(kind: &str, action: &str, id: &str) -> &'static str {
 
 fn confirm(label: &str, action: &str) -> Vec<CtxItem> {
     vec![header("Are you sure?"), danger(G_DELETE, label, "", action), it("\u{E711}", "Cancel", "Esc", "")]
-}
-
-/// "Report to {address}?" with the report and Cancel (Bulwark phishing-report-host.tsx); the
-/// reason as an error when there is nothing to report.
-pub fn phish_items(ids: &[String]) -> Result<Vec<CtxItem>, String> {
-    match crate::phishflow::prepare(ids) {
-        crate::phishflow::Ask::Say(text) => Err(text),
-        crate::phishflow::Ask::Confirm { address, count, left_out } => {
-            let mut v = vec![header(&format!("Report to {address}?"))];
-            if !left_out.is_empty() { v.push(header(&left_out)); }
-            v.push(danger(G_PHISH, &if count == 1 { "Report and move to Spam".to_string() } else { format!("Report {count} messages and move to Spam") }, "", "do:phish-go"));
-            v.push(it("\u{E711}", "Cancel", "Esc", ""));
-            Ok(v)
-        }
-    }
 }
 
 /// Folders of the other signed-in accounts, loaded in the background when a message menu opens

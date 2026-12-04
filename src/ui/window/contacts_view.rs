@@ -7,7 +7,6 @@
 use super::*;
 use crate::contacts;
 use crate::contacts_x;
-use crate::contacts_x::activity;
 use crate::ui::contacts_page::{self as cp, Act, MenuItem, Page};
 
 #[derive(Default)]
@@ -20,9 +19,6 @@ pub(super) struct ContactsUi {
     error: Option<String>,
     /// A reload was asked while one ran.
     pub(super) again: bool,
-    event_open_generation: u64,
-    mail_workers: HashSet<String>,
-    event_workers: HashSet<String>,
 }
 
 impl ContactsUi {
@@ -181,7 +177,6 @@ impl Shell {
     fn contacts_done(&mut self, cx: &mut Cx<'_, Msg>, said: String, select: Option<String>) {
         if let Some(p) = self.contacts.page.as_mut() {
             p.busy = None;
-            if let Some(id) = &select { p.evict_activity_for(id); }
         }
         self.status = said;
         if matches!(self.session, Session::Live { .. }) { self.contacts_load(true); } else { self.contacts_refresh(); }
@@ -306,29 +301,14 @@ impl Shell {
             }
             Act::Menu(anchor, items) => self.contacts_menu(cx, anchor, items),
             Act::Favourite { id, on } => self.contacts_favourite(cx, id, on),
-            Act::OpenMail(row) => {
-                let id = match &self.session {
-                    Session::Live { client } => activity::reader_id(client, client.login_key(), &row),
-                    Session::Demo { .. } => Some(row.id),
-                    _ => None,
-                };
-                if let Some(id) = id {
-                    self.go_view(cx, RailItem::Mail);
-                    if self.view == RailItem::Mail && self.composer.is_none() { self.show_message(cx, &id); }
-                }
-            }
-            Act::OpenEvent(row) => self.contacts_open_event(cx, row),
             Act::PickPhoto => self.contacts_pick_photo(),
             Act::ImportPick => self.contacts_import_pick(),
             Act::ImportRun { skip } => self.contacts_import_run(cx, skip),
             Act::Export(id) => self.contacts_export(cx, id),
-            Act::Save(j) => { let j = *j; self.contacts_save(cx, j.id, j.orig, j.form, j.fields, j.photo, j.book, j.groups) }
+            Act::Save(j) => { let j = *j; self.contacts_save(cx, j.id, j.orig, j.form, j.fields, j.photo, j.book) }
             Act::Delete(id) => self.ask_open(super::folder_menu::Ask::Contact(id)),
-            Act::NewGroup(name) => self.contacts_group_new(cx, name),
-            Act::RenameGroup(id, name) => self.contacts_group_rename(cx, id, name),
-            Act::DeleteGroup(id) => self.ask_open(super::folder_menu::Ask::Group(id)),
-            Act::Member { group, contact, on } => self.contacts_member(cx, group, contact, on),
             Act::Merge(n) => self.contacts_merge(cx, n),
+            Act::NewGroup(_) | Act::RenameGroup(..) | Act::DeleteGroup(_) | Act::Member { .. } => {}
         }
         cx.request_redraw_all();
     }
@@ -365,36 +345,21 @@ impl Shell {
 
     fn contacts_job(&mut self, what: &str) { if let Some(p) = self.contacts.page.as_mut() { p.busy = Some(what.into()); } }
 
-    fn contacts_save(&mut self, cx: &mut Cx<'_, Msg>, id: Option<String>, orig: Option<Value>, form: contacts_x::Form, fields: Vec<contacts_x::Field>, photo: contacts_x::PhotoEdit, book: Option<String>, groups: Vec<(String, bool)>) {
+    fn contacts_save(&mut self, cx: &mut Cx<'_, Msg>, id: Option<String>, orig: Option<Value>, form: contacts_x::Form, fields: Vec<contacts_x::Field>, photo: contacts_x::PhotoEdit, book: Option<String>) {
         let name = [form.given.as_str(), form.surname.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let said = format!("Saved {}", if name.is_empty() { "the contact".to_string() } else { name.clone() });
         match self.live() {
             Some(c) => {
                 self.contacts_job("Saving\u{2026}");
-                let all_groups = contacts::groups();
                 std::thread::spawn(move || {
-                    let res = contacts_x::save_contact(&c, orig.as_ref(), &form, &fields, &photo, book).map(|new_id| {
-                        let update_groups = || {
-                            for (g, on) in &groups {
-                                let Some(gc) = all_groups.iter().find(|x| x["id"] == g.as_str()) else { continue };
-                                if contacts::server_ref(&c, g).0 != contacts::server_ref(&c, &new_id).0 { continue; }
-                                let uid = orig.as_ref().and_then(|o| o["uid"].as_str().map(String::from)).or_else(|| card_uid(&c, &new_id)).unwrap_or_else(|| new_id.clone());
-                                contacts::set_member(&c, gc, &uid, *on).or_else(|e| if *on { Err(e) } else { Ok(()) })?;
-                            }
-                            Ok::<(), String>(())
-                        };
-                        let groups = update_groups();
-                        (new_id, groups)
-                    });
+                    let res = contacts_x::save_contact(&c, orig.as_ref(), &form, &fields, &photo, book);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         match res {
-                            Ok((new_id, groups)) => {
-                                let saved = groups.is_ok();
-                                let said = groups.err().map_or(said.clone(), |e| format!("{said}. Could not update the groups: {e}"));
+                            Ok(new_id) => {
                                 sh.contacts_close_editor();
                                 sh.contacts_card_written(cx, said, &new_id, true);
-                                sh.editor_save_done(cx, super::folder_menu::EditorKind::Contact, saved);
+                                sh.editor_save_done(cx, super::folder_menu::EditorKind::Contact, true);
                             }
                             Err(e) => {
                                 if let Some(p) = sh.contacts.page.as_mut() { p.busy = None; }
@@ -428,18 +393,13 @@ impl Shell {
                         card.retain(|_, v| !v.is_null());
                         card.insert("@type".into(), json!("Card"));
                         card.insert("version".into(), json!("1.0"));
-                        card.insert("uid".into(), json!(form.referenced_uid.as_deref().and_then(contacts_x::referenced_uid).unwrap_or_else(contacts_x::new_uid)));
+                        card.insert("uid".into(), json!(contacts_x::new_uid()));
                         card.insert("id".into(), json!(nid));
                         card.insert("addressBookIds".into(), json!({ book.clone().or_else(contacts::default_book).unwrap_or_default(): true }));
                         demo_set(vec![Value::Object(card)], vec![], vec![]);
                         nid
                     }
                 };
-                for (g, on) in groups {
-                    if let (Some(gc), Some(uid)) = (contacts::groups().into_iter().find(|x| x["id"] == g.as_str()), contacts::uid_of(&new_id)) {
-                        if let Some(patch) = contacts::member_patch(&gc, &uid, on) { demo_set(vec![], vec![(g, patch)], vec![]); }
-                    }
-                }
                 self.contacts_close_editor();
                 self.contacts_done(cx, said, Some(new_id));
                 self.editor_save_done(cx, super::folder_menu::EditorKind::Contact, true);
@@ -478,94 +438,10 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn contacts_group_new(&mut self, cx: &mut Cx<'_, Msg>, name: String) {
-        let said = format!("Made the group {name}");
-        let book = contacts::default_book();
-        match self.live() {
-            Some(c) => {
-                std::thread::spawn(move || {
-                    let res = contacts::create_group(&c, book.as_deref(), &name, None);
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, format!("Could not make the group: {e}")) }
-                    });
-                });
-            }
-            None => {
-                let g = json!({"id": format!("demo-grp-{}", name.len() + contacts::groups().len()), "@type": "Card", "version": "1.0", "kind": "group", "uid": contacts_x::new_uid(),
-                    "name": {"full": name}, "addressBookIds": { book.unwrap_or_default(): true }, "members": {}});
-                demo_set(vec![g], vec![], vec![]);
-                self.contacts_done(cx, said, None);
-            }
-        }
-    }
-
-    fn contacts_group_rename(&mut self, cx: &mut Cx<'_, Msg>, id: String, name: String) {
-        let said = format!("Renamed the group to {name}");
-        let patch = json!({"name": {"@type": "Name", "full": name}});
-        match self.live() {
-            Some(c) => {
-                std::thread::spawn(move || {
-                    let res = contacts::patch_card(&c, &id, patch);
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, format!("Could not rename: {e}")) }
-                    });
-                });
-            }
-            None => { demo_set(vec![], vec![(id, patch)], vec![]); self.contacts_done(cx, said, None); }
-        }
-    }
-
-    pub(super) fn contacts_delete_group(&mut self, cx: &mut Cx<'_, Msg>, id: String) {
-        let said = format!("Deleted the group {}", contacts::group_name(&id));
-        if self.contacts.page.as_ref().is_some_and(|p| p.group.as_deref() == Some(id.as_str())) {
-            contacts::set_filter("");
-            if let Some(p) = self.contacts.page.as_mut() { p.group = None; }
-        }
-        match self.live() {
-            Some(c) => {
-                std::thread::spawn(move || {
-                    let res = contacts::delete_card(&c, &id);
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, format!("Could not delete the group: {e}")) }
-                    });
-                });
-            }
-            None => { demo_set(vec![], vec![], vec![id]); self.contacts_done(cx, said, None); }
-        }
-    }
-
-    fn contacts_member(&mut self, cx: &mut Cx<'_, Msg>, group: String, contact: String, on: bool) {
-        let who = contacts::card(&contact).map(|c| contacts::display_name(&c)).unwrap_or_default();
-        let said = if on { format!("Added {who} to {}", contacts::group_name(&group)) } else { format!("Removed {who} from {}", contacts::group_name(&group)) };
-        let (Some(gc), Some(uid)) = (contacts::groups().into_iter().find(|x| x["id"] == group.as_str()), contacts::uid_of(&contact)) else { return };
-        if !contacts::card(&contact).is_some_and(|c| contacts::source(&c) == contacts::source(&gc)) { return; }
-        match self.live() {
-            Some(c) => {
-                std::thread::spawn(move || {
-                    let res = contacts::set_member(&c, &gc, &uid, on);
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, format!("Could not change the group: {e}")) }
-                    });
-                });
-            }
-            None => {
-                match contacts::member_patch(&gc, &uid, on) {
-                    Some(patch) => { demo_set(vec![], vec![(group, patch)], vec![]); self.contacts_done(cx, said, None); }
-                    None => self.status = "The contact is not in this group".into(),
-                }
-            }
-        }
-    }
-
     fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, n: Option<usize>) {
         let mut sets = contacts_x::dupe_groups();
         if let Some(i) = n { sets = sets.into_iter().skip(i).take(1).collect(); }
         if sets.is_empty() { return; }
-        let groups = contacts::groups();
         let count = sets.len();
         let said = format!("Merged {count} set{} of duplicates", if count == 1 { "" } else { "s" });
         match self.live() {
@@ -573,16 +449,16 @@ impl Shell {
                 self.contacts_job("Merging\u{2026}");
                 std::thread::spawn(move || {
                     let mut res = Ok(());
-                    for s in &sets { res = contacts_x::merge(&c, s, &groups); if res.is_err() { break; } }
+                    for s in &sets { res = contacts_x::merge(&c, s); if res.is_err() { break; } }
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, format!("Could not merge: {e}")) }
+                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, if e == contacts_x::DIFFERENT_GROUPS { e } else { format!("Could not merge: {e}") }) }
                     });
                 });
             }
             None => {
                 for s in &sets {
-                    if let Some((update, destroy)) = contacts_x::merge_plan(s, &groups) {
+                    if let Ok(Some((update, destroy))) = contacts_x::merge_plan(s, &[]) {
                         demo_set(vec![], update.into_iter().collect(), destroy.iter().filter_map(|d| d.as_str().map(String::from)).collect());
                     }
                 }
@@ -667,7 +543,6 @@ impl Shell {
         if !self.contacts.loaded && !self.contacts.loading && !self.contacts.none && self.contacts.error.is_none() { self.contacts_load(false); }
         let side = if self.folded() { Rect::default() } else { f.side };
         self.contacts_photo();
-        self.contacts_activity();
         let cols = self.col;
         if let Some(page) = self.contacts.page.as_mut() { page.draw(p, &cols, side, f.content, &m, on, on_side); }
         if !self.status.is_empty() {
@@ -692,7 +567,7 @@ impl Shell {
             cx.request_redraw_all();
         }
         if sub == "confirm" {
-            if !matches!(self.fm.ask, Some(super::folder_menu::Ask::Contact(_) | super::folder_menu::Ask::Group(_))) {
+            if !matches!(self.fm.ask, Some(super::folder_menu::Ask::Contact(_))) {
                 return "error no contact confirmation".into();
             }
             self.ask_answer(cx, true);
@@ -709,21 +584,6 @@ impl Shell {
             "rows" => return page.rows.iter().enumerate().map(|(i, r)| format!("{i}:{} <{}>", r.name, r.email)).collect::<Vec<_>>().join("\n"),
             "openside" => match n { Some(i) if i < page.side_len() && page.side_is_target(i) => page.open_side_at(i), _ => return "error no such row".into() },
             "select" => match n.and_then(|i| page.rows.get(i).map(|r| r.id.clone())) { Some(id) => { page.select(&id); Act::Redraw } None => return "error no such row".into() },
-            "activity" => return page.activity_summary(),
-            "hit" => {
-                let hit = match arg.split_once(' ').unwrap_or((arg, "")) {
-                    ("mail", i) => i.parse().ok().map(cp::Hit::ActivityMail),
-                    ("event", i) => i.parse().ok().map(cp::Hit::ActivityEvent),
-                    ("related", i) => i.parse().ok().map(cp::Hit::Related),
-                    ("create", i) => i.parse().ok().map(cp::Hit::CreateRelated),
-                    ("pages", _) => Some(cp::Hit::MailPages),
-                    ("next", _) => Some(cp::Hit::MailNext),
-                    ("previous", _) => Some(cp::Hit::MailPrevious),
-                    _ => None,
-                };
-                return hit.and_then(|h| page.activity_hit(h)).map_or_else(|| "error missing contact activity target".into(),
-                    |r| format!("{:.0} {:.0}", r.cx(), r.cy()));
-            }
             "edit" => { page.start_edit(); Act::Redraw }
             "new" => { page.start_new(); Act::Redraw }
             "cancel" => { page.close_editor(); Act::Redraw }
@@ -756,19 +616,13 @@ impl Shell {
     }
 }
 
-fn card_uid(c: &jmap::Client, id: &str) -> Option<String> {
-    let (acc, id) = contacts::server_ref(c, id);
-    c.call(json!([["ContactCard/get", {"accountId": acc, "ids": [id], "properties": ["uid"]}, "g"]])).ok()
-        .and_then(|r| r[0][1]["list"][0]["uid"].as_str().map(String::from))
-}
-
 // ---------------- the demo's contacts ----------------
 
 /// Applies a ContactCard/set to the held contacts (the demo has no server): cards to create,
 /// (id, patch) to update (a patch key with a slash is a path, null removes), ids to destroy.
 fn demo_set(create: Vec<Value>, update: Vec<(String, Value)>, destroy: Vec<String>) {
     let books = contacts::books();
-    let mut all: Vec<Value> = contacts::cards().into_iter().chain(contacts::groups()).collect();
+    let mut all = contacts::cards();
     for (id, patch) in update {
         if let Some(card) = all.iter_mut().find(|c| c["id"] == id.as_str()) { apply_patch(card, &patch); }
     }
@@ -861,13 +715,6 @@ pub(super) fn demo_contacts(account: usize) -> Option<(Vec<Value>, Vec<Value>)> 
         if i == 15 { c["name"]["full"] = json!("Ada Fernwood"); }
         cards.push(c);
     }
-    let group = |id: &str, name: &str, members: &[usize]| {
-        let m: serde_json::Map<String, Value> = members.iter().map(|i| (format!("demo-uid-{i}"), json!(true))).collect();
-        json!({"id": id, "uid": format!("demo-uid-{id}"), "@type": "Card", "version": "1.0", "kind": "group", "name": {"@type": "Name", "full": name}, "members": m, "addressBookIds": {"b-personal": true}})
-    };
-    cards.push(group("demo-g-offsite", "Offsite team", &[0, 1, 3, 11, 2, 12]));
-    cards.push(group("demo-g-book", "Book club", &[3, 5, 11, 13, 14]));
-    cards.push(group("demo-g-family", "Family", &[1, 4, 8]));
     Some((books, cards))
 }
 
@@ -876,10 +723,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_demo_has_two_books_three_groups_and_one_pair_of_duplicates() {
+    fn the_demo_has_two_books_and_one_pair_of_duplicates() {
         let (books, cards) = demo_contacts(0).unwrap();
         assert_eq!(books.len(), 2);
-        assert_eq!(cards.iter().filter(|c| c["kind"] == "group").count(), 3);
         contacts::install(books, cards);
         assert_eq!(contacts_x::dupe_groups().len(), 1);
         assert!(demo_contacts(1).unwrap().1.is_empty());
@@ -894,10 +740,6 @@ mod tests {
         demo_set(vec![], vec![("demo-ct-1".into(), json!({"name": {"full": "Basil Q"}}))], vec!["demo-ct-2".into()]);
         assert_eq!(contacts::cards().len(), n - 1);
         assert_eq!(contacts::display_name(&contacts::card("demo-ct-1").unwrap()), "Basil Q");
-        let g = contacts::groups().into_iter().find(|g| g["id"] == "demo-g-family").unwrap();
-        let patch = contacts::member_patch(&g, "demo-uid-1", false).unwrap();
-        demo_set(vec![], vec![("demo-g-family".into(), patch)], vec![]);
-        assert!(contacts::groups().into_iter().find(|g| g["id"] == "demo-g-family").unwrap()["members"].get("demo-uid-1").is_none());
     }
 
     /// The live check on the local throwaway Stalwart (alice): create, edit, group, export and delete a
@@ -933,30 +775,14 @@ mod tests {
         let card = contacts::card(&id).unwrap();
         assert_eq!(contacts::display_name(&card), "Zed Edited");
         assert_eq!(contacts_x::detail_lines(&card, chrono::Local::now().date_naive()).iter().filter(|l| l.act == "mail").count(), 2);
-        // a group, a member in and out
-        contacts::create_group(&c, contacts::default_book().as_deref(), "Probe group", None).expect("group made");
-        load(&c);
-        let g = contacts::groups().into_iter().find(|g| contacts::display_name(g) == "Probe group").expect("the group is listed");
-        let uid = contacts::uid_of(&id).unwrap();
-        contacts::set_member(&c, &g, &uid, true).expect("added");
-        load(&c);
-        assert!(contacts::groups_for(&id).iter().any(|x| x.1 == "Probe group" && x.2));
-        let g = contacts::groups().into_iter().find(|g| contacts::display_name(g) == "Probe group").unwrap();
-        contacts::set_member(&c, &g, &uid, false).expect("removed");
-        load(&c);
-        assert!(!contacts::groups_for(&id).iter().any(|x| x.2));
         // export, then parse it back
         let path = std::env::temp_dir().join("mdmail-live-contact.vcf");
         assert_eq!(contacts_x::write_vcards(Some(&c), vec![contacts::card(&id).unwrap()], &path).unwrap(), 1);
         let back = crate::vcard::parse(&std::fs::read_to_string(&path).unwrap());
         assert_eq!(back.len(), 1);
         let _ = std::fs::remove_file(&path);
-        // restore: the card and the group go
-        let gid = g["id"].as_str().unwrap().to_string();
         contacts::delete_card(&c, &id).expect("deleted");
-        contacts::delete_card(&c, &gid).expect("group deleted");
         assert_eq!(load(&c), before, "alice has the cards she had");
-        assert!(contacts::groups().iter().all(|g| contacts::display_name(g) != "Probe group"));
     }
 }
 
@@ -1001,107 +827,6 @@ impl Shell {
                 self.contacts_done(cx, said, None);
             }
         }
-    }
-
-    /// Mail and Calendar load independently, with one worker per source account for each.
-    fn contacts_activity(&mut self) {
-        let (demo_day, demo_time) = self.cal_today();
-        let live = self.live();
-        let Some(page) = self.contacts.page.as_mut() else { return };
-        page.maintain_cached_activity();
-        let Some(account) = page.activity_account().map(str::to_owned) else { return };
-        if let Some((request, cursor)) = (!self.contacts.mail_workers.contains(&account)).then(|| page.mail_wanted()).flatten() {
-            if let Some(c) = live.clone() {
-                self.contacts.mail_workers.insert(account.clone());
-                std::thread::spawn(move || {
-                    let result = activity::mail_page(&c, &request.key.account, &request.key.addrs, cursor, || request.current());
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        sh.contacts.mail_workers.remove(&request.key.account);
-                        if let Some(p) = sh.contacts.page.as_mut() { p.mail_loaded(&request, result); }
-                        cx.request_redraw_all();
-                    });
-                });
-            } else {
-                let mut next = None;
-                let rows = match self.session {
-                    Session::Demo { account } if request.key.addrs.contains("ada.fernwood@example.com") => {
-                        let inbox = demo::inbox(account);
-                        if cursor.position == 0 { next = Some(activity::Cursor::demo(2)); }
-                        [0, 202, 200].into_iter().skip(cursor.position).take(2).filter_map(|i| {
-                            let m = demo::body(&format!("{inbox}-m{i}"), self.demo_now)?;
-                            Some(activity::MailRow {
-                                account: String::new(), id: m["id"].as_str()?.into(), title: m["subject"].as_str()?.into(),
-                                date: mail::recent_when(&m["receivedAt"]),
-                            })
-                        }).collect()
-                    }
-                    _ => vec![],
-                };
-                page.mail_loaded(&request, Ok(activity::MailPage { rows, next }));
-            }
-        }
-        if let Some(request) = (!self.contacts.event_workers.contains(&account)).then(|| page.events_wanted()).flatten() {
-            if let Some(c) = live {
-                self.contacts.event_workers.insert(account);
-                std::thread::spawn(move || {
-                    let result = activity::upcoming(&c, &request.key.account, &request.key.addrs, chrono::Utc::now(), || request.current());
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        sh.contacts.event_workers.remove(&request.key.account);
-                        if let Some(p) = sh.contacts.page.as_mut() { p.events_loaded(&request, result); }
-                        cx.request_redraw_all();
-                    });
-                });
-            } else {
-                let now = crate::recurrence::local_to_zone(demo_time, Some("UTC")).and_utc();
-                let rows = match self.session {
-                    Session::Demo { account } => crate::ui::demo_cal::data(account, demo_day)
-                        .map(|data| activity::event_rows("", &data.events, &request.key.addrs, now)).unwrap_or_default(),
-                    _ => vec![],
-                };
-                page.events_loaded(&request, Ok(activity::Upcoming { rows, limited: false }));
-            }
-        }
-    }
-
-    pub(super) fn contacts_calendar_changed(&mut self, accounts: Option<&HashSet<String>>) {
-        if let Some(p) = self.contacts.page.as_mut() { p.invalidate_events(accounts); }
-    }
-
-    pub(super) fn contacts_activity_push(&mut self, push: Option<&crate::livesync::ActivityPush>) {
-        if let Some(p) = self.contacts.page.as_mut() { p.activity_push(push); }
-    }
-
-    fn contacts_open_event(&mut self, cx: &mut Cx<'_, Msg>, row: activity::EventRow) {
-        let Some(c) = self.live() else {
-            if matches!(self.session, Session::Demo { .. }) { self.open_global_event(&row.id, &row.day.to_string()); }
-            return;
-        };
-        let Some(key) = self.contacts.page.as_ref().and_then(|p| p.event_source(&row)) else { return };
-        self.contacts.event_open_generation = self.contacts.event_open_generation.wrapping_add(1);
-        let open_generation = self.contacts.event_open_generation;
-        self.status = "Checking the event…".into();
-        cx.request_redraw_all();
-        std::thread::spawn(move || {
-            let result = activity::revalidate_event(&c, &row, &key.addrs, chrono::Utc::now());
-            post::hop(move |sh, cx| {
-                if !sh.is_live(&c) || sh.view != RailItem::Contacts || sh.contacts.event_open_generation != open_generation { return; }
-                if sh.contacts.page.as_ref().and_then(|p| p.event_source(&row)) != Some(key) {
-                    if sh.status == "Checking the event…" { sh.status.clear(); cx.request_redraw_all(); }
-                    return;
-                }
-                match result {
-                    Ok(Some((fresh, event))) => sh.open_validated_contact_event(&c, fresh, event),
-                    Ok(None) => {
-                        sh.status = "That event is no longer in the upcoming activity.".into();
-                        sh.contacts_calendar_changed(Some(&HashSet::from([row.account])));
-                    }
-                    Err(_) => { sh.status = "Could not check that event. Try opening it again.".into(); }
-                }
-                cx.request_redraw_all();
-            });
-        });
     }
 
     /// A contact's photo kept on the server is fetched off the UI thread, then shown.

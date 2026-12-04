@@ -60,7 +60,7 @@ def run(exe, out, theme, port):
         send("key Tab")
         send("key Enter")
         assert json.loads(send("cal state"))["ask"] and shell()["active"] == 0
-        send("cal answer 2")
+        send("key 3")
         assert shell()["active"] == 1, shell()
 
         send("account 0")

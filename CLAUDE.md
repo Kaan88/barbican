@@ -1,8 +1,9 @@
 # mdmail
 
-A Rust mail, calendar and contacts client for Stalwart (called Barbican until v25), aiming at 1:1 parity with Bulwark
-webmail. The plan is in `ROADMAP.md` (gaps in `GAPS.md`); what the dropped C# port left us is in
-`CSHARP-LESSONS.md`.
+A Rust mail, calendar and contacts client for a person using their own Stalwart accounts (called
+Barbican until v25). [ARCHIVE.md](docs/ARCHIVE.md) records the archived team features and how to
+restore them. The plan is in `ROADMAP.md` (gaps in `GAPS.md`). `CSHARP-LESSONS.md` records lessons
+from the previous C# port.
 
 ## Hub
 

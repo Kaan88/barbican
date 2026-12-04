@@ -41,7 +41,7 @@ pub fn parse(v: Option<&Value>) -> Vec<TagDef> {
 pub const KEY: &str = "emailKeywords";
 
 pub fn value_for<'a>(value: Option<&'a Value>, login: &str) -> Option<&'a Value> {
-    value?.get(login).filter(|entry| entry.is_array())
+    crate::settings::login_list(value, login)
 }
 
 pub fn defs_for(login: &str) -> Vec<TagDef> {
@@ -51,17 +51,7 @@ pub fn defs_for(login: &str) -> Vec<TagDef> {
 pub fn defs() -> Vec<TagDef> { defs_for(&crate::mail::view_login()) }
 
 pub fn store(prefs: &mut serde_json::Map<String, Value>, login: &str, tags: Value) -> bool {
-    if login.is_empty() { return false; }
-    let mut all = prefs.get(KEY).and_then(Value::as_object).cloned().unwrap_or_default();
-    if tags.is_null() {
-        if all.remove(login).is_none() { return false; }
-    } else if all.get(login) == Some(&tags) {
-        return false;
-    } else {
-        all.insert(login.to_owned(), tags);
-    }
-    if all.is_empty() { prefs.remove(KEY); } else { prefs.insert(KEY.into(), Value::Object(all)); }
-    true
+    crate::settings::store_login_list(prefs, KEY, login, tags)
 }
 
 pub fn to_value(defs: &[TagDef]) -> Value {
@@ -164,7 +154,7 @@ pub const DOT_PX: f32 = 9.0;
 
 /// A tag colour's dot in a menu: [`color_rgb`] through the colour-blind setting, as bytes.
 pub fn dot_rgb(name: &str) -> [u8; 3] {
-    let c = crate::a11y::color(color_rgb(name));
+    let c = color_rgb(name);
     [(c >> 16) as u8, (c >> 8) as u8, c as u8]
 }
 

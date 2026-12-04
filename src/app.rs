@@ -409,7 +409,7 @@ pub fn session_ended(st: &Shared, srv: &server_settings::Shared, _account: &str,
 /// A stream opening checks all supported sources. Each view can use its own saved
 /// state to catch up without transferring the collection again.
 fn reconnect_types(c: &jmap::Client) -> std::collections::HashSet<String> {
-    livesync::push_types(c, true).into_iter().chain(["SharedMailbox", "SharedEmail", "Reconnect"])
+    livesync::push_types(c, true).into_iter().chain(["Reconnect"])
         .map(String::from).collect()
 }
 
@@ -419,8 +419,7 @@ fn every_reconnect_checks_mail_and_supported_pim_types() {
         &[crate::calendar::CAL, "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:submission",
           "urn:ietf:params:jmap:principals", crate::files::CAP], |_| unreachable!());
     let types = reconnect_types(&c);
-    for ty in ["Reconnect", "Mailbox", "SharedMailbox", "Identity", "ShareNotification",
-        "CalendarEventNotification", "AddressBook", "CalendarEvent", "FileNode"] {
+    for ty in ["Reconnect", "Mailbox", "Identity", "AddressBook", "CalendarEvent", "FileNode"] {
         assert!(types.contains(ty), "{ty}");
     }
 }
@@ -429,7 +428,7 @@ fn every_reconnect_checks_mail_and_supported_pim_types() {
 /// StateChange names. The stream is re-opened with exponential backoff (2 s .. 5 min, with
 /// jitter) after it drops or goes silent. A rejected sign-in is final: `on_rejected` runs once
 /// (tell the user to sign in again) and the watcher ends. A new session ends it too.
-pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::HashSet<String>, Option<livesync::ActivityPush>) + Send + 'static, on_rejected: impl FnOnce() + Send + 'static) {
+pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::HashSet<String>) + Send + 'static, on_rejected: impl FnOnce() + Send + 'static) {
     let gen = SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let live = move || is_current(gen);
     std::thread::spawn(move || {
@@ -443,14 +442,14 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
             let res = c.watch(&types_wanted, &mut |ev| {
                 if !live() { return false; }
                 if ev == jmap::PushEvent::Open { opened = true; }
-                let (types, activity) = match ev {
-                    jmap::PushEvent::Open => (reconnect_types(&c), None),
-                    jmap::PushEvent::State(v) => (livesync::pushed_types(&v, &c.account), Some(livesync::activity_push_accounts(&v))),
+                let (types, reconnect) = match ev {
+                    jmap::PushEvent::Open => (reconnect_types(&c), true),
+                    jmap::PushEvent::State(v) => (livesync::pushed_types(&v, &c.account), false),
                     _ => return true,
                 };
                 if !types.is_empty() {
-                    if activity.is_none() || types.contains("ShareNotification") { let _ = c.refresh_session(); }
-                    on_change(types, activity);
+                    if reconnect { let _ = c.refresh_session(); }
+                    on_change(types);
                 }
                 true
             });

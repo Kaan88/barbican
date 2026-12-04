@@ -86,7 +86,7 @@ impl Shell {
                 if load.filter["unified"] == true && crate::unified::cross_account() {
                     crate::unified::warm_up(Some(Arc::new(|| {
                         post::hop(|sh, cx| {
-                            sh.push_types.insert("SharedEmail".into());
+                            sh.push_types.insert("UnifiedRefresh".into());
                             sh.timers.arm(Timer::Push, cx.now());
                         });
                     })));

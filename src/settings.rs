@@ -506,20 +506,14 @@ pub fn default_bool(key: &str) -> bool {
 pub(crate) fn flag_pref(key: &str) -> bool { bool_pref(key, default_bool(key)) }
 
 /// Labels and help that say what the row does in mdmail (the extracted text promised more).
-const ROW_TEXT: [(&str, &str, &str); 20] = [
+const ROW_TEXT: &[(&str, &str, &str)] = &[
     (crate::calendar::VIEW_MODE_KEY, "Calendar opens in", "The view the calendar shows when you open it. Picking Month, Week, Day or Agenda in the calendar changes it too."),
     ("density", "Density", "Spacing in mail, contacts, files and the calendar agenda."),
     ("showToolbarLabels", "Show toolbar labels", "A word beside each button of the message toolbar, for every button that has room."),
     ("mvInboxType", "Inbox type", "Unread first shows your newest unread messages in a section above the rest of the Inbox."),
     ("plainTextMode", "Plain text only", "Replies and forwards go out as plain text too, with the original as \"> \" lines, and signatures are edited as plain text. New messages are always plain text."),
     ("replyUnderMessage", "Replies under the message", "A reply or forward opens in the reading pane below its message, which folds to one line above it. When off, it takes the whole reading pane, like a new message."),
-    ("contrast", "Contrast", "More contrast in messages: darker or lighter text, and underlined links. The app's own colours follow the Windows contrast themes. System follows your device."),
     ("underlineLinks", "Underline links", "Underlines links in messages, so they don't depend on colour."),
-    ("colorBlindPalette", "Colour-blind-safe colours", "Uses tag, folder and account colours that stay distinct with red-green or blue-yellow colour blindness."),
-    ("lineSpacing", "Line spacing", "Space between the lines of text in messages."),
-    ("letterSpacing", "Letter spacing", "Space between letters in messages."),
-    ("wordSpacing", "Word spacing", "Space between words in messages."),
-    ("paragraphSpacing", "Paragraph spacing", "Space after each paragraph in messages."),
     ("unreadCountStyle", "Unread counts", "How the folder list shows unread mail."),
     ("mailTextScale", "Message text size", "Overrides Text size (Appearance) for the text inside messages."),
     ("toastDuration", "Notification duration", "How long messages such as \"Message sent\" stay at the bottom of the window. One about a problem stays at least 12 seconds."),
@@ -627,10 +621,10 @@ type Group = (&'static str, &'static str, &'static [&'static str]);
 const APPEARANCE: [Group; 6] = [
     ("Theme", "", &["theme"]),
     ("Text & layout", "", &["fontSize", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
-    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead", "showSharedMailAccounts", "compactSharedMailboxes"]),
+    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
     ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
     ("Shape", "How round the corners are and how much popup menus lift off the page.", &["cornerRadius", "menuShadow"]),
-    ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "includeGroupInUnified", "tintListRowsByAccount"]),
+    ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 3] = [
     ("Message list", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "emailsPerPage", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
@@ -643,7 +637,7 @@ const READING: [Group; 3] = [
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
 ];
 const COMPOSING: [Group; 4] = [
-    ("Writing", "", &["plainTextMode", "recipientMentionsEnabled", "mentionAddsRecipientTo", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
+    ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
     ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch"]),
     ("Signatures", "Each address has its own signature, edited with the address on Account & addresses.", &["signaturePosition", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signatureSeparatorEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "requestReadReceiptDefault"]),
@@ -651,7 +645,7 @@ const COMPOSING: [Group; 4] = [
 const CALENDAR: [Group; 3] = [
     ("Views", "", &["calendarViewMode", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
     ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["workday:"]),
-    ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
+    ("Birthdays & tasks", "", &[ "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];
 
 fn layout(tab: &str) -> Option<&'static [Group]> {
@@ -782,6 +776,39 @@ fn text(kind: &str, key: &str, label: &str, desc: &str, value: &str) -> SettingR
     r
 }
 
+/// Settings that an earlier version could store before the archive.
+pub(crate) fn retired_key(key: &str) -> bool {
+    matches!(key,
+        "showSharedMailAccounts" | "compactSharedMailboxes" | "includeGroupInUnified"
+        | "hiddenSharedMailAccounts" | "sharedMailAccountOrder" | "hiddenCompanyCalendars"
+        | "calendarInvitationParsingEnabled" | "externalSenderLabel" | "externalRecipientConfirm"
+        | "phishingReportAddress" | "phishingReportFormat" | "recipientMentionsEnabled"
+        | "mentionAddsRecipientTo" | "vacationBlockCalendar" | "pushRelayUrl"
+        | "lineSpacing" | "letterSpacing" | "wordSpacing" | "paragraphSpacing"
+        | "contrast" | "colorBlindPalette" | "printTheme")
+}
+
+pub(crate) struct ImportSummary {
+    retired: usize,
+    omitted: usize,
+    pub applied: bool,
+}
+
+impl ImportSummary {
+    pub fn message(&self) -> String {
+        let mut summary = if self.applied { "Settings imported.".to_string() } else { String::new() };
+        if self.retired > 0 {
+            if !summary.is_empty() { summary.push(' '); }
+            summary.push_str(&format!("{} retired settings skipped.", self.retired));
+        }
+        if self.omitted > 0 {
+            if !summary.is_empty() { summary.push(' '); }
+            summary.push_str(&format!("{} other settings could not be used.", self.omitted));
+        }
+        summary
+    }
+}
+
 impl Settings {
     /// The prefs as last saved, served from memory (the file is read once per process).
     pub fn load() -> Settings {
@@ -849,10 +876,12 @@ impl Settings {
         let scope = crate::mail::folder_scope();
         let mut prefs = self.prefs.clone();
         let login = crate::mail::view_login();
-        if let Some(tags) = crate::tags::value_for(self.prefs.get(crate::tags::KEY), &login) {
-            prefs.insert(crate::tags::KEY.into(), tags.clone());
-        } else {
-            prefs.remove(crate::tags::KEY);
+        for key in LOGIN_LIST_KEYS {
+            if let Some(list) = login_list(self.prefs.get(key), &login) {
+                prefs.insert(key.into(), list.clone());
+            } else {
+                prefs.remove(key);
+            }
         }
         for key in crate::folders::APPEARANCE_KEYS {
             if let Some(map) = crate::folders::appearance_map(self.prefs.get(key), &scope) {
@@ -866,11 +895,16 @@ impl Settings {
 
     /// Accepts a mdmail export (`app: mdmail`), Bulwark's export with a `settings` object,
     /// or Bulwark's flat settings object (recognised by its `explicitSettings` list or by keys
-    /// that are mostly settings this app knows). Each value is checked against its row's kind;
+    /// that include a setting this app knows). Each value is checked against its row's kind;
     /// unknown keys, values of the wrong type and the keys kept with the AI key are left out,
     /// and the rest is merged into the settings (nothing else is cleared). The assistant's file
     /// in a mdmail export (`desktop`) is not imported. Answers how many entries were left out.
+    #[cfg(test)]
     pub fn import(&mut self, v: &Value) -> Result<usize, String> {
+        self.import_backup(v).map(|summary| summary.omitted + summary.retired)
+    }
+
+    pub(crate) fn import_backup(&mut self, v: &Value) -> Result<ImportSummary, String> {
         let not_export = || "This file is not a mdmail or Bulwark settings export.".to_string();
         let obj = if v["app"] == "mdmail" || v["app"] == "barbican" || v["settings"].is_object() {
             v["settings"].as_object().cloned().ok_or_else(not_export)?
@@ -878,8 +912,8 @@ impl Settings {
             let mut o = v.as_object().cloned().ok_or_else(not_export)?;
             drop_plugin_keys(&mut o);
             let kinds = self.known_kinds();
-            let known = o.keys().filter(|k| kinds.contains_key(k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) || k.as_str() == crate::tags::KEY).count();
-            if !o.contains_key("explicitSettings") && (known == 0 || known * 2 < o.len()) { return Err(not_export()); }
+            let known = o.keys().filter(|k| kinds.contains_key(k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) || LOGIN_LIST_KEYS.contains(&k.as_str())).count();
+            if !o.contains_key("explicitSettings") && known == 0 && !o.keys().any(|key| retired_key(key)) { return Err(not_export()); }
             o
         };
         let mut imported = obj;
@@ -888,6 +922,15 @@ impl Settings {
         // Bulwark's own export: a `false` it never recorded as chosen means "not decided" (on),
         // and a `default` tone it never recorded as chosen was the old default before Involved
         if v["app"] != "mdmail" && v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); migrate_inbox_type(&mut imported); }
+        let before = imported.len();
+        imported.retain(|key, _| !retired_key(key));
+        let retired = before - imported.len();
+        if retired > 0 {
+            if let Some(explicit) = imported.get_mut("explicitSettings").and_then(Value::as_array_mut) {
+                explicit.retain(|key| !key.as_str().is_some_and(retired_key));
+                if explicit.is_empty() { imported.remove("explicitSettings"); }
+            }
+        }
         let (mut kept, mut dropped) = self.checked(imported);
         let scope = crate::mail::folder_scope();
         for key in crate::folders::APPEARANCE_KEYS {
@@ -900,13 +943,20 @@ impl Settings {
             }
         }
         let login = crate::mail::view_login();
-        let tags = kept.remove(crate::tags::KEY).filter(|_| {
-            if login.is_empty() { dropped += 1; return false; }
-            true
-        });
-        if kept.is_empty() && tags.is_none() { return Err("No setting in this file could be used.".into()); }
-        if let Some(tags) = tags { crate::tags::store(&mut self.prefs, &login, tags); }
-        for key in [crate::shared_mail::HIDDEN, crate::shared_mail::ORDER, crate::shared_mail::ALL_FOLDERS,
+        let mut imported_list = false;
+        for key in LOGIN_LIST_KEYS {
+            if let Some(value) = kept.remove(key) {
+                if login.is_empty() { dropped += 1; } else {
+                    store_login_list(&mut self.prefs, key, &login, value);
+                    imported_list = true;
+                }
+            }
+        }
+        if kept.is_empty() && !imported_list {
+            return if retired > 0 { Ok(ImportSummary { retired, omitted: dropped, applied: false }) }
+                else { Err("No setting in this file could be used.".into()) };
+        }
+        for key in [crate::shared_mail::ALL_FOLDERS,
             crate::identities::KEY_PREFERRED, "sharedCalendarColors"] {
             if let Some(Value::Object(imported)) = kept.get_mut(key) {
                 if let Some(existing) = self.prefs.get(key).and_then(Value::as_object) {
@@ -919,7 +969,7 @@ impl Settings {
         self.prefs.extend(kept);
         self.save();
         crate::rte::spell::reload();
-        Ok(dropped)
+        Ok(ImportSummary { retired, omitted: dropped, applied: true })
     }
 
     /// Every settings key with its row's kind (toggle, select, text, textarea, password), from
@@ -966,6 +1016,10 @@ impl Settings {
         let mut kept = Map::new();
         let mut dropped = 0;
         for (k, v) in imported {
+            if k == crate::other_addresses::KEY {
+                if let Some(list) = crate::other_addresses::checked(&v) { kept.insert(k, list); } else { dropped += 1; }
+                continue;
+            }
             let ok = match kinds.get(&k).map(String::as_str) {
                 // the keys kept with the AI key: never from a file
                 _ if k.starts_with("ai.") || matches!(k.as_str(), "admin.key" | "spam.showClean" | "desktop.renderMode") => false,
@@ -978,7 +1032,7 @@ impl Settings {
                 _ if k == crate::identities::KEY_PREFERRED => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
                 _ if k == "birthdayCalendarColor" => v.is_string(),
                 _ if k == "nestedTags" || k == crate::shared_mail::ALL_VIEW => v.is_boolean(),
-                _ if matches!(k.as_str(), crate::shared_mail::HIDDEN | crate::shared_mail::ORDER | crate::shared_mail::ALL_FOLDERS) => crate::shared_mail::valid_pref(&v),
+                _ if k == crate::shared_mail::ALL_FOLDERS => crate::shared_mail::valid_pref(&v),
                 _ if k == "subAddressDelimiter" => v.as_str().is_some_and(crate::identities::valid_delimiter),
                 None => k == "explicitSettings" && v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some("toggle") => v.is_boolean(),
@@ -1511,6 +1565,19 @@ pub(crate) fn hover_actions_from(value: Option<&Value>) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_backup_with_only_retired_keys_reports_skips_without_applying_settings() {
+        let mut s = Settings::with_prefs(json!({"theme":"dark"}).as_object().unwrap().clone());
+        let retired = json!({"wordSpacing":"wide","calendarInvitationParsingEnabled":false, "explicitSettings":["wordSpacing"]});
+        for backup in [retired.clone(), json!({"app":"mdmail","settings":retired})] {
+            let result = s.import_backup(&backup).unwrap();
+            assert_eq!(result.message(), "2 retired settings skipped.");
+            assert!(!result.applied);
+            assert_eq!(s.prefs, *json!({"theme":"dark"}).as_object().unwrap());
+        }
+        assert!(s.import_backup(&json!({"unrelated":"data"})).is_err());
+    }
+
+    #[test]
     fn the_trusted_list_changes_through_the_helper_only_when_it_differs() {
         let mut p = serde_json::Map::new();
         assert!(!apply_trusted(&mut p, |_| {}));
@@ -1623,7 +1690,7 @@ mod tests {
             "preferredIdentityIds":{"a@host":"changed"}
         }})).unwrap();
         assert_eq!(settings.prefs["allMailFolderIds"], json!({"login-a":["new"],"login-b":["keep"],"login-c":["added"]}));
-        assert_eq!(settings.prefs["hiddenSharedMailAccounts"], json!({"login-a":[],"login-b":["shared"]}));
+        assert_eq!(settings.prefs["hiddenSharedMailAccounts"], json!({"login-b":["shared"]}));
         assert_eq!(settings.prefs["preferredIdentityIds"], json!({"a@host":"changed","b@host":"second"}));
     }
 
@@ -1677,6 +1744,9 @@ mod tests {
         assert_eq!(out["settings"]["density"], "compact");
         assert!(out["desktop"].as_object().is_some_and(|d| d.is_empty()));
 
+        // A flat export can have more retired keys than current ones.
+        assert_eq!(s.import(&json!({"theme": "light", "retiredOption": true, "otherRetiredOption": 1})), Ok(2));
+        assert_eq!(s.str("theme", "dark"), "light");
         // Rejects non-objects and objects that are not settings exports.
         assert!(s.import(&json!([1, 2])).is_err());
         assert!(s.import(&json!("nope")).is_err());
@@ -1868,6 +1938,27 @@ fn apply_trusted(prefs: &mut Map<String, Value>, f: impl FnOnce(&mut Vec<String>
 /// Write one Bulwark-keyed pref (a value with no settings row, such as sharedCalendarColors).
 pub fn set_pref(key: &str, value: Value) {
     update_pref(key, |_| value);
+}
+
+/// One login's list in a preference keyed by LoginId. The wire and backup use just the list.
+pub(crate) const LOGIN_LIST_KEYS: [&str; 2] = [crate::tags::KEY, crate::other_addresses::KEY];
+
+pub(crate) fn login_list<'a>(value: Option<&'a Value>, login: &str) -> Option<&'a Value> {
+    value?.get(login).filter(|entry| entry.is_array())
+}
+
+pub(crate) fn store_login_list(prefs: &mut Map<String, Value>, key: &str, login: &str, list: Value) -> bool {
+    if login.is_empty() { return false; }
+    let mut all = prefs.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+    if list.is_null() {
+        if all.remove(login).is_none() { return false; }
+    } else if all.get(login) == Some(&list) {
+        return false;
+    } else {
+        all.insert(login.to_owned(), list);
+    }
+    if all.is_empty() { prefs.remove(key); } else { prefs.insert(key.into(), Value::Object(all)); }
+    true
 }
 
 /// Change one pref from its current value (`f` gets it, or None): on the live settings under their

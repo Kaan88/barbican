@@ -144,7 +144,7 @@ impl FilePreview {
             p.text(Face::Ui, 13.0, area.x + 16.0, area.y + 64.0, &self.name, pal.text, area.w - 32.0);
             p.text(Face::Ui, 12.0, area.x + 16.0, area.y + 88.0, &self.sub, pal.muted, area.w - 32.0);
             if let Some(n) = files::node(&self.key) {
-                let path = model::details(&self.key, &n, None);
+                let path = model::details(&self.key, &n);
                 p.text(Face::Ui, 12.0, area.x + 16.0, area.y + 112.0, &path.path, pal.muted, area.w - 32.0);
             }
         }

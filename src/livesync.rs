@@ -330,7 +330,7 @@ pub fn owner(view: View) -> String { with(|l| l.owner(view)) }
 const PUSH_TYPES: [&str; 5] = ["Email", "Mailbox", "Thread", "EmailDelivery", "EmailSubmission"];
 
 /// The push types of a login: mail and identities, calendar and contacts objects where it has
-/// them. `more` adds files and the server's notifications; a stream that does not open with
+/// them. `more` adds files; a stream that does not open with
 /// them is opened again without them (see [`retry_without_more`]).
 pub fn push_types(c: &Client, more: bool) -> Vec<&'static str> {
     let mut v = PUSH_TYPES.to_vec();
@@ -339,8 +339,6 @@ pub fn push_types(c: &Client, more: bool) -> Vec<&'static str> {
     if c.has("urn:ietf:params:jmap:contacts") { v.extend(["ContactCard", "AddressBook"]); }
     if more {
         if c.has("urn:ietf:params:jmap:filenode") { v.push("FileNode"); }
-        if c.has("urn:ietf:params:jmap:principals") { v.push("ShareNotification"); }
-        if c.has(crate::calendar::CAL) { v.push("CalendarEventNotification"); }
     }
     v
 }
@@ -355,7 +353,7 @@ pub fn retry_without_more(more: bool, opened: bool, err: Option<&str>) -> bool {
 
 /// Types that live in the calendars, contacts and files accounts too (shared ones included), not
 /// only in the mail account a StateChange is otherwise read for.
-pub const SHARED_TYPES: [&str; 7] = ["Calendar", "CalendarEvent", "AddressBook", "ContactCard", "FileNode", "ShareNotification", "CalendarEventNotification"];
+pub const SHARED_TYPES: [&str; 5] = ["Calendar", "CalendarEvent", "AddressBook", "ContactCard", "FileNode"];
 
 /// The types a StateChange reports: every type of the mail `account`, and those of
 /// [`SHARED_TYPES`] in any account (a shared calendar's account, a calendars account of its own).
@@ -366,31 +364,10 @@ pub fn pushed_types(change: &Value, account: &str) -> HashSet<String> {
             if acc == account { continue; }
             if let Some(t) = types.as_object() {
                 out.extend(t.keys().filter(|k| SHARED_TYPES.contains(&k.as_str())).cloned());
-                if t.contains_key("Mailbox") { out.insert("SharedMailbox".into()); }
-                if t.contains_key("Email") || t.contains_key("Thread") { out.insert("SharedEmail".into()); }
             }
         }
     }
     out
-}
-
-#[derive(Default)]
-pub struct ActivityPush {
-    pub mail: HashSet<String>,
-    pub calendar: HashSet<String>,
-}
-
-pub fn activity_push_accounts(change: &Value) -> ActivityPush {
-    let mut pushed = ActivityPush::default();
-    for (account, types) in change["changed"].as_object().into_iter().flatten() {
-        if ["Email", "Thread", "Mailbox"].iter().any(|ty| types.get(ty).is_some()) {
-            pushed.mail.insert(account.clone());
-        }
-        if ["Calendar", "CalendarEvent"].iter().any(|ty| types.get(ty).is_some()) {
-            pushed.calendar.insert(account.clone());
-        }
-    }
-    pushed
 }
 
 /// Sign-out: every view forgets its states, deltas stop, the session and its identities and
@@ -401,7 +378,6 @@ pub fn forget_all() {
     // another login's birthdays must not stay on the calendar
     crate::cal_extra::forget_people();
     *IDENTITIES.lock().unwrap_or_else(|e| e.into_inner()) = (String::new(), Vec::new());
-    crate::notices::forget_session();
 }
 
 /// The current state of `ty` in `account` (`X/get` with no ids), read before a full load.
@@ -879,7 +855,7 @@ mod tests {
             "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:filenode", "urn:ietf:params:jmap:principals"];
         let c = Client::fake("https://mail.example.test", "A", &all, |_| Ok(vec![]));
         assert_eq!(push_types(&c, true), ["Email", "Mailbox", "Thread", "EmailDelivery", "EmailSubmission", "Identity", "CalendarEvent", "Calendar",
-            "ContactCard", "AddressBook", "FileNode", "ShareNotification", "CalendarEventNotification"]);
+            "ContactCard", "AddressBook", "FileNode"]);
         assert_eq!(push_types(&c, false), ["Email", "Mailbox", "Thread", "EmailDelivery", "EmailSubmission", "Identity", "CalendarEvent", "Calendar",
             "ContactCard", "AddressBook"]);
         let mail = Client::fake("https://mail.example.test", "A", &["urn:ietf:params:jmap:mail"], |_| Ok(vec![]));
@@ -1001,7 +977,7 @@ mod tests {
             "C": {"ShareNotification": "n1", "Mailbox": "m"}}});
         let mut got: Vec<String> = pushed_types(&ch, "A").into_iter().collect();
         got.sort();
-        assert_eq!(got, ["CalendarEvent", "Email", "FileNode", "Identity", "ShareNotification", "SharedEmail", "SharedMailbox"]);
+        assert_eq!(got, ["CalendarEvent", "Email", "FileNode", "Identity"]);
         assert!(pushed_types(&json!({"changed": {}}), "A").is_empty());
     }
 

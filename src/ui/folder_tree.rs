@@ -15,11 +15,11 @@ use std::collections::{HashMap, HashSet};
 
 /// A section heading in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Section { Folders, Tags, Shared }
+pub enum Section { Folders, Tags }
 
 impl Section {
     pub fn label(self) -> &'static str {
-        match self { Section::Folders => "Folders", Section::Tags => "Tags", Section::Shared => "Shared" }
+        match self { Section::Folders => "Folders", Section::Tags => "Tags" }
     }
 }
 
@@ -58,7 +58,6 @@ impl FolderTree {
         let mut order: Vec<Key> = Vec::new();
         let mut roots: Vec<Key> = Vec::new();
         let mut user: Vec<Key> = Vec::new();
-        let mut shared = Vec::new();
         for f in rows {
             let d = f.depth.max(0) as usize;
             stack.truncate(d);
@@ -66,7 +65,6 @@ impl FolderTree {
             match stack.last() {
                 // a row deeper than one below the last is a gap in the list: under the last row
                 Some(p) => kids.entry(Some(Key::Folder(p.clone()))).or_default().push(key.clone()),
-                None if crate::shared_mail::is_shared(&f.id) => shared.push(key.clone()),
                 None if system(f) => roots.push(key.clone()),
                 None => user.push(key.clone()),
             }
@@ -81,11 +79,6 @@ impl FolderTree {
             roots.push(Key::Section(Section::Tags));
             kids.insert(Some(Key::Section(Section::Tags)), tags.iter().map(|t| Key::Tag(t.id.clone())).collect());
         }
-        if !shared.is_empty() {
-            let key = Key::Section(Section::Shared);
-            roots.push(key.clone());
-            kids.insert(Some(key), shared);
-        }
         self.folders = rows.iter().map(|f| (f.id.clone(), f.clone())).collect();
         self.tags = tags.iter().map(|t| (t.id.clone(), t.clone())).collect();
 
@@ -98,13 +91,6 @@ impl FolderTree {
             if list.is_empty() && !self.outline.has_children(&p) { continue; }
             self.outline.set_children(Some(&p), list.into_iter().map(Node::leaf));
         }
-        // A shared section or account removed by visibility preferences is new to the outline
-        // when restored. Expand it again so its mailboxes are immediately reachable.
-        self.seen.retain(|key| {
-            let shared = matches!(key, Key::Section(Section::Shared))
-                || matches!(key, Key::Folder(id) if crate::shared_mail::is_shared(id));
-            !shared || self.outline.contains(key)
-        });
         // what is new opens (a section, a folder with subfolders); what was there keeps its state
         let all: Vec<Key> = roots.into_iter().chain(order).chain(self.tags.keys().map(|t| Key::Tag(t.clone()))).collect();
         for k in all {
@@ -305,20 +291,6 @@ mod tests {
         let v = ids(&t);
         assert_eq!(&v[v.len() - 2..], &[("Tags".to_string(), 0), ("work".to_string(), 1)]);
         assert_eq!(t.strip().last(), Some(&Key::Tag("work".into())));
-    }
-
-    #[test]
-    fn showing_a_hidden_shared_account_restores_its_visible_folders() {
-        let login = "member@example.test";
-        let header = crate::unified::row_id(login, Some("shared"), "*");
-        let inbox = crate::unified::row_id(login, Some("shared"), "inbox");
-        let rows = vec![f(&header, 0, 0), f(&inbox, 1, 1)];
-        let mut tree = FolderTree::new();
-        tree.sync(&rows, &[], system);
-        assert!(ids(&tree).iter().any(|(id, _)| id == &inbox));
-        tree.sync(&[], &[], system);
-        tree.sync(&rows, &[], system);
-        assert!(tree.outline.visible().iter().any(|r| r.id == Key::Folder(inbox.clone())));
     }
 
     #[test]

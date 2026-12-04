@@ -13,7 +13,7 @@ const CAP: &str = "urn:ietf:params:jmap:contacts";
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Field {
     pub section: String,
-    /// The entry's key in the card's map (None: new). For `related` the map key is the name.
+    /// The entry's key in the card's map (None: new).
     pub key: Option<String>,
     pub kind: i32,
     pub kind2: i32,
@@ -58,7 +58,6 @@ pub fn kinds_for(f: &Field) -> (Vec<String>, Vec<String>) {
         "email" | "address" | "url" | "im" => (with_label(CONTEXTS.iter().map(|s| s.to_string()).collect()), vec![]),
         "phone" => (with_label(PHONE_FEATURES.iter().map(|s| s.1.to_string()).collect()), PHONE_CTX.iter().map(|s| s.to_string()).collect()),
         "date" => (DATE_KINDS.iter().map(|s| s.1.to_string()).collect(), vec![]),
-        "related" => (RELATIONS.iter().map(|s| s.1.to_string()).collect(), vec![]),
         _ => (vec![], vec![]),
     }
 }
@@ -153,10 +152,6 @@ pub fn fields_of(c: &Value) -> Vec<Field> {
         let kind = DATE_KINDS.iter().position(|(x, _)| a["kind"] == *x).unwrap_or(3) as i32;
         v.push(Field { section: "date".into(), key: Some(k), kind, a: date_text(&a["date"]), ..Default::default() });
     }
-    for (name, r) in entries(c, "relatedTo") {
-        let kind = related_kind(&r).unwrap_or(0) as i32;
-        v.push(Field { section: "related".into(), key: Some(name.clone()), kind, a: name, ..Default::default() });
-    }
     v
 }
 
@@ -174,22 +169,6 @@ pub fn new_uid() -> String {
     format!("urn:uuid:{}-{}-4{}-{}{}-{}", &h[0..8], &h[8..12], &h[13..16], ["8", "9", "a", "b"][(h.as_bytes()[16] % 4) as usize], &h[17..20], &h[20..32])
 }
 
-pub fn referenced_uid(key: &str) -> Option<String> {
-    let key = key.trim().to_ascii_lowercase();
-    let id = key.strip_prefix("urn:uuid:")?;
-    let mut parts = id.split('-');
-    for len in [8, 4, 4, 4, 12] {
-        let part = parts.next()?;
-        if part.len() != len || !part.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-    }
-    parts.next().is_none().then_some(key)
-}
-
-fn related_kind(r: &Value) -> Option<usize> {
-    r["relation"].as_object()?.iter().filter(|(_, v)| **v == true)
-        .find_map(|(k, _)| RELATIONS.iter().position(|(x, _)| x == k))
-}
-
 fn free_key(m: &Map<String, Value>, prefix: &str) -> String {
     (0..).map(|i| format!("{prefix}{i}")).find(|k| !m.contains_key(k)).unwrap()
 }
@@ -202,7 +181,6 @@ fn put(o: &mut Map<String, Value>, k: &str, v: Value) { if v.is_null() { o.remov
 pub struct Form {
     pub prefix: String, pub given: String, pub middle: String, pub surname: String, pub suffix: String, pub nickname: String,
     pub org: String, pub dept: String, pub job_title: String, pub role: String, pub notes: String,
-    pub referenced_uid: Option<String>,
 }
 
 const NAME_KINDS: [&[&str]; 5] = [&["title", "prefix"], &["given"], &["given2", "middle", "additional"], &["surname"], &["generation", "suffix"]];
@@ -447,30 +425,6 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
         if !unchanged { e.insert("date".into(), parse_date_text(a)?); }
         Ok(Some(e))
     })?);
-    // related: keyed by the person's name or URI
-    let old_rel = o["relatedTo"].as_object().cloned().unwrap_or_default();
-    let mut rel = Map::new();
-    for fl in fields.iter().filter(|x| x.section == "related") {
-        let original_key = fl.key.as_deref();
-        let a = if original_key == Some(fl.a.as_str()) { fl.a.as_str() } else { fl.a.trim() };
-        if a.is_empty() { continue; }
-        let original = original_key.and_then(|key| old_rel.get(key));
-        let old_kind = original.and_then(related_kind);
-        let entry = if let Some(entry) = original.filter(|_| fl.kind as usize == old_kind.unwrap_or(0)) {
-            entry.clone()
-        } else {
-            let mut entry = original.and_then(Value::as_object).cloned().unwrap_or_default();
-            let mut types = entry.get("relation").and_then(Value::as_object).cloned().unwrap_or_default();
-            if let Some(i) = old_kind { types.remove(RELATIONS[i].0); }
-            let kind = RELATIONS.get(fl.kind as usize).map_or("contact", |r| r.0);
-            types.insert(kind.into(), json!(true));
-            entry.entry("@type").or_insert(json!("Relation"));
-            entry.insert("relation".into(), Value::Object(types));
-            Value::Object(entry)
-        };
-        if rel.insert(a.into(), entry).is_some() { return Err("That related person appears twice.".into()); }
-    }
-    out.insert("relatedTo".into(), if rel.is_empty() { Value::Null } else { Value::Object(rel) });
     Ok(out)
 }
 
@@ -643,7 +597,7 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
     for (name, r) in entries(c, "relatedTo") {
         let rel = r["relation"].as_object().and_then(|o| o.iter().find(|(_, v)| **v == true).map(|(k, _)| k.clone())).unwrap_or_default();
         let l = RELATIONS.iter().find(|(k, _)| *k == rel).map(|x| x.1.to_string()).unwrap_or_else(|| if rel.is_empty() { "Related".into() } else { rel.clone() });
-        v.push(line("RELATED PEOPLE", &l, &name, "related", ""));
+        v.push(line("RELATED PEOPLE", &l, name.strip_prefix("urn:uuid:").map(|_| "(contact)").unwrap_or(&name), "", ""));
     }
     let nicks: Vec<String> = entries(c, "nicknames").iter().filter_map(|(_, n)| n["name"].as_str().map(String::from)).collect();
     if !nicks.is_empty() { v.push(line("ABOUT", "Nickname", &nicks.join(", "), "", "")); }
@@ -746,7 +700,6 @@ pub fn chips(c: &Value) -> Vec<String> {
     chips
 }
 
-pub mod activity;
 
 /// A card's photo, decoded and at most 256 px (from its data: URI, or its blob on the server).
 pub fn load_photo(client: Option<&Client>, card: &Value) -> Option<Raster> {
@@ -777,7 +730,6 @@ pub fn editor_of(card: Option<&Value>) -> (Form, Vec<Field>) {
         job_title: entries(c, "titles").iter().find(|(_, t)| t["kind"].as_str().unwrap_or("title") == "title").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default(),
         role: entries(c, "titles").iter().find(|(_, t)| t["kind"] == "role").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default(),
         notes: entries(c, "notes").first().and_then(|(_, n)| n["note"].as_str().map(String::from)).unwrap_or_default(),
-        referenced_uid: None,
     };
     let mut fields = fields_of(c);
     if card.is_none() { fields.push(Field { section: "email".into(), ..Default::default() }); fields.push(Field { section: "phone".into(), kind: 1, ..Default::default() }); }
@@ -828,7 +780,7 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
                 cc.retain(|_, v| !v.is_null());
                 cc.insert("@type".into(), json!("Card"));
                 cc.insert("version".into(), json!("1.0"));
-                cc.insert("uid".into(), json!(f.referenced_uid.as_deref().and_then(referenced_uid).unwrap_or_else(new_uid)));
+                cc.insert("uid".into(), json!(new_uid()));
                 let Some(b) = &book else { return Err("No address book".into()) };
                 cc.insert("addressBookIds".into(), json!({ b: true }));
                 c.call(json!([["ContactCard/set", {"accountId": acc, "create": {"c": cc}}, "s"]]))?
@@ -924,35 +876,78 @@ pub fn dupe_ids() -> std::collections::HashSet<String> {
     dupe_groups().into_iter().flatten().filter_map(|c| c["id"].as_str().map(String::from)).collect()
 }
 
-/// What merging a duplicate group sends: the kept card's patch and the groups' new member maps
-/// (`groups`: the loaded group cards), and the cards to destroy. `None`: nothing to merge.
-pub fn merge_plan(cards: &[Value], groups: &[Value]) -> Option<(Map<String, Value>, Vec<Value>)> {
-    let plan = crate::contact_merge::plan(cards).filter(|_| cards.len() > 1)?;
-    let groups: Vec<_> = groups.iter().filter(|g| crate::contacts::source(g) == crate::contacts::source(&plan.keep)).cloned().collect();
-    let moves = crate::contact_merge::group_moves(&groups, &plan.keep, &plan.others);
-    let keep_id = plan.keep["id"].as_str().unwrap_or("").to_string();
+pub const DIFFERENT_GROUPS: &str = "These contacts are in different groups; merge them in webmail.";
+const SAME_GROUP: &str = "These contacts are in the same group; merge them in webmail.";
+
+/// Group cards stay untouched. Every reference must already point to the surviving card.
+pub fn merge_plan(cards: &[Value], groups: &[Value]) -> Result<Option<(Map<String, Value>, Vec<Value>)>, String> {
+    if cards.len() < 2 { return Ok(None); }
+    let referenced: Vec<_> = cards.iter().filter_map(|card| {
+        let memberships: Vec<_> = groups.iter().filter(|group| crate::contacts::is_member(group, card)).collect();
+        (!memberships.is_empty()).then_some((card, memberships))
+    }).collect();
+    if let [(_, first_groups), _, ..] = referenced.as_slice() {
+        let first_id = &first_groups[0]["id"];
+        let same_group = referenced.iter().flat_map(|(_, groups)| groups.iter()).all(|group| group["id"] == *first_id);
+        return Err(if same_group { SAME_GROUP } else { DIFFERENT_GROUPS }.into());
+    }
+    let survivor = referenced.first().and_then(|(card, _)| card["id"].as_str());
+    let Some(plan) = crate::contact_merge::plan_keeping(cards, survivor) else { return Ok(None) };
     let mut update = Map::new();
-    if !plan.patch.is_empty() { update.insert(keep_id, Value::Object(plan.patch.clone())); }
-    for (gid, members) in moves { update.insert(gid, json!({"members": members})); }
-    Some((update, plan.others.iter().map(|o| o["id"].clone()).collect()))
+    if !plan.patch.is_empty() { update.insert(plan.keep["id"].as_str().unwrap_or("").into(), Value::Object(plan.patch)); }
+    Ok(Some((update, plan.others.iter().map(|o| o["id"].clone()).collect())))
 }
 
-/// Merge a duplicate group into the card the merge plan keeps: the kept card patched and the
-/// groups (`groups`: the loaded group cards, `contacts::groups` on the UI thread) moved over first
-/// (a failed update leaves every card in place), then the others destroyed.
-pub fn merge(c: &Client, cards: &[Value], groups: &[Value]) -> Result<(), String> {
-    let Some((update, destroy)) = merge_plan(cards, groups) else { return Ok(()) };
+/// Reread group references and the selected cards with a state guard before changing anything.
+/// A changed account state requires a fresh merge plan, including its group references.
+pub fn merge(c: &Client, cards: &[Value]) -> Result<(), String> {
+    if cards.len() < 2 { return Ok(()); }
     let (acc, _) = crate::contacts::server_ref(c, cards[0]["id"].as_str().ok_or("Missing contact ID.")?);
-    if cards.iter().any(|card| crate::contacts::server_ref(c, card["id"].as_str().unwrap_or("")).0 != acc) {
-        return Err("Contacts from different accounts cannot be merged.".into());
+    let ids: Vec<_> = cards.iter().map(|card| {
+        let id = card["id"].as_str().ok_or("Missing contact ID.")?;
+        let (account, id) = crate::contacts::server_ref(c, id);
+        if account != acc { return Err("Contacts from different accounts cannot be merged."); }
+        Ok(json!(id))
+    }).collect::<Result<_, _>>()?;
+
+    // A null ID list reads the whole collection. A server that cannot return it
+    // must cause the merge to stop before we can destroy any card.
+    let inventory = c.call(json!([["ContactCard/get", {"accountId":acc, "ids":null,
+        "properties":["id","kind","members"]}, "g"]]))?;
+    let snapshot = inventory.first().filter(|r| r[0] == "ContactCard/get" && r[1]["accountId"] == acc)
+        .ok_or("Could not verify contact group references.")?;
+    let state = snapshot[1]["state"].as_str().ok_or("Could not verify contact group references.")?;
+    let entries = snapshot[1]["list"].as_array().ok_or("Could not verify contact group references.")?;
+    let groups: Vec<_> = entries.iter().filter(|card| crate::contacts::is_group(card)).cloned().collect();
+    let fresh = c.get_all("ContactCard/get", &acc, &ids, None)?;
+    let fresh: Vec<_> = ids.iter().map(|id| {
+        fresh.iter().find(|card| card["id"] == *id && !crate::contacts::is_group(card)).cloned().ok_or(CONTACT_CHANGED)
+    }).collect::<Result<_, _>>()?;
+    let Some((update, destroy)) = merge_plan(&fresh, &groups)? else { return Ok(()) };
+
+    // If patching the survivor fails, leave all of the duplicates in place. If
+    // anyone changes the collection between the writes, the destroy is refused.
+    let set = |mut args: Value, failure: &str| -> Result<Value, String> {
+        args["accountId"] = json!(acc);
+        let reply = c.call(json!([["ContactCard/set", args, "m"]]))?;
+        let result = reply.first().filter(|r| r[0] == "ContactCard/set").ok_or_else(|| {
+            reply.first().filter(|r| r[0] == "error").map_or_else(|| "Could not verify the contact merge.".into(), |r| crate::jmap::method_error(&r[1]))
+        })?;
+        if let Some(e) = result[1][failure].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
+        Ok(result[1].clone())
+    };
+    let new_state;
+    let state = if update.is_empty() { state } else {
+        new_state = set(json!({"ifInState":state,"update":update}), "notUpdated")?;
+        if !update.keys().all(|id| new_state["updated"].get(id).is_some()) {
+            return Err("Could not verify the saved contact.".into());
+        }
+        new_state["newState"].as_str().ok_or("Could not verify the saved contact.")?
+    };
+    let result = set(json!({"ifInState":state,"destroy":destroy}), "notDestroyed")?;
+    if !destroy.iter().all(|id| result["destroyed"].as_array().is_some_and(|ids| ids.contains(id))) {
+        return Err("Could not verify removal of the duplicate contacts.".into());
     }
-    let update: Map<String, Value> = update.into_iter().map(|(id, patch)| (crate::contacts::server_ref(c, &id).1, patch)).collect();
-    let destroy: Vec<String> = destroy.iter().filter_map(Value::as_str).map(|id| crate::contacts::server_ref(c, id).1).collect();
-    let r = c.call(json!([["ContactCard/set", {"accountId": acc, "update": update}, "u"]]))?;
-    if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-    if let Some(e) = r[0][1]["notUpdated"].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
-    let d = c.call(json!([["ContactCard/set", {"accountId": acc, "destroy": destroy}, "d"]]))?;
-    if let Some(e) = d[0][1]["notDestroyed"].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
     Ok(())
 }
 
@@ -1010,7 +1005,7 @@ pub fn read_import(files: &[std::path::PathBuf]) -> Result<ImportPlan, String> {
         };
         let text = String::from_utf8_lossy(&bytes);
         let (got, rep) = crate::vcard::parse_report(&text);
-        cards.extend(got);
+        cards.extend(got.into_iter().filter(|card| !crate::contacts::is_group(card)));
         let note = rep.note();
         if !note.is_empty() { notes.push(note); }
         names.push(f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
@@ -1033,7 +1028,7 @@ pub fn read_import(files: &[std::path::PathBuf]) -> Result<ImportPlan, String> {
 /// The cards to create: duplicates left out when asked, every card in `book`, a uid for
 /// each, and ids gone.
 pub fn import_batch(cards: &[Value], dupes: &[usize], skip: bool, book: &str) -> Vec<Value> {
-    cards.iter().enumerate().filter(|(i, _)| !(skip && dupes.contains(i))).map(|(_, c)| {
+    cards.iter().enumerate().filter(|(i, card)| !crate::contacts::is_group(card) && !(skip && dupes.contains(i))).map(|(_, c)| {
         let mut c = c.clone();
         let o = c.as_object_mut().unwrap();
         o.remove("id");
@@ -1099,13 +1094,8 @@ pub fn write_vcards(c: Option<&Client>, mut cards: Vec<Value>, path: &std::path:
     Ok(cards.len())
 }
 
-/// The contacts an export of the list takes (all, or the open address book, group or
-/// category); with nothing picked the groups go too.
-pub fn export_cards() -> Vec<Value> {
-    let mut cards = crate::contacts::shown_cards();
-    if crate::contacts::current_filter().is_empty() { cards.extend(crate::contacts::groups()); }
-    cards
-}
+/// The individual contacts in the current view.
+pub fn export_cards() -> Vec<Value> { crate::contacts::shown_cards() }
 
 // ---------------- directory (RFC 9670 principals) ----------------
 
@@ -1151,7 +1141,7 @@ pub fn directory_loaded() -> bool { S.with(|s| s.borrow().dir_loaded) }
 /// name, with the note to show over it (empty when none). Keep it with [`set_directory`].
 pub fn load_directory(c: &Client) -> Result<(Vec<Value>, String), String> {
     let (mut list, restricted) = fetch_directory(c).map_err(|e| format!("The directory could not be loaded: {e}"))?;
-    list.retain(|p| p["type"] != "resource" || p["email"].is_string());
+    list.retain(|p| p["type"] != "group" && (p["type"] != "resource" || p["email"].is_string()));
     list.sort_by_key(|p| p["name"].as_str().unwrap_or("").to_lowercase());
     let note = if list.is_empty() { "The directory is empty, or your server does not list it." }
         else if restricted { "Your server only shows the accounts you already know (directory queries are off)." } else { "" };
@@ -1224,7 +1214,6 @@ mod tests {
         assert_eq!(fields.iter().find(|f| f.section == "phone").unwrap().kind, 1);
         assert_eq!(fields.iter().find(|f| f.section == "phone").unwrap().kind2, 1);
         assert_eq!(fields.iter().find(|f| f.section == "date").unwrap().a, "1815-12-10");
-        assert_eq!(fields.iter().find(|f| f.section == "related").unwrap().kind, 7);
         let form = Form { given: "Ada".into(), surname: "Lovelace".into(), org: "Analytical Engines".into(), dept: "R&D".into(), job_title: "Countess".into(), notes: "First programmer".into(), nickname: "Enchantress".into(), ..Default::default() };
         let out = build_card(Some(&c), &form, &fields).unwrap();
         assert_eq!(out["emails"]["e0"]["pref"], 1);
@@ -1234,7 +1223,6 @@ mod tests {
         assert_eq!(out["phones"]["p0"]["features"]["mobile"], true);
         assert_eq!(out["addresses"]["a0"]["countryCode"], "GB");
         assert_eq!(out["anniversaries"]["a0"]["date"]["year"], 1815);
-        assert_eq!(out["relatedTo"]["Charles Babbage"]["relation"]["colleague"], true);
         // surname2 survives the name rebuild
         assert!(out["name"]["components"].as_array().unwrap().iter().any(|x| x["kind"] == "surname2"));
         assert_eq!(out["name"]["full"], "Ada Lovelace");
@@ -1242,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    fn editing_one_relation_patches_only_that_entry_and_preserves_other_types_and_name() {
+    fn editing_a_note_leaves_related_people_and_name_untouched() {
         let original = json!({
             "name":{"@type":"Name","full":"Ada Example","sortAs":{"surname":"Example"}},
             "relatedTo":{
@@ -1250,21 +1238,13 @@ mod tests {
                 "https://example.test/edit":{"@type":"Relation","relation":{"parent":true,"kin":true}}
             }
         });
-        let (form, mut fields) = editor_of(Some(&original));
-        let changed = fields.iter_mut().find(|f| f.a.starts_with("https:")).unwrap();
-        changed.kind = RELATIONS.iter().position(|r| r.0 == "sibling").unwrap() as i32;
-        let out = build_card(Some(&original), &form, &fields).unwrap();
-        assert_eq!(out["name"], original["name"]);
-        assert_eq!(out["relatedTo"]["Keep Me"], original["relatedTo"]["Keep Me"]);
-        let mut patch = out;
+        let (mut form, fields) = editor_of(Some(&original));
+        form.notes = "Updated note".into();
+        let mut patch = build_card(Some(&original), &form, &fields).unwrap();
         patch_contact(&original, &mut patch);
         assert!(patch.get("name").is_none());
-        assert!(patch.get("relatedTo").is_none());
-        assert!(patch.get("relatedTo/Keep Me").is_none());
-        assert_eq!(patch, json!({
-            "relatedTo/https:~1~1example.test~1edit/relation/parent": null,
-            "relatedTo/https:~1~1example.test~1edit/relation/sibling": true
-        }).as_object().unwrap().clone());
+        assert!(patch.keys().all(|key| !key.starts_with("relatedTo")));
+        assert!(patch.get("notes").is_some());
     }
 
     #[test]
@@ -1481,15 +1461,72 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_relation_leaves_unedited_phone_and_organization_out_of_the_request() {
+    fn merge_preserves_the_referenced_card_and_never_writes_group_cards() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let cards = vec![
+            json!({"id":"new","updated":"2026-12-04T09:00:00Z","name":{"full":"Ada"},"notes":{"n":{"note":"Keep this note"}}}),
+            json!({"id":"linked","uid":"urn:uuid:linked-uid","updated":"2026-12-01T09:00:00Z","name":{"full":"Ada"}}),
+        ];
+        for conflict in [false, true] {
+            let seen = Arc::new(AtomicUsize::new(0));
+            let writes = seen.clone();
+            let rows = cards.clone();
+            let c = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
+                let args = &calls[0][1];
+                let tag = &calls[0][2];
+                let result = match calls[0][0].as_str().unwrap() {
+                    "ContactCard/get" if args["ids"].is_null() => {
+                        let mut references = vec![json!({"id":"g1","kind":"group","members":{"linked-uid":true}})];
+                        if conflict { references.push(json!({"id":"g2","members":{"new":true}})); }
+                        json!(["ContactCard/get", {"accountId":"A","state":"read-groups","list":references},tag])
+                    }
+                    "ContactCard/get" => json!(["ContactCard/get", {"accountId":"A","list":rows},tag]),
+                    "ContactCard/set" => {
+                        assert!(!conflict, "conflicting references must stop before any write");
+                        match writes.fetch_add(1, Ordering::SeqCst) {
+                            0 => {
+                                assert_eq!(args["ifInState"], "read-groups");
+                                assert!(args.get("destroy").is_none());
+                                assert_eq!(args["update"].as_object().unwrap().keys().collect::<Vec<_>>(), ["linked"]);
+                                assert_eq!(args["update"]["linked"]["notes"]["n"]["note"], "Keep this note");
+                                json!(["ContactCard/set", {"newState":"saved","updated":{"linked":null}},tag])
+                            }
+                            1 => {
+                                assert_eq!(args["ifInState"], "saved");
+                                assert_eq!(args["destroy"], json!(["new"]));
+                                assert!(args.get("update").is_none());
+                                json!(["ContactCard/set", {"destroyed":["new"]},tag])
+                            }
+                            _ => panic!("extra write"),
+                        }
+                    }
+                    _ => panic!("unexpected call"),
+                };
+                Ok(vec![result])
+            });
+            let result = merge(&c, &cards);
+            if conflict {
+                assert_eq!(result.unwrap_err(), DIFFERENT_GROUPS);
+                assert_eq!(seen.load(Ordering::SeqCst), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(seen.load(Ordering::SeqCst), 2);
+            }
+        }
+        let same = json!({"id":"group","members":{"new":true,"urn:uuid:linked-uid":true}});
+        assert_eq!(merge_plan(&cards, &[same]).unwrap_err(), SAME_GROUP);
+    }
+
+    #[test]
+    fn saving_a_note_leaves_relations_phone_and_organization_out_of_the_request() {
         let original = json!({
             "id":"existing","name":{"full":"Person"},
             "phones":{"p":{"number":"+1 555 0100","features":{"voice":true,"mobile":true},"contexts":{"work":true,"private":true}}},
             "organizations":{"o":{"name":"Example","units":[{"name":"One"},{"name":"Two"}]}},
             "relatedTo":{"Colleague":{"relation":{"friend":true}}}
         });
-        let (form, mut fields) = editor_of(Some(&original));
-        fields.iter_mut().find(|f| f.section == "related").unwrap().a = "Renamed".into();
+        let (mut form, mut fields) = editor_of(Some(&original));
+        form.notes = "Updated note".into();
         let before = original.clone();
         let c = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
             if calls[0][0] == "ContactCard/get" {
@@ -1497,7 +1534,8 @@ mod tests {
             }
             assert_eq!(calls[0][1]["ifInState"], "opening");
             let patch = &calls[0][1]["update"]["existing"];
-            assert_eq!(patch, &json!({"relatedTo/Colleague":null,"relatedTo/Renamed":{"relation":{"friend":true}}}));
+            assert!(patch.get("notes").is_some());
+            assert!(patch.as_object().unwrap().keys().all(|key| !["relatedTo", "phones", "organizations"].iter().any(|field| key.starts_with(field))));
             Ok(vec![json!(["ContactCard/set", {"accountId":"A","updated":{"existing":null}}, "s"])])
         });
         assert_eq!(save_contact(&c, Some(&original), &form, &fields, &PhotoEdit::Unchanged, None).unwrap(), "existing");

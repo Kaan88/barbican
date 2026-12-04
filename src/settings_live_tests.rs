@@ -103,7 +103,6 @@ fn flagged(c: &jmap::Client, ids: &[&str]) -> Vec<bool> {
 fn settings_live_vacation_recheck() {
     assert_eq!(std::env::var("MDMAIL_SETTINGS_DISPOSABLE").as_deref(), Ok("18091"));
     let _scope = crate::settings::CacheScope::new();
-    crate::settings::set_pref("vacationBlockCalendar", json!(false));
     let alice = connect(ALICE, &std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("fixture password"));
     let bob = connect(BOB, &std::env::var("MDMAIL_TEST_BOB_PASSWORD").expect("fixture password"));
     let shared = cache(&alice);
@@ -160,7 +159,6 @@ fn settings_live_vacation_recheck() {
 fn settings_live_review() {
     assert_eq!(std::env::var("MDMAIL_SETTINGS_DISPOSABLE").as_deref(), Ok("18091"));
     let _scope = crate::settings::CacheScope::new();
-    crate::settings::set_pref("vacationBlockCalendar", json!(false));
     let alice = connect(ALICE, &std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("fixture password"));
     let bob = connect(BOB, &std::env::var("MDMAIL_TEST_BOB_PASSWORD").expect("fixture password"));
     let mark = json!([{"type":"mark_read"}]);

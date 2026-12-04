@@ -15,8 +15,6 @@ mod auth;
 mod attachments;
 mod avatars;
 mod bimi;
-mod phish;
-mod phishflow;
 mod quota;
 mod crashguard;
 mod tags;
@@ -73,6 +71,7 @@ mod undo;
 mod unified;
 mod shared_mail;
 mod oauth;
+mod other_addresses;
 mod login_store;
 mod fresh_start;
 mod profile;
@@ -87,8 +86,6 @@ mod settings_sync;
 #[cfg(test)]
 mod settings_wiring_tests;
 mod sieve;
-mod templates;
-mod tplflow;
 mod spam;
 // composer extras (p2-composer)
 mod autosave;
@@ -101,7 +98,6 @@ mod protocol_links;
 mod recipients;
 mod schedule;
 mod dark_mail;
-mod invite;
 mod mdn;
 mod quick_rules;
 mod reader;
@@ -355,7 +351,7 @@ struct Current {
     text: String,
     remote: bool,
     allow: bool,
-    /// Reported as phishing (`$phishing`): its links are turned off (phish.rs).
+    /// Reported as phishing (`$phishing`): its links are turned off.
     links_off: bool,
     /// `html` sanitised (links on), built on the fetch thread; `None` when it must be sanitised
     /// again now (the message is reported as phishing).
@@ -451,21 +447,18 @@ fn has_remote_images(h: &str) -> bool {
     ["src=http", "url(http", "background=http", "srcset=http", "src=//", "url(//"].iter().any(|p| l.contains(p))
 }
 
-/// The user's own addresses (identities and login): their domains are the organisation, for the
-/// "External" chip and the send confirm alike.
+/// Addresses treated as the user in the current mail view.
 pub fn own_addresses() -> Vec<String> {
     match msgload::SHARED.with(|s| s.borrow().clone()) {
         Some(st) => my_addrs(&st),
-        None => my_addrs_cached(),
+        None => my_addrs_cached().into_iter().chain(other_addresses::for_login(&mail::view_login())).collect(),
     }
 }
 
-/// The "External" chip for message `m`: any From address is outside the own domains and the
-/// setting is on (Bulwark `externalSenders`: a message is external when any of them is).
-pub fn message_external(m: &Value) -> bool {
-    let label_on = settings::flag_pref(trust::SENDER_LABEL_KEY);
-    let own = trust::own_domains(&own_addresses());
-    trust::external_senders(&mail::from_addresses(m), &own, label_on)
+/// Identity addresses and the login, for choosing the composer’s sender.
+pub fn identity_addresses() -> Vec<String> {
+    let shared = msgload::SHARED.with(|s| s.borrow().clone());
+    addresses_and_login(shared.as_ref()).0
 }
 
 /// Whether the remote content of message `m` loads when it opens: policy `allow`, or a trusted
@@ -495,13 +488,6 @@ pub(crate) fn redecide_remote(auto_images: bool) -> bool {
     // under Ask a one-off "Load images" grant for this message stays
     let ask = trust::policy(&settings::snapshot(), auto_images) == trust::ContentPolicy::Ask;
     CUR.with(|c| c.borrow_mut().as_mut().is_some_and(|c| { let was = c.allow; c.allow = decided || (ask && was); c.remote && was != c.allow }))
-}
-
-/// The open message was just reported as phishing: its links go off (draw it again).
-pub(crate) fn links_off_now() {
-    // the click-time switch too: a message with no HTML page has no body state to carry it
-    mailview::set_links_off(true);
-    CUR.with(|c| if let Some(c) = c.borrow_mut().as_mut() { drop_links(c); });
 }
 
 /// The reader (U5, src/ui/window/reading.rs) shows message `m`: its body state (None: nothing
@@ -794,11 +780,21 @@ pub fn set_identities(c: &jmap::Client, list: &[Value]) -> Vec<Value> {
 /// The identities' addresses loaded at sign-in (UI thread).
 pub fn my_addrs_cached() -> Vec<String> { MY_ADDRS.with(|a| a.borrow().clone()) }
 
-/// The user's own addresses (login and identities), for "is this me" checks.
+fn addresses_and_login(shared: Option<&Shared>) -> (Vec<String>, String) {
+    let mut addresses = my_addrs_cached();
+    let active = shared.and_then(|st| st.lock().unwrap().as_ref().map(|c| (c.username.clone(), c.login_key().to_owned())));
+    let login = if let Some((username, login)) = active {
+        addresses.push(username);
+        login
+    } else { mail::view_login() };
+    (addresses, login)
+}
+
+/// Login, identities and the login's other addresses, for "is this me" checks.
 pub fn my_addrs(st: &Shared) -> Vec<String> {
-    let mut v = MY_ADDRS.with(|a| a.borrow().clone());
-    if let Some(c) = st.lock().unwrap().as_ref() { v.push(c.username.clone()); }
-    v
+    let (mut addresses, login) = addresses_and_login(Some(st));
+    addresses.extend(other_addresses::for_login(&login));
+    addresses
 }
 
 thread_local! {

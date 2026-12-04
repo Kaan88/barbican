@@ -37,7 +37,6 @@ const COL_NAME: u32 = 1;
 const COL_MODIFIED: u32 = 2;
 const COL_SIZE: u32 = 3;
 const COL_TYPE: u32 = 4;
-const COL_SHARED: u32 = 5;
 const HEAD_H: f32 = 44.0;
 const EDIT_H: f32 = 44.0;
 const COLS_H: f32 = 26.0;
@@ -248,7 +247,6 @@ impl Page {
             Column::new(COL_MODIFIED, "Modified", 150.0).fixed(),
             Column::new(COL_SIZE, "Size", 90.0).align(Align::Right).fixed(),
             Column::new(COL_TYPE, "Type", 120.0).unsortable().fixed(),
-            Column::new(COL_SHARED, "Shared", 90.0).unsortable().fixed(),
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None, moving: None,
@@ -287,7 +285,6 @@ impl Page {
             place("", "My files", icons::FOLDER, 0),
             place(files::RECENT_LOC, "Recent", icons::RECENT, 0),
             place(files::STARRED_LOC, "Starred", icons::STAR, 0),
-            place(files::SHARED_LOC, "Shared with me", icons::PEOPLE, files::shared_count()),
             place(files::TRASH_LOC, "Trash", icons::DELETE, 0),
         ];
         if self.side_open {
@@ -299,10 +296,10 @@ impl Page {
         self.nav = v;
     }
 
-    /// The folder on screen is My files, the trash or a list (Recent, Starred, Shared with me).
+    /// The folder on screen is My files, the trash or a list (Recent, Starred).
     pub fn is_place(&self) -> bool { self.cwd.is_empty() || self.cwd == files::TRASH_LOC || files::virtual_label(&self.cwd).is_some() }
 
-    /// A list that is no folder (Recent, Starred, Shared with me): nothing is uploaded or made in it.
+    /// A list that is no folder (Recent, Starred): nothing is uploaded or made in it.
     pub fn in_list(&self) -> bool { files::virtual_label(&self.cwd).is_some() }
 
     pub fn open(&mut self, key: &str) {
@@ -1304,8 +1301,6 @@ impl Page {
             p.text_right(Face::Ui, text, c3.right() - 10.0, cy - 1.0, if row.size.is_empty() { "-" } else { &row.size }, pal.muted);
             let c4 = cell(&self.table, rr, 4);
             p.text(Face::Ui, text, c4.x + 10.0, cy - 1.0, &type_label(&row.name, row.folder, false), pal.muted, (c4.w - 20.0).max(0.0));
-            let c5 = cell(&self.table, rr, 5);
-            if row.shared { p.icon(icons::PEOPLE, 14.0, c5.x + 10.0 + 7.0, cy, pal.muted); }
             self.hits.push((Hit::Row(i), rr));
             self.hits.push((Hit::Check(i), c0));
         }
@@ -1437,7 +1432,7 @@ impl Page {
         p.restore(clip);
     }
 
-    /// The Details panel: the preview, the name, the actions, the facts, who it is shared with.
+    /// The Details panel: the preview, the name, the actions, the facts.
     fn draw_details(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics) {
         let (text, small) = (m.text, m.text_small);
         p.fill(r, pal.page);
@@ -1487,7 +1482,6 @@ impl Page {
         }
         y += 28.0 + 18.0;
         // the facts
-        let node = files::node(&row.id);
         let size = if row.folder { "-".to_string() } else { row.size.clone() };
         let created = files::created_of(&row.id);
         let facts = [
@@ -1504,13 +1498,6 @@ impl Page {
             let c = if *k == "Location" { pal.accent } else { pal.text };
             p.text(Face::Ui, text, x + 96.0 + 12.0, cy, v, c, w - 108.0);
             y += 18.0 + if i + 1 < facts.len() { 6.0 } else { 0.0 };
-        }
-        y += 13.0;
-        let n = files::shared_with(&row.id);
-        if n > 0 && node.is_some() {
-            p.fill(Rect::new(x, y, w, 1.0), pal.line);
-            y += 1.0 + 14.0;
-            p.text(Face::Semibold, small, x, y + 8.0, &format!("Shared with {n} {}", if n == 1 { "person" } else { "people" }), pal.text, w);
         }
     }
 
@@ -2026,18 +2013,6 @@ mod tests {
         assert_eq!(p.tool(Tool::Delete), Act::DeleteMany(vec!["z".into()]));
         assert_eq!(p.tool(Tool::Star), Act::None);
         assert!(!files::is_starred("x"), "nothing is starred in the trash");
-    }
-
-    #[test]
-    fn the_demo_has_something_shared_with_me() {
-        files::install(crate::ui::demo::files(0).unwrap(), "demo0");
-        assert_eq!(files::shared_count(), 1);
-        let mut p = Page::new(false);
-        p.open(files::SHARED_LOC);
-        assert_eq!(p.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Team handbook"]);
-        p.open(&p.rows[0].id.clone());
-        assert_eq!(p.rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Onboarding.pdf"]);
-        assert_eq!(p.crumbs[0].1, "Shared with me");
     }
 
     #[test]

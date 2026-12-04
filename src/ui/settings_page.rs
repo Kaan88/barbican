@@ -186,6 +186,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
                 "ai.claudeModel" => crate::assistant::config::DEFAULT_CLAUDE_MODEL,
                 "ai.claudePath" => "Found automatically",
                 "ai.translateTo" => "English",
+                OTHER_ADDRESS_INPUT => "you@example.com",
                 _ => "",
             };
             let id = if r.key == AI_MODEL_KEY { AI_MODEL } else { id };
@@ -242,10 +243,10 @@ pub fn subtitle(id: &str) -> &'static str {
         "appearance" => "Customise the look and feel of mdmail.",
         "accessibility" => "Reading, contrast, motion and the keyboard.",
         "reading" => "The message list, opening messages, attachments and deleting.",
-        "composing" => "Writing, replying, signatures, sending and templates.",
+        "composing" => "Writing, replying, signatures and sending.",
         "rules" => "The automatic reply while you are away, and the rules the server runs on new mail.",
         "folders" => "Your folders, and messages deleted for good that the server can still put back.",
-        "calendar" => "Views, working days, invitations and tasks, and your calendars.",
+        "calendar" => "Views, working days, calendars and tasks.",
         "contacts" => "The contact list, import and export, and your address books.",
         "files" => "How files show, and how messages saved as files are named.",
         "ai" => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
@@ -285,9 +286,14 @@ pub fn filter_rows(rows: Vec<SettingRow>, q: &str, page: &str) -> Vec<SettingRow
         .chain(matches!(r.kind.as_str(), "button" | "value").then_some(&r.text)).any(|t| t.to_lowercase().contains(q));
     let mut out: Vec<SettingRow> = vec![];
     let mut section: Option<SettingRow> = None;
+    let mut addresses_match = false;
     for r in rows {
-        if r.kind == "section" { section = Some(r); continue; }
-        if hit(&r) {
+        if r.kind == "section" {
+            addresses_match = r.key == OTHER_ADDRESSES_SECTION && hit(&r);
+            section = Some(r);
+            continue;
+        }
+        if addresses_match || hit(&r) {
             if let Some(h) = section.take() { out.push(h); }
             out.push(r);
         }
@@ -340,6 +346,11 @@ fn assistant_rows_and_pending_edits_hide_keys_even_when_revealed() {
     assert!(!format!("{form:?}").contains(sentinel));
 }
 
+const OTHER_ADDRESSES_SECTION: &str = "other-address.section";
+const OTHER_ADDRESS_INPUT: &str = "other-address.input";
+const OTHER_ADDRESS_ADD: &str = "other-address.add";
+const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
+
 /// The settings view's state.
 pub struct Page {
     pub tabs: Vec<SettingTab>,
@@ -353,7 +364,8 @@ pub struct Page {
     /// The account page's lines.
     account: settings::Account,
     pub managed_accounts: Vec<SettingRow>,
-    pub memory_login: Option<String>,
+    pub login: Option<String>,
+    other_address_input: String,
     pub accounts_only: bool,
     /// The pointer is over this page in the list.
     pub hover: Option<usize>,
@@ -406,7 +418,7 @@ impl Page {
             tabs = s.tab_models(s.bool("showAdvancedSettings", false));
             tabs.retain(|tab| tab.id != "admin");
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], memory_login: None, accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
             ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_revealed: [false; 2], ai_save: Rect::default() };
@@ -553,7 +565,7 @@ impl Page {
                 None => offline_rows(part).unwrap_or(rows),
             })
         };
-        if let Some(account) = self.memory_login.as_deref().filter(|_| id == "ai" && self.store) {
+        if let Some(account) = self.login.as_deref().filter(|_| id == "ai" && self.store) {
             let store = crate::assistant::memory::Store::profile();
             let row = |kind: &str, key: String, label: &str, desc: &str, text: &str| SettingRow {
                 kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default()
@@ -568,13 +580,43 @@ impl Page {
                 Err(_) => rows.push(row("value", String::new(), "Could not read saved notes.", "", "")),
             }
         }
-        if id == "account" { rows.splice(0..0, self.managed_accounts.iter().cloned()); }
+        if id == "account" {
+            if let Some(login) = &self.login { rows.extend(self.other_address_rows(s, login)); }
+            rows.splice(0..0, self.managed_accounts.iter().cloned());
+        }
         if id == "appearance" { rows.extend(crate::shared_mail::settings_rows(s)); }
         without_store_rows(rows, self.store)
     }
 
+    fn other_address_rows(&self, s: &Settings, login: &str) -> Vec<SettingRow> {
+        let row = |kind: &str, key: String, label: &str, desc: &str, text: &str| SettingRow {
+            kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default()
+        };
+        let mut rows = vec![row("section", OTHER_ADDRESSES_SECTION.into(), "My other addresses",
+            "Addresses that are also you, such as a personal Gmail. Reply all leaves them out.", "")];
+        for address in crate::other_addresses::from_prefs(&s.prefs, login) {
+            rows.push(row("button", format!("{OTHER_ADDRESS_REMOVE}{address}"), &address, "", "Remove"));
+        }
+        rows.push(row("text", OTHER_ADDRESS_INPUT.into(), "Email address", "", &self.other_address_input));
+        rows.push(row("button", OTHER_ADDRESS_ADD.into(), "Save this address", "", "Add"));
+        rows
+    }
+
+    pub(super) fn edit_other_addresses(&mut self, key: &str) -> Option<Result<(), String>> {
+        let add = key == OTHER_ADDRESS_ADD;
+        let address = if add { &self.other_address_input } else { key.strip_prefix(OTHER_ADDRESS_REMOVE)? };
+        let login = self.login.as_deref().filter(|_| !self.accounts_only && self.tab_id() == "account");
+        let result = login.ok_or_else(|| "Sign in to manage your other addresses.".to_string())
+            .and_then(|login| crate::other_addresses::edit(login, address, add));
+        if result.is_ok() {
+            if add { self.other_address_input.clear(); }
+            self.load();
+        }
+        Some(result)
+    }
+
     pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {
-        let account = self.memory_login.as_deref().filter(|_| self.store && self.tab_id() == "ai")
+        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == "ai")
             .ok_or("Assistant memory is unavailable here.")?;
         let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
         crate::assistant::memory::Store::profile().delete(account, &row.text).map_err(|e| e.to_string())?;
@@ -728,6 +770,10 @@ impl Page {
     pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
         let Some(r) = self.rows.get(id as usize).cloned() else { return Act::None };
         if r.key.is_empty() { return Act::None; }
+        if r.key == OTHER_ADDRESS_INPUT {
+            if let FormValue::Text(text) = v { self.other_address_input = text; }
+            return Act::Redraw;
+        }
         // a server-backed row: the window writes it through server_settings
         let json_of = |v: &FormValue| match v {
             FormValue::Bool(b) => json!(b),
@@ -811,6 +857,10 @@ impl Page {
             Outcome::Changed { id, value: FormValue::Text(t) } => {
                 if self.pending.as_ref().is_some_and(|p| p.id != id) { self.flush_deferred(); }
                 let key = self.form_row_index(id).map(|i| self.rows[i].key.clone()).unwrap_or_default();
+                if key == OTHER_ADDRESS_INPUT {
+                    self.other_address_input = t;
+                    return Act::Redraw;
+                }
                 self.pending = Some(Typed { id, key, tab: self.tab_id().to_string(), text: t });
                 Act::Redraw
             }
@@ -1477,7 +1527,7 @@ mod tests {
         store.add(&key, note).unwrap();
         store.add(&other, hidden).unwrap();
         let mut page = Page::new(true, account);
-        page.memory_login = Some(key.clone());
+        page.login = Some(key.clone());
         assert!(page.open_id("ai"));
         let row = page.rows.iter().find(|r| r.kind == "memory-note").unwrap();
         let action = row.key.clone();
@@ -1650,9 +1700,10 @@ mod tests {
         let ctrl = Mods { ctrl: true, ..Mods::default() };
         // the first row is a choice: Ctrl+Z is the window's
         assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Unused);
-        let id = p.rows.iter().position(|r| r.key == "phishingReportAddress").expect("the text row") as u32;
+        p.set_form_rows(vec![SettingRow { kind: "text".into(), key: "senderExample".into(), label: "Sender example".into(), ..Default::default() }]);
+        let id = p.rows.iter().position(|r| r.key == "senderExample").expect("the text row") as u32;
         assert!(p.form.focus_row(id));
-        p.pending = Some(Typed { id, key: "phishingReportAddress".into(), tab: "privacy".into(), text: "typed".into() });
+        p.pending = Some(Typed { id, key: "senderExample".into(), tab: "privacy".into(), text: "typed".into() });
         assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(p.pending.is_none());
         assert_eq!(p.rows[id as usize].text, "");
@@ -1664,7 +1715,8 @@ mod tests {
         let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
         assert!(p.open_id("privacy"));
-        let id = p.rows.iter().position(|r| r.key == "phishingReportAddress").expect("the text row");
+        p.set_form_rows(vec![SettingRow { kind: "text".into(), key: "senderExample".into(), label: "Sender example".into(), ..Default::default() }]);
+        let id = p.rows.iter().position(|r| r.key == "senderExample").expect("the text row");
         let fi = p.form_index(id).unwrap() as u32;
         // what typing would leave in the row
         assert!(p.form.focus_row(fi));
@@ -1732,13 +1784,14 @@ mod tests {
         // the page was rebuilt and the typed row is gone: nothing is applied anywhere
         p.pending = Some(Typed { id: 1, key: "server.gone".into(), tab: "privacy".into(), text: "x".into() });
         assert_eq!(p.flush(), Act::None);
+        p.rows.push(SettingRow { kind: "textarea".into(), key: "exampleTextarea".into(), label: "Test field".into(), ..Default::default() });
         // text typed on another page is never applied to this one
-        p.pending = Some(Typed { id: 1, key: "phishingReportAddress".into(), tab: "general".into(), text: "x".into() });
+        p.pending = Some(Typed { id: 1, key: "exampleTextarea".into(), tab: "general".into(), text: "x".into() });
         assert_eq!(p.flush(), Act::None);
         // the row moved: it is found by its key
-        let at = p.rows.iter().position(|r| r.key == "phishingReportAddress").unwrap();
+        let at = p.rows.iter().position(|r| r.key == "exampleTextarea").unwrap();
         p.rows.insert(0, SettingRow { kind: "section".into(), label: "New".into(), ..Default::default() });
-        assert_eq!(p.row_by_key("privacy", "phishingReportAddress"), Some(at + 1));
+        assert_eq!(p.row_by_key("privacy", "exampleTextarea"), Some(at + 1));
         // the editor of a row that left the page saves nothing, and a search closes it
         let i = p.rows.iter().position(|r| r.kind == "textarea").unwrap();
         assert_eq!(p.open_lines(i), Act::Redraw);

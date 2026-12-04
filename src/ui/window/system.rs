@@ -9,9 +9,6 @@ use std::time::Instant;
 /// How often Trash and Junk retention looks (on a folder reload, at most this often).
 const RETENTION_EVERY: Duration = Duration::from_secs(30 * 60);
 
-/// How long a server notice stays on the status line (at least 3 s).
-const NOTICE_SHOWS: Duration = Duration::from_secs(5);
-
 /// The window's handle, for the taskbar overlay.
 fn hwnd_of(window: &winit::window::Window) -> Option<isize> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -538,15 +535,11 @@ impl Shell {
 
     // ---------------- calendar reminders ----------------
 
-    /// A session came up: its reminder runner (and the other signed-in logins', G-100) and the
-    /// notices it has not shown.
+    /// A session came up: its reminder runner (and the other signed-in logins', G-100) for this session.
     pub(super) fn start_runners(&mut self, cx: &mut Cx<'_, Msg>) {
         let Session::Live { client, .. } = &self.session else { return };
-        notices::flush_acknowledgements(client);
         self.reminders = reminders::Runner::start(client);
         self.fetch_reminders(cx, false);
-        self.pull_notices();
-        self.timers.arm(Timer::Notices, cx.now());
         self.refresh_other_counts();
     }
 
@@ -555,10 +548,8 @@ impl Shell {
         self.other_reminders.clear();
         self.rang.clear();
         self.desk.fetched_at = None;
-        self.desk.notice = None;
         self.desk.open_when_listed = None;
         self.timers.cancel(Timer::Reminders);
-        self.timers.cancel(Timer::Notices);
     }
 
     /// Reads the events that can remind, of the session's login and of the other signed-in
@@ -760,85 +751,6 @@ impl Shell {
         self.cal_act(cx, Act::Select(d.event.clone()));
     }
 
-    // ---------------- server notices ----------------
-
-    pub(super) fn pull_notices(&self) {
-        let Session::Live { client, .. } = &self.session else { return };
-        let c = client.clone();
-        let Some(job) = notices::begin_pull(&c) else { return };
-        let old_shares = crate::shared_mail::names();
-        let old_mailboxes = mail::mailboxes();
-        let old_books = crate::contacts::books();
-        let old_calendars = self.cal.cals.clone();
-        std::thread::spawn(move || {
-            let pulled = notices::pull(&c, &job);
-            let names = notices::lookup_share_names(&c, pulled.shares());
-            post::hop(move |sh, cx| {
-                let current = match &sh.session { Session::Live { client, .. } => Some(client.as_ref()), _ => None };
-                let again = job.finish_for(current);
-                if !sh.is_live(&c) {
-                    if again { sh.pull_notices(); }
-                    return;
-                }
-                {
-                    let login = crate::unified::login_of(&c);
-                    let boxes = mail::mailboxes();
-                    let books = crate::contacts::books();
-                    let book_account = c.account_for("urn:ietf:params:jmap:contacts");
-                    let lists = notices::Lists { mailboxes: &boxes, mail_account: &c.account,
-                        calendars: &sh.cal.cals, books: &books, book_account: &book_account };
-                    let old_lists = notices::Lists { mailboxes: &old_mailboxes, mail_account: &c.account,
-                        calendars: &old_calendars, books: &old_books, book_account: &book_account };
-                    let current_shares = crate::shared_mail::names();
-                    let name_of = |n: &Value| {
-                        names.get(n["id"].as_str().unwrap_or("")).cloned()
-                            .or_else(|| notices::stored_name(n, &old_lists)).or_else(|| notices::stored_name(n, &lists)).or_else(|| {
-                            if n["objectType"] != "Mailbox" { return None; }
-                            let account = n["objectAccountId"].as_str()?;
-                            let id = n["objectId"].as_str()?;
-                            current_shares.iter().chain(&old_shares).filter(|a| a.id == account)
-                                .flat_map(|a| &a.boxes).find(|b| b["id"] == id)
-                                .and_then(|b| b["name"].as_str().map(str::to_owned))
-                        })
-                    };
-                    if let Err(error) = notices::store_pulled(&c, &login, pulled, settings::bool_pref("doNotDisturb", false), name_of) {
-                        sh.status = format!("Could not save notifications: {error}");
-                    }
-                    notices::flush_acknowledgements(&c);
-                    cx.request_redraw_all();
-                }
-                if again { sh.pull_notices(); }
-            });
-        });
-    }
-
-    /// Once a second: clear the expired status and show the next toast when the line is free.
-    pub(super) fn notices_tick(&mut self, cx: &mut Cx<'_, Msg>) {
-        if let Session::Live { client, .. } = &self.session { notices::flush_acknowledgements(client); }
-        if let Some((_, text, since)) = &self.desk.notice {
-            if since.elapsed() < NOTICE_SHOWS { return; }
-            let shown = self.status == *text;
-            if shown { self.status.clear(); cx.request_redraw_all(); }
-            if let Some((item, _, _)) = self.desk.notice.take().filter(|_| shown) {
-                if let Err(error) = notices::shown(item) { self.status = format!("Could not save notifications: {error}"); }
-            }
-        }
-        // the line is free when it is empty, or has said the same thing for a while
-        if self.desk.status_seen.as_ref().is_none_or(|(s, _)| *s != self.status) {
-            self.desk.status_seen = Some((self.status.clone(), Instant::now()));
-        }
-        let free = self.status.is_empty() || self.desk.status_seen.as_ref().is_some_and(|(_, t)| t.elapsed() >= 2 * NOTICE_SHOWS);
-        let ready = free && !self.desk.hidden && !cx.hidden() && cx.window().is_minimized() != Some(true);
-        let quiet = settings::bool_pref("doNotDisturb", false);
-        let client = match &self.session { Session::Live { client, .. } => Some(client.as_ref()), _ => None };
-        let notices::Next::Show(item) = notices::next(client, ready || quiet) else { return };
-        if quiet { return; }
-        let t = &item.toast;
-        let text = if t.body.is_empty() { t.text.clone() } else { format!("{}: {}", t.text, t.body) };
-        self.status = text.clone();
-        self.desk.notice = Some((item, text, Instant::now()));
-        cx.request_redraw_all();
-    }
 
     // ---------------- automation ----------------
 

@@ -1,12 +1,12 @@
-//! Bulwark's Settings > Accessibility (lib/accessibility-settings.ts, lib/mail-reading.ts,
-//! lib/cvd-palette.ts) applied natively: the message
+//! Bulwark's Settings > Accessibility (lib/accessibility-settings.ts, lib/mail-reading.ts)
+//! applied natively: the message
 //! body through CSS (and a hash-allowed script for text sizing) in the reader's HTML.
 
 /// Bulwark ACCESSIBILITY_DEFAULTS (same keys and values as prefs.json stores them).
 pub const DEFAULTS: &[(&str, &str)] = &[
-    ("contrast", "system"), ("reduceTransparency", "system"), ("underlineLinks", "false"), ("showColorNames", "false"),
-    ("colorBlindPalette", "false"), ("appFont", "default"), ("lineSpacing", "normal"), ("letterSpacing", "normal"),
-    ("wordSpacing", "normal"), ("paragraphSpacing", "normal"), ("readingWidth", "full"), ("readingMask", "false"),
+    ("reduceTransparency", "system"), ("underlineLinks", "false"), ("showColorNames", "false"),
+    ("appFont", "default"),
+    ("readingWidth", "full"), ("readingMask", "false"),
     ("reduceMotion", "system"), ("pauseAnimatedImages", "system"), ("focusRing", "off"), ("focusAlwaysVisible", "false"),
     ("singleKeyShortcuts", "true"), ("largeTargets", "system"), ("largeCursor", "false"), ("openOnHover", "true"),
     ("showRowActionButton", "false"), ("nativeScrollbars", "false"), ("mailViewMode", "html"), ("mailTextScale", "0"),
@@ -103,7 +103,6 @@ pub struct A11y {
     pub underline_links: bool,
     /// 0 off, 1 normal, 2 thick, 3 extra
     pub focus_ring: i32,
-    pub cvd: bool,
     pub single_keys: bool,
     /// seconds a toast stays; 0 = until closed
     pub toast_secs: u64,
@@ -116,10 +115,6 @@ pub struct A11y {
     pub show_row_action: bool,
     pub font_scale: f32,
     // message body
-    pub line_spacing: String,
-    pub letter_spacing: String,
-    pub word_spacing: String,
-    pub paragraph_spacing: String,
     pub comfortable_width: bool,
     pub text_scale: f32,
     pub min_font_px: f32,
@@ -168,12 +163,11 @@ impl A11y {
     pub fn from(prefs: &serde_json::Map<String, serde_json::Value>, sys: System) -> A11y {
         let p = &P(prefs);
         A11y {
-            more_contrast: match p.str("contrast", "system").as_str() { "more" => true, "normal" => false, _ => sys.high_contrast },
+            more_contrast: sys.high_contrast,
             reduce_motion: toggle(p, "reduceMotion", sys.reduce_motion),
             large_targets: toggle(p, "largeTargets", sys.touch),
             underline_links: p.bool("underlineLinks", false),
             focus_ring: match p.str("focusRing", "off").as_str() { "normal" => 1, "thick" => 2, "extra" => 3, _ => 0 },
-            cvd: p.bool("colorBlindPalette", false),
             single_keys: p.bool("singleKeyShortcuts", true),
             toast_secs: toast_secs(prefs),
             confirm_delete: p.bool("confirmDelete", false),
@@ -183,10 +177,6 @@ impl A11y {
             plain_view: p.str("mailViewMode", "html") == "plain",
             show_row_action: p.bool("showRowActionButton", false),
             font_scale: font_scale(&p.str("fontSize", "medium")),
-            line_spacing: p.str("lineSpacing", "normal"),
-            letter_spacing: p.str("letterSpacing", "normal"),
-            word_spacing: p.str("wordSpacing", "normal"),
-            paragraph_spacing: p.str("paragraphSpacing", "normal"),
             comfortable_width: p.str("readingWidth", "full") == "comfortable",
             text_scale: num(p, "mailTextScale", 0.0),
             min_font_px: num(p, "mailMinFontSize", 0.0),
@@ -220,39 +210,16 @@ impl A11y {
             };
             let size = format!("calc(0.875rem * {})", self.text_factor());
             let body_size = if self.min_font_px > 0.0 { format!("max({size}, {}px)", self.min_font_px) } else { size };
-            let lh = if self.line_spacing == "loose" { 1.9 } else { 1.6 };
             let text = "body *:not(svg,svg *,img,picture,video,canvas)";
             parts.push(format!("html{{background:{bg}!important}}body{{background:transparent!important}}html,body{{color:{fg}!important}}"));
-            parts.push(format!("body{{font-family:'Segoe UI',sans-serif!important;font-size:{body_size}!important;line-height:{lh}!important}}"));
+            parts.push(format!("body{{font-family:'Segoe UI',sans-serif!important;font-size:{body_size}!important;line-height:1.6!important}}"));
             parts.push(format!("{text}{{font-family:inherit!important;font-size:1em!important;line-height:inherit!important;color:{fg}!important;background-color:transparent!important;background-image:none!important;text-shadow:none!important}}"));
             parts.push("h1{font-size:1.6em!important}h2{font-size:1.4em!important}h3{font-size:1.2em!important}h4,h5,h6{font-size:1.05em!important}".into());
             parts.push(if self.min_font_px > 0.0 { format!("small,sub,sup{{font-size:max(0.85em,{}px)!important}}", self.min_font_px) } else { "small,sub,sup{font-size:0.85em!important}".into() });
             parts.push(format!("a[href],a[href] *{{color:{link}!important}}a[href]{{text-decoration-line:underline!important}}"));
             parts.push("[align=\"justify\"],[style*=\"justify\"]{text-align:start!important}".into());
-            parts.extend(self.spacing_css(text));
-        } else {
-            // the desktop app chrome cannot take letter/line spacing, so they apply to the message text
-            let text = "body,body *:not(svg,svg *,img,picture,video,canvas)";
-            match self.line_spacing.as_str() {
-                "relaxed" => parts.push(format!("{text}{{line-height:1.6!important}}")),
-                "loose" => parts.push(format!("{text}{{line-height:1.9!important}}")),
-                _ => {}
-            }
-            parts.extend(self.spacing_css(text));
         }
         parts.join("\n")
-    }
-
-    fn spacing_css(&self, text: &str) -> Vec<String> {
-        let mut v = vec![];
-        match self.letter_spacing.as_str() {
-            "wide" => v.push(format!("{text}{{letter-spacing:0.05em!important}}")),
-            "wider" => v.push(format!("{text}{{letter-spacing:0.12em!important}}")),
-            _ => {}
-        }
-        if self.word_spacing == "wide" { v.push(format!("{text}{{word-spacing:0.16em!important}}")); }
-        if self.paragraph_spacing == "wide" { v.push("body p{margin-block-end:1.5em!important}".into()); }
-        v
     }
 
     /// Script that scales message text (Bulwark applyMailTextSize) and shrinks wide messages
@@ -273,33 +240,6 @@ if(fit){{var d=document.documentElement;var w=d.scrollWidth,c=d.clientWidth;if(w
             fit = self.fit_width
         ))
     }
-}
-
-/// Bulwark cvdHue + CVD_COLORS: the colour-blind-safe (Okabe-Ito) stand-in for a colour.
-pub fn cvd_color(rgb: u32) -> u32 {
-    let (r, g, b) = (((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0, (rgb & 0xff) as f32 / 255.0);
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let delta = max - min;
-    let l = (max + min) / 2.0;
-    let sat = if delta == 0.0 { 0.0 } else { delta / (1.0 - (2.0 * l - 1.0).abs()) };
-    if sat < 0.15 { return 0x999999; }
-    let mut hue = (if max == r { ((g - b) / delta) % 6.0 } else if max == g { (b - r) / delta + 2.0 } else { (r - g) / delta + 4.0 }) * 60.0;
-    if hue < 0.0 { hue += 360.0; }
-    match hue {
-        h if !(18.0..345.0).contains(&h) => 0xD55E00,
-        h if h < 44.0 => 0xE69F00,
-        h if h < 70.0 => 0xF0E442,
-        h if h < 165.0 => 0x009E73,
-        h if h < 200.0 => 0x56B4E9,
-        h if h < 255.0 => 0x0072B2,
-        _ => 0xCC79A7,
-    }
-}
-
-/// A colour as the user's palette shows it (colour-blind-safe when chosen).
-pub fn color(rgb: u32) -> u32 {
-    if crate::settings::bool_pref("colorBlindPalette", false) { cvd_color(rgb) } else { rgb }
 }
 
 #[cfg(test)]
@@ -323,25 +263,24 @@ mod tests {
         let s = A11y::from(&settings(json!({})), System { high_contrast: true, reduce_motion: true, touch: true });
         assert!(s.more_contrast && s.reduce_motion && s.large_targets);
         let off = A11y::from(&settings(json!({"contrast": "normal", "reduceMotion": "off", "largeTargets": "off"})), System { high_contrast: true, reduce_motion: true, touch: true });
-        assert!(!off.more_contrast && !off.reduce_motion && !off.large_targets);
+        assert!(off.more_contrast && !off.reduce_motion && !off.large_targets);
         assert!(DEFAULTS.iter().any(|d| *d == ("focusRing", "off")));
         assert!(reset_keys().contains(&"fontSize") && !reset_keys().contains(&"doNotDisturb"));
     }
 
     #[test]
     fn mail_css_and_override() {
-        let a = A11y::from(&settings(json!({"underlineLinks": true, "readingWidth": "comfortable", "letterSpacing": "wide"})), System::default());
+        let a = A11y::from(&settings(json!({"underlineLinks": true, "readingWidth": "comfortable"})), System::default());
         let css = a.mail_css(false);
         assert!(css.contains("text-decoration-line:underline"));
         assert!(css.contains("max-width:80ch"));
-        assert!(css.contains("letter-spacing:0.05em"));
-        let o = A11y::from(&settings(json!({"mailOverrideStyles": "high-contrast", "contrast": "more", "mailMinFontSize": 16})), System::default());
+        let o = A11y::from(&settings(json!({"mailOverrideStyles": "high-contrast", "mailMinFontSize": 16})), System { high_contrast: true, ..Default::default() });
         assert!(o.override_active());
         let css = o.mail_css(true);
         assert!(css.contains("color:#ffffff") && css.contains("max(calc(0.875rem * 1), 16px)"));
         // override sizes come from CSS, so no sizing script
         assert!(o.mail_script().is_none());
-        let n = A11y::from(&settings(json!({"mailOverrideStyles": "high-contrast", "contrast": "normal"})), System { high_contrast: true, ..Default::default() });
+        let n = A11y::from(&settings(json!({"mailOverrideStyles": "high-contrast", "contrast": "more"})), System::default());
         assert!(!n.override_active());
         let s = A11y::from(&settings(json!({"mailTextScale": 1.25})), System::default());
         assert!(s.mail_script().unwrap().contains("f=1.25"));
@@ -349,14 +288,4 @@ mod tests {
         assert!((f.text_factor() - 1.125).abs() < 1e-6);
     }
 
-    #[test]
-    fn cvd_palette() {
-        assert_eq!(cvd_color(0xef4444), 0xD55E00); // red
-        assert_eq!(cvd_color(0xf97316), 0xE69F00); // orange
-        assert_eq!(cvd_color(0xeab308), 0xF0E442); // yellow
-        assert_eq!(cvd_color(0x22c55e), 0x009E73); // green
-        assert_eq!(cvd_color(0x3b82f6), 0x0072B2); // blue
-        assert_eq!(cvd_color(0xa855f7), 0xCC79A7); // purple
-        assert_eq!(cvd_color(0x9ca3af), 0x999999); // grey
-    }
 }

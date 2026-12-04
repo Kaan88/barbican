@@ -263,6 +263,7 @@ pub fn thread_body(id: &str, now: i64) -> Option<Value> {
 /// The banners mockup's message: marked as spam by the server, a picture to block (on the loopback
 /// discard port, so nothing leaves the machine), a read receipt asked for and an invitation.
 fn banners(m: &mut Value, text: &str) {
+    m["keywords"]["$phishing"] = json!(true);
     m["headers"] = json!([{"name": "X-Spam-Status", "value": "Yes, score=8.2 required=5.0"}, {"name": "X-Spam-Flag", "value": "YES"},
         {"name": "Disposition-Notification-To", "value": "ada.fernwood@example.com"}]);
     let mut files = m["attachments"].as_array().cloned().unwrap_or_default();

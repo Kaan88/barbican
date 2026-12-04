@@ -11,7 +11,6 @@ use crate::recurrence::{self, duration_secs, duration_string, fmt_local, parse_l
 use crate::reminders::{self, EdRow};
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Person { pub name: String, pub email: String }
@@ -81,84 +80,6 @@ pub fn attendees_of(e: &Value) -> Vec<Person> {
     out
 }
 
-/// The participants a save writes (Bulwark buildParticipantMap): the organizer, then each
-/// attendee once. Known addresses keep their participant id and answer, unless the user as the
-/// organizer moved the event (`ask_again`): then attendees answer anew, but the user's own stays.
-pub fn build_participant_map(organizer: &Person, attendees: &[Person], existing: Option<&Value>, ask_again: bool, me: &[String]) -> Map<String, Value> {
-    let mut known: HashMap<String, (String, Option<String>)> = HashMap::new();
-    if let Some(ps) = existing.and_then(|v| v.as_object()) {
-        for (id, p) in ps {
-            let key = calendar::participant_email(p).to_lowercase();
-            if key.is_empty() { continue; }
-            let st = p["participationStatus"].as_str().map(String::from);
-            match known.get_mut(&key) {
-                None => { known.insert(key, (id.clone(), st)); }
-                Some(seen) => if seen.1.as_deref().is_none_or(|s| s == "needs-action") && st.is_some() { seen.1 = st; },
-            }
-        }
-    }
-    let mut out = Map::new();
-    let id_for = |key: &str, out: &Map<String, Value>| -> String {
-        match known.get(key).map(|k| k.0.clone()) { Some(id) if !out.contains_key(&id) => id, _ => calendar::new_uid() }
-    };
-    let named = |p: &mut Value, n: &str| if !n.trim().is_empty() { p["name"] = json!(n.trim()); };
-    let ok = organizer.email.trim().to_lowercase();
-    let ostatus = known.get(&ok).and_then(|k| k.1.clone()).filter(|s| s != "needs-action").unwrap_or_else(|| "accepted".into());
-    let oid = id_for(&ok, &out);
-    let mut o = json!({"@type": "Participant", "email": organizer.email.trim(), "calendarAddress": format!("mailto:{}", organizer.email.trim()),
-        "roles": {"owner": true}, "participationStatus": ostatus, "scheduleAgent": "server", "expectReply": false, "kind": "individual"});
-    named(&mut o, &organizer.name);
-    out.insert(oid, o);
-    let mut seen = vec![ok];
-    for a in attendees {
-        let email = a.email.trim();
-        let key = email.to_lowercase();
-        if key.is_empty() || seen.contains(&key) { continue; }
-        seen.push(key.clone());
-        let status = if ask_again && !is_me(email, me) { None } else { known.get(&key).and_then(|k| k.1.clone()) }.unwrap_or_else(|| "needs-action".into());
-        let id = id_for(&key, &out);
-        let mut p = json!({"@type": "Participant", "email": email, "calendarAddress": format!("mailto:{email}"), "roles": {"attendee": true},
-            "participationStatus": status, "scheduleAgent": "server", "expectReply": true, "kind": "individual"});
-        named(&mut p, &a.name);
-        out.insert(id, p);
-    }
-    out
-}
-
-/// The participant fields of a save (Bulwark participantFieldsToSave).
-pub fn participant_fields(event: Option<&Value>, attendees: &[Person], me: &[String], rescheduled: bool) -> Map<String, Value> {
-    let mut f = Map::new();
-    if !attendees.is_empty() && !me.is_empty() {
-        let organizer = event.and_then(event_organizer).unwrap_or(Person { name: String::new(), email: me[0].clone() });
-        let ask = rescheduled && event.is_none_or(|e| user_organizes(e, me));
-        f.insert("participants".into(), Value::Object(build_participant_map(&organizer, attendees, event.map(|e| &e["participants"]), ask, me)));
-        if event.is_none_or(|e| !e["organizerCalendarAddress"].is_string()) {
-            f.insert("organizerCalendarAddress".into(), json!(format!("mailto:{}", organizer.email)));
-        }
-    } else if attendees.is_empty() && event.is_some_and(|e| e["participants"].as_object().is_some_and(|p| !p.is_empty())) {
-        let e = event.unwrap();
-        f.insert("participants".into(), Value::Null);
-        if !e["replyTo"].is_null() && e.get("replyTo").is_some() { f.insert("replyTo".into(), Value::Null); }
-        if e["organizerCalendarAddress"].is_string() { f.insert("organizerCalendarAddress".into(), Value::Null); }
-    }
-    f
-}
-
-/// Participants with every attendee asked to answer again (Bulwark participantsAskedAgain).
-pub fn asked_again(participants: &Value, me: &[String]) -> Value {
-    let Some(ps) = participants.as_object() else { return participants.clone() };
-    let mut out = Map::new();
-    for (id, p) in ps {
-        let mut p = p.clone();
-        let email = calendar::participant_email(&p);
-        if p["roles"]["owner"] != true && !is_me(&email, me) && p["participationStatus"].as_str().is_some_and(|s| s != "needs-action") {
-            p["participationStatus"] = json!("needs-action");
-        }
-        out.insert(id.clone(), p);
-    }
-    Value::Object(out)
-}
-
 // ---------------- the form ----------------
 
 /// What the editor holds, as plain values (for building the save).
@@ -225,7 +146,7 @@ fn rule_edit<'a>(data: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
 /// The event data a save writes (Bulwark EventModal handleSave): every field the editor shows,
 /// and only the status fields the user changed on an existing event. Returns the data and
 /// whether scheduling messages go out.
-pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, NaiveDateTime)>) -> (Map<String, Value>, bool) {
+pub fn build_data(f: &Form, event: Option<&Value>, _occ: Option<(NaiveDateTime, NaiveDateTime)>) -> (Map<String, Value>, bool) {
     let mut d = Map::new();
     d.insert("title".into(), json!(f.title.trim()));
     let start = if f.all_day { f.start.date().and_hms_opt(0, 0, 0).unwrap() } else { f.start };
@@ -311,22 +232,7 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
     } else {
         d.extend(reminders::build_alerts_patch(event, &f.rows, &f.kept, &f.reserved_alert_ids));
     }
-    // guests: only the organizer invites
-    let rule_changed = event.is_some_and(|e| !recurrence::same_rules(&e[key], &rules));
-    let moved = match (event, occ) {
-        (Some(e), Some((os, oe))) => {
-            let new_dur = duration_secs(&duration).unwrap_or(0);
-            os != start || (oe - os).num_seconds() != new_dur || (e["showWithoutTime"] == true) != f.all_day
-        }
-        (Some(e), None) => e["start"].as_str().and_then(parse_local) != Some(start) || e["duration"].as_str() != Some(duration.as_str()) || (e["showWithoutTime"] == true) != f.all_day,
-        _ => false,
-    };
-    let tz_changed = event.is_some_and(|e| !f.all_day && e["timeZone"].as_str() != f.tz.as_deref());
-    if f.organizer {
-        d.extend(participant_fields(event, &f.attendees, &f.me, moved || tz_changed || rule_changed));
-    }
-    let send = f.organizer && !f.attendees.is_empty() && f.send;
-    (d, send)
+    (d, false)
 }
 
 const CALENDAR_PATH: &str = "calendarIds/";
@@ -424,16 +330,17 @@ pub fn truncate_patch(master: &Value, rid: &str) -> Map<String, Value> {
 
 /// The new series "this and following" becomes (Bulwark followingSeriesData): the old one's
 /// details with the editor's changes, from the occurrence on, with what is left of its COUNT
-/// (or the editor's new rule), a UID of its own and every attendee asked again. Also returns
+/// (or the editor's new rule), a UID of its own and the existing attendees. Also returns
 /// the number of future exceptions left out of the successor.
-pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me: &[String]) -> (Map<String, Value>, usize) {
+pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, _me: &[String]) -> (Map<String, Value>, usize) {
     const KEEP: [&str; 18] = ["title", "description", "descriptionContentType", "locations", "virtualLocations", "links", "keywords", "categories", "color",
         "locale", "status", "freeBusyStatus", "privacy", "calendarIds", "useDefaultAlerts", "duration", "timeZone", "showWithoutTime"];
     let mut n = Map::new();
     for k in KEEP { if let Some(v) = master.get(k).filter(|v| !v.is_null()) { n.insert(k.into(), v.clone()); } }
     if master["useDefaultAlerts"] != true && master["alerts"].is_object() { n.insert("alerts".into(), master["alerts"].clone()); }
-    if master["participants"].is_object() { n.insert("participants".into(), master["participants"].clone()); }
-    if master["organizerCalendarAddress"].is_string() { n.insert("organizerCalendarAddress".into(), master["organizerCalendarAddress"].clone()); }
+    for key in ["participants", "organizerCalendarAddress", "replyTo"] {
+        if let Some(value) = master.get(key) { n.insert(key.into(), value.clone()); }
+    }
     let key = rule_key(master);
     let changed_rule = rule_edit(data, key).filter(|r| !recurrence::same_rules(r, &master[key]));
     for (k, v) in data {
@@ -481,12 +388,19 @@ pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me
         let rules: Vec<_> = rule_values.iter().take(recurrence::MAX_RULES).map(Rule::parse).collect();
         let clock_shift = next_start.time() - split.time();
         let mut future = Map::new();
+        if let Some((_, value)) = overrides.iter().find(|(key, _)| parse_local(key) == Some(split)) {
+            future.insert(fmt_local(next_start), value.clone());
+        }
         for (key, value) in overrides {
             let Some(original) = parse_local(key).filter(|date| *date > split) else { continue };
             // Keep the original date, even when the new DTSTART is on a different weekday.
             let candidate = original.date().and_time(original.time().overflowing_add_signed(clock_shift).0);
             if same_schedule || (changed_rule.is_none() && rules.iter().any(|rule| recurrence::has_rule_start(next_start, rule, candidate))) {
-                future.insert(if candidate == original { key.clone() } else { fmt_local(candidate) }, value.clone());
+                let key = if candidate == original { key.clone() } else { fmt_local(candidate) };
+                match future.entry(key) {
+                    serde_json::map::Entry::Occupied(_) => dropped += 1,
+                    serde_json::map::Entry::Vacant(slot) => { slot.insert(value.clone()); }
+                }
             } else { dropped += 1; }
         }
         if !future.is_empty() { n.insert("recurrenceOverrides".into(), Value::Object(future)); }
@@ -495,7 +409,6 @@ pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me
     if !n.contains_key("start") { n.insert("start".into(), json!(rid)); }
     n.insert("uid".into(), json!(calendar::new_uid()));
     n.insert("@type".into(), json!("Event"));
-    if let Some(p) = n.get("participants").cloned() { n.insert("participants".into(), asked_again(&p, me)); }
     (n, dropped)
 }
 
@@ -656,8 +569,8 @@ pub fn new_event_data(mut data: Map<String, Value>) -> Value {
 }
 
 /// Create an event in account `acc`; its server id.
-pub fn create(c: &Client, acc: &str, ev: Value, send: bool) -> Result<String, String> {
-    let r = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": send, "create": {"e": ev}}, "s"]]))?;
+pub fn create(c: &Client, acc: &str, ev: Value, _send: bool) -> Result<String, String> {
+    let r = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false, "create": {"e": ev}}, "s"]]))?;
     r[0][1]["created"]["e"]["id"].as_str().map(String::from).ok_or_else(|| crate::jmap::set_error(&r[0][1]["notCreated"]["e"]))
 }
 
@@ -675,8 +588,8 @@ pub fn update(c: &Client, id: &str, mut patch: Map<String, Value>, send: bool) -
     update_in_state(c, &acc, &sid, patch, send, None)
 }
 
-fn update_in_state(c: &Client, acc: &str, sid: &str, patch: Map<String, Value>, send: bool, state: Option<&str>) -> Result<(), String> {
-    let mut args = json!({"accountId": acc, "sendSchedulingMessages": send, "update": {sid: patch}});
+fn update_in_state(c: &Client, acc: &str, sid: &str, patch: Map<String, Value>, _send: bool, state: Option<&str>) -> Result<(), String> {
+    let mut args = json!({"accountId": acc, "sendSchedulingMessages": false, "update": {sid: patch}});
     if let Some(state) = state { args["ifInState"] = json!(state); }
     let r = c.call(json!([["CalendarEvent/set", args, "s"]]))?;
     let body = &r[0][1];
@@ -684,9 +597,9 @@ fn update_in_state(c: &Client, acc: &str, sid: &str, patch: Map<String, Value>, 
     if body["updated"].get(sid).is_some() { Ok(()) } else { Err("The server did not confirm the event update.".into()) }
 }
 
-pub fn destroy(c: &Client, id: &str, send: bool) -> Result<(), String> {
+pub fn destroy(c: &Client, id: &str, _send: bool) -> Result<(), String> {
     let (acc, sid) = server_ref(c, id);
-    let r = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": send, "destroy": [sid.clone()]}, "s"]]))?;
+    let r = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": false, "destroy": [sid.clone()]}, "s"]]))?;
     if r[0][1]["notDestroyed"][&sid].is_object() { return Err(crate::jmap::set_error(&r[0][1]["notDestroyed"][&sid])); }
     Ok(())
 }
@@ -793,7 +706,7 @@ fn save_split(c: &Client, path: &std::path::Path, mut pending: Value, state: &st
     write_split(path, &pending)?;
     let account = pending["account"].as_str().ok_or("The split has no account.")?;
     let reply = c.call(json!([["CalendarEvent/set", {"accountId": account, "ifInState": state,
-        "sendSchedulingMessages": pending["send"], "create": {"e": pending["next"]}}, "s"]]))?;
+        "sendSchedulingMessages": false, "create": {"e": pending["next"]}}, "s"]]))?;
     let body = &reply[0][1];
     if let Some(error) = body["notCreated"].get("e") { return Err(crate::jmap::set_error(error)); }
     let successor_id = body["created"]["e"]["id"].as_str().ok_or(SPLIT_REVIEW_NOTICE)?;
@@ -812,7 +725,7 @@ fn save_split(c: &Client, path: &std::path::Path, mut pending: Value, state: &st
 fn truncate_split(c: &Client, pending: &Value, state: &str) -> Result<(), String> {
     update_in_state(c, pending["account"].as_str().ok_or("The split has no account.")?,
         pending["id"].as_str().ok_or("The split has no original event ID.")?,
-        split_patch(pending)?.clone(), pending["send"] == true, Some(state))
+        split_patch(pending)?.clone(), false, Some(state))
 }
 
 #[derive(Clone, Debug)]
@@ -999,7 +912,7 @@ fn keep_original_at(c: &Client, path: &std::path::Path, uid: Option<&str>) -> Re
         } else if snapshot.original.as_ref().is_some_and(|original| split_schedule(original) == pending["before"]) {
             let id = successor["id"].as_str().ok_or("The server did not return the successor ID.")?;
             let r = c.call(json!([["CalendarEvent/set", {"accountId":pending["account"], "ifInState":snapshot.state,
-                "sendSchedulingMessages":pending["send"], "destroy":[id]}, "s"]]))?;
+                "sendSchedulingMessages":false, "destroy":[id]}, "s"]]))?;
             if let Some(error) = r[0][1]["notDestroyed"].get(id) { return Err(crate::jmap::set_error(error)); }
             if !r[0][1]["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|value| value == id)) {
                 return Err("The server did not confirm removal of the new series.".into());
@@ -1168,11 +1081,6 @@ pub fn delete_scoped(c: &Client, master: &Value, rid: &str, send: bool, choice: 
         1 => update(c, &mid, truncate_patch(master, rid), send),
         _ => destroy(c, &mid, send),
     }
-}
-
-/// Whether deleting an event tells its guests: the user organizes it and it has guests.
-pub fn delete_sends(e: &Value, me: &[String]) -> bool {
-    user_organizes(e, me) && e["participants"].as_object().is_some_and(|p| p.len() > 1)
 }
 
 // ---------------- quick create ----------------
@@ -1595,14 +1503,9 @@ mod tests {
         f.location = "https://meet.example/abc".into();
         f.description = "Agenda".into();
         let (d, send) = build_data(&f, None, None);
-        assert!(send);
-        let ps = d["participants"].as_object().unwrap();
-        assert_eq!(ps.len(), 3);
-        let org = ps.values().find(|p| p["roles"]["owner"] == true).unwrap();
-        assert_eq!(org["email"], "me@x.org");
-        assert_eq!(org["participationStatus"], "accepted");
-        assert!(org.get("name").is_none());
-        assert_eq!(d["organizerCalendarAddress"], "mailto:me@x.org");
+        assert!(!send);
+        assert!(d.get("participants").is_none());
+        assert!(d.get("organizerCalendarAddress").is_none());
         assert_eq!(d["recurrenceRules"][0]["interval"], 2);
         assert_eq!(d["useDefaultAlerts"], false);
         assert_eq!(d["alerts"].as_object().unwrap().values().next().unwrap()["trigger"]["offset"], "-PT15M");
@@ -1621,24 +1524,22 @@ mod tests {
         f.attendees = vec![p("", "ann@x.org")];
         f.location = "Room 2".into();
         let (d, _) = build_data(&f, Some(&ev), None);
-        // not moved: Ann keeps her id and answer, the place its id and coordinates
-        assert_eq!(d["participants"]["p1"]["participationStatus"], "accepted");
-        assert!(d["participants"].get("o").is_some());
+        assert!(d.get("participants").is_none());
         assert_eq!(d["locations"]["loc"]["name"], "Room 2");
         assert_eq!(d["locations"]["loc"]["coordinates"], "geo:1,2");
         assert!(d.get("freeBusyStatus").is_none() && d.get("status").is_none() && d.get("uid").is_none());
         assert!(d.get("organizerCalendarAddress").is_none());
-        // moved by the organizer: asked again
+        // Rescheduling leaves participation unchanged.
         let mut f2 = f.clone();
         f2.start = dt("2026-11-21T10:00:00");
         f2.end = dt("2026-11-21T11:30:00");
         let (d, _) = build_data(&f2, Some(&ev), None);
-        assert_eq!(d["participants"]["p1"]["participationStatus"], "needs-action");
-        // guests all removed: participants and organizer cleared
+        assert!(d.get("participants").is_none());
+        // An editor without guests leaves the original attendee data alone.
         let mut f3 = form();
         f3.location = "Room 1".into();
         let (d, _) = build_data(&f3, Some(&ev), None);
-        assert!(d["participants"].is_null() && d["organizerCalendarAddress"].is_null());
+        assert!(d.get("participants").is_none() && d.get("organizerCalendarAddress").is_none());
         assert!(d.get("locations").is_none());
         // a repeat removed takes the overrides along
         let mut series = ev.clone();
@@ -1658,11 +1559,6 @@ mod tests {
         let e = json!({"participants": {"a": {"calendarAddress": "mailto:boss@y.org", "roles": {"owner": true}, "name": "Boss"}, "b": {"email": "ann@x.org"}, "c": {"email": "ANN@x.org"}}});
         assert_eq!(event_organizer(&e), Some(p("Boss", "boss@y.org")));
         assert_eq!(attendees_of(&e), vec![p("", "ann@x.org")]);
-        let again = asked_again(&json!({"o": {"email": "boss@y.org", "roles": {"owner": true}, "participationStatus": "accepted"},
-            "m": {"email": "me@x.org", "participationStatus": "accepted"}, "a": {"email": "ann@x.org", "participationStatus": "declined"}}), &me);
-        assert_eq!(again["o"]["participationStatus"], "accepted");
-        assert_eq!(again["m"]["participationStatus"], "accepted");
-        assert_eq!(again["a"]["participationStatus"], "needs-action");
     }
 
     #[test]
@@ -1694,7 +1590,7 @@ mod tests {
         assert_eq!(n["recurrenceRules"][0]["count"], 7);
         assert_eq!(n["title"], "Stand-up (moved)");
         assert_ne!(n["uid"], "u1");
-        assert_eq!(n["participants"]["a"]["participationStatus"], "needs-action");
+        assert_eq!(n["participants"]["a"]["participationStatus"], "accepted");
         assert_eq!(n["start"], "2026-11-05T09:00:00");
         // all: the series moves as far as the occurrence did; an untouched repeat stays out
         let mut d2 = data.clone();
@@ -1752,6 +1648,7 @@ mod tests {
         let next = Value::Object(next);
         assert_eq!(dropped, 0);
         assert_eq!(next["recurrenceOverrides"], json!({
+            "2026-12-15T10:00:00":{"title":"Split instance"},
             "2026-12-22T10:00:00":{"excluded":true}, "2026-12-29T10:00:00":{"title":"Future override"}
         }));
         let from = parse_local("2026-12-15T00:00:00").unwrap();
@@ -1759,7 +1656,32 @@ mod tests {
         let occurrences = recurrence::occurrences(&next, from, to);
         assert_eq!(occurrences.iter().map(|o| fmt_local(o.start)).collect::<Vec<_>>(), ["2026-12-15T10:00:00", "2026-12-29T10:00:00"]);
         edit["recurrenceRule"]["frequency"] = json!("daily");
-        assert!(!following_series(&master, split, edit.as_object().unwrap(), &[]).0.contains_key("recurrenceOverrides"));
+        let (next, dropped) = following_series(&master, split, edit.as_object().unwrap(), &[]);
+        assert_eq!(next["recurrenceOverrides"], json!({"2026-12-15T10:00:00":{"title":"Split instance"}}));
+        assert_eq!(dropped, 2);
+    }
+
+    #[test]
+    fn weekly_split_keeps_the_extra_guest_on_the_split_occurrence_only() {
+        let split = "2026-12-15T09:00:00";
+        let first = "2026-12-15T10:00:00";
+        let extra = json!({"@type":"Participant","email":"guest@example.test","participationStatus":"accepted"});
+        let override_ = json!({"participants/extra": extra,"description":"Exception notes","duration":"PT2H"});
+        let master = json!({"start":"2026-12-01T09:00:00","duration":"PT1H","recurrenceRule":{"frequency":"weekly"},
+            "participants":{"regular":{"email":"regular@example.test"}},
+            "recurrenceOverrides":{split: override_,"2026-12-22T09:00:00":{"title":"Future exception"}}});
+        let data = json!({"start":first,"recurrenceRule":{"frequency":"weekly"}});
+        let (next, dropped) = following_series(&master, split, data.as_object().unwrap(), &[]);
+        assert_eq!(dropped, 0);
+        assert_eq!(next["recurrenceOverrides"][first], override_);
+        assert_eq!(next["recurrenceOverrides"]["2026-12-22T10:00:00"]["title"], "Future exception");
+        assert_eq!(next["participants"], master["participants"]);
+        assert_eq!(truncate_patch(&master, split)[&format!("recurrenceOverrides/{split}")], Value::Null);
+
+        let data = json!({"start":first,"recurrenceRule":{"frequency":"daily"}});
+        let (next, dropped) = following_series(&master, split, data.as_object().unwrap(), &[]);
+        assert_eq!(dropped, 1);
+        assert_eq!(next["recurrenceOverrides"], json!({first:override_}));
     }
 
     #[test]

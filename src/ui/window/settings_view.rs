@@ -146,7 +146,8 @@ impl Shell {
             None => Page::new(store, account),
         };
         let mut page = page;
-        if let Session::Live { client, .. } = &self.session { page.memory_login = client.login.as_ref().map(|id| id.key.clone()); }
+        let login = self.rec_account();
+        page.login = (!login.is_empty()).then_some(login);
         page.accounts_only = matches!(self.session, Session::SignIn(_));
         if page.accounts_only {
             page.tabs.retain(|tab| tab.id == "account");
@@ -395,9 +396,8 @@ impl Shell {
                 if let Some(id) = self.open.clone().filter(|_| self.searching.is_none()) { self.open_folder(cx, &id); }
             }
             // what the sidebar's rows show, and the badge in the window title and on the taskbar
-            "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "showSharedMailAccounts"
-            | "compactSharedMailboxes" | "enableUnifiedMailbox" => self.folders_changed(cx),
-            "unifiedCrossAccount" | "includeGroupInUnified" if mail::showing_unified() => self.reload_list(),
+            "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "enableUnifiedMailbox" => self.folders_changed(cx),
+            "unifiedCrossAccount" if mail::showing_unified() => self.reload_list(),
             "faviconUnreadBadge" | "unreadBadgeAllAccounts" => { cx.set_title(&mail::window_title()); self.update_badge(cx); }
             // what a list row shows: the rows are built again from the same messages
             k if LIST_KEYS.contains(&k) => {
@@ -417,7 +417,7 @@ impl Shell {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
             if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e; }
         }
-        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition", "showSharedMailAccounts", "enableCalendarTasks"] { self.settings_applied(cx, key); }
+        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition", "enableCalendarTasks"] { self.settings_applied(cx, key); }
         if !mail::list_filter().is_null() && mail::list_collapsed() != mail::collapse_threads(&mail::list_filter()) {
             self.settings_applied(cx, "disableThreading");
         }
@@ -449,6 +449,11 @@ impl Shell {
 
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        if let Some(result) = self.settings_page.as_mut().and_then(|p| p.edit_other_addresses(key)) {
+            self.status = result.err().unwrap_or_default();
+            cx.request_redraw_all();
+            return;
+        }
         match key {
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
                 if self.draft_open_blocked(cx) { return; }
@@ -493,7 +498,7 @@ impl Shell {
                     cx.request_redraw_all();
                 }
             }
-            k if k.starts_with(crate::shared_mail::ACTION) => self.shared_setting(cx, k),
+            k if k.starts_with(crate::shared_mail::ACTION) => self.all_mail_setting(cx, k),
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
                 self.settings_server_load();
@@ -533,11 +538,12 @@ impl Shell {
                 let Some(path) = crate::automation::pick_files().and_then(|v| v.into_iter().next()) else { return };
                 let read = std::fs::read_to_string(&path).map_err(|e| e.to_string())
                     .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| "This file is not a settings export.".to_string()));
-                let mut done = Err(String::new());
-                if let Ok(v) = &read { settings::with_live(|s| done = s.import(v)); }
-                self.status = match read.and(done) {
-                    Ok(0) => { self.settings_reapply(cx); "Settings imported.".into() }
-                    Ok(n) => { self.settings_reapply(cx); format!("Settings imported; {n} entries this app does not use were left out.") }
+                let done = read.and_then(|v| settings::with_live(|s| s.import_backup(&v)));
+                self.status = match done {
+                    Ok(summary) => {
+                        if summary.applied { self.settings_reapply(cx); }
+                        summary.message()
+                    }
                     Err(e) => format!("Not imported: {e}"),
                 };
             }

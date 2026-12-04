@@ -354,8 +354,8 @@ pub enum Who {
 }
 
 /// The people of `to` (a comma list, groups in group syntax) for a greeting, with names from
-/// `contacts` (name, address) first. The user's own addresses (`own`: the login, every identity,
-/// the sender; as reply all leaves them out) are not greeted.
+/// `contacts` (name, address) first. The user's own addresses (`own`, including their other
+/// addresses and the sender) are excluded, as in Reply all.
 pub fn who(to: &str, contacts: &[(String, String)], own: &[String]) -> Who {
     let mine = |e: &str| own.iter().any(|o| o.trim().eq_ignore_ascii_case(e.trim()));
     let list = crate::recipients::parse_list(to);

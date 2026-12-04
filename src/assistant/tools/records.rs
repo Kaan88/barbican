@@ -8,12 +8,8 @@ pub(super) fn targets(ctx: &Ctx, cap: &str) -> Vec<Target> {
     let mut out = Vec::new();
     for login in ctx.mail.logins() {
         if !login.client.has(cap) { continue; }
-        let primary = login.client.account_for(cap);
-        out.push(Target::for_account(login.clone(), &primary));
-        for (id, account) in login.client.session["accounts"].as_object().into_iter().flatten() {
-            if *id != primary && account["accountCapabilities"].get(cap).is_some() {
-                out.push(Target::for_account(login.clone(), id));
-            }
+        if let Some(primary) = login.client.personal_account_for(cap) {
+            out.push(Target::for_account(login, &primary));
         }
     }
     out
