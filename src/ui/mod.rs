@@ -107,8 +107,6 @@ pub fn run(demo: bool) -> std::io::Result<()> {
         .native_children(true)
         // a test's window never takes the keyboard or comes to the front (`background`)
         .background(background::wanted());
-    #[cfg(windows)]
-    let _focus_guard = background::guard()?;
     let res = mdshared_ui::host::run(config, shell);
     post::close();
     // later launches no longer find this instance for their mailto: links

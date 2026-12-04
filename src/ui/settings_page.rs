@@ -1305,8 +1305,6 @@ impl Page {
         let h = if self.hc { anim.forget(("settings-nav-hover", i)); if want { 1.0 } else { 0.0 } } else { anim.toggle(("settings-nav-hover", i), want, document::HOVER) };
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
-        // Painter's ordinary text and icon calls expect straight colour. Fade the painted row
-        // as a whole so their antialiased edges are keyed together with the fill.
         super::fx::fade_fill(p, r, radius, pal.hover, h, |p| {
             p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
             p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
@@ -1481,15 +1479,12 @@ mod tests {
 
     use super::*;
 
-    #[derive(Clone, Copy)]
-    enum HoverFill { Plain, Snapshot, OverChrome }
-
     /// v32-flicker: the nav row's hover fade over the frosted side pane, as the screen shows it:
     /// drawn by the toolkit's painter on chrome marked for the backdrop (`frost::mark`), taken off
     /// the key as the host's present does (`frost::key_out`) and laid over a Mica colour `mica`
     /// as the compositor does (premultiplied over). Answers the shade at the row's right end for
-    /// each hover alpha and the frames as BGRA rows.
-    fn frosted_hover(dark: bool, mica: [u8; 3], fill: HoverFill, hs: &[f32]) -> (Vec<[u8; 3]>, Vec<Vec<u8>>) {
+    /// each `h` (`fx::fade_fill`, or the old single blended fill), and the frames as BGRA rows.
+    fn frosted_hover(dark: bool, mica: [u8; 3], old: bool, hs: &[f32]) -> (Vec<[u8; 3]>, Vec<Vec<u8>>) {
         use mdshared_ui::frost::{self, Key};
         let pal = crate::ui::metrics::Colours::resolve(if dark { "dark" } else { "light" }, None, "theme", "").pal;
         let key = Key::new(frost::key_colour(&pal), frost::veil(mdshared_app::backdrop::Backdrop::Mica));
@@ -1509,20 +1504,11 @@ mod tests {
                     p.icon(tab_icon("appearance"), 16.0, row.x + 22.0, row.cy(), pal.muted);
                     p.text(Face::Ui, 14.0, row.x + 39.0, row.cy() - 1.0, "Appearance", pal.muted, 160.0);
                 };
-                match fill {
-                    HoverFill::Plain => {
-                        p.rbox_a(row, 6.0, pal.hover, t);
-                        label(&mut p);
-                    }
-                    HoverFill::Snapshot => super::super::fx::fade_fill(&mut p, row, 6.0, pal.hover, t, label),
-                    HoverFill::OverChrome => {
-                        p.rbox_a_over_chrome(row, 6.0, pal.hover, t);
-                        label(&mut p);
-                        if t > 0.0 {
-                            let text = p.dev_rect(Rect::new(row.x + 12.0, row.y + 8.0, 165.0, 18.0));
-                            frost::finish_premultiplied(p.bmp, text);
-                        }
-                    }
+                if old {
+                    if t > 0.0 { p.rbox_a(row, 6.0, pal.hover, t); }
+                    label(&mut p);
+                } else {
+                    super::super::fx::fade_fill(&mut p, row, 6.0, pal.hover, t, label);
                 }
             }
             // the present: marked pixels off the key; then the compositor: premultiplied over Mica
@@ -1552,22 +1538,10 @@ mod tests {
         // a light and a dark Mica tinted by a blue wallpaper (the backdrop is not the flat key)
         let hs: Vec<f32> = (0..=20).map(|i| i as f32 / 20.0).collect();
         for (dark, mica) in [(false, [226u8, 232, 242]), (true, [30u8, 34, 46])] {
-            let (before, bf) = frosted_hover(dark, mica, HoverFill::Plain, &hs);
-            let (after, af) = frosted_hover(dark, mica, HoverFill::Snapshot, &hs);
+            let (before, bf) = frosted_hover(dark, mica, true, &hs);
+            let (after, af) = frosted_hover(dark, mica, false, &hs);
             let (old_step, at) = largest_step(&before);
             let (new_step, _) = largest_step(&after);
-            let (over_chrome, cf) = frosted_hover(dark, mica, HoverFill::OverChrome, &hs);
-            let (fill_step, _) = largest_step(&over_chrome);
-            assert!(fill_step <= 3, "dark {dark}: toolkit fill stepped by {fill_step}");
-            assert_eq!(over_chrome, after, "dark {dark}: compare away from the label");
-            // finish_premultiplied protects existing premultiplied ink. It cannot make
-            // ordinary Painter text and icon draws premultiplied after the fact.
-            let peak_label_delta = (1..hs.len() - 1).map(|i| {
-                (12..30).flat_map(|y| (43..135).map(move |x| (y * 220 + x) * 4))
-                    .flat_map(|p| p..p + 3)
-                    .map(|p| af[i][p].abs_diff(cf[i][p])).max().unwrap()
-            }).max().unwrap();
-            assert!(peak_label_delta > 12, "dark {dark}: text delta {peak_label_delta}");
             // the old fill jumps on the fade's last frame (from the tinted backdrop to the flat grey)
             assert_eq!(at, hs.len() - 1, "dark {dark}: {before:?}");
             assert!(old_step >= 8, "dark {dark}: the old fill's last step {old_step}: {before:?}");
@@ -1588,10 +1562,9 @@ mod tests {
                 let theme = if dark { "dark" } else { "light" };
                 crate::ui::shot::write_png(&dir.join(format!("settings-hover-mica-{theme}-before.png")), 220 * n, 42, &strip(&bf)).unwrap();
                 crate::ui::shot::write_png(&dir.join(format!("settings-hover-mica-{theme}-after.png")), 220 * n, 42, &strip(&af)).unwrap();
-                crate::ui::shot::write_png(&dir.join(format!("settings-hover-mica-{theme}-direct-fill-ordinary-ink.png")), 220 * n, 42, &strip(&cf)).unwrap();
                 let line = |v: &[[u8; 3]]| v.iter().map(|c| format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2])).collect::<Vec<_>>().join(" ");
                 let hs_line = hs.iter().map(|h| format!("{h:.2}  ")).collect::<String>();
-                std::fs::write(dir.join(format!("settings-hover-mica-{theme}.txt")), format!("h:      {hs_line}\nbefore: {}\nafter:  {}\nsnapshot step: {new_step}\ndirect fill step: {fill_step}\npeak label delta: {peak_label_delta}\n", line(&before), line(&after))).unwrap();
+                std::fs::write(dir.join(format!("settings-hover-mica-{theme}.txt")), format!("h:      {hs_line}\nbefore: {}\nafter:  {}\n", line(&before), line(&after))).unwrap();
             }
         }
     }

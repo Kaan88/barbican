@@ -1067,7 +1067,7 @@ impl Shell {
     /// After the frame: each card page in its slot (scrolled to the part that shows), parked under
     /// a popup or when its card is off screen, hidden when it shows nothing; and the open
     /// message's page told whether it is in a conversation and how far it is scrolled.
-    pub(super) fn place_card_webs(&mut self, cx: &mut Cx<'_, Msg>, on: bool, prime: Option<(&mdshared_text::Bitmap, Rect)>, closing_assistant: bool) {
+    pub(super) fn place_card_webs(&mut self, cx: &mut Cx<'_, Msg>, on: bool) {
         let conv = self.reader.conv.is_some();
         if !conv { self.rx.cards.marks.clear(); self.rx.cards.queue.clear(); self.rx.cards.unseen.clear(); self.rx.cards.to_mark.clear(); }
         else { self.conv_seen_now(cx); self.conv_marks_in_view(cx); }
@@ -1089,10 +1089,6 @@ impl Shell {
                     if (s.top - w.at).abs() >= 0.5 { w.web.at(s.top); w.at = s.top; }
                     let p = webview::placement(s.slot, true, covered);
                     w.web.place(cx, s.slot, p);
-                    if let (Some(Place::Shown), Place::Shown) = (w.place, p) {
-                        if closing_assistant { w.web.move_before_present(s.slot, cx.scale()); }
-                        else if let Some((bmp, damage)) = prime { w.web.prime_exposed_after_move(s.slot, cx.scale(), bmp, damage); }
-                    }
                     p
                 }
                 // alive off screen while the conversation shows (it keeps its height); hidden
@@ -1116,14 +1112,21 @@ impl Shell {
         for w in self.rx.cards.webs.iter_mut() { if w.owner.is_some() { w.release(&bg); } }
     }
 
-    /// Capture the shown card pages before the host parks them.
-    pub(super) fn capture_card_stills(&mut self, cx: &Cx<'_, Msg>) {
-        for w in &self.rx.cards.webs {
-            if w.place != Some(Place::Shown) { continue; }
-            if let (Some(img), Some(b)) = (w.web.capture(cx), w.owner.as_ref().and_then(|o| self.reader.cards.get_mut(o))) {
-                b.still = Some(img);
+    /// A popup just opened over the card pages: each takes its still first (as the open
+    /// message's page does), so it can be parked under the popup. `gone`: the popup went.
+    pub(super) fn card_stills(&mut self, cx: &mut Cx<'_, Msg>, now_covered: bool, was_covered: bool) {
+        if now_covered && !was_covered {
+            for w in &self.rx.cards.webs {
+                if w.place != Some(Place::Shown) { continue; }
+                if let (Some(img), Some(b)) = (w.web.capture(cx), w.owner.as_ref().and_then(|o| self.reader.cards.get_mut(o))) {
+                    // the window's own pixels under the page, before the host parks it (`MailWeb::prime`)
+                    w.web.prime(&img);
+                    b.still = Some(img);
+                }
             }
+            self.reader.card_stills = true;
         }
+        if !now_covered && was_covered && self.rx.cards.shots.is_empty() { self.reader.card_stills = false; }
     }
 
     /// The shows of the open message's page and of the card pages, as one number: it changes

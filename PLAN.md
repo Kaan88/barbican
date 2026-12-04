@@ -2418,6 +2418,12 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The list splitter and card scroll each recorded 2/24 on main and 1/12 on the candidate. The sidebar splitter and fold/unfold had zero flashes. The candidate had no blank Assistant returns in 132 opening and resize captures. Raw timelines, crops and mockshots are in `../review/img/v33-pin4/index.md`.
 - The full suite passed 2,295 unit tests and both integration tests, with 43 ignored. The release built with zero warnings. Both use the dedicated lane target and throwaway test state.
 
+### v33-pin4 pin12 isolation
+
+- Restored the reader and conversation-card priming, still handling, and call sites from `ed5e78f`. The only runtime differences are the `d9b4e7c` toolkit pin, the keyed folder drop mark, batched spelling geometry, the spelling cache scroll key, and the toolkit glyphs. The foreground veto was added to the benchmark copies only.
+- Guarded main recorded 2 and 3 opening flashes per 22, 1 and 2 resize flashes per 44, and 7 and 14 close clips per 22. The candidate recorded 2 and 2 openings, 4 and 4 resizes, and 6 and 12 closes. Opening and close were within the main spread when pooled. Resize exceeded both main runs with main's app code restored. No further workaround was applied and pin10 stays installed.
+- The capture JSON, timelines and crops are in `../review/img/v33-pin4/index.md`. Raw captures were kept on D with the same 96 dpi, fixture, and background guard on every run.
+
 ## v33-airail
 
 - The Assistant button sits above Notifications and shows its selected state while the Mail panel is visible. Its click and keyboard activation share Ctrl+Shift+Y, including focus and the pending-approval close prompt.

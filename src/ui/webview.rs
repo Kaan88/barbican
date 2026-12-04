@@ -271,7 +271,7 @@ mod imp {
     use mdshared_ui::child_window::{CaptureSource, DeviceBounds, Id as ChildId, SetBounds, Visibility};
     use mdshared_ui::gfx::Rect;
     use mdshared_ui::host::Cx;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::num::NonZeroIsize;
     use std::rc::{Rc, Weak};
     use std::sync::{Arc, Mutex};
@@ -314,48 +314,13 @@ mod imp {
         webview: Weak<WebView>,
         file: bool,
         visible: Cell<bool>,
-        bounds: Cell<Option<DeviceBounds>>,
-        moved_before_present: Cell<Option<DeviceBounds>>,
-        move_prime: RefCell<Option<(DeviceBounds, Vec<PrimePiece>)>>,
-    }
-
-    struct PrimePiece {
-        rect: (i32, i32, u32, u32),
-        bgra: Vec<u8>,
-    }
-
-    impl PrimePiece {
-        fn from_bitmap((x0, y0, x1, y1): (i32, i32, i32, i32), bmp: &mdshared_text::Bitmap) -> Option<Self> {
-            let (x0, y0) = (x0.max(0) as usize, y0.max(0) as usize);
-            let (x1, y1) = ((x1.max(0) as usize).min(bmp.width as usize), (y1.max(0) as usize).min(bmp.height as usize));
-            if x1 <= x0 || y1 <= y0 { return None; }
-            let stride = bmp.width as usize * 4;
-            let mut bgra = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
-            for y in y0..y1 {
-                let start = y * stride;
-                bgra.extend(bmp.pixels[start + 4*x0..start + 4*x1].chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]));
-            }
-            Some(Self { rect: (x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32), bgra })
-        }
     }
 
     impl SetBounds for WryBounds {
         fn set_device_bounds(&self, b: DeviceBounds) -> bool {
-            let pending = self.move_prime.take().filter(|(target, _)| *target == b);
-            if self.moved_before_present.take() == Some(b) { return true; }
-            let Some(w) = self.webview.upgrade() else { return false; };
-            if let Some((_, pieces)) = pending {
-                let hwnd = HWND(w.hwnd().0 as _);
-                // Wry sets the controller's bounds and queues an asynchronous window move. Here
-                // the move must finish first so the parent DC clips the new slot, not the old one.
-                if !move_synchronously(&w, b) { return false; }
-                // Write after the move, so the native copy of the child keeps its own pixels.
-                for piece in pieces { paint_child_pixels(hwnd, piece.rect, &piece.bgra, true); }
-            } else if w.set_bounds(wry::Rect { position: PhysicalPosition::new(b.x, b.y).into(), size: PhysicalSize::new(b.width as u32, b.height as u32).into() }).is_err() {
-                return false;
-            }
-            self.bounds.set(Some(b));
-            true
+            self.webview.upgrade().is_some_and(|w| {
+                w.set_bounds(wry::Rect { position: PhysicalPosition::new(b.x, b.y).into(), size: PhysicalSize::new(b.width as u32, b.height as u32).into() }).is_ok()
+            })
         }
 
         fn set_visible(&self, shown: bool) {
@@ -373,23 +338,6 @@ mod imp {
                 }
             }
         }
-    }
-
-    fn move_synchronously(w: &WebView, b: DeviceBounds) -> bool {
-        use windows::Win32::Foundation::RECT;
-        let hwnd = HWND(w.hwnd().0 as _);
-        // SAFETY: this UI thread owns the controller and its container HWND.
-        unsafe {
-            w.controller().SetBounds(RECT { left: 0, top: 0, right: b.width, bottom: b.height })
-                .and_then(|()| SetWindowPos(hwnd, None, b.x, b.y, b.width, b.height, SWP_NOACTIVATE | SWP_NOZORDER))
-                .is_ok()
-        }
-    }
-
-    fn device_bounds(slot: Rect, scale: f32) -> DeviceBounds {
-        let edge = |v: f32| (v * scale).round() as i32;
-        let (x, y) = (edge(slot.x), edge(slot.y));
-        DeviceBounds { x, y, width: edge(slot.right()).saturating_sub(x), height: edge(slot.bottom()).saturating_sub(y) }
     }
 
     const FILE_ORIGIN: &str = "https://mdmail-file.localhost";
@@ -796,10 +744,7 @@ mod imp {
             unsafe { view.controller().add_AcceleratorKeyPressed(&handler, &mut token) }.map_err(refused)?;
             lock_down(&view).map_err(refused)?;
             if let Some(file) = &file { lock_file(&view, file, locked.clone()).map_err(refused)?; }
-            let adapter = Rc::new(WryBounds {
-                webview: Rc::downgrade(&view), file: file.is_some(), visible: Cell::new(false),
-                bounds: Cell::new(None), moved_before_present: Cell::new(None), move_prime: RefCell::new(None),
-            });
+            let adapter = Rc::new(WryBounds { webview: Rc::downgrade(&view), file: file.is_some(), visible: Cell::new(false) });
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
             let id = cx.register_child_with_bounds(raw, adapter.clone()).map_err(|e| format!("{e:?}"))?;
@@ -938,47 +883,8 @@ mod imp {
 
         /// Places the view for this frame (draw only).
         pub fn place(&self, cx: &mut Cx<'_, Msg>, slot: Rect, place: super::Place) {
-            self._adapter.move_prime.take();
             let vis = match place { super::Place::Shown => Visibility::Shown, super::Place::Parked => Visibility::Parked, super::Place::Hidden => Visibility::Hidden };
             let _ = cx.place_child(self.id, slot, vis);
-        }
-
-        /// Assistant close follows the older host's order for a shown-to-shown child. Once the
-        /// child has moved, the host clips its reveal to the child already in the destination.
-        /// The queued placement still updates the host's record of the slot.
-        pub fn move_before_present(&self, slot: Rect, scale: f32) {
-            let target = device_bounds(slot, scale);
-            if self._adapter.bounds.get() == Some(target) || target.width <= 0 || target.height <= 0 { return; }
-            if move_synchronously(&self.view, target) {
-                self._adapter.bounds.set(Some(target));
-                self._adapter.moved_before_present.set(Some(target));
-            }
-        }
-
-        /// Retain the parent pixels exposed by a shown-to-shown resize for the placement adapter.
-        pub fn prime_exposed_after_move(&self, slot: Rect, scale: f32, bmp: &mdshared_text::Bitmap, damage: Rect) {
-            let Some(old) = self._adapter.bounds.get() else { return; };
-            let edge = |v: f32| (v * scale).round() as i32;
-            let target = device_bounds(slot, scale);
-            if target == old || target.width <= 0 || target.height <= 0 { return; }
-            let (l, t) = (target.x, target.y);
-            let (r, b) = (l.saturating_add(target.width), t.saturating_add(target.height));
-            let (x0, y0) = (old.x, old.y);
-            let (x1, y1) = (x0.saturating_add(old.width), y0.saturating_add(old.height));
-            let middle_top = t.clamp(y0, y1);
-            let middle_bottom = b.clamp(y0, y1);
-            let strips = [
-                (x0, y0, x1, middle_top),
-                (x0, middle_bottom, x1, y1),
-                (x0, middle_top, l.clamp(x0, x1), middle_bottom),
-                (r.clamp(x0, x1), middle_top, x1, middle_bottom),
-            ];
-            let (dx0, dy0) = (edge(damage.x), edge(damage.y));
-            let (dx1, dy1) = (edge(damage.right()), edge(damage.bottom()));
-            let pieces: Vec<_> = strips.into_iter().filter_map(|(x0, y0, x1, y1)| {
-                PrimePiece::from_bitmap((x0.max(dx0), y0.max(dy0), x1.min(dx1), y1.min(dy1)), bmp)
-            }).collect();
-            if !pieces.is_empty() { self._adapter.move_prime.replace(Some((target, pieces))); }
         }
 
         /// The page's picture as it is on screen now (before a popup covers it): RGBA, or None
@@ -989,9 +895,13 @@ mod imp {
             Some((img.width, img.height, img.rgba))
         }
 
-        /// Writes the Files preview's RGBA still under its WebView just before it parks.
-        /// The v32-flicker workaround is kept for Files while its PDF captures still show
-        /// startup flashes. The native toolkit reveal covers the reader and cards.
+        /// Writes `still` (RGBA, the view's size) into the window's own pixels under the view, just
+        /// before the view is parked (v32-flicker). The window's frame is copied to the screen with
+        /// its children clipped out, so under a shown view its pixels are whatever was last copied
+        /// there while nothing covered it: the frame that showed the last menu, or the reader as it
+        /// loaded. The host moves the view away before it copies the new frame, and the compositor
+        /// can show those old pixels for a frame in between (a flash of an old menu or of a blank
+        /// page under a new menu). With the still painted there first, that frame shows the page.
         /// Nothing when the view's place on screen does not match the still's size.
         pub fn prime(&self, still: &(u32, u32, Vec<u8>)) {
             use windows::Win32::Foundation::{POINT, RECT};
@@ -1011,7 +921,7 @@ mod imp {
             };
             if at[1].x - at[0].x != *w as i32 || at[1].y - at[0].y != *h as i32 { return; }
             let bgra: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
-            paint_child_pixels(hwnd, (at[0].x, at[0].y, *w, *h), &bgra, false);
+            self.paint_under((at[0].x, at[0].y, *w, *h), &bgra);
         }
 
         /// The view is about to be shown at `slot` (it was hidden or parked): the frame's own pixels
@@ -1020,10 +930,41 @@ mod imp {
         /// copied to the screen with the view clipped out: without this, the window as it was
         /// before (the Files list behind a new preview) shows through it for a few frames.
         pub fn prime_show(&self, slot: Rect, scale: f32, bmp: &mdshared_text::Bitmap) {
-            let edge = |v: f32| (v * scale).round() as i32;
-            let rect = (edge(slot.x), edge(slot.y), edge(slot.right()), edge(slot.bottom()));
-            if let Some(piece) = PrimePiece::from_bitmap(rect, bmp) {
-                paint_child_pixels(HWND(self.view.hwnd().0 as _), piece.rect, &piece.bgra, false);
+            let edge = |v: f32| (v * scale).round() as i64;
+            let (x0, y0) = (edge(slot.x).max(0), edge(slot.y).max(0));
+            let (x1, y1) = (edge(slot.right()).min(bmp.width as i64), edge(slot.bottom()).min(bmp.height as i64));
+            if x1 <= x0 || y1 <= y0 { return; }
+            let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+            let stride = bmp.width as usize * 4;
+            let mut rows = Vec::with_capacity(w * h * 4);
+            for y in y0 as usize..y1 as usize {
+                let o = y * stride + x0 as usize * 4;
+                rows.extend(bmp.pixels[o..o + w * 4].chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]));
+            }
+            self.paint_under((x0 as i32, y0 as i32, w as u32, h as u32), &rows);
+        }
+
+        /// Writes `bgra` (`w` x `h` opaque pixels) at device `x, y` of the window's own pixels,
+        /// under its children: a cache DC with no DCX_CLIPCHILDREN.
+        fn paint_under(&self, (x, y, w, h): (i32, i32, u32, u32), bgra: &[u8]) {
+            use windows::Win32::Graphics::Gdi::{GdiFlush, GetDCEx, ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DCX_CACHE, DIB_RGB_COLORS};
+            // tools/flicker's A/B switch (automation runs only): the build as it was without it
+            if crate::automation::enabled() && std::env::var_os("MDMAIL_FLICKER_NO_PRIME").is_some() { return; }
+            if w == 0 || h == 0 || bgra.len() != w as usize * h as usize * 4 { return; }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+                ..Default::default()
+            };
+            // SAFETY: handles of this thread's windows; the DIB rows are `w` x `h` 32-bit pixels we
+            // own for the length of the call; the cache DC is released on every path.
+            unsafe {
+                let root = GetAncestor(HWND(self.view.hwnd().0 as _), GA_ROOT);
+                if root.is_invalid() { return; }
+                let dc = GetDCEx(Some(root), None, DCX_CACHE);
+                if dc.is_invalid() { return; }
+                SetDIBitsToDevice(dc, x, y, w, h, 0, 0, 0, h, bgra.as_ptr().cast(), &info, DIB_RGB_COLORS);
+                let _ = GdiFlush();
+                ReleaseDC(Some(root), dc);
             }
         }
 
@@ -1064,27 +1005,6 @@ mod imp {
         pub fn forget(self, cx: &mut Cx<'_, Msg>) {
             if self.file.is_some() { self.focus(false); }
             cx.unregister_child(self.id);
-        }
-    }
-
-    fn paint_child_pixels(hwnd: HWND, (x, y, w, h): (i32, i32, u32, u32), bgra: &[u8], clip_children: bool) {
-        use windows::Win32::Graphics::Gdi::{GdiFlush, GetDCEx, ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DCX_CACHE, DCX_CLIPCHILDREN, DIB_RGB_COLORS};
-        if crate::automation::enabled() && std::env::var_os("MDMAIL_FLICKER_NO_PRIME").is_some() { return; }
-        if w == 0 || h == 0 || bgra.len() != w as usize * h as usize * 4 { return; }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
-            ..Default::default()
-        };
-        let flags = if clip_children { DCX_CACHE | DCX_CLIPCHILDREN } else { DCX_CACHE };
-        // SAFETY: this thread owns the windows and the DIB. The cache DC is released once.
-        unsafe {
-            let root = GetAncestor(hwnd, GA_ROOT);
-            if root.is_invalid() { return; }
-            let dc = GetDCEx(Some(root), None, flags);
-            if dc.is_invalid() { return; }
-            SetDIBitsToDevice(dc, x, y, w, h, 0, 0, 0, h, bgra.as_ptr().cast(), &info, DIB_RGB_COLORS);
-            let _ = GdiFlush();
-            ReleaseDC(Some(root), dc);
         }
     }
 
@@ -1137,8 +1057,6 @@ impl MailWeb {
     pub fn capture(&self, _cx: &mdshared_ui::host::Cx<'_, super::Msg>) -> Option<(u32, u32, Vec<u8>)> { None }
     pub fn prime(&self, _still: &(u32, u32, Vec<u8>)) {}
     pub fn prime_show(&self, _slot: Rect, _scale: f32, _bmp: &mdshared_text::Bitmap) {}
-    pub fn prime_exposed_after_move(&self, _slot: Rect, _scale: f32, _bmp: &mdshared_text::Bitmap, _damage: Rect) {}
-    pub fn move_before_present(&self, _slot: Rect, _scale: f32) {}
     pub fn preview(&mut self) -> Result<u64, String> { Err("no HTML view".into()) }
     pub fn focus(&self, _into: bool) {}
     pub fn forget(self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}

@@ -4714,7 +4714,7 @@ impl App for Shell {
             }
         }
         // the HTML view in its slot (shown, parked under a popup, hidden)
-        self.place_web(cx, &f, p.bmp, damage);
+        self.place_web(cx, &f);
         self.files_place_preview(cx, p.bmp, damage);
         // the frame recorder (`rec start`, automation only): the bitmap as this call leaves it
         if super::framerec::recording() {

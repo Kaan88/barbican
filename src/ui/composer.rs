@@ -2366,19 +2366,13 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let line_h = m.composer_text_size() * BODY_LINE;
         // text below a folded quote is shown below the pill (as it is sent): the pill goes on the
         // blank line after the text above it
-        let low = body_bottom - 4.0 - strip + (strip - QUOTE_HIT_H) / 2.0;
         let shown = c.body.text();
-        let under = if shown.len() > 20_000 {
-            low
-        } else {
-            let shown = c.quote.as_ref().and_then(|q| q.gap_at(shown)).map_or(shown, |at| &shown[..at]);
-            let mut rows = 0.0;
-            for line in shown.split('\n') {
-                rows += (p.measure(Face::Ui, m.composer_text_size(), line) / inner.w).ceil().max(1.0);
-                if inner.y + rows * line_h + 4.0 >= low { break; }
-            }
-            inner.y + rows * line_h + 4.0
+        let shown = c.quote.as_ref().and_then(|q| q.gap_at(shown)).map_or(shown, |at| &shown[..at]);
+        let rows: f32 = if c.body.text().len() > 20_000 { 1e4 } else {
+            shown.split('\n').map(|l| (p.measure(Face::Ui, m.composer_text_size(), l) / inner.w).ceil().max(1.0)).sum()
         };
+        let low = body_bottom - 4.0 - strip + (strip - QUOTE_HIT_H) / 2.0;
+        let under = inner.y + rows * line_h + 4.0;
         let r = Rect::new(x + BODY_PAD_X - 2.0, under.min(low), QUOTE_HIT_W, QUOTE_HIT_H);
         let lit = hot(Part::Quote) && c.busy.is_none();
         let v = Rect::new(r.cx() - QUOTE_W / 2.0, r.cy() - QUOTE_H / 2.0, QUOTE_W, QUOTE_H);

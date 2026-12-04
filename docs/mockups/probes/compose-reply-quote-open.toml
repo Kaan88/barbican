@@ -4,7 +4,6 @@
 # answers "no quote" (a failed step) when the reply has no pill.
 mock = "compose-inline"
 theme = "dark"
-demo = "mockups"
 steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "open 0", "tool reply", "sleep 0.8", "composer set body Sounds good, see you Thursday.", "composer quote", "sleep 0.5"]
 
 [[probe]]

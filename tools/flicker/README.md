@@ -33,18 +33,8 @@ excursions too.
 page open (the reader's, a conversation card's, a Files preview), each switch its own recording
 (`<surface>-to-dark-K`, `-to-light-K`, `FLICKER_TRIALS`, default 6).
 
-`web-splitters`, `web-sidebar`, `web-assistant` and `web-card-scroll` exercise reader and card slot
-changes. Each step is a separate recording (`FLICKER_TRIALS`, default 6). `slots.json` records the
-reader probe and native child rectangles before and after the step, including which children stayed
-visible. Compare the part of each old slot outside the new slots with the final parent frame.
-
-`park-restyle` switches theme as a body menu fades out and immediately opens a second menu.
-`park-restyle-return` verifies the first menu is closed and the page is still parked, then switches
-theme and lets the page return by itself. Both alternate from the starting theme.
-
-`MDMAIL_FLICKER_NO_PRIME=1` (automation runs only) disables the GDI primer for Files and the
-exposed reader or card strip during Assistant opening and resizing, sidebar dragging, and
-conversation scrolling. Use the same switch for reader and card A/B on earlier executables.
+`MDMAIL_FLICKER_NO_PRIME=1` (automation runs only) turns off `MailWeb::prime`/`prime_show`, for
+the before/after of the pages' park and show.
 
 What the in-app recording cannot see: the frosted chrome under Mica is keyed only while the window
 has the focus, and a background test window never does. The Settings hover fix is shown by

@@ -132,11 +132,6 @@ pub struct Rx {
     /// The pages' shows when they were parked (`Shell::page_shows`): one shown again while
     /// parked has a stale still, so the pages come back rather than linger under it.
     pub parked_shows: u64,
-    /// Keeps the captured pages in the parent bitmap through every damage piece of the frame
-    /// that shows the native children again. The host reveals the bitmap before moving them.
-    return_stills: Option<Instant>,
-    assistant_width: f32,
-    conversation_scroll: f64,
     /// How the last still was made.
     pub capture: String,
     pub preview: Option<(u64, Purpose)>,
@@ -310,19 +305,18 @@ impl Shell {
         // pages before they return shows them, not the menu (v32-flicker)
         // A page shown again while parked (a theme change, remote content let in) has a stale
         // still: no lingering then, so a popup that opens next captures the page afresh
-        let was_covered = self.rx.covered;
-        let same_pages = !open && was_covered && self.page_shows() == self.rx.parked_shows;
-        let lingering = same_pages && (self.rx.open_last || self.popup_fading());
+        let lingering = !open && self.rx.covered && (self.rx.open_last || self.popup_fading())
+            && self.page_shows() == self.rx.parked_shows;
         self.rx.open_last = open;
         let covered = open || lingering;
         let shown = self.rx.place == Some(Place::Shown);
-        if covered && !was_covered {
-            self.rx.parked_shows = self.page_shows();
-        }
-        if covered && !was_covered && shown && self.reader.html {
+        if covered && !self.rx.covered { self.rx.parked_shows = self.page_shows(); }
+        if covered && !self.rx.covered && shown && self.reader.html {
             let img = self.web.as_ref().and_then(|w| w.capture(cx));
             match img {
                 Some(i) => {
+                    // the window's own pixels under the page, before the host parks it (`MailWeb::prime`)
+                    if let Some(w) = self.web.as_ref() { w.prime(&i); }
                     self.reader.still = Some(i);
                     self.reader.show_still = true;
                     self.rx.capture = "capture_child (Parent): real pixels".into();
@@ -333,41 +327,20 @@ impl Shell {
                 }
             }
         }
-        if covered {
-            if !was_covered {
-                self.capture_card_stills(cx);
-                self.reader.card_stills = true;
-            }
-            self.rx.return_stills = None;
-        } else if same_pages && (self.reader.show_still || self.reader.card_stills && !self.reader.card_slots.is_empty()) {
-            // Until WebView2 draws again, the child may show the pixels supplied by the host.
-            self.rx.return_stills = Some(cx.now());
-            cx.request_redraw_all();
-        } else if was_covered || self.rx.return_stills.is_some_and(|frame| frame != cx.now()) {
-            self.rx.return_stills = None;
-            if self.rx.shots.is_empty() { self.reader.show_still = false; }
-            if !self.card_shots_pending() { self.reader.card_stills = false; }
-        }
+        if !covered && self.rx.covered && self.rx.shots.is_empty() { self.reader.show_still = false; }
+        let was = self.rx.covered;
+        self.card_stills(cx, covered, was);
         self.rx.covered = covered;
     }
 
     /// After the frame: the view goes in its slot (shown, parked under a popup, or hidden).
-    pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame, bmp: &mdshared_text::Bitmap, damage: Rect) {
+    pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame) {
         // parked after its popup closed (`web_before_draw`): the next frame brings the pages (the
         // reader's, the cards', the Files preview's) back once nothing fades over them any more
-        if self.rx.covered && !self.rx.open_last && !self.popup_fading() {
-            cx.request_redraw_all();
-        }
+        if self.rx.covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
         let shown = self.reader_shown() && self.view == RailItem::Mail;
-        let width = f.assistant.w;
-        let previous = std::mem::replace(&mut self.rx.assistant_width, width);
-        let scroll = self.reader.scroll.offset().1;
-        let previous_scroll = std::mem::replace(&mut self.rx.conversation_scroll, scroll);
-        let conversation_moved = self.reader.conv.is_some() && scroll != previous_scroll;
-        let closing_assistant = previous > 0.0 && width == 0.0;
-        let prime = ((width > 0.0 && width != previous) || self.side.dragging() || conversation_moved).then_some((bmp, damage));
-        self.place_card_webs(cx, shown, prime, closing_assistant);
+        self.place_card_webs(cx, shown);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
         let on = shown && self.reader.html && self.reader.is_ready();
@@ -379,10 +352,6 @@ impl Shell {
         }
         let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), self.rx.covered);
         w.place(cx, slot.unwrap_or_default(), place);
-        if let (Some(slot), Some(Place::Shown), Place::Shown) = (slot, self.rx.place, place) {
-            if closing_assistant { w.move_before_present(slot, cx.scale()); }
-            else if let Some((bmp, damage)) = prime { w.prime_exposed_after_move(slot, cx.scale(), bmp, damage); }
-        }
         self.rx.place = Some(place);
     }
 
