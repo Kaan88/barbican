@@ -198,7 +198,7 @@ fn put(o: &mut Map<String, Value>, k: &str, v: Value) { if v.is_null() { o.remov
 
 /// The name, single fields and every section built from the form, starting from the card's
 /// own entries so properties the form does not show survive (Bulwark contact-form).
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Form {
     pub prefix: String, pub given: String, pub middle: String, pub surname: String, pub suffix: String, pub nickname: String,
     pub org: String, pub dept: String, pub job_title: String, pub role: String, pub notes: String,

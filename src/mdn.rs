@@ -175,31 +175,32 @@ pub fn auto_send_ok(m: &Value) -> bool {
 
 /// Messages a receipt went out for in this run: `$MDNSent` is the durable record, this keeps a
 /// failed flag write from sending a second receipt on the next open.
-static SENT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[derive(PartialEq, Eq)]
+struct ReceiptKey { login: String, account: String, email: String }
+
+static SENT: std::sync::Mutex<Vec<ReceiptKey>> = std::sync::Mutex::new(Vec::new());
 
 /// A receipt for message `id` is being sent: it counts as sent for this run at once, so a body
 /// shown again meanwhile neither asks nor sends a second one. [`unmark_sent`] takes it back when
 /// the send failed.
-pub fn mark_sent(id: &str) {
-    let id = receipt_key(id);
+pub fn mark_sent(owner: &crate::jmap::Client, id: &str) {
+    let id = receipt_key(owner, id);
     let mut s = SENT.lock().unwrap_or_else(|e| e.into_inner());
     if !s.iter().any(|x| *x == id) { s.push(id); }
 }
 
-pub fn unmark_sent(id: &str) {
-    let id = receipt_key(id);
+pub fn unmark_sent(owner: &crate::jmap::Client, id: &str) {
+    let id = receipt_key(owner, id);
     SENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != id);
 }
 
-pub fn sent_this_run(id: &str) -> bool { let id = receipt_key(id); SENT.lock().unwrap().iter().any(|x| *x == id) }
+pub fn sent_this_run(owner: &crate::jmap::Client, id: &str) -> bool {
+    SENT.lock().unwrap().contains(&receipt_key(owner, id))
+}
 
-/// What a receipt is remembered by: the account and the message's id. The account on screen's
-/// message is the same whether it is listed by its own id or as a unified row of its own login;
-/// another account's (a unified row of another login or a shared account) carries that account,
-/// so bob's "m1" never stands for alice's "m1".
-fn receipt_key(id: &str) -> String {
-    let real = crate::unified::real_id(id);
-    if crate::mail::foreign(id) { format!("{}\u{1f}{real}", crate::unified::row_source_key(id).unwrap_or_default()) } else { real.to_string() }
+/// Use the message's resolved client for both ordinary and unified rows.
+fn receipt_key(owner: &crate::jmap::Client, id: &str) -> ReceiptKey {
+    ReceiptKey { login: owner.login_key().to_owned(), account: owner.account.clone(), email: crate::unified::real_id(id).to_owned() }
 }
 
 /// Whether the open message should offer a receipt (Bulwark shouldOfferReadReceipt): it asks for
@@ -226,7 +227,7 @@ pub fn pick_identity<'a>(identities: &'a [Value], m: &Value) -> Option<&'a Value
 /// the account the message is in (`c` itself, or `c` scoped to a shared account): the flag goes
 /// there, on that message, never on the same id in another account.
 pub fn send(c: &crate::jmap::Client, owner: &crate::jmap::Client, m: &Value, automatic: bool) -> Result<(), String> {
-    if crate::reader::login_of(c) != crate::reader::login_of(owner) { return Err("The receipt would go out from another login than the message's.".into()); }
+    if c.login_key() != owner.login_key() { return Err("The receipt would go out from another login than the message's.".into()); }
     let headers = m["headers"].as_array().cloned().unwrap_or_default();
     let to = requested_by(&headers).ok_or("The message asks for no receipt.")?;
     let identities = c.identities()?;
@@ -266,8 +267,7 @@ pub fn send(c: &crate::jmap::Client, owner: &crate::jmap::Client, m: &Value, aut
     // remembered for this run so the message does not ask (or auto-send) again
     let listed = m["id"].as_str().unwrap_or("");
     let id = crate::unified::real_id(listed).to_string();
-    // remembered by account and id (`receipt_key`): `m`'s id is its list row's
-    mark_sent(listed);
+    mark_sent(owner, &id);
     if let Err(e) = owner.set_keyword(&[id], "$mdnsent", true) { eprintln!("read receipt sent, $MDNSent not set: {e}"); }
     Ok(())
 }
@@ -276,27 +276,31 @@ pub fn send(c: &crate::jmap::Client, owner: &crate::jmap::Client, m: &Value, aut
 mod tests {
     use super::*;
 
-    /// v31-xacct: bob's "m1" sent from the unified view does not count for alice's "m1", while
-    /// alice's own message is the same listed plain or as her unified row.
     #[test]
-    fn a_receipt_is_remembered_per_account() {
-        let bob = crate::unified::row_id("mdn-bob@example.test", None, "mdn-x1");
-        mark_sent(&bob);
-        assert!(sent_this_run(&bob));
-        assert!(!sent_this_run("mdn-x1"), "the account on screen's own mdn-x1 is another message");
-        unmark_sent(&bob);
-        mark_sent("mdn-x2");
-        assert!(sent_this_run("mdn-x2"));
-        unmark_sent("mdn-x2");
+    fn a_receipt_uses_the_resolved_login_and_account_across_views() {
+        let client = |base| crate::jmap::Client::fake(base, "same-account", &[], |_| panic!("no requests"));
+        let a = client("https://mdn-a.test");
+        let b = client("https://mdn-b.test");
+        let shared = a.scoped("other-account");
+        let tagged = crate::unified::row_id(a.login_key(), None, "mdn-x1");
+        mark_sent(&a, "mdn-x1");
+        assert!(sent_this_run(&a, &tagged));
+        assert!(!sent_this_run(&b, "mdn-x1"));
+        assert!(!sent_this_run(&shared, "mdn-x1"));
+        unmark_sent(&b, "mdn-x1");
+        assert!(sent_this_run(&a, "mdn-x1"));
+        unmark_sent(&a, &tagged);
     }
 
     #[test]
     fn a_receipt_in_flight_counts_as_sent_once() {
-        mark_sent("mdn-test-1"); mark_sent("mdn-test-1");
-        assert!(sent_this_run("mdn-test-1"));
-        assert_eq!(SENT.lock().unwrap().iter().filter(|x| *x == "mdn-test-1").count(), 1);
-        unmark_sent("mdn-test-1");
-        assert!(!sent_this_run("mdn-test-1"));
+        let c = crate::jmap::Client::fake("https://mdn-in-flight.test", "a", &[], |_| panic!("no requests"));
+        mark_sent(&c, "mdn-test-1"); mark_sent(&c, "mdn-test-1");
+        assert!(sent_this_run(&c, "mdn-test-1"));
+        let key = receipt_key(&c, "mdn-test-1");
+        assert_eq!(SENT.lock().unwrap().iter().filter(|x| **x == key).count(), 1);
+        unmark_sent(&c, "mdn-test-1");
+        assert!(!sent_this_run(&c, "mdn-test-1"));
     }
 
     #[test]

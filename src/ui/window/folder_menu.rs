@@ -75,11 +75,15 @@ pub enum Ask {
     CopyConversation { ids: Vec<String>, dest: crate::copymsg::Dest, generation: u64, conversations: usize },
     BlockSender { id: String, sender: String, rule: Value },
     ReplaceContact { name: String, address: String },
+    SaveEditor(EditorKind),
     /// Turning Trash or Junk retention on for one account (its `state_key`, shown as `label`):
     /// deleting for good from then on. Asked only after the user's own act (the days set in
     /// Settings, the folder note's "Turn on"); Cancel is the default (`default_choice`).
     Retention { account: String, label: String, role: String, folder: String, days: i64, revision: u64 },
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorKind { Contact, Calendar }
 
 impl Ask {
     fn default_choice(&self) -> crate::ui::confirm::Choice {
@@ -88,7 +92,7 @@ impl Ask {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AskHit { Yes, No }
+enum AskHit { Yes, No, SaveEditor(crate::ui::confirm::SaveChoice) }
 
 /// What a rename field names.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +107,7 @@ pub struct FolderUi {
     /// When the question came up: a careful one takes no input for [`ASK_SETTLE`] after.
     ask_at: Option<std::time::Instant>,
     ask_focus: crate::ui::confirm::Choice,
+    save_focus: crate::ui::confirm::SaveChoice,
     ask_hover: Option<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
     pub rename: Option<(Naming, Rename)>,
@@ -588,6 +593,7 @@ impl Shell {
     pub(super) fn ask_open(&mut self, a: Ask) {
         self.fm.empty_request += 1;
         self.fm.ask_focus = a.default_choice();
+        self.fm.save_focus = Default::default();
         self.fm.ask = Some(a);
         self.fm.ask_login = mail::view_login();
         self.fm.ask_at = Some(std::time::Instant::now());
@@ -696,6 +702,9 @@ impl Shell {
                 "Future messages from this sender will go to Junk.".into(), "Block sender"),
             Ask::ReplaceContact { .. } => ("Discard the contact you are editing?".into(),
                 "Unsaved changes to that contact will be lost.".into(), "Discard"),
+            Ask::SaveEditor(editor) => (
+                match editor { EditorKind::Contact => "Save changes to this contact?", EditorKind::Calendar => "Save changes to this event?" }.into(),
+                "Save or discard your changes before changing accounts.".into(), "Save"),
             Ask::Retention { label, role, days, .. } => { let (q, x) = crate::retention::question(role, *days, label); (q, x, "Turn on") }
         }
     }
@@ -703,6 +712,10 @@ impl Shell {
     /// The dialog's answer.
     pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
+        if let Ask::SaveEditor(editor) = a {
+            use crate::ui::confirm::SaveChoice;
+            return self.answer_editor_change(cx, editor, if yes { SaveChoice::Save } else { SaveChoice::Cancel });
+        }
         // retention: yes is kept; no keeps nothing (nothing is deleted, the note offers it again)
         if matches!(a, Ask::Delete(_) | Ask::TagDelete(_) | Ask::Empty { .. } | Ask::FolderRole { .. } | Ask::AfterFolderExport { .. })
             && !same_folder_login(&self.fm.ask_login, &mail::view_login())
@@ -796,7 +809,7 @@ impl Shell {
                     None => self.status = "The list changed. Check the selection and try again.".into(),
                 }
             }
-            Ask::Draft(_) | Ask::MaskedAddress(_) => {}
+            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) => {}
         }
         cx.request_redraw_all();
     }
@@ -806,6 +819,13 @@ impl Shell {
         let Some(a) = self.fm.ask.clone() else { return };
         let (title, text, yes) = self.ask_words(&a);
         let (w, h) = cx.size();
+        if matches!(a, Ask::SaveEditor(_)) {
+            let hover = match self.fm.ask_hover { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
+            let hits = crate::ui::confirm::draw_save(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
+                self.m.text, &title, &text, hover, self.fm.save_focus);
+            self.fm.ask_hits.extend(hits.map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
+            return;
+        }
         let (cancel, ok) = crate::ui::confirm::draw(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
             self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), false, self.fm.ask_focus);
         self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)];
@@ -830,8 +850,27 @@ impl Shell {
                 Event::Press { x, y, button: Button::Left, clicks: 1 } => match hit(self, *x, *y) {
                     Some(AskHit::Yes) => self.ask_answer(cx, true),
                     Some(AskHit::No) => self.ask_answer(cx, false),
+                    Some(AskHit::SaveEditor(choice)) => if let Ask::SaveEditor(editor) = a {
+                        self.fm.ask = None;
+                        self.answer_editor_change(cx, editor, choice);
+                    },
                     None => {}
                 },
+                Event::Key(k) if matches!(a, Ask::SaveEditor(_)) => {
+                    use crate::ui::confirm::SaveChoice;
+                    let choice = match k.name {
+                        Some(KeyName::Tab) => { self.fm.save_focus = self.fm.save_focus.step(k.mods.shift); None }
+                        Some(KeyName::Left | KeyName::Up) => { self.fm.save_focus = self.fm.save_focus.step(true); None }
+                        Some(KeyName::Right | KeyName::Down) => { self.fm.save_focus = self.fm.save_focus.step(false); None }
+                        Some(KeyName::Enter | KeyName::Space) if !k.repeat => Some(self.fm.save_focus),
+                        Some(KeyName::Escape) => Some(SaveChoice::Cancel),
+                        _ => None,
+                    };
+                    if let (Some(choice), Ask::SaveEditor(editor)) = (choice, a) {
+                        self.fm.ask = None;
+                        self.answer_editor_change(cx, editor, choice);
+                    }
+                }
                 Event::Key(k) => match k.name.as_ref().and_then(|name| self.fm.ask_focus.on_key(name, k.repeat)) {
                     Some(crate::ui::confirm::Key::Move(choice)) => self.fm.ask_focus = choice,
                     Some(crate::ui::confirm::Key::Answer(choice)) => self.ask_answer(cx, choice == crate::ui::confirm::Choice::Action),

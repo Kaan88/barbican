@@ -926,6 +926,7 @@ impl Shell {
     /// All switches to an existing row, including notification clicks, use the same guard.
     fn switch_account(&mut self, cx: &mut Cx<'_, Msg>, i: usize, then: Option<crate::notify::MailRef>) {
         let Some(account) = self.accounts.get(i).cloned() else { return; };
+        if !self.guard_editor_change(cx, dock::AccountChange::Switch(account.login.key.clone(), then.clone())) { return; }
         let Some(gen) = self.begin_account_transition(cx, format!("Switching to {}…", account.name)) else { return; };
         if self.demo {
             let delay = Duration::from_millis(std::env::var("MDMAIL_DEMO_SWITCH_DELAY_MS")
@@ -961,6 +962,7 @@ impl Shell {
     /// "Add account": this session is put aside (its account stays signed in) and the form comes
     /// up; Escape goes back to the account that was shown.
     fn add_account(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.guard_editor_change(cx, dock::AccountChange::Add) { return; }
         if self.begin_account_transition(cx, "Opening sign-in…".into()).is_none() { return; }
         self.finish_account_transition();
         self.signin = SignIn::default();
@@ -1018,6 +1020,7 @@ impl Shell {
         self.undo_stack.clear();
         self.clear_send_restore();
         self.comp.rcpt = None;
+        self.reset_masked_addresses();
         self.comp.mention_directory = None;
         self.comp.mention_directory_loading = false;
         self.comp.ids_pending = None;
@@ -1103,9 +1106,17 @@ impl Shell {
     /// the user signs in again and keeps it.
     fn push_rejected(&mut self, cx: &mut Cx<'_, Msg>, c: &Arc<jmap::Client>) {
         if !self.is_live(c) { return; }
+        self.end_rejected_session(cx);
+    }
+
+    fn end_rejected_session(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.write_open_composer_recovery() {
+            self.status = format!("The server turned the saved sign-in down. {}", crate::recovery::WRITE_FAILED);
+            return cx.request_redraw_all();
+        }
         {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) { *g = None; }
+            if matches!(&self.session, Session::Live { client } if g.as_ref().is_some_and(|c| Arc::ptr_eq(client, c))) { *g = None; }
         }
         // what runs for the session stops (live sync, settings sync, the admin binding, the
         // other accounts' pool); the account's data on this computer stays
@@ -1119,6 +1130,7 @@ impl Shell {
     /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
     /// just shows the form.
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.guard_editor_change(cx, dock::AccountChange::SignOut) { return; }
         if !self.prepare_account_change(cx) { return; }
         self.leave_settings();
         match &self.session {
@@ -3151,6 +3163,7 @@ impl Shell {
             },
             "screenshot" => "usage: screenshot PATH".into(),
             "shell" => self.describe(cx).to_string(),
+            "fixture-push-rejected" if self.demo => { self.end_rejected_session(cx); "ok".into() }
             // says `rest` on the status line, so as a toast (the toasts' probes)
             "toast" if !rest.is_empty() => { self.status = rest.into(); cx.request_redraw_all(); "ok".into() }
             "toast" => "usage: toast TEXT".into(),
@@ -4303,6 +4316,10 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if self.editor_write_pending() {
+            if matches!(event, Event::Resize { .. } | Event::Scale(_)) { cx.request_redraw_all(); }
+            return;
+        }
         if self.account_transition_active() {
             use mdshared_ui::a11y::{self, accesskit::Action};
             self.ai.native_input.take();

@@ -246,8 +246,12 @@ impl Shell {
         self.drain_launches(cx);
     }
 
+    fn launches_wait_for_account(&self) -> bool {
+        self.account_transition_active() || self.ov.adding || self.editor_change_pending()
+    }
+
     pub(super) fn drain_launches(&mut self, cx: &mut Cx<'_, Msg>) {
-        while !self.account_transition_active() && !self.ov.adding && self.fm.ask.is_none() {
+        while !self.launches_wait_for_account() && self.fm.ask.is_none() {
             if let Some(Launch::Link(_)) = self.launches.front() {
                 if self.composer.is_some() { return; }
                 if !self.has_folders() {
@@ -311,7 +315,7 @@ impl Shell {
     }
 
     pub(super) fn tray_command(&mut self, cx: &mut Cx<'_, Msg>, id: u32) {
-        if matches!(id, desk::NEW | desk::CHECK) && (self.account_transition_active() || self.ov.adding) {
+        if matches!(id, desk::NEW | desk::CHECK) && self.launches_wait_for_account() {
             self.launches.push_back(Launch::Tray(id));
         } else {
             self.run_tray_command(cx, id);
@@ -351,7 +355,7 @@ impl Shell {
     // ---------------- notifications ----------------
 
     pub(super) fn toast_activated(&mut self, cx: &mut Cx<'_, Msg>, a: notify::Activation) {
-        if self.account_transition_active() || self.ov.adding {
+        if self.launches_wait_for_account() {
             self.launches.push_back(Launch::Notification(a));
             return;
         }
@@ -438,7 +442,7 @@ impl Shell {
     /// A click on a mail notification: the window comes up, the message's account is shown, then
     /// its folder, then the message. Without a message id: that account's Inbox.
     pub(super) fn open_from_toast(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef) {
-        if self.account_transition_active() || self.ov.adding {
+        if self.launches_wait_for_account() {
             self.launches.push_back(Launch::OpenMail(r));
             return;
         }
