@@ -65,7 +65,10 @@ pub struct Metrics {
     pub text: f32,
     pub text_small: f32,
     pub text_label: f32,
+    pub text_caption: f32,
+    pub text_secondary: f32,
     pub text_title: f32,
+    pub text_display: f32,
     pub text_scale: f32,
     pub data_row_scale: f32,
     /// A pane's head (pane.rs HEAD).
@@ -128,7 +131,10 @@ impl Metrics {
         text: 13.0,
         text_small: 12.0,
         text_label: 11.0,
+        text_caption: 11.5,
+        text_secondary: 12.5,
         text_title: 14.0,
+        text_display: 28.0,
         text_scale: 1.0,
         data_row_scale: 1.0,
         pane_head: mdshared_ui::pane::HEAD,
@@ -150,10 +156,15 @@ impl Metrics {
         self.text = standard.text * scale;
         self.text_small = standard.text_small * scale;
         self.text_label = standard.text_label * scale;
+        self.text_caption = standard.text_caption * scale;
+        self.text_secondary = standard.text_secondary * scale;
         self.text_title = standard.text_title * scale;
+        self.text_display = standard.text_display * scale;
         self.text_subject = standard.text_subject * scale;
         self.text_body = standard.text_body * crate::a11y::A11y::from(&prefs.prefs, Default::default()).text_factor();
         self.mark_text = standard.mark_text * scale;
+        self.head_h = standard.head_h.max((self.text + self.text_small) * 1.25 + 8.0);
+        self.att_h = standard.att_h + 32.0 * (scale - 1.0).max(0.0);
         self.row_h = standard.row_h * scale.max(1.0);
         self.row_pitch = standard.row_pitch * scale.max(1.0);
         let density = match prefs.str("density", "regular").as_str() {

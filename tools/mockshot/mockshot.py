@@ -98,7 +98,7 @@ def window_size(cfg):
     return tuple(cfg.get("size", (W, H)))
 
 
-def render_mocks(jobs, out):
+def render_mocks(jobs, out, private_desktop=False):
     """Render each probe configuration and return the resolved tokens by theme."""
     from websockets.sync.client import connect
     data = out / "runtime" / "chrome"
@@ -106,10 +106,15 @@ def render_mocks(jobs, out):
     port_file = data / "DevToolsActivePort"
     port_file.unlink(missing_ok=True)
     env = dict(os.environ, TMP=str(data.parent), TEMP=str(data.parent))
-    p = subprocess.Popen([CHROME, "--headless", "--disable-gpu", "--disable-extensions", "--disable-background-networking",
-                          "--disable-breakpad", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars",
-                          "--remote-debugging-port=0", "--user-data-dir=" + str(data), "about:blank"],
-                         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    args = ["--headless", "--disable-gpu", "--disable-extensions", "--disable-background-networking",
+            "--disable-breakpad", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars",
+            "--remote-debugging-port=0", "--user-data-dir=" + str(data), "about:blank"]
+    if private_desktop:
+        from private_desktop import PrivateProcess
+        with (data.parent / "chrome.log").open("wb") as log:
+            p = PrivateProcess(CHROME, env, log, args)
+    else:
+        p = subprocess.Popen([CHROME, *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tie_to_job(p)
     tokens = {}
     try:
@@ -124,6 +129,8 @@ def render_mocks(jobs, out):
                 time.sleep(0.1)
         if ws is None:
             raise SystemExit("mockshot: headless Chrome did not start")
+        if private_desktop and not p.desktop_verified():
+            raise SystemExit("mockshot: Chrome did not start on the private desktop")
         seq = [0]
 
         def req(method, **params):
@@ -179,6 +186,8 @@ def render_mocks(jobs, out):
             p.wait(timeout=5)
         except Exception:
             p.kill()
+        if private_desktop:
+            p.close()
     return tokens
 
 
@@ -582,7 +591,7 @@ def main():
     ap.add_argument("--exe", default=os.environ.get("MOCKSHOT_EXE") or str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "release" / "mdmail.exe"))
     ap.add_argument("--out", default=str(REPO / "target" / "mockshot"))
     ap.add_argument("--port", type=int, default=8893)
-    ap.add_argument("--private-desktop", action="store_true", help="launch mdmail on an unswitched private Windows desktop")
+    ap.add_argument("--private-desktop", action="store_true", help="launch Chrome and mdmail on unswitched private Windows desktops")
     ap.add_argument("--check-only", action="store_true", help="no rendering or capture: check the PNGs in --out")
     ap.add_argument("--no-app", action="store_true", help="render the mocks and check the probes on them only")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -599,7 +608,7 @@ def main():
         tokens = json.loads(tok_file.read_text())
     else:
         print("rendering mockups ...")
-        tokens = render_mocks(cfgs.items(), out)
+        tokens = render_mocks(cfgs.items(), out, a.private_desktop)
         old = json.loads(tok_file.read_text()) if tok_file.exists() else {}
         old.update(tokens)
         tokens = old

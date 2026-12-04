@@ -2847,3 +2847,12 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - `ui::composer::interop_tests::deeply_nested_quotes_cost_a_bounded_work_and_size` (was `..._bounded_time_and_size`) no longer measures wall-clock time. The `rte::work` counter, compiled only for tests, counts one step per item the parsing loops look at (`tokenize`, `html_text_nested`, `quote_end`, `quote_html`, `import_with_quotes`), and the test bounds the steps by input size, plus an output-size bound. What it guards is unchanged: no stack overflow, the quote depth cap, balanced blockquote tags, bounded text and no quadratic pass over 740 KB of nested quotes.
 - Ran the test 20 times in a row: 20 passes, 0.12-0.13 s each.
 - Merged origin/main `4ca39bc` (v34-htmlcard) as `45100b3a`; CHANGELOG.md and PLAN.md kept both sides. Windows passed 2,271 unit tests and both integration tests with 44 ignored. The release built with zero warnings, and the privacy check passed.
+
+## v35-fontpass — polish font pass
+
+- Compared Bulwark’s Tailwind and CSS with the approved desktop mockups. The [mismatch table and toolkit requests](docs/mockups/v35-fontpass.md) record sizes, weights, leading and spacing by view.
+- mdmail now scales caption and secondary type, wraps the reader subject on narrow panes, and gives larger type space in the sender header, composer, Settings heading, contact profile, Files and confirmation cards. Calendar chips and timed events fit their available height. Assistant controls align their label and icon on the same centre line.
+- Review pairs are in `../review/img/v35-fontpass/`. Chrome and mdmail run on unswitched private desktops with an isolated mockups demo profile. The dedicated reader probe exercises 200% text at 520 × 520. Windows system High Contrast was left at the host’s setting.
+- Windows passed 2,271 unit tests and both integration tests, with 43 ignored. The release build emitted zero warnings. All 256 probes across 30 review screens and 42 probes across 12 adjacent reader and responsive screens passed in light and dark, with no focus changes.
+- Merged `3c9477c9`. Form, Menu, Table and dialog control scaling are deferred under S-fontSize. Selectable-text line height is the active toolkit request. The merged release built without warnings, and Windows passed 2,271 unit tests and both integration tests, with 44 ignored.
+- The merged build passed all 298 probes across 42 light and dark screens on unswitched private desktops. The review pairs and reports are in `../review/img/v35-fontpass/merge-3c9477c/`.

@@ -469,6 +469,7 @@ struct Geo {
     web: Option<Rect>,
     /// The scrolled view, on screen.
     view: Rect,
+    subject_bottom: f32,
     /// The body's paragraph, in content px.
     body: Rect,
     lines: Vec<Line>,
@@ -669,6 +670,7 @@ impl Reader {
         self.scroll_from = None;
         self.geo.cards.clear();
         self.geo.card_bodies.clear();
+        self.geo.subject_bottom = 0.0;
         self.still = None;
         self.show_still = false;
         self.web_waiting = false;
@@ -1428,7 +1430,25 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // the subject sits 18 px under the toolbar (kit .rhead padding), as the mock measures
     let mut y = 18.0;
     let subject_y = y;
-    y += if conv { 41.0 } else { 32.0 };
+    let subject_line = (m.text_subject * 1.25).round();
+    let head = rd.head.clone().unwrap_or_default();
+    let subject_room = (w - 48.0).max(0.0);
+    let first_end = if (w < 500.0 || m.text_scale > 1.0)
+        && p.measure(Face::Semibold, m.text_subject, &head.subject) > subject_room {
+        p.paragraph_lines_wrapped(Face::Semibold, m.text_subject, subject_room, &head.subject, pal.text, mdshared_ui::gfx::Wrap::Anywhere)
+            .first().map_or(head.subject.len(), |line| line.range.end)
+    } else {
+        head.subject.len()
+    };
+    let wrapped = first_end < head.subject.len();
+    let last_y = if wrapped { subject_y + subject_line } else { subject_y };
+    y = last_y + subject_line + 13.0;
+    let previous_bottom = std::mem::replace(&mut rd.geo.subject_bottom, y);
+    // When a resize wraps the subject at the top of the view, keep the header visible.
+    // Card anchors still hold their screen position when the user has scrolled down.
+    if previous_bottom > 0.0 && rd.scroll.offset().1 == 0.0 {
+        if let Some((_, screen_y)) = rd.anchor.as_mut() { *screen_y += y - previous_bottom; }
+    }
     let bar_y = y;
     if !top { y += m.toolbar_h + 4.0; }
     let entries: Vec<Entry> = rd.conv.as_ref().map(|c| c.entries()).unwrap_or_default();
@@ -1447,9 +1467,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let card_top = y;
     // in a conversation the open message is a card too: its head 14 in, 32 avatar
     let from_y = if conv { y + 15.0 } else { y };
-    let head = rd.head.clone().unwrap_or_default();
-    let mut lines_h: f32 = 20.0 + 18.0;
-    if !head.cc.is_empty() { lines_h += 18.0; }
+    let lines_h = sender_header_height(m, &head);
     let av_h = if conv { 32.0 } else { m.reader_avatar };
     y += if conv { 15.0 + lines_h.max(av_h) + 6.0 + 4.0 } else { lines_h.max(av_h) + 16.0 };
     let head_bottom = if conv { from_y + lines_h.max(av_h) + 6.0 } else { y };
@@ -1554,27 +1572,44 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let to_screen = move |r: Rect| Rect::new(r.x + view.x - ox, r.y + view.y - oy, r.w, r.h);
 
     let s = rd.scroll.scrolled(p, view);
-    // subject (one line, elided), the conversation's size and the flag
-    let star_w = 0.0;
-    // the tags as chips after the subject (kit .chip: 20 high, a 7 px dot and the name)
-    let chip_ws: Vec<f32> = head.tags.iter().map(|(_, n)| 8.0 + 7.0 + 5.0 + p.measure(Face::Ui, 11.5, n).min(90.0) + 8.0).collect();
-    let chips_w: f32 = chip_ws.iter().map(|w| w + 6.0).sum::<f32>() + if chip_ws.is_empty() { 0.0 } else { 4.0 };
+    let subject_cy = last_y + subject_line / 2.0;
     let n_conv = rd.conv.as_ref().map(|c| c.len()).unwrap_or(0);
     let count = if n_conv > 1 { format!("{n_conv} messages") } else { String::new() };
-    let count_w = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 16.0 };
+    let room = subject_room;
+    let count_w = if count.is_empty() { 0.0 } else { (p.measure(Face::Ui, m.text_small, &count) + 10.0).min(room / 3.0) };
+    // Keep a readable subject on narrow panes. Draw only the chips that fit beside it.
+    let last_start = if wrapped { first_end } else { 0 };
+    let last = &head.subject[last_start..];
+    let subject_w = p.measure(Face::Semibold, m.text_subject, last).min(room * 0.65);
+    let mut adornments = count_w;
+    let chip_ws: Vec<_> = head.tags.iter().map(|(_, name)| p.measure(Face::Ui, m.text_caption, name).min(90.0) + 28.0)
+        .take_while(|cw| {
+            adornments += cw + 10.0;
+            adornments <= room - subject_w
+        }).collect();
+    let chips_w = chip_ws.iter().map(|cw| cw + 10.0).sum::<f32>();
     let subject_hits = crate::search_ui::match_ranges(&head.subject, true);
-    let sw = super::list::draw_hit_text(p, &pal, Face::Semibold, m.text_subject, 24.0, subject_y + 14.0,
-        &head.subject, pal.text, w - 48.0 - star_w - count_w - chips_w, &subject_hits);
-    let mut cx0 = 24.0 + sw + 10.0;
-    for ((c, name), cw) in head.tags.iter().zip(&chip_ws) {
-        let chip = Rect::new(cx0, subject_y + 14.0 - 10.0, *cw, 20.0);
-        p.frame(chip, 10.0, pal.hover, pal.line);
-        p.rbox(Rect::new(chip.x + 8.0, chip.cy() - 3.5, 7.0, 7.0), 3.5, *c);
-        p.text(Face::Ui, 11.5, chip.x + 20.0, chip.cy(), name, pal.muted, cw - 28.0);
-        cx0 += cw + 6.0;
+    let line_hits = |start, end| subject_hits.iter().filter_map(|hit| {
+        let lo = hit.start.max(start);
+        let hi = hit.end.min(end);
+        (lo < hi).then(|| lo - start..hi - start)
+    }).collect::<Vec<_>>();
+    if wrapped {
+        super::list::draw_hit_text(p, &pal, Face::Semibold, m.text_subject, 24.0, subject_y + subject_line / 2.0,
+            head.subject[..first_end].trim_end(), pal.text, room, &line_hits(0, first_end));
     }
-    // (the kit puts the count right after the chip in a conversation, 13 px muted)
-    if conv && !count.is_empty() { p.text(Face::Ui, 13.0, cx0 + if head.tags.is_empty() { 0.0 } else { 2.0 }, subject_y + 14.0, &count, pal.muted, w - cx0 - pad); }
+    let sw = super::list::draw_hit_text(p, &pal, Face::Semibold, m.text_subject, 24.0, subject_cy,
+        last, pal.text, room - count_w - chips_w, &line_hits(last_start, head.subject.len()));
+    let mut cx0 = 24.0 + sw;
+    let chip_h = 20.0 * m.text_scale.max(1.0);
+    for ((c, name), cw) in head.tags.iter().zip(&chip_ws) {
+        let chip = Rect::new(cx0 + 10.0, subject_cy - chip_h / 2.0, *cw, chip_h);
+        p.frame(chip, chip_h / 2.0, pal.hover, pal.line);
+        p.rbox(Rect::new(chip.x + 8.0, chip.cy() - 3.5, 7.0, 7.0), 3.5, *c);
+        p.text(Face::Ui, m.text_caption, chip.x + 20.0, chip.cy(), name, pal.muted, cw - 28.0);
+        cx0 = chip.right();
+    }
+    p.text(Face::Ui, m.text_small, cx0 + 10.0, subject_cy, &count, pal.muted, count_w - 10.0);
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
         let Toolbar { buttons, labelled, hidden } = toolbar(p, m, bar, look.back, look.labels);
@@ -1804,20 +1839,27 @@ struct FromLine {
     visible: bool,
 }
 
+fn sender_header_height(m: &Metrics, head: &Head) -> f32 {
+    let lines = if head.cc.is_empty() { 2.0 } else { 3.0 };
+    lines * 18.0 * m.text_scale.max(1.0)
+}
+
 /// Draw the same sender identity in the main message and in expanded conversation cards.
 fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, head: &Head,
     g: &CardGeo<'_>, line: FromLine, to_screen: impl Fn(Rect) -> Rect) {
     let FromLine { av, tx, date_right, card, visible } = line;
     let pal = cols.pal;
     let top = av.y;
-    let y = top + 10.0;
+    let pitch = 18.0 * m.text_scale.max(1.0);
+    let y = top + pitch / 2.0;
+    let meta_y = y + pitch;
     let hc = g.senders.high_contrast;
     let pic = (visible && on_screen(to_screen(av), g.view)).then(|| g.senders.picture(&head.avatar_sender)).flatten();
     super::senders::avatar(p, cols, av, &head.from, &head.initials, pic.as_ref());
     let brand_tip = pic.and_then(|p| p.brand_tip);
-    let date_w = p.measure(Face::Ui, m.text_small, &head.date);
-    let room = date_right - tx;
-    let date_below = room - date_w - 12.0 < 55.0;
+    let room = (date_right - tx).max(0.0);
+    let date_w = p.measure(Face::Ui, m.text_small, &head.date).min(room * 0.65);
+    let date_below = room - date_w - 12.0 < 55.0 * m.text_scale.max(1.0);
     let tw = if date_below { room } else { (room - date_w - 12.0).max(1.0) };
     let brand_reserve = if brand_tip.is_some() && tw >= 42.0 { 20.0 } else { 0.0 };
     let name_w = (tw - brand_reserve).max(1.0);
@@ -1849,19 +1891,19 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
         p.text(Face::Ui, m.text_small, r.x, y, "Unsubscribe", if hot { pal.accent } else { pal.muted }, link_w + 2.0);
         rd.geo.parts.push((Part::Unsub, to_screen(r.inset(-3.0))));
     }
-    p.text_right(Face::Ui, m.text_small, date_right, if date_below { top + 29.0 } else { y }, &head.date, pal.muted);
+    p.text(Face::Ui, m.text_small, date_right - date_w, if date_below { meta_y } else { y }, &head.date, pal.muted, date_w);
     let to_w = if date_below { (date_right - date_w - 8.0 - tx).max(1.0) } else { g.w - tx - g.pad };
     let score = head.clean_score.as_deref().filter(|_| rd.show_clean_spam);
     let score_w = score.map_or(0.0, |s| super::senders::clean_width(p, s));
     let score = score.filter(|_| to_w >= score_w + 8.0);
     let text_w = if score.is_some() { (to_w - score_w - 8.0).max(1.0) } else { to_w };
     let drawn = if head.to.is_empty() { 0.0 }
-        else { p.text(Face::Ui, m.text_small, tx, top + 29.0, &format!("to {}", head.to), pal.muted, text_w).min(text_w) };
+        else { p.text(Face::Ui, m.text_small, tx, meta_y, &format!("to {}", head.to), pal.muted, text_w).min(text_w) };
     if let Some(score) = score {
-        super::senders::clean_badge(p, cols, tx + drawn + 8.0, top + 29.0, score_w, score, hc);
+        super::senders::clean_badge(p, cols, tx + drawn + 8.0, meta_y, score_w, score, hc);
     }
     if !head.cc.is_empty() {
-        p.text(Face::Ui, m.text_small, tx, top + 47.0, &format!("cc {}", head.cc), pal.muted, g.w - tx - g.pad);
+        p.text(Face::Ui, m.text_small, tx, meta_y + pitch, &format!("cc {}", head.cc), pal.muted, g.w - tx - g.pad);
     }
 }
 
@@ -1880,7 +1922,7 @@ struct CardLayout {
 }
 
 fn card_layout(p: &mut Painter, m: &Metrics, b: &CardBody, bw: f32) -> CardLayout {
-    let lines_h: f32 = 20.0 + 18.0 + if b.head.cc.is_empty() { 0.0 } else { 18.0 };
+    let lines_h = sender_header_height(m, &b.head);
     let head_h = 15.0 + lines_h.max(32.0) + 6.0;
     let mut y = head_h + 4.0;
     let ready = b.state == Shown::Ready;
@@ -2108,8 +2150,9 @@ fn att_card(p: &mut Painter, cols: &Colours, m: &Metrics, card: Rect, a: &AttRow
     }
     let end = if buttons { card.right() - 6.0 - 28.0 - 4.0 - 28.0 } else { card.right() - 8.0 };
     let tw = (end - tile.right() - 14.0).max(10.0);
-    p.text(Face::Ui, m.text, tile.right() + 10.0, card.cy() - 8.0, &a.name, pal.text, tw);
-    p.text(Face::Ui, m.text_small, tile.right() + 10.0, card.cy() + 9.0, &a.size, pal.muted, tw);
+    let scale = m.text_scale.max(1.0);
+    p.text(Face::Ui, m.text, tile.right() + 10.0, card.cy() - 8.0 * scale, &a.name, pal.text, tw);
+    p.text(Face::Ui, m.text_caption, tile.right() + 10.0, card.cy() + 9.0 * scale, &a.size, pal.muted, tw);
 }
 
 /// The quoted reply in a text body, as the mock has it: a bar and small muted text drawn over

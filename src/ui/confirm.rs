@@ -1,5 +1,5 @@
 //! The ordinary confirmation card: Cancel, then the named action on the right.
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::controls::button;
 use mdshared_ui::overlay;
 use mdshared_ui::theme::Palette;
@@ -58,16 +58,22 @@ pub fn draw(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, b
 
 fn draw_card(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, body: &str) -> Rect {
     p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
-    let height = 76.0 + 20.0 * body.lines().count() as f32 + overlay::DIALOG_FOOTER;
+    let base = overlay::dialog_card(420.0, 0.0, win.w, win.h);
+    let width = base.w - 2.0 * overlay::DIALOG_PAD;
+    let title_size = 17.0 * font / super::metrics::Metrics::DEFAULT.text;
+    let title_extra = ((title_size - 17.0) * 1.25).max(0.0);
+    let body_top = 56.0 + title_extra;
+    let body_h = p.paragraph_height_wrapped(Face::Ui, font, width, body, Wrap::Anywhere).max(20.0);
+    let height = body_top + body_h + 20.0 + overlay::DIALOG_FOOTER;
     let c = overlay::dialog_card(420.0, height, win.w, win.h);
     let card = Rect::new(c.x + win.x, c.y + win.y, c.w, c.h);
     let foot = super::elevation::dialog_card(p, pal, card);
-    let width = card.w - 2.0 * overlay::DIALOG_PAD;
     let x = card.x + overlay::DIALOG_PAD;
-    p.text(Face::Semibold, 17.0, x, card.y + 34.0, title, pal.text, width);
-    for (i, line) in body.lines().enumerate() {
-        p.text(Face::Ui, font, x, card.y + 66.0 + 20.0 * i as f32, line, pal.muted, width);
-    }
+    p.text(Face::Semibold, title_size, x, card.y + 34.0 + title_extra / 2.0, title, pal.text, width);
+    let body_y = card.y + body_top;
+    let clip = p.clip(Rect::new(x, body_y, width, (foot.y - body_y - 8.0).max(0.0)));
+    p.paragraph_wrapped(Face::Ui, font, x, body_y, width, body, pal.text, Wrap::Anywhere);
+    p.restore(clip);
     foot
 }
 

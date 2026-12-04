@@ -853,17 +853,17 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         px = chip.x - 6.0;
     }
     for (c, name) in row.tags.iter().zip(&row.tag_names).take(3).rev() {
-        let tw = p.measure(Face::Ui, 11.5, name).min(90.0);
+        let tw = p.measure(Face::Ui, m.text_caption, name).min(90.0);
         let w = 8.0 + 7.0 + 5.0 + tw + 8.0;
         if px - w < x + 60.0 { break; }
         let chip = Rect::new(px - w, y3 - 10.0, w, 20.0);
         p.frame(chip, 10.0, pal.hover, pal.line);
         p.rbox(Rect::new(chip.x + 8.0, chip.cy() - 3.5, 7.0, 7.0), 3.5, col(*c));
-        p.text(Face::Ui, 11.5, chip.x + 20.0, chip.cy(), name, pal.muted, tw);
+        p.text(Face::Ui, m.text_caption, chip.x + 20.0, chip.cy(), name, pal.muted, tw);
         px = chip.x - 6.0;
     }
     let (text, hits) = preview();
-    draw_hit_text(p, &pal, Face::Ui, 12.5 * m.text_scale, x, y3, &text, pal.muted, px - x, &hits);
+    draw_hit_text(p, &pal, Face::Ui, m.text_secondary, x, y3, &text, pal.muted, px - x, &hits);
 }
 
 fn match_text<'a>(text: &'a str, segments: Option<&[(String, bool)]>, subject: bool)
