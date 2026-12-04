@@ -716,10 +716,11 @@ impl Shell {
             // keys only while the keyboard is on the page (not on the rail, the tree or the search)
             Event::Key(ref k) if self.focus.focused() == Some(Fid::Settings) => {
                 let Some(name) = k.name.clone() else { return false };
-                // F6 and the window's own shortcuts are not the page's
-                if matches!(name, KeyName::F(_)) { return false; }
+                let combo_key = page.combo_activation_key(&name, k.mods);
+                // Leave the other function keys with the window.
+                if matches!(name, KeyName::F(_)) && !combo_key { return false; }
                 if name == KeyName::Escape && !self.status.is_empty() { self.status.clear(); cx.request_redraw_all(); return true; }
-                if k.repeat && page.repeats_activation(&name) { return true; }
+                if k.repeat && (combo_key || page.repeats_activation(&name)) { return true; }
                 page.key(&name, k.mods, k.text.as_deref())
             }
             Event::Text(ref t) if self.focus.focused() == Some(Fid::Settings) => {
@@ -810,7 +811,7 @@ impl Shell {
         }
         let page = self.settings_page.as_mut().unwrap();
         let out = match sub {
-            "open" | "state" => json!({"tab": page.tab_id(), "store": page.store, "tabs": page.tabs.len(), "status": self.status}).to_string(),
+            "open" | "state" => json!({"tab": page.tab_id(), "store": page.store, "tabs": page.tabs.len(), "popup": page.dropdown_open(), "status": self.status}).to_string(),
             "tabs" => page.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>().join(" "),
             // `scroll DY`: the page's rows by DY px (positive goes down), as the wheel over them
             "scroll" => match arg.parse::<f32>() {

@@ -940,9 +940,13 @@ impl Page {
                 _ => Act::Unused,
             };
         }
+        if self.tab_id() == "ai" && mods.ctrl && !mods.alt && matches!(key, KeyName::Char('s' | 'S'))
+            && (!self.dropdown_open() || self.form.close_combo()) {
+            self.flush_deferred();
+            return Act::Button(ai::SAVE.into());
+        }
         if self.tab_id() == "ai" && !self.dropdown_open() {
-            let action = if (mods.ctrl && !mods.alt && matches!(key, KeyName::Char('s' | 'S')))
-                || (self.form.focus_on_close() && matches!(key, KeyName::Enter | KeyName::Space)) {
+            let action = if self.form.focus_on_close() && matches!(key, KeyName::Enter | KeyName::Space) {
                 Some(ai::SAVE)
             } else if let Some(row) = self.form.focus_id().and_then(|id| self.form_row_index(id)).map(|i| &self.rows[i]) {
                 match (row.key.as_str(), key) {
@@ -1107,6 +1111,11 @@ impl Page {
         let i = self.form_row_index(self.form.focus_id()?)?;
         self.rows.get(i).filter(|r| matches!(r.kind.as_str(), "text" | "password"))?;
         self.row_rect_of(i)
+    }
+
+    pub(super) fn combo_activation_key(&self, key: &KeyName, mods: Mods) -> bool {
+        !self.find_focus && self.form.focus_id() == Some(AI_MODEL) && !mods.ctrl && !mods.control
+            && if mods.alt { matches!(key, KeyName::Down | KeyName::Up) } else { *key == KeyName::F(4) }
     }
 
     pub fn repeats_activation(&self, key: &KeyName) -> bool {
@@ -1582,8 +1591,7 @@ mod tests {
 
     fn tab(id: &str) -> SettingTab { SettingTab { id: id.into(), label: id.into(), ..Default::default() } }
 
-    #[test]
-    fn the_claude_model_combo_applies_ids_and_custom_text() {
+    fn claude_model_page() -> Page {
         let mut page = Page::new(true, settings::Account::default());
         page.ai_form = Some(crate::assistant::config::Settings {
             claude_model: "claude-sonnet-5-5".into(), ..Default::default()
@@ -1596,6 +1604,27 @@ mod tests {
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         page.form.draw(&mut painter, &pal, Rect::new(0.0, 0.0, 1280.0, 800.0), true);
+        page
+    }
+
+    #[test]
+    fn ctrl_s_closes_suggestions_and_saves_the_text_shown_in_the_model_field() {
+        let mut page = claude_model_page();
+        let plain = Mods::default();
+        let ctrl = Mods { ctrl: true, ..plain };
+        page.key(&KeyName::Char('a'), ctrl, None);
+        page.key(&KeyName::Char('s'), plain, Some("sonnet"));
+        assert!(page.form.combo_open(AI_MODEL));
+        page.key(&KeyName::Down, plain, None);
+        assert_eq!(page.key(&KeyName::Char('s'), ctrl, None), Act::Button(ai::SAVE.into()));
+        assert!(!page.form.combo_open(AI_MODEL));
+        assert!(page.pending.is_none());
+        assert_eq!(page.ai_form.as_ref().unwrap().claude_model, "sonnet");
+    }
+
+    #[test]
+    fn the_claude_model_combo_applies_ids_and_custom_text() {
+        let mut page = claude_model_page();
         let mods = Mods::default();
         page.key(&KeyName::Down, mods, None);
         assert!(page.form.combo_open(AI_MODEL));

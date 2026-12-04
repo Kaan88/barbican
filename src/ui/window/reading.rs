@@ -1650,15 +1650,7 @@ impl Shell {
         let hc = cx.high_contrast() || crate::a11y::A11y::load().more_contrast;
         if let Some(d) = self.rx.code.as_mut() {
             d.draw(p, &pal, Rect::new(0.0, 0.0, w, h), hc);
-            let Some(geo) = d.geo else { return };
-            let card = geo.card;
-            if damage.right() <= card.x || damage.x >= card.right()
-                || damage.bottom() <= card.y || damage.y >= card.bottom() { return; }
-            if damage.x > card.x || damage.y > card.y || damage.right() < card.right() || damage.bottom() < card.bottom() {
-                d.invalidate_frames(cx.next_frame());
-                cx.request_redraw_all();
-                return;
-            }
+            d.record_draw(p, damage, cx.scale(), &pal, self.background);
         }
     }
 

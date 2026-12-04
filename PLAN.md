@@ -2575,3 +2575,8 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The Copy code preview starts the confirmation delay on the first successful, visible, newly drawn frame. It retries a failed present and checks the Windows input queue timestamp. Calendar import review uses the toolkit scrollbar for thumb dragging and repeating track pages.
 - Full Windows tests passed 2,297 unit tests and both integration tests, with 43 ignored. The release built with zero warnings. All 44 probes passed across 12 background captures with isolated profiles and fake providers.
 - Light and dark before/after comparisons are in ../review/img/v34-pin5/. The temporary baseline capture build enables the old model menu in the background demo for visual comparison. Background interaction checks covered selecting and typing a language, Replace and Undo, and Copy code preview cancellation.
+
+### Review round 2
+
+- Copy code checks the client-surface sample on two successful, visible present reports and keeps the original Windows event-timestamp checks. Escape and Cancel work while verification is pending. Three failures disable Copy and show a status message. Reopening the preview starts a new attempt.
+- Ctrl+S closes model suggestions and saves the text in the field. F4 and Alt+Down open the focused combo. In calendar import review, an outside click dismisses the destination menu before the scrollbar can act.

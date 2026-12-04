@@ -8,6 +8,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 ## Unreleased
 
 - Align the Claude Code model and composer language suggestions with their fields, keep formatting aligned with Undo after AI Replace, wait for the Copy code preview to present, and add track paging to calendar import review.
+- Keep Copy code cancellable when presentation cannot be verified, support keyboard shortcuts in the Claude Code model combo, and dismiss the calendar destination menu before scrolling.
 
 - Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.
 

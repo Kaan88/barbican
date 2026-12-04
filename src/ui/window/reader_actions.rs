@@ -767,6 +767,7 @@ impl Shell {
     pub(super) fn code_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(d) = self.rx.code.as_mut() else { return false };
         if matches!(event, Event::Focus(false)) {
+            d.lose_press();
             d.invalidate_frames(cx.next_frame());
             cx.request_redraw_all();
             return false;
@@ -782,11 +783,6 @@ impl Shell {
         let automation = native.is_none() && self.background;
         if native.is_none() && !automation { return true; }
         let input = native.unwrap_or_else(|| crate::ui::code_dialog::InputTime::new(cx.now(), None));
-        if !d.fresh(input) {
-            if matches!(event, Event::Release { button: Button::Left, .. }) { d.lose_press(); }
-            if matches!(event, Event::Key(_) | Event::Press { .. }) { cx.request_redraw_all(); }
-            return true;
-        }
         let previous_focus = d.focus;
         let answer = match event {
             Event::Key(k) => k.name.as_ref().and_then(|name| d.key(name, k.mods, k.repeat, input,

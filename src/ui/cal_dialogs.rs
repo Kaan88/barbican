@@ -793,7 +793,8 @@ impl Dlg {
     pub fn state_json(&self) -> Value {
         match &self.d {
             Dialog::Import(d) => serde_json::json!({"kind": "import", "file": d.file, "events": d.rows.len(), "picked": d.count(), "target": d.targets.get(d.target).map(|t| t.1.clone()),
-                "alerts": d.alerts, "keep_alerts": d.keep_alerts, "busy": d.busy || d.checking, "error": d.error, "first": d.first, "waiting": d.waiting.len()}),
+                "alerts": d.alerts, "keep_alerts": d.keep_alerts, "busy": d.busy || d.checking, "error": d.error, "first": d.first, "waiting": d.waiting.len(),
+                "destination_menu": self.drop.as_ref().is_some_and(Drop::is_open)}),
             Dialog::Url(u) => serde_json::json!({"kind": "import-url", "warning": crate::cal_extra::url_warning(u.url.text()), "busy": u.request.is_some(), "error": u.error}),
             Dialog::Subscribe(s) => serde_json::json!({"kind": "subscribe", "id": s.id, "url": s.url.text(), "name": s.name.text(), "color": super::calendar_page::EVENT_COLORS[s.color.min(7)].1,
                 "interval": crate::cal_extra::SUB_INTERVALS[s.interval.min(4)], "warning": crate::cal_extra::url_warning(s.url.text()), "busy": s.busy, "error": s.error}),

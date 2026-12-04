@@ -3960,7 +3960,7 @@ impl App for Shell {
         let Some(dialog) = self.rx.code.as_mut() else { return };
         let pointer = if self.background { Some(self.pointer) }
             else { super::code_dialog::native_pointer(cx.window(), cx.scale()) };
-        if dialog.frame_done(report, pointer) { cx.request_redraw_all(); }
+        if dialog.frame_done(report, cx.window(), pointer) { cx.request_redraw_all(); }
     }
 
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut mdshared_ui::a11y::Tree) -> mdshared_ui::a11y::accesskit::NodeId {
