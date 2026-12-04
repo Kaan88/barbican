@@ -580,7 +580,9 @@ impl Client {
 
     /// Like [`request`] but fails on the first method error.
     pub fn call(&self, calls: Value) -> R<Vec<Value>> {
+        let expected = calls.as_array().is_some_and(|a| !a.is_empty());
         let out = self.request(calls)?;
+        if expected && out.is_empty() { return Err("The server returned no method responses.".into()); }
         for r in &out {
             if r[0] == "error" {
                 return Err(method_error(&r[1]));
@@ -683,8 +685,9 @@ impl Client {
             a["calculateTotal"] = json!(true);
             if a.get("limit").is_none() { a["limit"] = json!(5000); }
             let r = self.call(json!([[method, a, "q"]]))?;
-            let page = r[0][1]["ids"].as_array().cloned().unwrap_or_default();
-            let total = r[0][1]["total"].as_u64().map(|t| t as usize);
+            let response = r.first().filter(|r| r[0] == method).ok_or("The server did not return a query result.")?;
+            let page = response[1]["ids"].as_array().cloned().ok_or("The server did not return query IDs.")?;
+            let total = response[1]["total"].as_u64().map(|t| t as usize);
             if page.is_empty() { break; }
             ids.extend(page);
             if total.is_none_or(|t| ids.len() >= t) || ids.len() > 1_000_000 { break; }

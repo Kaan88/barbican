@@ -32,8 +32,8 @@ impl ContactsUi {
 }
 
 impl Shell {
-    pub(super) fn open_global_contact(&mut self, id: &str) {
-        self.open_contacts();
+    pub(super) fn open_global_contact(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        self.open_contacts(cx);
         if let Some(page) = self.contacts.page.as_mut() {
             if page.editing() { self.status = "Save or close the contact you’re editing first.".into(); }
             else { page.select(id); }
@@ -53,9 +53,9 @@ impl Shell {
     }
 
     /// The rail's Contacts.
-    pub(super) fn open_contacts(&mut self) {
+    pub(super) fn open_contacts(&mut self, cx: &mut Cx<'_, Msg>) {
         self.leave_settings();
-        self.view = RailItem::Contacts;
+        self.set_view(cx, RailItem::Contacts);
         self.search.clear();
         self.status.clear();
         if self.contacts.page.is_none() { self.contacts.page = Some(Page::new()); }
@@ -677,7 +677,7 @@ impl Shell {
         if self.signed_out() { return "error signed out".into(); }
         if sub == "open" || self.view != RailItem::Contacts {
             if sub != "open" { return "error the Contacts view is not open (contacts open)".into(); }
-            self.open_contacts();
+            self.open_contacts(cx);
             cx.request_redraw_all();
         }
         if sub == "confirm" {

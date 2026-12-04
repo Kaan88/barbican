@@ -88,7 +88,7 @@ use crate::calendar::apply_event_patch as apply_patch;
 /// steps `cal_editor::save_scoped` takes against a server).
 enum Step { Update(String, serde_json::Map<String, Value>), Create(Value) }
 
-fn plan_save(master: &Value, rid: &str, data: &serde_json::Map<String, Value>, scope: i32, occ_start: Option<NaiveDateTime>, me: &[String]) -> Vec<Step> {
+fn plan_save(master: &Value, rid: &str, data: &serde_json::Map<String, Value>, scope: i32, occ_start: Option<NaiveDateTime>, me: &[String]) -> (Vec<Step>, usize) {
     let mid = master["id"].as_str().unwrap_or("").to_string();
     let series_zone = master["timeZone"].as_str().map(String::from);
     let form_start = data.get("start").and_then(|v| v.as_str()).and_then(recurrence::parse_local).unwrap_or_default();
@@ -97,38 +97,46 @@ fn plan_save(master: &Value, rid: &str, data: &serde_json::Map<String, Value>, s
         recurrence::local_to_zone(recurrence::zone_to_local(form_start, form_zone.as_deref()), series_zone.as_deref())
     } else { form_start };
     match cal_editor::effective_scope(master, rid, scope) {
-        0 => { let ov = cal_editor::occurrence_override(master, rid, data, new_start); vec![Step::Update(mid, cal_editor::override_patch(master, rid, ov))] }
+        0 => { let ov = cal_editor::occurrence_override(master, rid, data, new_start); (vec![Step::Update(mid, cal_editor::override_patch(master, rid, ov))], 0) }
         1 => {
             let (trunc, _) = cal_editor::truncate_patch(master, rid);
-            let mut next = cal_editor::following_series(master, rid, data, me);
+            let (mut next, dropped) = cal_editor::following_series(master, rid, data, me);
             next.insert("start".into(), json!(recurrence::fmt_local(form_start)));
-            vec![Step::Update(mid, trunc), Step::Create(Value::Object(next))]
+            (vec![Step::Update(mid, trunc), Step::Create(Value::Object(next))], dropped)
         }
         _ => {
             let mut d = data.clone();
             d.insert("start".into(), json!(recurrence::fmt_local(new_start)));
-            vec![Step::Update(mid, cal_editor::series_update(master, occ_start.unwrap_or(new_start), &d))]
+            (vec![Step::Update(mid, cal_editor::series_update(master, occ_start.unwrap_or(new_start), &d))], 0)
         }
     }
 }
 
 /// The save, run against the server (blocking, off the UI thread).
-fn run_save(c: &jmap::Client, out: &Out, master: Option<&Value>, scope: i32) -> Result<(), String> {
+fn run_save(c: &jmap::Client, out: &Out, master: Option<&Value>, scope: i32) -> Result<usize, String> {
     match &out.event {
         None => {
             let (mut data, send) = cal_editor::build_data(&out.form, None, None);
             let (acc, sid) = calendar::server_ref(c, &out.form.calendar);
             data.insert("calendarIds".into(), json!({ sid: true }));
-            cal_editor::create(c, &acc, cal_editor::new_event_data(data), send).map(|_| ())
+            cal_editor::create(c, &acc, cal_editor::new_event_data(data), send).map(|_| 0)
         }
         Some(e) => {
             let (data, send) = cal_editor::build_data(&out.form, Some(e), out.occ.as_ref().map(|o| (o.1, o.2)));
             match (&out.occ, master) {
                 (Some((rid, start, _)), Some(m)) if out.series => cal_editor::save_scoped(c, m, rid, &data, send, scope, Some(*start), &out.form.me),
-                _ => cal_editor::update(c, e["id"].as_str().unwrap_or(""), data, send),
+                _ => cal_editor::update(c, e["id"].as_str().unwrap_or(""), data, send).map(|_| 0),
             }
         }
     }
+}
+
+fn save_confirmation(mut message: String, dropped: usize) -> String {
+    if dropped > 0 {
+        let suffix = if dropped == 1 { "" } else { "s" };
+        message += &format!(" {dropped} recurring exception{suffix} dropped.");
+    }
+    message
 }
 
 fn day_text(d: NaiveDate) -> String { d.format("%Y-%m-%d").to_string() }
@@ -143,6 +151,24 @@ fn import_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let m = std::fs::metadata(path).map_err(|e| format!("Could not read the file: {e}"))?;
     if m.len() > 10 * 1024 * 1024 { return Err("This file is too large to import (10 MB at most).".into()); }
     std::fs::read(path).map_err(|e| format!("Could not read the file: {e}"))
+}
+
+fn parse_import(live: Option<&jmap::Client>, bytes: Vec<u8>) -> Result<Vec<Value>, String> {
+    match live {
+        Some(c) => cal_extra::parse_ics(c, bytes),
+        None => Ok(demo_cal::read_ics(&String::from_utf8_lossy(&bytes))),
+    }
+}
+
+fn prepare_import(source: &str, mut events: Vec<Value>, targets: Vec<(String, String, [u8; 3])>, fmt: &crate::cal_fmt::DateFmt) -> Result<crate::ui::cal_dialogs::ImportDlg, String> {
+    cal_extra::validate_calendar(&events)?;
+    events.retain(|e| !calendar::is_task(e));
+    if events.is_empty() { return Err("There are no events to import from this calendar.".into()); }
+    for event in &mut events {
+        // Keep even a missing UID stable across retries after a lost server response.
+        if event["uid"].as_str().is_none_or(str::is_empty) { event["uid"] = json!(calendar::new_uid()); }
+    }
+    Ok(crate::ui::cal_dialogs::ImportDlg::new(source, events, targets, fmt))
 }
 
 impl Shell {
@@ -427,8 +453,8 @@ impl Shell {
             else if let Some(e) = self.cal.error.clone().filter(|_| !self.cal.loaded) { Some(format!("Could not load the calendar: {e}")) }
             else { None };
         let loading = !self.cal.no_calendar && !self.cal.has_events() && self.cal.error.is_none();
-        if self.cal.prefs.is_none() || self.cal.loaded { self.cal.prefs = Some(calendar::cal_prefs()); }
-        let prefs = self.cal.prefs.clone().unwrap_or_else(calendar::cal_prefs);
+        let prefs = calendar::cal_prefs();
+        self.cal.prefs = Some(prefs.clone());
         let (today, now) = self.cal_today();
         let mock = demo::mockups();
         let Some(page) = self.cal.page.as_mut() else { return };
@@ -466,26 +492,27 @@ impl Shell {
         // the user's answers to invitations and the events' own colours (the menu and the views)
         page.rsvp_of = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)?.1))).collect();
         page.ev_colors = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::event_color(e).map(|c| [c.red(), c.green(), c.blue()])?))).collect();
-        if !has_events { page.occs.clear(); page.agenda.clear(); page.tasks.clear(); return; }
+        if !has_events { page.recurrence_limited = false; page.occs.clear(); page.agenda.clear(); page.tasks.clear(); return; }
         let (from, to) = page.range();
         let people = if cpf.birthdays { cal_extra::people() } else { Default::default() };
-        page.occs = calendar::expand(&self.cal.events, &people[..], &cpf, from, to);
+        (page.occs, page.recurrence_limited) = calendar::expand_with_limit(&self.cal.events, &people[..], &cpf, from, to);
         let vis = page.visible_occs();
         page.agenda = cal_extra::agenda_rows(&vis, from, to, &self.cal.cals, &self.cal.subs, &page.fmt, page.today);
-        let hidden: HashSet<String> = page.cals.iter().filter(|c| !c.shown).map(|c| c.id.clone()).collect();
-        let (tasks, counts) = cal_extra::tasks_view(&self.cal.events, &self.cal.cals, &hidden, 0, None, page.today, &page.fmt);
-        // the sidebar's task lists with what is open in each; the view narrowed to one of them
-        let own = cal_extra::own_lists(&self.cal.cals, &self.cal.subs);
-        let flagged = own.iter().any(|c| c["_tasks"] == true);
-        page.task_lists = own.into_iter().filter(|c| c["id"] != calendar::BIRTHDAY_CAL && (!flagged || c["_tasks"] == true)).map(|c| {
-            let id = c["id"].as_str().unwrap_or("").to_string();
-            let open = tasks.iter().filter(|t| t.form.list == id && !t.done).count() as i32;
-            (id.clone(), cal_editor::calendar_label(c), cp::color_of(&self.cal.cals, &id), open)
-        }).collect();
-        if page.task_list.as_ref().is_some_and(|l| page.task_lists.iter().all(|x| &x.0 != l)) { page.task_list = None; }
-        let tasks: Vec<_> = match page.task_list.clone() { Some(l) => tasks.into_iter().filter(|t| t.form.list == l).collect(), None => tasks };
-        page.tasks = tasks;
-        page.task_counts = counts;
+        if page.tasks_enabled {
+            let hidden: HashSet<String> = page.cals.iter().filter(|c| !c.shown).map(|c| c.id.clone()).collect();
+            let (tasks, counts) = cal_extra::tasks_view(&self.cal.events, &self.cal.cals, &hidden, 0, None, page.today, &page.fmt);
+            // the sidebar's task lists with what is open in each; the view narrowed to one of them
+            let own = cal_extra::own_lists(&self.cal.cals, &self.cal.subs);
+            let flagged = own.iter().any(|c| c["_tasks"] == true);
+            page.task_lists = own.into_iter().filter(|c| c["id"] != calendar::BIRTHDAY_CAL && (!flagged || c["_tasks"] == true)).map(|c| {
+                let id = c["id"].as_str().unwrap_or("").to_string();
+                let open = tasks.iter().filter(|t| t.form.list == id && !t.done).count() as i32;
+                (id.clone(), cal_editor::calendar_label(c), cp::color_of(&self.cal.cals, &id), open)
+            }).collect();
+            if page.task_list.as_ref().is_some_and(|l| page.task_lists.iter().all(|x| &x.0 != l)) { page.task_list = None; }
+            page.tasks = match page.task_list.as_ref() { Some(l) => tasks.into_iter().filter(|t| &t.form.list == l).collect(), None => tasks };
+            page.task_counts = counts;
+        }
         // the selection and its details go when what they name went, and follow its changes
         if let Some(id) = page.sel.clone() { if page.occs.iter().all(|o| o.id != id) { page.sel = None; page.details = None; } }
         if let Some(id) = self.cal.page.as_ref().filter(|p| p.details.is_some()).and_then(|p| p.sel.clone()) {
@@ -596,7 +623,7 @@ impl Shell {
             }
         }
         let line = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "waiting")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ");
-        let repeat = master["recurrenceRules"].as_array().and_then(|a| a.first()).map(|r| recurrence::Rule::parse(r).summary()).unwrap_or_default();
+        let repeat = recurrence::rules(&master).first().map(|r| recurrence::Rule::parse(r).summary()).unwrap_or_default();
         let mine = if o.kind == 0 { calendar::rsvp_in(master, &self.cal.cals, &self.cal.subs, &me) } else { None };
         Some(Details {
             id: id.to_string(), title: o.title.clone(), when: page.fmt.when(o), repeat, location: o.location.clone(),
@@ -618,7 +645,9 @@ impl Shell {
                 if !self.cal_feeds(Some(String::new())) { self.cal_load(true); }
             }
             Act::ImportPick => self.cal_import_pick(),
+            Act::ImportUrl(url) => self.cal_import_url(url),
             Act::ImportRun { target, keep_alerts, picked } => self.cal_import_run(cx, target, keep_alerts, picked),
+            Act::CheckImportResults => self.cal_check_import_results(cx, false),
             // one subscription job at a time: a refresh writing back what an edit or an
             // unsubscribe changed meanwhile would undo it (`cal_extra::merge_refreshed` keeps the
             // file right; this keeps the calendar's own state right)
@@ -662,6 +691,8 @@ impl Shell {
             Act::Delete(id, scope) => self.cal_write(cx, Op::Delete { id, scope }, "Event deleted.".into()),
             Act::Move(id, to, all_day, scope) => self.cal_write(cx, Op::Move { id, to, all_day, scope }, "Event moved.".into()),
             Act::Resize(id, start, end, scope) => self.cal_write(cx, Op::Resize { id, start, end, scope }, "Event changed.".into()),
+            Act::TaskDone(..) | Act::TaskPatch(..) | Act::TaskPatchAndTab(..) | Act::NewTask(..) | Act::NewTaskButton
+                if !self.cal.page.as_ref().is_some_and(|p| p.tasks_enabled) => {}
             Act::TaskDone(id, done) => self.cal_write(cx, Op::TaskDone(id, done), String::new()),
             Act::TaskPatch(id, patch) | Act::TaskPatchAndTab(id, patch) => self.cal_write(cx, Op::TaskPatch(id, patch), String::new()),
             Act::Seq(acts) => { for a in acts { self.cal_act(cx, a); } }
@@ -669,7 +700,11 @@ impl Shell {
                 let today = self.cal.page.as_ref().map_or_else(|| Local::now().date_naive(), |p| p.today);
                 match cal_extra::quick_task(&text, today) { Some((t, d)) => self.cal_write(cx, Op::NewTask(t, d), "Task added.".into()), None => {} }
             }
-            Act::NewTaskButton => { if let Some(p) = self.cal.page.as_mut() { p.task_focus = true; } }
+            Act::NewTaskButton => {
+                self.focus.focus(Fid::Calendar);
+                if let Some(pending) = self.cal.page.as_mut().map(Page::begin_task) { self.cal_act(cx, pending); }
+                self.cal_expand();
+            }
             Act::Rsvp(id, status, note) => {
                 let me = self.cal_me();
                 let base = calendar::base_id(&id).to_string();
@@ -725,18 +760,23 @@ impl Shell {
                 let key = writeq::key(&c);
                 let c2 = c.clone();
                 let (subs, today) = (self.cal.subs.clone(), self.cal.page.as_ref().map_or_else(|| Local::now().date_naive(), |p| p.today));
-                let run = move || Self::cal_run_live(&c2, op, &events, &cals, &subs, today, &me);
+                let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let written = dropped.clone();
+                let run = move || Self::cal_run_live(&c2, op, &events, &cals, &subs, today, &me)
+                    .map(|n| written.store(n, std::sync::atomic::Ordering::Relaxed));
                 let done = move |res: writeq::Res| {
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        sh.cal_written(cx, res, ok, save);
+                        let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
+                        sh.cal_written(cx, res, message, save);
                     });
                 };
                 writeq::global().push(&key, writeq::Write::new(run, done));
             }
             _ => {
                 let res = self.cal_run_demo(op, &me);
-                self.cal_written(cx, res, ok, save);
+                let message = save_confirmation(ok, res.as_ref().copied().unwrap_or_default());
+                self.cal_written(cx, res.map(|_| ()), message, save);
             }
         }
     }
@@ -756,12 +796,12 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn cal_run_live(c: &jmap::Client, op: Op, events: &[Value], cals: &[Value], subs: &[String], today: NaiveDate, me: &[String]) -> Result<(), String> {
+    fn cal_run_live(c: &jmap::Client, op: Op, events: &[Value], cals: &[Value], subs: &[String], today: NaiveDate, me: &[String]) -> Result<usize, String> {
         let find = |id: &str| events.iter().find(|e| e["id"] == calendar::base_id(id)).cloned();
         match op {
             Op::Save(out, scope) => {
                 let master = out.id.as_deref().and_then(find);
-                run_save(c, &out, master.as_ref(), scope)
+                return run_save(c, &out, master.as_ref(), scope);
             }
             Op::Delete { id, scope } => {
                 let m = find(&id).ok_or("That event is gone.")?;
@@ -778,12 +818,12 @@ impl Shell {
                 let merged = Self::cal_merged(&m, rid.as_deref());
                 let ed = Editor::edit(merged.clone(), id.clone(), occ.clone(), cals, me.to_vec());
                 let out = ed.moved(Self::to_own_clock(&m, to, all_day));
-                run_save(c, &out, Some(&m), scope)
+                return run_save(c, &out, Some(&m), scope);
             }
             Op::Resize { id, start, end, scope } => {
                 let m = find(&id).ok_or("That event is gone.")?;
                 let out = Self::cal_resized(&m, &id, start, end, cals, me);
-                run_save(c, &out, Some(&m), scope)
+                return run_save(c, &out, Some(&m), scope);
             }
             Op::Visible(id, shown) => calendar::set_call(c, "Calendar/set", json!({"update": {id: {"isVisible": shown}}})),
             Op::TaskDone(id, done) => calendar::set_call(c, "CalendarEvent/set", json!({"update": {id: {"progress": if done { "completed" } else { "needs-action" }}}})),
@@ -800,7 +840,7 @@ impl Shell {
             }
             Op::Rsvp { id, pid, status, note } => calendar::rsvp(c, &id, &pid, &status, note.as_deref()),
             Op::EventPatch(id, patch) => cal_editor::update(c, &id, patch, false),
-        }
+        }.map(|_| 0)
     }
 
     /// Occurrence `id` of event `m` with a new start and end (the user's clock), as the editor
@@ -842,62 +882,169 @@ impl Shell {
         // Bulwark MAX_FILE_SIZE (10 MB) and its .ics / .ical / .ifb check
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if !matches!(ext.as_str(), "ics" | "ical" | "ifb" | "icalendar") { self.status = "Choose an iCalendar file (.ics).".into(); return; }
-        if self.cal_import_targets().is_empty() { self.status = "There is no calendar of yours to import into.".into(); return; }
+        let targets = self.cal_import_targets();
+        if targets.is_empty() { self.status = "There is no calendar of yours to import into.".into(); return; }
+        let Some(fmt) = self.cal.page.as_ref().map(|p| p.fmt.clone()) else { return };
         let live = self.cal_live();
-        let demo = live.is_none();
         self.status = "Reading the calendar file\u{2026}".into();
         // the file (up to 10 MB) is read on a worker, and the server reads its events there too
         std::thread::spawn(move || {
-            let res = import_file(&path).and_then(|bytes| match &live {
-                Some(c) => cal_extra::parse_ics(c, bytes),
-                None => Ok(demo_cal::read_ics(&String::from_utf8_lossy(&bytes))),
-            });
+            let res = import_file(&path).and_then(|bytes| parse_import(live.as_deref(), bytes))
+                .and_then(|events| prepare_import(&file, events, targets, &fmt));
             post::hop(move |sh, cx| {
-                match &live { Some(c) if !sh.is_live(c) => return, None if !demo || !matches!(sh.session, Session::Demo { .. }) => return, _ => {} }
-                match res { Ok(list) => sh.cal_import_show(&file, list), Err(e) => sh.status = e }
+                match &live { Some(c) if !sh.is_live(c) => return, None if !matches!(sh.session, Session::Demo { .. }) => return, _ => {} }
+                sh.status.clear();
+                match res {
+                    Ok(review) => if let Some(p) = sh.cal.page.as_mut().filter(|p| !p.modal()) {
+                        p.menu_close();
+                        p.show_import(review);
+                    },
+                    Err(e) => sh.status = e,
+                }
                 cx.request_redraw_all();
             });
         });
     }
 
-    fn cal_import_show(&mut self, file: &str, list: Vec<Value>) {
-        let list: Vec<Value> = list.into_iter().filter(|e| e["@type"] != "Task").collect();
-        if list.is_empty() { self.status = "There are no events in this file.".into(); return; }
-        self.status.clear();
+    fn cal_import_url(&mut self, url: String) {
+        use crate::ui::cal_dialogs::Dialog;
         let targets = self.cal_import_targets();
-        let Some(p) = self.cal.page.as_mut() else { return };
-        let d = crate::ui::cal_dialogs::ImportDlg::new(file, list, targets, &p.fmt);
-        p.menu_close();
-        p.dlg = Some(crate::ui::cal_dialogs::Dlg::new(crate::ui::cal_dialogs::Dialog::Import(d)));
+        let live = self.cal_live();
+        let mock = live.is_none() && demo::mockups() && crate::automation::enabled();
+        let Some(page) = self.cal.page.as_mut() else { return };
+        let Some(Dialog::Url(d)) = page.dlg.as_mut().map(|g| &mut g.d) else { return };
+        if d.request.is_some() { return; }
+        if targets.is_empty() { d.error = Some("There is no calendar of yours to import into.".into()); return; }
+        let fmt = page.fmt.clone();
+        let request = Arc::new(cal_extra::FeedRead::new(cal_extra::FEED_TIMEOUT));
+        d.request = Some(request.clone());
+        d.error = None;
+        self.status.clear();
+        std::thread::spawn(move || {
+            let bytes = match (mock, url.as_str()) {
+                (true, "https://calendar.example.org/team-offsite.ics") => Ok(include_bytes!("../../../docs/mockups/assets/team-offsite.ics").to_vec()),
+                (true, "https://calendar.example.org/slow.ics") => request.wait(std::future::pending()),
+                _ => cal_extra::fetch_feed_while(&url, &request),
+            };
+            let res = bytes.and_then(|bytes| {
+                request.checkpoint()?;
+                // Upload and parse have no calendar side effects. Let an in-flight JMAP request
+                // finish even when the URL dialog closes, then check which dialog owns its result.
+                parse_import(live.as_deref(), bytes)
+            }).and_then(|events| prepare_import("the web calendar", events, targets, &fmt));
+            post::hop(move |sh, cx| {
+                if live.as_ref().is_some_and(|c| !sh.is_live(c)) { return; }
+                if sh.cal.page.as_mut().is_some_and(|p| p.finish_url_import(&request, res)) {
+                    cx.request_redraw_all();
+                }
+            });
+        });
     }
 
     /// The import dialog's Import: the ticked events into the calendar, with or without the
     /// file's reminders (`cal_extra::import_events`: a uid already there is skipped or linked).
     fn cal_import_run(&mut self, cx: &mut Cx<'_, Msg>, target: String, keep: bool, picked: Vec<usize>) {
         use crate::ui::cal_dialogs::Dialog;
-        let list: Vec<Value> = match self.cal.page.as_ref().and_then(|p| p.dlg.as_ref()).map(|g| &g.d) {
-            Some(Dialog::Import(d)) => picked.iter().filter_map(|i| d.events.get(*i).cloned()).collect(),
+        let (events, retry) = match self.cal.page.as_ref().and_then(|p| p.dlg.as_ref()).map(|g| &g.d) {
+            Some(Dialog::Import(d)) if picked.iter().all(|i| d.can_submit_index(*i)) => (d.events.clone(), d.retrying()),
             _ => return,
         };
         match self.cal_live() {
             Some(c) => {
                 std::thread::spawn(move || {
-                    let res = cal_extra::import_events(&c, &target, list, keep);
+                    let list = picked.iter().map(|i| events[*i].clone()).collect();
+                    let res = if retry { cal_extra::import_events_retry(&c, &target, list, keep) }
+                        else { cal_extra::import_events(&c, &target, list, keep) };
+                    let finished = std::time::Instant::now();
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        sh.cal_dialog_done(cx, res.map(|r| cal_extra::import_summary(&r)));
+                        let Some(Dialog::Import(d)) = sh.cal.page.as_mut().and_then(|p| p.dlg.as_mut()).map(|g| &mut g.d) else { return };
+                        if !Arc::ptr_eq(&d.events, &events) { return; }
+                        match res {
+                            Ok(r) => {
+                                let summary = cal_extra::import_summary(&r);
+                                if d.retain_failures(&picked, &target, r, finished) {
+                                    sh.cal_arm_import_check(cx, Duration::ZERO);
+                                    sh.cal_load(true);
+                                    sh.fetch_reminders(cx, true);
+                                    cx.request_redraw_all();
+                                } else {
+                                    sh.cal_dialog_done(cx, Ok(summary));
+                                }
+                            }
+                            Err(e) => sh.cal_dialog_done(cx, Err(e)),
+                        }
                     });
                 });
             }
             None => {
-                let n = list.len();
-                for e in list {
-                    let mut ev = cal_extra::import_event(&e, &target, keep);
+                let n = picked.len();
+                for i in picked {
+                    let mut ev = cal_extra::import_event(&events[i], &target, keep);
                     self.cal.demo_seq += 1;
                     ev["id"] = json!(format!("demo-imp-{}", self.cal.demo_seq));
                     self.cal.events.push(ev);
                 }
-                self.cal_dialog_done(cx, Ok(cal_extra::import_summary(&(n, 0, 0, None))));
+                self.cal_dialog_done(cx, Ok(cal_extra::import_summary(&cal_extra::Imported { created: n, ..Default::default() })));
+            }
+        }
+    }
+
+    fn cal_arm_import_check(&mut self, cx: &mut Cx<'_, Msg>, minimum: Duration) {
+        use crate::ui::cal_dialogs::Dialog;
+        self.timers.cancel(Timer::CalImportResult);
+        if let Some(Dialog::Import(d)) = self.cal.page.as_ref().and_then(|p| p.dlg.as_ref()).map(|g| &g.d) {
+            if let Some(due) = d.next_result_check() {
+                self.timers.arm_in(Timer::CalImportResult, cx.now(), due.saturating_duration_since(cx.now()).max(minimum));
+            }
+        }
+    }
+
+    pub(super) fn cal_check_import_results(&mut self, cx: &mut Cx<'_, Msg>, automatic: bool) {
+        use crate::ui::cal_dialogs::Dialog;
+        let Some(Dialog::Import(d)) = self.cal.page.as_mut().and_then(|p| p.dlg.as_mut()).map(|g| &mut g.d) else { return };
+        if d.busy || d.checking {
+            if automatic { self.cal_arm_import_check(cx, Duration::from_secs(1)); }
+            return;
+        }
+        let events = d.events.clone();
+        let checked_at = cx.now();
+        let pending = d.pending_results(automatic.then_some(checked_at));
+        if pending.is_empty() {
+            if automatic { self.cal_arm_import_check(cx, Duration::from_secs(1)); }
+            else { self.cal_dialog_done(cx, Err("The waiting events have no UID to look up.".into())); }
+            return;
+        }
+        d.checking = true;
+        d.error = None;
+        cx.request_redraw_all();
+        let Some(c) = self.cal_live() else {
+            self.cal_import_checked(cx, &events, &pending, checked_at, Ok(vec![]));
+            return;
+        };
+        std::thread::spawn(move || {
+            let res = cal_extra::confirm_import_results(&c, &pending);
+            post::hop(move |sh, cx| {
+                if sh.is_live(&c) { sh.cal_import_checked(cx, &events, &pending, checked_at, res); }
+            });
+        });
+    }
+
+    fn cal_import_checked(&mut self, cx: &mut Cx<'_, Msg>, events: &Arc<Vec<Value>>, pending: &[cal_extra::PendingImport],
+        checked_at: std::time::Instant, res: Result<Vec<usize>, String>) {
+        use crate::ui::cal_dialogs::{Dialog, IMPORT_RESULT_GRACE};
+        let Some(Dialog::Import(d)) = self.cal.page.as_mut().and_then(|p| p.dlg.as_mut()).map(|g| &mut g.d) else { return };
+        if !Arc::ptr_eq(&d.events, events) { return; }
+        match res {
+            Ok(confirmed) if d.finish_check(pending, &confirmed, checked_at) => {
+                self.cal_arm_import_check(cx, Duration::ZERO);
+                if !confirmed.is_empty() { self.cal_load(true); self.fetch_reminders(cx, true); }
+                cx.request_redraw_all();
+            }
+            Ok(confirmed) => self.cal_dialog_done(cx, Ok(format!("Confirmed {} pending events.", confirmed.len()))),
+            Err(e) => {
+                self.cal_dialog_done(cx, Err(e));
+                self.cal_arm_import_check(cx, IMPORT_RESULT_GRACE);
             }
         }
     }
@@ -1032,7 +1179,7 @@ impl Shell {
         if all_day || e["showWithoutTime"] == true { to } else { recurrence::local_to_zone(to, e["timeZone"].as_str().filter(|z| !z.is_empty())) }
     }
 
-    fn cal_run_demo(&mut self, op: Op, me: &[String]) -> Result<(), String> {
+    fn cal_run_demo(&mut self, op: Op, me: &[String]) -> Result<usize, String> {
         let find = |events: &[Value], id: &str| events.iter().position(|e| e["id"] == calendar::base_id(id));
         match op {
             Op::Save(out, scope) => {
@@ -1049,14 +1196,15 @@ impl Shell {
                         let (data, _) = cal_editor::build_data(&out.form, Some(e), out.occ.as_ref().map(|o| (o.1, o.2)));
                         let at = find(&self.cal.events, e["id"].as_str().unwrap_or("")).ok_or("That event is gone.")?;
                         let master = self.cal.events[at].clone();
-                        let steps = match (&out.occ, out.series) {
+                        let (steps, dropped) = match (&out.occ, out.series) {
                             (Some((rid, start, _)), true) => plan_save(&master, rid, &data, scope, Some(*start), me),
-                            _ => vec![Step::Update(master["id"].as_str().unwrap_or("").to_string(), data)],
+                            _ => (vec![Step::Update(master["id"].as_str().unwrap_or("").to_string(), data)], 0),
                         };
                         self.cal_steps(steps);
+                        return Ok(dropped);
                     }
                 }
-                Ok(())
+                Ok(0)
             }
             Op::Delete { id, scope } => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
@@ -1069,7 +1217,7 @@ impl Shell {
                     },
                     None => { self.cal.events.remove(at); }
                 }
-                Ok(())
+                Ok(0)
             }
             Op::Move { id, to, all_day, scope } => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
@@ -1087,16 +1235,16 @@ impl Shell {
                 let out = Self::cal_resized(&m, &id, start, end, &self.cal.cals, me);
                 self.cal_run_demo(Op::Save(Box::new(out), scope), me)
             }
-            Op::Visible(..) => Ok(()),
+            Op::Visible(..) => Ok(0),
             Op::TaskDone(id, done) => {
                 let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
                 self.cal.events[at]["progress"] = json!(if done { "completed" } else { "needs-action" });
-                Ok(())
+                Ok(0)
             }
             Op::TaskPatch(id, patch) => {
                 let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
                 apply_patch(&mut self.cal.events[at], &patch);
-                Ok(())
+                Ok(0)
             }
             Op::NewTask(title, due) => {
                 let list = calendar::default_task_list(&self.cal.cals, &self.cal.subs).ok_or("There is no calendar to put the task in.")?;
@@ -1105,14 +1253,14 @@ impl Shell {
                 t["id"] = json!(format!("demo-task-{}", self.cal.demo_seq));
                 t["calendarIds"] = json!({ list: true });
                 self.cal.events.push(t);
-                Ok(())
+                Ok(0)
             }
             // the loaded copy has the answer already (Act::Rsvp)
-            Op::Rsvp { id, pid, status, note } => { calendar::rsvp_local(&mut self.cal.events, &id, &pid, &status, note.as_deref()); Ok(()) }
+            Op::Rsvp { id, pid, status, note } => { calendar::rsvp_local(&mut self.cal.events, &id, &pid, &status, note.as_deref()); Ok(0) }
             Op::EventPatch(id, patch) => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
                 apply_patch(&mut self.cal.events[at], &patch);
-                Ok(())
+                Ok(0)
             }
         }
     }
@@ -1306,6 +1454,8 @@ impl Shell {
             "open" | "state" => {
                 let page = self.cal.page.as_ref().unwrap();
                 let mut v = page.state_json();
+                v["dialog_open"] = json!(page.dlg.is_some());
+                v["window_focus"] = json!(self.focus.focused().map(|f| format!("{f:?}")));
                 v["status"] = json!(self.status);
                 v["events"] = json!(self.cal.events.len());
                 return v.to_string();
@@ -1373,15 +1523,16 @@ impl Shell {
             // the head's More menu; Import… (after `pick PATH`); Subscribe…
             "more" => self.cal.page.as_mut().unwrap().open_more(),
             "import" => Act::ImportPick,
+            "import-url" => self.cal.page.as_mut().unwrap().open_import_url(),
             "subscribe" => self.cal.page.as_mut().unwrap().open_subscribe(),
             // the open import or subscription dialog: its state, its fields and buttons
             "dialog" => {
                 let (what, val) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
                 let page = self.cal.page.as_mut().unwrap();
-                let Some(g) = page.dlg.as_mut() else { return "error no dialog is open (cal import, cal subscribe)".into() };
+                let Some(g) = page.dlg.as_mut() else { return "error no calendar dialog is open".into() };
                 match what {
                     "" | "state" => return g.state_json().to_string(),
-                    "url" | "name" => { if !g.set_field(what, val) { return "error not the subscription dialog".into(); } Act::Redraw }
+                    "url" | "name" => { if !g.set_field(what, val) { return "error field unavailable".into(); } Act::Redraw }
                     "ok" => { let a = g.press_ok(); page.dialog_act_pub(a) }
                     "cancel" => { page.dlg = None; Act::Redraw }
                     _ => return "usage: cal dialog [state]|url TEXT|name TEXT|ok|cancel".into(),
@@ -1398,6 +1549,41 @@ impl Shell {
                 self.cal.events.retain(|e| !e["id"].as_str().is_some_and(|i| i.starts_with("ad")));
                 self.cal.events.extend(demo_cal::allday_cluster(today));
                 Act::Range
+            }
+            "demo" if arg == "dense" => {
+                if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
+                let today = self.cal_today().0;
+                self.cal.events.retain(|e| e["id"] != "demo-dense");
+                self.cal.events.push(json!({"id":"demo-dense", "title":"Dense repeating event", "start":format!("{today}T00:00:00"),
+                    "duration":"PT1M", "recurrenceRule":{"frequency":"minutely"}, "calendarIds":{"c-personal":true}}));
+                Act::Range
+            }
+            "demo" if arg == "split-exceptions" => {
+                if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
+                let today = self.cal_today().0;
+                let excluded = format!("{}T09:00:00", today + chrono::Duration::weeks(2));
+                self.cal.events.push(json!({"id":"demo-split", "title":"Weekly check-in", "start":format!("{today}T09:00:00"),
+                    "duration":"PT1H", "recurrenceRule":{"frequency":"weekly"}, "calendarIds":{"c-personal":true},
+                    "recurrenceOverrides":{(excluded):{"excluded":true}}}));
+                Act::Range
+            }
+            "demo" if matches!(arg, "large-import" | "waiting-import" | "checked-import") => {
+                if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
+                let targets = self.cal_import_targets();
+                let page = self.cal.page.as_mut().unwrap();
+                let count = if arg == "large-import" { 20_000 } else { 3 };
+                let events = (1..=count).map(|i| json!({"uid":format!("example-event-{i}"), "title":format!("Event {i}"),
+                    "start":format!("{}T09:00:00", page.today)})).collect();
+                let Ok(mut review) = prepare_import("events.ics", events, targets, &page.fmt) else { return "error no demo review".into() };
+                if arg != "large-import" {
+                    let waiting = |i| (i, cal_extra::ImportFailure { message: "Waiting for result (Create not confirmed): The request timed out.".into(), unconfirmed: true });
+                    let refused = cal_extra::ImportFailure { message: "Create refused: You do not have permission to add this event.".into(), unconfirmed: false };
+                    let finished = if arg == "checked-import" { cx.now() - crate::ui::cal_dialogs::IMPORT_RESULT_GRACE } else { cx.now() };
+                    review.retain_failures(&[0, 1, 2], "c-personal", cal_extra::Imported { failed: vec![waiting(0), (1, refused), waiting(2)], ..Default::default() }, finished);
+                }
+                page.show_import(review);
+                if arg == "checked-import" { self.cal_arm_import_check(cx, Duration::from_millis(10)); }
+                Act::Redraw
             }
             // an edge drag's result: new start and end, a scope for a series
             "resize" => match (id_of(self, word(0)), stamp(word(1)), stamp(word(2))) {
@@ -1465,7 +1651,7 @@ impl Shell {
             "tasklist" => { let page = self.cal.page.as_mut().unwrap(); if let Some(i) = page.task_lists.iter().position(|l| l.0 == arg || l.1 == arg) { page.task_list = Some(page.task_lists[i].0.clone()); } else { page.task_list = None; } Act::Range }
             "task" => Act::NewTask(arg.to_string()),
             "done" => { let done = !self.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == arg).is_some_and(|t| t.done); Act::TaskDone(arg.to_string(), done) }
-            _ => return "usage: cal open|state|events|view V|goto D|today|prev|next|select ID|click ID|edit ID|new S E T|title|location|notes|guest|allday|repeat|calendar|reminder|times|save|answer|cancel|delete|move|resize|task|done|more|import|subscribe|dialog|subref|subedit|unsub|demo allday".into(),
+            _ => return "usage: cal open|state|events|view V|goto D|today|prev|next|select ID|click ID|edit ID|new S E T|title|location|notes|guest|allday|repeat|calendar|reminder|times|save|answer|cancel|delete|move|resize|task|done|more|import|subscribe|dialog|subref|subedit|unsub|demo allday|dense|large-import|waiting-import".into(),
         };
         self.cal_act(cx, act);
         cx.request_redraw_all();
@@ -1502,6 +1688,12 @@ mod tests {
         assert!(page.note.is_none());
         assert_eq!(shell.cal_open_editor("shared~event"), Err("This calendar is read-only.".into()));
         assert!(shell.cal.page.as_ref().unwrap().editor.is_none());
+        shell.cal.error = None;
+        shell.cal.loading = true;
+        shell.cal_sync();
+        let page = shell.cal.page.as_ref().unwrap();
+        assert!(!page.loading);
+        assert_eq!(page.occs.len(), 1);
     }
 
     #[test]
@@ -1518,11 +1710,14 @@ mod tests {
         shell.calendar_activity_push(&client, Some(&other));
         assert!(shell.cal_event("shared~event").is_some());
         let (event, _) = shell.cal_event("shared~event").unwrap();
-        shell.cal.page.as_mut().unwrap().editor = Some(Editor::edit(event, "shared~event".into(), None, &[], vec![]));
+        let page = shell.cal.page.as_mut().unwrap();
+        page.editor = Some(Editor::edit(event, "shared~event".into(), None, &[], vec![]));
+        page.recurrence_limited = true;
         client.set_live_session(revoked);
         shell.cal_sync();
         let page = shell.cal.page.as_ref().unwrap();
         assert!(page.sel.is_none() && page.details.is_none() && page.occs.is_empty());
+        assert!(!page.recurrence_limited);
         assert!(page.editor.is_none());
         assert!(page.note.is_some());
         assert!(shell.cal_event("shared~event").is_none());
@@ -1536,6 +1731,160 @@ mod tests {
     }
 
     use super::*;
+
+    fn fixture_client(name: &str, password: &str) -> jmap::Client {
+        let mut client = jmap::Client::connect("http://127.0.0.1:18090", name, password, "").expect("local fixture signs in");
+        // The listener is bound to 127.0.0.1 and advertises its localhost alias.
+        let api = reqwest::Url::parse(client.session["apiUrl"].as_str().unwrap()).unwrap();
+        assert_eq!(api.scheme(), "http");
+        assert_eq!(api.port(), Some(18090));
+        assert!(matches!(api.host_str(), Some("127.0.0.1" | "localhost")));
+        client.base = api.origin().ascii_serialization();
+        client
+    }
+
+    #[test]
+    #[ignore = "uses the local Stalwart fixture"]
+    fn live_calendar_large_import_and_following() {
+        use std::fmt::Write;
+        let alice = fixture_client("alice@barbican.test", "alice-pw-1234");
+        let bob = fixture_client("bob@barbican.test", "bob-pw-1234");
+        let counts = |c: &jmap::Client| {
+            let calendars = calendar::fetch_all(c).expect("fixture counts");
+            (calendars.cals.len(), calendars.events.len())
+        };
+        let before = (counts(&alice), counts(&bob));
+        let tag = format!("calendar-round3-{}", chrono::Utc::now().timestamp_micros());
+        let mut ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//example.org//Calendar fixture//EN\r\n".to_string();
+        for i in 0..1999 {
+            write!(ics, "BEGIN:VEVENT\r\nUID:{tag}-{i}\r\nSUMMARY:Fixture {i}\r\nDTSTAMP:20261204T000000Z\r\nDTSTART:20400105T090000Z\r\nDURATION:PT1H\r\nEND:VEVENT\r\n").unwrap();
+        }
+        let uid = format!("{tag}-weekly");
+        write!(ics, "BEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:Weekly fixture\r\nDTSTAMP:20261204T000000Z\r\nDTSTART:20400207T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY\r\nEXDATE:20400221T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap();
+        let bytes = cal_extra::url_fixture::fetch(cal_extra::url_fixture::calendar(ics.as_bytes())).expect("fetch the large fixture");
+        let list = parse_import(Some(&alice), bytes).expect("parse the 2,000-event file");
+        assert_eq!(list.len(), 2000);
+        let acc = alice.account_for(calendar::CAL);
+        let made = alice.call(json!([["Calendar/set", {"accountId":acc,"create":{"fixture":{"name":tag}}}, "c"]])).expect("create disposable calendar");
+        let target = made[0][1]["created"]["fixture"]["id"].as_str().expect("disposable calendar ID");
+        let fixture_items = |loaded: &calendar::Loaded| loaded.events.iter().filter(|e| e["calendarIds"][target] == true).count();
+        let result = (|| -> Result<_, String> {
+            let imported = cal_extra::import_events(&alice, target, list, true)?;
+            if imported.created != 2000 || !imported.failed.is_empty() { return Err(cal_extra::import_summary(&imported)); }
+            let loaded = calendar::fetch_all(&alice)?;
+            let weekly = loaded.events.iter().find(|e| e["uid"] == uid).ok_or("Missing imported weekly event")?;
+            let weekly_id = weekly["id"].as_str().ok_or("Missing weekly event ID")?;
+            let rid = "2040-02-14T09:00:00";
+            let start = recurrence::parse_local(rid).unwrap();
+            let end = start + chrono::Duration::hours(1);
+            let me = vec!["alice@barbican.test".into()];
+            let mut editor = crate::ui::calendar_editor::Editor::edit(weekly.clone(), format!("{weekly_id}|{rid}"),
+                Some((rid.into(), start, end)), &loaded.cals, me.clone());
+            let repeat = editor.form().repeat;
+            editor.set_title("Weekly fixture following");
+            let (data, _) = cal_editor::build_data(&editor.form(), Some(weekly), Some((start, end)));
+            cal_editor::save_scoped(&alice, weekly, rid, &data, false, 1, Some(start), &me)?;
+            let after_split = calendar::fetch_all(&alice)?;
+            Ok((repeat, fixture_items(&loaded), after_split))
+        })();
+        let cleaned = alice.call(json!([["Calendar/set", {"accountId":acc,"destroy":[target],"onDestroyRemoveEvents":true}, "d"]]));
+        let after = (counts(&alice), counts(&bob));
+        eprintln!("Calendar/event counts (alice, bob): {before:?} before, {after:?} after");
+        assert!(cleaned.expect("cleanup reply")[0][1]["destroyed"].as_array().is_some_and(|ids| ids.contains(&json!(target))));
+        assert_eq!(after, before);
+        let (repeat, imported_count, after_split) = result.expect("import and split through the calendar editor");
+        assert_eq!(repeat, 2, "the live editor reads Weekly");
+        assert_eq!(imported_count, 2000);
+        assert_eq!(fixture_items(&after_split), 2001);
+        let former = after_split.events.iter().find(|e| e["uid"] == uid).unwrap();
+        let next = after_split.events.iter().find(|e| e["calendarIds"][target] == true && e["title"] == "Weekly fixture following").unwrap();
+        assert_eq!(former["recurrenceRule"]["until"], "2040-02-14T08:59:59");
+        assert_eq!(next["recurrenceRule"]["frequency"], "weekly");
+        assert_eq!(next["start"], "2040-02-14T09:00:00");
+        assert!(former["recurrenceOverrides"]["2040-02-21T09:00:00"].is_null());
+        assert_eq!(next["recurrenceOverrides"]["2040-02-21T09:00:00"]["excluded"], true);
+        let from = recurrence::parse_local("2040-02-14T00:00:00").unwrap();
+        let to = recurrence::parse_local("2040-02-29T00:00:00").unwrap();
+        let starts: Vec<_> = recurrence::occurrences(next, from, to).into_iter().map(|o| recurrence::fmt_local(o.start)).collect();
+        assert_eq!(starts, ["2040-02-14T09:00:00", "2040-02-28T09:00:00"]);
+        eprintln!("Imported 2,000 events. This and following carried the future EXDATE into the successor, and that week stayed cancelled.");
+    }
+
+    /// Uses the loopback HTTP fixture through the guard, then Stalwart's own parse and import.
+    #[test]
+    #[ignore = "uses the local Stalwart fixture"]
+    fn live_calendar_url_import() {
+        let alice = fixture_client("alice@barbican.test", "alice-pw-1234");
+        let bob = fixture_client("bob@barbican.test", "bob-pw-1234");
+        let counts = |c: &jmap::Client| {
+            let calendars = calendar::fetch_all(c).expect("fixture counts");
+            (calendars.cals.len(), calendars.events.len())
+        };
+        let before = (counts(&alice), counts(&bob));
+        let subscriptions = cal_extra::subscriptions(&alice);
+        let tag = format!("calendar-url-{}", chrono::Utc::now().timestamp_micros());
+        let bob_mail = || bob.query_all("Email/query", &bob.account, json!({})).expect("bob's messages");
+        let tagged_mail = || bob.query_all("Email/query", &bob.account, json!({"filter":{"subject":tag}})).expect("bob's scheduling messages");
+        let bob_before = bob_mail();
+        assert!(tagged_mail().is_empty());
+        let added = format!("BEGIN:VEVENT\r\nUID:{tag}-attendees\r\nSUMMARY:{tag} attendee import\r\nDTSTAMP:20261204T000000Z\r\nDTSTART:20300612T090000Z\r\nDURATION:PT1H\r\nORGANIZER:mailto:alice@barbican.test\r\nATTENDEE;RSVP=TRUE:mailto:bob@barbican.test\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:{tag}-leap\r\nSUMMARY:Leap-day series\r\nDTSTAMP:20261204T000000Z\r\nDTSTART;VALUE=DATE:20400229\r\nDURATION:P1D\r\nRRULE:FREQ=YEARLY;INTERVAL=65535\r\nEND:VEVENT\r\nEND:VCALENDAR");
+        let ics = include_str!("../../../docs/mockups/assets/team-offsite.ics").replace("UID:offsite-", &format!("UID:{tag}-")).replace("END:VCALENDAR", &added);
+        let bytes = cal_extra::url_fixture::fetch(cal_extra::url_fixture::calendar(ics.as_bytes())).expect("guarded URL fetch");
+        let events = parse_import(Some(&alice), bytes).expect("the server parsed the download");
+        assert_eq!(events.len(), 6);
+
+        let acc = alice.account_for(calendar::CAL);
+        let made = alice.call(json!([["Calendar/set", {"accountId": acc, "create": {"fixture": {"name": tag}}}, "c"]])).expect("create disposable calendar");
+        let target = made[0][1]["created"]["fixture"]["id"].as_str().expect("disposable calendar id");
+        let imported = cal_extra::import_events(&alice, target, events, true);
+        let after_import = calendar::fetch_all(&alice);
+        let cleanup = alice.call(json!([["Calendar/set", {"accountId": acc, "destroy": [target], "onDestroyRemoveEvents": true}, "d"]]));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let unexpected_mail = tagged_mail();
+        if !unexpected_mail.is_empty() {
+            bob.call(json!([["Email/set", {"accountId": bob.account, "destroy": unexpected_mail}, "cleanup"]])).expect("clean up this run's scheduling mail");
+        }
+        let bob_after = bob_mail();
+        let after = (counts(&alice), counts(&bob));
+        eprintln!("Calendar/event counts (alice, bob): {before:?} before, {after:?} after");
+        assert!(cleanup.expect("remove disposable calendar")[0][1]["destroyed"].as_array().is_some_and(|ids| ids.contains(&json!(target))));
+        assert_eq!(before, after);
+        assert_eq!(cal_extra::subscriptions(&alice), subscriptions);
+        assert_eq!(bob_before.len(), bob_after.len());
+        assert!(unexpected_mail.is_empty(), "Bob received scheduling mail from this import");
+        let imported = imported.expect("import into the selected calendar");
+        assert_eq!((imported.created, imported.linked, imported.skipped), (6, 0, 0));
+        assert!(imported.failed.is_empty());
+        let state = after_import.expect("read back before cleanup");
+        assert_eq!(state.cals.len(), before.0.0 + 1);
+        assert_eq!(state.events.len(), before.0.1 + 6);
+        assert!(state.cals.iter().any(|c| c["id"] == target && c["name"] == tag));
+        let imported: Vec<_> = state.events.into_iter().filter(|e| e["calendarIds"][target] == true && e["uid"].as_str().is_some_and(|u| u.starts_with(&tag))).collect();
+        assert_eq!(imported.len(), 6);
+        let meeting = imported.iter().find(|e| e["uid"] == format!("{tag}-attendees")).unwrap();
+        assert!(meeting["participants"].to_string().contains("bob@barbican.test"));
+        let leap = imported.iter().find(|e| e["uid"] == format!("{tag}-leap")).unwrap();
+        assert_eq!(recurrence::rules(leap).first().map(|r| &r["interval"]), Some(&json!(65535)));
+        let date = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let mut prefs = calendar::cal_prefs_of(&settings::Settings::with_prefs(Default::default()));
+        prefs.view_mode = "week".into();
+        let today = date("2040-02-29");
+        let mut page = Page::new(today, today.and_hms_opt(10, 0, 0).unwrap());
+        page.apply_prefs(&prefs, false);
+        let mut image = mdshared_text::Bitmap::new(1280, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut image, &mut gfx, 1.0);
+        let colours = crate::ui::metrics::Colours::new(false);
+        for (day, count) in [(today, 1), (date("2041-02-28"), 0)] {
+            page.goto(day);
+            let (from, to) = page.range();
+            page.occs = calendar::expand(&imported, &[], &prefs, from, to);
+            assert_eq!(page.occs.len(), count);
+            page.draw(&mut painter, &colours, Rect::new(0.0, 40.0, 280.0, 760.0), Rect::new(280.0, 40.0, 1000.0, 760.0),
+                Rect::new(0.0, 0.0, 1280.0, 800.0), &crate::ui::metrics::Metrics::DEFAULT, false);
+        }
+        eprintln!("Verified 6 imported events, leap-day expansion and no scheduling mail. Bob mail count: {} before and after.", bob_after.len());
+    }
 
     /// Against the local Stalwart (alice and bob): the paths the calendar hookups call, on events
     /// of its own only (uids `v31cal-<stamp>-…`), all removed at the end. Sends nothing outside
@@ -1563,11 +1912,11 @@ mod tests {
         check(cal_extra::alerts_note(&list) == "2 events in this file have their own reminders.", "import: two events carry reminders");
         let r = cal_extra::import_events(&alice, &target, list.clone(), true).expect("import");
         eprintln!("  {}", cal_extra::import_summary(&r));
-        check(r.0 == 4 && r.3.is_none(), "import: four created");
+        check(r.created == 4 && r.failed.is_empty(), "import: four created");
         let got = mine(&alice);
         check(got.len() == 4 && got.iter().filter(|e| cal_extra::has_alerts(e)).count() == 2, "import: reminders kept on the two");
         let r = cal_extra::import_events(&alice, &target, list, true).expect("import again");
-        check(r.0 == 0 && r.2 == 4, &format!("import again: {}", cal_extra::import_summary(&r)));
+        check(r.created == 0 && r.skipped == 4, &format!("import again: {}", cal_extra::import_summary(&r)));
         clean(&alice);
         let list = cal_extra::parse_ics(&alice, ics.replace("UID:offsite-", &format!("UID:{tag}b-")).into_bytes()).unwrap();
         cal_extra::import_events(&alice, &target, list, false).expect("import without reminders");
@@ -1685,13 +2034,13 @@ mod tests {
         data.insert("showWithoutTime".into(), json!(false));
         let rid = "2026-11-16T09:00:00";
         let this = plan_save(&master, rid, &data, 0, recurrence::parse_local(rid), &[]);
-        assert!(matches!(&this[..], [Step::Update(id, p)] if id == "s1" && p.contains_key("recurrenceOverrides")));
+        assert!(matches!(&this.0[..], [Step::Update(id, p)] if id == "s1" && p.contains_key("recurrenceOverrides")));
         let following = plan_save(&master, rid, &data, 1, recurrence::parse_local(rid), &[]);
-        assert!(matches!(&following[..], [Step::Update(..), Step::Create(n)] if n["title"] == "Daily" && n["start"] == "2026-11-16T09:00:00"));
+        assert!(matches!(&following.0[..], [Step::Update(..), Step::Create(n)] if n["title"] == "Daily" && n["start"] == "2026-11-16T09:00:00"));
         let all = plan_save(&master, rid, &data, 2, recurrence::parse_local(rid), &[]);
-        assert!(matches!(&all[..], [Step::Update(id, p)] if id == "s1" && p["title"] == "Daily"));
+        assert!(matches!(&all.0[..], [Step::Update(id, p)] if id == "s1" && p["title"] == "Daily"));
         // a series' first occurrence: "this and following" is all of it
         let first = plan_save(&master, "2026-11-02T09:00:00", &data, 1, None, &[]);
-        assert!(matches!(&first[..], [Step::Update(..)]));
+        assert!(matches!(&first.0[..], [Step::Update(..)]));
     }
 }

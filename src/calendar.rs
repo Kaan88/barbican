@@ -476,8 +476,13 @@ pub fn occurrences_in(events: &[Value], from: NaiveDate, to: NaiveDate) -> Vec<O
 /// `cp` the calendar prefs, both read by the caller, so a worker can run this and the recurrence
 /// results (RRULE, EXDATE, overrides, time zones) stay identical.
 pub fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate) -> Vec<Occ> {
+    expand_with_limit(events, people, cp, from, to).0
+}
+
+pub fn expand_with_limit(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate, to: NaiveDate) -> (Vec<Occ>, bool) {
     let (f, t) = (from.and_hms_opt(0, 0, 0).unwrap(), to.and_hms_opt(0, 0, 0).unwrap());
     let mut occ = vec![];
+    let mut limited = false;
     for e in events {
         if is_task(e) {
             if !(cp.tasks && cp.tasks_on_calendar) { continue; }
@@ -501,7 +506,9 @@ pub fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate
         let title = e["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(no title)").to_string();
         let location = location_of(e);
         let calendar = first_calendar(e);
-        for o in recurrence::occurrences(e, zf, zt) {
+        let (occurrences, bounded) = recurrence::occurrences_with_limit(e, zf, zt);
+        limited |= bounded;
+        for o in occurrences {
             let (s, en) = if all_day { (o.start, o.end) } else { (recurrence::zone_to_local(o.start, zone), recurrence::zone_to_local(o.end, zone)) };
             if !(s < t && en > f) && !(s == en && s >= f && s < t) { continue; }
             let p = o.patch.as_ref();
@@ -520,7 +527,7 @@ pub fn expand(events: &[Value], people: &[Value], cp: &CalPrefs, from: NaiveDate
         occ.extend(crate::cal_extra::birthdays_in(people, from, to));
     }
     occ.sort_by_key(|o| (o.start, !o.all_day));
-    occ
+    (occ, limited)
 }
 
 /// The last day an occurrence shows on (its start day when it ends where it starts).

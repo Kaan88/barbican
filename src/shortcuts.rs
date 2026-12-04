@@ -42,6 +42,8 @@ pub struct Ctx {
     pub has_mail: bool,
     /// The calendar's event editor is open.
     pub editor_open: bool,
+    /// Settings > Calendar > Tasks.
+    pub tasks_enabled: bool,
     /// A contact is selected.
     pub has_contact: bool,
     /// A file row is highlighted.
@@ -222,7 +224,7 @@ fn calendar(ctx: Ctx, t: &str, l: &str, shift: bool, ctrl: bool, alt: bool) -> A
         "w" => CalView(1),
         "m" => CalView(2),
         "a" => CalView(3),
-        "l" => CalView(4),
+        "l" if ctx.tasks_enabled => CalView(4),
         "c" => NewEvent,
         _ => { let _ = shift; Pass }
     }
@@ -341,7 +343,8 @@ pub const CALENDAR_HELP: &[Section] = &[
         Entry("t", "Go to today"),
         Entry("j / n / \u{2192} / PageDown", "Next period"),
         Entry("k / p / \u{2190} / PageUp", "Previous period"),
-        Entry("d / w / m / a / l", "Day, week, month, agenda or tasks view"),
+        Entry("d / w / m / a", "Day, week, month or agenda view"),
+        Entry("l", "Tasks view"),
         Entry("Esc", "Deselect"),
     ]),
     Section("Events", &[
@@ -412,13 +415,16 @@ pub fn alternatives(keys: &str) -> Vec<String> {
 /// Flattened rows of one tab: a header row per section, then its entries; the general keys
 /// go into the "Global" section (or one of their own), and single keys are marked so the sheet
 /// can grey them out while single-key shortcuts are off.
-pub fn help_rows(tab: usize) -> Vec<(String, String, Vec<String>)> {
+pub fn help_rows(tab: usize, tasks_enabled: bool) -> Vec<(String, String, Vec<String>)> {
     let mut out = vec![];
     let secs = sections(tab);
     let mut had_global = false;
     for s in secs {
         out.push((s.0.to_string(), String::new(), vec![]));
-        for e in s.1 { out.push((String::new(), e.1.to_string(), alternatives(e.0))); }
+        for e in s.1 {
+            if tab == 1 && e.1 == "Tasks view" && !tasks_enabled { continue; }
+            out.push((String::new(), e.1.to_string(), alternatives(e.0)));
+        }
         if s.0 == "Global" {
             had_global = true;
             for e in GENERAL_HELP { out.push((String::new(), e.1.to_string(), alternatives(e.0))); }
@@ -610,6 +616,15 @@ mod tests {
     }
 
     #[test]
+    fn tasks_shortcut_and_help_follow_the_setting() {
+        for tasks_enabled in [false, true] {
+            let c = Ctx { tasks_enabled, ..ctx() };
+            assert_eq!(resolve(Place::Calendar, c, "l", false, false, false) == Action::CalView(4), tasks_enabled);
+            assert_eq!(help_rows(1, tasks_enabled).iter().any(|row| row.1 == "Tasks view"), tasks_enabled);
+        }
+    }
+
+    #[test]
     fn list_keys() {
         let c = Ctx { has_contact: true, has_file: true, ..ctx() };
         assert_eq!(resolve(Place::Contacts, c, DOWN, false, false, false), Action::Move(1));
@@ -643,15 +658,15 @@ mod tests {
         assert_eq!(alternatives("/"), vec!["/"]);
         assert_eq!(alternatives("Ctrl + E / /"), vec!["Ctrl + E", "/"]);
         assert_eq!(alternatives("Ctrl + 1 / Ctrl + 2"), vec!["Ctrl + 1", "Ctrl + 2"]);
-        let rows = help_rows(0);
+        let rows = help_rows(0, true);
         assert_eq!(rows[0].0, "Navigation");
         assert!(rows.iter().any(|r| r.1 == "Show shortcuts" && r.2 == vec!["?"]));
         // apps without a Global section get one with the general keys
-        let files = help_rows(3);
+        let files = help_rows(3, true);
         assert!(files.iter().any(|r| r.0 == "Global"));
         assert!(files.iter().any(|r| r.1 == "Open the command palette"));
         // general keys are listed once per tab
-        assert_eq!(help_rows(1).iter().filter(|r| r.1 == "Show shortcuts").count(), 1);
+        assert_eq!(help_rows(1, true).iter().filter(|r| r.1 == "Show shortcuts").count(), 1);
     }
 
     /// A help row's key as `resolve` takes it: (text, shift, ctrl, alt).
@@ -687,9 +702,9 @@ mod tests {
         // handled by the list, the reader or the composer with the key itself, not by `resolve`
         // (n, p, ; and : are the reader's own while it shows a conversation)
         let elsewhere = ["n", "p", ";", ":", "\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}", "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "/", "F2", "PageDown", "PageUp", "Space"];
-        let c = Ctx { single_keys: true, has_mail: true, ..Default::default() };
+        let c = Ctx { single_keys: true, has_mail: true, tasks_enabled: true, ..Default::default() };
         for (tab, place) in [(0, Place::Mail), (1, Place::Calendar), (2, Place::Contacts), (3, Place::Files)] {
-            for (head, _label, alts) in help_rows(tab) {
+            for (head, _label, alts) in help_rows(tab, true) {
                 if !head.is_empty() { continue; }
                 for alt in alts {
                     if alt.contains('\u{2192}') && alt.starts_with("g ") {

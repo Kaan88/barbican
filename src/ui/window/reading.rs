@@ -1028,8 +1028,9 @@ impl Shell {
         // Bulwark's go-to sequence: g, then i / s / t / d / a (shortcuts::resolve's mail keys)
         if settings_single_keys() {
             let ctx = crate::shortcuts::Ctx {
-                has_mail: self.reader.guard.current().is_some(), editor_open: false, has_contact: false, has_file: false,
+                has_mail: self.reader.guard.current().is_some(),
                 single_keys: true, g_pending: self.go_live.take().is_some_and(|t| t.elapsed() < crate::shortcuts::GO_TO_SEQUENCE),
+                ..Default::default()
             };
             match crate::shortcuts::resolve(crate::shortcuts::Place::Mail, ctx, &text, mods.shift, false, false) {
                 crate::shortcuts::Action::ArmGo => { self.go_armed = Some(std::time::Instant::now()); return true; }
@@ -1330,7 +1331,7 @@ impl Shell {
             Cmd::CopyAccount | Cmd::CopyFolders(_) => {}
             Cmd::CopyTo(dest) => self.ask_copy_messages(cx, ids, dest, expand),
             Cmd::ManageTags => {
-                self.open_settings();
+                self.open_settings(cx);
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
             }
             Cmd::Tag => { if let Some(l) = live { let p = self.pointer; self.tag_menu_ids(cx, l, expand, p); } }

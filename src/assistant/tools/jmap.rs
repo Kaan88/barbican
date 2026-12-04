@@ -299,12 +299,31 @@ fn request_body(a: &Value, t: &Target) -> Result<Value, String> {
     Ok(json!({"using": using, "methodCalls": calls}))
 }
 
+const CALENDAR_TOOLS_ONLY: &str =
+    "Calendar Tasks is off. Use the calendar tools for events. Raw JMAP calendar and task methods are disabled.";
+
+fn calendar_method(method: &str) -> bool {
+    let Some((kind, action)) = method.split_once('/') else { return false };
+    let kind = kind.rsplit([':', '.']).next().unwrap_or(kind).to_ascii_lowercase();
+    kind.contains("calendar") || kind.contains("task") || matches!(kind.as_str(), "participantidentity" | "schedulingidentity" | "todo" | "vtodo")
+        || (kind == "principal" && action.eq_ignore_ascii_case("getAvailability"))
+}
+
 fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let write = jmap_risk(a).is_action();
     let t = if write { pinned(a, ctx)? } else { select(a, ctx)? };
     let payload = if write { a["_request"].clone() } else { request_body(a, &t)? };
     let using: Vec<String> = serde_json::from_value(payload["using"].clone()).map_err(|e| e.to_string())?;
-    let r = t.send(ctx, write, || t.client.assistant_request(&using, &payload["methodCalls"]))?;
+    let calls = payload["methodCalls"].as_array().ok_or("Give JMAP calls.")?;
+    let calendar = calls.iter().any(|call| call[0].as_str().is_some_and(calendar_method));
+    let r = t.guarded(ctx, |before| {
+        // The account queue may have waited for approval or an earlier request.
+        if calendar && !ctx.tasks_enabled() { return Err(CALENDAR_TOOLS_ONLY.into()); }
+        before(write)?;
+        let result = t.client.assistant_request(&using, &payload["methodCalls"])?;
+        if !write { ctx.checkpoint()?; }
+        Ok(result)
+    })?;
     Ok(Outcome::ok(pretty(&json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]}))))
 }
 
@@ -345,4 +364,57 @@ fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     }).collect();
     let truncated = text.chars().count() < chars;
     Ok(Outcome::ok(pretty(&json!({"contentType": content_type, "size": size, "text": text, "truncated": truncated}))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assistant::config::{Actions, Settings};
+    use crate::assistant::tools::fake;
+    use crate::assistant::Cancel;
+
+    #[test]
+    fn tasks_off_refuses_calendar_batches_before_dispatch_and_leaves_other_raw_methods_available() {
+        let store = fake::store()
+            .object("a", "CalendarEvent", json!({"id":"event", "@type":"Event", "title":"Visible event", "start":"2040-02-07T09:00:00"}));
+        let mut settings = Settings::default();
+        settings.actions = Actions::Ask;
+        let mut ctx = Ctx::new(&settings, Arc::new(fake::TestHost::new(true)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let reference = json!({"resultOf":"q","name":"CalendarEvent/query","path":"/ids"});
+        let read = json!({"calls":[
+            {"name":"CalendarEvent/query","args":{"accountId":"a"},"callId":"q"},
+            {"name":"CalendarEvent/get","args":{"accountId":"a","#ids":reference}}
+        ]});
+        let mut mixed = json!({"calls":[
+            {"name":"CalendarEvent/set","args":{"accountId":"a","update":{"event":{"title":"Changed event"}}}},
+            {"name":"CalendarEvent/get","args":{"accountId":"a","ids":["event"]}},
+            {"name":"Core/echo","args":{"value":"mixed batch"}}
+        ]});
+        ctx.tasks_override = Some(true);
+        describe_jmap(&mut mixed, &ctx).unwrap();
+        ctx.tasks_override = Some(false);
+
+        assert_eq!(request(&mixed, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY);
+        assert_eq!(request(&read, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY);
+        for name in ["Calendar/get", "CalendarEvent/parse", "CalendarEventNotification/get", "ParticipantIdentity/get",
+            "cAlEnDaR/gEt", "Task/get", "vendor.CalendarTask/get", "CalendarShare/get", "Principal/GETAvailability"] {
+            let raw = json!({"calls":[{"name":name, "args":{"properties":["title"]}}]});
+            assert_eq!(request(&raw, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY, "{name}");
+        }
+        assert!(store.requests().is_empty());
+        assert!(!calendar_method("Principal/get"));
+        assert!(!calendar_method("Principal/query"));
+        let echo = json!({"calls":[{"name":"Core/echo","args":{"value":"still allowed"}}]});
+        assert!(request(&echo, &ctx).unwrap().content.contains("still allowed"));
+        let typed = super::super::calendar::tools().into_iter().find(|t| t.name == "list_events").unwrap();
+        assert!((typed.run.unwrap())(&json!({"start":"2040-02-07","end":"2040-02-08"}), &ctx).is_ok());
+
+        ctx.tasks_override = Some(true);
+        let returned = request(&read, &ctx).unwrap();
+        assert!(returned.content.contains("Visible event"));
+        let returned = request(&mixed, &ctx).unwrap();
+        assert!(returned.content.contains("mixed batch"));
+        assert_eq!(store.calls("CalendarEvent/set").len(), 1);
+        assert!(store.calls("CalendarEvent/get").iter().any(|args| args["#ids"] == reference));
+    }
 }

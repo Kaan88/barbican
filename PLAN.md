@@ -2432,3 +2432,48 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Contact saves retry one state mismatch only while the affected array properties still match the editor's starting card. A conflict leaves the draft visible. Tests cover an unrelated state change and the deletion of one of two same-named organization units.
 - Contact reads take a generation at start. A newer bulk read that returns the card unlocks it and supersedes an older targeted read. An older bulk read cannot unlock a card after a newer write.
 - Windows tests passed 2,228 unit tests and both integration tests after a composer interop test passed on rerun. The Alice loopback save rejected a concurrent array change, succeeded after reopening the card, and restored fixture IDs and counts.
+
+## v33-calendar (2026-12-04)
+
+- **S-enableCalendarTasks.** When Tasks is off, the segment, task lists, New task, palette commands, and the L shortcut and its help are hidden. If Tasks was open, the calendar returns to the saved event view on the same date, with focus out of the task field or panel. Turning Tasks on restores access to the existing lists and tasks.
+- **G-106.** More > Import from URL opens an address field with the same public HTTP warning as subscriptions. The feed guard checks the endpoint and every redirect, refuses HTTPS downgrades, and bounds and checks the response before parsing. The ordinary import review handles the target calendar, selected events and reminders. A one-time import leaves no subscription. Find a time stays cut.
+- **Verification.** The full suite passed 2,204 tests. The release built with zero warnings. The loopback fixture covered a successful fetch, a blocked redirect, an oversized response, a non-calendar response and a 404. Local Stalwart parsed and imported four events into Alice's disposable calendar. After cleanup Alice and Bob each had one calendar and zero events, as before. Alice's subscription records were unchanged.
+- **Visual review.** All 45 probes passed across 14 light and dark captures. The release captures used the mockups demo on an isolated profile with the window in the background. Review composites are in `review/img/v33-calendar/`. No toolkit changes were needed.
+
+### Review round 2
+
+- Recurrence expansion checks date and duration arithmetic and stops at the requested window even when a period has no matches. Rules without a count seek to the window. Overrides are indexed by recurrence date, including instances moved into the window from farther away.
+- An import accepts up to 1,000 calendar items, eight combined inclusion and exclusion rules and 512 overrides per item, and 128 rules and 4,096 overrides across the file. Selector arrays have their own bounds. Workers validate and format the preview. Timed rows use the grid’s local clock.
+- Cancel and Escape close the URL reader and stop its fetch. A 60-second deadline covers DNS, redirects, the response body, and the upload and parse handoff. A late DNS answer or upload cannot start the next stage. A partial import reports each refused link or create on its row and keeps those rows available for retry.
+- The Settings rail commits pending task Notes before navigation. New task from the palette focuses Calendar, and Tasks off pauses replay of snoozed task reminders. The assistant omits dedicated task tools and rejects task edits and deletes even when a previous tool list is still active.
+- Stalwart’s JSCalendar 2.0 `recurrenceRule` survives import and expands alongside the legacy `recurrenceRules` format. The full suite passed 2,215 tests. The loopback Stalwart check imported six events into Alice’s disposable calendar, including a meeting with Bob and a leap-day series whose yearly interval was 65,535. The calendar grid rendered the leap-day week and the following year’s empty week. After cleanup both accounts had one calendar and zero events. Bob’s mailbox stayed at seven messages, with no scheduling mail for the import.
+- The release built with zero warnings. All 95 probes passed across 22 light and dark release captures. The background probes exercised Cancel and Escape during a pending URL read, palette focus from Calendar search, and a Notes edit saved through the Settings rail before toggling Tasks. Composites are in `review/img/v33-calendar/round2/`.
+
+### Review round 3
+
+- The assistant checks raw JMAP calls against the live Calendar Tasks setting when they dispatch. Explicit task methods and task objects are refused. Calendar also saves pending task edits before navigation, including Ctrl+1 to Mail before opening Settings.
+- The recurring editor reads the server's singular rule and the legacy array. Edits and “This and following” write back in the event's original format.
+- Calendar imports and subscription refreshes accept up to 20,000 simple events per file. Recurrence complexity limits still apply. The calendar displays a notice when expanding a view reaches those limits.
+- Cancel and Escape close the URL dialog immediately. The 60-second deadline covers the feed download. A JMAP upload, parse, or OAuth renewal that already started can finish, and the result is discarded if its dialog closed. Events are created only after review.
+- Partial imports retain unsubmitted rows across retries. Refused and unconfirmed writes are shown separately. Before retrying an unconfirmed write, the importer looks up its UID and skips or links the event if it already exists.
+- Local Stalwart imported 2,000 events into Alice's disposable calendar. An imported weekly series showed Weekly in the editor, and “This and following” split the series at the selected occurrence. The attendee and long-interval leap-day fixture passed again. Bob's mailbox stayed at seven messages, and both accounts returned to one calendar and zero events.
+- The full suite passed 2,221 tests, and the release built with zero warnings. All 103 probes passed across 24 light and dark release captures. The window stayed in the background. Composites are in `review/img/v33-calendar/round3/`.
+
+### Review round 4
+
+- With Tasks off, raw JMAP refuses an entire batch containing a calendar or task method before dispatch. The refusal directs the assistant to the typed calendar tools for events. With Tasks on, raw requests keep server-side result references and the original response.
+- “This and following” keeps future EXDATEs and modified instances when the rule stays the same. Earlier exceptions stay with the original. The live Stalwart import and split kept the cancelled week absent. Alice and Bob each returned to one calendar and zero events.
+- An import write with an unknown outcome stays in the review as “Waiting for result” with retry disabled. Check results confirms a matching UID in the original target calendar. An empty lookup leaves the row waiting. Confirmed refusals can be retried after a UID lookup.
+- Agenda uses the viewport below the recurrence notice to determine its scroll limit. Import review supports Page Up, Page Down, Home, End, and dragging the toolkit scrollbar thumb.
+- The full suite passed 2,225 tests. The release built with zero warnings, and all 38 probes passed across 14 light and dark captures. The large import probes also dragged to the last row. The window stayed in the background. Composites are under `review/img/v33-calendar/round4/`.
+
+### Review round 5
+
+- Calendar checks uncertain imports automatically after the request ends and a ten-second grace period passes. A matching UID in the original target confirms the write. A missing UID makes the row retryable, and Retry checks the UID again. Manual Check results is still available.
+- The Tasks-off raw JMAP gate includes Principal/getAvailability. When moving a series split, exceptions keep their original dates on the successor's schedule, and the save confirmation reports how many were dropped. The import review releases its scrollbar thumb on focus or capture loss.
+- All 2,227 tests passed. The release built with zero warnings. All 6 probes passed across 4 light and dark background captures. Composites are under `review/img/v33-calendar/round5/`.
+
+### Merge with v33-contacts
+
+- Calendar can open a read-only shared event preview while the full calendar is loading. It refreshes the Tasks preference when opening Calendar and clears the recurrence notice when a revoked preview leaves no events.
+- The merged suite passed 2,256 unit tests and 2 integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across 12 light and dark background captures. Composites are under `review/img/v33-calendar/contacts-merge/`.

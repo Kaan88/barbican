@@ -313,7 +313,7 @@ impl Editor {
         let (rep, custom) = ce::repeat_choice(&event);
         e.repeat = rep;
         e.custom = custom;
-        e.series = event["recurrenceRules"].as_array().is_some_and(|a| !a.is_empty()) || occ.as_ref().is_some_and(|o| !o.0.is_empty());
+        e.series = !crate::recurrence::rules(&event).is_empty() || occ.as_ref().is_some_and(|o| !o.0.is_empty());
         e.organizer = ce::user_organizes(&event, &e.me) || event["participants"].as_object().is_none_or(|p| p.len() <= 1);
         e.guests = ce::attendees_of(&event);
         e.sync_tokens();

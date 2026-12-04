@@ -85,3 +85,25 @@ fn missing_approval_means_no_calendar_writes() {
         assert!(h.asked().iter().all(|c| c.always));
     }
 }
+
+#[test]
+fn tasks_off_hides_tools_and_rejects_calls_from_an_older_tool_list() {
+    let s = store();
+    let (mut c, host) = context(&s, Actions::Ask, true);
+    c.tasks_override = Some(false);
+    let defs = super::tools_for_with_tasks(&c.settings, false);
+    assert!(defs.iter().all(|def| !matches!(def.name.as_str(), "list_tasks" | "create_task")));
+    let edit = defs.iter().find(|def| def.name == "update_calendar_item").unwrap();
+    assert!(edit.parameters["properties"].get("due").is_none());
+    assert!(edit.parameters["properties"].get("completed").is_none());
+    let off = super::calendar::TASKS_OFF;
+    assert_eq!(call(&c, "list_tasks", json!({})), off);
+    assert_eq!(call(&c, "create_task", json!({"title": "Hidden task"})), off);
+    for name in ["update_calendar_item", "delete_calendar_item"] {
+        let result = run_tool(&ToolCall { id: "test".into(), name: name.into(), args: json!({"id": "l1/a/done"}), invalid: false }, &c);
+        assert_eq!(result.unwrap_err(), off);
+    }
+    assert!(host.asked().is_empty());
+    assert!(s.calls("CalendarEvent/set").is_empty());
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/weekly", "title": "Event still editable"})).starts_with("Updated"));
+}
