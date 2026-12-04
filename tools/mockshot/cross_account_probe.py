@@ -74,6 +74,25 @@ def run(exe, out, theme, port):
         send("key Enter")
         assert shell()["active"] == 1, shell()
 
+        send("account 0")
+        send("cal open")
+        send("cal view week")
+        send("cal goto 2026-11-26")
+        send("cal edit e-q3")
+        send("cal title ScopeNeedsAnAnswer")
+        send("cal save")
+        assert json.loads(send("cal state"))["ask"]
+        send("fixture-toast-account 1")
+        send("drag-state", "DiscardCalendarScope")
+        send("screenshot " + str(out / "calendar-scope-switch-app.png"), "ok")
+        send("key Escape")
+        assert shell()["active"] == 0 and json.loads(send("cal state"))["ask"]
+        send("fixture-toast-account 1")
+        send("drag-state", "DiscardCalendarScope")
+        send("key Right")
+        send("key Enter")
+        assert shell()["active"] == 1, shell()
+
         send("composer new")
         text = "Last keystrokes before the fixture push was rejected"
         send("composer set body " + text)
@@ -87,7 +106,41 @@ def run(exe, out, theme, port):
         saved = json.loads(drafts.read_text(encoding="utf-8"))["drafts"]
         assert any(d["account"] == login and d["text"] == text for d in saved), saved
         send("screenshot " + str(out / "push-rejected-app.png"), "ok")
-        print(f"{theme}: contact and calendar save, discard, cancel, and synchronous draft recovery passed")
+        send("fixture-sign-in")
+        assert shell()["active"] == 0, shell()
+        send("contacts open")
+        send("contacts select 8")
+        send("contacts edit")
+        send("contacts set 1 RestoredAfterSignIn")
+        send("fixture-push-rejected")
+        send("fixture-sign-in")
+        send("contacts state", "editing=true")
+        send("screenshot " + str(out / "contact-after-sign-in-app.png"), "ok")
+        send("contacts save")
+        send("contacts state", 'detail=Some("RestoredAfterSignIn Ito")')
+
+        send("cal open")
+        send("cal view week")
+        send("cal goto 2026-11-26")
+        send("cal edit e-q3")
+        send("cal title CalendarRestoredAfterSignIn")
+        send("cal save")
+        assert json.loads(send("cal state"))["ask"]
+        send("fixture-push-rejected")
+        send("fixture-sign-in")
+        state = json.loads(send("cal state", "CalendarRestoredAfterSignIn"))
+        assert not state["ask"], state
+        send("screenshot " + str(out / "calendar-after-sign-in-app.png"), "ok")
+        send("cal cancel")
+
+        send("account 1")
+        send("cal open")
+        send("cal new 2026-11-26T14:00:00 2026-11-26T15:00:00 OtherLogin")
+        send("fixture-push-rejected")
+        send("fixture-sign-in")
+        assert shell()["active"] == 0 and "a different account signed in" in shell()["status"], shell()
+        assert "OtherLogin" not in send("cal open")
+        print(f"{theme}: editor guards, calendar scope, sign-in recovery, and discard on a different login passed")
     finally:
         app.close()
 

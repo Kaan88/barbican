@@ -525,43 +525,41 @@ pub fn tag_counts(c: &Client) -> HashMap<String, usize> {
 }
 
 thread_local! {
-    /// Tag counts from the last fetch and the tags folded in the sidebar tree.
+    /// Tag counts from the last fetch.
     static TAG_COUNTS: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
-    static TAG_FOLDED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 /// A row of the sidebar's tag list.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tag {
+    /// The tag's colour dot (grey for a group a missing parent stands for).
     pub color: Color,
     pub count: String,
+    /// The tag's id, or the path a group stands for.
     pub id: String,
     pub name: String,
     pub depth: i32,
-    pub chevron: i32,
+    /// A level with no tag of its own: a heading, never selected, renamed or dropped on.
+    pub group: bool,
 }
 
 pub fn set_tag_counts(counts: HashMap<String, usize>) {
     TAG_COUNTS.with(|t| *t.borrow_mut() = counts);
 }
 
-/// The sidebar's tag list from the user's tags (a tree with nestedTags) and the last counts.
+/// The sidebar's tag list from the user's tags (the tree with nestedTags, flat without) and the
+/// last counts.
 pub fn tag_rows() -> Vec<Tag> {
     let defs = crate::tags::defs();
-    let rows = TAG_FOLDED.with(|f| crate::tags::rows(&defs, crate::tags::nested(), &f.borrow()));
+    let rows = crate::tags::rows(&defs, crate::tags::nested());
     TAG_COUNTS.with(|c| {
         let c = c.borrow();
         rows.into_iter().map(|r| Tag {
-            color: rgb(crate::tags::color_rgb(&r.def.color)),
-            count: c.get(&r.def.id).filter(|n| **n > 0).map(|n| n.to_string()).unwrap_or_default(),
-            id: r.def.id, name: r.def.label, depth: r.depth, chevron: r.chevron,
+            color: r.def.as_ref().map(|d| rgb(crate::tags::color_rgb(&d.color))).unwrap_or_else(|| rgb(0x9ca3af)),
+            count: r.def.as_ref().and_then(|d| c.get(&d.id)).filter(|n| **n > 0).map(|n| n.to_string()).unwrap_or_default(),
+            id: r.path, name: r.label, depth: r.depth, group: r.def.is_none(),
         }).collect()
     })
-}
-
-/// Fold or unfold a tag's children in the sidebar.
-pub fn toggle_tag_open(id: &str) {
-    TAG_FOLDED.with(|f| { let mut f = f.borrow_mut(); if !f.remove(id) { f.insert(id.to_string()); } });
 }
 
 // ---------------- list ----------------
@@ -1571,7 +1569,6 @@ pub fn forget_account_view() {
     set_conv_messages(Vec::new());
     crate::search_ui::clear_snippets();
     BOXES.with(|boxes| *boxes.borrow_mut() = BoxState::default());
-    TAG_FOLDED.with(|tags| tags.borrow_mut().clear());
     set_tag_counts(HashMap::new());
 }
 

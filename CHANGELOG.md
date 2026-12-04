@@ -7,7 +7,17 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Restore unsaved contact and event editors after signing back in. Keep the new title and timing when splitting a recurring event, check paged group references when merging contacts, and drop unrecognized keys from synced settings.
+
 - Reconcile interrupted sends and draft saves, keep refused send copies available for editing, and preserve mail moved by another client when undoing Delete or Archive. Recover interrupted calendar splits with server-defaulted event fields.
+
+- Keep AI writing help streaming when the window loses focus. Show a skeleton while an HTML conversation card opens, preserve distinct link targets in fallback text, and keep delayed WebView events with their original card.
+
+- Use message ownership when creating tags, show full nested paths in flat lists, and clarify tag deletion.
+
+- Show tags as a tree in the sidebar from Settings > Folders > Email tags. A tag like Work/Clients nests under Work, parents fold like folders, and a level with no tag of its own is a heading. Off, the tags stay one flat list.
+
+- Manage your tags in Settings > Folders: rename one, change its colour, delete it (it leaves the list only, never the messages), and make a new tag with a slash to nest it. The tag picker's New tag makes one there and puts it on the message.
 
 - Drop files from Explorer onto a message, a folder in Files, Calendar or Contacts. A drop in Mail opens a new draft when no composer is open.
 - Explorer continues attaching after individual file failures, identifies each skipped file, and explains when an open dialog or editor blocks a drop. On Windows, file reads allow cloud placeholders and reject redirecting links.

@@ -516,6 +516,19 @@ impl Page {
         editor.has_unsaved_changes()
     }
 
+    pub(crate) fn take_unsaved_editor(&mut self) -> Option<Box<Editor>> {
+        if !self.has_unsaved_changes() { return None; }
+        match std::mem::replace(&mut self.mode, Mode::View) {
+            Mode::Edit(editor) => Some(editor),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn restore_editor(&mut self, editor: Box<Editor>) {
+        self.sel = editor.orig.as_ref().and_then(|card| card["id"].as_str()).map(String::from);
+        self.mode = Mode::Edit(editor);
+    }
+
     pub fn save(&mut self) -> Act {
         let Mode::Edit(ed) = &mut self.mode else { return Act::None };
         match ed.collect() {

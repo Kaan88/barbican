@@ -3001,6 +3001,7 @@ impl Page {
     }
 
     pub fn has_ask(&self) -> bool { self.ask.is_some() }
+    pub(crate) fn has_scope_question(&self) -> bool { matches!(self.ask, Some(Ask::Scope(_) | Ask::SaveScope)) }
     pub fn has_ask_pub(&self) -> bool { self.ask.is_some() }
 
     pub fn state_json(&self) -> serde_json::Value {

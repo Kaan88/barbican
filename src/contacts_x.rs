@@ -910,15 +910,16 @@ pub fn merge(c: &Client, cards: &[Value]) -> Result<(), String> {
         Ok(json!(id))
     }).collect::<Result<_, _>>()?;
 
-    // A null ID list reads the whole collection. A server that cannot return it
-    // must cause the merge to stop before we can destroy any card.
-    let inventory = c.call(json!([["ContactCard/get", {"accountId":acc, "ids":null,
-        "properties":["id","kind","members"]}, "g"]]))?;
-    let snapshot = inventory.first().filter(|r| r[0] == "ContactCard/get" && r[1]["accountId"] == acc)
-        .ok_or("Could not verify contact group references.")?;
-    let state = snapshot[1]["state"].as_str().ok_or("Could not verify contact group references.")?;
-    let entries = snapshot[1]["list"].as_array().ok_or("Could not verify contact group references.")?;
-    let groups: Vec<_> = entries.iter().filter(|card| crate::contacts::is_group(card)).cloned().collect();
+    // Capture the state before paging. The conditional write will reject a
+    // merge if any contact or group changed while reading the collection.
+    let state = crate::livesync::state_of(c, "ContactCard", &acc).ok_or("Could not verify contact group references.")?;
+    let inventory = c.query_all("ContactCard/query", &acc, json!({}))?;
+    let entries = c.get_all("ContactCard/get", &acc, &inventory, Some(&json!(["id","kind","members"])))?;
+    let received: std::collections::HashSet<_> = entries.iter().map(|card| &card["id"]).collect();
+    if received.len() != inventory.len() || inventory.iter().any(|id| !received.contains(id)) {
+        return Err("Could not verify contact group references.".into());
+    }
+    let groups: Vec<_> = entries.into_iter().filter(crate::contacts::is_group).collect();
     let fresh = c.get_all("ContactCard/get", &acc, &ids, None)?;
     let fresh: Vec<_> = ids.iter().map(|id| {
         fresh.iter().find(|card| card["id"] == *id && !crate::contacts::is_group(card)).cloned().ok_or(CONTACT_CHANGED)
@@ -937,7 +938,7 @@ pub fn merge(c: &Client, cards: &[Value]) -> Result<(), String> {
         Ok(result[1].clone())
     };
     let new_state;
-    let state = if update.is_empty() { state } else {
+    let state = if update.is_empty() { state.as_str() } else {
         new_state = set(json!({"ifInState":state,"update":update}), "notUpdated")?;
         if !update.keys().all(|id| new_state["updated"].get(id).is_some()) {
             return Err("Could not verify the saved contact.".into());
@@ -1467,7 +1468,7 @@ mod tests {
             json!({"id":"new","updated":"2026-12-04T09:00:00Z","name":{"full":"Ada"},"notes":{"n":{"note":"Keep this note"}}}),
             json!({"id":"linked","uid":"urn:uuid:linked-uid","updated":"2026-12-01T09:00:00Z","name":{"full":"Ada"}}),
         ];
-        for conflict in [false, true] {
+        for mode in ["complete", "conflicting", "missing"] {
             let seen = Arc::new(AtomicUsize::new(0));
             let writes = seen.clone();
             let rows = cards.clone();
@@ -1475,14 +1476,27 @@ mod tests {
                 let args = &calls[0][1];
                 let tag = &calls[0][2];
                 let result = match calls[0][0].as_str().unwrap() {
-                    "ContactCard/get" if args["ids"].is_null() => {
-                        let mut references = vec![json!({"id":"g1","kind":"group","members":{"linked-uid":true}})];
-                        if conflict { references.push(json!({"id":"g2","members":{"new":true}})); }
-                        json!(["ContactCard/get", {"accountId":"A","state":"read-groups","list":references},tag])
+                    "ContactCard/query" => {
+                        let ids = ["new", "g1", "linked", "g2"];
+                        let id = ids[args["position"].as_u64().unwrap() as usize];
+                        json!(["ContactCard/query", {"accountId":"A","ids":[id],"total":ids.len()},tag])
                     }
-                    "ContactCard/get" => json!(["ContactCard/get", {"accountId":"A","list":rows},tag]),
+                    "ContactCard/get" if args["ids"] == json!([]) =>
+                        json!(["ContactCard/get", {"accountId":"A","state":"read-groups","list":[]},tag]),
+                    "ContactCard/get" => {
+                        let ids = args["ids"].as_array().expect("inventory gets must name IDs");
+                        assert_eq!(ids.len(), 1, "honor the server's one-object get limit");
+                        let card = match ids[0].as_str().unwrap() {
+                            "g1" => Some(json!({"id":"g1","kind":"group","members":{"linked-uid":true}})),
+                            "g2" if mode == "missing" => None,
+                            "g2" if mode == "conflicting" => Some(json!({"id":"g2","members":{"new":true}})),
+                            "g2" => Some(json!({"id":"g2","kind":"group"})),
+                            id => rows.iter().find(|card| card["id"] == id).cloned(),
+                        };
+                        json!(["ContactCard/get", {"accountId":"A","list":card.into_iter().collect::<Vec<_>>()},tag])
+                    }
                     "ContactCard/set" => {
-                        assert!(!conflict, "conflicting references must stop before any write");
+                        assert_eq!(mode, "complete", "an incomplete or conflicting inventory must stop before any write");
                         match writes.fetch_add(1, Ordering::SeqCst) {
                             0 => {
                                 assert_eq!(args["ifInState"], "read-groups");
@@ -1504,14 +1518,16 @@ mod tests {
                 };
                 Ok(vec![result])
             });
+            let mut session = c.session_snapshot();
+            session["capabilities"]["urn:ietf:params:jmap:core"] = json!({"maxObjectsInGet":1,"maxCallsInRequest":1});
+            c.set_live_session(session);
             let result = merge(&c, &cards);
-            if conflict {
-                assert_eq!(result.unwrap_err(), DIFFERENT_GROUPS);
-                assert_eq!(seen.load(Ordering::SeqCst), 0);
-            } else {
-                result.unwrap();
-                assert_eq!(seen.load(Ordering::SeqCst), 2);
+            match mode {
+                "conflicting" => assert_eq!(result.unwrap_err(), DIFFERENT_GROUPS),
+                "missing" => assert!(result.unwrap_err().contains("verify contact group references")),
+                _ => result.unwrap(),
             }
+            assert_eq!(seen.load(Ordering::SeqCst), if mode == "complete" { 2 } else { 0 });
         }
         let same = json!({"id":"group","members":{"new":true,"urn:uuid:linked-uid":true}});
         assert_eq!(merge_plan(&cards, &[same]).unwrap_err(), SAME_GROUP);

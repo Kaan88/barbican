@@ -44,6 +44,7 @@ use list_head::{HeadPart, SelAct, Tab};
 use reading::Pick;
 use searching::SearchUi;
 mod reader_actions;
+mod tag_new;
 
 #[cfg(test)]
 pub(crate) fn restore_conversation_for_test(client: &Arc<jmap::Client>, plan: crate::mail::ApplyPlan) -> Result<usize, String> {
@@ -200,6 +201,14 @@ enum Session {
     SignIn(String),
 }
 
+/// Only the forms survive a rejected session. Account lists and permissions are read again.
+struct RejectedEditors {
+    login: String,
+    view: RailItem,
+    contact: Option<Box<super::contacts_page::editor::Editor>>,
+    event: Option<Box<super::calendar_editor::Editor>>,
+}
+
 /// An account in the switcher.
 #[derive(Clone, Debug, PartialEq)]
 struct Account {
@@ -353,6 +362,7 @@ pub struct Shell {
     cal: calendar_view::CalUi,
     /// The Contacts view (v27).
     contacts: contacts_view::ContactsUi,
+    rejected_editors: Option<RejectedEditors>,
     /// The Stalwart admin view (v29, `window/admin_view.rs`).
     admin: admin_view::AdminUi,
     /// The sidebar's account head (setting `sidebarAccountHead`, off by default: accounts switch
@@ -542,6 +552,7 @@ impl Shell {
             files: Default::default(),
             cal: Default::default(),
             contacts: Default::default(),
+            rejected_editors: None,
             admin: Default::default(),
             show_head: crate::settings::Settings::load().bool(HEAD_KEY, false),
             storage: None,
@@ -808,6 +819,7 @@ impl Shell {
         self.prefetch_startup();
         // drafts the last run left unsaved for this account are offered at the dock
         self.recovery_offer(cx);
+        self.show_restored_editors(cx, &login);
     }
 
     fn begin_account_transition(&mut self, cx: &mut Cx<'_, Msg>, status: String) -> Option<u64> {
@@ -1111,11 +1123,61 @@ impl Shell {
         self.end_rejected_session(cx);
     }
 
+    fn suspend_rejected_editors(&mut self) {
+        let login = match &self.session {
+            Session::Live { client } => client.login_key().to_owned(),
+            Session::Demo { account } => self.demo_login(*account),
+            _ => return,
+        };
+        let contact = self.contacts.page.as_mut().and_then(super::contacts_page::Page::take_unsaved_editor);
+        let event = self.cal.page.as_mut().and_then(|page| {
+            if !page.editor.as_ref().is_some_and(|editor| editor.has_unsaved_changes()) { return None; }
+            page.cancel_ask();
+            let mut editor = page.editor.take()?;
+            editor.busy = false;
+            Some(Box::new(editor))
+        });
+        if contact.is_some() || event.is_some() {
+            self.rejected_editors = Some(RejectedEditors { login, view: self.view, contact, event });
+        }
+    }
+
+    fn restore_rejected_editors(&mut self, login: &str) -> Option<RailItem> {
+        let saved = self.rejected_editors.take()?;
+        if saved.login != login {
+            self.status = "Unsaved contact or event changes were discarded because a different account signed in.".into();
+            return None;
+        }
+        let view = if saved.event.is_some() && (saved.view == RailItem::Calendar || saved.contact.is_none()) {
+            RailItem::Calendar
+        } else { RailItem::Contacts };
+        if let Some(contact) = saved.contact {
+            self.contacts.page.get_or_insert_with(super::contacts_page::Page::new).restore_editor(contact);
+        }
+        if let Some(event) = saved.event {
+            if self.cal.page.is_none() { self.cal.page = Some(self.cal_new_page()); }
+            if let Some(page) = self.cal.page.as_mut() { page.editor = Some(*event); }
+        }
+        Some(view)
+    }
+
+    fn show_restored_editors(&mut self, cx: &mut Cx<'_, Msg>, login: &str) {
+        let Some(view) = self.restore_rejected_editors(login) else { return };
+        let status = std::mem::take(&mut self.status);
+        match view {
+            RailItem::Calendar => self.open_calendar(),
+            RailItem::Contacts => self.open_contacts(cx),
+            _ => {}
+        }
+        self.status = status;
+    }
+
     fn end_rejected_session(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.write_open_composer_recovery() {
             self.status = format!("The server turned the saved sign-in down. {}", crate::recovery::WRITE_FAILED);
             return cx.request_redraw_all();
         }
+        self.suspend_rejected_editors();
         {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(&self.session, Session::Live { client } if g.as_ref().is_some_and(|c| Arc::ptr_eq(client, c))) { *g = None; }
@@ -1207,7 +1269,11 @@ impl Shell {
             };
             let ok = res.is_ok();
             self.signin.landed(res);
-            if ok { self.ov.adding = false; self.start_demo(cx); self.focus.focus(Fid::List); }
+            if ok {
+                self.ov.adding = false;
+                self.start_demo(cx);
+                if self.view == RailItem::Mail { self.focus.focus(Fid::List); }
+            }
             cx.request_redraw_all();
             return;
         }
@@ -1260,7 +1326,7 @@ impl Shell {
                     Ok(session) => {
                         sh.signin.landed_for(id, Ok(()));
                         sh.commit_account_view(cx, session, load);
-                        sh.focus.focus(Fid::List);
+                        if sh.view == RailItem::Mail { sh.focus.focus(Fid::List); }
                     }
                     Err(e) => {
                         sh.finish_account_transition();
@@ -1356,6 +1422,7 @@ impl Shell {
         self.start_runners(cx);
         // drafts the last run left unsaved for this account are offered at the dock
         self.recovery_offer(cx);
+        self.show_restored_editors(cx, &s.login.key);
         cx.request_redraw_all();
     }
 
@@ -2327,7 +2394,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
+            modal: self.rx.picker.is_some() || self.rx.tag_new.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -2519,7 +2586,7 @@ impl Shell {
         let on_chev = row.has_children && x >= chev.x && x < chev.right();
         if clicks == 1 && !on_chev && self.arm_folder_drag(cx, i, &row.id, x, y) { return; }
         match &row.id {
-            Key::Section(_) => { self.tree.outline.toggle(&row.id); }
+            Key::Section(_) | Key::TagGroup(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
             Key::Tag(_) => { self.tree.outline.select(&row.id); }
@@ -2764,7 +2831,7 @@ impl Shell {
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
                     Some(Key::Folder(id)) => self.open_folder(cx, &id),
-                    Some(k @ Key::Section(_)) => { self.tree.outline.toggle(&k); }
+                    Some(k @ (Key::Section(_) | Key::TagGroup(_))) => { self.tree.outline.toggle(&k); }
                     _ => {}
                 }
                 return;
@@ -3160,6 +3227,10 @@ impl Shell {
             "screenshot" => "usage: screenshot PATH".into(),
             "shell" => self.describe(cx).to_string(),
             "fixture-push-rejected" if self.demo => { self.end_rejected_session(cx); "ok".into() }
+            "fixture-sign-in" if self.demo && matches!(self.session, Session::SignIn(_)) => {
+                self.start_demo(cx);
+                "ok".into()
+            }
             // says `rest` on the status line, so as a toast (the toasts' probes)
             "toast" if !rest.is_empty() => { self.status = rest.into(); cx.request_redraw_all(); "ok".into() }
             "toast" => "usage: toast TEXT".into(),
@@ -3178,6 +3249,31 @@ impl Shell {
                 cx.request_redraw_all();
                 format!("head {want}")
             }
+            // `tags nested|default`: the mockup demo's tags, saved for the account shown (the
+            // screens of Settings > Folders > Show tags as a tree)
+            "tags" if self.demo && crate::automation::enabled() => {
+                let set: Vec<crate::tags::TagDef> = match rest {
+                    "nested" => crate::ui::demo_mock::TAGS_NESTED.iter().map(|(id, l, c)| crate::tags::TagDef { id: (*id).into(), label: (*l).into(), color: (*c).into() }).collect(),
+                    _ => crate::ui::demo_mock::TAGS.iter().map(|(id, l, c)| crate::tags::TagDef { id: (*id).into(), label: (*l).into(), color: (*c).into() }).collect(),
+                };
+                let n = set.len();
+                crate::tags::save(&set);
+                self.folders_changed(cx);
+                format!("tags {rest} ({n})")
+            }
+            "tags" => "usage: tags nested|default".into(),
+            // `tagnew open|name TEXT|create|cancel`: the tag picker's New tag card (its probes)
+            "tagnew" if !rest.is_empty() => {
+                let (sub, arg) = rest.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
+                match sub {
+                    "open" => { let ids = self.targets(false); self.open_tag_new(cx, ids, false); format!("tagnew open ({})", self.rx.tag_new.as_ref().map_or(0, |t| t.ids.len())) }
+                    "name" => { if let Some(t) = self.rx.tag_new.as_mut() { t.field.set_text(arg); } format!("name {arg}") }
+                    "create" => { self.tag_new_create(cx); self.status.clone() }
+                    "cancel" => { self.tag_new_close(cx); "ok".into() }
+                    _ => "usage: tagnew open|name TEXT|create|cancel".into(),
+                }
+            }
+            "tagnew" => "usage: tagnew open|name TEXT|create|cancel".into(),
             // accent theme|system|#rrggbb|custom #rrggbb (the setting, saved to the profile in use)
             "accent" if !rest.is_empty() => {
                 let (kind, custom) = match rest.strip_prefix("custom ") { Some(c) => ("custom", c.trim()), None => (rest, "") };
@@ -3230,6 +3326,10 @@ impl Shell {
                 None => format!("unknown key {rest}"),
             },
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
+            "focus-lost" if self.demo => {
+                self.event(cx, Event::Focus(false));
+                "ok".into()
+            }
             // the keyboard's Menu key (`menukey`, or `menukey held` for a repeat of a held key)
             "menukey" => { self.event(cx, Event::MenuKey { mods: Mods::default(), repeat: rest == "held" }); format!("ok menu {}", self.menu.is_some()) }
             // the text box with the keyboard: text, caret, selection, frame, edit menu
@@ -3807,6 +3907,9 @@ impl Shell {
             // the mockups: their icons line up, and one with subfolders has its chevron at the
             // row's end instead, left of the count
             let top = top_system(row);
+            // the tags: the mockups' flat list (dot at 18) unless nestedTags, when they take the
+            // folder rows' gutter and indent (a tag can hold tags)
+            let flat_tag = matches!(row.id, Key::Tag(_) | Key::TagGroup(_)) && !self.tree.tags_nested();
             let tail = if top && row.has_children { m.chevron + 10.0 } else { 0.0 };
             // the kit's .row: 10 of padding, a 12 px chevron, 10 gap, the 16 px icon, 10 gap, the
             // text; a row below a section (depth 1) has its chevron centre at 16 and its icon
@@ -3816,11 +3919,15 @@ impl Shell {
             if row.has_children {
                 glyph::draw_disclosure_animated(p, cx.anim(), id.as_str(), chev_cx, b.cy(), m.chevron, row.expanded, pal.muted);
             }
-            let icon_cx = if top || matches!(row.id, Key::Tag(_)) { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
+            let icon_cx = if top || flat_tag { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
             let text_x = icon_cx + 18.0;
             match &row.id {
                 Key::Section(sec) => {
                     p.text(Face::Semibold, m.text_secondary, b.x + 30.0, b.cy() - 1.0, sec.label(), pal.muted, b.right() - x - 34.0);
+                }
+                // a level with no tag of its own: the name over the tags under it, no dot
+                Key::TagGroup(_) => {
+                    p.text(Face::Ui, m.text, text_x, b.cy() - 1.0, &self.tree.label(&row.id), pal.text, b.right() - text_x - 6.0);
                 }
                 Key::Tag(t) => {
                     let c = self.tree.tag(t).map(|t| rgb_of(t.color)).unwrap_or(pal.muted);
@@ -3914,6 +4021,7 @@ impl Shell {
                     self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
                 Key::Section(_) => {}
+                Key::TagGroup(_) => {}
             }
         }
         p.restore(clip);
@@ -4408,6 +4516,10 @@ impl App for Shell {
                 self.after(cx);
                 return;
             }
+            if reader_back_chord(k) && self.ai_settings_popover_open() {
+                self.after(cx);
+                return;
+            }
             if !assistant_key && self.reader_can_go_back() && reader_back_chord(k) && !self.non_reader_modal() {
                 if !k.repeat { self.back_to_list(cx); }
                 self.after(cx);
@@ -4783,6 +4895,7 @@ impl App for Shell {
             return self.after(cx);
         }
         if self.picker_timer(cx, name) { return self.after(cx); }
+        if self.tag_new_timer(cx, name) { return self.after(cx); }
         if let Some(popup) = self.composer.as_mut().and_then(|c| c.writing.as_mut()) {
             if popup.timer(cx, name) { return self.after(cx); }
         }
@@ -4899,6 +5012,7 @@ impl App for Shell {
         // a view left without an event (a worker's switch): its text boxes let go before the frame
         self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
+        self.update_card_page_intents();
         self.web_before_draw(cx);
         self.files_before_draw(cx);
         let (w, h) = layout::client_size(cx.window(), cx.size());
@@ -5144,6 +5258,53 @@ mod light_page_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rejected_session_restores_both_dirty_forms_only_to_the_same_login() {
+        use super::*;
+        let alice = Arc::new(jmap::Client::fake("https://mx.example.test", "alice", &[], |_| unreachable!()));
+        let bob = Arc::new(jmap::Client::fake("https://mx.example.test", "bob", &[], |_| unreachable!()));
+        for same_login in [true, false] {
+            let mut sh = Shell::new(true);
+            sh.session = Session::Live { client: alice.clone() };
+            sh.view = RailItem::Calendar;
+            let mut contact = super::super::contacts_page::Page::new();
+            contact.start_new_for("Unsaved contact", "guest@example.test");
+            sh.contacts.page = Some(contact);
+            let (_, now) = sh.cal_today();
+            let mut calendar = sh.cal_new_page();
+            let mut event = super::super::calendar_editor::Editor::new_event(now, now + chrono::Duration::hours(1), false,
+                &[], vec![], "Etc/UTC".into(), None);
+            event.set_title("Unsaved event");
+            event.busy = true;
+            calendar.editor = Some(event);
+            sh.cal.page = Some(calendar);
+            sh.suspend_rejected_editors();
+            sh.cal_reset();
+            sh.contacts_reset();
+            sh.session = Session::SignIn("Sign in again".into());
+            assert!(sh.cal.page.as_ref().unwrap().editor.is_none());
+            assert!(!sh.contacts.page.as_ref().unwrap().editing());
+
+            let login = if same_login { &alice } else { &bob };
+            sh.session = Session::Live { client: login.clone() };
+            let view = sh.restore_rejected_editors(login.login_key());
+            assert!(sh.rejected_editors.is_none());
+            if same_login {
+                assert!(matches!(view, Some(RailItem::Calendar)));
+                let editor = sh.cal.page.as_ref().unwrap().editor.as_ref().unwrap();
+                assert_eq!(editor.form().title, "Unsaved event");
+                assert!(!editor.busy);
+                let super::super::contacts_page::Act::Save(job) = sh.contacts.page.as_mut().unwrap().save() else { panic!("expected the restored contact"); };
+                assert_eq!(job.form.given, "Unsaved contact");
+            } else {
+                assert!(view.is_none());
+                assert!(sh.cal.page.as_ref().unwrap().editor.is_none());
+                assert!(!sh.contacts.page.as_ref().unwrap().editing());
+                assert!(sh.status.contains("a different account signed in"));
+            }
+        }
+    }
+
     #[test]
     fn cancelling_a_switch_keeps_the_visible_contacts_worker_current() {
         use super::*;

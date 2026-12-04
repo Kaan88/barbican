@@ -208,7 +208,7 @@ impl Shell {
         if demo::mockups() { (demo_cal::mock_today(), demo_cal::mock_now()) } else { let n = Local::now().naive_local(); (n.date(), n) }
     }
 
-    fn cal_new_page(&self) -> Page {
+    pub(super) fn cal_new_page(&self) -> Page {
         let (today, now) = self.cal_today();
         let mut p = Page::new(today, now);
         p.frozen = demo::mockups();
@@ -272,7 +272,8 @@ impl Shell {
         let editor = self.cal.page.as_ref().and_then(|p| p.editor.as_ref()).and_then(Editor::event_id);
         let shared = editor.and_then(|id| id.split_once('~').map(|(account, _)| (id, account)));
         if shared.is_none() { return false; }
-        let snapshot = if client.is_rejected() { Value::Null } else { client.session_snapshot() };
+        if client.is_rejected() { return false; } // The rejected-session path suspends the editor.
+        let snapshot = client.session_snapshot();
         if let Some((id, _)) = shared.filter(|(_, a)| !jmap::account_supports(&snapshot, calendar::CAL, a)) {
             let id = id.to_owned();
             self.cal.page.as_mut().is_some_and(|p| p.close_event_editor(&id))

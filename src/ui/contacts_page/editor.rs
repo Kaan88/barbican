@@ -113,7 +113,7 @@ impl Editor {
     pub fn has_unsaved_changes(&mut self) -> bool {
         self.sync();
         self.form != self.initial.0 || self.fields != self.initial.1 || self.book != self.initial.2
-            || !matches!(self.photo, PhotoEdit::Unchanged)
+            || !matches!(self.photo, PhotoEdit::Unchanged) || !self.group_changes().is_empty()
     }
 
     /// Fills a new contact's first email row and first name (the message body's "Add to

@@ -14,7 +14,7 @@
 //! * What syncs is an allowlist: the settings schema's preferences and a few Bulwark-keyed values
 //!   with no row ([`EXTRA`]), minus [`DENY`]: sign-ins, the device's state, the
 //!   desktop and assistant settings, and whatever loads content or sends data somewhere.
-//!   Pulled values are checked against their kind and bounded. Unrecognized remote keys
+//!   Pulled values are checked against their kind and bounded. Known retired keys
 //!   stay opaque and are copied back only when replacing that same account’s blob.
 //! * The owner logic is Bulwark's loadFromServer: the local settings mirror one account's server
 //!   copy; another account's pull starts from defaults (never pushes the first account's state
@@ -414,7 +414,7 @@ pub fn decode(meta: &Value) -> Remote {
     if sha256_hex(&text) != sha.to_ascii_lowercase() { return Remote::NotReady; }
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return Remote::NotReady };
     let Some(s) = v["settings"].as_object().filter(|_| v["format"].as_i64() == Some(FORMAT)) else { return Remote::NotReady };
-    let opaque = s.iter().filter(|(key, _)| !denied(key) && !is_synced(key))
+    let opaque = s.iter().filter(|(key, _)| retired_pending(key))
         .map(|(key, value)| (key.clone(), value.clone())).collect();
     Remote::Blob { manifest: Manifest { updated: updated.to_string(), updated_ms, gen: gen.to_string() }, settings: validate(s), opaque }
 }
@@ -683,7 +683,8 @@ impl DeviceState {
         self.remember_pending(prefs);
         let mut blob = blob_for(prefs, acct, owner);
         if let Remote::Blob { opaque, .. } = remote {
-            blob.extend(opaque.clone());
+            blob.extend(opaque.iter().filter(|(key, _)| retired_pending(key))
+                .map(|(key, value)| (key.clone(), value.clone())));
         }
         let mut sent = self.dirty.clone();
         let pending = self.pending.get(owner);
@@ -1370,28 +1371,33 @@ mod tests {
     }
 
     #[test]
-    fn replacing_a_blob_keeps_opaque_values_with_their_remote_account() {
+    fn replacing_a_blob_keeps_only_known_retired_values_with_their_remote_account() {
         let raw = obj(json!({
             "theme": "dark",
-            "retiredOption": {"mode": "custom", "preset": [1, null]},
+            "letterSpacing": {"mode": "custom", "preset": [1, null]},
             "localOnlyOption": "remote",
             "ai.key": "excluded"
         }));
         let (parts, manifest) = encode(&raw, "2026-12-04T00:00:00Z", "ab").unwrap();
-        let remote = decode(&meta_of(&parts, &manifest));
+        let mut remote = decode(&meta_of(&parts, &manifest));
+        let Remote::Blob { opaque, .. } = &mut remote else { panic!("expected a settings blob"); };
+        assert_eq!(*opaque, obj(json!({"letterSpacing":raw["letterSpacing"]})));
+        opaque.insert("localOnlyOption".into(), json!("remote"));
+        opaque.insert("theme".into(), json!("old opaque value"));
         let mut prefs = obj(json!({"localOnlyOption": "local"}));
         let mut state = DeviceState { owner: Some("a".into()), ..Default::default() };
         let push = state.prepare(&mut prefs, "a", "wire-a", &remote, 0, false).unwrap();
         assert_eq!(prefs["theme"], "dark");
         assert_eq!(prefs["localOnlyOption"], "local");
-        assert!(!prefs.contains_key("retiredOption"));
-        assert_eq!(push.blob["retiredOption"], raw["retiredOption"]);
-        assert_eq!(push.blob["localOnlyOption"], raw["localOnlyOption"]);
+        assert!(!prefs.contains_key("letterSpacing"));
+        assert_eq!(push.blob["letterSpacing"], raw["letterSpacing"]);
+        assert_eq!(push.blob["theme"], "dark");
+        assert!(!push.blob.contains_key("localOnlyOption"));
         assert!(!push.blob.contains_key("ai.key"));
 
         state.owner = Some("b".into());
         let other = state.prepare(&mut prefs, "b", "wire-b", &Remote::Nothing, 0, false).unwrap();
-        assert!(!other.blob.contains_key("retiredOption"));
+        assert!(!other.blob.contains_key("letterSpacing"));
         assert!(!other.blob.contains_key("localOnlyOption"));
     }
 
@@ -1468,6 +1474,18 @@ mod tests {
             assert!(!blob_for(&obj(json!({k: true})), "a", "owner-a").contains_key(k), "{k} pushed");
         }
         assert!(is_synced("showPreview") && is_synced("preferredIdentityIds") && is_synced("theme"));
+        // Settings > Folders > Email tags: Show tags as a tree travels with the other settings,
+        // and a tag made there (a nested one) inside emailKeywords
+        assert!(is_synced("nestedTags") && is_synced(crate::tags::KEY));
+        assert!(blob_for(&obj(json!({"nestedTags": true})), "a", "owner-a")["nestedTags"] == json!(true));
+        let tags = json!([{"id": "work", "label": "Work", "color": "blue"},
+            {"id": "work/clients", "label": "Clients", "color": "indigo"}]);
+        assert_eq!(validate(&obj(json!({"emailKeywords": tags.clone()}))).get("emailKeywords"), Some(&tags));
+        // the blob carries the login's own list (emailKeywords is keyed by login on this device)
+        let keyed = json!({"login-a": tags.clone()});
+        assert_eq!(blob_for(&obj(json!({"emailKeywords": keyed})), "a", "login-a")["emailKeywords"], tags);
+        // an entry with no id is not a tag: the list is read by id, and parse drops it
+        assert_eq!(crate::tags::parse(Some(&json!([{"label": "No id"}]))).len(), 0);
     }
 
     #[test]

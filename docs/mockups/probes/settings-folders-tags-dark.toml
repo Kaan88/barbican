@@ -1,0 +1,84 @@
+# Settings > Folders > Email tags (dark): Show tags as a tree, then one row per tag (its name in a
+# its colour and Delete) and a new tag's rows. The mock shows the mockup demo's six tags.
+mock = "settings-folders-tags"
+theme = "dark"
+demo = "mockups"
+steps = ["settings open", "settings tab folders", "sleep 0.8"]
+
+# the section's card border stands at the page's left margin
+[[probe]]
+id = "SET.card-left"
+pkg = "SET"
+kind = "color"
+at = [313, 255]
+token = "--line"
+tol = 6
+
+# a tag's name field: its left and right borders
+[[probe]]
+id = "SET.tag-name-left"
+pkg = "SET"
+kind = "edge"
+axis = "x"
+delta = 8
+line = 255
+band = [246, 266]
+from = 850
+to = 1000
+expect = 889
+tol = 3
+
+[[probe]]
+id = "SET.tag-name-right"
+pkg = "SET"
+kind = "edge"
+axis = "x"
+delta = 8
+line = 255
+band = [246, 266]
+from = 1130
+to = 1000
+expect = 1116
+tol = 3
+
+# its colour dropdown's right border
+[[probe]]
+id = "SET.tag-colour-right"
+pkg = "SET"
+kind = "edge"
+axis = "x"
+delta = 8
+line = 300
+band = [288, 310]
+from = 1130
+to = 1090
+expect = 1115
+tol = 3
+
+# and its Delete button's
+[[probe]]
+id = "SET.tag-delete-right"
+pkg = "SET"
+kind = "edge"
+axis = "x"
+delta = 8
+line = 340
+band = [330, 350]
+from = 1130
+to = 1050
+expect = 1115
+tol = 4
+
+# the tree switch is the row's control, at the same right edge
+[[probe]]
+id = "SET.tree-toggle-right"
+pkg = "SET"
+kind = "edge"
+axis = "x"
+delta = 8
+line = 205
+band = [196, 220]
+from = 1130
+to = 1090
+expect = 1117
+tol = 2
