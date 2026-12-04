@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Keep post-export mail actions, masked senders, and read receipts on their own login and account. Ask before switching away from edited contacts or events, and preserve the open draft when the server rejects a session.
+
 - Keep confirmed saves out of Recover drafts after a failed cleanup, make tray Open and Quit available during account changes, and clear missing-attachment warnings only after a save includes the replacement.
 
 - Keep missing attachment names in saved drafts and clear their recovery copies after confirmation. Retry transient keystore reads, scope attachment transfers and notice refreshes to the correct login, and queue tray commands during account switches.

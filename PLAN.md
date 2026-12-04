@@ -2796,3 +2796,10 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - A confirmed save whose recovery record cannot be deleted records the server draft ID alongside the local recovery file. The mark identifies the saved revision, so recovery skips it immediately, and startup retries deleting them without touching unsaved records.
 - Tray Open and Quit apply immediately, including when a hidden sign-in form has a mailto waiting. New Message and Check Mail still wait for the account transition.
 - Draft saves compute missing attachment metadata from the files present in that revision. The warning clears only after the server confirms a save with the replacement, and removing it before saving keeps the original warning.
+
+## v34-crossacct
+
+- Post-export mail actions retain the exported reader row’s LoginId, JMAP account and message ID. Masked senders stay within the current login and account, and the read-receipt guard uses the resolved login, account and email ID in all views.
+- A switch with an edited contact or event offers Save, Discard and Cancel. Save uses the outgoing editor’s normal write and waits for confirmation. A rejected push session uses the switch’s synchronous composer recovery path before dropping the view.
+- Basic and OAuth logins to the same principal may share tags through settings sync. The owner accepted this behavior, as with shared calendar colors.
+- Windows passed 2,405 unit tests and two integration tests, with 46 ignored. The release built with zero warnings. All 44 probes passed across ten private-desktop captures. Both themes passed the notification-switch checks and push rejection recovery using fixture profiles. Comparisons are in `../review/img/v34-crossacct/`.

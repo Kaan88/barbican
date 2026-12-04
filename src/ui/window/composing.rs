@@ -6,6 +6,25 @@
 
 use crate::ui::textin::UndoPass;
 use super::*;
+
+#[test]
+fn masked_aliases_stay_with_the_login_even_when_jmap_account_ids_match() {
+    let client = |base| Arc::new(jmap::Client::fake(base, "same-account", &[], |_| panic!("masked addresses are unsupported")));
+    let a = client("https://masked-a.test");
+    let b = client("https://masked-b.test");
+    let mut shell = Shell::new(true);
+    shell.comp.masked = vec![("Fixture alias".into(), "private@masked-a.test".into())];
+    shell.comp.masked_scope = Some(a.state_key());
+    shell.session = Session::Live { client: a.clone() };
+    assert_eq!(shell.masked_addresses().len(), 1);
+    shell.session = Session::Live { client: Arc::new(a.scoped("other-account")) };
+    assert!(shell.masked_addresses().is_empty());
+    shell.session = Session::Live { client: b };
+    assert!(shell.masked_addresses().is_empty());
+    shell.load_masked(None);
+    assert!(shell.comp.masked.is_empty());
+    assert!(shell.masked_addresses().is_empty());
+}
 use crate::compose::{self, ComposeKind, SendCheck};
 use crate::recipients::Sources;
 use crate::ui::composer::{self, Composer, Fld, Part as CPart};
@@ -156,7 +175,8 @@ pub struct CompState {
     pub ids_error: Option<String>,
     /// The account's masked addresses (description, address) for the From menu, read when a
     /// composer opens.
-    pub masked: Vec<(String, String)>,
+    masked: Vec<(String, String)>,
+    masked_scope: Option<String>,
     /// A masked address is being made (New masked address waits for it).
     pub masked_making: bool,
     /// The composer (its generation) whose answered message's attachments are being carried in
@@ -523,12 +543,14 @@ impl Shell {
     /// Reads the masked addresses for the From menu (live sessions only; a server without them
     /// leaves the list empty). `use_id`: a masked address just made, to send from once read.
     fn load_masked(&mut self, use_id: Option<String>) {
+        self.comp.masked.clear();
+        self.comp.masked_scope = None;
         // the demo has one made-up masked address (nothing is made or read on a server)
         if matches!(self.session, Session::Demo { .. }) {
             self.comp.masked = vec![("Masked: shop sign-ups".into(), "k7q2.p9@example.com".into())];
             return;
         }
-        let Session::Live { client, .. } = &self.session else { self.comp.masked.clear(); return };
+        let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
         // the composer it is for, and its From now: a new one goes in only if neither changed
         let gen = crate::autosave::gen();
@@ -537,6 +559,7 @@ impl Shell {
             let r = crate::masked::list(&c);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
+                sh.comp.masked_scope = Some(c.state_key());
                 match r {
                     Ok(list) => {
                         let found = use_id.as_ref().and_then(|id| list.iter().find(|m| &m.id == id)).map(|m| m.email.clone());
@@ -551,9 +574,12 @@ impl Shell {
                             k.note.clear();
                         }
                     }
-                    Err(e) => if use_id.is_some() && crate::autosave::gen() == gen {
-                        if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read the masked addresses: {}", e.desc); k.note_error = true; }
-                    },
+                    Err(e) => {
+                        sh.comp.masked.clear();
+                        if use_id.is_some() && crate::autosave::gen() == gen {
+                            if let Some(k) = sh.composer.as_mut() { k.note = format!("Could not read the masked addresses: {}", e.desc); k.note_error = true; }
+                        }
+                    }
                 }
                 cx.request_redraw_all();
             });
@@ -582,8 +608,8 @@ impl Shell {
         std::thread::spawn(move || {
             let r = crate::masked::create(&c, "", "");
             post::hop(move |sh, cx| {
-                sh.comp.masked_making = false;
                 if !sh.is_live(&c) { return; }
+                sh.comp.masked_making = false;
                 // made for a composer that is gone: the list is read again, nothing is chosen
                 let ours = crate::autosave::gen() == gen && sh.composer.is_some();
                 match r {
@@ -1561,6 +1587,20 @@ impl Shell {
         }
     }
 
+    pub(super) fn reset_masked_addresses(&mut self) {
+        self.comp.masked.clear();
+        self.comp.masked_scope = None;
+        self.comp.masked_making = false;
+    }
+
+    fn masked_addresses(&self) -> &[(String, String)] {
+        match &self.session {
+            Session::Demo { .. } => &self.comp.masked,
+            Session::Live { client } if self.comp.masked_scope.as_deref() == Some(client.state_key().as_str()) => &self.comp.masked,
+            _ => &[],
+        }
+    }
+
     /// The From menu (mockup compose-identities): the identities with their addresses, the
     /// masked addresses, then a new masked address, another sender and the identities' settings.
     fn from_menu_items(&self) -> Vec<MarkedItem<Pick>> {
@@ -1572,7 +1612,7 @@ impl Shell {
             let label = if name.trim().is_empty() { email.clone() } else { name };
             Item::new(Pick::From(i), menu::escape_access(&label)).hint(email).icon(icons::USER).radio(cur == Some(i))
         }).collect();
-        let masked = &self.comp.masked;
+        let masked = self.masked_addresses();
         if !masked.is_empty() || matches!(self.session, Session::Live { .. }) {
             items.push(Item::new(Pick::From(composer::FROM_NONE), "Masked addresses").sep().heading());
             for (i, (desc, email)) in masked.iter().enumerate() {
@@ -1610,7 +1650,7 @@ impl Shell {
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("account"); }
             }
             _ => if let Some(m) = composer::masked_of(i) {
-                if let (Some((_, e)), Some(k)) = (self.comp.masked.get(m).cloned(), self.composer.as_mut()) {
+                if let (Some((_, e)), Some(k)) = (self.masked_addresses().get(m).cloned(), self.composer.as_mut()) {
                     k.from_override = Some((String::new(), e));
                     k.from_chosen = true;
                 }

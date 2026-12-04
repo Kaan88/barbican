@@ -648,7 +648,8 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) {
+    pub(super) fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) {
+        if !self.guard_editor_change(cx, dock::AccountChange::Repair(account.clone())) { return; }
         if !self.prepare_account_change(cx) { return; }
         if matches!(self.session, Session::SignIn(_)) { self.close_offline_accounts(cx); }
         else { self.add_account(cx); }

@@ -162,7 +162,7 @@ pub fn asked_again(participants: &Value, me: &[String]) -> Value {
 // ---------------- the form ----------------
 
 /// What the editor holds, as plain values (for building the save).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Form {
     pub title: String,
     pub description: String,

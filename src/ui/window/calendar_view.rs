@@ -671,6 +671,10 @@ impl Shell {
 
     /// What the page asked for.
     pub(super) fn cal_act(&mut self, cx: &mut Cx<'_, Msg>, act: Act) {
+        use super::folder_menu::EditorKind;
+        if self.cal.page.as_ref().is_none_or(|page| !page.has_ask() && page.editor.as_ref().is_none_or(|editor| !editor.busy)) {
+            self.editor_save_done(cx, EditorKind::Calendar, false);
+        }
         match act {
             Act::None | Act::Redraw | Act::Unused => {}
             Act::Say(t) => self.status = t,
@@ -735,7 +739,15 @@ impl Shell {
                 let d = if id.is_empty() { None } else { self.cal_details(&id) };
                 if let Some(p) = self.cal.page.as_mut() { p.details = d; }
             }
-            Act::Save(req) => { let SaveReq { out, scope } = *req; let msg = if out.event.is_some() { "Event saved." } else { "Event created." }; self.cal_write(Op::Save(Box::new(out), scope), msg.into()); }
+            Act::Save(req) => {
+                let SaveReq { out, scope } = *req;
+                let msg = if out.event.is_some() { "Event saved." } else { "Event created." };
+                self.cal_write(Op::Save(Box::new(out), scope), msg.into());
+                if self.demo {
+                    let saved = self.cal.page.as_ref().is_some_and(|page| page.editor.is_none());
+                    self.editor_save_done(cx, EditorKind::Calendar, saved);
+                }
+            }
             Act::Delete(id, scope) => self.cal_write(Op::Delete { id, scope }, "Event deleted.".into()),
             Act::Move(id, to, all_day, scope) => self.cal_write(Op::Move { id, to, all_day, scope }, "Event moved.".into()),
             Act::Resize(id, start, end, scope) => self.cal_write(Op::Resize { id, start, end, scope }, "Event changed.".into()),
@@ -894,7 +906,9 @@ impl Shell {
                         if let Some(note) = note { sh.cal_note_finished(&c.state_key(), note, &res); }
                         if sh.is_live(&c) {
                             let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
+                            let saved = res.is_ok();
                             sh.cal_written(res, message, save);
+                            if save { sh.editor_save_done(cx, super::folder_menu::EditorKind::Calendar, saved); }
                         }
                         cx.request_redraw_all();
                     });
