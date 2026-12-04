@@ -213,18 +213,21 @@ fn fetch_session(http: &reqwest::blocking::Client, base: &str, auth: &str) -> Re
     Ok((status, resp.json().map_err(e)?))
 }
 
-/// What a probe of `/.well-known/jmap` without credentials says: a JMAP server answers 200, or
-/// asks for credentials (401, Stalwart's answer); anything else is not one. Returns the host.
-pub fn probe_verdict(base: &str, status: u16, www_authenticate: Option<&str>, body: Option<&Value>) -> Result<String, String> {
-    let host = base.split("://").nth(1).unwrap_or(base).trim_end_matches('/').to_string();
-    let looks_like_jmap = match status {
-        // asks for Basic or Bearer credentials, as a JMAP server does
-        401 => www_authenticate.is_some_and(probe_auth_challenge),
-        // a session resource: JSON with the core capability
-        200 => body.is_some_and(|b| b["capabilities"]["urn:ietf:params:jmap:core"].is_object()),
-        s => return Err(format!("No JMAP server found at {host} (/.well-known/jmap answered {s}). Enter your server's address.")),
-    };
-    if looks_like_jmap { Ok(host) } else { Err(format!("{host} answered, but it does not look like a JMAP server. Enter your server's address.")) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeEvidence { Session, Challenge }
+
+fn probe_verdict(path: &str, status: u16, www_authenticate: Option<&str>, body: Option<&Value>) -> Option<ProbeEvidence> {
+    let session = body.is_some_and(|b| b["capabilities"]["urn:ietf:params:jmap:core"].is_object());
+    let challenge = www_authenticate.is_some_and(probe_auth_challenge);
+    match (status, path) {
+        (200, _) if session => Some(ProbeEvidence::Session),
+        (401, "/.well-known/jmap") if session => Some(ProbeEvidence::Session),
+        // The probe follows same-origin redirects only. Accept known JMAP session paths as
+        // evidence, but an auth wall on an unrelated redirect target says nothing about JMAP.
+        (401, "/jmap/session" | "/jmap/session/") if challenge || session => Some(ProbeEvidence::Session),
+        (401, "/.well-known/jmap") if challenge => Some(ProbeEvidence::Challenge),
+        _ => None,
+    }
 }
 
 fn probe_auth_challenge(header: &str) -> bool {
@@ -252,7 +255,7 @@ fn probe_request(http: &reqwest::blocking::Client, url: &str, remaining: std::ti
 }
 
 /// Probe a discovered HTTPS authority without credentials, with one deadline across redirects.
-pub fn probe(server: &str) -> R<String> {
+pub fn probe(server: &str) -> R<ProbeEvidence> {
     let base = format!("https://{server}");
     let timeout = std::time::Duration::from_secs(2);
     let http = http_client(Some(timeout))?;
@@ -260,9 +263,11 @@ pub fn probe(server: &str) -> R<String> {
     let resp = crate::redirect::send(&format!("{base}/.well-known/jmap"), true,
         |u| probe_request(&http, u, deadline.saturating_duration_since(std::time::Instant::now())))?;
     let status = resp.status().as_u16();
+    let path = resp.url().path().to_owned();
     let www = resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(", ");
-    let body: Option<Value> = if status == 200 { resp.json().ok() } else { None };
-    probe_verdict(&base, status, Some(&www), body.as_ref())
+    use std::io::Read;
+    let body: Option<Value> = if matches!(status, 200 | 401) { serde_json::from_reader(resp.take(256 * 1024)).ok() } else { None };
+    probe_verdict(&path, status, Some(&www), body.as_ref()).ok_or_else(|| format!("No JMAP session found at {server}."))
 }
 
 /// With MDMAIL_JMAP_TRACE=<file>, append each request's method names and the response
@@ -3775,18 +3780,21 @@ mod tests {
     #[test]
     fn a_probe_without_credentials_accepts_a_jmap_server_only() {
         let session = json!({"capabilities": {"urn:ietf:params:jmap:core": {}}});
-        assert_eq!(probe_verdict("https://example.com", 401, Some("Basic realm=\"x\""), None).unwrap(), "example.com");
-        assert_eq!(probe_verdict("https://example.com", 401, Some("bearer"), None).unwrap(), "example.com");
-        assert!(probe_verdict("https://example.com", 401, None, None).is_err(), "a bare 401 is any web server");
-        assert!(probe_verdict("https://example.com", 401, Some("Negotiate"), None).is_err());
-        assert!(probe_verdict("https://example.com", 401, Some("Digest realm=\"test, Basic\""), None).is_err());
-        assert!(probe_verdict("https://example.com", 401, Some("Basicity"), None).is_err());
-        assert!(probe_verdict("https://example.com", 401, Some("Negotiate, bEaReR realm=\"jmap\""), None).is_ok());
-        assert_eq!(probe_verdict("https://example.com", 200, None, Some(&session)).unwrap(), "example.com");
-        assert!(probe_verdict("https://example.com", 200, None, Some(&json!({"hello": 1}))).is_err(), "a 200 page is not a session");
-        assert!(probe_verdict("https://example.com", 200, None, None).is_err());
-        assert!(probe_verdict("https://example.com", 404, Some("Basic"), None).unwrap_err().contains("No JMAP server"));
-        assert!(probe_verdict("https://example.com", 500, None, None).is_err());
+        use ProbeEvidence::{Challenge, Session};
+        let path = "/.well-known/jmap";
+        assert_eq!(probe_verdict(path, 401, Some("Basic realm=\"x\""), None), Some(Challenge));
+        assert_eq!(probe_verdict(path, 401, Some("bearer"), None), Some(Challenge));
+        assert_eq!(probe_verdict(path, 401, None, None), None);
+        assert_eq!(probe_verdict(path, 401, Some("Negotiate"), None), None);
+        assert_eq!(probe_verdict(path, 401, Some("Digest realm=\"test, Basic\""), None), None);
+        assert_eq!(probe_verdict(path, 401, Some("Basicity"), None), None);
+        assert_eq!(probe_verdict(path, 401, Some("Negotiate, bEaReR realm=\"jmap\""), None), Some(Challenge));
+        assert_eq!(probe_verdict(path, 200, None, Some(&session)), Some(Session));
+        assert_eq!(probe_verdict(path, 401, None, Some(&session)), Some(Session));
+        assert_eq!(probe_verdict("/jmap/session", 401, Some("Basic"), None), Some(Session));
+        assert_eq!(probe_verdict("/login", 401, Some("Basic"), None), None);
+        assert_eq!(probe_verdict(path, 200, None, Some(&json!({"hello": 1}))), None);
+        assert_eq!(probe_verdict(path, 404, Some("Basic"), None), None);
     }
 
     #[test]

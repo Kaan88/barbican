@@ -681,14 +681,31 @@ impl Shell {
     pub(super) fn recovery_offer(&mut self, cx: &mut Cx<'_, Msg>) {
         let mut live: Vec<String> = self.dock.slots.iter().map(|s| s.comp.recovery.clone()).collect();
         if let Some(k) = self.composer.as_ref() { live.push(k.recovery.clone()); }
-        self.dock.removed_recovery = crate::recovery::removed().is_ok_and(|(drafts, _)| !drafts.is_empty());
-        self.dock.recovered = match &self.session {
-            Session::Demo { .. } => crate::recovery::left_for(&self.rec_account(), &live),
-            Session::Live { client, .. } if client.login.as_ref().is_some_and(crate::oauth::can_restore_drafts) =>
-                crate::recovery::left_for(client.login_key(), &live),
-            _ => Vec::new(),
-        };
-        if !self.dock.recovered.is_empty() {
+        if let Session::Live { client } = &self.session {
+            let client = client.clone();
+            std::thread::spawn(move || {
+                let (removed, targets) = crate::recovery::removed().unwrap_or_default();
+                let verified = client.login.as_ref().is_some_and(|login| login.verified_descriptor()
+                    && targets.iter().any(|row| row.key == login.key && row.descriptor_eq(login)));
+                let entries = if verified { crate::recovery::left_for(client.login_key(), &live) } else { Vec::new() };
+                post::hop(move |sh, cx| {
+                    if sh.is_live(&client) { sh.show_recovery_offer(cx, entries, !removed.is_empty()); }
+                });
+            });
+        } else if matches!(self.session, Session::Demo { .. }) {
+            let removed = crate::recovery::removed().is_ok_and(|(drafts, _)| !drafts.is_empty());
+            self.show_recovery_offer(cx, crate::recovery::left_for(&self.rec_account(), &live), removed);
+        } else {
+            self.show_recovery_offer(cx, Vec::new(), false);
+        }
+    }
+
+    fn show_recovery_offer(&mut self, cx: &mut Cx<'_, Msg>, mut entries: Vec<crate::recovery::Entry>, removed: bool) {
+        entries.retain(|entry| !self.dock.slots.iter().any(|slot| slot.comp.recovery == entry.id)
+            && !self.composer.as_ref().is_some_and(|composer| composer.recovery == entry.id));
+        self.dock.removed_recovery = removed;
+        self.dock.recovered = entries;
+        if !self.dock.recovered.is_empty() && self.status.is_empty() {
             let n = self.dock.recovered.len();
             self.status = if n == 1 { "A draft that was not saved last time was recovered.".into() } else { format!("{n} drafts that were not saved last time were recovered.") };
         }
@@ -699,14 +716,24 @@ impl Shell {
     fn recovery_restore(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.draft_open_blocked(cx) { return; }
         if let Session::Live { client, .. } = &self.session {
-            if !client.login.as_ref().is_some_and(crate::oauth::can_restore_drafts)
-                || self.dock.recovered.iter().any(|entry| entry.account != client.login_key())
-            {
-                self.status = "The saved sign-in could not be verified. The drafts were kept.".into();
-                cx.request_redraw_all();
-                return;
-            }
-        } else if !matches!(self.session, Session::Demo { .. }) { return; }
+            let client = client.clone();
+            std::thread::spawn(move || {
+                let verified = client.login.as_ref().is_some_and(crate::oauth::can_restore_drafts);
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&client) || sh.account_transition_active() { return; }
+                    if !verified || sh.dock.recovered.iter().any(|entry| entry.account != client.login_key()) {
+                        sh.status = "The saved sign-in could not be verified. The drafts were kept.".into();
+                        cx.request_redraw_all();
+                    } else if !sh.draft_open_blocked(cx) {
+                        sh.recovery_restore_verified(cx);
+                    }
+                });
+            });
+        } else if matches!(self.session, Session::Demo { .. }) { self.recovery_restore_verified(cx); }
+    }
+
+    fn recovery_restore_verified(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.dock.recovered.is_empty() { return; }
         let (ids, kept_original) = self.recover_slots();
         for id in ids { self.park_save(cx, id); }
         self.status = if kept_original {

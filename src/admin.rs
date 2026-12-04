@@ -58,28 +58,30 @@ pub fn set_key_in(b: &dyn crate::secrets::Backend, profile: &str, k: &str, base:
 /// The key for the signed-in session ("" when none).
 pub fn key() -> String {
     let Some((base, account, login)) = session() else { return String::new() };
-    key_in(crate::secrets::store(), &scoped_profile(&login), &base, &account).unwrap_or_default()
+    scoped_profile(&login).and_then(|scope| key_in(crate::secrets::store(), &scope, &base, &account)).unwrap_or_default()
 }
 
 /// The key for `c`'s server and account only.
 pub fn key_for(c: &crate::jmap::Client) -> String {
-    key_in(crate::secrets::store(), &scoped_profile(c.login_key()), &c.base, &c.state_key()).unwrap_or_default()
+    scoped_profile(c.login_key()).and_then(|scope| key_in(crate::secrets::store(), &scope, &c.base, &c.state_key())).unwrap_or_default()
 }
 
 /// Empty removes it (also when signed out); otherwise it is kept for the signed-in session.
 pub fn set_key(k: &str) {
     let Some((base, account, login)) = session() else { return };
-    set_key_in(crate::secrets::store(), &scoped_profile(&login), k, &base, &account);
+    if let Some(scope) = scoped_profile(&login) { set_key_in(crate::secrets::store(), &scope, k, &base, &account); }
 }
 
-fn scoped_profile(login: &str) -> String {
+fn scoped_profile(login: &str) -> Option<String> {
     let profile = crate::profile::current();
-    format!("{profile}/profile-{}/accounts-v6/{login}", crate::login_store::profile_namespace(profile, &crate::config_dir()))
+    let namespace = crate::login_store::profile_namespace(profile, &crate::config_dir()).ok()?;
+    Some(format!("{profile}/profile-{namespace}/accounts-v6/{login}"))
 }
 
 pub fn clear_saved_key(login: &str) -> bool {
     let backend: &dyn crate::secrets::Backend = crate::secrets::store();
-    let target = crate::secrets::target(&scoped_profile(login), SECRET);
+    let Some(scope) = scoped_profile(login) else { return false; };
+    let target = crate::secrets::target(&scope, SECRET);
     backend.remove(&target);
     backend.read_checked(&target).is_ok_and(|key| key.is_none())
 }
