@@ -2,7 +2,7 @@
 mock = "cal-import"
 demo = "mockups"
 theme = "dark"
-steps = ["cal open", "cal view week", "cal demo large-import", 'cal dialog ?? "events":20000', "key PageDown", 'cal dialog ?? "first":6', "key PageUp", 'cal dialog ?? "first":0', "key End", 'cal dialog ?? "first":19994', "key Home", 'cal dialog ?? "first":0', "down 869 275", "hover 869 451", "up 869 451", 'cal dialog ?? "first":19994']
+steps = ["cal open", "cal view week", "cal demo large-import", "sleep 0.3", 'cal dialog ?? "events":20000', "key PageDown", 'cal dialog ?? "first":6', "key PageUp", 'cal dialog ?? "first":0', "key End", 'cal dialog ?? "first":19994', "key Home", 'cal dialog ?? "first":0', "sleep 0.15", "click 869 430", 'cal dialog ?? "first":6', "key Home", "sleep 0.15", "down 869 275", "hover 869 451", "up 869 451", 'cal dialog ?? "first":19994']
 
 [[probe]]
 id = "DLG.card"

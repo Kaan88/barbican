@@ -40,7 +40,21 @@
       <span class="field muted grow" style="height:28px">Or say how to change it…</span><span class="btn std">Rewrite</span>
     </div>
     <div class="at hstack" style="top:330px;gap:6px">
-      <span class="field grow" style="height:28px">English</span><span class="btn std icon"><i class="ic ic-down s12"></i></span><span class="btn std">Translate</span>
+      <span class="field grow editable-combo" style="height:28px">English <i class="ic ic-down s12"></i>
+        <span class="menu above" hidden>
+        <span class="mi hot"><span class="lead"><i class="ic ic-check s12"></i></span>English</span>
+        <span class="mi"><span class="lead"></span>Turkish</span>
+        <span class="mi"><span class="lead"></span>German</span>
+        <span class="mi"><span class="lead"></span>French</span>
+        <span class="mi"><span class="lead"></span>Spanish</span>
+        <span class="mi"><span class="lead"></span>Italian</span>
+        <span class="mi"><span class="lead"></span>Dutch</span>
+        <span class="mi"><span class="lead"></span>Portuguese</span>
+        <span class="mi"><span class="lead"></span>Arabic</span>
+        <span class="mi"><span class="lead"></span>Japanese</span>
+        <span class="mi"><span class="lead"></span>Chinese</span>
+        </span>
+      </span><span class="btn std">Translate</span>
     </div>
   </div>
   <div class="result">
@@ -60,4 +74,9 @@ Robin</p>
 <script>
 document.documentElement.dataset.theme = location.hash.includes("dark") ? "dark" : "light";
 if (location.search.includes("result")) document.querySelector(".writing").dataset.state = "result";
+if (location.search.includes("language-combo")) {
+  const field = document.querySelector(".editable-combo");
+  field.querySelector(".menu").hidden = false;
+  field.querySelector(".ic-down").classList.replace("ic-down", "ic-up");
+}
 </script>

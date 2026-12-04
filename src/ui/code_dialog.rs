@@ -154,8 +154,7 @@ pub struct CodeDialog {
     /// The segments as measured (on the first draw).
     pub laid: Option<Laid>,
     pub show_points: bool,
-    pending_frame: Option<Instant>,
-    verified_frame: bool,
+    pending_frame: Option<u64>,
     presented: Option<Presented>,
     copy_focus_at: Option<InputTime>,
     pointer_was_outside: bool,
@@ -167,14 +166,22 @@ pub struct CodeDialog {
     drag: Option<Drag>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameAction { Wait, Redraw, Confirm }
+
 impl CodeDialog {
     pub fn new(preview: Preview, back_to_page: bool, card: Option<String>) -> CodeDialog {
         CodeDialog { preview, back_to_page, card, focus: Hit::Cancel, hover: None, pressed: None, scroll: ScrollArea::new(), cell: 0.0, geo: None,
-            laid: None, show_points: false, pending_frame: None, verified_frame: false, presented: None, copy_focus_at: None,
+            laid: None, show_points: false, pending_frame: None, presented: None, copy_focus_at: None,
             pointer_was_outside: false, pointer_entered_copy: false, native_input: None, show: None, drag: None }
     }
 
-    pub fn frame_done(&mut self, stamp: Instant, now: Instant, verified: bool, pointer: Option<(f32, f32)>) -> bool {
+    pub fn frame_done(&mut self, report: &mdshared_ui::host::Presented, pointer: Option<(f32, f32)>) -> bool {
+        match self.observe_frame(report.frame, report.ok, report.on_screen, report.repeat) {
+            FrameAction::Wait => return false,
+            FrameAction::Redraw => return true,
+            FrameAction::Confirm => {}
+        }
         #[cfg(windows)]
         let (tick, double_click_ms) = unsafe {
             use windows::Win32::{System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::GetDoubleClickTime};
@@ -182,17 +189,14 @@ impl CodeDialog {
         };
         #[cfg(not(windows))]
         let (tick, double_click_ms) = (None, 0);
-        self.confirm_frame(stamp, InputTime::new(now, tick), double_click_ms, verified, pointer)
+        self.confirm_frame(InputTime::new(report.at, tick), double_click_ms, pointer);
+        false
     }
 
-    pub fn wait_for_frame(&mut self, stamp: Instant) {
-        if self.pending_frame.is_some() { self.invalidate_frames(); }
-        self.pending_frame = Some(stamp);
-    }
+    pub fn wait_for_frame(&mut self, frame: u64) { self.pending_frame = Some(frame); }
 
-    pub fn invalidate_frames(&mut self) {
-        self.pending_frame = None;
-        self.verified_frame = false;
+    pub fn invalidate_frames(&mut self, next_frame: u64) {
+        self.wait_for_frame(next_frame);
         self.presented = None;
         self.copy_focus_at = None;
         self.focus = Hit::Cancel;
@@ -201,24 +205,25 @@ impl CodeDialog {
         self.lose_press();
     }
 
-    /// True requests the next frame of the verification pair.
-    fn confirm_frame(&mut self, stamp: Instant, at: InputTime, double_click_ms: u32, verified: bool, pointer: Option<(f32, f32)>) -> bool {
-        if self.pending_frame != Some(stamp) { return false; }
+    fn observe_frame(&mut self, frame: u64, ok: bool, on_screen: bool, repeat: bool) -> FrameAction {
+        if self.pending_frame.is_some_and(|want| frame < want) { return FrameAction::Wait; }
+        if !ok {
+            self.invalidate_frames(frame.saturating_add(1));
+            return FrameAction::Redraw;
+        }
+        if self.pending_frame.is_none() || repeat { return FrameAction::Wait; }
+        // The host repeats the hidden window's first frame when showing it. Wait for a new draw.
+        if !on_screen { return FrameAction::Redraw; }
+        FrameAction::Confirm
+    }
+
+    fn confirm_frame(&mut self, at: InputTime, double_click_ms: u32, pointer: Option<(f32, f32)>) {
         self.pending_frame = None;
-        if !verified {
-            self.invalidate_frames();
-            return false;
-        }
-        if !self.verified_frame {
-            self.verified_frame = true;
-            return true;
-        }
         if self.presented.is_none() {
             self.presented = Some(Presented { at, delay: answer_delay(double_click_ms) });
             self.pointer_was_outside = self.geo.zip(pointer).is_some_and(|(g, (x, y))| !g.copy.contains(x, y));
         }
         if self.focus == Hit::Copy && self.copy_focus_at.is_none() { self.copy_focus_at = Some(at); }
-        false
     }
 
     pub fn fresh(&self, input: InputTime) -> bool {
@@ -573,15 +578,10 @@ fn hit(g: &Geo, x: f32, y: f32) -> Option<Hit> {
 mod tests {
     use super::*;
     use crate::code_preview::preview;
-    fn frame(d: &mut CodeDialog, at: InputTime, double_click_ms: u32, verified: bool, cursor: (f32, f32)) -> bool {
-        d.wait_for_frame(at.now);
-        d.confirm_frame(at.now, at, double_click_ms, verified, Some(cursor))
-    }
-
     fn arm(d: &mut CodeDialog, at: InputTime, double_click_ms: u32, cursor: (f32, f32)) {
-        let first = InputTime::new(at.now - Duration::from_millis(20), at.tick.map(|ms| ms.wrapping_sub(20)));
-        assert!(frame(d, first, double_click_ms, true, cursor));
-        assert!(!frame(d, at, double_click_ms, true, cursor));
+        d.wait_for_frame(1);
+        assert_eq!(d.observe_frame(1, true, true, false), FrameAction::Confirm);
+        d.confirm_frame(at, double_click_ms, Some(cursor));
     }
 
     fn dialog(text: &str) -> CodeDialog {
@@ -608,7 +608,9 @@ mod tests {
         assert_eq!(d.focus, Hit::Copy);
         assert_eq!(d.key(&KeyName::Enter, none, false, t, true), None);
         let drawn = InputTime::new(t.now + Duration::from_millis(20), Some(5000));
-        assert!(!frame(&mut d, drawn, 500, true, (0.0, 0.0)));
+        d.wait_for_frame(2);
+        assert_eq!(d.observe_frame(2, true, true, false), FrameAction::Confirm);
+        d.confirm_frame(drawn, 500, Some((0.0, 0.0)));
         let next = drawn.now + Duration::from_millis(20);
         let queued = InputTime::new(next, Some(4999));
         let fresh = InputTime::new(next, Some(5020));
@@ -654,28 +656,25 @@ mod tests {
     }
 
     #[test]
-    fn arming_needs_two_verified_frames_and_a_failed_repaint_clears_it() {
+    fn first_visible_nonrepeat_frame_starts_the_wait_and_failure_restarts_it() {
         let mut d = CodeDialog::new(preview("x".into()).unwrap(), false, None);
         let now = Instant::now();
         let t = |ms| InputTime::new(now + Duration::from_millis(ms), None);
-        let cursor = (0.0, 0.0);
-        assert!(frame(&mut d, t(0), 500, true, cursor));
+        d.wait_for_frame(2);
+        assert_eq!(d.observe_frame(1, true, true, false), FrameAction::Wait);
+        assert_eq!(d.observe_frame(2, false, true, false), FrameAction::Redraw);
+        assert_eq!(d.observe_frame(3, true, false, false), FrameAction::Redraw);
+        assert_eq!(d.observe_frame(3, true, true, true), FrameAction::Wait);
         assert_eq!(d.copy(t(1000)), None);
-        assert!(!frame(&mut d, t(1), 500, false, cursor));
-        assert!(frame(&mut d, t(2), 500, true, cursor));
+        assert_eq!(d.observe_frame(4, true, true, false), FrameAction::Confirm);
+        d.confirm_frame(t(4), 450, Some((0.0, 0.0)));
+        assert_eq!(d.copy(t(604)), Some(Answer::Copy));
+        assert_eq!(d.observe_frame(5, false, true, false), FrameAction::Redraw);
         assert_eq!(d.copy(t(1000)), None);
-        assert!(!frame(&mut d, t(3), 500, true, cursor));
-        assert_eq!(d.copy(t(1000)), Some(Answer::Copy));
-        d.wait_for_frame(t(4).now);
-        assert_eq!(d.copy(t(1000)), None);
-        assert!(!d.confirm_frame(t(3).now, t(4), 500, true, Some(cursor)), "an old callback");
-        assert_eq!(d.copy(t(1000)), None);
-        assert!(!d.confirm_frame(t(4).now, t(4), 500, false, Some(cursor)));
-        assert!(frame(&mut d, t(5), 500, true, cursor));
-        assert_eq!(d.copy(t(1000)), None);
-        assert!(!frame(&mut d, t(6), 500, true, cursor));
-        assert_eq!(d.copy(t(655)), None, "repainting restarts the clock");
-        assert_eq!(d.copy(t(656)), Some(Answer::Copy));
+        assert_eq!(d.observe_frame(6, true, true, false), FrameAction::Confirm);
+        d.confirm_frame(t(6), 450, Some((0.0, 0.0)));
+        assert_eq!(d.copy(t(605)), None);
+        assert_eq!(d.copy(t(606)), Some(Answer::Copy));
     }
 
     #[test]

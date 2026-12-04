@@ -1,0 +1,31 @@
+mock = "settings-assistant"
+theme = "dark"
+demo = "mockups"
+steps = ["settings tab ai", "sleep 0.6", "settings scroll 730", "sleep 0.6", "click 1104 266"]
+
+[[probe]]
+id = "M3a.model-list-fill"
+pkg = "M3a"
+kind = "present"
+rect = [892, 287, 1090, 439]
+token = "--popup"
+ctol = 3
+min = 12000
+
+[[probe]]
+id = "M3a.model-list-titles"
+pkg = "M3a"
+kind = "present"
+rect = [914, 299, 1020, 440]
+token = "--text"
+ctol = 18
+min = 90
+
+[[probe]]
+id = "M3a.model-selection-check"
+pkg = "M3a"
+kind = "present"
+rect = [898, 360, 922, 379]
+token = "--accent"
+ctol = 62
+min = 2

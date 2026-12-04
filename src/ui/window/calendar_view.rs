@@ -1293,6 +1293,14 @@ impl Shell {
         let keys_here = self.focus.focused() == Some(Fid::Calendar);
         let scale = cx.scale();
         let Some(page) = self.cal.page.as_mut() else { return false };
+        if !page.has_ask_pub() && page.dlg.as_mut().is_some_and(|d| d.bar_event(cx, event)) {
+            if matches!(event, Event::Press { .. }) {
+                self.focus.focus(Fid::Calendar);
+                self.focus.pointer_used();
+            }
+            if matches!(event, Event::PointerMove { .. }) { cx.set_cursor(Cursor::Default); }
+            return true;
+        }
         // the single-line fields' edit menus, drags and Shift+F10 (`ui::textin`), before the notes
         if crate::ui::textin::before(cx, page, keys_here, event) { cx.request_redraw_all(); return true; }
         if let Some(act) = page.dropdown_event(cx, keys_here, event) {

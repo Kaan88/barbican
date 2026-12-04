@@ -2332,7 +2332,6 @@ impl Shell {
             Pick::Spelling(range, word, action) => return self.composer_spelling(cx, range, &word, action),
             Pick::Writing(entry) => return self.open_writing(cx, entry, false),
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
-            Pick::AssistantSettingsModel(i) => return self.choose_claude_settings_model(cx, i),
             Pick::File(t) => return self.files_tool(cx, t),
             Pick::FileSelection(t, selection) => return self.files_selection_tool(cx, t, &selection),
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
@@ -3957,6 +3956,13 @@ fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate
 impl App for Shell {
     type Message = Msg;
 
+    fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &mdshared_ui::host::Presented) {
+        let Some(dialog) = self.rx.code.as_mut() else { return };
+        let pointer = if self.background { Some(self.pointer) }
+            else { super::code_dialog::native_pointer(cx.window(), cx.scale()) };
+        if dialog.frame_done(report, pointer) { cx.request_redraw_all(); }
+    }
+
     fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut mdshared_ui::a11y::Tree) -> mdshared_ui::a11y::accesskit::NodeId {
         use mdshared_ui::a11y::{self, accesskit::Toggled};
         let root = tree.root();
@@ -4044,9 +4050,13 @@ impl App for Shell {
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
-        if matches!(event, Event::Focus(false) | Event::PressLost { .. })
-            && self.cal.page.as_mut().and_then(|p| p.dlg.as_mut()).is_some_and(super::cal_dialogs::Dlg::cancel_grab)
+        if matches!(event, Event::Focus(false)) {
+            if let Some(composer) = self.composer.as_mut() { composer.seal_body_edit(); }
+        }
+        if matches!(event, Event::Focus(false) | Event::PressLost { .. } | Event::Scale(_))
+            && self.cal.page.as_mut().and_then(|p| p.dlg.as_mut()).is_some_and(super::cal_dialogs::Dlg::cancel_bar)
         {
+            cx.cancel_timer(super::cal_dialogs::IMPORT_BAR_TIMER);
             cx.request_redraw_all();
         }
         if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
@@ -4399,6 +4409,12 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == super::cal_dialogs::IMPORT_BAR_TIMER {
+            if self.cal_on() {
+                if let Some(d) = self.cal.page.as_mut().filter(|p| !p.has_ask_pub()).and_then(|p| p.dlg.as_mut()) { d.bar_timer(cx); }
+            }
+            return;
+        }
         if name == super::composer_writing::TIMER {
             self.tick_writing(cx);
             return;

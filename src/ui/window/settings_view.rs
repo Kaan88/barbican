@@ -531,16 +531,6 @@ impl Shell {
             cx.request_redraw_all();
             return;
         }
-        if key == "ai.suggest.claude" {
-            if let Some(anchor) = page.assistant_trailing("ai.claudeModel") {
-                let items = crate::assistant::config::CLAUDE_MODELS.iter().enumerate().map(|(i, (id, label))| {
-                    Item::new(Pick::AssistantSettingsModel(i), menu::escape_access(label)).hint(*id)
-                }).collect();
-                self.menu = Some(Menu::new(items, anchor.x, anchor.bottom(), false).min_width(220.0).into());
-                cx.request_redraw_all();
-            }
-            return;
-        }
         let Some(check) = ai_setup::Check::of(key) else { return };
         let Some(mut form) = page.ai_form.clone() else { return };
         page.cancel_ai_check();
@@ -559,15 +549,6 @@ impl Shell {
             let models = (ok && check == ai_setup::Check::Models).then_some(form.anthropic_model_list);
             post::hop(move |sh, cx| sh.finish_assistant_check(cx, key, &token, message, Some(ok), models));
         });
-    }
-
-    pub(super) fn choose_claude_settings_model(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
-        let Some(page) = self.settings_page.as_mut() else { return };
-        let Some(row) = page.row_by_key("ai", "ai.claudeModel") else { return };
-        let Some((model, _)) = crate::assistant::config::CLAUDE_MODELS.get(i) else { return };
-        let act = page.apply(row as u32, mdshared_ui::settings::Value::Text((*model).into()));
-        self.settings_act(cx, act);
-        cx.request_redraw_all();
     }
 
     fn finish_assistant_check(
@@ -617,6 +598,7 @@ impl Shell {
         let ours = |x: f32, y: f32| content.contains(x, y) || side.contains(x, y);
         let keyed = self.focus.focused() == Some(Fid::Settings);
         let page = self.settings_page.as_mut().unwrap();
+        if matches!(event, Event::Focus(false)) && page.form.close_combo() { cx.request_redraw_all(); }
         // the multi-line editor's text area: its presses, typing, menus and input method
         if let Some(area) = page.lines_area(self.m.text, cx.scale()) {
             let l = page.lines.as_mut().unwrap();

@@ -2567,3 +2567,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Calendar can open a read-only shared event preview while the full calendar is loading. It refreshes the Tasks preference when opening Calendar and clears the recurrence notice when a revoked preview leaves no events.
 - The merged suite passed 2,256 unit tests and 2 integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across 12 light and dark background captures. Composites are under `review/img/v33-calendar/contacts-merge/`.
+
+## v34-pin5 — shared toolkit update
+
+- Pin mdshared-ui, mdshared-app and mdshared-text to markdown-shared-rs cc79afc. Settings uses the editable Claude Code model combo and keeps the ID as the field value. In the composer, Enter chooses a highlighted language and a separate Enter submits the field.
+- AI Replace snapshots use toolkit undo step IDs. Trimming keeps the state the oldest remaining step can still reach. Typing runs end when a context menu opens or the window loses focus.
+- The Copy code preview starts the confirmation delay on the first successful, visible, newly drawn frame. It retries a failed present and checks the Windows input queue timestamp. Calendar import review uses the toolkit scrollbar for thumb dragging and repeating track pages.
+- Full Windows tests passed 2,297 unit tests and both integration tests, with 43 ignored. The release built with zero warnings. All 44 probes passed across 12 background captures with isolated profiles and fake providers.
+- Light and dark before/after comparisons are in ../review/img/v34-pin5/. The temporary baseline capture build enables the old model menu in the background demo for visual comparison. Background interaction checks covered selecting and typing a language, Replace and Undo, and Copy code preview cancellation.
