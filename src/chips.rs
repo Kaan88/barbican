@@ -225,7 +225,7 @@ pub fn recent_from_sent(emails: &[Value]) -> Vec<(String, String)> {
 pub fn fetch_sources(c: &Client) -> Sources {
     let cards: Vec<Value> = (|| -> Result<Vec<Value>, String> {
         if !c.has("urn:ietf:params:jmap:contacts") { return Ok(vec![]); }
-        let acc = c.account_for("urn:ietf:params:jmap:contacts");
+        let Some(acc) = c.personal_account_for(crate::contacts::CAP) else { return Ok(vec![]) };
         let ids = c.query_all("ContactCard/query", &acc, json!({}))?;
         c.get_all("ContactCard/get", &acc, &ids, Some(&json!(["id", "uid", "kind", "name", "emails", "members"])))
     })().unwrap_or_default();

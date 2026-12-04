@@ -777,13 +777,13 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 cache.lock().unwrap_or_else(|e| e.into_inner()).archived = items;
             }
             "calendars" => {
-                let acc = c.account_for("urn:ietf:params:jmap:calendars");
+                let acc = c.personal_account_for(crate::calendar::CAL).ok_or("This login has no personal calendar account.")?;
                 let r = c.call(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "color", "isDefault", "isVisible", "isSubscribed", "sortOrder", "myRights", "description"]}, "c"]]))?;
                 if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
                 cache.lock().unwrap_or_else(|e| e.into_inner()).calendars = sorted_calendars(r[0][1]["list"].as_array().map(|a| a.as_slice()).unwrap_or(&[]));
             }
             "addressbooks" => {
-                let acc = c.account_for("urn:ietf:params:jmap:contacts");
+                let acc = c.personal_account_for(crate::contacts::CAP).ok_or("This login has no personal address books.")?;
                 let r = c.call(json!([["AddressBook/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "isDefault", "isSubscribed", "sortOrder", "myRights", "description"]}, "a"]]))?;
                 if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
                 let mut v = r[0][1]["list"].as_array().cloned().unwrap_or_default();

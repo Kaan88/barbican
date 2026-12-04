@@ -12,7 +12,8 @@ const HEADERS: [&str; 4] = ["from", "to", "cc", "bcc"];
 pub const MAIL: &str = "urn:ietf:params:jmap:mail";
 
 fn available(client: &Client, cap: &str, account: &str) -> bool {
-    !client.is_rejected() && client.has(cap) && account_supports(&client.session_snapshot(), cap, account)
+    !client.is_rejected() && client.has(cap)
+        && client.personal_account_for(cap).as_deref() == Some(account) && account_supports(&client.session_snapshot(), cap, account)
 }
 
 pub use crate::jmap::account_supports;

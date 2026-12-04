@@ -349,17 +349,9 @@ pub fn base_id(id: &str) -> &str { id.split('|').next().unwrap_or(id) }
 /// The recurrence id in an id the views hand back.
 pub fn rid_of(id: &str) -> Option<&str> { id.split_once('|').map(|(_, r)| r) }
 
-/// The calendar accounts this login reaches: the primary one, then accounts shared with it.
+/// The login’s own calendar account.
 pub fn calendar_accounts(c: &Client) -> Vec<(String, String, bool)> {
-    let primary = c.account_for(CAL);
-    let mut out = vec![(primary.clone(), c.session["accounts"][&primary]["name"].as_str().unwrap_or("").to_string(), true)];
-    if let Some(accs) = c.session["accounts"].as_object() {
-        for (id, a) in accs {
-            if id == &primary || a["accountCapabilities"].get(CAL).is_none() { continue; }
-            out.push((id.clone(), a["name"].as_str().unwrap_or(id).to_string(), false));
-        }
-    }
-    out
+    c.personal_account_for(CAL).map(|account| (account, String::new(), true)).into_iter().collect()
 }
 
 // ---------------- loading ----------------
@@ -371,8 +363,7 @@ pub fn calendar_accounts(c: &Client) -> Vec<(String, String, bool)> {
 pub struct Loaded { pub cals: Vec<Value>, pub events: Vec<Value>, pub states: Vec<(String, String, String)>, pub complete: bool }
 
 /// Read every calendar and event of every calendar account (blocking: call off the UI thread).
-/// A shared account that fails is skipped (the load is then not complete); the primary account
-/// failing is an error.
+/// Reads and retains live states only for the login’s own calendar account.
 pub fn fetch_all(c: &Client) -> Result<Loaded, String> {
     let tz = crate::platform::local_tz();
     let primary = c.account_for(CAL);

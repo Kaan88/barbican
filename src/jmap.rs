@@ -772,6 +772,12 @@ impl Client {
         session["accounts"].get(account).map(|a| a["isReadOnly"] == true)
     }
 
+    /// The primary account for a capability, excluding explicitly delegated accounts.
+    pub fn personal_account_for(&self, cap: &str) -> Option<String> {
+        let account = self.account_for(cap);
+        (self.session_snapshot()["accounts"][&account]["isPersonal"] != false).then_some(account)
+    }
+
     pub fn session_snapshot(&self) -> Value { self.live.read().unwrap_or_else(|e| e.into_inner()).clone() }
 
     /// Tests: the session resource as the server would have sent it.

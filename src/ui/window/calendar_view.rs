@@ -277,7 +277,8 @@ impl Shell {
     }
 
     pub(super) fn open_validated_contact_event(&mut self, c: &jmap::Client, row: crate::contacts_x::activity::EventRow, event: Value) {
-        if c.is_rejected() || !ContactPreview::allowed(&c.session_snapshot(), &row.account) {
+        if c.personal_account_for(calendar::CAL).as_deref() != Some(row.account.as_str())
+            || c.is_rejected() || !ContactPreview::allowed(&c.session_snapshot(), &row.account) {
             self.status = "That calendar event is no longer available.".into();
             return;
         }
@@ -499,7 +500,7 @@ impl Shell {
             let sub = self.cal.subs.contains(&id);
             CalInfo {
                 name: cal_editor::calendar_label(c), color: cp::color_of(&self.cal.cals, &id), shown: c["isVisible"] != false,
-                writable: cal_editor::writable(c, sub), group: if sub { Group::Subscribed } else if c["_shared"] == true { Group::Shared } else { Group::Mine },
+                writable: cal_editor::writable(c, sub), group: if sub { Group::Subscribed } else { Group::Mine },
                 tasks: c["_tasks"] == true, id,
             }
         }).collect();
@@ -1873,75 +1874,6 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    fn cold_shared_preview() -> Shell {
-        let mut shell = Shell::new(false);
-        let day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
-        shell.view = RailItem::Calendar;
-        shell.cal.page = Some(Page::new(day, day.and_hms_opt(9, 0, 0).unwrap()));
-        shell.cal.error = Some("Primary Calendar/get denied".into());
-        let row = crate::contacts_x::activity::EventRow {
-            account: "shared".into(), id: "event".into(), day, title: "Shared event".into(), date: String::new(),
-        };
-        let event = json!({"id":"event","title":"Shared event","start":"2026-12-10T10:00:00",
-            "duration":"PT1H","calendarIds":{"shared-calendar":true}});
-        shell.show_contact_occurrence("primary", row, event);
-        shell
-    }
-
-    #[test]
-    fn shared_contact_event_opens_when_the_primary_calendar_load_failed() {
-        let mut shell = cold_shared_preview();
-        assert!(!shell.cal.loaded);
-        assert!(shell.cal.error.is_some());
-        let page = shell.cal.page.as_ref().unwrap();
-        assert_eq!(page.sel.as_deref(), Some("shared~event"));
-        assert_eq!(page.details.as_ref().unwrap().title, "Shared event");
-        assert!(!page.details.as_ref().unwrap().editable);
-        assert!(page.note.is_none());
-        assert_eq!(shell.cal_open_editor("shared~event"), Err("This calendar is read-only.".into()));
-        assert!(shell.cal.page.as_ref().unwrap().editor.is_none());
-        shell.cal.error = None;
-        shell.cal.loading = true;
-        shell.cal_sync();
-        let page = shell.cal.page.as_ref().unwrap();
-        assert!(!page.loading);
-        assert_eq!(page.occs.len(), 1);
-    }
-
-    #[test]
-    fn cold_contact_preview_is_removed_on_share_revocation_or_source_push() {
-        let granted = json!({"accounts":{"shared":{"accountCapabilities":{(calendar::CAL):{},(crate::contacts::CAP):{}}}}});
-        let revoked = json!({"accounts":{"shared":{"accountCapabilities":{(crate::contacts::CAP):{}}}}});
-        let unrelated = HashSet::from(["primary".into()]);
-        let mut shell = cold_shared_preview();
-        let client = Arc::new(jmap::Client::fake("https://mail.example.test", "primary", &[calendar::CAL],
-            |_| panic!("preview grant check should be local")));
-        client.set_live_session(granted.clone());
-        shell.session = Session::Live { client: client.clone() };
-        let other = crate::livesync::ActivityPush { calendar: unrelated, ..Default::default() };
-        shell.calendar_activity_push(&client, Some(&other));
-        assert!(shell.cal_event("shared~event").is_some());
-        let (event, _) = shell.cal_event("shared~event").unwrap();
-        let page = shell.cal.page.as_mut().unwrap();
-        page.editor = Some(Editor::edit(event, "shared~event".into(), None, &[], vec![]));
-        page.recurrence_limited = true;
-        client.set_live_session(revoked);
-        shell.cal_sync();
-        let page = shell.cal.page.as_ref().unwrap();
-        assert!(page.sel.is_none() && page.details.is_none() && page.occs.is_empty());
-        assert!(!page.recurrence_limited);
-        assert!(page.editor.is_none());
-        assert!(page.note.is_some());
-        assert!(shell.cal_event("shared~event").is_none());
-
-        let mut shell = cold_shared_preview();
-        client.set_live_session(granted);
-        let push = crate::livesync::ActivityPush { calendar: HashSet::from(["shared".into()]), ..Default::default() };
-        shell.calendar_activity_push(&client, Some(&push));
-        assert!(shell.cal_event("shared~event").is_none());
-        assert!(!shell.cal.has_events());
-    }
-
     use super::*;
 
     fn fixture_client(name: &str, password: &str) -> jmap::Client {

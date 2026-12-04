@@ -64,7 +64,7 @@ impl View {
 
 /// Where a calendar is listed in the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Group { Mine, Subscribed, Shared }
+pub enum Group { Mine, Subscribed }
 
 /// One calendar of the sidebar.
 #[derive(Clone, Debug, PartialEq)]
@@ -2125,7 +2125,7 @@ impl Page {
         }
         let mut y = grid.y + 24.0 + 6.0 * 30.0 + 6.0;
         // the calendar lists
-        let groups: [(Group, &str); 3] = [(Group::Mine, "My calendars"), (Group::Shared, "Shared with me"), (Group::Subscribed, "Subscribed")];
+        let groups: [(Group, &str); 2] = [(Group::Mine, "My calendars"), (Group::Subscribed, "Subscribed")];
         let tasks_view = self.view == View::Tasks;
         if tasks_view && !self.task_lists.is_empty() {
             // the lists the tasks live in, with what is open in each
@@ -3275,7 +3275,7 @@ mod tests {
     fn with_event(rsvp: Option<&str>) -> Page {
         let mut p = page();
         let cal = |id: &str, g: Group, w: bool| CalInfo { id: id.into(), name: id.to_uppercase(), color: [1, 2, 3], shown: true, writable: w, group: g, tasks: false };
-        p.cals = vec![cal("a", Group::Mine, true), cal("b", Group::Mine, true), cal("s", Group::Subscribed, false), cal("X~c", Group::Shared, true)];
+        p.cals = vec![cal("a", Group::Mine, true), cal("b", Group::Mine, true), cal("s", Group::Subscribed, false)];
         p.occs = vec![Occ { id: "e".into(), base: "e".into(), rid: None, title: "Q3".into(), start: p.now, end: p.now + Duration::hours(1), all_day: false, calendar: "a".into(), location: String::new(), kind: 0, done: false }];
         if let Some(st) = rsvp { p.rsvp_of.insert("e".into(), st.into()); }
         p.sel = Some("e".into());
@@ -3536,23 +3536,6 @@ mod tests {
         // the event's own calendar when it is writable, even in another account
         let ev = serde_json::json!({"id": "X~f", "title": "Shared rw", "start": "2026-11-26T09:30:00", "duration": "PT1H", "calendarIds": {"X~w": true}});
         assert_eq!(ced::Editor::duplicate(ev, None, &cals, vec!["me@x.org".into()]).form().calendar, "X~w");
-    }
-
-    #[test]
-    fn a_shared_account_task_is_offered_only_its_own_accounts_calendars() {
-        let mut p = page();
-        let cal = |id: &str, g: Group| CalInfo { id: id.into(), name: id.into(), color: [1, 2, 3], shown: true, writable: true, group: g, tasks: false };
-        p.cals = vec![cal("c1", Group::Mine), cal("B~c5", Group::Shared), cal("B~c6", Group::Shared)];
-        let mut item = TaskItem { id: "B~t1".into(), ..Default::default() };
-        item.form.list = "B~c5".into();
-        p.tasks = vec![item];
-        p.task_sel = Some("B~t1".into());
-        p.sync_panel();
-        let tp = p.task_panel.as_mut().unwrap();
-        tp.set_list("c1");
-        assert_eq!(tp.summary()["list"], "B~c5", "a primary calendar is not offered");
-        tp.set_list("B~c6");
-        assert_eq!(tp.summary()["list"], "B~c6");
     }
 
     // ---------------- Settings > Calendar on the page ----------------

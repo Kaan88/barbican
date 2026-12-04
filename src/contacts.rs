@@ -293,6 +293,7 @@ fn apply_deltas(books: &mut Vec<Value>, all: &mut Vec<Value>, primary: &str, ds:
 pub fn apply_live(mut ds: Vec<crate::livesync::Applied>, generation: u64) {
     let (mut books, mut all) = ST.with(|s| { let s = s.borrow(); (s.books.clone(), s.cards.iter().chain(s.groups.iter()).cloned().collect::<Vec<_>>()) });
     let primary = account().unwrap_or_default();
+    ds.retain(|(_, account, _, _)| account == &primary);
     for (ty, account, _, delta) in &mut ds {
         if ty != "ContactCard" { continue; }
         let accept = |id: &str| accept_refresh(&crate::calendar::ns(&primary, account, id), generation);
@@ -353,39 +354,14 @@ impl Fetched {
 /// Read the address books and every card. None when the account has no contacts.
 pub fn fetch(c: &Client) -> Option<Result<Fetched, String>> {
     if !c.has(CAP) { return None; }
-    let primary = c.account_for(CAP);
-    let session = c.session_snapshot();
-    let mut accounts = vec![];
-    if let Some(all) = session["accounts"].as_object() {
-        if session["primaryAccounts"][CAP] == primary || all[&primary]["accountCapabilities"].get(CAP).is_some() {
-            accounts.push(primary.clone());
-        }
-        accounts.extend(all.iter().filter(|(id, a)| **id != primary && a["accountCapabilities"].get(CAP).is_some()).map(|(id, _)| id.clone()));
-    } else {
-        accounts.push(primary.clone());
-    }
-    if accounts.is_empty() { return None; }
-    Some((|| {
-        let mut result = Fetched { complete: true, has_principals: c.has("urn:ietf:params:jmap:principals"), ..Fetched::default() };
-        let mut failure = None;
-        let mut loaded = false;
-        for account in accounts {
-            match fetch_in(c, &account) {
-                Ok((books, cards, states)) => {
-                    loaded = true;
-                    result.books.extend(books.into_iter().map(|v| namespace(v, &primary, &account)));
-                    result.cards.extend(cards.into_iter().map(|v| namespace(v, &primary, &account)));
-                    result.complete &= states.len() == 2;
-                    result.states.extend(states);
-                }
-                Err(error) => {
-                    result.complete = false;
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        if loaded { Ok(result) } else { Err(failure.unwrap_or_else(|| "Could not load the address books.".into())) }
-    })())
+    let primary = c.personal_account_for(CAP)?;
+    Some(fetch_in(c, &primary).map(|(books, cards, states)| Fetched {
+        books: books.into_iter().map(|book| namespace(book, &primary, &primary)).collect(),
+        cards: cards.into_iter().map(|card| namespace(card, &primary, &primary)).collect(),
+        complete: states.len() == 2,
+        states,
+        has_principals: c.has("urn:ietf:params:jmap:principals"),
+    }))
 }
 
 fn fetch_in(c: &Client, acc: &str) -> Result<(Vec<Value>, Vec<Value>, Vec<crate::livesync::Step>), String> {
@@ -867,11 +843,11 @@ mod live_tests {
     use crate::livesync::Delta;
 
     #[test]
-    fn contacts_loads_primary_and_shared_books_and_deltas_keep_colliding_ids_separate() {
+    fn contacts_loads_only_the_primary_address_book_account() {
         let mut c = Client::fake("https://mail.example.test", "A", &[CAP], |calls| {
             Ok(calls.as_array().unwrap().iter().map(|call| {
                 let account = call[1]["accountId"].as_str().unwrap();
-                assert!(matches!(account, "B" | "C"));
+                assert_eq!(account, "B");
                 let mut body = json!({"accountId":account,"state":"s"});
                 match call[0].as_str().unwrap() {
                     "ContactCard/query" => { body["ids"] = json!(["same"]); body["total"] = json!(1); }
@@ -889,19 +865,13 @@ mod live_tests {
         c.session["primaryAccounts"][CAP] = json!("B");
         c.session["accounts"] = json!({"A":{"accountCapabilities":{}},"B":{"accountCapabilities":{CAP:{}}},"C":{"accountCapabilities":{CAP:{}}}});
         c.set_live_session(c.session.clone());
-        let mut loaded = fetch(&c).unwrap().unwrap();
+        let loaded = fetch(&c).unwrap().unwrap();
         assert!(loaded.complete());
-        assert_eq!(loaded.states.len(), 4);
-        assert_eq!(loaded.cards[0]["id"], "same");
-        assert_eq!(loaded.cards[1]["id"], "C~same");
-        assert_eq!(loaded.cards[1]["addressBookIds"], json!({"C~book":true}));
-        assert_eq!(loaded.books[1]["id"], "C~book");
-        assert_eq!(source(&loaded.cards[1]), "C");
-        let delta = ("ContactCard".into(), "C".into(), "s".into(), Delta {
-            destroyed: vec!["same".into()], fetched: vec![], state: "t".into(),
-        });
-        apply_deltas(&mut loaded.books, &mut loaded.cards, "B", &[delta]);
+        assert_eq!(loaded.states.len(), 2);
         assert_eq!(loaded.cards.len(), 1);
+        assert_eq!(loaded.cards[0]["id"], "same");
+        assert_eq!(loaded.books.len(), 1);
+        assert_eq!(loaded.books[0]["id"], "book");
         assert_eq!(source(&loaded.cards[0]), "B");
     }
 
