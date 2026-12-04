@@ -30,6 +30,15 @@ static HEIGHT: AtomicU32 = AtomicU32::new(0);
 /// again when the page then fits it).
 static WIDE_OF: AtomicU64 = AtomicU64::new(0);
 
+/// Wry gives device pixels relative to the child. The shell uses logical pixels
+/// relative to the application's client area.
+#[cfg(any(windows, test))]
+fn drop_client_point(at: (i32, i32), origin: (i32, i32), scale: f32, size: (f32, f32)) -> Option<(f32, f32)> {
+    let x = (at.0 as f32 + origin.0 as f32) / scale;
+    let y = (at.1 as f32 + origin.1 as f32) / scale;
+    (x >= 0.0 && y >= 0.0 && x < size.0 && y < size.1).then_some((x, y))
+}
+
 /// Whether the page on screen is wider than the body column (it gets the reader's full width).
 pub fn page_wide() -> bool { let w = WIDE_OF.load(Ordering::Relaxed); w != 0 && w == SHOWN.load(Ordering::Relaxed) }
 
@@ -267,7 +276,7 @@ pub use imp::MailWeb;
 #[cfg(windows)]
 mod imp {
     use super::{FileFailure, FILES_TAG, WebEvent};
-    use crate::ui::{post, Msg};
+    use crate::ui::{post, window::file_drop::DropSource, Msg};
     use mdshared_ui::child_window::{CaptureSource, DeviceBounds, Id as ChildId, SetBounds, Visibility};
     use mdshared_ui::gfx::Rect;
     use mdshared_ui::host::Cx;
@@ -276,7 +285,8 @@ mod imp {
     use std::rc::{Rc, Weak};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows::Win32::UI::WindowsAndMessaging::{
         GA_ROOT, GetAncestor, GetForegroundWindow, IsChild, SetWindowPos,
         SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
@@ -293,7 +303,7 @@ mod imp {
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-    use winit::raw_window_handle::{RawWindowHandle, Win32WindowHandle};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle};
     use wry::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
     use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
@@ -484,6 +494,7 @@ mod imp {
         _adapter: Rc<WryBounds>,
         _ctx: WebContext,
         id: ChildId,
+        drop_source: DropSource,
         locked: Rc<Cell<bool>>,
         /// What waits for the shell page (a show asked for before it loaded), in order.
         pending: Vec<String>,
@@ -665,7 +676,45 @@ mod imp {
             let builder = if let Some(content) = file.clone() {
                 builder.with_https_scheme(true).with_custom_protocol("mdmail-file".into(), move |_, req| file_response(&content, req))
             } else { builder.with_html(crate::mailview::shell_html()) };
+            let hwnd = cx.window().window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+                _ => None,
+            });
+            static DROP_ID: super::AtomicU64 = super::AtomicU64::new(0);
+            let drop_source = DropSource::Web(DROP_ID.fetch_add(1, super::Ordering::Relaxed));
+            let drop_hwnd = Rc::new(Cell::new(HWND::default()));
+            let child = drop_hwnd.clone();
             let view = builder
+                // WebView2 has its own drop target. Keep external files out of HTML and route
+                // reader drops with the same client coordinates as drops on the host window.
+                .with_drag_drop_handler(move |event| {
+                    use wry::DragDropEvent;
+                    match event {
+                        DragDropEvent::Enter { paths, .. } if !paths.is_empty() => {
+                            post::hop(move |sh, cx| sh.file_hover(cx, drop_source, true));
+                        }
+                        DragDropEvent::Leave => {
+                            post::hop(move |sh, cx| sh.file_hover(cx, drop_source, false));
+                        }
+                        DragDropEvent::Drop { paths, position } => {
+                            let origin = hwnd.and_then(|hwnd| {
+                                let mut origin = POINT::default();
+                                // Translate the child's origin while the drop is delivered.
+                                // Wry's event already carries the position within the child.
+                                unsafe {
+                                    (ClientToScreen(child.get(), &mut origin).as_bool() && ScreenToClient(hwnd, &mut origin).as_bool())
+                                        .then_some((origin.x, origin.y))
+                                }
+                            });
+                            post::hop(move |sh, cx| {
+                                let at = origin.and_then(|origin| super::drop_client_point(position, origin, cx.scale(), cx.size()));
+                                sh.files_dropped(cx, drop_source, at, paths);
+                            });
+                        }
+                        _ => {}
+                    }
+                    true
+                })
                 .with_visible(false)
                 .with_focused(false)
                 .with_devtools(false)
@@ -746,9 +795,10 @@ mod imp {
             if let Some(file) = &file { lock_file(&view, file, locked.clone()).map_err(refused)?; }
             let adapter = Rc::new(WryBounds { webview: Rc::downgrade(&view), file: file.is_some(), visible: Cell::new(false) });
             let hwnd = view.hwnd();
+            drop_hwnd.set(HWND(hwnd.0 as _));
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
             let id = cx.register_child_with_bounds(raw, adapter.clone()).map_err(|e| format!("{e:?}"))?;
-            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, locked, pending: Vec::new(), seq: 0, previews: 0, tag, links_off, file, file_undo })
+            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, drop_source, locked, pending: Vec::new(), seq: 0, previews: 0, tag, links_off, file, file_undo })
         }
 
         pub fn set_file_undo(&self, enabled: bool) { self.file_undo.set(enabled); }
@@ -1005,6 +1055,8 @@ mod imp {
         pub fn forget(self, cx: &mut Cx<'_, Msg>) {
             if self.file.is_some() { self.focus(false); }
             cx.unregister_child(self.id);
+            let source = self.drop_source;
+            post::hop(move |sh, cx| sh.file_hover(cx, source, false));
         }
     }
 
@@ -1065,6 +1117,14 @@ impl MailWeb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_drop_converts_the_child_event_point_at_high_dpi() {
+        let size = (1280.0, 800.0);
+        assert_eq!(drop_client_point((150, 30), (1050, 120), 1.5, size), Some((800.0, 100.0)));
+        assert_eq!(drop_client_point((960, 50), (1050, 120), 1.5, size), None);
+        assert_eq!(drop_client_point((1, -200), (1050, 120), 1.5, size), None);
+    }
 
     #[test]
     fn file_accelerator_claims_ctrl_z_only_for_an_app_undo() {

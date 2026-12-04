@@ -1051,19 +1051,46 @@ pub fn missing_mark(m: &Value) -> Option<String> {
     Some(crate::recovery::attachment_warning(&missing_files(m)).unwrap_or_else(|| MISSING_AGAIN.into()))
 }
 
-/// Upload files to attach (picked or dropped): the attachments made, and the error that stopped
-/// the run (the files before it are kept). Add them with `add_attachments`.
+/// Upload files to attach (picked or dropped), retaining each successful file and reporting
+/// each failure. Add the successful files with `add_attachments`.
 pub fn upload_files(c: &Client, files: Vec<std::path::PathBuf>) -> (Vec<Attachment>, Option<String>) {
-    let mut added = vec![];
-    for f in files {
-        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    let limit = c.max_upload();
+    attachments_from_paths(files, |path, mime| {
+        use std::io::Read;
+        let (file, meta) = crate::local_file::open(path).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        if meta.len() > limit as u64 { return Err(ATTACHMENT_TOO_LARGE.into()); }
+        file.take((limit as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > limit { return Err(ATTACHMENT_TOO_LARGE.into()); }
+        c.upload(bytes, mime)
+    })
+}
+
+const ATTACHMENT_TOO_LARGE: &str = "larger than the server allows";
+
+pub(crate) fn demo_attachments(files: Vec<std::path::PathBuf>) -> (Vec<Attachment>, Option<String>) {
+    attachments_from_paths(files, |path, _| {
+        let size = crate::local_file::metadata(path).map_err(|e| e.to_string())?.len();
+        if size > crate::jmap::DEFAULT_MAX_UPLOAD as u64 { return Err(ATTACHMENT_TOO_LARGE.into()); }
+        Ok(("demo".into(), size as usize))
+    })
+}
+
+fn attachments_from_paths(
+    files: Vec<std::path::PathBuf>,
+    mut attach: impl FnMut(&std::path::Path, &str) -> Result<(String, usize), String>,
+) -> (Vec<Attachment>, Option<String>) {
+    let mut added = Vec::new();
+    let mut failed = Vec::new();
+    for path in files {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
         let mime = mime_for(&name);
-        match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| c.upload(b, mime)) {
+        match attach(&path, mime) {
             Ok((blob_id, size)) => added.push(Attachment { blob_id, name, mime: mime.into(), size }),
-            Err(e) => return (added, Some(e)),
+            Err(e) => failed.push(format!("{name} ({e})")),
         }
     }
-    (added, None)
+    (added, (!failed.is_empty()).then(|| failed.join(", ")))
 }
 
 pub fn add_attachments(v: Vec<Attachment>) { ST.with(|s| s.borrow_mut().attachments.extend(v)); }
@@ -1432,6 +1459,35 @@ pub(crate) fn set_draft_location(draft: &crate::jmap::DraftLocation, gen: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attachment_upload_names_each_failure_and_keeps_later_files_with_duplicate_basenames() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("mdmail-attach-{}", crate::recovery::new_id()));
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let files = [root.join("notes.txt"), root.join("over.txt"), root.join("fail.txt"), nested.join("notes.txt")];
+        for (path, bytes) in files.iter().zip(["first", "this is over the limit", "fail", "second"]) {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let c = Client::fake("https://upload.example.test", "drafts", &[], |calls| {
+            assert_eq!(calls[0][0], "blob/upload");
+            assert_eq!(calls[0][1]["accountId"], "drafts");
+            assert_eq!(calls[0][1]["type"], "text/plain");
+            let text = calls[0][1]["text"].as_str().unwrap();
+            if text == "fail" { return Err("upload failed".into()); }
+            assert!(matches!(text, "first" | "second"));
+            Ok(vec![serde_json::json!(["blob/upload", {"blobId": text}, "u"])])
+        });
+        c.set_live_session(serde_json::json!({"capabilities": {"urn:ietf:params:jmap:core": {"maxSizeUpload": 6}}}));
+        let (attached, error) = upload_files(&c, files.to_vec());
+        for path in files { std::fs::remove_file(path).unwrap(); }
+        std::fs::remove_dir(nested).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(attached.iter().map(|a| (a.name.as_str(), a.blob_id.as_str(), a.size)).collect::<Vec<_>>(),
+            [("notes.txt", "first", 5), ("notes.txt", "second", 6)]);
+        assert_eq!(error.as_deref(), Some("over.txt (larger than the server allows), fail.txt (upload failed)"));
+    }
+
     #[test]
     fn only_plain_equivalent_cid_drafts_enter_the_plain_composer() {
         let mut message = serde_json::json!({

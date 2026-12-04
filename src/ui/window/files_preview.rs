@@ -424,7 +424,7 @@ impl Shell {
         // parked last frame and a popup that closed still fades out (`rx.covered`, see
         // `web_before_draw`): it stays parked under its still until the fade is done (v32-flicker)
         let lingering = !popups.any() && self.rx.covered && self.files.preview_web_place == Place::Parked;
-        lingering || popups.modal || popups.field_menu || popups.menu.is_some_and(|menu| menu == Rect::default()
+        self.file_drop.refusal.is_some() || lingering || popups.modal || popups.field_menu || popups.menu.is_some_and(|menu| menu == Rect::default()
             || (slot.x < menu.right() && menu.x < slot.right() && slot.y < menu.bottom() && menu.y < slot.bottom()))
     }
 

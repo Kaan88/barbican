@@ -12,6 +12,7 @@ mod centre;
 mod assistant_panel;
 mod composing;
 mod dock;
+pub(super) mod file_drop;
 mod contacts_view;
 mod admin_view;
 mod files_view;
@@ -290,6 +291,7 @@ pub struct Shell {
     caret_blink_bg: bool,
     shots: Vec<(PathBuf, Sender<String>)>,
     status: String,
+    file_drop: file_drop::DropUi,
     /// The status line's text as toasts (`window/toasts.rs`).
     toasts: toasts::Toasts,
     /// The tooltip of the control under the pointer or the keyboard (`window/tips.rs`).
@@ -504,6 +506,7 @@ impl Shell {
             caret_blink_bg: false,
             shots: Vec::new(),
             status: String::new(),
+            file_drop: file_drop::DropUi::default(),
             toasts: toasts::Toasts::new(),
             tips: tips::Tips::default(),
             dock: dock::Dock::default(),
@@ -867,6 +870,7 @@ impl Shell {
             focus::draw_ring(p, &pal, cancel, 4.0);
         }
         let (w, h) = cx.size();
+        self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
     }
 
@@ -3105,6 +3109,7 @@ impl Shell {
     fn automation(&mut self, cx: &mut Cx<'_, Msg>, line: &str, reply: &Sender<String>) -> Option<String> {
         let (cmd, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
         let rest = rest.trim();
+        if cmd == "drop-files" && self.demo { return Some(self.file_drop_command(cx, rest)); }
         if self.account_transition_active() {
             if cmd == "switch-cancel" {
                 self.cancel_account_transition(cx);
@@ -3114,6 +3119,13 @@ impl Shell {
             if !matches!(cmd, "shell" | "screenshot") { return Some("Account change in progress.".into()); }
         }
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
+        if cmd == "drop-hover" && self.demo {
+            return Some(match rest {
+                "enter" | "leave" => { self.file_hover(cx, file_drop::DropSource::Host, rest == "enter"); "ok".into() }
+                "state" => format!("hover {}", self.file_drop.hovered()),
+                _ => "usage: drop-hover enter|leave|state".into(),
+            });
+        }
         if super::framerec::recording() { super::framerec::event(&format!("cmd {}", line.trim())); }
         if cmd == "rec" { return Some(super::framerec::command(rest)); }
         if cmd == "fixture-contacts-reload" && self.demo {
@@ -4299,6 +4311,18 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // The recorder must never see paths dragged in from the desktop.
+        match event {
+            Event::FilesDropped(drop) => {
+                self.files_dropped(cx, file_drop::DropSource::Host, drop.at, drop.paths);
+                self.after(cx);
+                return;
+            }
+            Event::FileHovered(_) => { self.file_hover(cx, file_drop::DropSource::Host, true); return; }
+            Event::FileHoverCancelled => { self.file_hover(cx, file_drop::DropSource::Host, false); return; }
+            Event::FileDropped(_) => return,
+            _ => {}
+        }
         if self.editor_write_pending() {
             if matches!(event, Event::Resize { .. } | Event::Scale(_)) { cx.request_redraw_all(); }
             return;
@@ -4713,6 +4737,10 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == file_drop::REFUSAL_TIMER {
+            if self.file_drop.refusal.take().is_some() { cx.request_redraw_all(); }
+            return;
+        }
         if name == super::cal_dialogs::IMPORT_BAR_TIMER {
             if self.cal_on() {
                 if let Some(d) = self.cal.page.as_mut().filter(|p| !p.has_ask_pub()).and_then(|p| p.dlg.as_mut()) { d.bar_timer(cx); }
@@ -5022,6 +5050,10 @@ impl App for Shell {
             Some(at) => cx.timer_at(super::caret::TIMER, at),
             None => { cx.cancel_timer(super::caret::TIMER); }
         }
+        if self.file_drop.hovered() && self.file_drop_refusal().is_none() {
+            p.outline(Rect::new(1.0, 1.0, w - 2.0, h - 2.0), 0.0, pal.accent);
+        }
+        self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);

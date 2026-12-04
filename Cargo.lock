@@ -2198,6 +2198,7 @@ dependencies = [
  "idna",
  "image",
  "keyring",
+ "libc",
  "mail-parser",
  "mdshared-app",
  "mdshared-text",
