@@ -11,6 +11,18 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Refresh exposed message pixels when opening or resizing the Assistant dock, and keep spelling underlines aligned when scrolling a short composer.
 
+- Open popups and the focused assistant get keyboard input before Mail shortcuts, so a shortcut typed in the assistant cannot change the message or dismiss a pending approval.
+
+- Popups receive input before the assistant. Covered approval buttons wait until visible again, and scrolling a pressed card out of view cancels the press. Escape stays with the focused assistant during resize, and F6 reaches it as soon as it returns.
+
+- Assistant cards wait until their controls have been drawn and the action delay has elapsed after a resize. Compact Mail keeps the full conversation selection in More, requires one message for replies and forwards, and refreshes the reader’s star after widening.
+
+- Mail commands follow the visible selection in compact windows. Moving between display scales keeps the layout stable, clicking a draft preview opens it for editing, and Back dismisses reader popups. The assistant preserves search input and waits for extra room before reappearing.
+
+- Resizing keeps the AI assistant and its pending approvals, and restores draft previews without opening the composer. The compact reader gives Escape to the active control first, supports Alt+Left for Back, and keeps keyboard navigation and overflow actions in sync.
+
+- Mail folds the folder sidebar in smaller windows and opens messages in a full-width reader with Back. Mail, Calendar, Contacts and Files move controls that run out of room into keyboard-accessible More menus.
+
 - Contact edits stop when a structured field changed elsewhere, keeping the editor open, and a newer Contacts refresh takes precedence over an older post-save read.
 
 - Contact saves refresh and guard structured values against concurrent edits, preserve full-only streets when adding a city, and offer Retry if the saved card cannot be read. Shared event previews stay read-only until calendar rights are known, and sender photos respect current Contacts access.

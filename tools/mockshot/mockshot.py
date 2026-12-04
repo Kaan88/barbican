@@ -94,8 +94,12 @@ def listener_pid(port):
 
 # ---------------------------------------------------------------- the mockups (headless Chrome)
 
+def window_size(cfg):
+    return tuple(cfg.get("size", (W, H)))
+
+
 def render_mocks(jobs, out):
-    """jobs: [(png name, mock stem, theme)]. Writes the PNGs; returns {theme: {token: '#rrggbb'}}."""
+    """Render each probe configuration and return the resolved tokens by theme."""
     from websockets.sync.client import connect
     data = out / "runtime" / "chrome"
     data.mkdir(parents=True, exist_ok=True)
@@ -138,7 +142,10 @@ def render_mocks(jobs, out):
         req("Page.enable")
         # a viewport larger than the window, so the catalogue's header does not crop it
         req("Emulation.setDeviceMetricsOverride", width=1440, height=990, deviceScaleFactor=1, mobile=False)
-        for name, stem, theme in jobs:
+        for name, cfg in jobs:
+            stem = cfg["mock"]
+            theme = cfg.get("theme", "light")
+            width, height = window_size(cfg)
             # a query per job, so the same mockup twice is a new load (a hash alone is not)
             url = (MOCKS / f"{stem}.html").as_uri() + f"?{name}#{theme}"
             req("Page.navigate", url=url)
@@ -147,13 +154,18 @@ def render_mocks(jobs, out):
                     break
                 time.sleep(0.05)
             evaluate(f"document.documentElement.dataset.theme={json.dumps(theme)}")
+            if "size" in cfg:
+                evaluate(f"Object.assign(document.querySelector('.win').style,"
+                         f"{{width:'{width}px',height:'{height}px'}})")
+            if "compact" in cfg:
+                evaluate(f"document.querySelector('.win').dataset.compact={json.dumps(cfg['compact'])}")
             evaluate("(async()=>{await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))})()")
             r = evaluate("(()=>{const e=document.querySelector('.win');if(!e)return null;const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(Math.round)})()")
             if not r:
                 print(f"  {stem}: no .win, the whole page is taken", file=sys.stderr)
-                r = [0, 0, W, H]
-            if (r[2], r[3]) != (W, H):
-                print(f"  {stem}: .win is {r[2]}x{r[3]}, not {W}x{H}", file=sys.stderr)
+                r = [0, 0, width, height]
+            if (r[2], r[3]) != (width, height):
+                print(f"  {stem}: .win is {r[2]}x{r[3]}, expected {width}x{height}", file=sys.stderr)
             clip = dict(x=r[0], y=r[1], width=r[2], height=r[3], scale=1)
             (out / f"{name}-mock.png").write_bytes(base64.b64decode(req("Page.captureScreenshot", clip=clip)["data"]))
             if theme not in tokens:
@@ -285,7 +297,8 @@ def capture_app(screen, cfg, exe, out, port, verbose):
     notes, failed = [], False
     try:
         app.send("sleep 1.5")
-        for line in ["resize 1280 800", f"theme {cfg.get('theme', 'light')}"] + list(cfg.get("steps", [])) + ["sleep 0.8"]:
+        width, height = window_size(cfg)
+        for line in [f"resize {width} {height}", f"theme {cfg.get('theme', 'light')}"] + list(cfg.get("steps", [])) + ["sleep 0.8"]:
             # "CMD ?? TEXT": the answer to CMD must contain TEXT (a step that answers ok but set
             # the wrong thing fails)
             line, _, want = line.partition(" ?? ")
@@ -300,8 +313,8 @@ def capture_app(screen, cfg, exe, out, port, verbose):
             shell = json.loads(app.send("shell"))
         except ValueError:
             shell = {}
-        if shell.get("size") != [W, H] or shell.get("scale") != 1.0:
-            notes.append(f"FAIL window {shell.get('size')} at scale {shell.get('scale')}, not {W}x{H} at 1")
+        if shell.get("size") != [width, height] or shell.get("scale") != 1.0:
+            notes.append(f"FAIL window {shell.get('size')} at scale {shell.get('scale')}, expected {width}x{height} at 1")
             failed = True
         if not shell.get("background") or shell.get("focused"):
             notes.append(f"FAIL background {shell.get('background')}, focused {shell.get('focused')}")
@@ -558,7 +571,7 @@ def main():
         tokens = json.loads(tok_file.read_text())
     else:
         print("rendering mockups ...")
-        tokens = render_mocks([(n, c["mock"], c.get("theme", "light")) for n, c in cfgs.items()], out)
+        tokens = render_mocks(cfgs.items(), out)
         old = json.loads(tok_file.read_text()) if tok_file.exists() else {}
         old.update(tokens)
         tokens = old

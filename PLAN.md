@@ -2410,6 +2410,45 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Toolkit ask for #215. When a visible child moves or shrinks, write the current parent bitmap into the exposed strip of its old slot before applying placement. Exclude pixels occupied by other visible children.
 - The full suite passed 2,197 unit tests and two integration tests, with 38 ignored. Release built with zero warnings and all 20 light and dark mockshot probes passed.
 
+## v33-smallwin — small-window mail layout
+
+- Mail folds the folder sidebar at 900 logical pixels and switches to a single pane below 760. The strip can temporarily expand to reach nested folders. A click or Enter opens the full-width reader. Back and Escape bring back the selected row. Widening restores the saved splitters and the manual fold preference.
+- The reader and list headers, Calendar view selector and date controls, Contacts list and detail actions, and Files toolbar and selection actions fit their available width and feed overflow into More. The assistant uses the available width down to its minimum.
+- The toolkit could provide a width-aware command bar that takes measured action widths and priorities, preserves display order, and exposes a keyboard-focusable More anchor with the overflow actions.
+- Windows verification passed 2,205 unit tests and two integration tests, with 38 ignored, and a warning-free release build. All 32 mockshot probes passed across ten light and dark captures at 1280, 900, 700 and 520 logical pixels. The background demo verified splitter restoration, focus transitions, assistant fit, and keyboard selection of overflowed actions in all four views. Review images are in `../review/img/v33-smallwin/`.
+
+### Small-window review round
+
+- Mail enters folded and single-pane layouts at the original thresholds and widens out of them at 916 and 776 logical pixels. Startup reads the restored window's native client size before the first draw.
+- Width can hide the assistant without closing it or answering approvals. It reappears without taking focus. Restoring a split preview preserves the assistant run and previews a highlighted draft without activating the composer.
+- Escape closes the active popup first and respects the focused search field, assistant and composer. Alt+Left and Back return from the full-width reader. A composer that replaces the reader keeps its own Escape close and draft-save behavior, and Alt+Left leaves the composer in place.
+- Reader toolbar stops share reader shortcuts and leave the tab order when scrolled out of view. More refreshes the displayed read action and invokes the explicitly chosen mark. Report phishing keeps its selection menu when enabled. Files selection menus close when their pinned selection changes and validate the same file IDs at dispatch.
+- The full Windows suite passed 2,214 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 32 mockshot probes and the focused review interactions passed in the background Windows demo in light and dark at 100% scaling. Captured the compact first frame restored at 520 × 560. Review images are in `../review/img/v33-smallwin/round2/`.
+
+### Small-window regression recheck
+
+- Mail shortcuts, menus and palette commands follow the visible list selection when the reader is hidden. The retained reader remains available as context for the assistant.
+- The layout coalesces Windows scale and resize events before evaluating widths. The assistant preserves the search field's IME and reappears when it has 16 logical pixels beyond its minimum.
+- Clicking the highlighted draft after widening opens the composer. Holding Escape closes nested menus one level at a time. Alt+Left dismisses the reader's Move picker and returns to the list.
+- Windows verification passed 2,220 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 32 mockshot probes and the focused interactions passed in light and dark, with the demo windows in the background. The scale-event sequence and IME ownership were tested in the suite. Review images are in `../review/img/v33-smallwin/round3/`.
+
+### Small-window approval and selection recheck
+
+- The assistant drops focus and discards its hit targets when the layout omits the panel, including while the DPI resize is settling. A card action needs controls from the last draw and a fresh-action delay. Hiding keeps approvals pending, and revealing a card starts its delay again.
+- Selection More shares the visible buttons' conversation scope. Reply, Reply All and Forward require one target. The palette closes when the target or its scope changes, and Mail menus close when the layout switches between split and single pane.
+- The reader refreshes its retained star and tags independently of which pane receives commands.
+- Toolkit ask for markdown-shared-rs. Expose a successful-present callback with the frame's damage so the app can confirm the OS accepted the drawing.
+- Windows verification passed 2,225 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 60 probes passed across 14 light and dark screens. In the background demo, releasing a held press and pressing Enter, Space or clicking at the old location left the hidden approval pending. The suite also simulated the DPI transition. Review images are in `../review/img/v33-smallwin/round4/`.
+
+### Small-window popup and focus recheck
+
+- The window routes popup input before the assistant, including toast buttons. It records assistant controls after painting Search Filters, dropdowns, menus, the notification centre, tooltips, toasts and popup fades. Dialogs and field menus own input while open. Calendar and composer date pickers are in views that exclude the assistant.
+- Covering or scrolling a card out drops its readiness and cancels a held press. Exposing it starts the action delay on the new drawing. The focused assistant keeps Escape during geometry changes, and a restored panel registers its F6 stop when drawn.
+- The archived build of origin/main at aaf3849 reproduced the Search Filters click-through at 710 logical pixels with a simulated approval. The Filters panel was visible over the button, and clicking that point approved the demo action.
+- Windows verification passed 2,228 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 85 probes passed across 22 light and dark screens with background windows. The focused demo verified that Search Filters kept the approval pending, Undo received the click over the assistant prompt, and the first F6 reached the restored panel. Review images are in `../review/img/v33-smallwin/round5/`.
+- Assistant keyboard recheck. Window overlays get first refusal, then the focused assistant and its menus. Mail shortcuts resume when focus returns to Mail. The release passed 2,228 unit tests, two integration tests and 85 light and dark background probes, with zero build warnings. The keyboard checks and before-and-after captures are in `../review/img/v33-smallwin/round6/`.
+- Follow-up. When the focused assistant declines a key, let Ctrl+K and Ctrl+1–4 reach the window while keeping Mail shortcuts with the assistant's keyboard scope.
+
 ## v33-contacts (2026-12-04)
 
 - G-011 adds recent mail and upcoming events to the contact detail. Mail pages show up to five results from the active mail account and check every saved contact address against From, To, Cc and Bcc. Each page reads at most 75 envelopes, excludes drafts and offers a reload if the query changes while paging. The reader opens the exact message ID.

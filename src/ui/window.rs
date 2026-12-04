@@ -119,6 +119,7 @@ pub enum Fid {
     /// A part of the list's head or selection bar.
     ListHead(HeadPart),
     RowActions,
+    ReaderTool(Tool),
     /// The icon-only buttons of the Calendar, Contacts or Files page: one stop, the arrows move
     /// between them (`window/tips.rs`, `page_tools_key`).
     PageTools,
@@ -278,6 +279,8 @@ pub struct Shell {
     mlist: MessageList,
     reader: Reader,
     pane_off: bool,
+    responsive: layout::Responsive,
+    compact_side_open: bool,
     /// A pane state the automation command `state` forces for the shots (the mockups' empty,
     /// loading and error panes); `Off` always outside the automation mode.
     forced: states::Forced,
@@ -298,6 +301,7 @@ pub struct Shell {
     head_menu: Option<HeadPart>,
     /// The selection bar's actions that did not fit (its "..." menu).
     sel_hidden: Vec<SelAct>,
+    head_hidden: Vec<HeadPart>,
     /// The demo's clock (fixed at its start, so the dates and pages agree) and its list.
     demo_now: i64,
     /// The session whose folders the start-up preload has been started for (`window/preload.rs`).
@@ -403,6 +407,9 @@ fn search_step(text: &str, running: Option<&str>) -> SearchStep {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenMode { Activate, LayoutPreview }
+
 impl Shell {
     pub fn new(demo: bool) -> Shell {
         let mut m = Metrics { radius: Metrics::DEFAULT.radius * settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32 / 8.0, ..Metrics::DEFAULT };
@@ -474,6 +481,8 @@ impl Shell {
             mlist,
             reader: Reader::new(),
             pane_off: settings::str_pref("mailLayout", "split") == "focus",
+            responsive: layout::Responsive::default(),
+            compact_side_open: false,
             forced: states::Forced::Off,
             empty_btn: None,
             retry_btns: Vec::new(),
@@ -484,6 +493,7 @@ impl Shell {
             head_geo: Vec::new(),
             head_menu: None,
             sel_hidden: Vec::new(),
+            head_hidden: Vec::new(),
             demo_now: 0,
             preload_for: String::new(),
             fx: motion::Fx::new(),
@@ -524,22 +534,38 @@ impl Shell {
 
     pub fn dark(&self) -> bool { self.col.pal.dark }
 
+    fn list_only(&self) -> bool { self.responsive.list_only(self.pane_off) }
+
+    fn auto_sidebar(&self) -> bool { self.responsive.fold && self.view == RailItem::Mail }
+
+    fn base_frame(&self, cx: &Cx<'_, Msg>) -> Frame {
+        let (w, h) = layout::client_size(cx.window(), cx.size());
+        layout::frame(w, h, &self.m, &self.side, &self.list, self.auto_sidebar().then_some(!self.compact_side_open))
+    }
+
+    fn assistant_other_min(&self) -> f32 {
+        if self.list_only() { self.m.reader_min } else { self.m.list_min + self.m.reader_min }
+    }
+
+    fn assistant_room(&self, cx: &Cx<'_, Msg>) -> f32 {
+        self.base_frame(cx).content.w - self.assistant_other_min()
+    }
+
     fn frame(&self, cx: &Cx<'_, Msg>) -> Frame {
-        let (w, h) = cx.size();
-        let mut f = layout::frame(w, h, &self.m, &self.side, &self.list);
+        let mut f = self.base_frame(cx);
         // the reading pane off: the list (or the message opened from it) has the whole content
-        if self.pane_off {
+        if self.list_only() {
             f.list = f.content;
             f.reader = f.content;
             f.list_grip = Rect::default();
         }
-        if self.ai_visible() {
+        let other = self.assistant_other_min();
+        if self.ai_fits_layout(f.content.w - other) {
             let width = self.ai.preferred_width(self.saved.assistant_width);
-            let other = if self.pane_off { self.m.reader_min } else { self.m.list_min + self.m.reader_min };
             let (mail, grip, panel) = layout::assistant_frame(f.content, width, other);
             f.assistant = panel;
             f.assistant_grip = grip;
-            if self.pane_off {
+            if self.list_only() {
                 f.list = mail;
                 f.reader = mail;
             } else {
@@ -571,8 +597,17 @@ impl Shell {
 
     /// Whether the reader is drawn.
     fn reader_shown(&self) -> bool {
-        self.has_folders() && self.view == RailItem::Mail && (!self.pane_off || self.reading)
+        self.has_folders() && self.view == RailItem::Mail && (!self.list_only() || self.reading)
             && self.composer.is_none() && !(self.searching.is_some() && self.list_flags().0)
+    }
+
+    /// The retained reader can keep the assistant's context while the list owns mail commands.
+    fn command_reader_id(&self) -> Option<&str> {
+        self.reader.guard.current().filter(|_| self.reader_shown())
+    }
+
+    fn mail_commands_use_list(&self) -> bool {
+        self.list_shown() && !self.reader_shown()
     }
 
     /// The live session's client, when `c` is still it (a worker's answer for a session that
@@ -627,7 +662,49 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn folded(&self) -> bool { self.side.collapsed() == Some(Side::A) }
+    fn folded(&self) -> bool {
+        if self.auto_sidebar() { !self.compact_side_open } else { self.side.collapsed() == Some(Side::A) }
+    }
+
+    fn resize_layout(&mut self, cx: &mut Cx<'_, Msg>) {
+        let responsive = self.responsive.resized(layout::client_size(cx.window(), cx.size()).0);
+        if responsive == self.responsive { return; }
+        let was_single = self.list_only();
+        let was_folded = self.folded();
+        let was_reading = self.reading;
+        let before = self.focus.focused();
+        self.responsive = responsive;
+        self.compact_side_open = false;
+        self.hover = None;
+        self.pressed = None;
+        self.side.release();
+        self.list.release();
+        if !self.list_only() { self.reading = false; }
+        if self.view == RailItem::Mail {
+            if self.list_only() != was_single {
+                self.menu = None;
+                self.head_menu = None;
+            }
+            if self.list_only() && !was_single && self.composer.is_none() {
+                self.dismiss_reader_overlays();
+                // The WebView parks with the hidden pane. Keep the opened message and the
+                // assistant's context until the user actually navigates.
+            } else if !self.list_only() && was_single && !was_reading && self.composer.is_none() {
+                self.selection_changed_for(cx, OpenMode::LayoutPreview);
+            }
+            let next = responsive_focus(before, !self.list_only() || self.reading, self.reading, self.folded() && !was_folded);
+            if next != before {
+                if let Some(next) = next { self.move_layout_focus(next); }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    fn move_layout_focus(&mut self, to: Fid) {
+        let keyboard = self.focus.focused().is_some_and(|id| self.focus.ring_visible(id));
+        self.focus.focus(to);
+        if keyboard { self.focus.key_used(); }
+    }
 
     // ---------------- the session: demo and real ----------------
 
@@ -1260,12 +1337,7 @@ impl Shell {
     /// The list's rows (and the reader's star and tags) after a failed write put them back.
     fn rows_put_back(&mut self) {
         self.mlist.rebuild(mail::list_rows());
-        if let Some(m) = self.reader.guard.current().and_then(mail::email) {
-            if let Some(h) = self.reader.head.as_mut() {
-                h.flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
-                h.tags = rp::tag_chips(&m);
-            }
-        }
+        self.refresh_retained_header();
     }
 
     /// Asks the server for the mail storage (live session), at most once per `STORAGE_EVERY`:
@@ -1360,7 +1432,11 @@ impl Shell {
     /// Nothing open (another list, a selection of several): the pending loads and the delayed
     /// mark are dropped.
     fn close_reader(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.reader.guard.current().is_some() { self.ai_context_changed(cx); }
+        self.close_reader_for(cx, OpenMode::Activate);
+    }
+
+    fn close_reader_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+        if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode); }
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
         self.reader.many_unread = self.sel_unread();
@@ -1400,11 +1476,29 @@ impl Shell {
     }
 
     fn selection_changed(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.pane_off { return; }
+        self.selection_changed_for(cx, OpenMode::Activate);
+    }
+
+    fn selected_draft_preview(&self) -> Option<&str> {
+        if !self.rx.layout_preview || self.list_only() || self.mlist.checking() { return None; }
+        let id = self.mlist.single()?.id.as_str();
+        (self.reader.guard.is_open(id) && self.message_is_draft(id)).then_some(id)
+    }
+
+    /// A row click can activate a draft that resize opened as a preview.
+    fn activate_list_selection(&mut self, cx: &mut Cx<'_, Msg>) {
+        match self.selected_draft_preview().map(String::from) {
+            Some(id) => self.open_message(cx, &id),
+            None => self.selection_changed(cx),
+        }
+    }
+
+    fn selection_changed_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+        if self.list_only() { return; }
         // check mode (an avatar, x, Space): one checked row does not open; the reader keeps the
         // message it shows (Bulwark), several show their summary as before
         if self.mlist.checking() && self.mlist.selected_count() == 1 {
-            if matches!(self.reader.shown, rp::Shown::Many(_)) { self.close_reader(cx); }
+            if matches!(self.reader.shown, rp::Shown::Many(_)) { self.close_reader_for(cx, mode); }
             return;
         }
         // several checked: the summary takes the reader; the message it showed is remembered
@@ -1414,9 +1508,12 @@ impl Shell {
             self.checks_return = None;
         }
         match self.mlist.single().map(|m| m.id.clone()) {
-            Some(id) if self.reader.guard.is_open(&id) => {}
-            Some(id) => self.open_message(cx, &id),
-            None => self.close_reader(cx),
+            Some(id) if self.reader.guard.is_open(&id) => self.refresh_retained_header(),
+            Some(id) => {
+                let activate = mode == OpenMode::Activate;
+                self.open_message_in(cx, &id, activate, activate, mode);
+            }
+            None => self.close_reader_for(cx, mode),
         }
     }
 
@@ -1427,12 +1524,24 @@ impl Shell {
     }
 
     fn open_message_with_policy(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool) {
-        if self.reader.guard.current() != Some(id) { self.ai_context_changed(cx); }
+        self.open_message_in(cx, id, may_mark_read, may_send_receipt, OpenMode::Activate);
+    }
+
+    fn reader_context_changed(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+        match mode {
+            OpenMode::Activate => self.ai_context_changed(cx),
+            OpenMode::LayoutPreview => self.ai_preview_changed(),
+        }
+    }
+
+    fn open_message_in(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool, mode: OpenMode) {
+        if self.reader.guard.current() != Some(id) { self.reader_context_changed(cx, mode); }
         // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
         let me = self.me();
         let seq = self.reader.opening(id, listed.as_ref(), &me);
+        self.rx.layout_preview = mode == OpenMode::LayoutPreview;
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
         let plan = if may_mark_read { rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true) } else { MarkRead::Never };
@@ -1456,10 +1565,10 @@ impl Shell {
                     let id = id.to_string();
                     std::thread::spawn(move || {
                         std::thread::sleep(lat);
-                        post::hop(move |sh, cx| sh.message_landed(cx, seq, &id, res, plan, may_send_receipt, hide_inline, None));
+                        post::hop(move |sh, cx| sh.message_landed(cx, seq, &id, res, plan, may_send_receipt, hide_inline, None, mode));
                     });
                 } else {
-                    self.message_landed(cx, seq, id, res, plan, may_send_receipt, hide_inline, None);
+                    self.message_landed(cx, seq, id, res, plan, may_send_receipt, hide_inline, None, mode);
                 }
             }
             Session::Live { client, .. } => {
@@ -1468,7 +1577,7 @@ impl Shell {
                 // account or another login): never the same id in the active account
                 let Some(c) = self.row_client(id) else {
                     let res = Err("That account is not connected.".to_string());
-                    return self.message_landed(cx, seq, id, res, plan, may_send_receipt, hide_inline, None);
+                    return self.message_landed(cx, seq, id, res, plan, may_send_receipt, hide_inline, None, mode);
                 };
                 let id = id.to_string();
                 // the HTML, its inline pictures and the conversation (U5: no longer text only)
@@ -1480,7 +1589,7 @@ impl Shell {
                     });
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&session) { return; }
-                        sh.message_landed(cx, seq, &id, res, plan, may_send_receipt, hide_inline, Some(c.clone()));
+                        sh.message_landed(cx, seq, &id, res, plan, may_send_receipt, hide_inline, Some(c.clone()), mode);
                     });
                 });
             }
@@ -1552,7 +1661,8 @@ impl Shell {
 
     /// The message after (`older`) or before the open one in the list, opened.
     fn step_message(&mut self, cx: &mut Cx<'_, Msg>, older: bool) {
-        let at = self.reader.guard.current().and_then(|id| self.mlist.index_of(id)).or(self.mlist.sel.cursor());
+        if !self.reader_shown() { return; }
+        let at = self.command_reader_id().and_then(|id| self.mlist.index_of(id)).or(self.mlist.sel.cursor());
         let to = match at {
             Some(i) if older => i + 1,
             Some(i) => match i.checked_sub(1) { Some(j) => j, None => return },
@@ -1567,22 +1677,45 @@ impl Shell {
     /// The pane is off: the selected message takes the list's place.
     fn open_full(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(id) = self.mlist.single().map(|m| m.id.clone()) else { return };
-        self.reading = true;
+        self.show_full_reader(cx);
         self.open_message(cx, &id);
-        self.focus.focus(Fid::Reader);
+    }
+
+    fn show_full_reader(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.reading = true;
+        self.compact_side_open = false;
+        self.move_layout_focus(Fid::Reader);
+        cx.request_redraw_all();
     }
 
     /// Back from a message shown in the list's place.
     fn back_to_list(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.reading { return; }
+        if !self.reader_can_go_back() || self.non_reader_modal() { return; }
+        self.dismiss_reader_overlays();
         self.reading = false;
         self.close_reader(cx);
         if let Some(r) = self.mlist.sel.cursor() { self.mlist.reveal(r); }
-        self.focus.focus(Fid::List);
+        self.move_layout_focus(Fid::List);
         cx.request_redraw_all();
     }
 
+    fn dismiss_reader_overlays(&mut self) {
+        self.menu = None;
+        if self.rx.picker.as_ref().is_some_and(|p| !p.expand) && self.fm.moving_folder.is_none() {
+            self.rx.picker = None;
+            self.rx.hover_pick = None;
+        }
+        self.rx.draft = None;
+        self.rx.code = None;
+        self.risky_close();
+    }
+
+    fn reader_can_go_back(&self) -> bool {
+        full_reader_back(self.view, self.reading, self.composer.is_some())
+    }
+
     fn tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
+        if !self.reader_shown() { return; }
         match t {
             Tool::Back => self.back_to_list(cx),
             Tool::Newer => self.step_message(cx, false),
@@ -1785,8 +1918,12 @@ impl Shell {
     }
 
     fn toggle_fold(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.side.toggle_collapse(Side::A);
-        self.timers.arm(Timer::SaveLayout, cx.now());
+        if self.auto_sidebar() {
+            self.compact_side_open = !self.compact_side_open;
+        } else {
+            self.side.toggle_collapse(Side::A);
+            self.timers.arm(Timer::SaveLayout, cx.now());
+        }
         self.hover = None;
         cx.request_redraw_all();
     }
@@ -1811,8 +1948,8 @@ impl Shell {
         if mail && self.list_shown() && self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
-        if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
-        if !self.pane_off && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
+        if !self.auto_sidebar() && self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
+        if mail && !self.list_only() && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
         if self.reader_shown() && f.reader.contains(x, y) {
             if self.reader.on_reply_menu(x, y) { return Some(Target::Part(rp::Part::ReplyMenu)); }
             if let Some(t) = self.reader.tool_at(x, y) { return Some(Target::Tool(t)); }
@@ -1921,7 +2058,7 @@ impl Shell {
     fn popups(&self) -> Popups {
         let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
         Popups {
-            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.fm.ask.is_some() || self.ov.modal() || self.admin_modal(),
+            modal: self.rx.picker.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
             field_menu,
             menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
@@ -1951,6 +2088,7 @@ impl Shell {
         self.tip_hide();
         self.drop_hover(cx);
         self.pressed = None;
+        self.ai_cancel_press();
         self.cancel_folder_drag();
         self.reader.release();
         if self.side.release() | self.list.release() { self.timers.arm(Timer::SaveLayout, cx.now()); }
@@ -2053,7 +2191,13 @@ impl Shell {
             Target::Rail(RailItem::Calendar) => self.open_calendar(),
             Target::Rail(RailItem::Contacts) => self.open_contacts(cx),
             Target::Rail(RailItem::Admin) => self.open_admin(cx),
-            Target::Rail(i) if i.is_view() => { self.leave_settings(); self.set_view(cx, i); self.status.clear(); }
+            Target::Rail(i) if i.is_view() => {
+                self.leave_settings();
+                self.set_view(cx, i);
+                self.status.clear();
+                self.compact_side_open = false;
+                if i == RailItem::Mail && self.composer.is_none() { self.selection_changed(cx); }
+            }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
             Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.size().1, cx.high_contrast()); }
             Target::Compose => self.compose_new(cx, "", "", "", "", ""),
@@ -2155,6 +2299,7 @@ impl Shell {
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
             Pick::AssistantSettingsModel(i) => return self.choose_claude_settings_model(cx, i),
             Pick::File(t) => return self.files_tool(cx, t),
+            Pick::FileSelection(t, selection) => return self.files_selection_tool(cx, t, &selection),
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),
             Pick::Folder(c) => return self.folder_cmd(cx, c),
@@ -2201,6 +2346,8 @@ impl Shell {
         // would flip on every repeat) or an access letter
         if held_menu_key(&name, k.repeat) { return; }
         let Some(m) = self.menu.as_mut() else { return };
+        // A window menu owns the chord, but only plain letters select by access key.
+        if k.mods.ctrl && matches!(name, KeyName::Char(_)) && m.deepest_mut().filter_field_mut().is_none() { return; }
         match m.key_typed(&name, k.mods, k.text.as_deref(), k.repeat) {
             winmenu::KeyOut::Chose(a, true) => self.menu_keep(cx, a),
             winmenu::KeyOut::Chose(a, false) => self.menu_chose(cx, a),
@@ -2243,6 +2390,9 @@ impl Shell {
         // (any other key, a menu, a press, the focus moving all drop it)
         self.go_live = self.go_armed.take();
         if self.menu.is_some() { return self.menu_key(cx, &k); }
+        // A resize can defer the assistant's hit-testing while it still has keyboard focus.
+        // Only the window's focus navigation may fall through from the assistant.
+        if self.focus.is_focused(Fid::Assistant) && !matches!(k.name, Some(KeyName::Tab | KeyName::F(6))) { return; }
         // Shift+F10 on the message body: its own menu (`window/body_ctx.rs`)
         if self.body_menu_key(cx, &k) { return; }
         // Shift+F10 (or the Menu key) on the list: the cursor row's menu, as a right click there
@@ -2256,8 +2406,9 @@ impl Shell {
             }
         }
         if self.late_key(cx, &k) { return; }
-        if name == KeyName::Escape && self.view == RailItem::Mail && self.close_reader_source(cx) { return; }
         let focused = self.focus.focused();
+        if name == KeyName::Escape && focused != Some(Fid::Search) && self.reader_shown()
+            && self.close_reader_source(cx) { return; }
         // Enter or Space on the keyboard's Actions button: that row's own menu
         if focused == Some(Fid::RowActions) && !k.repeat && matches!(name, KeyName::Enter | KeyName::Space) {
             if let Some(i) = self.mlist.sel.cursor() { self.row_action(cx, i, mlist::RowAction::More); }
@@ -2282,9 +2433,13 @@ impl Shell {
             KeyName::Enter if focused == Some(Fid::Search) => self.run_search(cx, true),
             // Escape in the search field clears it (the folder's list comes back), then leaves it
             KeyName::Escape if focused == Some(Fid::Search) => {
-                if self.search.text().is_empty() && self.searching.is_none() { self.focus.focus(Fid::List); } else { self.clear_search(cx); }
+                if self.search.text().is_empty() && self.searching.is_none() {
+                    self.move_layout_focus(if self.reader_can_go_back() { Fid::Reader } else { Fid::List });
+                } else { self.clear_search(cx); }
             }
-            KeyName::Escape if self.reading => self.back_to_list(cx),
+            KeyName::Escape if self.reader_can_go_back() => {
+                if !k.repeat { self.back_to_list(cx); }
+            }
             // Escape leaves check mode / a selection of several (the selection bar's Clear)
             KeyName::Escape if matches!(focused, Some(Fid::List | Fid::ListHead(_))) && self.mlist.checks() => self.leave_checks(cx),
             KeyName::Escape if !self.status.is_empty() => self.status.clear(),
@@ -2292,7 +2447,10 @@ impl Shell {
             KeyName::Escape => {}
             _ => match focused {
                 Some(Fid::List) => self.list_key(cx, &name, k.mods),
-                Some(Fid::Reader) => self.reader_key(cx, &name, k.mods),
+                Some(Fid::ReaderTool(t)) if matches!(name, KeyName::Enter | KeyName::Space) => {
+                    if !k.repeat { self.tool(cx, t); }
+                }
+                Some(Fid::Reader | Fid::ReaderTool(_)) => self.reader_key(cx, &name, k.mods),
                 Some(Fid::Sign(p)) => self.sign_key(cx, p, &name),
                 Some(Fid::Tree) if !self.folded() => self.tree_key(cx, &name),
                 Some(Fid::Tree) => self.strip_key(cx, &name),
@@ -2385,8 +2543,8 @@ impl Shell {
             // Bulwark's j and k move the cursor, o opens (single keys: off with singleKeyShortcuts)
             KeyName::Char('j') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Down,
             KeyName::Char('k') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Up,
-            KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) && self.pane_off => return self.open_full(cx),
-            KeyName::Enter | KeyName::Space if self.pane_off => return self.open_full(cx),
+            KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) && self.list_only() => return self.open_full(cx),
+            KeyName::Enter | KeyName::Space if self.list_only() => return self.open_full(cx),
             KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => {
                 if let Some(id) = self.mlist.single().map(|m| m.id.clone()) { self.open_message(cx, &id); }
                 return;
@@ -2431,13 +2589,14 @@ impl Shell {
     fn restore_open_row(&mut self) {
         let back = self.checks_return.take();
         if !self.mlist.sel.is_empty() { return; }
-        let Some(r) = self.reader.guard.current().or(back.as_deref()).and_then(|id| self.mlist.index_of(id)) else { return };
+        let Some(r) = self.command_reader_id().or(back.as_deref().filter(|_| self.reader_shown())).and_then(|id| self.mlist.index_of(id)) else { return };
         self.mlist.sel.select_only(r);
     }
 
     /// A page (a native child) took the keyboard (`into`), or gave it back: a click into a page
     /// makes the reader the focused part and takes the conversation's ring away.
     pub(super) fn child_focus(&mut self, cx: &mut Cx<'_, Msg>, into: bool) {
+        let into = into && self.reader_shown();
         self.rx.web_focus = into;
         if into { self.focus.focus(Fid::Reader); self.reader.kb_focus = false; }
         cx.request_redraw_all();
@@ -2446,6 +2605,7 @@ impl Shell {
     /// Keys in the reader: Ctrl+C copies the selected text, Ctrl+A selects it all, the
     /// arrows and pages scroll, Backspace goes back when the message took the list's place.
     fn reader_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
+        if !self.reader_shown() { return; }
         if mods.ctrl && matches!(name, KeyName::Char('c' | 'C' | 'a' | 'A')) {
             if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.selection_text().key(name, mods) { mail::copy_to_clipboard(&t); }
             return;
@@ -2555,6 +2715,11 @@ impl Shell {
 
     /// The search field's first refusal of an event; true when it took it.
     /// A dialog is up: the window's own (Move picker, draft, risky attachment) or the composer's.
+    fn non_reader_modal(&self) -> bool {
+        self.fm.ask.is_some() || self.fm.moving_folder.is_some() || self.ov.modal() || self.admin_modal()
+            || self.rx.picker.as_ref().is_some_and(|p| p.expand)
+    }
+
     fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() }
 
     /// The composer's send warnings dialog is up: it takes every key and press first
@@ -2585,13 +2750,17 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.ai.open && !self.ai_visible() {
+        if self.ai.open && !self.ai_available_view() {
             if self.view != RailItem::Mail && self.composer.is_none() && !self.signed_out() {
                 self.ai_suspend(cx);
             } else {
                 self.ai_hide(cx);
             }
         }
+        self.ai_sync_width(cx);
+        self.dismiss_stale_mail_palette(cx);
+        self.dismiss_stale_files_menu(cx);
+        if self.reader_seen_menu_needs_refresh() { cx.request_redraw_all(); }
         self.refresh_files_preview_undo();
         self.load_copy_children(cx);
         // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)
@@ -2610,8 +2779,12 @@ impl Shell {
         }
         // the stops follow the state now, not only at the next frame (a key before it lands on
         // what is there)
-        let has_search = self.frame(cx).search.is_some();
-        self.declare_focus(has_search);
+        let frame = self.frame(cx);
+        self.ai_hide_unplaced(cx, &frame);
+        if frame.search.is_none() && self.focus.is_focused(Fid::Search) && self.view == RailItem::Mail && self.has_folders() {
+            self.move_layout_focus(if self.reading { Fid::Reader } else { Fid::List });
+        }
+        self.declare_focus(&frame);
         if self.focus.is_focused(Fid::Assistant) && !self.ai_has_keyboard() { self.ai_focus_pane(cx); }
         self.sx_after(cx);
         self.sync_many(cx);
@@ -2830,7 +3003,7 @@ impl Shell {
                 Some(r) => {
                     let id = self.mlist.rows[r].id.clone();
                     self.mlist.select_id(&id);
-                    if self.pane_off { self.open_full(cx); } else { self.open_message(cx, &id); }
+                    if self.list_only() { self.open_full(cx); } else { self.open_message(cx, &id); }
                     format!("ok {id}")
                 }
                 None => "usage: open N|ID".into(),
@@ -2883,7 +3056,7 @@ impl Shell {
                 self.pane_off = rest == "off";
                 self.reading = false;
                 self.close_reader(cx);
-                if !self.pane_off { self.selection_changed(cx); }
+                if !self.list_only() { self.selection_changed(cx); }
                 cx.request_redraw_all();
                 format!("pane {rest}")
             }
@@ -2966,6 +3139,8 @@ impl Shell {
             "selected": self.mlist.sel.iter().map(|i| self.mlist.rows.get(i).map(|r| r.id.clone()).unwrap_or_default()).collect::<Vec<_>>(),
             "unread_selected": self.mlist.single().map(|m| m.unread),
             "pane": if self.pane_off { "off" } else { "right" },
+            "listOnly": self.list_only(),
+            "readerOverflow": if self.reader_shown() { self.reader.hidden_tools().iter().map(|tool| format!("{tool:?}")).collect::<Vec<_>>() } else { Vec::new() },
             "reading": self.reading,
             "toolbar": self.toolbar.setting(),
             "reader": match &self.reader.shown {
@@ -3023,14 +3198,14 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn declare_focus(&mut self, has_search: bool) {
+    fn declare_focus(&mut self, frame: &Frame) {
         let folded = self.folded();
         let has_folders = self.has_folders();
         let (list, reader) = (self.list_shown(), self.reader_shown());
         // an inline reply leaves the list, the folders and the search out of the focus order
-        let inline = self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.inline.is_some());
+        let inline = self.view == RailItem::Mail && self.composer.is_some() && !self.comp_full();
         let keep = |id: Fid| !(inline && composing::inline_skips(id));
-        let has_search = has_search && keep(Fid::Search);
+        let has_search = frame.search.is_some() && keep(Fid::Search);
         let sign: Vec<signin::Part> = if self.signed_out() {
             let mut v: Vec<signin::Part> = Vec::new();
             for fld in self.signin.shown() {
@@ -3058,7 +3233,13 @@ impl Shell {
         let admin = self.admin_on();
         let admin_view = self.admin_view();
         let files_side = files_side || (admin_view && !folded);
-        let assistant = self.ai_visible();
+        let assistant = self.ai_panel_visible(frame);
+        let reader_tools: Vec<_> = [Tool::Back, Tool::More].into_iter().filter(|&t| reader
+            && match t { Tool::Back => self.reading, _ => self.reader.is_ready() }
+            && self.reader.tool_in_view(t, frame.reader).is_some()).collect();
+        if let Some(Fid::ReaderTool(t)) = self.focus.focused() {
+            if reader && !reader_tools.contains(&t) { self.move_layout_focus(Fid::Reader); }
+        }
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -3083,7 +3264,10 @@ impl Shell {
             f.add_in_group(Fid::GList, Fid::RowActions);
         }
         if empty_action { f.add_in_group(Fid::GList, Fid::EmptyAction); }
-        if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
+        if reader {
+            for t in reader_tools { f.add_in_group(Fid::GReader, Fid::ReaderTool(t)); }
+            f.add_in_group(Fid::GReader, Fid::Reader);
+        }
         if assistant { f.add_in_group(Fid::GAssistant, Fid::Assistant); }
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
@@ -3126,6 +3310,7 @@ impl Shell {
             Fid::List if self.mlist.sel.cursor().is_some() => None,
             Fid::List => Some(f.list.inset(4.0)),
             Fid::Reader => Some(f.reader.inset(4.0)),
+            Fid::ReaderTool(t) => self.reader.tool_in_view(t, f.reader),
             Fid::ListHead(p) => self.head_rect(p),
             Fid::EmptyAction => self.empty_btn,
             Fid::PageTools => self.page_tool().map(|t| t.2),
@@ -3159,7 +3344,7 @@ impl Shell {
                 p.text_center(Face::Ui, m.text_small, k, "/", pal.muted);
             }
         }
-        let (w, _) = cx.size();
+        let w = f.title.w;
         for (n, b) in [(0, WinButton::Close), (1, WinButton::Max), (2, WinButton::Min)] {
             let t = Some(Target::Caption(b));
             chrome::draw_win_button(p, &pal, b, layout::caption(w, n), cx.maximized(), self.hover == t, self.pressed == t);
@@ -3501,7 +3686,7 @@ impl Shell {
         } else if self.reader_shown() && meets(damage, f.reader) {
             let (px, py) = self.content_pointer();
             let look = rp::Look {
-                toolbar: self.toolbar,
+                toolbar: if self.reading && self.responsive.single { ToolbarAt::Top } else { self.toolbar },
                 back: self.reading,
                 focused: self.focus.is_focused(Fid::Reader) && focused,
                 pointer_in: f.reader.contains(px, py),
@@ -3521,7 +3706,7 @@ impl Shell {
             self.conv_motion(anim);
             crate::avatars::paint(crate::avatars::Surface::Reader, || rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look, &senders));
         }
-        if !self.pane_off && !self.comp_full() {
+        if !self.list_only() && !self.comp_full() {
             let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
             splitter::draw(p, &pal, self.list.rects(f.mail_area(), Axis::Horizontal), Axis::Horizontal, hot);
         }
@@ -3583,7 +3768,7 @@ impl Shell {
                 (icons::FOLDER, "Nothing here", format!("{} has no messages.", if folder.is_empty() { "This folder" } else { &folder }), states::Extra::None)
             };
             self.empty_btn = states::empty(p, &pal, &m, body, glyph, None, heading, &text, extra);
-            if self.pane_off && self.searching.is_none() { return; }
+            if self.list_only() && self.searching.is_none() { return; }
         }
         if self.pane_off {
             // the focus layout's hint, as the mockup has it
@@ -3591,6 +3776,23 @@ impl Shell {
             p.fill(r, pal.bar);
             p.text_center(Face::Ui, m.text_small, r, "Enter or a double click opens the message full width; Esc goes back to the list.", pal.muted);
         }
+    }
+}
+
+fn full_reader_back(view: RailItem, reading: bool, composing: bool) -> bool {
+    view == RailItem::Mail && reading && !composing
+}
+
+fn reader_back_chord(key: &KeyPress) -> bool {
+    key.name == Some(KeyName::Left) && key.mods == (Mods { alt: true, ..Mods::default() })
+}
+
+fn responsive_focus(before: Option<Fid>, reader: bool, back: bool, folded: bool) -> Option<Fid> {
+    match before {
+        Some(Fid::Reader | Fid::ReaderTool(_)) if !reader => Some(Fid::List),
+        Some(Fid::ReaderTool(Tool::Back)) if !back => Some(Fid::Reader),
+        Some(Fid::Head) if folded => Some(Fid::Tree),
+        _ => before,
     }
 }
 
@@ -3714,9 +3916,15 @@ impl App for Shell {
         crate::set_dark(self.dark());
         self.sync_light_page();
         self.blink = platform::caret_blink_time();
-        self.restore_window(cx);
-        // a test run's window can't be activated at all (the owner's rule: it stays behind)
+        // Set NOACTIVATE before restoring a background test window.
         if self.background { self.no_activate(cx); }
+        self.restore_window(cx);
+        self.responsive = layout::Responsive::at(layout::client_size(cx.window(), cx.size()).0);
+        if self.background && crate::automation::enabled() {
+            if let Some(path) = std::env::var_os("MDMAIL_STARTUP_SHOT").and_then(|p| super::shot::check(&p.to_string_lossy()).ok()) {
+                self.shots.push((path, std::sync::mpsc::channel().0));
+            }
+        }
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
         if crate::automation::enabled() { crate::automation::listen(); }
         // mailto: links from later launches come here (`instance`, the single-instance handoff)
@@ -3730,6 +3938,18 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if matches!(event, Event::Resize { .. } | Event::Scale(_)) {
+            if self.focus.is_focused(Fid::PageTools) && self.tips.restore_tool.is_none() {
+                self.tips.restore_tool = self.page_tool().map(|t| t.0);
+            }
+            // ScaleFactorChanged may still see the old physical client pixels. Coalesce it
+            // with the native resize before feeding the new logical width into hysteresis.
+            if !layout::defer_dpi_resize(&mut self.timers, matches!(event, Event::Scale(_)), cx.now()) {
+                self.resize_layout(cx);
+            }
+            self.timers.arm(Timer::SaveLayout, cx.now());
+            self.ai_hide_unplaced(cx, &self.frame(cx));
+        }
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
@@ -3745,14 +3965,31 @@ impl App for Shell {
         if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(); }
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
         self.tip_event(cx, &event);
+        let popup_owns_pointer = popup::event_point(&event, self.pointer)
+            .is_some_and(|(x, y)| self.popups().over(x, y));
+        if matches!(event, Event::Press { .. } | Event::PressLost { .. } | Event::Focus(false)) ||
+            (popup_owns_pointer && matches!(event, Event::Release { .. })) {
+            self.ai_cancel_press();
+        }
+        let assistant_key = matches!(event, Event::Key(_)) && self.focus.is_focused(Fid::Assistant);
+        let escape = matches!(event, Event::Key(ref k) if k.name == Some(KeyName::Escape));
+        if let Event::Key(k) = &event {
+            if escape && self.menu.is_some() {
+                if !self.menu_filter_event(cx, &event) { self.menu_key(cx, k); }
+                self.after(cx);
+                return;
+            }
+            if !assistant_key && self.reader_can_go_back() && reader_back_chord(k) && !self.non_reader_modal() {
+                if !k.repeat { self.back_to_list(cx); }
+                self.after(cx);
+                return;
+            }
+        }
         if self.writing_event(cx, &event) { self.after(cx); return; }
-        if self.ai_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
         if self.files_overlay_event(cx, &event) { self.after(cx); return; }
-        // Ctrl+K, Ctrl+1..4 and the like, before any field has the key
-        if let Event::Key(k) = &event { if self.chord_key(cx, k) { self.after(cx); return; } }
         // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
         if self.page_tools_key(cx, &event) { self.after(cx); return; }
         // the palette and the shortcuts sheet are modal: every event is theirs
@@ -3800,10 +4037,28 @@ impl App for Shell {
             self.after(cx);
             return;
         }
+        // The search field's edit menu sits over its suggestions.
+        if matches!(event, Event::Key(_)) && self.search_input.menu_open() && self.search_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
         // the search's dropdown and Filters panel
         if self.menu.is_none() && !self.modal_open() && self.sx_event(cx, &event) {
             self.after(cx);
             return;
+        }
+        // The window's popups have had first refusal. Assistant keys stay with the panel
+        // even if its geometry is stale. Other chords still precede ordinary fields.
+        if let Event::Key(k) = &event {
+            let taken = if self.menu.is_some() {
+                self.menu_key(cx, k);
+                true
+            } else if assistant_key {
+                self.ai_event(cx, &event)
+            } else {
+                self.chord_key(cx, k)
+            };
+            if taken { self.after(cx); return; }
         }
         // a dialog up (the window's or the composer's) has the keyboard: the title row's search does not
         if self.menu.is_none() && !self.modal_open() && self.search_event(cx, &event) {
@@ -3838,6 +4093,14 @@ impl App for Shell {
             self.after(cx);
             return;
         }
+        // Overlays have first refusal. In particular, a toast action must be hit-tested
+        // before the assistant, which is drawn under the toast stack.
+        if self.ai.open && !popup_owns_pointer && self.toast_event(cx, &event) {
+            self.ai_cancel_press();
+            self.after(cx);
+            return;
+        }
+        if !assistant_key && !popup_owns_pointer && self.ai_event(cx, &event) { self.after(cx); return; }
         let (w, h) = cx.size();
         let f = self.frame(cx);
         let body = layout::body(w, h, &self.m);
@@ -3907,7 +4170,16 @@ impl App for Shell {
                         if clicks == 1 && self.drag_press(x, y, r, cx.mods(), row) {
                         } else {
                             self.mlist.click(r, cx.mods());
-                            if clicks == 2 && self.pane_off && self.mlist.single().is_some() { self.open_full(cx); } else { self.selection_changed(cx); }
+                            if self.responsive.single && !self.pane_off && cx.mods() == Mods::default()
+                                && !self.mlist.checking() && self.mlist.single().is_some()
+                            {
+                                self.pressed = t;
+                                self.rx.pressed_row = self.mlist.rows.get(r).map(|row| row.id.clone());
+                            } else if clicks == 2 && self.list_only() && self.mlist.single().is_some() {
+                                self.open_full(cx);
+                            } else {
+                                self.activate_list_selection(cx);
+                            }
                         }
                     }
                     Some(Target::SideGrip) if clicks == 2 => { self.side.reset(); self.timers.arm(Timer::SaveLayout, cx.now()); }
@@ -3982,10 +4254,13 @@ impl App for Shell {
                 if self.mlist.release_tick(self.list_body(&f), x, y) { self.restore_open_row(); self.selection_changed(cx); cx.request_redraw_all(); }
                 if let Some(t) = self.pressed.take() {
                     let same_row = match t {
-                        Target::RowControl(i, _) => self.mlist.rows.get(i).is_some_and(|row| Some(&row.id) == self.rx.pressed_row.as_ref()),
+                        Target::ListRow(i) | Target::RowControl(i, _) => self.mlist.rows.get(i).is_some_and(|row| Some(&row.id) == self.rx.pressed_row.as_ref()),
                         _ => true,
                     };
-                    if same_row && self.target(cx, x, y) == Some(t) { self.activate(cx, t); }
+                    if same_row && self.target(cx, x, y) == Some(t) {
+                        if matches!(t, Target::ListRow(_)) { self.open_full(cx); }
+                        else { self.activate(cx, t); }
+                    }
                     cx.request_redraw_all();
                 }
                 self.rx.pressed_row = None;
@@ -4018,7 +4293,7 @@ impl App for Shell {
                 cx.request_redraw_all();
             }
             Event::Focus(_) | Event::Scale(_) => cx.request_redraw_all(),
-            Event::Resize { .. } => { self.timers.arm(Timer::SaveLayout, cx.now()); }
+            Event::Resize { .. } => {}
             Event::Theme { dark } => {
                 self.system_dark = Some(dark);
                 self.set_theme(cx);
@@ -4093,6 +4368,7 @@ impl App for Shell {
         if self.text_timer(cx, name) { return self.after(cx); }
         match self.timers.fired(name, cx.now()) {
             Some(Timer::Push) => self.push_fired(cx),
+            Some(Timer::DpiLayout) => self.resize_layout(cx),
             Some(Timer::SaveLayout) => self.save_layout(cx),
             Some(Timer::Prefetch) => self.prefetch_hovered(),
             // the preview's wait or its grace ran out; a grace may hand over to another event's wait
@@ -4175,7 +4451,8 @@ impl App for Shell {
         // a popup that just opened over the page: its still first, before the frame is shown
         self.web_before_draw(cx);
         self.files_before_draw(cx);
-        let (w, h) = cx.size();
+        let (w, h) = layout::client_size(cx.window(), cx.size());
+        self.refresh_reader_seen_menu();
         // Settings > Accessibility > Reduce motion over the system's wish: the toasts, the chevrons
         // and the spinner then move nothing (the toolkit's animator is told once a frame)
         cx.anim().set_policy(motion_policy(&settings::str_pref("reduceMotion", "system")));
@@ -4186,6 +4463,7 @@ impl App for Shell {
         let half = if !cx.anim().animates() || (self.background && !self.caret_blink_bg) { None } else { self.blink };
         super::caret::begin(cx.now(), half, typing, Rect::new(0.0, 0.0, w, h));
         let f = self.frame(cx);
+        self.ai_hide_unplaced(cx, &f);
         let pal = self.col.pal;
         // an open menu stands where this frame draws it before the motion reads its bounds
         if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
@@ -4213,18 +4491,30 @@ impl App for Shell {
             if meets(damage, f.side) || meets(damage, f.side_grip) {
                 self.draw_sidebar(cx, p, &f);
                 let hot = matches!(self.hover, Some(Target::SideGrip)) || self.side.dragging();
-                splitter::draw(p, &pal, self.side.rects(layout::body(w, h, &self.m), Axis::Horizontal), Axis::Horizontal, hot);
+                if self.auto_sidebar() {
+                    p.fill(Rect::new(f.side.right() - layout::SPLIT, f.side.y, layout::SPLIT, f.side.h), pal.line);
+                } else {
+                    splitter::draw(p, &pal, self.side.rects(layout::body(w, h, &self.m), Axis::Horizontal), Axis::Horizontal, hot);
+                }
             }
             if meets(damage, f.mail_area()) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
                 self.draw_content(p, &f, damage, focused, hc, cx.anim());
+                if let Some(Fid::ListHead(part)) = self.focus.focused() {
+                    if self.head_hidden.contains(&part) {
+                        self.move_layout_focus(Fid::ListHead(HeadPart::More));
+                    } else if matches!(part, HeadPart::Sel(action) if self.sel_hidden.contains(&action)) {
+                        self.move_layout_focus(Fid::ListHead(HeadPart::SelMore));
+                    }
+                }
+                self.restore_page_tool();
+                self.declare_focus(&f);
                 self.motion_content(cx, p);
                 self.settings_motion_content(cx, p);
                 if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
             }
-            if meets(damage, f.assistant) && f.assistant.w > 0.0 {
+            if meets(damage, f.assistant) && f.assistant.w > 0.0 && f.assistant.h > 0.0 {
                 self.draw_ai(cx, p, &f);
-                self.sync_ime(cx);
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
             if self.dock_shown() {
@@ -4244,10 +4534,10 @@ impl App for Shell {
         let mut toast_page = self.toast_page(&f, w, h);
         let preview = self.files_has_preview();
         if !preview { self.draw_toasts(p, cx.anim(), toast_page); }
-        self.draw_transfer(cx, p);
+        let transfer = self.draw_transfer(cx, p);
         // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
         // the dialogs, menus and popups (none shows while one is open)
-        self.draw_tip(p, w, h);
+        let tip = self.draw_tip(p, w, h);
         let toast_height = if preview { self.preview_toast_height() } else { 0.0 };
         self.draw_files_overlays(p, &f, toast_height);
         if preview {
@@ -4275,7 +4565,26 @@ impl App for Shell {
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_text_menus(p, w, h);
         self.settings_motion_end(cx, p);
-        self.motion_end(cx, p, &f);
+        let faded_popup = self.motion_end(cx, p, &f);
+        if f.assistant.w > 0.0 && f.assistant.h > 0.0 {
+            let popups = self.popups();
+            let covered = if self.modal_open() || self.cal_modal() || popups.field_menu
+                || self.fm.rename.is_some() || self.folder_drag_preview() {
+                // Modal scrims, text edit menus and drag previews own the window. The other
+                // views' date/file pickers and the composer's popups cannot share this pane.
+                vec![f.assistant]
+            } else {
+                [
+                    self.menu.as_ref().map(|menu| menu.bounds()),
+                    self.menu.is_none().then(|| self.sx.cover()).flatten(),
+                    self.ov.centre.as_ref().map(|_| self.centre_rect_now()),
+                    self.dock_shown().then(|| self.dock_rect(&f)),
+                    transfer, tip, faded_popup,
+                ].into_iter().flatten().chain(self.toast_rects())
+                    .filter(|r| r.w > 0.0 && r.h > 0.0 && meets(*r, f.assistant)).collect()
+            };
+            self.finish_ai_frame(cx, &f, damage, covered);
+        }
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }
@@ -4394,6 +4703,117 @@ mod light_page_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hidden_reader_is_context_but_the_list_owns_mail_commands() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.pane_off = false;
+        sh.responsive = layout::Responsive::at(1280.0);
+        sh.mlist.replace(vec![
+            mail::Mail { id: "open".into(), ..Default::default() },
+            mail::Mail { id: "highlighted".into(), ..Default::default() },
+        ]);
+        sh.reader.guard.begin("open");
+        sh.mlist.select_id("highlighted");
+        assert!(!sh.mail_commands_use_list());
+        assert_eq!(sh.targets(false), ["open"]);
+
+        sh.responsive = sh.responsive.resized(700.0);
+        assert!(sh.mail_commands_use_list());
+        assert_eq!(sh.targets(sh.mail_commands_use_list()), ["highlighted"]);
+        assert!(sh.targets(false).is_empty());
+        assert_eq!(sh.reader.guard.current(), Some("open"));
+        sh.view = RailItem::Files;
+        assert!(!sh.mail_commands_use_list());
+        assert!(sh.targets(false).is_empty());
+    }
+
+    #[test]
+    fn a_compact_list_star_refreshes_the_retained_reader_header() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.responsive = layout::Responsive::at(700.0);
+        let m = json!({"id": "retained-star", "subject": "A message", "keywords": {}});
+        let load = mail::start_list(json!({}));
+        assert!(mail::restore_rows(load.generation, &[(0, m.clone())]));
+        sh.reader.opening("retained-star", Some(&m), &[]);
+        assert!(!sh.reader.head.as_ref().unwrap().flagged);
+        assert!(sh.command_reader_id().is_none());
+
+        let ids = vec!["retained-star".to_string()];
+        mail::apply_local(&ids, "star", "", "", &ids);
+        sh.refresh_retained_header();
+        sh.responsive = sh.responsive.resized(1280.0);
+        assert!(sh.reader.head.as_ref().unwrap().flagged);
+        assert_eq!(sh.reader.guard.current(), Some("retained-star"));
+    }
+
+    #[test]
+    fn explicit_row_activation_can_promote_the_current_draft_preview() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.pane_off = false;
+        sh.mlist.replace(vec![mail::Mail { id: "draft".into(), ..Default::default() }]);
+        sh.mlist.select_id("draft");
+        sh.reader.guard.begin("draft");
+        sh.rx.msg = Some(Arc::new(json!({
+            "id": "draft", "keywords": {"$draft": true},
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "Editable draft text."}},
+        })));
+        assert_eq!(sh.selected_draft_preview(), None);
+        sh.rx.layout_preview = true;
+        assert_eq!(sh.selected_draft_preview(), Some("draft"));
+        sh.reader.guard.begin("different");
+        assert_eq!(sh.selected_draft_preview(), None);
+    }
+
+    #[test]
+    fn move_picker_owned_by_the_reader_is_dismissed_on_back() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.reading = true;
+        sh.rx.picker = Some(crate::ui::actions::Picker::new(&[], "", vec!["open".into()]));
+        assert!(sh.modal_open());
+        assert!(!sh.non_reader_modal());
+        assert!(sh.reader_can_go_back());
+        sh.dismiss_reader_overlays();
+        assert!(sh.rx.picker.is_none());
+
+        let mut picker = crate::ui::actions::Picker::new(&[], "", vec!["highlighted".into()]);
+        picker.expand = true;
+        sh.rx.picker = Some(picker);
+        assert!(sh.non_reader_modal());
+        sh.dismiss_reader_overlays();
+        assert!(sh.rx.picker.is_some());
+    }
+
+    #[test]
+    fn reader_back_shortcut_ignores_composer_and_other_views() {
+        use super::*;
+        let alt_left = KeyPress { name: Some(KeyName::Left), mods: Mods { alt: true, ..Mods::default() }, text: None, repeat: false };
+        assert!(reader_back_chord(&alt_left));
+        assert!(!reader_back_chord(&KeyPress { mods: Mods::default(), ..alt_left.clone() }));
+        assert!(full_reader_back(RailItem::Mail, true, false));
+        assert!(!full_reader_back(RailItem::Mail, true, true));
+        assert!(!full_reader_back(RailItem::Mail, false, false));
+        assert!(!full_reader_back(RailItem::Files, true, false));
+    }
+
+    #[test]
+    fn resizing_moves_focus_from_hidden_panes_and_preserves_visible_controls() {
+        use super::*;
+        assert_eq!(responsive_focus(Some(Fid::Reader), false, false, true), Some(Fid::List));
+        assert_eq!(responsive_focus(Some(Fid::ReaderTool(Tool::More)), false, false, true), Some(Fid::List));
+        assert_eq!(responsive_focus(Some(Fid::ReaderTool(Tool::Back)), true, false, false), Some(Fid::Reader));
+        assert_eq!(responsive_focus(Some(Fid::Reader), true, false, false), Some(Fid::Reader));
+        assert_eq!(responsive_focus(Some(Fid::Head), true, false, true), Some(Fid::Tree));
+        assert_eq!(responsive_focus(Some(Fid::Search), false, false, true), Some(Fid::Search));
+    }
     use super::{motion_policy, search_step, SearchStep, Timer, Timers};
     use std::time::{Duration, Instant};
 

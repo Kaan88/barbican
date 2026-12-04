@@ -376,12 +376,12 @@ impl Shell {
         }
         let action = desk::list_action(button);
         let folder = r.mailbox.clone().or_else(|| mail::role_id("inbox")).unwrap_or_default();
-        let open = self.reader.guard.current().unwrap_or("").to_string();
+        let open = self.command_reader_id().unwrap_or("").to_string();
         let ids = vec![r.id.clone()];
         let p = crate::ui::actions::run_confirmed(&ids, action, &folder, &open, &ids);
         self.desk.note(format!("{} {} in {folder}", p.plan.action, r.id));
         self.rx.last = format!("{} {} ok", p.plan.action, r.id);
-        self.after_local(cx, &p.plan, &open);
+        self.after_local(cx, &p.plan);
         if let Session::Live { client, .. } = &self.session {
             // the account's write lane (`writeq`), as the reader's and the list's actions: in
             // order with them; archiving by year or month reads the dates the list had not loaded
@@ -451,7 +451,7 @@ impl Shell {
             // a tab narrows the list as a search does
             narrowed: self.searching.is_some() || self.tab != Tab::All,
             listed: !id.is_empty() && self.mlist.index_of(id).is_some(),
-            current_mail: self.reader.guard.current().unwrap_or("").to_string(),
+            current_mail: self.command_reader_id().unwrap_or("").to_string(),
             inbox: mail::role_id("inbox").filter(|i| folders.contains(i)),
             folders,
         }
@@ -505,7 +505,7 @@ impl Shell {
     pub(super) fn show_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         self.desk.note(format!("open {id}"));
         self.mlist.select_id(id);
-        if self.pane_off { self.reading = true; }
+        if self.list_only() { self.show_full_reader(cx); }
         self.open_message(cx, id);
         self.focus.focus(Fid::Reader);
     }

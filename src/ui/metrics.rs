@@ -347,7 +347,7 @@ mod tests {
         // the window's least width (ui::MIN_W) holds the rail, the folded strip and the panes at
         // their least sizes
         let m = Metrics::DEFAULT;
-        assert!(m.rail_w + m.strip_w + m.list_min + m.reader_min <= super::super::MIN_SIZE.0);
+        assert!(m.rail_w + m.strip_w + m.list_min <= super::super::MIN_SIZE.0);
         assert!(m.sidebar_min > m.strip_w);
     }
 }

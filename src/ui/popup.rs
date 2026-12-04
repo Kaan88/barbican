@@ -12,6 +12,15 @@ use mdshared_ui::host::Event;
 /// Where the content takes the pointer to be while a popup has it: nowhere.
 pub const AWAY: (f32, f32) = (-1.0, -1.0);
 
+/// The point a pointer event is for. The toolkit's wheel event uses the last move.
+pub fn event_point(event: &Event, pointer: (f32, f32)) -> Option<(f32, f32)> {
+    match *event {
+        Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } => Some((x, y)),
+        Event::Wheel { .. } => Some(pointer),
+        _ => None,
+    }
+}
+
 /// The popups that are open.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Popups {

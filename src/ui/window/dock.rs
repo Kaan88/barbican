@@ -266,7 +266,7 @@ impl Shell {
         // the reply goes under its message again when that one is in the list (else full)
         let of = s.comp.of.clone();
         let mut open_here = !of.is_empty() && self.reader.guard.is_open(&of);
-        if s.comp.inline.is_some() && !open_here && !self.pane_off && !self.reading && self.view == RailItem::Mail {
+        if s.comp.inline.is_some() && !open_here && !self.list_only() && !self.reading && self.view == RailItem::Mail {
             if let Some(r) = self.mlist.index_of(&of) {
                 self.mlist.click(r, Mods::default());
                 self.selection_changed(cx);
@@ -277,7 +277,7 @@ impl Shell {
         compose::restore(s.state);
         crate::rte::set_doc(s.doc);
         let mut k = s.comp;
-        if !parked::back_inline(k.inline.is_some(), open_here && !self.pane_off && !self.reading) { k.inline = None; }
+        if !parked::back_inline(k.inline.is_some(), open_here && !self.list_only() && !self.reading) { k.inline = None; }
         // a file still uploading for it follows it to its new generation
         self.dock.renames.push((k.gen, crate::autosave::gen()));
         k.gen = crate::autosave::gen();
@@ -664,7 +664,7 @@ impl Shell {
         let mail = self.view == RailItem::Mail && self.has_folders();
         let pane = if !mail { f.content }
             else if let Some(k) = self.composer.as_ref() { if k.inline.is_some() { f.reader } else { f.content } }
-            else if self.reader_shown() && !self.pane_off { f.reader } else { f.content };
+            else if self.reader_shown() && !self.list_only() { f.reader } else { f.content };
         let dock = self.dock_shown().then(|| self.dock_rect(f).y);
         let footer = if mail { self.composer_footer_top() } else { None };
         Rect::new(pane.x, 0.0, pane.w, toast_bottom(h, dock, footer, f.content.y + 80.0))

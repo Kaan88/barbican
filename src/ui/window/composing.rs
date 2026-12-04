@@ -281,7 +281,7 @@ impl Shell {
         // Bulwark replyUnderMessage: under the message in the reading pane (not with the pane
         // off, or the message opened over the list, which leave no room beside the list)
         let inline = compose::should_dock(settings::bool_pref("replyUnderMessage", true), false, true, m["keywords"]["$draft"].as_bool() == Some(true))
-            && self.view == RailItem::Mail && self.has_folders() && !self.pane_off && !self.reading;
+            && self.view == RailItem::Mail && self.has_folders() && !self.list_only() && !self.reading;
         let head = composer::InlineHead {
             name: crate::mail::sender(m),
             preview: m["preview"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "),
@@ -364,7 +364,7 @@ impl Shell {
     /// Where the open composer is drawn: the whole content area, or (an inline reply) the
     /// reading pane's place.
     pub(super) fn comp_area(&self, f: &Frame) -> Rect {
-        if self.composer.as_ref().is_some_and(|k| k.inline.is_some()) { f.reader } else { f.content }
+        if self.comp_full() { f.content } else { f.reader }
     }
 
     /// While an inline reply is open, a press or a key for the list, the folders or the search
@@ -373,8 +373,8 @@ impl Shell {
     /// leave it beside an unrelated list. With the full composer, the folders and the search do
     /// the same. True when the event was refused (the composer could not be parked now).
     pub(super) fn inline_guard(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let inline = self.composer.as_ref().is_some_and(|k| k.inline.is_some());
-        let full = self.composer.is_some() && !inline;
+        let full = self.comp_full();
+        let inline = self.composer.is_some() && !full;
         if !inline_guard_on(self.view == RailItem::Mail, self.composer.is_some(), self.files.picker.is_some()) { return false; }
         let f = self.frame(cx);
         let focus = self.focus.focused();
@@ -396,7 +396,9 @@ impl Shell {
     }
 
     /// A composer that takes the list's place too (everything but an inline reply).
-    pub(super) fn comp_full(&self) -> bool { self.composer.as_ref().is_some_and(|k| k.inline.is_none()) }
+    pub(super) fn comp_full(&self) -> bool {
+        self.composer.as_ref().is_some_and(|k| self.list_only() || k.inline.is_none())
+    }
 
 
     /// A saved draft opened from Drafts goes into the composer (Bulwark opens drafts there), with
