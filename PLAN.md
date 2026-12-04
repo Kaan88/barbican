@@ -24,6 +24,16 @@ record.
   2,350 unit tests and two integration tests, with 47 ignored. Release build: zero warnings. Eight
   private-desktop light/dark screens passed 32 probes; both address overflow captures were also
   inspected. The probes do not exercise address actions against a live account.
+- Review fixes: an open form popup gets Escape before status clearing, and is dismissed on window
+  focus loss or an outside-page press before another window handler takes that press. Pointer,
+  Escape and reload focus tests cover the address menu. Tab and Shift+Tab close a calendar dropdown
+  without choosing its highlighted item. The bottom address menu stayed within the 1280 x 800
+  private-desktop capture, although it clamps over its anchor instead of flipping around it; its
+  toolkit width is about 180 px rather than the old 190 px minimum.
+- After fetching origin/main (already current), the full suite passed 2,353 unit tests and two
+  integration tests, with 47 ignored; release built without warnings. Five private-desktop screens
+  passed 14 visual probes, including both themes and a bottom-row popup; the latter also asserted
+  that an outside press closes the popup. No window came to the foreground.
 
 ## How work is run
 

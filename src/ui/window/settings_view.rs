@@ -882,6 +882,19 @@ impl Shell {
         self.view == RailItem::Settings && self.settings_page.is_some() && !self.folded() && !self.signed_out()
     }
 
+    /// Retire the form popup before another view or the window search consumes the event.
+    pub(super) fn settings_dismiss_external_popup(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) {
+        if self.view != RailItem::Settings { return; }
+        let f = self.frame(cx);
+        let side = if self.settings_side() { f.side } else { Rect::default() };
+        let outside = match event {
+            Event::Focus(false) => true,
+            Event::Press { x, y, .. } => !f.content.contains(*x, *y) && !side.contains(*x, *y),
+            _ => false,
+        };
+        if outside && self.settings_page.as_mut().is_some_and(|p| p.dismiss_popup()) { cx.request_redraw_all(); }
+    }
+
     /// The side pane in the settings view: the search and the page list.
     pub(super) fn draw_settings_list(&mut self, p: &mut Painter, f: &Frame, anim: &mut mdshared_ui::anim::Animator) {
         let (pal, m) = (self.col.pal, self.m);
@@ -901,9 +914,6 @@ impl Shell {
         let ours = |x: f32, y: f32| content.contains(x, y) || side.contains(x, y);
         let keyed = self.focus.focused() == Some(Fid::Settings);
         let page = self.settings_page.as_mut().unwrap();
-        if (matches!(event, Event::Focus(false))
-            || matches!(event, Event::Press { x, y, .. } if !ours(*x, *y)))
-            && page.dismiss_popup() { cx.request_redraw_all(); }
         // the multi-line editor's text area: its presses, typing, menus and input method
         if let Some(area) = page.lines_area(self.m.text, cx.scale()) {
             let l = page.lines.as_mut().unwrap();

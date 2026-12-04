@@ -4534,6 +4534,7 @@ impl App for Shell {
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
+        self.settings_dismiss_external_popup(cx, &event);
         if matches!(event, Event::Focus(false)) {
             if let Some(composer) = self.composer.as_mut() { composer.seal_body_edit(); }
         }
