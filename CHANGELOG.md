@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Add formatting, links, headings, lists, and quotes to the opt-in rich composer. Send and save formatted drafts with HTML and a plain-text alternative.
+
 - Keep Settings actions clickable after edits, ignore repeated Escape in Settings editors, and restore API-key help after a test result.
 
 - Keep shown AI keys protected, put connection tests on their key rows, and use system high-contrast selection colors in the reader and editors.

@@ -24,6 +24,7 @@ use mdshared_ui::textarea::{Area, AreaColors, DropReason, FindOptions, StepId, T
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
 use super::composer_rich::RichBody;
+use super::composer_format::{self, Format, LinkDialog};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpellAction { Replace(String), Add, Ignore, Edit(mdshared_ui::textarea::MenuAction) }
@@ -145,6 +146,7 @@ impl Fld {
 pub enum Part {
     Field(Fld),
     Body,
+    Format(Format),
     From,
     CcBcc,
     /// The "Bcc" link beside "Cc": the two rows, the keyboard in Bcc.
@@ -330,6 +332,7 @@ pub struct Composer {
     /// The send warnings dialog, while open.
     pub warn: Option<SendWarn>,
     pub(super) dialog: Option<super::composer_dialog::Dialog>,
+    pub(super) link_dialog: Option<LinkDialog>,
     /// High contrast in the last frame (for what `draw_menus` draws).
     high_contrast: bool,
     parts: Vec<(Part, Rect)>,
@@ -344,7 +347,7 @@ pub struct Composer {
 /// A modal of the composer is open (the send warnings dialog): the window gives it every key and
 /// press (`Composer::warn_event`) and keeps its other handlers out while it is (window.rs
 /// `composer_modal`).
-pub fn modal_open(c: &Composer) -> bool { c.warn.is_some() || c.dialog.is_some() }
+pub fn modal_open(c: &Composer) -> bool { c.warn.is_some() || c.dialog.is_some() || c.link_dialog.is_some() }
 
 /// The From menu's width (mockup compose-identities).
 pub const FROM_MENU_W: f32 = 440.0;
@@ -450,6 +453,7 @@ impl Composer {
             over_error: None,
             warn: None,
             dialog: None,
+            link_dialog: None,
             high_contrast: false,
             parts: Vec::new(),
             spelling: super::composer_spell::Spelling::default(),
@@ -757,6 +761,51 @@ impl Composer {
     }
 
     pub(super) fn rich_body_active(&self) -> bool { self.rich_body.is_some() }
+
+    pub(super) fn format_allowed(&self) -> bool {
+        self.format_editor().is_some()
+    }
+
+    pub(super) fn format_editor(&self) -> Option<&crate::rte::editor::Editor> {
+        self.rich_body.as_ref().filter(|_| !crate::settings::bool_pref("plainTextMode", false)).map(|body| &body.editor)
+    }
+
+    pub(super) fn apply_format(&mut self, command: Format) -> bool {
+        if !self.format_allowed() { return false; }
+        self.format_edit(|editor| command.apply(editor))
+    }
+
+    pub(super) fn open_format_link(&mut self) -> bool {
+        let Some(editor) = self.format_editor() else { return false; };
+        let start = editor.sel.start();
+        let end = editor.sel.end();
+        let url = editor.current_link().unwrap_or_default();
+        let label = if editor.sel.is_collapsed() {
+            editor.link_range().map_or_else(String::new, |(a, b, _)| editor.focus_block().text()[a..b].to_string())
+        } else {
+            editor.selected_text()
+        };
+        let can_remove = !url.is_empty() || editor.selected_blocks().iter().any(|block| {
+            block.runs.iter().any(|run| run.marks.link.is_some())
+        });
+        self.link_dialog = Some(LinkDialog::new(&label, &url, start.b == end.b && !label.contains('\n'), can_remove));
+        true
+    }
+
+    pub(super) fn apply_format_link(&mut self, url: &str, label: &str) -> bool {
+        if !self.format_allowed() { return false; }
+        self.format_edit(|editor| editor.set_link(url, label))
+    }
+
+    fn format_edit(&mut self, edit: impl FnOnce(&mut crate::rte::editor::Editor)) -> bool {
+        let Some(rich) = self.rich_body.as_mut() else { return false; };
+        if !rich.apply_format(edit) { return false; }
+        self.sync_rich_preview();
+        self.body_dirty = true;
+        self.discard_armed = None;
+        self.note.clear();
+        true
+    }
 
     pub(super) fn cancel_body_ime<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>) {
         if let Some(rich) = &mut self.rich_body { rich.discard_ime(); }
@@ -1311,6 +1360,9 @@ impl Composer {
         if !self.show_cc { v.extend([Part::CcBcc, Part::BccLink]); }
         v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
+        if let Some(editor) = self.format_editor() {
+            v.extend(Format::BAR.into_iter().filter(|part| part.enabled(editor)).map(Part::Format));
+        }
         v.push(Part::Body);
         if self.quote_pill() { v.push(Part::Quote); }
         if self.proofreading { v.extend([Part::SpellingPrev, Part::SpellingNext]); }
@@ -2227,7 +2279,12 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         y += ROW_H;
         hairline(p, pal, x, y - 1.0, w);
     }
-    // the format bar's row (kit `.fmtbar`) stays out until the toolkit's rich text editor (K-f)
+    if c.format_allowed() {
+        if let Some(rich) = c.rich_body.as_ref() {
+            y += composer_format::draw_bar(p, pal, Rect::new(x, y, w, ROW_H), look, &rich.editor, &mut c.parts);
+            hairline(p, pal, x, y - 1.0, w);
+        }
+    }
     p.restore(rows_clip);
     let rows_end = y + c.head_scroll.round();
     c.head_max = (rows_end - rows_limit).max(0.0);
@@ -2292,7 +2349,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         if !rich.composing() {
             c.spelling.draw_mapped(p, body_area, Some((c.body.caret().0, frame.caret)), pal.danger, |_, issues| {
                 let indices = super::composer_spell::visible_issues(issues, frame.visible());
-                (indices.start, frame.rects(inner.x, &issues[indices]))
+                (indices.start, frame.rects(&issues[indices]))
             });
         }
         (Some(frame.caret), frame.candidate, Some(frame.line), (None, None))
@@ -2567,11 +2624,59 @@ pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer
     let hc = c.high_contrast;
     draw_warn(p, pal, window, c, hc);
     if let Some(dialog) = c.dialog.as_mut() { dialog.draw(p, pal, window, hc); }
+    if let Some(link) = c.link_dialog.as_mut() { link.draw(p, pal, window, hc); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rich_toolbar_edits_use_the_same_draft_and_send_body_builder() {
+        use crate::rte::{html, model::{Doc, Mark}};
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        compose::reset();
+        crate::rte::set_doc(Doc::from_text("Plan\nRead this"));
+        let mut composer = Composer::new_with_editor("New", "", &compose::Opening::default(), true);
+        let before = compose::content_key(&composer.saved_form());
+        composer.rich_body.as_mut().unwrap().select(0..4);
+        assert!(composer.apply_format(Format::Heading(2)));
+        assert!(composer.apply_format(Format::Mark(Mark::Bold)));
+        composer.rich_body.as_mut().unwrap().select(5..14);
+        assert!(composer.apply_format_link("https://example.test/plan", ""));
+        composer.sync_body();
+        assert_ne!(compose::content_key(&composer.saved_form()), before);
+        let form = composer.saved_form();
+        assert!(!form.plain);
+        let outgoing = compose::outgoing(&form);
+        let expected = Doc { blocks: html::import("<h2><strong>Plan</strong></h2><p><a href=\"https://example.test/plan\">Read this</a></p>") };
+        assert_eq!(outgoing.html, Some(html::export(&expected)));
+        assert_eq!(outgoing.text, "Plan\nRead this <https://example.test/plan>");
+        for draft in [false, true] {
+            let email = crate::jmap::build_email_object(&outgoing, &json!({"email": "sender@example.test"}), "box", draft, "sender@example.test").unwrap();
+            assert_eq!(email["bodyStructure"]["type"], "multipart/alternative");
+            assert_eq!(email["bodyStructure"]["subParts"][0]["type"], "text/plain");
+            assert_eq!(email["bodyStructure"]["subParts"][1]["type"], "text/html");
+            assert_eq!(email["bodyValues"]["t"]["value"], outgoing.text);
+            assert_eq!(email["bodyValues"]["h"]["value"], html::export(&expected));
+        }
+        crate::settings::set_pref("plainTextMode", json!(true));
+        assert!(composer.format_editor().is_none());
+        assert!(compose::outgoing(&composer.saved_form()).html.is_none());
+    }
+
+    #[test]
+    fn rich_format_controls_are_absent_on_the_default_composer() {
+        compose::reset();
+        crate::rte::set_doc(crate::rte::model::Doc::from_text("Existing text"));
+        let mut composer = Composer::new_with_editor("New", "", &compose::Opening::default(), false);
+        assert!(composer.format_editor().is_none());
+        assert!(!composer.apply_format(Format::Quote));
+        assert!(!composer.open_format_link());
+        assert!(!composer.stops().iter().any(|p| matches!(p, Part::Format(_))));
+    }
 
     #[test]
     fn rich_projection_tracks_turkish_link_text_on_open_edit_and_reload() {

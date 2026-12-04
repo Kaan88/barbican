@@ -313,6 +313,8 @@ impl Shell {
             CPartTip::ImageNext => "Next inline image".into(),
             CPartTip::Proofread => "Proofread spelling".into(),
             CPartTip::Ai => "AI writing help".into(),
+            CPartTip::Format(command) if command.hint().is_empty() => command.label().into(),
+            CPartTip::Format(command) => format!("{} ({})", command.label(), command.hint()),
             CPartTip::SpellingPrev => "Previous spelling issue".into(),
             CPartTip::SpellingNext => "Next spelling issue".into(),
             CPartTip::Priority => format!("Priority: {} (click to change)", match k.priority_label() { "" => "Normal", l => l }),

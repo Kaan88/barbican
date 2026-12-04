@@ -408,8 +408,9 @@ pub fn import(html: &str) -> Vec<Block> {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         b.block_break();
                         b.flush();
-                        b.heading = Some((n.as_bytes()[1] - b'0').min(3));
+                        b.heading = Some(n.as_bytes()[1] - b'0');
                         b.aligns.push((n.to_string(), align.unwrap_or(b.align())));
+                        b.ensure();
                     }
                     "blockquote" => { b.block_break(); b.flush(); b.quote += 1; }
                     "pre" => { b.block_break(); b.flush(); b.pre += 1; }
@@ -468,7 +469,13 @@ pub fn import(html: &str) -> Vec<Block> {
                     "mark" => b.push_marks(n, |m| { m.highlight = Some("#fef08a".into()); inline_style(m, &attrs) }),
                     "a" => {
                         let href = attr(&attrs, "href").map(String::from);
-                        b.push_marks(n, |m| { m.link = href.filter(|h| !h.is_empty() && !h.starts_with('#')); inline_style(m, &attrs) })
+                        b.push_marks(n, |m| {
+                            m.link = href.filter(|h| !h.is_empty() && !h.starts_with('#'));
+                            // The exporter's default link paint is separate from explicit marks.
+                            if attr(&attrs, "style") != Some("color:#2563eb;text-decoration:underline") {
+                                inline_style(m, &attrs);
+                            }
+                        })
                     }
                     "font" => b.push_marks(n, |m| {
                         if let Some(c) = attr(&attrs, "color").and_then(norm_color) { m.color = Some(c); }
@@ -624,6 +631,15 @@ fn align_style(a: Align) -> String {
     if a == Align::Left { String::new() } else { format!("text-align:{};", a.css()) }
 }
 
+/// The importer removes one trailing break as the HTML block's placeholder.
+fn block_html(block: &Block, empty_break: bool) -> String {
+    let mut inner = runs_html(&block.runs, false);
+    if (empty_break && inner.is_empty()) || block.runs.last().is_some_and(|run| run.text.ends_with('\n')) {
+        inner.push_str("<br>");
+    }
+    inner
+}
+
 pub fn image_src(img: &ImageData) -> String {
     if let Some(c) = &img.cid { return format!("cid:{c}"); }
     img.src.clone()
@@ -645,22 +661,21 @@ pub fn export(doc: &Doc) -> String {
                 i += 2;
             }
             Kind::Para => {
-                let inner = runs_html(&b.runs, false);
-                let inner = if inner.is_empty() || b.text().ends_with('\n') { format!("{inner}<br>") } else { inner };
+                let inner = block_html(b, true);
                 h.push_str(&format!("<p style=\"margin:4px 0;{al}\">{inner}</p>"));
                 i += 1;
             }
             Kind::Heading(l) => {
                 let (size, weight) = match l { 1 => (24, 700), 2 => (20, 600), _ => (17, 600) };
-                h.push_str(&format!("<h{l} style=\"font-size:{size}px;font-weight:{weight};line-height:1.3;margin:8px 0;{al}\">{}</h{l}>", runs_html(&b.runs, false)));
+                h.push_str(&format!("<h{l} style=\"font-size:{size}px;font-weight:{weight};line-height:1.3;margin:8px 0;{al}\">{}</h{l}>", block_html(b, false)));
                 i += 1;
             }
             Kind::Quote => {
                 h.push_str("<blockquote style=\"margin:8px 0;padding:0 0 0 16px;border-left:3px solid #d4d4d8;color:#52525b\">");
                 while i < bl.len() && bl[i].kind == Kind::Quote {
-                    let inner = runs_html(&bl[i].runs, false);
+                    let inner = block_html(&bl[i], true);
                     let al = align_style(bl[i].align);
-                    h.push_str(&format!("<p style=\"margin:4px 0;{al}\">{}</p>", if inner.is_empty() { "<br>".into() } else { inner }));
+                    h.push_str(&format!("<p style=\"margin:4px 0;{al}\">{inner}</p>"));
                     i += 1;
                 }
                 h.push_str("</blockquote>");
@@ -699,7 +714,7 @@ pub fn export(doc: &Doc) -> String {
                         stack.push(k);
                     }
                     let al = align_style(it.align);
-                    h.push_str(&format!("<li style=\"margin:2px 0;{al}\">{}", runs_html(&it.runs, false)));
+                    h.push_str(&format!("<li style=\"margin:2px 0;{al}\">{}", block_html(it, false)));
                     i += 1;
                 }
                 while let Some(k) = stack.pop() { h.push_str(if k == Kind::Ordered { "</li></ol>" } else { "</li></ul>" }); }
@@ -792,10 +807,24 @@ pub(crate) fn text_parts(doc: &Doc) -> Vec<(usize, String)> {
     let bl = &doc.blocks;
     let mut out = vec![];
     let runs_text = |runs: &[Run]| -> String {
-        runs.iter().map(|r| match &r.marks.link {
-            Some(l) if l.trim_start_matches("mailto:") != r.text.trim() && !r.text.contains(l.as_str()) => format!("{} <{l}>", r.text),
-            _ => r.text.clone(),
-        }).collect()
+        let mut result = String::new();
+        let mut remaining = runs;
+        while let Some((first, rest)) = remaining.split_first() {
+            let Some(link) = &first.marks.link else {
+                result.push_str(&first.text);
+                remaining = rest;
+                continue;
+            };
+            let count = 1 + rest.iter().take_while(|r| r.marks.link.as_ref() == Some(link)).count();
+            let start = result.len();
+            for run in &remaining[..count] { result.push_str(&run.text); }
+            let visible = &result[start..];
+            if link.trim_start_matches("mailto:") != visible.trim() && !visible.contains(link.as_str()) {
+                result.push_str(&format!(" <{link}>"));
+            }
+            remaining = &remaining[count..];
+        }
+        result
     };
     let mut i = 0;
     while i < bl.len() {
