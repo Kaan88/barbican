@@ -506,7 +506,7 @@ pub fn default_bool(key: &str) -> bool {
 pub(crate) fn flag_pref(key: &str) -> bool { bool_pref(key, default_bool(key)) }
 
 /// Labels and help that say what the row does in mdmail (the extracted text promised more).
-const ROW_TEXT: [(&str, &str, &str); 20] = [
+const ROW_TEXT: &[(&str, &str, &str)] = &[
     (crate::calendar::VIEW_MODE_KEY, "Calendar opens in", "The view the calendar shows when you open it. Picking Month, Week, Day or Agenda in the calendar changes it too."),
     ("density", "Density", "Spacing in mail, contacts, files and the calendar agenda."),
     ("showToolbarLabels", "Show toolbar labels", "A word beside each button of the message toolbar, for every button that has room."),
@@ -516,10 +516,6 @@ const ROW_TEXT: [(&str, &str, &str); 20] = [
     ("contrast", "Contrast", "More contrast in messages: darker or lighter text, and underlined links. The app's own colours follow the Windows contrast themes. System follows your device."),
     ("underlineLinks", "Underline links", "Underlines links in messages, so they don't depend on colour."),
     ("colorBlindPalette", "Colour-blind-safe colours", "Uses tag, folder and account colours that stay distinct with red-green or blue-yellow colour blindness."),
-    ("lineSpacing", "Line spacing", "Space between the lines of text in messages."),
-    ("letterSpacing", "Letter spacing", "Space between letters in messages."),
-    ("wordSpacing", "Word spacing", "Space between words in messages."),
-    ("paragraphSpacing", "Paragraph spacing", "Space after each paragraph in messages."),
     ("unreadCountStyle", "Unread counts", "How the folder list shows unread mail."),
     ("mailTextScale", "Message text size", "Overrides Text size (Appearance) for the text inside messages."),
     ("toastDuration", "Notification duration", "How long messages such as \"Message sent\" stay at the bottom of the window. One about a problem stays at least 12 seconds."),

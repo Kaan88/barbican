@@ -5,8 +5,8 @@
 /// Bulwark ACCESSIBILITY_DEFAULTS (same keys and values as prefs.json stores them).
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("contrast", "system"), ("reduceTransparency", "system"), ("underlineLinks", "false"), ("showColorNames", "false"),
-    ("colorBlindPalette", "false"), ("appFont", "default"), ("lineSpacing", "normal"), ("letterSpacing", "normal"),
-    ("wordSpacing", "normal"), ("paragraphSpacing", "normal"), ("readingWidth", "full"), ("readingMask", "false"),
+    ("colorBlindPalette", "false"), ("appFont", "default"),
+    ("readingWidth", "full"), ("readingMask", "false"),
     ("reduceMotion", "system"), ("pauseAnimatedImages", "system"), ("focusRing", "off"), ("focusAlwaysVisible", "false"),
     ("singleKeyShortcuts", "true"), ("largeTargets", "system"), ("largeCursor", "false"), ("openOnHover", "true"),
     ("showRowActionButton", "false"), ("nativeScrollbars", "false"), ("mailViewMode", "html"), ("mailTextScale", "0"),
@@ -116,10 +116,6 @@ pub struct A11y {
     pub show_row_action: bool,
     pub font_scale: f32,
     // message body
-    pub line_spacing: String,
-    pub letter_spacing: String,
-    pub word_spacing: String,
-    pub paragraph_spacing: String,
     pub comfortable_width: bool,
     pub text_scale: f32,
     pub min_font_px: f32,
@@ -183,10 +179,6 @@ impl A11y {
             plain_view: p.str("mailViewMode", "html") == "plain",
             show_row_action: p.bool("showRowActionButton", false),
             font_scale: font_scale(&p.str("fontSize", "medium")),
-            line_spacing: p.str("lineSpacing", "normal"),
-            letter_spacing: p.str("letterSpacing", "normal"),
-            word_spacing: p.str("wordSpacing", "normal"),
-            paragraph_spacing: p.str("paragraphSpacing", "normal"),
             comfortable_width: p.str("readingWidth", "full") == "comfortable",
             text_scale: num(p, "mailTextScale", 0.0),
             min_font_px: num(p, "mailMinFontSize", 0.0),
@@ -220,39 +212,16 @@ impl A11y {
             };
             let size = format!("calc(0.875rem * {})", self.text_factor());
             let body_size = if self.min_font_px > 0.0 { format!("max({size}, {}px)", self.min_font_px) } else { size };
-            let lh = if self.line_spacing == "loose" { 1.9 } else { 1.6 };
             let text = "body *:not(svg,svg *,img,picture,video,canvas)";
             parts.push(format!("html{{background:{bg}!important}}body{{background:transparent!important}}html,body{{color:{fg}!important}}"));
-            parts.push(format!("body{{font-family:'Segoe UI',sans-serif!important;font-size:{body_size}!important;line-height:{lh}!important}}"));
+            parts.push(format!("body{{font-family:'Segoe UI',sans-serif!important;font-size:{body_size}!important;line-height:1.6!important}}"));
             parts.push(format!("{text}{{font-family:inherit!important;font-size:1em!important;line-height:inherit!important;color:{fg}!important;background-color:transparent!important;background-image:none!important;text-shadow:none!important}}"));
             parts.push("h1{font-size:1.6em!important}h2{font-size:1.4em!important}h3{font-size:1.2em!important}h4,h5,h6{font-size:1.05em!important}".into());
             parts.push(if self.min_font_px > 0.0 { format!("small,sub,sup{{font-size:max(0.85em,{}px)!important}}", self.min_font_px) } else { "small,sub,sup{font-size:0.85em!important}".into() });
             parts.push(format!("a[href],a[href] *{{color:{link}!important}}a[href]{{text-decoration-line:underline!important}}"));
             parts.push("[align=\"justify\"],[style*=\"justify\"]{text-align:start!important}".into());
-            parts.extend(self.spacing_css(text));
-        } else {
-            // the desktop app chrome cannot take letter/line spacing, so they apply to the message text
-            let text = "body,body *:not(svg,svg *,img,picture,video,canvas)";
-            match self.line_spacing.as_str() {
-                "relaxed" => parts.push(format!("{text}{{line-height:1.6!important}}")),
-                "loose" => parts.push(format!("{text}{{line-height:1.9!important}}")),
-                _ => {}
-            }
-            parts.extend(self.spacing_css(text));
         }
         parts.join("\n")
-    }
-
-    fn spacing_css(&self, text: &str) -> Vec<String> {
-        let mut v = vec![];
-        match self.letter_spacing.as_str() {
-            "wide" => v.push(format!("{text}{{letter-spacing:0.05em!important}}")),
-            "wider" => v.push(format!("{text}{{letter-spacing:0.12em!important}}")),
-            _ => {}
-        }
-        if self.word_spacing == "wide" { v.push(format!("{text}{{word-spacing:0.16em!important}}")); }
-        if self.paragraph_spacing == "wide" { v.push("body p{margin-block-end:1.5em!important}".into()); }
-        v
     }
 
     /// Script that scales message text (Bulwark applyMailTextSize) and shrinks wide messages
@@ -330,11 +299,10 @@ mod tests {
 
     #[test]
     fn mail_css_and_override() {
-        let a = A11y::from(&settings(json!({"underlineLinks": true, "readingWidth": "comfortable", "letterSpacing": "wide"})), System::default());
+        let a = A11y::from(&settings(json!({"underlineLinks": true, "readingWidth": "comfortable"})), System::default());
         let css = a.mail_css(false);
         assert!(css.contains("text-decoration-line:underline"));
         assert!(css.contains("max-width:80ch"));
-        assert!(css.contains("letter-spacing:0.05em"));
         let o = A11y::from(&settings(json!({"mailOverrideStyles": "high-contrast", "contrast": "more", "mailMinFontSize": 16})), System::default());
         assert!(o.override_active());
         let css = o.mail_css(true);
