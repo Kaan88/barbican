@@ -1,0 +1,13 @@
+Source: preserved dfca648 baseline archive (dfca6482fcc2720bff2bdbc256803cda4fef7037)
+Command: cargo test --locked --offline --bin mdmail flag_off_matches_dfca648_outgoing
+Local source and build paths replaced with labels.
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.58s
+     Running unittests src\main.rs (<TARGET>\debug\build\mdmail/7fde595049485358\out\mdmail-7fde595049485358.exe)
+
+running 1 test
+test ui::composer::equivalence_tests::flag_off_matches_dfca648_outgoing ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2409 filtered out; finished in 0.21s
+
+
+Fixture SHA256: A758C98581949F878BD38812D0BC7FA654F91E500FF0F5AF06AEAA4A5726A4A2

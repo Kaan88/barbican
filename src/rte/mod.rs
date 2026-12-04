@@ -85,6 +85,9 @@ pub(crate) fn replace_projected(
     doc: &Doc, projected: &Doc, body: &str, range: std::ops::Range<usize>, text: &str,
 ) -> Option<Doc> {
     if !crate::compose::rich_editor_enabled() { return legacy_replace_projected(doc.clone(), projected, body, range, text); }
+    // An image marker must be rebuilt as an image with its blob, not inserted
+    // as an ordinary run that only happens to match the visible text.
+    if image_markers().is_match(text) { return None; }
     let mut start = None;
     let mut end = None;
     for (index, span) in quote::visible_blocks(projected, body) {

@@ -108,13 +108,19 @@ fn exact_blocks_text(blocks: &[Block]) -> String {
         .map(|(_, part)| part).collect::<Vec<_>>().join("\n"))
 }
 
-/// The quote's lines as they stand in the text: `> ` per line for a reply, as they are for a
-/// forward.
+fn prefixed_reply_line(line: &str) -> String {
+    if line.is_empty() { ">".into() } else { format!("> {line}") }
+}
+
+/// Both the rich preview and the plain MIME alternative keep the last line.
+pub(super) fn reply_lines(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split('\n').map(prefixed_reply_line)
+}
+
 fn render(o: &Origin) -> String {
     if o.cite {
-        let line = |l: &str| if l.is_empty() { ">".to_string() } else { format!("> {l}") };
-        let lines: Vec<String> = if crate::compose::rich_editor_enabled() { o.text.split('\n').map(line).collect() }
-            else { o.text.lines().map(line).collect() };
+        let lines: Vec<String> = if crate::compose::rich_editor_enabled() { reply_lines(&o.text).collect() }
+            else { o.text.lines().map(prefixed_reply_line).collect() };
         if lines.is_empty() { ">".to_string() } else { lines.join("\n") }
     } else {
         o.text.clone()

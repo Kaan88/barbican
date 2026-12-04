@@ -790,11 +790,15 @@ impl Composer {
     }
 
     pub(super) fn body_menu_action(&mut self, action: mdshared_ui::textarea::MenuAction) -> bool {
+        use mdshared_ui::textarea::MenuAction;
         if let Some(rich) = &mut self.rich_body {
             let outcome = rich.menu(action);
             self.sync_rich_preview();
             self.show_rich_body_note();
             return outcome == mdshared_ui::textarea::Outcome::Edited;
+        }
+        if compose::rich_editor_enabled() && matches!(action, MenuAction::Undo | MenuAction::Redo) {
+            self.sync_body();
         }
         self.edit_body(|body| body.apply_menu(action))
     }
@@ -911,6 +915,17 @@ impl Composer {
             if outcome.redraw() { self.sync_rich_preview(); }
             self.show_rich_body_note();
             return outcome;
+        }
+        if compose::rich_editor_enabled() && self.body_dirty {
+            use mdshared_ui::{host::Event, keys::{KeyName, text_key}};
+            let history_key = if let Event::Key(key) = event {
+                key.name.clone().is_some_and(|name| {
+                    let (key, mods) = text_key(name, key.mods);
+                    focused && mods.ctrl && !mods.alt
+                        && matches!(key, KeyName::Char(c) if matches!(c.to_ascii_lowercase(), 'z' | 'y'))
+                })
+            } else { false };
+            if history_key || self.body.menu_open() { self.sync_body(); }
         }
         let outcome = self.body.on_event(cx, area, focused, event);
         if self.body.menu_open() { self.body.end_undo_step(); }
@@ -1072,7 +1087,7 @@ impl Composer {
                 crate::rte::replace_projected(&before, &projected, &old, start..end, &body[start..after])
             }).flatten() {
                 let (visible, quote) = QuoteView::project_for_textarea(&self.writing_projection(&doc, body), body);
-                if visible == body {
+                if visible == body && self.body_image_blocks_match(&doc, body) {
                     self.quote = quote;
                     self.rich_body_text = Some(body.into());
                     let removed_formatting = formatted_content_removed(&before, &doc);
@@ -1148,8 +1163,22 @@ impl Composer {
 
     fn body_projection_matches(&self, doc: &crate::rte::model::Doc) -> bool {
         let body = self.body.text();
+        if !self.body_image_blocks_match(doc, body) { return false; }
         let displayed = self.image_boundary_text(body);
         crate::rte::quote::QuoteView::project_for_textarea(&self.writing_projection(doc, body), &displayed).0 == displayed
+    }
+
+    fn body_image_blocks_match(&self, doc: &crate::rte::model::Doc, body: &str) -> bool {
+        use crate::rte::model::Kind;
+        if self.images.is_empty() && !body.contains('▧') { return true; }
+        let displayed = crate::rte::image_markers().find_iter(body).map(|token| {
+            self.images.iter().find(|image| image.marker == token.as_str()).map(|image| &image.block.kind)
+        });
+        let actual = doc.blocks.iter().filter_map(|block| {
+            matches!(&block.kind, Kind::Image(image) if image.cid.is_some() && image.blob_id.is_some())
+                .then_some(Some(&block.kind))
+        });
+        displayed.eq(actual)
     }
 
     fn sync_quote_fold(&mut self, anchor: crate::rte::quote::FoldAnchor) {
@@ -3055,6 +3084,140 @@ mod tests {
     }
 
     #[test]
+    fn cut_autosave_and_paste_rebind_the_image_after_the_other_image() {
+        use crate::rte::{html, model::Doc};
+        use serde_json::json;
+        let _feature = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let source = html::export(&Doc { blocks: html::import(
+            r#"<p>Above</p><img src="cid:photo-a" alt="Picture A"><img src="cid:photo-b" alt="Picture B"><p>After B</p>"#) });
+        let draft = json!({"id":"draft","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":source}},
+            "attachments":[
+                {"cid":"photo-a","blobId":"blob-a","type":"image/png","name":"A.png"},
+                {"cid":"photo-b","blobId":"blob-b","type":"image/png","name":"B.png"}
+            ]});
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new("Draft", "", &opening);
+        let marker = c.images[0].marker.clone();
+        let at = c.body.text().find(&marker).unwrap();
+        let a_line = at..at + marker.len() + 1;
+        // Exercise the textarea edits using a local clipboard payload.
+        let cut = c.body.text()[a_line.clone()].trim_end_matches('\n').to_owned();
+        assert!(c.replace_body_range(a_line, ""));
+        c.sync_body();
+        let autosaved = compose::outgoing(&c.saved_form());
+        assert!(!autosaved.html.as_deref().unwrap().contains("cid:photo-a"));
+        assert_eq!(autosaved.inline.iter().map(|(_, part)| part.blob_id.as_str()).collect::<Vec<_>>(), ["blob-b"]);
+        c.body.set_caret(c.body.text().len());
+        assert!(c.insert_body_text(&format!("\n{cut}")));
+        c.body_dirty = true;
+        c.track_quote();
+        c.sync_body();
+        let sent = compose::outgoing(&c.form());
+        let html = sent.html.as_deref().unwrap();
+        assert!(html.find("cid:photo-b").unwrap() < html.find("cid:photo-a").unwrap());
+        assert!(sent.text.contains("[Picture B]\nAfter B\n[Picture A]"), "{}", sent.text);
+        assert!(sent.attachments.is_empty() && !html.contains('▧'));
+        assert_eq!(sent.inline.iter().map(|(cid, part)| (cid.as_str(), part.blob_id.as_str())).collect::<Vec<_>>(),
+            [("photo-b", "blob-b"), ("photo-a", "blob-a")]);
+    }
+
+    #[test]
+    fn quoted_image_with_dollar_in_cid_carries_its_blob_in_both_modes() {
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let message = json!({
+            "id":"original", "subject":"Original", "from":[{"email":"sender@example.test"}],
+            "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p>Chart<img src=\"cid:chart$1@example.test\" alt=\"Quarterly chart\"></p>"}},
+            "attachments":[{"cid":"<chart$1@example.test>","blobId":"chart-blob","type":"image/png","name":"Chart.png"}]
+        });
+        for rich in [false, true] {
+            let _feature = rich.then(compose::RichEditorScope::enabled);
+            let opening = compose::start(compose::ComposeKind::Reply, Some(&message), "self@example.test", &[]);
+            let mut c = Composer::new("Reply", "", &opening);
+            assert!(c.replace_body_range(0..0, "Thanks"));
+            c.sync_body();
+            let sent = compose::outgoing(&c.form());
+            assert!(sent.text.contains("Thanks") && sent.text.contains("Chart"));
+            assert!(sent.html.as_deref().unwrap().contains("src=\"cid:chart$1@example.test\""));
+            assert_eq!(sent.inline.len(), 1);
+            assert_eq!(sent.inline[0].0, "chart$1@example.test");
+            assert_eq!(sent.inline[0].1.blob_id, "chart-blob");
+            let wire = crate::jmap::build_email_object(&sent, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
+            let inline = &wire["bodyStructure"]["subParts"][1]["subParts"][1];
+            assert_eq!(inline["cid"], "chart$1@example.test");
+            assert_eq!(inline["blobId"], "chart-blob");
+        }
+    }
+
+    #[test]
+    fn last_empty_quote_line_matches_preview_and_sent_plain_text() {
+        use crate::rte::{self, model::{Block, Doc, Kind}};
+        let _feature = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        compose::reset();
+        rte::set_doc(Doc { blocks: vec![Block::para("Reply"), Block::new(Kind::Quoted {
+            html: "<p>First</p><p>Last</p>".into(), text: "First\nLast".into(), open: true, cite: true,
+        })] });
+        let mut c = Composer::new("Reply", "", &compose::Opening::default());
+        let at = c.body.text().find("> Last").unwrap();
+        assert!(c.replace_body_range(at..at + "> Last".len(), ">"));
+        c.sync_body();
+        assert!(c.body.text().ends_with("> First\n>"));
+        for folded in [false, true] {
+            if folded { c.toggle_quote(); }
+            let sent = compose::outgoing(&c.form());
+            assert!(sent.text.ends_with("> First\n>"), "{}", sent.text);
+            let markup = sent.html.as_deref().unwrap();
+            assert!(markup.contains("<blockquote") && markup.contains("<div>First</div><div><br></div>"), "{markup}");
+        }
+    }
+
+    #[test]
+    fn consecutive_undos_flush_deferred_text_before_reopening_the_quote() {
+        use crate::rte::{self, model::{Block, Doc, Kind}};
+        use mdshared_ui::textarea::MenuAction;
+        let _feature = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        compose::reset();
+        let quote = "One original ".repeat(32_000);
+        let mut signature = crate::rte::html::import("<p><strong>Robin</strong></p>").remove(0);
+        signature.signature = true;
+        rte::set_doc(Doc { blocks: vec![Block::para("Reply"), Block::new(Kind::Quoted {
+            html: format!("<p>{quote}</p>"), text: quote, open: true, cite: true,
+        }), signature] });
+        let mut c = Composer::new("Reply", "", &compose::Opening::default());
+        attach_test_pdf();
+        c.toggle_quote();
+        assert!(!c.quote.as_ref().unwrap().open);
+        assert!(c.replace_body_range(0..0, "Typed "));
+        c.sync_formatted_body();
+        assert!(c.body_dirty, "typing should wait for autosave");
+        c.sync_body();
+        assert!(compose::outgoing(&c.form()).text.starts_with("Typed Reply"));
+        assert!(c.body_menu_action(MenuAction::Undo));
+        c.body_dirty = true;
+        c.track_quote();
+        c.sync_formatted_body();
+        assert!(c.body_dirty, "the first Undo stayed deferred");
+        assert!(c.body_menu_action(MenuAction::Undo));
+        c.body_dirty = true;
+        c.track_quote();
+        c.sync_formatted_body();
+        assert!(c.quote.as_ref().unwrap().open);
+        let sent = compose::outgoing(&c.form());
+        let html = sent.html.as_deref().unwrap();
+        assert!(html.contains("<strong>Robin</strong>") && html.matches("<blockquote").count() == 1);
+        assert!(sent.text.starts_with("Reply\n> One original") && sent.text.ends_with("Robin"));
+        assert_test_pdf(&sent);
+    }
+
+    #[test]
     fn native_fold_undo_and_redo_work_when_full_snapshots_do_not_fit() {
         use crate::rte::{self, model::{Block, Doc, Kind}};
         use mdshared_ui::textarea::{MenuAction, MAX_UNDO_BYTES};
@@ -3186,7 +3349,28 @@ mod tests {
             assert_eq!(undone.inline[0].1.blob_id, "plan-blob");
             assert!(undone.attachments.is_empty());
             assert_eq!(compose::attachment_rows().len(), usize::from(plain));
-            if plain { assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf"); }
+            if plain {
+                assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf");
+                c.missing_files = vec![("Plan.pdf".into(), 5)];
+                let warning = compose::outgoing(&c.form());
+                assert_eq!(warning.missing_files, [("Plan.pdf".into(), 5)]);
+                assert!(warning.missing_attachments.as_deref().unwrap().contains("Plan.pdf"));
+                assert!(warning.attachments.is_empty());
+                c.missing_files.clear();
+                assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Redo));
+                c.body_dirty = true;
+                c.sync_body();
+                assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf");
+                assert!(compose::outgoing(&c.form()).inline.is_empty());
+                compose::remove_attachment(0);
+                assert!(compose::attachment_rows().is_empty());
+                assert!(c.replace_body_range(0..0, "Typed "));
+                c.sync_body();
+                let sent = compose::outgoing(&c.form());
+                assert!(sent.text.starts_with("Typed Title") && !sent.text.contains("cid:plan"));
+                assert!(sent.html.as_deref().is_none_or(|h| !h.contains("cid:plan")));
+                assert!(sent.attachments.is_empty() && sent.inline.is_empty() && compose::attachment_rows().is_empty());
+            }
         }
     }
 

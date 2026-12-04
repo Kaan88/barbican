@@ -13,6 +13,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Keep outgoing replies in sync with signature edits, restore formatted content on Undo, and preserve files linked from reopened drafts.
 - Keep default composer output compatible with main. The opt-in composer preserves quote state and moves an unlinked file to the attachment list.
 - Preserve inline pictures and quote structure through opt-in plain-body edits, and retain the original composer’s output when joining signed lines.
+- Keep opt-in cut and pasted images, quoted image attachments, and the last blank quote line in outgoing replies. Preserve signature formatting across quote Undo and honor repeated removal of linked files.
 
 - Keep Settings actions clickable after edits, ignore repeated Escape in Settings editors, and restore API-key help after a test result.
 

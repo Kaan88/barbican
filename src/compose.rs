@@ -1091,19 +1091,19 @@ pub fn outgoing(f: &Fields) -> Outgoing {
         let s = s.borrow();
         let from = usize::try_from(f.from_index).ok().and_then(|i| s.identities.get(i)).cloned().unwrap_or_default();
         let from_email = from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').to_string()).unwrap_or(from);
-        let (missing_attachments, missing_files) = crate::recovery::draft_missing(
-            f.missing_attachments.as_deref(), &f.missing_files, &s.attachments[s.saved_attachment_count..],
-        );
         let inline = if f.plain { vec![] } else {
             let doc = rte::doc();
             let parts = if rich_editor_enabled() { retained_inline_of(&doc, &s.quoted_inline) }
                 else { quoted_inline_of(&doc, &s.quoted_inline) };
             outgoing_inline(rte::inline_images(), &parts)
         };
-        let attachments = s.attachments.iter().enumerate().filter_map(|(row, part)| {
-            let inline_row = s.promoted_links.iter().any(|(cid, i)| *i == row && inline.iter().any(|(id, _)| id == cid));
-            (!inline_row).then(|| part.clone())
-        }).collect();
+        let sent_as_attachment = |row| !s.promoted_links.iter().any(|(cid, i)| *i == row && inline.iter().any(|(id, _)| id == cid));
+        let saved_attachments = (0..s.saved_attachment_count).filter(|row| sent_as_attachment(*row)).count();
+        let attachments: Vec<_> = s.attachments.iter().enumerate()
+            .filter_map(|(row, part)| sent_as_attachment(row).then(|| part.clone())).collect();
+        let (missing_attachments, missing_files) = crate::recovery::draft_missing(
+            f.missing_attachments.as_deref(), &f.missing_files, &attachments[saved_attachments..],
+        );
         Outgoing {
             operation_scope: None,
             mail_account: s.draft_account.clone(),
@@ -1307,9 +1307,10 @@ pub fn remove_attachment(i: usize) {
         if i < s.attachments.len() {
             if let Some(n) = s.promoted_links.iter().position(|(_, row)| *row == i) {
                 let (cid, _) = s.promoted_links.remove(n);
-                if s.rebound_link_rows.contains(&cid) {
-                    s.rebound_link_rows.retain(|id| *id != cid);
-                } else {
+                s.rebound_link_rows.retain(|id| *id != cid);
+                let used = rte::with(|e| owns_inline_image(&e.doc, &cid)
+                    || retained_inline_of(&e.doc, &s.quoted_inline).iter().any(|(id, _)| *id == cid));
+                if !used && !s.removed_promoted_links.contains(&cid) {
                     s.removed_promoted_links.push(cid);
                 }
             }

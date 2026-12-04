@@ -402,7 +402,7 @@ fn image_from(attrs: &[(String, String)]) -> Option<ImageData> {
         height: attr(attrs, "height").and_then(|w| w.trim_end_matches("px").parse().ok()).unwrap_or(0),
         ..Default::default()
     };
-    if let Some(c) = src.strip_prefix("cid:") { img.cid = Some(c.to_string()); }
+    img.cid = image_source_cid(&src).map(str::to_owned);
     if let Some(data) = src.strip_prefix("data:") {
         if let Some((meta, b64)) = data.split_once(',') {
             if meta.ends_with(";base64") {
@@ -950,9 +950,8 @@ pub(crate) fn text_parts(doc: &Doc) -> Vec<(usize, String)> {
                 continue;
             }
             Kind::Image(img) => format!("[{}]", if img.alt.is_empty() { if img.name.is_empty() { "image" } else { &img.name } } else { &img.alt }),
-            Kind::Quoted { text, cite: true, .. } if text.is_empty() => { i += 1; continue; }
             Kind::Quoted { text, cite, .. } => {
-                if *cite { text.lines().map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") }).collect::<Vec<_>>().join("\n") }
+                if *cite { super::quote::reply_lines(text).collect::<Vec<_>>().join("\n") }
                 else { text.clone() }
             }
             Kind::Rule => "----------".into(),
@@ -1262,6 +1261,10 @@ pub fn cid_url(url: &str) -> Option<&str> {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"@_+.-%!=~".contains(&b))).then_some(id)
 }
 
+/// The image importer treats the MIME Content-ID as opaque. Its syntax is
+/// wider than the one accepted in a CSS URL.
+fn image_source_cid(src: &str) -> Option<&str> { src.trim().strip_prefix("cid:") }
+
 /// MIME references anywhere in the HTML, including background attributes
 /// and CSS URLs. The editor's import gate separately checks img sources.
 pub fn cid_references(html: &str) -> Vec<String> {
@@ -1276,9 +1279,10 @@ pub(crate) fn cid_attribute_references(html: &str) -> Vec<String> {
     });
     let mut ids = Vec::new();
     for token in tokenize(html) {
-        let Tok::Open { attrs, .. } = token else { continue; };
+        let Tok::Open { name: tag, attrs, .. } = token else { continue; };
         for (name, value) in attrs {
             match name.as_str() {
+                "src" if tag == "img" => ids.extend(image_source_cid(&value).map(str::to_owned)),
                 "src" | "href" | "background" | "poster" | "xlink:href" => {
                     ids.extend(cid_url(value.trim()).map(str::to_owned));
                 }
@@ -1301,10 +1305,12 @@ pub fn replace_cid(html: &str, cid: &str, replacement: &str) -> String {
 }
 
 pub fn image_cids(html: &str) -> Vec<String> {
+    let rich = crate::compose::rich_editor_enabled();
     tokenize(html).into_iter().filter_map(|token| {
         let Tok::Open { name, attrs, .. } = token else { return None };
         if name != "img" { return None; }
-        Some(attr(&attrs, "src")?.strip_prefix("cid:")?.to_string())
+        let src = attr(&attrs, "src")?;
+        if rich { image_source_cid(src) } else { src.strip_prefix("cid:") }.map(str::to_owned)
     }).collect()
 }
 
