@@ -270,6 +270,10 @@ impl Panel {
 
     fn event(&mut self, event: AnswerEvent) {
         let event = match event {
+            AnswerEvent::MailContext((message, off)) => {
+                self.log.sources.record(message, None, off);
+                return;
+            }
             AnswerEvent::Approval(mut card) if !self.accepts_approval() => {
                 if let Some(reply) = card.reply.take() { let _ = reply.send(false); }
                 return;
@@ -277,7 +281,8 @@ impl Panel {
             event => event,
         };
         if let AnswerEvent::Step { result, .. } = &event {
-            if let Some((message, off)) = &result.link_source {
+            self.log.sources.unresolved |= result.mail_sources.unresolved;
+            for (message, off) in &result.mail_sources.messages {
                 self.log.sources.record(message.clone(), None, *off);
             }
             for found in &result.found {

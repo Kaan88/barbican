@@ -173,6 +173,7 @@ impl Log {
 
     pub fn event(&mut self, event: AnswerEvent, reply: Option<&ReplyTarget>) {
         match event {
+            AnswerEvent::MailContext(_) => {}
             AnswerEvent::Text(text) if text.is_empty() => {}
             AnswerEvent::Text(text) => {
                 if let Some(i) = self.streaming {
@@ -331,12 +332,14 @@ impl Log {
     }
 
     pub fn scroll_for_focus(&mut self, scroll: impl FnOnce(&mut Feed)) {
-        // Feed's opt-in detaches on movement within the stick slop. Focus placement is
-        // programmatic, so use the usual slop while placing a previously following feed.
-        let following = self.feed.is_stuck();
-        if following { self.feed.set_unstick_on_any_user_scroll(false); }
         scroll(&mut self.feed);
-        if following { self.feed.set_unstick_on_any_user_scroll(true); }
+        // Establish the follow state from the placed viewport, even if it moved downward
+        // within the slop. The pinned Feed exposes the flag only through scroll movement.
+        let placed = self.feed.scroll();
+        if self.feed.max_scroll() - placed > 0.5 && self.feed.is_stuck() {
+            self.feed.jump_to_latest();
+            self.feed.scroll_to(placed);
+        }
     }
 
     pub fn copy_answer(&self, i: usize) -> Option<String> {
@@ -353,7 +356,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn revealing_pending_approval_within_slop_keeps_the_feed_following() {
+    fn revealing_pending_approval_within_slop_detaches_the_feed() {
         let mut log = Log::default();
         log.feed.set_view(100.0);
         let (approval, _) = approval_event("Review", tools::Approve {
@@ -367,10 +370,12 @@ mod tests {
         let end = log.feed.scroll();
         log.reveal_pending();
         assert!(log.feed.scroll() < end);
-        assert!(log.feed.is_stuck());
+        assert!(!log.feed.is_stuck());
+        let revealed = log.feed.scroll();
         log.feed.set_tail(32.0);
-        assert_eq!(log.feed.scroll(), log.feed.max_scroll());
-        log.feed.scroll_by(-6.0);
+        assert_eq!(log.feed.scroll(), revealed);
+        log.scroll_for_focus(|feed| { feed.scroll_to(revealed + 10.0); });
+        assert_eq!(log.feed.scroll(), revealed + 10.0);
         assert!(!log.feed.is_stuck());
     }
 

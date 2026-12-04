@@ -51,8 +51,9 @@ steps = [
   "assistant text-state ?? \"link\":\"browser https://example.test/safe\"",
   "sleep 1.0",
   "key Tab", "assistant text-state ?? \"focus\":\"Some(Copy(",
-  "key Tab", "assistant text-state ?? \"focus\":\"Some(Actions)\"",
   "key Tab", "assistant text-state ?? \"focus\":\"Some(Prompt)\"",
+  "key Tab", "assistant text-state ?? \"focus\":\"Some(Actions)\"",
+  "key Tab", "assistant text-state ?? \"focus\":\"Some(Send)\"",
 ]
 
 [[probe]]

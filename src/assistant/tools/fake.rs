@@ -332,6 +332,15 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 let ids: Vec<_> = acc.mailboxes.iter().skip(position).take(limit).map(|m| m["id"].clone()).collect();
                 json!([name, {"accountId": account, "position": position, "total": acc.mailboxes.len(), "ids": ids}, id])
             }
+            "Thread/get" => {
+                let acc = state.accounts.iter().find(|a| a.id == account).cloned().unwrap_or_default();
+                let list: Vec<_> = args["ids"].as_array().into_iter().flatten().filter_map(|thread| {
+                    let ids: Vec<_> = acc.emails.iter().filter(|email| email["threadId"] == *thread)
+                        .map(|email| &email["id"]).collect();
+                    (!ids.is_empty()).then(|| json!({"id": thread, "emailIds": ids}))
+                }).collect();
+                json!([name, {"accountId": account, "state": "s1", "list": list}, id])
+            }
             "Email/get" | "Mailbox/get" | "Identity/get" => {
                 let kind = name.split('/').next().unwrap_or("");
                 let acc = state.accounts.iter().find(|a| a.id == account).cloned().unwrap_or_default();

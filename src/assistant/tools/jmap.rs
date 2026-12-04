@@ -45,19 +45,15 @@ fn open_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let msg = mail::one_message(a, "id")?;
     let target = mail::resolve(&*ctx.mail, msg.message())?;
     let destination = NavigationTarget::Message(msg.clone());
-    if target.send(ctx, false, || ctx.host.navigate(&destination))? == Navigation::Opened {
-        let mut result = Outcome::ok("Opened in the reader.");
-        result.link_source = Some((msg, None));
-        return Ok(result);
-    }
+    let opened = target.send(ctx, false, || ctx.host.navigate(&destination))? == Navigation::Opened;
     let headers = target.send(ctx, false, || target.client.get_all(
         "Email/get", &target.account, &[json!(msg.id)], Some(&json!(["id", "subject", "keywords"]))
     )).unwrap_or_default();
     let header = headers.iter().find(|m| m["id"] == msg.id);
     let subject = header.and_then(|m| m["subject"].as_str())
         .filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
-    let mut result = Outcome::deferred(destination, subject);
-    result.link_source = Some((msg, header.and_then(mail::message_links_off)));
+    let mut result = if opened { Outcome::ok("Opened in the reader.") } else { Outcome::deferred(destination, subject) };
+    result.mail_sources.messages.push((msg, header.and_then(mail::message_links_off)));
     Ok(result)
 }
 
@@ -319,11 +315,68 @@ fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         if calendar && !ctx.tasks_enabled() { return Err(CALENDAR_TOOLS_ONLY.into()); }
         t.client.assistant_request(&using, &payload["methodCalls"])
     })?;
+    let mail_sources = raw_mail_sources(&r["methodResponses"], &t, ctx);
     let mut result = json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]});
     let redactor = ctx.settings.provider_redactor();
     decode_raw_headers(&mut result);
     redactor.scrub(&mut result, &secret_field, true);
-    Ok(Outcome::ok(pretty(&result)))
+    Ok(Outcome { mail_sources, ..Outcome::ok(pretty(&result)) })
+}
+
+fn raw_mail_sources(responses: &Value, selected: &Target, ctx: &Ctx) -> super::MailSources {
+    let mut sources = super::MailSources::default();
+    for item in responses.as_array().into_iter().flatten() {
+        let Some(method) = item[0].as_str() else { sources.unresolved = true; continue; };
+        if method == "error" { continue; }
+        let Some((kind, verb)) = method.split_once('/') else { sources.unresolved = true; continue; };
+        let object = kind.rsplit([':', '.']).next().unwrap_or(kind).to_ascii_lowercase();
+        let body = &item[1];
+        if matches!(object.as_str(), "core" | "mailbox" | "identity" | "principal" | "vacationresponse"
+            | "calendar" | "calendarevent" | "calendareventnotification" | "contactcard" | "addressbook"
+            | "maskedemail" | "task" | "metric" | "clusternode" | "coordinator") {
+            continue;
+        }
+        // ID and state queries contain no message text.
+        if matches!(object.as_str(), "email" | "thread")
+            && ["query", "queryChanges", "changes"].iter().any(|name| verb.eq_ignore_ascii_case(name)) { continue; }
+        if object == "thread" && verb.eq_ignore_ascii_case("get") { continue; }
+        let (Some(account), Some(messages)) = (body["accountId"].as_str(), body["list"].as_array()) else {
+            sources.unresolved = true;
+            continue;
+        };
+        if object != "email" || !verb.eq_ignore_ascii_case("get") {
+            sources.unresolved = true;
+            continue;
+        }
+        if messages.is_empty() { continue; }
+        let Ok(target) = mail::target_of(&*ctx.mail, &selected.login, account) else {
+            sources.unresolved = true;
+            continue;
+        };
+        let mut unknown = Vec::new();
+        for message in messages {
+            let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
+                sources.unresolved = true;
+                continue;
+            };
+            let identity = mail::MessageId { login: target.login.clone(), account: target.account.clone(), id: id.into() };
+            if let Some(off) = mail::message_links_off(message) {
+                sources.messages.push((identity, Some(off)));
+            } else {
+                unknown.push(identity);
+            }
+        }
+        for batch in unknown.chunks(target.client.max_get().max(1)) {
+            let ids: Vec<_> = batch.iter().map(|m| m.id.as_str()).collect();
+            let headers = target.get(ctx, "Email/get", json!({"ids": ids, "properties": ["id", "keywords"]})).unwrap_or_default();
+            for identity in batch {
+                let off = headers.iter().find(|m| m["id"] == identity.id).and_then(mail::message_links_off);
+                sources.unresolved |= off.is_none();
+                sources.messages.push((identity.clone(), off));
+            }
+        }
+    }
+    sources
 }
 
 fn describe_masked(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
@@ -470,7 +523,9 @@ fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     }).map(char::len_utf8).sum();
     let text = &inspected[..super::super::redact::marker_boundary(&inspected, cut)];
     let truncated = text.chars().count() < chars;
-    Ok(Outcome::ok(pretty(&json!({"contentType": content_type, "size": size, "text": text, "truncated": truncated}))))
+    let mut result = Outcome::ok(pretty(&json!({"contentType": content_type, "size": size, "text": text, "truncated": truncated})));
+    result.mail_sources.unresolved = true;
+    Ok(result)
 }
 
 #[cfg(test)]

@@ -507,13 +507,14 @@ pub fn gone(r: MessageRef<'_>) -> String {
     format!("No message {} in account {}. Use search_mail or list_messages to find it again.", r.id, r.account)
 }
 
-pub(super) fn open_context(ctx: &Ctx, id: &MessageId) -> Result<String, String> {
+pub(super) fn open_context(ctx: &Ctx, id: &MessageId) -> Result<(String, super::MailVerdict), String> {
     let target = resolve(&*ctx.mail, id.message())?;
     let raw = target.send(ctx, false, || target.client.email_body(&id.id))?;
     let boxes = target.send(ctx, false, || target.client.mailboxes())?;
     let path = raw["mailboxIds"].as_object().into_iter().flat_map(|m| m.keys())
         .find_map(|key| context::mailbox_path(&boxes, key));
-    Ok(context::message_for_model(&raw, id.message(), path.as_deref(), &ctx.settings.provider_redactor()))
+    Ok((context::message_for_model(&raw, id.message(), path.as_deref(), &ctx.settings.provider_redactor()),
+        (id.clone(), message_links_off(&raw))))
 }
 
 pub(super) fn target_of(mail: &dyn Mail, login: &str, account: &str) -> Result<Target, String> {
@@ -1004,7 +1005,13 @@ fn list_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         return Ok(Outcome::ok(format!("No messages in {}.", folder.path)));
     }
     let rows = summaries_of(ctx, &t, &ids, &folders, &ctx.mail.tags_for(&t.login))?;
-    Ok(Outcome::ok(json(&Value::Array(rows.into_iter().map(|r| r.summary).collect()))))
+    let (summaries, sources) = rows.into_iter().map(|row| {
+        let off = message_links_off(&row.found.header);
+        (row.summary, (row.found.message, off))
+    }).unzip();
+    let mut result = Outcome::ok(json(&Value::Array(summaries)));
+    result.mail_sources.messages = sources;
+    Ok(result)
 }
 
 fn query_ids(r: &Value) -> Result<&[Value], String> {
@@ -1080,7 +1087,7 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         let blob = m["blobId"].as_str().filter(|s| !s.is_empty()).ok_or("This message has no source to download.")?;
         let (_, _, source) = super::jmap::inspect_blob(&t, ctx, blob, "message.eml", "message/rfc822", None, super::jmap::BlobRead::Message)?;
         let mut result = Outcome::ok(truncate_blob(source, MAX_RESULT));
-        result.link_source = Some((id.clone(), message_links_off(&m)));
+        result.mail_sources.messages.push((id.clone(), message_links_off(&m)));
         result.draft_target = DraftTarget::verified(id, &m, &t.client, false);
         return Ok(result);
     }
@@ -1104,7 +1111,7 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         out.push_str(&all_headers(&m, &redactor));
     }
     let mut result = Outcome::ok(out);
-    result.link_source = Some((id.clone(), message_links_off(&m)));
+    result.mail_sources.messages.push((id.clone(), message_links_off(&m)));
     result.draft_target = DraftTarget::verified(id, &m, &t.client, false);
     Ok(result)
 }
@@ -1119,8 +1126,8 @@ pub(super) fn read_thread(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let folders = ctx.folders.get(ctx)?;
     let redactor = ctx.settings.provider_redactor();
     let mut properties = context::EMAIL_PROPERTIES.to_vec();
-    properties.push("mailboxIds");
-    let mut out = String::new();
+    properties.extend(["mailboxIds", "keywords"]);
+    let mut result = Outcome::ok("");
     for batch in ids.iter().take(MAX_IDS).cloned().collect::<Vec<_>>().chunks(t.client.max_get().max(1).min(10)) {
         let mut got = t.get(ctx, "Email/get", json!({"ids": batch, "properties": properties,
             "fetchTextBodyValues": true, "fetchHTMLBodyValues": true, "maxBodyValueBytes": crate::jmap::OPEN_BODY_MAX_BYTES}))?;
@@ -1130,16 +1137,21 @@ pub(super) fn read_thread(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             let r = MessageRef { login: &t.login, account: &t.account, id: id.as_str().unwrap_or_default() };
             let folder = folder_of(&m, &folders, &t.login, &t.account);
             let block = context::message_for_model(&m, r, folder.map(|f| f.path.as_str()), &redactor);
-            if out.chars().count() + block.chars().count() + 2 > MAX_RESULT - 100 {
-                out.push_str("More messages in this thread were omitted.\n");
-                return Ok(Outcome::ok(out));
+            if result.content.chars().count() + block.chars().count() + 2 > MAX_RESULT - 100 {
+                result.content.push_str("More messages in this thread were omitted.\n");
+                return Ok(result);
             }
-            out.push_str(&block);
-            out.push_str("\n\n");
+            result.mail_sources.messages.push((MessageId {
+                login: t.login.clone(), account: t.account.clone(), id: r.id.into(),
+            }, message_links_off(&m)));
+            result.content.push_str(&block);
+            result.content.push_str("\n\n");
         }
     }
-    if ids.len() > MAX_IDS { out.push_str("More messages in this thread were omitted."); }
-    Ok(Outcome::ok(out))
+    if ids.len() > MAX_IDS {
+        result.content.push_str("More messages in this thread were omitted.");
+    }
+    Ok(result)
 }
 
 fn message_get(ctx: &Ctx, t: &Target, id: &MessageId, mut args: Value) -> Result<Value, String> {
@@ -1197,7 +1209,11 @@ fn read_attachment(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         return Err("Give the attachment's name or part id.".into());
     }
     let t = resolve(ctx.mail.as_ref(), id.message())?;
-    let m = message_get(ctx, &t, &id, json!({"properties": ["id", "attachments"]}))?;
+    let m = message_get(ctx, &t, &id, json!({"properties": ["id", "attachments", "keywords"]}))?;
+    let from_message = |mut result: Outcome| {
+        result.mail_sources.messages.push((id.clone(), message_links_off(&m)));
+        result
+    };
     let atts = m["attachments"].as_array().cloned().unwrap_or_default();
     let find = |pick: &dyn Fn(&Value) -> bool| atts.iter().find(|x| pick(x)).cloned();
     let want = name.to_lowercase();
@@ -1206,16 +1222,16 @@ fn read_attachment(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         .or_else(|| find(&|x| x["name"].as_str().is_some_and(|n| n.to_lowercase().contains(&want))));
     let Some(att) = att else {
         let names: Vec<String> = atts.iter().map(|x| x["name"].as_str().unwrap_or("").to_string()).collect();
-        return Ok(Outcome::error(format!(
+        return Ok(from_message(Outcome::error(format!(
             "No attachment \"{name}\". It has: {}.",
             if names.is_empty() { "none".to_string() } else { names.join(", ") }
-        )));
+        ))));
     };
     let att_name = att["name"].as_str().unwrap_or(name);
     let mime = att["type"].as_str().unwrap_or("application/octet-stream");
     let size = att["size"].as_u64().unwrap_or(0);
     if !is_textish(mime, att_name) {
-        return Ok(Outcome::ok(format!("{att_name}: {mime}, {size} bytes. Not a text file, so it can't be read here.")));
+        return Ok(from_message(Outcome::ok(format!("{att_name}: {mime}, {size} bytes. Not a text file, so it can't be read here."))));
     }
     let Some(blob) = att["blobId"].as_str() else {
         return Ok(Outcome::error(format!("No attachment \"{name}\". It has: none.")));
@@ -1225,7 +1241,7 @@ fn read_attachment(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let open = format!("<attachment name=\"{}\" type=\"{}\">\n", attr(&att_name), attr(&typ));
     const CLOSE: &str = "\n</attachment>";
     let budget = MAX_RESULT.saturating_sub(open.chars().count() + CLOSE.len());
-    Ok(Outcome::ok(format!("{open}{}{CLOSE}", truncate_blob(neutralise_tool_tags(&text), budget))))
+    Ok(from_message(Outcome::ok(format!("{open}{}{CLOSE}", truncate_blob(neutralise_tool_tags(&text), budget)))))
 }
 
 /// A value inside an attribute: one short line, no literal quotes or angle brackets.
@@ -2226,7 +2242,7 @@ mod tests {
         assert!(!o.content.contains("<email"));
         assert_eq!(f.call("read_message", json!({"id": fake::message("M1"), "raw": true, "headers": true})), o);
         assert_eq!(f.store.calls("Email/get").last().unwrap()["properties"], json!(["id", "blobId", "subject", "from", "keywords"]));
-        assert_eq!(o.link_source.as_ref().and_then(|(_, off)| *off), Some(false));
+        assert_eq!(o.mail_sources.messages[0].1, Some(false));
         let target = o.draft_target.unwrap();
         assert_eq!(target.message.id, "M1");
         assert_eq!(target.subject, "Lunch on Thursday");
@@ -2262,21 +2278,17 @@ mod tests {
     #[test]
     fn read_attachment_text_or_just_its_shape() {
         let f = Fixture::new();
-        let o = f.call("read_attachment", json!({"id": fake::message("M2"), "name": "notes.txt"}));
-        assert_eq!(o, Outcome::ok("<attachment name=\"notes.txt\" type=\"text/plain\">\nthe notes\n</attachment>"));
-        let o = f.call("read_attachment", json!({"id": fake::message("M2"), "name": "scan.pdf"}));
-        assert_eq!(o, Outcome::ok("scan.pdf: application/pdf, 2048 bytes. Not a text file, so it can't be read here."));
+        let check = |id: &str, name: &str, mut expected: Outcome| {
+            expected.mail_sources.messages.push((MessageId { login: fake::LOGIN.into(), account: "a".into(), id: id.into() }, Some(false)));
+            assert_eq!(f.call("read_attachment", json!({"id": fake::message(id), "name": name})), expected);
+        };
+        check("M2", "notes.txt", Outcome::ok("<attachment name=\"notes.txt\" type=\"text/plain\">\nthe notes\n</attachment>"));
+        check("M2", "scan.pdf", Outcome::ok("scan.pdf: application/pdf, 2048 bytes. Not a text file, so it can't be read here."));
         // by part id, or part of the name, in any case
         assert!(f.call("read_attachment", json!({"id": fake::message("M2"), "name": "3"})).content.contains("the notes"));
         assert!(f.call("read_attachment", json!({"id": fake::message("M2"), "name": "NOTES"})).content.contains("the notes"));
-        assert_eq!(
-            f.call("read_attachment", json!({"id": fake::message("M2"), "name": "x.pdf"})),
-            Outcome::error("No attachment \"x.pdf\". It has: notes.txt, scan.pdf.")
-        );
-        assert_eq!(
-            f.call("read_attachment", json!({"id": fake::message("M1"), "name": "x"})),
-            Outcome::error("No attachment \"x\". It has: none.")
-        );
+        check("M2", "x.pdf", Outcome::error("No attachment \"x.pdf\". It has: notes.txt, scan.pdf."));
+        check("M1", "x", Outcome::error("No attachment \"x\". It has: none."));
         // what counts as text (5.4)
         assert!(is_textish("text/plain", "x"));
         assert!(is_textish("application/json", "x"));

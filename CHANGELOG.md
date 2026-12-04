@@ -7,6 +7,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Assistant links now honor fresh reader verdicts and mail read through threads, message lists,
+  attachments and raw JMAP. Transcript selections survive resize and credential masks in other
+  paragraphs. Accessibility focus preserves unsent input and active composition.
+
 - Apply the whole Assistant chat's message policy to transcript links, redact keys that span Markdown formatting, and require a fresh approval delay after screen-reader focus changes.
 
 - Select and copy formatted Assistant messages, including unwrapped code, and keep your place while answers stream. Screen readers can read the conversation and review pending approvals.

@@ -50,6 +50,26 @@ record.
   for immediate Markdown reformatting, an optional RichLayouts adapter, and an accessibility
   activation path with trusted input provenance.
 
+### v35-aitext recheck
+
+- Fresh reader context and thread, listing, attachment and raw JMAP reads contribute
+  account-qualified phishing verdicts before answer links activate. An opaque mail blob
+  or a raw mail response without a verifiable source blocks links for the chat.
+- Resize reflows the saved selection pieces with stable keys. Credential masks preserve
+  selections in untouched paragraphs and remap unaffected styles and links. Completed rows
+  reuse their accessibility text and link labels. A selected email fence retains its
+  completed-line cursor while later paragraphs stream.
+- AccessKit requests leave unsent text and IME preedit intact. A successful card focus
+  requires fresh paint and the hardware-input delay. Typing returns to the prompt.
+  Actions follows the prompt in Tab order, and revealing a card away from the end
+  leaves the Feed detached. Geometry invalidation cancels both RichView gesture owners.
+- The full Rust suite passed 2,386 unit tests and two integration tests, with 47 ignored.
+- The release built without warnings. The five private-desktop screens passed 81 interaction
+  assertions and seven visual probes at 100%, with no foreground activation.
+  Review captures are in `../review/img/v35-aitext/recheck-fixes/`.
+- The 150% mockshot gap and the toolkit asks above carry forward. A mask that moves selection
+  offsets within the same text piece still needs the toolkit endpoint setter to restore them.
+
 ## v35 menu and focus lane (partial)
 
 - Address overflow items and keyboard routing now belong to `RowControls::more_items_full`; the

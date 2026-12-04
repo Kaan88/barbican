@@ -56,25 +56,44 @@ impl Panel {
         true
     }
 
-    pub(super) fn accessible_approval_focus(&mut self, hit: Hit, invoke: bool) -> bool {
-        let (Hit::Approve(i) | Hit::Skip(i)) = hit else { return false; };
-        if !self.prompt.text().is_empty() { return false; }
-        if !self.log.rows.get(i).is_some_and(|entry| matches!(&entry.row, Row::Approval { card, .. } if card.reply.is_some())) {
-            return false;
-        }
+    pub(super) fn accessible_card_focus(&mut self, hit: Hit, invoke: bool) -> bool {
+        if !card_action(hit) || !self.prompt.text().is_empty() || self.prompt.preedit().is_some() { return false; }
+        let approval = matches!(hit, Hit::Approve(_) | Hit::Skip(_));
+        let Some(row) = hit.feed_row() else { return false; };
+        let Some(entry) = self.log.rows.get(row) else { return false; };
+        if approval && !matches!(&entry.row, Row::Approval { card, .. } if card.reply.is_some()) { return false; }
         self.view.pressed = None;
-        self.prompt.set_preedit(None);
-        self.view.ime = false;
         self.view.card_painted.remove(&hit);
         self.view.card_samples.retain(|(control, ..)| *control != hit);
         self.view.focus = Some(hit);
+        self.view.accessible_card_focus = Some(hit);
         if !self.view.control_visible(hit) {
-            self.log.reveal_approval(i);
+            if approval { self.log.reveal_approval(row); }
+            else { self.log.scroll_for_focus(|feed| { feed.reveal(row); }); }
         }
-        if invoke {
+        if invoke && approval {
             self.announce(if matches!(hit, Hit::Approve(_)) { "Press Enter to approve" } else { "Press Enter to skip" });
         }
         true
+    }
+
+    pub(super) fn return_card_typing_to_prompt(&mut self, event: &Event) {
+        let Some(hit) = self.view.accessible_card_focus else { return; };
+        if self.view.focus != Some(hit) {
+            self.view.accessible_card_focus = None;
+            return;
+        }
+        let typing = matches!(event, Event::Text(text) if !text.is_empty())
+            || matches!(event, Event::Preedit(Some(_)))
+            || matches!(event, Event::Key(key) if !key.mods.ctrl && !key.mods.alt && key.text.as_ref().is_some_and(|text| !text.is_empty())
+                && !matches!(key.name, Some(KeyName::Enter | KeyName::Tab)));
+        if typing {
+            self.view.accessible_card_focus = None;
+            self.view.card_painted.remove(&hit);
+            self.view.card_samples.retain(|(control, ..)| *control != hit);
+            self.view.pressed = None;
+            self.view.focus = Some(Hit::Prompt);
+        }
     }
 
     pub(super) fn accessibility_tree(&mut self, panel: Rect, scale: f32, focused: bool, disabled: bool, tree: &mut mdshared_ui::a11y::Tree)
@@ -127,12 +146,13 @@ impl Panel {
                         Row::User { text, .. } => ("You", text.as_str()),
                         _ => ("Assistant", ""),
                     };
-                    let text = entry.page.as_ref().map_or_else(|| fallback.to_owned(), render::Page::readable);
-                    let text = if self.log.redactor.contains_key(&text) { self.log.safe_text(&text) } else { text };
+                    let semantics = entry.page.as_ref().map(|page| page.semantics(&self.log.redactor));
+                    let text = semantics.map_or(fallback, |semantics| semantics.text.as_str());
                     let text_author = format!("{author}.text");
-                    content.push(add(&text_author, a11y::text(&text, &text_author, visible), None, None));
-                    if let Some(page) = &entry.page {
-                        for (piece, id, name) in page.link_labels() {
+                    content.push(add(&text_author, a11y::text(text, &text_author, visible), None, None));
+                    if let Some(semantics) = semantics {
+                        for (piece, id, name) in &semantics.links {
+                            let (piece, id) = (*piece, *id);
                             let hit = Hit::Link(index, piece, id);
                             let link_author = format!("{author}.link.{piece}.{id}");
                             let rect = view.hit_rects.iter().find_map(|(h, rect)| (*h == hit).then_some(*rect));
@@ -236,11 +256,8 @@ impl Shell {
         if let Some((index, id)) = hit.feed_row().zip(row_id) {
             if self.ai.log.rows.get(index).is_none_or(|entry| entry.id != id) { return true; }
         }
-        let approval = matches!(hit, Hit::Approve(_) | Hit::Skip(_));
-        if approval && matches!(req.action, Action::Click | Action::Focus) {
-            if self.ai.accessible_approval_focus(hit, req.action == Action::Click) {
-                crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
-                cx.cancel_ime_composition();
+        if card_action(hit) && matches!(req.action, Action::Click | Action::Focus) {
+            if self.ai.accessible_card_focus(hit, req.action == Action::Click) {
                 self.ai_focus_pane(cx);
                 self.ai.view.focus = Some(hit);
                 self.ai.view.reveal_pending = false;

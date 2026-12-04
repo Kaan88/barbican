@@ -1,6 +1,135 @@
 use super::*;
 
 use ai::fake::{FakeServer, Reply};
+use crate::ui::webview::{link_action, LinkAct};
+
+const ANSWER_URL: &str = "https://example.test";
+
+fn activate_answer_link(shell: &mut Shell) -> LinkAct {
+    use mdshared_ui::{keys::Mods, seltext::rich::Outcome};
+    let mut bitmap = mdshared_text::Bitmap::new(380, 300);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let log = &mut shell.ai.log;
+    let index = log.rows.iter().rposition(|entry| matches!(entry.row, Row::Answer { .. })).unwrap();
+    let entry = &mut log.rows[index];
+    render::measure(&mut painter, mdshared_ui::theme::LIGHT, index, entry, &log.layouts, &log.redactor,
+        340.0, 13.0, false, log.streaming == Some(index), false, None);
+    let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), 0.0, 0.0);
+    let flow = geometry.flow(1.0);
+    let view = entry.rich.as_mut().unwrap();
+    let rect = view.targets(&flow).into_iter().find(|at| geometry.link(at.target).is_some_and(|(_, url)| url == ANSWER_URL)).unwrap().rects[0];
+    let (x, y) = (rect.cx(), rect.cy());
+    view.press(&flow, x, y, Mods::default(), 1, std::time::Instant::now());
+    let Outcome::Activated(target) = view.release(&flow, x, y) else { panic!("link did not activate"); };
+    let (url, off) = shell.ai_presented_link(index, target, ANSWER_URL).unwrap();
+    link_action(&url, off)
+}
+
+fn answer_link(shell: &mut Shell) -> LinkAct {
+    shell.ai.event(AnswerEvent::Text(format!("[The message's link]({ANSWER_URL})")));
+    let disposition = activate_answer_link(shell);
+    shell.ai.event(AnswerEvent::Done);
+    disposition
+}
+
+struct MailReviewHost;
+impl tools::Host for MailReviewHost {
+    fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { false }
+    fn navigate(&self, _: &NavigationTarget) -> Result<Navigation, String> { Ok(Navigation::Deferred) }
+}
+
+fn mail_review_tool(shell: &mut Shell, ctx: &tools::Ctx, name: &str, args: Value) -> String {
+    let call = ai::ToolCall { name: name.into(), id: "tool".into(), args, invalid: false };
+    let result = tools::run_tool(&call, ctx).unwrap();
+    assert!(!result.is_error, "{name}: {}", result.content);
+    let content = result.content.clone();
+    shell.ai.event(AnswerEvent::Step { call, result });
+    content
+}
+
+#[test]
+fn mixed_and_truncated_thread_results_block_activation_for_published_phishing_mail() {
+    use tools::fake;
+    for truncate in [false, true] {
+        let mut store = fake::store();
+        for i in 0..if truncate { 8 } else { 2 } {
+            let body = format!("Thread text {i}\n{}", if truncate { "long message ".repeat(1200) } else { String::new() });
+            let mut email = fake::email(&format!("review-{i}"), "inbox", "a@example.test", "b@example.test",
+                "Review", "2026-11-25T09:05:00Z", &body, &[]);
+            email["threadId"] = json!("review-thread");
+            if i == 1 { email["keywords"] = json!({"$phishing": true}); }
+            store = store.email("a", email);
+        }
+        let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+            Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let mut shell = Shell::new(true);
+        let content = mail_review_tool(&mut shell, &ctx, "read_thread", json!({"id": fake::message("review-0")}));
+        assert!(content.contains("Thread text 0") && content.contains("Thread text 1"));
+        assert_eq!(content.contains("More messages in this thread were omitted."), truncate);
+        if truncate { assert!(!content.contains("Thread text 7")); }
+        assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+    }
+}
+
+#[test]
+fn message_listing_attachment_and_raw_mail_each_constrain_link_activation() {
+    use tools::fake;
+    let mut message = fake::email("flagged-review", "inbox", "a@example.test", "b@example.test", "Review fixture",
+        "2026-11-30T09:05:00Z", "Mail preview fixture", &[
+            json!({"partId":"3","blobId":"review-attachment","name":"review.txt","type":"text/plain","size":21}),
+        ]);
+    message["keywords"] = json!({"$phishing": true});
+    let store = fake::store().email("a", message).blob("review-attachment", "Review text from file")
+        .blob("opaque-review", "Subject: Blob review\r\n\r\nFixture body from an opaque blob.\r\n");
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    for (name, args, expected) in [
+        ("list_messages", json!({"folder":"/Inbox","limit":1}), "Review fixture"),
+        ("read_attachment", json!({"id":fake::message("flagged-review"), "name":"review.txt"}), "Review text from file"),
+        ("jmap_request", json!({"calls":[{"name":"Email/get","args":{"accountId":"a","ids":["flagged-review"],"properties":["id","preview"]}}]}), "Mail preview fixture"),
+        ("jmap_download", json!({"blobId":"opaque-review"}), "Fixture body from an opaque blob."),
+    ] {
+        let mut shell = Shell::new(true);
+        let result = mail_review_tool(&mut shell, &ctx, name, args);
+        assert!(result.contains(expected), "{name}: {result}");
+        assert_eq!(answer_link(&mut shell), LinkAct::Refuse, "{name}");
+    }
+}
+
+#[test]
+fn first_turn_refetch_blocks_activation_even_with_a_clean_reader_snapshot() {
+    use ai::context::{MessageRef, OpenMessage};
+    use tools::fake;
+    let mut message = fake::email("changed", "inbox", "a@example.test", "b@example.test", "Changed policy",
+        "2026-11-30T09:05:00Z", "Refetched mail body", &[]);
+    message["keywords"] = json!({"$phishing": true});
+    let store = fake::store().email("a", message);
+    let delta = json!({"choices":[{"index":0,"delta":{"content":format!("[Refetched]({ANSWER_URL})")},"finish_reason":"stop"}]});
+    let server = FakeServer::start(vec![Reply::stream(200, vec![format!("data: {delta}\n\ndata: [DONE]\n\n").into_bytes()])]);
+    let settings = config::Settings { openai_base_url: format!("{}/v1", server.base), openai_model: "demo".into(), ..Default::default() };
+    let provider = config::pick_provider(&settings, None).unwrap();
+    let ctx = tools::Ctx::new(&settings, Arc::new(MailReviewHost), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    let row = crate::unified::row_id(fake::LOGIN, Some("a"), "changed");
+    shell.reader.guard.begin(&row);
+    shell.rx.shown_row = Some(row);
+    shell.rx.msg = Some(Arc::new(json!({"keywords":{}})));
+    shell.ai_record_turn_source(&vec![]);
+    assert_eq!(shell.ai.log.sources.members.len(), 1);
+    assert!(!shell.ai_link_off());
+    let open = OpenMessage { message: MessageRef { login: fake::LOGIN, account: "a", id: "changed" }, subject: "Changed policy" };
+    let mut activation = None;
+    Conversation::new("Demo").send(&provider, &ctx, "What was this about?", Some(open), "", |event| {
+        let answer = matches!(event, AnswerEvent::Text(_));
+        shell.ai.event(event);
+        if answer { activation = Some(activate_answer_link(&mut shell)); }
+    }).unwrap();
+    assert_eq!(shell.ai.log.sources.members.len(), 1);
+    assert_eq!(activation, Some(LinkAct::Refuse));
+    assert!(server.requests()[0].body.contains("Refetched mail body"));
+}
 
 #[test]
 fn actual_mail_tool_results_constrain_following_answers() {
@@ -26,12 +155,10 @@ fn actual_mail_tool_results_constrain_following_answers() {
         let result = tools::run_tool(&call, &ctx).unwrap();
         assert!(!result.is_error, "{name}: {}", result.content);
         shell.ai.event(AnswerEvent::Step { call, result });
-        shell.ai.event(AnswerEvent::Text("[The message's link](https://example.test)".into()));
-        shell.ai.event(AnswerEvent::Done);
-        assert!(shell.ai_link_off(), "{name}");
+        assert_eq!(answer_link(&mut shell), LinkAct::Refuse, "{name}");
         assert_eq!(shell.ai.log.sources.members.len(), 1, "{name}");
         shell.ai.new_chat();
-        assert!(!shell.ai_link_off(), "{name}");
+        assert_eq!(answer_link(&mut shell), LinkAct::Browser(ANSWER_URL.into()), "{name}");
     }
 }
 

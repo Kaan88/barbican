@@ -579,6 +579,9 @@ fn run_child(cmd: &mut Command, prompt: String, server: Option<&Server>, cancel:
         if output_closed { std::thread::sleep(POLL); continue; }
         match rx.recv_timeout(POLL) {
             Ok(Ok(line)) => {
+                // The bridge queues the tool outcome before replying to Claude.
+                // Publish its mail policy before processing text that can depend on that reply.
+                for (call, outcome) in steps.try_iter() { sink.step(&call, &outcome); }
                 last = Instant::now();
                 parsed.line(&line, sink)?;
                 if parsed.result.is_some() && result_at.is_none() { result_at = Some(last); }

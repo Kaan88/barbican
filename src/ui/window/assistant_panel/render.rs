@@ -65,6 +65,14 @@ impl Rich {
     }
 }
 
+fn shift_range(range: &mut Range<usize>, edits: &[(Range<usize>, Range<usize>)]) -> bool {
+    if edits.iter().any(|(old, _)| old.start < range.end && range.start < old.end) { return false; }
+    let shift = |at: usize| edits.iter().rev().find(|(old, _)| old.end <= at)
+        .map_or(at, |(old, new)| new.end + (at - old.end));
+    *range = shift(range.start)..shift(range.end);
+    true
+}
+
 #[derive(Clone, Copy)]
 struct Shaping {
     scale: f32,
@@ -122,6 +130,7 @@ pub(super) struct Text {
     cache_key: transcript::LayoutKey,
     shaping: Shaping,
     runs: Vec<(Range<usize>, Style)>,
+    masks: Vec<Range<usize>>,
 }
 
 #[derive(Clone)]
@@ -131,7 +140,7 @@ pub(super) enum Shape {
     Bubble,
     Frame { radius: f32, fill: Rgb, line: Rgb },
     Control { hit: Hit, label: String, kind: button::Kind, enabled: bool },
-    Scroll { children: Vec<Item>, extent: f32, horizontal: bool, ordered_lines: bool, key: Option<u64> },
+    Scroll { children: Rc<Vec<Item>>, extent: f32, horizontal: bool, ordered_lines: bool, key: Option<u64> },
 }
 
 #[derive(Clone)]
@@ -174,8 +183,20 @@ pub(super) struct Page {
     frozen: Option<Frozen>,
     projection: Option<(Vec<Item>, f32)>,
     selection_changed: bool,
+    layouts_retained: bool,
+    semantics: std::cell::OnceCell<RowSemantics>,
     #[cfg(test)]
     parses: usize,
+    #[cfg(test)]
+    fence_line_visits: usize,
+    #[cfg(test)]
+    pub semantic_builds: Cell<usize>,
+}
+
+#[derive(Clone)]
+pub(super) struct RowSemantics {
+    pub text: String,
+    pub links: Vec<(u64, u64, String)>,
 }
 
 #[derive(Clone)]
@@ -187,15 +208,20 @@ struct Frozen {
     last: usize,
     source_end: usize,
     fence: Option<FencePreview>,
-    streaming: bool,
+    projected_fence: Option<Box<Page>>,
 }
 
 impl Page {
     pub(super) fn new() -> Self {
         Self { items: vec![], height: 0.0, prefix: Prefix::default(), answer_len: 0, fence: None,
-            source: 0, revision: None, frozen: None, projection: None, selection_changed: false,
+            source: 0, revision: None, frozen: None, projection: None, selection_changed: false, layouts_retained: true,
+            semantics: Default::default(),
             #[cfg(test)]
             parses: 0,
+            #[cfg(test)]
+            fence_line_visits: 0,
+            #[cfg(test)]
+            semantic_builds: Cell::new(0),
         }
     }
 
@@ -243,6 +269,17 @@ impl Page {
         links
     }
 
+    pub fn semantics(&self, redactor: &ai::redact::Redactor) -> &RowSemantics {
+        self.semantics.get_or_init(|| {
+            #[cfg(test)]
+            self.semantic_builds.set(self.semantic_builds.get() + 1);
+            let text = self.readable();
+            let text = if redactor.contains_key(&text) { redactor.outgoing_text(&text) } else { text };
+            let links = self.link_labels().into_iter().map(|(piece, id, label)| (piece, id, label.to_owned())).collect();
+            RowSemantics { text, links }
+        })
+    }
+
     pub fn needs_update(&self, revision: u64, streaming: bool, selected: bool) -> bool {
         self.revision != Some((revision, streaming)) || self.frozen.is_some() && (!selected || self.selection_changed)
     }
@@ -255,6 +292,8 @@ impl Page {
     pub fn has_frozen_selection(&self) -> bool { self.frozen.is_some() }
 
     pub fn keep_layouts(&mut self, cache: &std::cell::RefCell<transcript::Layouts>, keep: bool) {
+        if self.layouts_retained == keep { return; }
+        self.layouts_retained = keep;
         fn walk(items: &mut [Item], cache: &std::cell::RefCell<transcript::Layouts>, keep: bool) {
             for item in items {
                 match &mut item.shape {
@@ -262,13 +301,16 @@ impl Page {
                         text.layout = Some(cache.borrow_mut().get(text.cache_key, text.text.len(), || text.shape()));
                     }
                     Shape::Text(text) if !keep => text.layout = None,
-                    Shape::Scroll { children, .. } => walk(children, cache, keep),
+                    Shape::Scroll { children, .. } => walk(Rc::make_mut(children).as_mut_slice(), cache, keep),
                     _ => {}
                 }
             }
         }
         walk(&mut self.items, cache, keep);
-        if let Some(frozen) = &mut self.frozen { walk(&mut frozen.items, cache, keep); }
+        if let Some(frozen) = &mut self.frozen {
+            walk(&mut frozen.items, cache, keep);
+            if let Some(projected) = &mut frozen.projected_fence { projected.keep_layouts(cache, keep); }
+        }
         if let Some((items, _)) = &mut self.projection { walk(items, cache, keep); }
     }
 
@@ -329,13 +371,19 @@ impl Flow<'_, '_> {
         self.rich(page, x, y, Some(w), Rich { text: content.into(), ..Default::default() }, font, Alignment::Start, true);
     }
 
-    fn shape(&self, mut rich: Rich, font: Font, width: Option<f32>, align: Alignment, selectable: bool) -> Text {
-        if self.redactor.contains_key(&rich.text) {
+    fn shape(&self, rich: Rich, font: Font, width: Option<f32>, align: Alignment, selectable: bool) -> Text {
+        self.shape_piece(rich, font, width, align, selectable, self.key())
+    }
+
+    fn shape_piece(&self, mut rich: Rich, font: Font, width: Option<f32>, align: Alignment, selectable: bool, key: u64) -> Text {
+        let mut masks = Vec::new();
+        if let Some((safe, edits)) = self.redactor.display_edits(&rich.text) {
             // Markdown can join runs into a key that was absent from the provider bytes.
             // Offsets into the original text no longer describe styles or link targets.
-            rich.text = self.redactor.outgoing_text(&rich.text);
-            rich.spans.clear();
-            rich.links.clear();
+            rich.text = safe;
+            rich.spans.retain_mut(|(range, _)| shift_range(range, &edits));
+            rich.links.retain_mut(|(range, _)| shift_range(range, &edits));
+            masks.extend(edits.into_iter().map(|(_, shown)| shown));
             self.redacted.set(true);
         }
         rich.links.retain(|(_, href)| {
@@ -344,7 +392,6 @@ impl Flow<'_, '_> {
             false
         });
         let scale = self.p.scale;
-        let key = self.key();
         let accent = self.pal.accent;
         let mut digest = std::collections::hash_map::DefaultHasher::new();
         use std::hash::{Hash, Hasher};
@@ -355,7 +402,7 @@ impl Flow<'_, '_> {
             mdshared_ui::seltext::rich::Span::new(range.clone(), i as u64)
         }).collect();
         let mut text = Text { layout: None, text: rich.text, links: rich.links, spans, key: selectable.then_some(key),
-            cache_key, shaping: Shaping { scale, font, width, align, accent }, runs: rich.spans };
+            cache_key, shaping: Shaping { scale, font, width, align, accent }, runs: rich.spans, masks };
         text.layout = Some(self.cache.map_or_else(|| Rc::new(text.shape()), |cache| {
             cache.borrow_mut().get(cache_key, text.text.len(), || text.shape())
         }));
@@ -473,12 +520,15 @@ impl Flow<'_, '_> {
         self.next_key.set(fence.first_key + (fence.complete_items - caption) as u32);
         let item = &mut page.items[fence.scroll];
         let Shape::Scroll { children, extent, .. } = &mut item.shape else { unreachable!("fence preview is a scroller"); };
+        let children = Rc::make_mut(children);
         children.truncate(fence.complete_items);
         let w = item.rect.w;
         let mut top = fence.complete_height;
         let mut widest = fence.complete_extent;
         let mut end = None;
         loop {
+            #[cfg(test)]
+            { page.fence_line_visits += 1; }
             let raw = &source[fence.next_line..];
             let (line, advance) = next_fence_line(raw, streaming);
             if (advance.is_some() || !streaming) && fence.syntax.closes(line) {
@@ -567,7 +617,7 @@ impl Flow<'_, '_> {
     fn scroller(&self, page: &mut Page, x: f32, y: f32, w: f32, h: f32, content: Page, extent: f32, horizontal: bool, ordered_lines: bool, key: Option<u64>) {
         let r = Rect::new(x, y, w, h + if horizontal { bar_band(w, extent) } else { 0.0 });
         page.push(r, Shape::Frame { radius: 5.0, fill: self.pal.field, line: self.pal.line });
-        page.push(r, Shape::Scroll { children: content.items, extent, horizontal, ordered_lines, key });
+        page.push(r, Shape::Scroll { children: Rc::new(content.items), extent, horizontal, ordered_lines, key });
     }
 
     fn draft(&mut self, page: &mut Page, x: f32, y: f32, w: f32, text: &str) {
@@ -916,6 +966,7 @@ pub(super) fn measure(p: &mut Painter, pal: Palette, index: usize, entry: &mut l
         return (page.shown_height(), false);
     }
     let mut page = entry.page.take().unwrap_or_else(Page::new);
+    page.semantics.take();
     let old_scale = old_style.map_or(p.scale, |(_, _, scale, _, _)| scale);
     let mut snapshot = selected.then(|| selection_snapshot(view, &page, old_scale)).flatten();
     let mut frozen = page.frozen.take().filter(|old| {
@@ -925,16 +976,28 @@ pub(super) fn measure(p: &mut Painter, pal: Palette, index: usize, entry: &mut l
     page.selection_changed = false;
     if old_style != Some(style) { page = Page::new(); }
     let mut redacted = false;
-    if let Row::Answer { text, reply } = &entry.row {
+    if let Row::Answer { text, .. } = &entry.row {
         if page.revision != Some((entry.revision, streaming)) {
             redacted = update(p, pal, index, entry.id, Some(cache), redactor, &mut page, &entry.row, width, size, hc, streaming, failure);
         }
         if redacted {
-            view.clear_selection();
             view.cancel();
             cache.borrow_mut().forget(entry.id);
-            frozen = None;
-            snapshot = None;
+            let canonical = transcript::RowFlow::new(&page.items, 0.0, 0.0);
+            if snapshot.as_ref().is_some_and(|(before, scopes)| {
+                canonical.texts.iter().any(|(piece, _)| !piece.masks.is_empty()
+                    && scopes.iter().any(|(key, _)| Some(*key) == piece.key))
+                    && view.selected_text(&canonical.flow(p.scale)) != before.value
+            }) {
+                view.clear_selection();
+                frozen = None;
+                snapshot = None;
+            } else {
+                for keep in frozen.iter_mut().chain(snapshot.iter_mut().map(|(keep, _)| keep)) {
+                    replace_masked_pieces(&mut keep.items, &canonical);
+                    keep.projected_fence = None;
+                }
+            }
         }
         if frozen.is_none() {
             if let Some((before, scopes)) = snapshot {
@@ -949,23 +1012,22 @@ pub(super) fn measure(p: &mut Painter, pal: Palette, index: usize, entry: &mut l
         }
         if let Some(keep) = &mut frozen {
             if old_style != Some(style) {
-                let incomplete = Row::Answer { text: text[..keep.source_end].into(), reply: reply.clone() };
-                let mut at_width = Page::new();
-                update(p, pal, index, entry.id, Some(cache), redactor, &mut at_width, &incomplete, width, size, hc,
-                    keep.streaming, failure);
-                let pieces = transcript::RowFlow::new(&keep.items, 0.0, 0.0).pieces.iter().map(|piece| piece.key()).collect();
-                keep.items = selected_items(&at_width.items, keep.first, keep.last, &pieces);
+                let prior = old_style.map_or(width, |(prior, ..)| prior);
+                reflow_saved(p, pal, index, entry.id, cache, redactor, &mut keep.items, width - prior, size, hc);
+                keep.projected_fence = None;
             }
             let (items, height, projection_redacted) =
                 project_frozen(p, pal, index, entry.id, cache, redactor, &page.items, keep, text, width, size, hc, streaming);
             if projection_redacted {
-                view.clear_selection();
                 view.cancel();
-                frozen = None;
                 redacted = true;
-            } else {
-                page.projection = Some((items, height));
+                let shown = transcript::RowFlow::new(&items, 0.0, 0.0);
+                if view.selected_text(&shown.flow(p.scale)) != keep.value {
+                    view.clear_selection();
+                    frozen = None;
+                }
             }
+            if frozen.is_some() { page.projection = Some((items, height)); }
         }
     } else {
         page = make_row(p, pal, index, entry.id, Some(cache), redactor, &entry.row, width, size, hc, failure);
@@ -1000,8 +1062,7 @@ fn selection_snapshot(view: &mdshared_ui::seltext::rich::RichView, page: &Page, 
     let items = selected_items(page.shown(), first, last, &pieces);
     let fence = page.fence.as_ref().or_else(|| page.frozen.as_ref()?.fence.as_ref())
         .filter(|fence| fence.source == last).cloned();
-    let frozen = Frozen { items, range, value: view.selected_text(&flow), first, last, source_end, fence,
-        streaming: page.revision.is_some_and(|(_, streaming)| streaming) };
+    let frozen = Frozen { items, range, value: view.selected_text(&flow), first, last, source_end, fence, projected_fence: None };
     Some((frozen, scopes))
 }
 
@@ -1016,13 +1077,75 @@ fn selected_items(items: &[Item], first: usize, last: usize, pieces: &HashSet<u6
             _ => false,
         }).cloned().collect();
         Item { rect: item.rect, source: item.source,
-            shape: Shape::Scroll { children, extent: *extent, horizontal: *horizontal, ordered_lines: *ordered_lines, key: *key } }
+            shape: Shape::Scroll { children: Rc::new(children), extent: *extent, horizontal: *horizontal, ordered_lines: *ordered_lines, key: *key } }
     }).collect()
+}
+
+fn replace_masked_pieces(items: &mut [Item], canonical: &transcript::RowFlow<'_>) {
+    for item in items {
+        match &mut item.shape {
+            Shape::Text(text) if text.key.is_some() => {
+                if let Some((masked, _)) = canonical.texts.iter().find(|(candidate, _)| {
+                    candidate.key == text.key && !candidate.masks.is_empty()
+                }) {
+                    *text = (*masked).clone();
+                }
+            }
+            Shape::Scroll { children, .. } => replace_masked_pieces(Rc::make_mut(children).as_mut_slice(), canonical),
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reflow_saved(p: &mut Painter, pal: Palette, row: usize, row_id: u64, cache: &std::cell::RefCell<transcript::Layouts>,
+    redactor: &ai::redact::Redactor, items: &mut [Item], width_delta: f32, size: f32, hc: bool) {
+    fn reflow(flow: &Flow<'_, '_>, items: &mut [Item], width_delta: f32) {
+        // Align items that shared a baseline before moving the subsequent lines.
+        let mut shifts = std::collections::BTreeMap::new();
+        for item in items.iter_mut() {
+            match &mut item.shape {
+                Shape::Text(text) => {
+                    let width = text.shaping.width.map(|w| (w + width_delta).max(1.0));
+                    let rich = Rich { text: text.text.clone(), links: text.links.clone(), spans: text.runs.clone() };
+                    let mut shaped = flow.shape_piece(rich, text.shaping.font, width, text.shaping.align,
+                        text.key.is_some(), text.key.unwrap_or_else(|| flow.key()));
+                    shaped.masks.clone_from(&text.masks);
+                    let layout = shaped.layout.as_deref().unwrap();
+                    let h = (layout.height() / flow.p.scale).ceil().max(if width.is_none() { item.rect.h } else { 0.0 });
+                    let delta = h - item.rect.h;
+                    let change = shifts.entry(item.rect.y.to_bits()).or_insert(delta);
+                    *change = change.max(delta);
+                    item.rect.h = h;
+                    item.rect.w = width.unwrap_or_else(|| (layout.full_width() / flow.p.scale).ceil().max(1.0));
+                    *text = shaped;
+                }
+                Shape::Scroll { children, .. } => {
+                    item.rect.w = (item.rect.w + width_delta).max(1.0);
+                    reflow(flow, Rc::make_mut(children).as_mut_slice(), 0.0);
+                }
+                Shape::Frame { .. } | Shape::Fill(_) => item.rect.w = (item.rect.w + width_delta).max(1.0),
+                _ => {}
+            }
+        }
+        let mut shifts: Vec<_> = shifts.into_iter().map(|(y, delta)| (f32::from_bits(y), delta)).collect();
+        shifts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut sum = 0.0;
+        for (_, delta) in &mut shifts { sum += *delta; *delta = sum; }
+        for item in items {
+            let before = shifts.partition_point(|(y, _)| *y < item.rect.y);
+            if before > 0 { item.rect.y += shifts[before - 1].1; }
+        }
+    }
+    let redacted = Cell::new(false);
+    let flow = Flow { p, pal, size, row, high_contrast: hc, draft_count: 0, reply: None, draft_failure: None,
+        row_id, cache: Some(cache), redactor, redacted: &redacted, source: 0, next_key: Cell::new(0xc000_0000) };
+    reflow(&flow, items, width_delta);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn project_frozen(p: &mut Painter, pal: Palette, row: usize, row_id: u64, cache: &std::cell::RefCell<transcript::Layouts>,
-    redactor: &ai::redact::Redactor, canonical: &[Item], frozen: &Frozen, source: &str, width: f32, size: f32, hc: bool, streaming: bool) -> (Vec<Item>, f32, bool) {
+    redactor: &ai::redact::Redactor, canonical: &[Item], frozen: &mut Frozen, source: &str, width: f32, size: f32, hc: bool, streaming: bool) -> (Vec<Item>, f32, bool) {
     fn add_group(page: &mut Page, source: &[Item]) {
         let Some(top) = source.iter().map(|item| item.rect.y).min_by(f32::total_cmp) else { return; };
         let delta = if page.items.is_empty() { 0.0 } else { page.height + 8.0 } - top;
@@ -1048,20 +1171,29 @@ fn project_frozen(p: &mut Painter, pal: Palette, row: usize, row_id: u64, cache:
         });
         let before = frozen.items.partition_point(|item| item.source < frozen.last);
         add_group(&mut result, &frozen.items[..before]);
-        flow.block(&mut result, frozen.last);
-        flow.begin_fence(&mut result, fence.syntax.clone(), fence.body_start, width);
-        flow.append_fence(&mut result, &source[..new_boundary], streaming, false);
-        let n = result.items.len();
-        let item = &mut result.items[n - 1];
-        if let (Some(old_block), Shape::Scroll { children, extent, .. }) = (old_block, &mut item.shape) {
-            let top = item.rect.y;
-            restore_selected_children(children, old_block, extent);
-            if let Some(last) = children.last() {
-                item.rect.h = last.rect.bottom() + 6.0 + bar_band(width, *extent);
-                result.height = top + item.rect.h;
-                result.items[n - 2].rect.h = result.items[n - 1].rect.h;
+        let preview = frozen.projected_fence.get_or_insert_with(|| {
+            let mut preview = Box::new(Page::new());
+            flow.block(&mut preview, frozen.last);
+            flow.begin_fence(&mut preview, fence.syntax.clone(), fence.body_start, width);
+            preview
+        });
+        if preview.fence.is_some() && (preview.answer_len != new_boundary || preview.revision.is_none_or(|(_, live)| live != streaming)) {
+            flow.append_fence(preview, &source[..new_boundary], streaming, false);
+            preview.answer_len = new_boundary;
+            preview.revision = Some((0, streaming));
+            let n = preview.items.len();
+            let item = &mut preview.items[n - 1];
+            if let (Some(old_block), Shape::Scroll { children, extent, .. }) = (old_block, &mut item.shape) {
+                let top = item.rect.y;
+                restore_selected_children(Rc::make_mut(children), old_block, extent);
+                if let Some(last) = children.last() {
+                    item.rect.h = last.rect.bottom() + 6.0 + bar_band(width, *extent);
+                    preview.height = top + item.rect.h;
+                    preview.items[n - 2].rect.h = preview.items[n - 1].rect.h;
+                }
             }
         }
+        add_group(&mut result, &preview.items);
     } else {
         let mut group = frozen.items.clone();
         for item in &mut group {
@@ -1072,7 +1204,7 @@ fn project_frozen(p: &mut Painter, pal: Palette, row: usize, row_id: u64, cache:
             }) {
                 let affected = std::mem::replace(children, current.clone());
                 *extent = extent.max(*width);
-                restore_selected_children(children, &affected, extent);
+                restore_selected_children(Rc::make_mut(children), &affected, extent);
             }
         }
         add_group(&mut result, &group);
@@ -1150,7 +1282,7 @@ fn long_open_code_and_email_fences_retain_shaped_lines_across_chunks() {
         assert_eq!(preview.complete_items, 101);
         let offset = preview.next_line;
         let Shape::Scroll { children, .. } = &mut page.items[preview.scroll].shape else { panic!("preview"); };
-        let Shape::Text(first_line) = &mut children[1].shape else { panic!("first line"); };
+        let Shape::Text(first_line) = &mut Rc::make_mut(children)[1].shape else { panic!("first line"); };
         first_line.text = "retained layout".into();
 
         append(&mut row, "ial\r");
@@ -1202,7 +1334,7 @@ fn streamed_code_restores_an_escaped_tag_across_lines_and_chunks() {
 #[cfg(test)]
 mod rich_tests {
     use super::*;
-    use mdshared_ui::seltext::rich::{RichView, Target};
+    use mdshared_ui::{keys::KeyName, seltext::rich::{Outcome, RichView, Target}};
 
     fn select_word(log: &mut Log, word: &str, scale: f32) {
         let entry = &mut log.rows[0];
@@ -1248,7 +1380,26 @@ mod rich_tests {
     }
 
     #[test]
-    fn newly_assembled_key_invalidates_a_frozen_projection_before_selection_or_link_layout() {
+    fn second_selection_in_the_same_streaming_paragraph_survives_resize() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.event(AnswerEvent::Text("**Thursday".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            select_word(&mut log, "Thursday", p.scale);
+            log.event(AnswerEvent::Text("** Friday".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            select_word(&mut log, "Friday", p.scale);
+            measure_answer(p, &mut log, 195.0);
+            let entry = &mut log.rows[0];
+            let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), 0.0, 0.0);
+            let view = entry.rich.as_mut().unwrap();
+            let copy = view.key(&geometry.flow(p.scale), &KeyName::Char('c'), Mods { ctrl: true, ..Default::default() });
+            assert!(matches!(copy, Outcome::Copy(ref text) if text == "Friday"), "{copy:?}");
+        }, 1.0);
+    }
+
+    #[test]
+    fn newly_assembled_key_masks_only_its_text_without_removing_a_disjoint_selection_or_link() {
         painter_test(|p| {
             let mut log = Log::default();
             log.set_redactor(ai::redact::Redactor::new(["preview-key-alpha-2026"]));
@@ -1258,16 +1409,24 @@ mod rich_tests {
             log.event(AnswerEvent::Text("**\n\n[**preview-key**-alpha".into()), None);
             measure_answer(p, &mut log, 270.0);
             assert!(log.rows[0].page.as_ref().unwrap().has_frozen_selection());
-            log.event(AnswerEvent::Text("-2026](https://example.test/hidden)".into()), None);
+            log.event(AnswerEvent::Text("-2026](https://example.test/hidden) [Other link](https://example.test/safe)".into()), None);
             measure_answer(p, &mut log, 270.0);
-            let entry = &log.rows[0];
+            let entry = &mut log.rows[0];
             let page = entry.page.as_ref().unwrap();
             let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
-            let view = entry.rich.as_ref().unwrap();
-            assert!(!page.has_frozen_selection());
-            assert_eq!(view.selected_text(&geometry.flow(p.scale)), "");
-            assert!(view.targets(&geometry.flow(p.scale)).is_empty());
-            assert_eq!(page.readable(), "Thursday\n[redacted key]");
+            let view = entry.rich.as_mut().unwrap();
+            let flow = geometry.flow(p.scale);
+            let copy = view.key(&flow, &KeyName::Char('c'), Mods { ctrl: true, ..Default::default() });
+            assert!(matches!(copy, Outcome::Copy(text) if text == "Thursday"));
+            assert!(!page.readable().contains("preview-key"));
+            assert!(page.readable().contains("[redacted key] Other link"));
+            let links = view.targets(&flow);
+            assert_eq!(links.len(), 1);
+            let safe = &links[0];
+            let rect = safe.rects[0];
+            view.press(&flow, rect.cx(), rect.cy(), Mods::default(), 1, std::time::Instant::now());
+            let Outcome::Activated(target) = view.release(&flow, rect.cx(), rect.cy()) else { panic!("ordinary link"); };
+            assert_eq!(geometry.presented_href(target, "https://example.test/safe"), Some("https://example.test/safe"));
         }, 1.0);
     }
 
@@ -1297,7 +1456,19 @@ mod rich_tests {
                 _ => 0,
             }).sum();
             assert_eq!(saved, 1);
-            log.event(AnswerEvent::Text("\n~~~".into()), None);
+            log.event(AnswerEvent::Text("\n~~~\n\nAn update".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            let projected_visits = |log: &Log| log.rows[0].page.as_ref().unwrap().frozen.as_ref().unwrap()
+                .projected_fence.as_ref().unwrap().fence_line_visits;
+            let visits = projected_visits(&log);
+            assert!(visits >= 500);
+            for suffix in [" continues.", "\n\nLater streamed paragraph.", "\n\nAnother paragraph."] {
+                let shapes = log.layouts.borrow().shapes();
+                log.event(AnswerEvent::Text(suffix.into()), None);
+                measure_answer(p, &mut log, 270.0);
+                assert_eq!(projected_visits(&log), visits);
+                assert!(log.layouts.borrow().shapes() - shapes <= 4);
+            }
             log.event(AnswerEvent::Done, None);
             measure_answer(p, &mut log, 270.0);
             let page = log.rows[0].page.as_ref().unwrap();
