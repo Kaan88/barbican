@@ -1426,7 +1426,8 @@ impl Page {
         let h = if self.hc { anim.forget(("settings-nav-hover", i)); if want { 1.0 } else { 0.0 } } else { anim.toggle(("settings-nav-hover", i), want, document::HOVER) };
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
-        super::fx::fade_fill(p, r, radius, pal.hover, h, |p| {
+        p.fill_a_over_chrome(r, pal.hover, h);
+        p.over_chrome_ink(|p| {
             p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
             p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
         });
@@ -1606,7 +1607,7 @@ mod tests {
     /// drawn by the toolkit's painter on chrome marked for the backdrop (`frost::mark`), taken off
     /// the key as the host's present does (`frost::key_out`) and laid over a Mica colour `mica`
     /// as the compositor does (premultiplied over). Answers the shade at the row's right end for
-    /// each `h` (`fx::fade_fill`, or the old single blended fill), and the frames as BGRA rows.
+    /// each `h` (the chrome-aware hover or the old ordinary alpha fill), and the frames as BGRA rows.
     fn frosted_hover(dark: bool, mica: [u8; 3], old: bool, hs: &[f32]) -> (Vec<[u8; 3]>, Vec<Vec<u8>>) {
         use mdshared_ui::frost::{self, Key};
         let pal = crate::ui::metrics::Colours::resolve(if dark { "dark" } else { "light" }, None, "theme", "").pal;
@@ -1631,7 +1632,8 @@ mod tests {
                     if t > 0.0 { p.rbox_a(row, 6.0, pal.hover, t); }
                     label(&mut p);
                 } else {
-                    super::super::fx::fade_fill(&mut p, row, 6.0, pal.hover, t, label);
+                    p.fill_a_over_chrome(row, pal.hover, t);
+                    p.over_chrome_ink(label);
                 }
             }
             // the present: marked pixels off the key; then the compositor: premultiplied over Mica

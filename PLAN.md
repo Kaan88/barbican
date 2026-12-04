@@ -3017,3 +3017,37 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Adopt the recovery draft or retire its unchanged version when another copy is known to exist. If delivery raced removal of the send copy, warn that there may be no copy in Sent.
 - Fetched main at `ba68d78f`, already included in the branch. The full suite passed 2,348 tests. Six live Stalwart tests restored Alice and Bob, including parking and reopening after an unconfirmed submission. Stalwart rejected the late original create with `stateMismatch` after the replay committed. The live case covers a request arriving with stale state, while concurrently admitted requests still depend on the server's write isolation.
 - The release built with zero warnings. All eight light and dark probes passed on private desktops with no focus change. The resend probes checked that Enter cancels and the explicit action sends one copy. See `../review/img/v35-mailfix/fable3/`.
+
+## v35-pin7 — toolkit 732ec70
+
+- Built from main 4ee30a7. The three Cargo packages share toolkit revision
+  732ec70cbe89907558abc9752dc369370b9f55d9 so the host, painter and text types come from the
+  same checkout.
+- #261 makes rich carets and movement results extensible. The composer already accepts unknown
+  movement results and reads the affinity without an exhaustive match. It uses logical Home and
+  End within a visual line, with visual Left and Right. The RTL test and both desktop probes
+  exercise these actions. Bidi seams and inline box direction also improve in shared layout,
+  including ordinary single-line fields. The rich cache now evicts superseded block revisions.
+- #266 keeps plain Reveal for the reader and conversation cards, with the existing single-reader
+  frame opt-out during Assistant splitter drags. Exposed strips and SWP_NOCOPYBITS belong to
+  RevealWithStrips, which mdmail does not request. Map or clip failures report reveal_ok=false,
+  and a no-damage expose repeats the last frame number. The code confirmation already ignores
+  repeated frames, and the Assistant keeps visible repeats out of its timing decisions.
+- #253 uses the host's per-frame frost key, fill_a_over_chrome and over_chrome_ink for Settings
+  category hover. Stacked fills now composite alpha too. Plain icons and text retain ClearType on
+  opaque and keyed pixels and use grey edges over partly transparent pixels. The offline frost
+  probe composites light and dark Mica samples without requiring native focus.
+- Other changes since 3166581. BarPointer consumes the release of a thumb that vanished during
+  the drag. Calendar import already forwards release and capture loss, and both large import
+  probes exercise the bar. Sheet hit testing follows a held card press past its edge, hatch
+  bounds use wider arithmetic, and rail outcomes are extensible. mdmail has no direct calls to
+  these changed paths. Search styling, form Show/Hide and trailing buttons, thin progress
+  outlines, the timeline and #255 RichView are opt-in. Existing form fields keep their current
+  keyboard and masking defaults. mdmail still calls draw_progress, whose defaults are unchanged.
+  The range has no changes to toolkit Focus, Sections or mdshared-app runtime code.
+- Foreground timing remains pending owner approval. tools/flicker/pin7_compare.py drives the two
+  release executables via the demo port and reuses v35-webflash a1f81418 toggle scoring and the
+  flash-254 exposed-strip scorer. It queries native child rectangles for the two releases,
+  which do not include the experiment's automation command. The run uses 22 trials per palette
+  per gesture and per build (44 each for open, close and resize), 1280 × 800 at 96 DPI. Budget
+  about 4–6 minutes including scoring and allow several GB for the raw PNGs.

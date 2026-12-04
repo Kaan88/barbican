@@ -1117,6 +1117,28 @@ mod tests {
     }
 
     #[test]
+    fn rtl_arrows_are_visual_and_home_end_are_logical() {
+        let text = "אבג";
+        let mut body = RichBody::new(Doc::from_text(text));
+        let mut gfx = Gfx::new();
+        let style = style();
+        body.select(2..2);
+
+        for (key, offset) in [
+            (KeyName::Home, 0),
+            (KeyName::Left, 2),
+            (KeyName::Left, 4),
+            (KeyName::Right, 2),
+            (KeyName::End, text.len()),
+            (KeyName::Right, 4),
+            (KeyName::Home, 0),
+        ] {
+            body.navigate(&mut gfx, style, &key, false, false);
+            assert_eq!(body.selection(), offset..offset, "{key:?}");
+        }
+    }
+
+    #[test]
     fn undo_groups_typing_and_retains_only_the_configured_history() {
         let mut body = RichBody::new(Doc::from_text(""));
         for c in ["a", "b"] {
