@@ -177,19 +177,6 @@ pub fn group_actions(groups: Vec<(String, Vec<String>)>, action: &str) -> Vec<(S
     }).collect()
 }
 
-/// The list's side of a phishing report that went through (the server marked the message and
-/// moved it to Junk): the folder counts follow, and the row leaves the list, unless the folder
-/// shown is Junk, where it stays, marked as reported. True when the row left.
-pub fn phishing_local(id: &str, folder: &str) -> bool {
-    let msgs: Vec<Value> = mail::email(id).into_iter().collect();
-    let deltas = mail::count_deltas(&msgs, "spam", mail::action_target("spam").as_deref(), false, false);
-    mail::adjust_counts(&deltas);
-    mail::mark_phishing_local(id);
-    if mail::mailbox_role(folder) == "junk" { return false; }
-    mail::remove_local(&[id.to_string()]);
-    true
-}
-
 /// A risky attachment may be opened this long after it was asked about at the earliest ...
 pub const RISKY_GAP: Duration = Duration::from_millis(600);
 /// ... and the question goes away after this long.
@@ -381,6 +368,11 @@ impl ThumbGuard {
 }
 
 /// A banner's tone as the bar's severity (rose an error, amber a warning, mint done, the rest news).
+/// Preserve link blocking for messages already marked as phishing.
+pub fn links_off_at_open(message: &Value, carried: bool) -> bool {
+    carried || message["keywords"]["$phishing"] == true
+}
+
 pub fn severity_of(tone: &str) -> Severity {
     match tone { "rose" => Severity::Error, "amber" => Severity::Warning, "mint" => Severity::Success, _ => Severity::Info }
 }
@@ -393,11 +385,6 @@ pub fn bar_of(b: &crate::reader::RxBannerData) -> (Severity, String, String, Vec
     let msg = [b.detail.as_str(), b.extra.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n");
     (severity_of(&b.tone), title, msg, b.actions.iter().map(|a| (a.id.clone(), a.label.clone(), a.enabled)).collect())
 }
-
-/// Whether a message opens with its links off: it is reported as phishing (`$phishing` in its
-/// keywords, from the list or the fetched copy), or the view it comes from had them off (a body
-/// reload, an attached .eml or the source view of a message that had them off).
-pub fn links_off_at_open(m: &Value, carried: bool) -> bool { carried || crate::phish::marked(m) }
 
 #[cfg(test)]
 mod tests {
@@ -601,30 +588,6 @@ mod tests {
     }
 
     #[test]
-    fn a_report_moves_the_row_out_except_from_junk() {
-        let _s = crate::settings::CacheScope::new();
-        mail::install_mailboxes("acc", "scope", vec![
-            json!({"id": "inbox", "name": "Inbox", "role": "inbox", "totalEmails": 1, "unreadEmails": 1}),
-            json!({"id": "junk", "name": "Junk", "role": "junk", "totalEmails": 1, "unreadEmails": 1}),
-        ]);
-        let land = |folder: &str| {
-            let load = mail::start_list(json!({"inMailbox": folder}));
-            let page = crate::jmap::ListPage { emails: vec![msg(folder, &[folder], false)], total: 1,
-                threads: Default::default(), query_state: None, email_state: None, thread_state: None, can_calculate_changes: false };
-            mail::list_landed_local(load.generation, page);
-        };
-        let count = |id: &str| mail::folder_rows().into_iter().find(|f| f.id == id).map(|f| (f.total, f.unread));
-        land("junk");
-        assert!(!phishing_local("junk", "junk"), "reported from Junk: the row stays");
-        assert!(mail::email("junk").is_some_and(|m| crate::phish::marked(&m)));
-        assert_eq!(count("junk"), Some((1, 1)));
-        land("inbox");
-        assert!(phishing_local("inbox", "inbox"));
-        assert!(mail::email("inbox").is_none());
-        assert_eq!((count("inbox"), count("junk")), (Some((0, 0)), Some((2, 2))));
-    }
-
-    #[test]
     fn a_risky_open_needs_a_second_deliberate_press() {
         let t0 = Instant::now();
         let q = RiskyAsk { msg: "m".into(), index: 0, name: "invoice.pdf.hta".into(), at: t0, on_open: false };
@@ -729,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn banners_map_to_bars_and_links_off_carries_over() {
+    fn banners_map_to_bars() {
         let b = crate::reader::RxBannerData { id: "unsub".into(), tone: "amber".into(), kicker: "Newsletter".into(), title: "Unsubscribe?".into(), detail: "To: x".into(),
             actions: vec![crate::reader::RxAction { id: "confirm".into(), label: "Confirm".into(), style: 1, enabled: true }], ..Default::default() };
         let (sev, title, msg, acts) = bar_of(&b);
@@ -739,10 +702,8 @@ mod tests {
         assert_eq!(acts, vec![("confirm".into(), "Confirm".into(), true)]);
         assert_eq!(severity_of("rose"), Severity::Error);
         assert_eq!(severity_of("sky"), Severity::Info);
-        let phish = json!({"keywords": {"$phishing": true}});
-        let plain = json!({"keywords": {}});
-        assert!(links_off_at_open(&phish, false));
-        assert!(!links_off_at_open(&plain, false));
-        assert!(links_off_at_open(&plain, true), "a reload, an attached .eml or the source view keeps them off");
+        assert!(links_off_at_open(&json!({"keywords":{"$phishing":true}}), false));
+        assert!(links_off_at_open(&json!({}), true));
+        assert!(!links_off_at_open(&json!({}), false));
     }
 }

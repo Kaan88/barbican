@@ -69,7 +69,6 @@ pub enum Ask {
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
     Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>, conversations: Option<usize> },
-    Phish { ids: Vec<String>, address: String, omitted: String, conversations: Option<usize> },
     CopyConversation { ids: Vec<String>, dest: crate::copymsg::Dest, generation: u64, conversations: usize },
     BlockSender { id: String, sender: String, rule: Value },
     ReplaceContact { name: String, address: String },
@@ -661,10 +660,6 @@ impl Shell {
                     (format!("Move {what} to Trash?"), "You can restore messages from Trash.".into(), "Delete")
                 }
             }
-            Ask::Phish { ids, address, omitted, conversations } => (
-                conversations.map_or_else(|| "Report phishing?".into(), |n| format!("Report phishing in {}?", conversation_count(n))),
-                format!("{}\nUndo cannot recall reports already sent. {omitted}",
-                    crate::phishflow::confirm_text(address, ids.len())), "Report phishing"),
             Ask::CopyConversation { ids, conversations, .. } => (
                 format!("Copy {}?", conversation_count(*conversations)),
                 format!("{} messages will be copied to the selected folder.", ids.len()), "Copy"),
@@ -750,7 +745,6 @@ impl Shell {
             Ask::OpenLink(url) => self.open_protocol(cx, &url),
             Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
             Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),
-            Ask::Phish { ids, address, .. } => self.report_phishing(cx, ids, &address),
             Ask::CopyConversation { ids, dest, generation, .. } => {
                 if generation == mail::list_generation() { self.copy_messages(cx, ids, dest); }
                 else { self.status = "The list changed. Check the selection and try again.".into(); }

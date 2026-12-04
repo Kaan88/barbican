@@ -2172,13 +2172,6 @@ pub fn remove_local(ids: &[String]) {
     });
 }
 
-/// A message reported as phishing was filed in Junk by the server (phish::report): the list drops
-/// it, the folder counts follow, and the reader goes back to the list, as "Report spam" does.
-/// The reported message is marked `$phishing` in the list copy (it stays where it is).
-pub fn mark_phishing_local(id: &str) {
-    patch_local(&[id.to_string()], |m| m["keywords"][crate::phish::KEYWORD] = json!(true));
-}
-
 pub fn sort_demo_pins() {
     LIST.with(|l| {
         let mut l = l.borrow_mut();

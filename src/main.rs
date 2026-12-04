@@ -15,8 +15,6 @@ mod auth;
 mod attachments;
 mod avatars;
 mod bimi;
-mod phish;
-mod phishflow;
 mod quota;
 mod crashguard;
 mod tags;
@@ -353,7 +351,7 @@ struct Current {
     text: String,
     remote: bool,
     allow: bool,
-    /// Reported as phishing (`$phishing`): its links are turned off (phish.rs).
+    /// Reported as phishing (`$phishing`): its links are turned off.
     links_off: bool,
     /// `html` sanitised (links on), built on the fetch thread; `None` when it must be sanitised
     /// again now (the message is reported as phishing).
@@ -485,13 +483,6 @@ pub(crate) fn redecide_remote(auto_images: bool) -> bool {
     // under Ask a one-off "Load images" grant for this message stays
     let ask = trust::policy(&settings::snapshot(), auto_images) == trust::ContentPolicy::Ask;
     CUR.with(|c| c.borrow_mut().as_mut().is_some_and(|c| { let was = c.allow; c.allow = decided || (ask && was); c.remote && was != c.allow }))
-}
-
-/// The open message was just reported as phishing: its links go off (draw it again).
-pub(crate) fn links_off_now() {
-    // the click-time switch too: a message with no HTML page has no body state to carry it
-    mailview::set_links_off(true);
-    CUR.with(|c| if let Some(c) = c.borrow_mut().as_mut() { drop_links(c); });
 }
 
 /// The reader (U5, src/ui/window/reading.rs) shows message `m`: its body state (None: nothing

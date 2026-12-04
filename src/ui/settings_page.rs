@@ -1650,9 +1650,10 @@ mod tests {
         let ctrl = Mods { ctrl: true, ..Mods::default() };
         // the first row is a choice: Ctrl+Z is the window's
         assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Unused);
-        let id = p.rows.iter().position(|r| r.key == "phishingReportAddress").expect("the text row") as u32;
+        p.set_form_rows(vec![SettingRow { kind: "text".into(), key: "senderExample".into(), label: "Sender example".into(), ..Default::default() }]);
+        let id = p.rows.iter().position(|r| r.key == "senderExample").expect("the text row") as u32;
         assert!(p.form.focus_row(id));
-        p.pending = Some(Typed { id, key: "phishingReportAddress".into(), tab: "privacy".into(), text: "typed".into() });
+        p.pending = Some(Typed { id, key: "senderExample".into(), tab: "privacy".into(), text: "typed".into() });
         assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(p.pending.is_none());
         assert_eq!(p.rows[id as usize].text, "");
@@ -1664,7 +1665,8 @@ mod tests {
         let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
         assert!(p.open_id("privacy"));
-        let id = p.rows.iter().position(|r| r.key == "phishingReportAddress").expect("the text row");
+        p.set_form_rows(vec![SettingRow { kind: "text".into(), key: "senderExample".into(), label: "Sender example".into(), ..Default::default() }]);
+        let id = p.rows.iter().position(|r| r.key == "senderExample").expect("the text row");
         let fi = p.form_index(id).unwrap() as u32;
         // what typing would leave in the row
         assert!(p.form.focus_row(fi));
@@ -1732,13 +1734,14 @@ mod tests {
         // the page was rebuilt and the typed row is gone: nothing is applied anywhere
         p.pending = Some(Typed { id: 1, key: "server.gone".into(), tab: "privacy".into(), text: "x".into() });
         assert_eq!(p.flush(), Act::None);
+        p.rows.push(SettingRow { kind: "textarea".into(), key: "exampleTextarea".into(), label: "Test field".into(), ..Default::default() });
         // text typed on another page is never applied to this one
-        p.pending = Some(Typed { id: 1, key: "phishingReportAddress".into(), tab: "general".into(), text: "x".into() });
+        p.pending = Some(Typed { id: 1, key: "exampleTextarea".into(), tab: "general".into(), text: "x".into() });
         assert_eq!(p.flush(), Act::None);
         // the row moved: it is found by its key
-        let at = p.rows.iter().position(|r| r.key == "phishingReportAddress").unwrap();
+        let at = p.rows.iter().position(|r| r.key == "exampleTextarea").unwrap();
         p.rows.insert(0, SettingRow { kind: "section".into(), label: "New".into(), ..Default::default() });
-        assert_eq!(p.row_by_key("privacy", "phishingReportAddress"), Some(at + 1));
+        assert_eq!(p.row_by_key("privacy", "exampleTextarea"), Some(at + 1));
         // the editor of a row that left the page saves nothing, and a search closes it
         let i = p.rows.iter().position(|r| r.kind == "textarea").unwrap();
         assert_eq!(p.open_lines(i), Act::Redraw);

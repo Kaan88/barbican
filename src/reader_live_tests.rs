@@ -1,6 +1,6 @@
 //! Explicitly run against the loopback Stalwart test server. No application profile or vault.
 use super::*;
-use crate::{gsearch, jmap, phish, quick_rules};
+use crate::{gsearch, jmap, quick_rules};
 use base64::Engine;
 use std::collections::BTreeSet;
 
@@ -2059,23 +2059,6 @@ fn live_reader_parity() {
         assert!(gsearch::filter_files(&gsearch::file_nodes(&alice).unwrap(), &gsearch::parse(&tag)).iter().any(|f| f.title == named));
         eprintln!("PASS Save to Files and Files search");
     } else { eprintln!("SKIP Files: capability absent"); }
-
-    let setup = phish::setup("bob@barbican.test", "forward").unwrap();
-    phish::report(&alice, &body, &setup).expect("send report only to Bob and file in Junk");
-    let moved = matching(&alice, &tag).into_iter().find(|m| m["id"] == id).unwrap();
-    assert!(phish::marked(&moved));
-    assert_eq!(moved["mailboxIds"][roles["junk"].as_str()], true);
-    let patch = crate::undo::restore_patch(&body, "phish", false);
-    assert_eq!(alice.update("Email/set", &alice.account, vec![(id.clone(), patch)]).unwrap().0, 1);
-    let restored = matching(&alice, &tag).into_iter().find(|m| m["id"] == id).unwrap();
-    assert_eq!(restored["mailboxIds"][inbox], true);
-    assert!(!phish::marked(&restored));
-    assert!((0..25).any(|_| {
-        if matching(&bob, &tag).iter().any(|m| m["subject"].as_str().is_some_and(|s| s.starts_with("Phishing:"))) { return true; }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        false
-    }), "Bob received the report");
-    eprintln!("PASS phishing report delivered to Bob, moved to Junk and restored with Undo");
 
     let scripts = |c: &Client| {
         let reply = c.call(json!([["SieveScript/get", {"accountId": c.account_for(SIEVE_CAP), "ids": null}, "rules"]])).unwrap();

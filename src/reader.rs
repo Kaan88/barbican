@@ -291,7 +291,7 @@ pub enum Step { #[default] Idle, Confirm, Busy, Done(String), Failed(String) }
 
 /// A banner whose action has steps.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Banner { Unsubscribe, Receipt, FullBody, Phishing }
+pub enum Banner { Unsubscribe, Receipt, FullBody }
 
 #[derive(Default)]
 enum View {
@@ -315,12 +315,6 @@ struct State {
     mdn_step: Step,
     trunc: bool,
     trunc_step: Step,
-    /// The message carries `$phishing`: banner, links off (phish.rs).
-    phish: bool,
-    /// Loaded with no server (the demo data source): a phishing report still asks and applies here.
-    offline: bool,
-    /// "Report phishing…" asked for, confirmed, running.
-    phish_step: Step,
     view: View,
     /// Save to Files: the Files account, its draft-18 shape and own folders (id, name, depth).
     files: Option<(String, bool, Vec<(String, String, i32)>)>,
@@ -370,7 +364,7 @@ pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snap
     let unsub = header(&headers, "List-Unsubscribe").and_then(|h| parse_unsubscribe(&h, header(&headers, "List-Unsubscribe-Post").as_deref()));
     ST.with(|s| {
         let mut s = s.borrow_mut();
-        *s = State { id: id.to_string(), msg: m.clone(), client: Some(c.clone()), unsub, mdn: offer && !auto, trunc: displayed_truncated(m), phish: crate::phish::marked(m), ..Default::default() };
+        *s = State { id: id.to_string(), msg: m.clone(), client: Some(c.clone()), unsub, mdn: offer && !auto, trunc: displayed_truncated(m), ..Default::default() };
     });
     let mut f = Followup::default();
     if auto {
@@ -389,7 +383,7 @@ pub fn loaded_offline(m: &Value, id: &str) {
     let unsub = header(&headers, "List-Unsubscribe").and_then(|h| parse_unsubscribe(&h, header(&headers, "List-Unsubscribe-Post").as_deref()));
     let mdn = crate::mdn::should_offer(m, &[], "ask");
     ST.with(|s| {
-        *s.borrow_mut() = State { id: id.to_string(), msg: m.clone(), client: None, unsub, mdn, trunc: false, phish: crate::phish::marked(m), offline: true, ..Default::default() };
+        *s.borrow_mut() = State { id: id.to_string(), msg: m.clone(), client: None, unsub, mdn, trunc: false, ..Default::default() };
     });
 }
 
@@ -444,17 +438,9 @@ fn banners(s: &State) -> Vec<RxBannerData> {
         }
         View::Message => {}
     }
-    if s.phish {
-        v.push(banner("phish", "rose", "\u{E7BA}", "Phishing", crate::phish::BANNER, "", "", vec![]));
-    } else {
-        let to = crate::phish::setup_from_settings().map(|p| p.address).unwrap_or_default();
-        match &s.phish_step {
-            Step::Idle | Step::Done(_) => {}
-            Step::Confirm => v.push(banner("phish", "rose", "\u{E7BA}", "Report phishing", "Report this message as phishing?",
-                &format!("It goes to {to} and moves to Spam. Its links stay turned off."), "", vec![act("confirm", "Report", 1), act("cancel", "Cancel", 0)])),
-            Step::Busy => v.push(banner("phish", "rose", "\u{E7BA}", "Report phishing", "Reporting\u{2026}", "", "", vec![act_off("confirm", "Reporting\u{2026}", 1)])),
-            Step::Failed(e) => v.push(banner("phish", "amber", "\u{E7BA}", "Report phishing", "The message could not be reported.", e, "", vec![act("dismiss", "Dismiss", 2)])),
-        }
+    if crate::ui::actions::links_off_at_open(&s.msg, false) {
+        v.push(banner("phish", "rose", "\u{E7BA}", "Phishing",
+            "This message is marked as phishing. Its links are turned off.", "", "", vec![]));
     }
     if s.trunc {
         let busy = s.trunc_step == Step::Busy;
@@ -534,7 +520,6 @@ pub fn set_banner_step(id: &str, b: Banner, step: Step) -> bool {
             Banner::Unsubscribe if s.unsub.is_some() => &mut s.unsub_step,
             Banner::Receipt if s.mdn => &mut s.mdn_step,
             Banner::FullBody if s.trunc => &mut s.trunc_step,
-            Banner::Phishing if s.client.is_some() || s.offline => &mut s.phish_step,
             _ => return false,
         };
         *slot = step;
@@ -554,15 +539,6 @@ pub fn ignore_receipt() { set_step(|s| s.mdn = false); }
 /// The shown message's row and the client that fetched it, even while another row is loading.
 pub fn open_client() -> (String, Option<Arc<Client>>) {
     ST.with(|s| (s.borrow().id.clone(), s.borrow().client.clone()))
-}
-
-/// A message reported elsewhere was marked `$phishing` (its move to Junk failed or it is in
-/// Junk now): when it is the open one, its banner shows. True when it is the open one (its links
-/// go off now).
-pub fn phishing_reported(id: &str) -> bool {
-    if !is_open(id) { return false; }
-    set_step(|s| { s.phish = true; s.phish_step = Step::Idle; });
-    true
 }
 
 /// How "Unsubscribe" goes for the open message.
@@ -655,8 +631,8 @@ pub fn close_source(links_off: bool) -> Option<Option<crate::Current>> {
     let view = ST.with(|s| std::mem::take(&mut s.borrow_mut().view));
     match view {
         View::Source { stash, .. } => {
-            let off = ST.with(|s| s.borrow().phish) || links_off;
-            Some(crate::restore_stashed(stash, off))
+            let links_off = ST.with(|s| crate::ui::actions::links_off_at_open(&s.borrow().msg, links_off));
+            Some(crate::restore_stashed(stash, links_off))
         }
         other => { ST.with(|s| s.borrow_mut().view = other); None }
     }
@@ -966,7 +942,6 @@ mod tests {
             msg: json!({"subject": "A", "blobId": "b1"}),
             unsub: Some(Unsub { http: Some("https://list.example/u".into()), mailto: None, one_click: false }),
             mdn: true,
-            phish: true,
             view: View::Source { raw: Arc::new(vec![1]), full: "raw".into(), cut: false, stash: None },
             ..Default::default()
         });
@@ -977,7 +952,7 @@ mod tests {
         assert!(!is_open("a"), "nothing is open: a late result for A is dropped");
         ST.with(|s| {
             let s = s.borrow();
-            assert!(s.msg.is_null() && s.client.is_none() && s.unsub.is_none() && !s.mdn && !s.phish);
+            assert!(s.msg.is_null() && s.client.is_none() && s.unsub.is_none() && !s.mdn);
             assert!(matches!(&s.view, View::Message), "the source view goes with it");
         });
         let left = ST.with(|s| banners(&s.borrow()));

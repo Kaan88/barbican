@@ -968,11 +968,6 @@ impl Shell {
         self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)).map(|w| &w.web)
     }
 
-    /// Card `id`'s page: its links go off (it was reported as phishing).
-    pub(super) fn card_links_off(&self, id: &str) {
-        if let Some(w) = self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)) { w.web.set_links_off(true); }
-    }
-
     /// Before the frame: the expanded cards with an HTML body each get a page (a free one, or a
     /// new one up to [`POOL_MAX`]); a page whose card closed (or a theme change) is blanked for
     /// the next. Pages past the limit leave their card showing its text.

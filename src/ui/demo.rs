@@ -384,7 +384,7 @@ fn special(v: &mut Value, k: usize, me: (&str, &str)) {
             v["from"] = json!([{"name": "Example Bank Security", "email": "security@examp1e-bank.example.net"}]);
             v["subject"] = json!("Action required: confirm your account today");
             v["preview"] = json!("We noticed unusual sign-in activity. Confirm your details within 24 hours or your account will be suspended.");
-            v["keywords"][crate::phish::KEYWORD] = json!(true);
+            v["keywords"]["$phishing"] = json!(true);
             v["headers"] = json!([{"name": "X-Spam-Status", "value": "Yes, score=8.4 required=5.0"}, {"name": "X-Spam-Flag", "value": "YES"}]);
             // a name that runs a program behind a harmless-looking one (the "Open anyway?" check)
             v["hasAttachment"] = json!(true);
