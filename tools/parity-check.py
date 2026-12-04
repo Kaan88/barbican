@@ -15,7 +15,7 @@ from collections import Counter
 
 HEADER = ["id", "area", "feature", "bulwark_ref", "rust_status",
           "rust_call_site", "csharp_spec", "phase", "size"]
-STATUSES = ["done", "partial", "missing", "unverified", "wont-do"]
+STATUSES = ["done", "partial", "missing", "unverified", "wont-do", "deferred"]
 ALLOWED_PHASES = [0, 1, 2, 3, 4, 5, 6, 7]
 
 

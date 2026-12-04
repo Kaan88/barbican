@@ -866,7 +866,7 @@ impl Settings {
 
     /// Accepts a mdmail export (`app: mdmail`), Bulwark's export with a `settings` object,
     /// or Bulwark's flat settings object (recognised by its `explicitSettings` list or by keys
-    /// that are mostly settings this app knows). Each value is checked against its row's kind;
+    /// that include a setting this app knows). Each value is checked against its row's kind;
     /// unknown keys, values of the wrong type and the keys kept with the AI key are left out,
     /// and the rest is merged into the settings (nothing else is cleared). The assistant's file
     /// in a mdmail export (`desktop`) is not imported. Answers how many entries were left out.
@@ -879,7 +879,7 @@ impl Settings {
             drop_plugin_keys(&mut o);
             let kinds = self.known_kinds();
             let known = o.keys().filter(|k| kinds.contains_key(k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) || k.as_str() == crate::tags::KEY).count();
-            if !o.contains_key("explicitSettings") && (known == 0 || known * 2 < o.len()) { return Err(not_export()); }
+            if !o.contains_key("explicitSettings") && known == 0 { return Err(not_export()); }
             o
         };
         let mut imported = obj;
@@ -1677,6 +1677,9 @@ mod tests {
         assert_eq!(out["settings"]["density"], "compact");
         assert!(out["desktop"].as_object().is_some_and(|d| d.is_empty()));
 
+        // A flat export can have more retired keys than current ones.
+        assert_eq!(s.import(&json!({"theme": "light", "retiredOption": true, "otherRetiredOption": 1})), Ok(2));
+        assert_eq!(s.str("theme", "dark"), "light");
         // Rejects non-objects and objects that are not settings exports.
         assert!(s.import(&json!([1, 2])).is_err());
         assert!(s.import(&json!("nope")).is_err());

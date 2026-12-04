@@ -14,7 +14,8 @@
 //! * What syncs is an allowlist: the settings schema's preferences and a few Bulwark-keyed values
 //!   with no row ([`EXTRA`]), minus [`DENY`]: sign-ins, the device's state, the
 //!   desktop and assistant settings, and whatever loads content or sends data somewhere.
-//!   Pulled values are checked against their kind and bounded; anything else is dropped.
+//!   Pulled values are checked against their kind and bounded. Unrecognized remote keys
+//!   stay opaque and are copied back only when replacing that same account’s blob.
 //! * The owner logic is Bulwark's loadFromServer: the local settings mirror one account's server
 //!   copy; another account's pull starts from defaults (never pushes the first account's state
 //!   under its name), and a push goes only to the account whose pull settled.
@@ -375,7 +376,7 @@ pub enum Remote {
     NotReady,
     /// A manifest of a newer format (a newer mdmail wrote it): neither applied nor overwritten.
     Newer,
-    Blob { manifest: Manifest, settings: Map<String, Value> },
+    Blob { manifest: Manifest, settings: Map<String, Value>, opaque: Map<String, Value> },
 }
 
 /// The blob in an Inbox metadata object, checked against its manifest and validated.
@@ -395,7 +396,9 @@ pub fn decode(meta: &Value) -> Remote {
     if sha256_hex(&text) != sha.to_ascii_lowercase() { return Remote::NotReady; }
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return Remote::NotReady };
     let Some(s) = v["settings"].as_object().filter(|_| v["format"].as_i64() == Some(FORMAT)) else { return Remote::NotReady };
-    Remote::Blob { manifest: Manifest { updated: updated.to_string(), updated_ms, gen: gen.to_string() }, settings: validate(s) }
+    let opaque = s.iter().filter(|(key, _)| !denied(key) && !is_synced(key))
+        .map(|(key, value)| (key.clone(), value.clone())).collect();
+    Remote::Blob { manifest: Manifest { updated: updated.to_string(), updated_ms, gen: gen.to_string() }, settings: validate(s), opaque }
 }
 
 /// Our part entries in an Inbox metadata object (to drop the old ones once a new blob is in).
@@ -623,7 +626,7 @@ impl DeviceState {
                 self.reset_base();
                 out.push = !foreign || self.has_pending(keep_cross);
             }
-            Ok(Remote::Blob { manifest, settings }) => {
+            Ok(Remote::Blob { manifest, settings, .. }) => {
                 self.blocked = false;
                 out.changed |= self.merge_remote(prefs, &manifest, &settings, acct, owner, keep_cross);
                 out.push = self.has_pending(keep_cross);
@@ -642,7 +645,7 @@ impl DeviceState {
         if self.owner.as_deref() != Some(owner) || self.blocked || matches!(remote, Remote::Newer | Remote::NotReady) { return None; }
         let mut changed = self.migrate_folder_appearance(prefs, owner);
         let mut floor = self.base.as_deref().and_then(ms_of).unwrap_or(0);
-        if let Remote::Blob { manifest, settings } = remote {
+        if let Remote::Blob { manifest, settings, .. } = remote {
             changed |= self.merge_remote(prefs, manifest, settings, acct, owner, keep_cross);
             floor = floor.max(manifest.updated_ms);
         }
@@ -650,6 +653,9 @@ impl DeviceState {
         // never older than the copy it replaces, so other devices take it
         self.remember_pending(prefs);
         let mut blob = blob_for(prefs, acct, owner);
+        if let Remote::Blob { opaque, .. } = remote {
+            blob.extend(opaque.clone());
+        }
         let mut sent = self.dirty.clone();
         if keep_cross {
             for key in CROSS_ACCOUNT {
@@ -663,7 +669,7 @@ impl DeviceState {
 
     /// The server took a push: its changes are no longer only here (Bulwark acknowledgeChanges).
     pub fn pushed(&mut self, owner: &str, acct: &str, p: &Push) {
-        let mut common: Map<_, _> = p.blob.iter().map(|(k, v)| {
+        let mut common: Map<_, _> = p.blob.iter().filter(|(k, _)| is_synced(k)).map(|(k, v)| {
             let value = if PER_ACCOUNT.contains(&k.as_str()) { v[acct].clone() } else { v.clone() };
             (k.clone(), value)
         }).collect();
@@ -1247,7 +1253,7 @@ mod tests {
 
     fn obj(v: Value) -> Map<String, Value> { v.as_object().cloned().unwrap() }
     fn blob(settings: Value, updated: &str) -> Remote {
-        Remote::Blob { manifest: Manifest { updated: updated.into(), updated_ms: ms_of(updated).unwrap(), gen: "ab".into() }, settings: validate(&obj(settings)) }
+        Remote::Blob { manifest: Manifest { updated: updated.into(), updated_ms: ms_of(updated).unwrap(), gen: "ab".into() }, settings: validate(&obj(settings)), opaque: Map::new() }
     }
     fn meta_of(entries: &[(String, Value)], manifest: &Value) -> Value {
         let mut m = Map::new();
@@ -1284,7 +1290,7 @@ mod tests {
             assert!(crate::templates::valid_key(k.strip_prefix("org.barbican.").unwrap()), "{k}");
         }
         assert_eq!(manifest["parts"], parts.len());
-        let Remote::Blob { manifest: m, settings } = decode(&meta_of(&parts, &manifest)) else { panic!() };
+        let Remote::Blob { manifest: m, settings, .. } = decode(&meta_of(&parts, &manifest)) else { panic!() };
         assert_eq!(m.gen, "0a1b");
         assert_eq!(settings, s);
         assert_eq!(chunk(""), vec![String::new()]);
@@ -1292,6 +1298,32 @@ mod tests {
         let exact = "a".repeat(MAX_ENTRY_BYTES - 2);
         assert_eq!(chunk(&exact).len(), 1);
         assert_eq!(chunk(&format!("{exact}\"")).len(), 2);
+    }
+
+    #[test]
+    fn replacing_a_blob_keeps_opaque_values_with_their_remote_account() {
+        let raw = obj(json!({
+            "theme": "dark",
+            "retiredOption": {"mode": "custom", "preset": [1, null]},
+            "localOnlyOption": "remote",
+            "ai.key": "excluded"
+        }));
+        let (parts, manifest) = encode(&raw, "2026-12-04T00:00:00Z", "ab").unwrap();
+        let remote = decode(&meta_of(&parts, &manifest));
+        let mut prefs = obj(json!({"localOnlyOption": "local"}));
+        let mut state = DeviceState { owner: Some("a".into()), ..Default::default() };
+        let push = state.prepare(&mut prefs, "a", "wire-a", &remote, 0, false).unwrap();
+        assert_eq!(prefs["theme"], "dark");
+        assert_eq!(prefs["localOnlyOption"], "local");
+        assert!(!prefs.contains_key("retiredOption"));
+        assert_eq!(push.blob["retiredOption"], raw["retiredOption"]);
+        assert_eq!(push.blob["localOnlyOption"], raw["localOnlyOption"]);
+        assert!(!push.blob.contains_key("ai.key"));
+
+        state.owner = Some("b".into());
+        let other = state.prepare(&mut prefs, "b", "wire-b", &Remote::Nothing, 0, false).unwrap();
+        assert!(!other.blob.contains_key("retiredOption"));
+        assert!(!other.blob.contains_key("localOnlyOption"));
     }
 
     #[test]
@@ -1896,7 +1928,7 @@ mod tests {
         assert_eq!(patch.len(), parts.len() + 2);
         // read back: one generation left, the same settings; Bulwark's template is untouched
         let f = fetch(&c).unwrap();
-        let Remote::Blob { settings, manifest } = f.remote else { panic!() };
+        let Remote::Blob { settings, manifest, .. } = f.remote else { panic!() };
         assert_eq!(settings, s);
         assert_eq!(manifest.updated, "2026-11-25T10:00:00.000Z");
         assert!(f.parts.iter().all(|k| k.contains(".beef.")));
