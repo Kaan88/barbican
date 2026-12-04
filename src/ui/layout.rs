@@ -186,7 +186,7 @@ pub fn caption(w: f32, n: usize) -> Rect { chrome::win_button_rect(w, n) }
 
 /// The rail's buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RailItem { Mail, Calendar, Contacts, Files, Admin, Notifications, Settings, Account }
+pub enum RailItem { Mail, Calendar, Contacts, Files, Admin, Assistant, Notifications, Settings, Account }
 
 impl RailItem {
     pub const TOP: [RailItem; 4] = [RailItem::Mail, RailItem::Calendar, RailItem::Contacts, RailItem::Files];
@@ -199,6 +199,7 @@ impl RailItem {
             RailItem::Contacts => "Contacts",
             RailItem::Files => "Files",
             RailItem::Admin => "Admin",
+            RailItem::Assistant => "Assistant",
             RailItem::Notifications => "Notifications",
             RailItem::Settings => "Settings",
             RailItem::Account => "Accounts",
@@ -213,6 +214,7 @@ impl RailItem {
             RailItem::Contacts => i::CONTACTS,
             RailItem::Files => i::FOLDER,
             RailItem::Admin => i::SHIELD,
+            RailItem::Assistant => i::SPARKLE,
             RailItem::Notifications => i::BELL,
             RailItem::Settings => i::GEAR,
             RailItem::Account => i::USER,
@@ -224,9 +226,10 @@ impl RailItem {
 
     /// The rail's buttons in order: the views (Admin after Files, only with an admin key, as
     /// the Slint app had it), then the foot.
-    pub fn all(admin: bool) -> Vec<RailItem> {
+    pub fn all(admin: bool, assistant: bool) -> Vec<RailItem> {
         let mut v: Vec<RailItem> = RailItem::TOP.to_vec();
         if admin { v.push(RailItem::Admin); }
+        if assistant { v.push(RailItem::Assistant); }
         v.extend(RailItem::FOOT);
         v
     }
@@ -234,15 +237,15 @@ impl RailItem {
 
 /// The rail's buttons and where each is: the views from the top (Admin after Files when
 /// `admin`), the rest from the foot.
-pub fn rail_items(rail: Rect, m: &Metrics, admin: bool) -> Vec<(RailItem, Rect)> {
+pub fn rail_items(rail: Rect, m: &Metrics, admin: bool, assistant: bool) -> Vec<(RailItem, Rect)> {
     let x = rail.x + ((rail.w - m.rail_btn) / 2.0).round();
-    let top: Vec<RailItem> = RailItem::all(admin).into_iter().filter(|i| !RailItem::FOOT.contains(i)).collect();
-    let mut out: Vec<(RailItem, Rect)> = top.iter().enumerate()
-        .map(|(i, &it)| (it, Rect::new(x, rail.y + 2.0 + i as f32 * m.rail_pitch, m.rail_btn, m.rail_btn))).collect();
-    let n = RailItem::FOOT.len() as f32;
-    out.extend(RailItem::FOOT.iter().enumerate()
-        .map(|(i, &it)| (it, Rect::new(x, rail.bottom() - 10.0 - (n - i as f32) * m.rail_pitch + (m.rail_pitch - m.rail_btn), m.rail_btn, m.rail_btn))));
-    out
+    let all = RailItem::all(admin, assistant);
+    let n = all.len();
+    all.into_iter().enumerate().map(|(i, it)| {
+        let y = if it.is_view() { rail.y + 2.0 + i as f32 * m.rail_pitch }
+            else { rail.bottom() - 10.0 - m.rail_btn - (n - i - 1) as f32 * m.rail_pitch };
+        (it, Rect::new(x, y, m.rail_btn, m.rail_btn))
+    }).collect()
 }
 
 /// The open sidebar's parts, top to bottom.
@@ -383,21 +386,24 @@ mod tests {
 
     #[test]
     fn the_rail_has_views_on_top_and_the_rest_at_the_foot() {
-        let rail = Rect::new(0.0, 40.0, 52.0, 760.0);
-        let items = rail_items(rail, &M, false);
-        assert_eq!(items.len(), 7);
-        // the admin key adds Admin after Files, under the views
-        let with = rail_items(rail, &M, true);
-        assert_eq!(with.len(), 8);
-        assert_eq!(with[4].0, RailItem::Admin);
-        assert_eq!(with[4].1.y - with[3].1.y, M.rail_pitch);
-        assert!(RailItem::Admin.is_view());
-        assert_eq!(items[0].0, RailItem::Mail);
-        let account = items.iter().find(|i| i.0 == RailItem::Account).unwrap().1;
-        // 10 above the foot, as the mockups' rail (padding-bottom 10)
-        assert_eq!(account.bottom(), rail.bottom() - 10.0);
-        for w in items.windows(2) { assert!(w[1].1.y > w[0].1.y, "no two overlap"); }
-        assert!(RailItem::Calendar.is_view() && !RailItem::Settings.is_view());
+        use RailItem::*;
+        let (w, h) = crate::ui::MIN_SIZE;
+        let (side, list) = splitters(&M);
+        let rail = frame(w, h, &M, &side, &list).rail;
+        let base = rail_items(rail, &M, false, false);
+        for (admin, assistant) in [(false, false), (true, false), (false, true), (true, true)] {
+            let items = rail_items(rail, &M, admin, assistant);
+            let mut expected = vec![Mail, Calendar, Contacts, Files];
+            if admin { expected.push(Admin); }
+            if assistant { expected.push(Assistant); }
+            expected.extend([Notifications, Settings, Account]);
+            assert_eq!(RailItem::all(admin, assistant), expected);
+            assert!(items.iter().map(|(item, _)| *item).eq(expected));
+            assert!(items.windows(2).all(|pair| pair[0].1.bottom() <= pair[1].1.y));
+            assert_eq!(items.last().unwrap().1.bottom(), rail.bottom() - 10.0);
+            assert_eq!(items[items.len() - 3..], base[base.len() - 3..]);
+        }
+        assert!(Admin.is_view() && Calendar.is_view() && !Settings.is_view() && !Assistant.is_view());
     }
 
     #[test]

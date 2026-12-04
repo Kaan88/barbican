@@ -207,6 +207,7 @@ pub struct Shell {
     background: bool,
     session: Session,
     ai: assistant_panel::Panel,
+    assistant_configured: bool,
     accounts: Vec<Account>,
     /// A switch to another live account is running on its worker (a second one waits), and the
     /// message to open once it lands.
@@ -425,6 +426,7 @@ impl Shell {
             background: background::wanted(),
             session: Session::Restoring,
             ai: Default::default(),
+            assistant_configured: Self::read_assistant_configured(demo),
             accounts: Vec::new(),
             switching: false,
             switch_then: None,
@@ -1831,7 +1833,7 @@ impl Shell {
             }
         }
         if f.rail.contains(x, y) {
-            return layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| Target::Rail(i));
+            return self.rail_items(f.rail).into_iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| Target::Rail(i));
         }
         if f.side.contains(x, y) && self.has_folders() {
             if self.folded() {
@@ -1868,7 +1870,7 @@ impl Shell {
             // nothing on them changes with the pointer
             Target::Title | Target::Search => Rect::default(),
             Target::Caption(b) => layout::caption(w, match b { WinButton::Close => 0, WinButton::Max => 1, _ => 2 }),
-            Target::Rail(i) => layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(x, _)| *x == i)?.1,
+            Target::Rail(i) => self.rail_items(f.rail).into_iter().find(|(x, _)| *x == i)?.1,
             Target::Head if !self.folded() => side.head,
             Target::Compose => if self.folded() { strip.compose } else { side.compose },
             Target::Fold => if self.folded() { strip.unfold } else { side.fold },
@@ -2027,9 +2029,10 @@ impl Shell {
             Target::Caption(WinButton::Max) => cx.toggle_maximize(),
             Target::Caption(WinButton::Min) => cx.minimize(),
             Target::Rail(RailItem::Account) => {
-                let r = layout::rail_items(self.frame(cx).rail, &self.m, self.admin_on()).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
+                let r = self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
+            Target::Rail(RailItem::Assistant) if self.assistant_rail_on() => self.ai_toggle(cx),
             Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
             Target::Rail(RailItem::Settings) => self.open_settings(),
             Target::Rail(RailItem::Files) => self.open_files(),
@@ -2282,7 +2285,7 @@ impl Shell {
                 Some(Fid::Rail(it)) => match name {
                     KeyName::Enter | KeyName::Space => self.activate(cx, Target::Rail(it)),
                     KeyName::Down | KeyName::Up => {
-                        let all: Vec<RailItem> = RailItem::all(self.admin_on());
+                        let all = RailItem::all(self.admin_on(), self.assistant_rail_on());
                         let i = all.iter().position(|x| *x == it).unwrap_or(0);
                         let j = if name == KeyName::Down { (i + 1) % all.len() } else { (i + all.len() - 1) % all.len() };
                         self.focus.focus(Fid::Rail(all[j]));
@@ -2788,7 +2791,7 @@ impl Shell {
             },
             "menu" => {
                 let r = if self.folded() || !self.show_head || rest == "rail" {
-                    layout::rail_items(self.frame(cx).rail, &self.m, self.admin_on()).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()
+                    self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()
                 } else {
                     self.side_parts(self.frame(cx).side).head
                 };
@@ -3042,13 +3045,14 @@ impl Shell {
         let admin_view = self.admin_view();
         let files_side = files_side || (admin_view && !folded);
         let assistant = self.ai_visible();
+        let assistant_rail = self.assistant_rail_on();
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
         // signed out the form is the only thing under the title row
         for p in &sign { f.add_in_group(Fid::GSign, Fid::Sign(*p)); }
         if sign.is_empty() {
-            for it in RailItem::all(admin) { f.add_in_group(Fid::GRail, Fid::Rail(it)); }
+            for it in RailItem::all(admin, assistant_rail) { f.add_in_group(Fid::GRail, Fid::Rail(it)); }
         }
         // the settings view's page list and the Files view's own sidebar (drawn and handled by
         // the page, one stop for the whole page) take the side pane: the head, Compose and the
@@ -3087,7 +3091,7 @@ impl Shell {
     fn focus_rect(&self, cx: &Cx<'_, Msg>, id: Fid) -> Option<Rect> {
         let f = self.frame(cx);
         match id {
-            Fid::Rail(i) => layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(x, _)| *x == i).map(|(_, r)| r),
+            Fid::Rail(i) => self.rail_items(f.rail).into_iter().find(|(x, _)| *x == i).map(|(_, r)| r),
             Fid::Head => Some(self.side_parts(f.side).head),
             Fid::Comp(p) => self.composer.as_ref().and_then(|k| k.rect(p)),
             Fid::Compose if self.folded() => Some(layout::strip_parts(f.side, &self.m).compose),
@@ -3192,13 +3196,17 @@ impl Shell {
         mlist::draw_tile(p, &self.col, r, name, &initials(name));
     }
 
+    fn rail_items(&self, rail: Rect) -> Vec<(RailItem, Rect)> {
+        layout::rail_items(rail, &self.m, self.admin_on(), self.assistant_rail_on())
+    }
+
     fn draw_rail(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         let pal = self.col.pal;
         let m = self.m;
         p.fill(f.rail, pal.title);
         cx.frost(p, f.rail);
         let inbox_unread = self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0);
-        for (it, r) in layout::rail_items(f.rail, &m, self.admin_on()) {
+        for (it, r) in self.rail_items(f.rail) {
             let t = Target::Rail(it);
             if it == RailItem::Account {
                 self.button_fill(p, r, t, false);
@@ -3207,7 +3215,8 @@ impl Shell {
                 if name.is_empty() { p.icon(it.icon(), m.rail_icon, r.cx(), r.cy(), pal.text); } else { self.avatar(p, a, &name); }
                 continue;
             }
-            let on = it == self.view && (it.is_view() || it == RailItem::Settings);
+            let on = it == self.view && (it.is_view() || it == RailItem::Settings)
+                || it == RailItem::Assistant && self.ai_visible();
             // the kit's .rail-btn: the hover fill, none for a press (`.rail-btn:hover` only)
             if on { self.button_fill(p, r, t, true); } else if self.hover == Some(t) { p.rbox(r, self.m.radius, pal.hover); }
             if on {
@@ -3690,6 +3699,25 @@ fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate
 impl App for Shell {
     type Message = Msg;
 
+    fn accessibility(&mut self, cx: &mut Cx<'_, Msg>, tree: &mut mdshared_ui::a11y::Tree) -> mdshared_ui::a11y::accesskit::NodeId {
+        use mdshared_ui::a11y::{self, accesskit::Toggled};
+        let root = tree.root();
+        let mut children = Vec::new();
+        let mut focus = root;
+        let item = RailItem::Assistant;
+        if let Some(r) = self.focus_rect(cx, Fid::Rail(item)).filter(|_| self.assistant_rail_on()) {
+            let id = a11y::id("rail.assistant");
+            let mut node = a11y::button(item.label(), "", r, self.modal_open() || self.cal_modal());
+            node.set_toggled(if self.ai_visible() { Toggled::True } else { Toggled::False });
+            node.set_keyboard_shortcut(super::tips::ASSISTANT_KEY);
+            tree.add(id, node);
+            children.push(id);
+            if self.focus.is_focused(Fid::Rail(item)) { focus = id; }
+        }
+        tree.add(root, a11y::window(cx.title(), cx.scale(), children));
+        focus
+    }
+
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         post::attach(cx.proxy());
         crate::avatars::sweep_startup();
@@ -3713,6 +3741,24 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if let Event::Action(action) = &event {
+            use mdshared_ui::a11y::{self, accesskit::Action};
+            if action.target_node == a11y::id("rail.assistant") && self.assistant_rail_on()
+                && !self.modal_open() && !self.cal_modal() {
+                let item = RailItem::Assistant;
+                match action.action {
+                    Action::Click => self.activate(cx, Target::Rail(item)),
+                    Action::Focus => {
+                        self.focus.focus(Fid::Rail(item));
+                        self.focus.key_used();
+                    }
+                    _ => return,
+                }
+                self.after(cx);
+                cx.request_redraw_all();
+            }
+            return;
+        }
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
@@ -3897,7 +3943,10 @@ impl App for Shell {
                     Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete))
                         | Target::RowControl(_, mlist::RowAction::Delete)) if clicks > 1 => { self.pressed = None; }
                     Some(t) => {
-                        if let Target::Rail(i) = t { self.focus.focus(Fid::Rail(i)); }
+                        // The Assistant toggle needs the panel's focus as it was before the click.
+                        if let Target::Rail(i) = t {
+                            if i != RailItem::Assistant { self.focus.focus(Fid::Rail(i)); }
+                        }
                         // a card, a divider or another part of the reader: the keys (n / p, Enter) are the reader's next
                         if let Target::Part(_) = t { self.focus.focus(Fid::Reader); }
                         // a pointer press takes the keyboard's ring away from the conversation's cards

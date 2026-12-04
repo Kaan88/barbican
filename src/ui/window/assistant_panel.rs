@@ -602,6 +602,18 @@ impl Shell {
         self.demo || !crate::ai::Config::load_local().hidden
     }
 
+    pub(super) fn read_assistant_configured(demo: bool) -> bool {
+        !demo && !crate::automation::enabled() && config::assistant_configured(&config::Settings::load())
+    }
+
+    pub(super) fn refresh_assistant_rail(&mut self) {
+        self.assistant_configured = Self::read_assistant_configured(self.demo);
+    }
+
+    pub(super) fn assistant_rail_on(&self) -> bool {
+        !self.signed_out() && if self.demo { self.ai_enabled() } else { self.assistant_configured }
+    }
+
     pub(super) fn ai_passage(&mut self, cx: &mut Cx<'_, Msg>, source: String, message: Option<Value>,
         text: &str, action: prompts::PassageAsk) {
         let Some(reader) = self.reader.guard.current().map(str::to_owned) else { return; };

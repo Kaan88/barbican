@@ -845,6 +845,32 @@ pub fn available_providers(s: &Settings) -> Vec<Provider> {
     list
 }
 
+/// Whether the saved setup offers a usable assistant entry without making a request or
+/// starting a CLI. The provider menu and Settings connection tests share the slot rules.
+pub(crate) fn assistant_configured(s: &Settings) -> bool {
+    !s.hidden && available_providers(s).iter().any(|p| match p.kind {
+        Kind::Claude => super::claude::find(&s.claude_path).is_ok(),
+        Kind::OpenAi if s.openai_key.trim().is_empty() => local_api(&p.base_url),
+        kind => {
+            let origin = origin_of(&p.base_url);
+            let (i, _) = key_slot(kind).expect("API provider");
+            !origin.is_empty()
+                && matches!(&s.key_bindings[i], Some(KeyBinding::Saved { origin: saved, .. }) if *saved == origin)
+        }
+    })
+}
+
+fn local_api(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else { return false };
+    matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|host| {
+        host == "localhost" || match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+            Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            Err(_) => false,
+        }
+    })
+}
+
 /// `pickProvider(s, preferred)`: the entry for `preferred` (a menu id, or a bare kind such as an
 /// old saved `anthropic`), else one of the default service, else the first usable one.
 pub fn pick_provider(s: &Settings, preferred: Option<&str>) -> Option<Provider> {
@@ -1156,6 +1182,36 @@ mod tests {
         for k in ["ai.provider", "ai.base", "ai.key", "ai.model", "ai.actions", "ai.instructions", "ai.prompts", "ai.memory", "ai.lang", "ai.visible"] {
             assert!(!crate::settings_sync::is_synced(k), "{k}");
         }
+    }
+
+    #[test]
+    fn assistant_rail_requires_saved_usable_configuration() {
+        let file = json!({"assistant": {"openaiBaseUrl": "https://api.openai.com/v1", "openaiModel": "example"}});
+        let saved_key = |slot: &str| (slot == OPENAI_SECRET).then(|| json!({
+            "key": "fake-key", "origin": "https://api.openai.com"
+        }).to_string());
+        assert!(!assistant_configured(&Settings::load_from(&json!({}), &|_| None)));
+        assert!(!assistant_configured(&Settings::load_from(&file, &|_| None)));
+        let mut configured = Settings::load_from(&file, &saved_key);
+        assert!(assistant_configured(&configured));
+        configured.hidden = true;
+        assert!(!assistant_configured(&configured));
+        let mut moved = file.clone();
+        moved["assistant"]["openaiBaseUrl"] = json!("https://example.test/v1");
+        assert!(!assistant_configured(&Settings::load_from(&moved, &saved_key)));
+        assert!(!assistant_configured(&Settings::load_from(&file, &|_| None)));
+        moved["assistant"]["openaiBaseUrl"] = json!("http://localhost:11434/v1");
+        assert!(assistant_configured(&Settings::load_from(&moved, &|_| None)));
+
+        let scratch = crate::assistant::claude::TestScratch::new();
+        let mut claude = Settings {
+            claude_local: true,
+            claude_path: scratch.fake_cli().to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        assert!(assistant_configured(&claude));
+        claude.claude_path.clear();
+        assert!(!assistant_configured(&claude));
     }
 
     #[test]

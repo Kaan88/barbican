@@ -2387,3 +2387,10 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Re-checked the 98 open rows at main `cb34cd1` against Rust call sites and the catalogue's Bulwark references and lane notes. Before, 181 done, 54 partial, 39 missing, 5 unverified and 65 wont-do. After, 255 done, 23 partial, 1 missing, 0 unverified and 65 wont-do. Rows already done or wont-do were kept. Confirmed the existing conversation grouping row against the collapsed-query code and the demo.
 - Dumped all 15 Settings pages with the current debug build in mockups mode on a throwaway profile. The window stayed in the background. The provider rows were demo fixtures. No Credential Manager or real Claude CLI access.
 - Updated the active backlog in ROADMAP.md and GAPS.md. The coordinator's briefs folder holds the remaining lanes in priority order. The catalogue and privacy checks passed. No code or build inputs changed, so cargo test was skipped.
+
+## v33-airail
+
+- The Assistant button sits above Notifications and shows its selected state while the Mail panel is visible. Its click and keyboard activation share Ctrl+Shift+Y, including focus and the pending-approval close prompt.
+- The rail follows saved provider settings, including origin-bound API keys, keyless local OpenAI-compatible endpoints and Claude Code executable discovery. Settings Save, import and reset refresh the rail immediately. Demo mode keeps the Assistant available.
+- The 720 × 480 minimum still leaves 54 px between Admin and Assistant with both buttons enabled. The pinned toolkit has no sparkle glyph, so the rail shares mdmail’s existing Assistant panel icon.
+- Tests cover changes to saved configuration with a fake keystore and CLI. The light and dark mockshot probes cover rail geometry, keyboard and pointer activation, returning from Calendar, composer blocking and pending approvals.
