@@ -123,6 +123,8 @@ pub fn quote_html(lines: &[String]) -> String {
     let mut out = String::new();
     let mut depth = 0usize;
     for line in lines {
+        #[cfg(test)]
+        super::work::step();
         // the line's level: its leading `>` marks (levels past the cap flatten into the deepest)
         let (mut l, mut level) = (line.as_str(), 0usize);
         while l.starts_with('>') { l = strip_level(l); level += 1; }

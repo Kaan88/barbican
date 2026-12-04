@@ -1795,7 +1795,13 @@ impl Shell {
                 if let (Some(b), Some(m)) = (self.rx.demo_body.as_ref(), m.as_mut()) {
                     for k in ["subject", "from", "to", "htmlBody", "textBody", "bodyValues", "attachments"] { m[k] = b[k].clone(); }
                 }
-                let thread = if crate::msgload::threading(&settings::snapshot()) { self.listed_thread(id) } else { vec![] };
+                let threading = crate::msgload::threading(&settings::snapshot());
+                let thread = if let Some((latest, earlier)) = self.rx.demo_thread.split_last() {
+                    let mut latest = latest.clone();
+                    latest["id"] = json!(id);
+                    m = Some(latest.clone());
+                    if threading { earlier.iter().cloned().chain(std::iter::once(latest)).collect() } else { vec![] }
+                } else if threading { self.listed_thread(id) } else { vec![] };
                 let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
                 // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
                 let lat = preload::demo_latency();

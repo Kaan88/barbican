@@ -4,7 +4,8 @@ use crate::{gsearch, jmap, quick_rules};
 use base64::Engine;
 use std::collections::BTreeSet;
 
-const URL: &str = "http://127.0.0.1:18090";
+// Stalwart listens on 127.0.0.1 and advertises localhost as the JMAP origin.
+const URL: &str = "http://localhost:18090";
 
 fn connect(user: &str, password_var: &str) -> Client {
     let password = std::env::var(password_var).expect("set the loopback test account's password");
@@ -19,7 +20,7 @@ fn loopback_urls(mut session: Value) -> Value {
     // restart Stalwart may advertise the default HTTPS session URLs until setup settles.
     for key in ["apiUrl", "uploadUrl", "downloadUrl", "eventSourceUrl"] {
         let path = session[key].as_str().and_then(|url| {
-            url.strip_prefix("http://localhost:18090/").or_else(|| url.strip_prefix("https://localhost/"))
+            url.strip_prefix("http://127.0.0.1:18090/").or_else(|| url.strip_prefix("https://localhost/"))
         });
         if let Some(path) = path {
             session[key] = json!(format!("{URL}/{path}"));
@@ -1930,6 +1931,78 @@ fn live_copy_code() {
     eprintln!("PASS Copy wrote the previewed text byte for byte ({} bytes); the clipboard was put back", text.len());
     drop(cleanup);
     assert!(matching(&alice, &tag).is_empty() && matching(&bob, &tag).is_empty(), "both accounts end with what they had");
+}
+
+/// Import the nested MIME Outlook sends. Optionally export the reader's fetched bodies for
+/// `tools/mockshot/htmlcard_probe.py`, which replays them without logging the app into a server.
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_outlook_html_cards() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAGAAAAAYCAIAAACKi2/DAAAAUElEQVR4nO3SMRHAIAAEQYgqnGAUgVEAZ2C3/e7m59lrcPc9NgRqHhQECgIFgYJAQaAgUBAoCBQECgIFgYJAQaAgUBAoCBQECgIFgYJA4+0H1LIBc2KUZTMAAAAASUVORK5CYII=";
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let before = [fixture_snapshot(&alice), fixture_snapshot(&bob)];
+    let inbox = alice.role_ids().unwrap()["inbox"].clone();
+    let mut cleanup = ReviewFixture { client: &alice, ids: Vec::new() };
+    let tag = format!("{}-{}", std::process::id(), chrono::Utc::now().timestamp_millis());
+    for size in [1, 2, 4, 8] {
+        let root = format!("htmlcard-{tag}-{size}");
+        let mut ids = Vec::new();
+        for i in 0..size {
+            let reply = if i == 0 { String::new() } else { format!("In-Reply-To: <{root}.0@barbican.test>\r\nReferences: <{root}.0@barbican.test>\r\n") };
+            let prefix = if i == 0 { "" } else { "Re: " };
+            let raw = format!(concat!(
+                "From: Bob <bob@barbican.test>\r\nTo: Alice <alice@barbican.test>\r\n",
+                "Subject: {prefix}Checklist {root}\r\nMessage-ID: <{root}.{i}@barbican.test>\r\n{reply}",
+                "MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n",
+                "--alt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe restore is ready.\r\n\r\n",
+                "[A black background with white letters and numbersDescription automatically generated with low confidence]<https://example.test>\r\n",
+                "Latest news<https://example.test/latest> | LinkedIn<https://example.test/network>\r\n\r\nOn Monday, Bob wrote:\r\n> Where is the restore log?\r\n",
+                "--alt\r\nContent-Type: multipart/related; boundary=rel; type=\"text/html\"\r\n\r\n",
+                "--rel\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><p>The <strong>restore</strong> is ready.</p>",
+                "<p><a href=\"https://example.test\"><img src=\"cid:banner@barbican.test\" alt=\"A black background with white letters and numbers\" width=\"96\" height=\"24\"></a></p>",
+                "<p><a href=\"https://example.test/latest\">Latest news</a> | <a href=\"https://example.test/network\">LinkedIn</a></p>",
+                "<blockquote type=\"cite\"><p>Where is the restore log?</p></blockquote></body></html>\r\n",
+                "--rel\r\nContent-Type: image/png; name=banner.png\r\nContent-ID: <banner@barbican.test>\r\n",
+                "Content-Disposition: inline; filename=banner.png\r\nContent-Transfer-Encoding: base64\r\n\r\n{png}\r\n--rel--\r\n--alt--\r\n"
+            ), prefix = prefix, root = root, i = i, reply = reply, png = PNG);
+            let (blob, _) = alice.upload(raw.into_bytes(), "message/rfc822").unwrap();
+            let response = alice.call(json!([["Email/import", {"accountId": alice.account, "emails": {"fixture": {
+                "blobId": blob, "mailboxIds": {inbox.clone(): true}, "keywords": {"$seen": true},
+                "receivedAt": format!("2026-12-04T10:03:{i:02}Z"),
+            }}}, "import"]])).unwrap();
+            let id = response[0][1]["created"]["fixture"]["id"].as_str().expect("import Outlook fixture").to_string();
+            cleanup.ids.push(id.clone());
+            ids.push(id);
+        }
+        let mut messages = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let main = i + 1 == size;
+            let (m, thread) = crate::msgload::fetch_for_open(&alice, id, main).unwrap();
+            if main { assert_eq!(thread.unwrap().len(), size); }
+            assert_eq!(m["htmlBody"][0]["type"], "text/html");
+            assert_eq!(m["attachments"][0]["cid"], "banner@barbican.test");
+            let prepared = crate::msgload::prepared_body(&alice, id, &m);
+            assert!(prepared.sanitized.contains("<strong>restore</strong>"));
+            assert!(prepared.sanitized.contains("data:image/png;base64,"));
+            assert!(prepared.text.contains("automatically generated"));
+            let (fallback, from_html) = crate::ui::reader_pane::body_of(&m);
+            assert!(from_html && fallback.contains("Latest news | LinkedIn"));
+            assert!(!fallback.contains("automatically generated") && !fallback.contains("https://"));
+            let mut demo = m.as_ref().clone();
+            demo["id"] = json!(format!("htmlcard-{i}"));
+            demo["threadId"] = json!("htmlcard-checklist");
+            demo["mailboxIds"] = json!({"a0-inbox": true});
+            demo["subject"] = json!("Checklist reply");
+            messages.push(demo);
+        }
+        if let Some(dir) = std::env::var_os("MDMAIL_LIVE_OUT") {
+            std::fs::write(std::path::Path::new(&dir).join(format!("thread-{size}.json")), serde_json::to_vec(&messages).unwrap()).unwrap();
+        }
+        eprintln!("{size} message(s): found the nested HTML, rendered the CID image, and converted the HTML to fallback text");
+    }
+    drop(cleanup);
+    assert_eq!([fixture_snapshot(&alice), fixture_snapshot(&bob)], before);
 }
 
 // Server notice requests used by the loopback fixture cleanup.
