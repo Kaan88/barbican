@@ -82,6 +82,8 @@ fn denied(key: &str) -> bool {
 
 /// Kept as this device has them once it holds several logins (Bulwark CROSS_ACCOUNT_VIEW_KEYS).
 const CROSS_ACCOUNT: &[&str] = &["enableUnifiedMailbox", "includeGroupInUnified", "unifiedCrossAccount"];
+
+fn publishable(key: &str, keep_cross: bool) -> bool { !keep_cross || !CROSS_ACCOUNT.contains(&key) }
 /// Maps keyed by Bulwark's account id: a pull takes only the pulling account's entry, a push
 /// carries only it (Bulwark PER_ACCOUNT_MAP_KEYS).
 const PER_ACCOUNT: &[&str] = &["preferredIdentityIds"];
@@ -497,14 +499,20 @@ impl DeviceState {
     /// A save of `prefs` at `now_ms`. A changed synced key is the owner's change (to push) only
     /// while [`tracking`](Self::tracking); else the settings are blocked (never pushed anywhere;
     /// the next pull starts over from defaults), held by the signed-in account if there is one.
-    pub fn saved(&mut self, prefs: &Map<String, Value>, now_ms: i64) -> Saved {
+    #[cfg(test)]
+    pub fn saved(&mut self, prefs: &Map<String, Value>, now_ms: i64) -> Saved { self.saved_for(prefs, now_ms, false) }
+
+    fn has_pending(&self, keep_cross: bool) -> bool { self.dirty.keys().any(|key| publishable(key, keep_cross)) }
+
+    fn saved_for(&mut self, prefs: &Map<String, Value>, now_ms: i64, keep_cross: bool) -> Saved {
         let mut out = Saved::default();
         let disabled = prefs.get(DISABLED_KEY) == Some(&json!(true));
         if self.disabled.is_some_and(|d| d != disabled) { out.toggled = Some(disabled); }
         self.disabled = Some(disabled);
         let now = view(prefs, self.owner.as_deref().or(self.active.as_deref()));
         let Some(seen) = self.seen.replace(now.clone()) else { return out };
-        let changed: std::collections::HashSet<_> = seen.keys().chain(now.keys()).filter(|k| seen.get(*k) != now.get(*k)).cloned().collect();
+        let changed: std::collections::HashSet<_> = seen.keys().chain(now.keys())
+            .filter(|k| publishable(k, keep_cross) && seen.get(*k) != now.get(*k)).cloned().collect();
         if changed.is_empty() { return out; }
         if self.tracking() {
             for k in changed {
@@ -555,12 +563,12 @@ impl DeviceState {
                 // a new account starts from defaults, not from what another left here (#1185)
                 self.blocked = false;
                 self.reset_base();
-                out.push = !foreign || !self.dirty.is_empty();
+                out.push = !foreign || self.has_pending(keep_cross);
             }
             Ok(Remote::Blob { manifest, settings }) => {
                 self.blocked = false;
                 out.changed |= self.merge_remote(prefs, &manifest, &settings, acct, owner, keep_cross);
-                out.push = !self.dirty.is_empty();
+                out.push = self.has_pending(keep_cross);
             }
         }
         self.remember_pending(prefs);
@@ -726,13 +734,14 @@ fn push_core(c: &Client, owner: &str, acct: &str, keep_cross: bool, now: &dyn Fn
             Remote::NotReady => return Err(NOT_READY.into()),
             _ => {}
         }
-        let guard = f.state.as_deref().ok_or("The server did not return the Inbox state.")?;
         let mut job = None;
         access(&mut |prefs, st| {
             job = st.prepare(prefs, owner, acct, &f.remote, now(), keep_cross);
             job.as_ref().is_some_and(|p| p.changed)
         });
         let Some(p) = job else { return Ok(false) };
+        if p.sent.is_empty() && f.remote != Remote::Nothing { return Ok(false); }
+        let guard = f.state.as_deref().ok_or("The server did not return the Inbox state.")?;
         match store(c, &p.blob, &p.updated, &f.parts, guard) {
             Ok(()) => {
                 access(&mut |_, st| { st.pushed(owner, acct, &p); false });
@@ -865,7 +874,8 @@ fn applied() { if let Some(f) = ON_APPLIED.get() { f(); } }
 pub fn local_saved(prefs: &Map<String, Value>) {
     if frozen() { return; }
     let s = with_state(|st| {
-        let s = st.saved(prefs, now_ms());
+        let keep = st.active.is_some() && keep_cross();
+        let s = st.saved_for(prefs, now_ms(), keep);
         if s.dirty || s.holder { persist(st); }
         s
     });
@@ -938,7 +948,8 @@ pub fn wait_flushes(max: std::time::Duration) {
 fn pending_push() -> Option<Active> {
     let a = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     if !may_push(a.settled, a.blocked, supported(&a.client), disabled()) { return None; }
-    with_state(|st| st.owner.as_deref() == Some(a.owner.as_str()) && !st.blocked && !st.dirty.is_empty()).then_some(a)
+    let keep = keep_cross();
+    with_state(|st| st.owner.as_deref() == Some(a.owner.as_str()) && !st.blocked && st.has_pending(keep)).then_some(a)
 }
 
 /// Before an account switch (Bulwark flushSync): the changes still waiting for the debounce go
@@ -1043,9 +1054,7 @@ fn schedule_push() {
 #[cfg_attr(test, allow(dead_code))]
 fn push_now() {
     if frozen() { return; }
-    let Some(a) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
-    if !may_push(a.settled, a.blocked, supported(&a.client), disabled()) { return; }
-    push_as(&a, true);
+    if let Some(a) = pending_push() { push_as(&a, true); }
 }
 
 /// Push to `a` (one push at a time). `check_gen`: only while `a` is still the account signed in
@@ -1692,13 +1701,37 @@ mod tests {
     }
 
     #[test]
+    fn device_local_keys_alone_never_trigger_a_sync_write() {
+        let log: Log = Default::default();
+        let (c, _) = fake(CAPS, Srv { meta: other_copy(json!({"enableUnifiedMailbox":false,"theme":"light"}),
+            "2026-11-25T10:00:00.000Z", "aaa"), ..Default::default() }, &log);
+        let mut st = state(Some("A"), None);
+        let mut prefs = obj(json!({"enableUnifiedMailbox":false}));
+        st.start(&prefs);
+        prefs.insert("enableUnifiedMailbox".into(), json!(true));
+        assert!(!st.saved_for(&prefs, 5, true).dirty);
+        // A stamp left by a single-login configuration is also skipped in multi-login mode.
+        st.dirty.insert("enableUnifiedMailbox".into(), json!(2));
+        assert!(!st.has_pending(true));
+        let pulled = st.settle(&mut prefs, "A", "a", fetch(&c).map(|result| result.remote), true);
+        assert!(!pulled.push);
+        assert_eq!(push_core(&c, "A", "a", true, &|| 6, &mut |f| { f(&mut prefs, &mut st); }), Ok(false));
+        assert!(sets(&log).is_empty());
+        assert_eq!(prefs["enableUnifiedMailbox"], true);
+        assert_eq!(prefs["theme"], "light");
+    }
+
+    #[test]
     fn a_multi_login_push_keeps_remote_device_preferences_even_after_a_retry() {
         let log: Log = Default::default();
         let first = other_copy(json!({"enableUnifiedMailbox":true,"unifiedCrossAccount":true}), "2026-11-25T09:00:00.000Z", "aaa");
         let second = other_copy(json!({"enableUnifiedMailbox":false,"unifiedCrossAccount":null}), "2026-11-25T10:00:00.000Z", "bbb");
         let (c, srv) = fake(CAPS, Srv { meta: first, others: vec![second], ..Default::default() }, &log);
         let mut st = state(Some("A"), None);
-        let mut prefs = obj(json!({"enableUnifiedMailbox":true,"includeGroupInUnified":true,"unifiedCrossAccount":true,"theme":"light"}));
+        let mut prefs = obj(json!({"enableUnifiedMailbox":true,"includeGroupInUnified":true,"unifiedCrossAccount":true,"theme":"dark"}));
+        st.start(&prefs);
+        prefs.insert("theme".into(), json!("light"));
+        st.saved_for(&prefs, 1, true);
         assert_eq!(push_core(&c, "A", "a", true, &|| 0, &mut |f| { f(&mut prefs, &mut st); }), Ok(true));
         assert_eq!(sets(&log).len(), 2);
         assert!(sets(&log).iter().all(|set| set[1]["ifInState"].is_string()));

@@ -33,6 +33,7 @@ pub(super) struct CalUi {
     no_calendar: bool,
     error: Option<String>,
     split_review: Vec<String>,
+    split_review_busy: bool,
     /// A reload was asked for while one ran.
     pub(super) again: bool,
     search_event: Option<String>,
@@ -66,6 +67,8 @@ impl ContactPreview {
         supports(session, calendar::CAL, account) && supports(session, crate::contacts::CAP, account)
     }
 }
+
+enum SplitDecision { Keep, Finish(cal_editor::FinishSplit), DemoFinish }
 
 /// What a write does once the server (or the demo) has it.
 enum Op {
@@ -195,12 +198,16 @@ impl Shell {
         if view { self.cal.page = Some(self.cal_new_page()); }
     }
 
+    fn cal_notes_login(&self) -> Option<String> {
+        match &self.session {
+            Session::Live { client, .. } => Some(client.state_key()),
+            Session::Demo { account } => Some(format!("demo:{account}")),
+            _ => None,
+        }
+    }
+
     fn cal_bind_notes(&mut self) {
-        let login = match &self.session {
-            Session::Live { client, .. } => client.state_key(),
-            Session::Demo { account } => format!("demo:{account}"),
-            _ => return,
-        };
+        let Some(login) = self.cal_notes_login() else { return };
         if let Some(page) = self.cal.page.as_mut() {
             page.task_notes = self.cal.notes_by_login.entry(login).or_default().clone();
         }
@@ -393,7 +400,7 @@ impl Shell {
                     let view = crate::livesync::View::Calendar;
                     let gen = crate::livesync::begin_load(view);
                     std::thread::spawn(move || {
-                        let split_recovery = cal_editor::reconcile_split(&c);
+                        let split_recovery = cal_editor::pending_splits(&c);
                         let res = calendar::fetch_all(&c);
                         let recs = cal_extra::subscriptions(&c);
                         let subs = cal_extra::subscription_calendars(&recs);
@@ -712,12 +719,9 @@ impl Shell {
             }
             Act::New(s, e, all_day) => if let Err(t) = self.cal_open_new(s, e, all_day) { self.status = t; },
             Act::Edit(id) => if let Err(t) = self.cal_open_editor(&id) { self.status = t; },
-            Act::ReviewSplit => if let Some(id) = self.cal.split_review.first().cloned() {
-                match self.cal_open_editor(&id) {
-                    Ok(()) => self.cal.split_review.rotate_left(1),
-                    Err(error) => self.status = error,
-                }
-            },
+            Act::PreviewSplit => self.cal_preview_split(),
+            Act::ConfirmSplit(plan) => self.cal_resolve_split(plan.map_or(SplitDecision::DemoFinish, SplitDecision::Finish)),
+            Act::KeepOriginalSplit => self.cal_resolve_split(SplitDecision::Keep),
             Act::Select(id) => {
                 let d = if id.is_empty() { None } else { self.cal_details(&id) };
                 if let Some(p) = self.cal.page.as_mut() { p.details = d; }
@@ -774,6 +778,60 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    fn cal_preview_split(&mut self) {
+        let Some(id) = self.cal.split_review.first().cloned().filter(|_| !self.cal.split_review_busy) else { return };
+        if let Some(client) = self.cal_live() {
+            self.cal.split_review_busy = true;
+            std::thread::spawn(move || {
+                let result = cal_editor::review_finish_split(&client, &id);
+                post::hop(move |shell, cx| {
+                    if !shell.is_live(&client) { return; }
+                    shell.cal.split_review_busy = false;
+                    match result {
+                        Ok(plan) if shell.cal_on() && !shell.cal_modal() => {
+                            if let Some(page) = shell.cal.page.as_mut() { page.confirm_split(plan.summary.clone(), Some(plan)); }
+                        }
+                        Ok(_) => {}
+                        Err(error) => shell.status = error,
+                    }
+                    cx.request_redraw_all();
+                });
+            });
+        } else if let Session::Demo { .. } = self.session {
+            if let Some(page) = self.cal.page.as_mut() {
+                page.confirm_split("End “Standup” before 2026-11-25 09:00.\nKeep the new Standup series.".into(), None);
+            }
+        }
+    }
+
+    fn cal_resolve_split(&mut self, decision: SplitDecision) {
+        let Some(id) = self.cal.split_review.first().cloned().filter(|_| !self.cal.split_review_busy) else { return };
+        if let Some(client) = self.cal_live() {
+            if matches!(decision, SplitDecision::DemoFinish) { return; }
+            self.cal.split_review_busy = true;
+            std::thread::spawn(move || {
+                let result = match decision {
+                    SplitDecision::Finish(plan) => cal_editor::confirm_finish_split(&client, plan).map(|_| "Split finished.".into()),
+                    SplitDecision::Keep => cal_editor::keep_original_split(&client, &id),
+                    SplitDecision::DemoFinish => unreachable!(),
+                };
+                let recovery = cal_editor::pending_splits(&client);
+                post::hop(move |shell, cx| {
+                    if !shell.is_live(&client) { return; }
+                    shell.cal.split_review_busy = false;
+                    shell.status = match result { Ok(message) | Err(message) => message };
+                    shell.cal_split_recovery(recovery);
+                    shell.cal_load(true);
+                    cx.request_redraw_all();
+                });
+            });
+        } else if let Session::Demo { .. } = self.session {
+            self.cal.split_review.remove(0);
+            if let Some(page) = self.cal.page.as_mut() { page.split_review = !self.cal.split_review.is_empty(); }
+            self.status = if matches!(decision, SplitDecision::Keep) { "Original series kept." } else { "Split finished." }.into();
+        }
+    }
+
     /// A view picked on the page is what the calendar opens in next time (Bulwark persists the
     /// one viewMode the Settings row shows). Tasks is not one of the row's choices: it is kept
     /// out of it.
@@ -786,8 +844,11 @@ impl Shell {
     fn cal_write(&mut self, op: Op, ok: String) {
         self.cal_bind_notes();
         let note = match (&op, self.cal.page.as_mut()) {
-            (Op::TaskPatch(id, patch), Some(page)) => patch.get("description").and_then(Value::as_str)
-                .map(|text| (id.clone(), text.to_string(), page.note_submitted(id, text))),
+            (Op::TaskPatch(id, patch), Some(page)) => patch.get("description").and_then(Value::as_str).map(|text| {
+                let server_note = self.cal.events.iter().find(|event| event["id"] == *id)
+                    .and_then(|event| event["description"].as_str()).unwrap_or("");
+                (id.clone(), text.to_string(), page.note_submitted(id, text, server_note))
+            }),
             _ => None,
         };
         // only the editor's own save closes the editor (an answer, a colour or a move landing
@@ -811,17 +872,11 @@ impl Shell {
                     .map(|n| written.store(n, std::sync::atomic::Ordering::Relaxed));
                 let done = move |res: writeq::Res| {
                     post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) {
-                            if let Some((id, _, ticket)) = note {
-                                if let Some(notes) = sh.cal.notes_by_login.get(&c.state_key()) {
-                                    notes.borrow_mut().finish(&id, ticket, res.is_ok());
-                                }
-                            }
-                            return;
+                        if let Some(note) = note { sh.cal_note_finished(&c.state_key(), note, &res); }
+                        if sh.is_live(&c) {
+                            let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
+                            sh.cal_written(res, message, save);
                         }
-                        sh.cal_bind_notes();
-                        let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
-                        sh.cal_written(res, message, save, note);
                         cx.request_redraw_all();
                     });
                 };
@@ -830,25 +885,30 @@ impl Shell {
             _ => {
                 let res = self.cal_run_demo(op, &me);
                 let message = save_confirmation(ok, res.as_ref().copied().unwrap_or_default());
-                self.cal_written(res.map(|_| ()), message, save, note);
+                let res = res.map(|_| ());
+                if let (Some(note), Some(login)) = (note, self.cal_notes_login()) { self.cal_note_finished(&login, note, &res); }
+                self.cal_written(res, message, save);
             }
+        }
+    }
+
+    fn cal_note_finished(&mut self, login: &str, (id, text, ticket): (String, String, u64), res: &Result<(), String>) {
+        let Some(notes) = self.cal.notes_by_login.get(login) else { return };
+        let failed_baseline = notes.borrow_mut().finish(&id, ticket, res.is_ok().then_some(text.as_str()));
+        if self.cal_notes_login().as_deref() != Some(login) { return; }
+        if let Err(error) = res {
+            if let Some(acknowledged) = failed_baseline {
+                if let Some(page) = self.cal.page.as_mut() { page.show_note_failure(&id, &acknowledged); }
+                self.status = format!("Could not save task notes: {error}");
+            }
+        } else if let Some(event) = self.cal.events.iter_mut().find(|event| event["id"] == id) {
+            event["description"] = json!(text);
         }
     }
 
     /// A write is done (or failed): the editor closes or says why not after its own save
     /// (`save`), the data is read again.
-    fn cal_written(&mut self, res: Result<(), String>, ok: String, save: bool, note: Option<(String, String, u64)>) {
-        if let Some((id, text, ticket)) = note {
-            let event = self.cal.events.iter_mut().find(|event| event["id"] == id);
-            let mut server_note = String::new();
-            if let Some(event) = event {
-                if res.is_ok() { event["description"] = json!(text); }
-                server_note = event["description"].as_str().unwrap_or("").to_owned();
-            }
-            if let Some(page) = self.cal.page.as_mut() {
-                page.note_finished(&id, ticket, res.is_ok(), &server_note);
-            }
-        }
+    fn cal_written(&mut self, res: Result<(), String>, ok: String, save: bool) {
         if let Some(p) = self.cal.page.as_mut() {
             p.busy = None;
             if save { p.editor_done(res.clone()); }
@@ -1646,9 +1706,9 @@ impl Shell {
                 self.cal_split_recovery(cal_editor::SplitRecovery { review: vec!["s-standup".into()], error: None });
                 Act::Range
             }
-            "review-original" if demo::mockups() => {
+            "split-action" if demo::mockups() && matches!(arg, "finish" | "keep") => {
                 let page = self.cal.page.as_mut().unwrap();
-                let Some(button) = page.split_review_button() else { return "error no review button".into(); };
+                let Some(button) = page.split_review_button(arg == "finish") else { return "error no review button".into(); };
                 page.press(button.cx(), button.cy(), 1);
                 page.release(button.cx(), button.cy())
             }
@@ -1684,6 +1744,21 @@ impl Shell {
                 (Some(id), Some(s), Some(e)) => Act::Resize(id, s, e, word(3).parse().unwrap_or(2)),
                 _ => return "usage: cal resize ID START END [scope]".into(),
             },
+            "tp" if demo::mockups() && arg.starts_with("fail-note ") => {
+                self.cal_bind_notes();
+                let text = arg["fail-note ".len()..].to_owned();
+                let page = self.cal.page.as_mut().unwrap();
+                let Some(panel) = page.task_panel.as_mut() else { return "error no task panel".into(); };
+                let id = panel.id.clone();
+                let acknowledged = panel.written().notes.clone();
+                panel.set_notes(&text);
+                let ticket = page.note_submitted(&id, &text, &acknowledged);
+                if let Some(login) = self.cal_notes_login() {
+                    self.cal_note_finished(&login, (id, text, ticket), &Err("Demo notes write failed.".into()));
+                }
+                Act::Redraw
+            }
+            "tp" if arg == "retry" && demo::mockups() => self.cal.page.as_mut().unwrap().retry_note(),
             "tp" => {
                 let page = self.cal.page.as_mut().unwrap();
                 let (what, val) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
@@ -2117,7 +2192,7 @@ mod tests {
     }
 
     #[test]
-    fn notes_follow_the_login_across_page_resets_and_ignore_old_acknowledgements() {
+    fn a_late_note_failure_restores_the_reopened_logins_acknowledged_text_and_offers_retry() {
         let mut shell = Shell::new(true);
         let install = |shell: &mut Shell, account| {
             shell.cal_reset();
@@ -2133,20 +2208,24 @@ mod tests {
         };
         install(&mut shell, 0);
         let page = shell.cal.page.as_mut().unwrap();
-        let old = page.note_submitted("same-task-id", "First");
-        let latest = page.note_submitted("same-task-id", "Keep Alice's text");
+        let old = page.note_submitted("same-task-id", "First", "From server");
+        let latest = page.note_submitted("same-task-id", "Keep Alice's text", "From server");
         install(&mut shell, 1);
         assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes"], "From server");
-        let alice = shell.cal.notes_by_login["demo:0"].clone();
-        assert!(!alice.borrow_mut().finish("same-task-id", old, true));
-        assert!(alice.borrow_mut().finish("same-task-id", latest, false));
+        shell.cal_note_finished("demo:0", ("same-task-id".into(), "First".into(), old), &Ok(()));
         install(&mut shell, 0);
+        assert_eq!(shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap().written().notes, "Keep Alice's text");
+        // Delivery from the old connection after A → B → A.
+        shell.cal_note_finished("demo:0", ("same-task-id".into(), "Keep Alice's text".into(), latest), &Err("offline".into()));
+        assert!(shell.status.contains("offline"));
         let page = shell.cal.page.as_mut().unwrap();
+        assert_eq!(page.task_panel.as_ref().unwrap().written().notes, "First");
         assert_eq!(page.panel_summary().unwrap()["notes"], "Keep Alice's text");
-        let Act::TaskPatch(_, patch) = page.close_task_panel() else { panic!("failed notes should be available to retry") };
+        assert_eq!(page.panel_summary().unwrap()["notes_retry"], true);
+        let Act::TaskPatch(_, patch) = page.retry_note() else { panic!("failed notes should be available to retry") };
         assert_eq!(patch["description"], "Keep Alice's text");
         install(&mut shell, 1);
-        assert!(alice.borrow_mut().finish("same-task-id", latest, true));
+        shell.cal_note_finished("demo:0", ("same-task-id".into(), "Keep Alice's text".into(), latest), &Ok(()));
         install(&mut shell, 0);
         assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes"], "From server");
     }

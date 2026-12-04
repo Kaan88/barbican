@@ -686,7 +686,11 @@ fn address_parts_for(a: &Value, show_all_street_parts: bool) -> (String, String,
     };
     let flat = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let or = |a: String, b: String| if a.is_empty() { b } else { a };
-    (or(flat("street"), comp(STREET_KINDS, show_all_street_parts)),
+    let street = if show_all_street_parts { comp(STREET_KINDS, true) } else {
+        a["components"].as_array().into_iter().flatten().find(|part| part["kind"] == "name")
+            .and_then(|part| part["value"].as_str()).unwrap_or("").to_string()
+    };
+    (or(flat("street"), street),
      or(flat("locality"), comp(&["locality"], false)), or(flat("region"), comp(&["region"], false)),
      or(flat("postcode"), comp(&["postcode"], false)), or(flat("country"), comp(&["country"], false)))
 }

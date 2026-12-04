@@ -1,8 +1,8 @@
-# A bonus occurrence has a disabled split option, and recovery opens the original series.
+# Bonus dates disable the split option. Recovery asks before finishing and has a Keep original action.
 mock = "cal-week"
 demo = "mockups"
 theme = "dark"
-steps = ["cal open", "cal view week", "cal demo split-review", "cal edit s-standup|2026-11-25T09:00:00", "cal save", 'cal state ?? This occurrence is outside the main repeat rule.', "sleep 0.35", "hover 640 400", "sleep 1.1", 'shell ?? This occurrence is outside the main repeat rule.', "key 2", 'cal state ?? "ask":true', "cal cancel", "sleep 0.3", "cal review-original", 'cal state ?? "start":"2026-11-02 09:00:00"', "cal cancel", 'cal state ?? "split_review":true']
+steps = ["cal open", "cal view week", "cal demo split-review", "cal edit s-standup|2026-11-25T09:00:00", "cal save", 'cal state ?? This occurrence is outside the main repeat rule.', "sleep 0.35", "hover 640 400", "sleep 1.1", 'shell ?? This occurrence is outside the main repeat rule.', "key 2", 'cal state ?? "ask":true', "cal cancel", "sleep 0.3", "cal split-action finish", 'cal state ?? End “Standup” before 2026-11-25 09:00', "key Escape", 'cal state ?? "split_review":true', "cal split-action keep", 'cal state ?? Original series kept.', 'cal state ?? "split_review":false', "cal demo split-review", "sleep 0.3", "cal split-action finish", "key Right", "key Enter", 'cal state ?? Split finished.', "cal demo split-review"]
 
 [[probe]]
 id = "CAL.header"

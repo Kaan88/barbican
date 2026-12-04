@@ -137,7 +137,9 @@ pub enum Act {
     New(NaiveDateTime, NaiveDateTime, bool),
     /// Open the editor for an occurrence (its id).
     Edit(String),
-    ReviewSplit,
+    PreviewSplit,
+    ConfirmSplit(Option<crate::cal_editor::FinishSplit>),
+    KeepOriginalSplit,
     /// An occurrence was picked (its id; empty: nothing): the details follow it.
     Select(String),
     Save(Box<SaveReq>),
@@ -207,7 +209,7 @@ enum Hit {
     Cal(usize), Sec(u8), TaskList(usize),
     Event(String), Slot(NaiveDateTime), Cell(NaiveDate), More1(NaiveDate), DayHead(NaiveDate),
     Row(String), TaskBox(String), TaskRow(String), TaskAdd, TaskClose,
-    DetailsEdit, DetailsMore, ReviewSplit, Rsvp(usize), RsvpNote,
+    DetailsEdit, DetailsMore, PreviewSplit, KeepOriginalSplit, Rsvp(usize), RsvpNote,
     ScopeOpt(i32), ScopeCancel, ConfirmYes, ConfirmNo,
     Menu(usize),
     /// A day's marker of the events above (true) or below the shown hours; the gutter's switch
@@ -230,6 +232,7 @@ enum Ask {
     SaveScope,
     /// Unsubscribe from a webcal calendar (its id): sure?
     Unsubscribe(String),
+    FinishSplit { summary: String, plan: Option<crate::cal_editor::FinishSplit> },
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +301,7 @@ enum MenuAct { Refresh, GoToday, Prev, Next, View(View), Import, ImportUrl, Subs
 struct TaskNoteDraft {
     ticket: u64,
     text: String,
+    acknowledged: (u64, String),
     failed: bool,
 }
 
@@ -308,11 +312,17 @@ pub(super) struct TaskNotes {
 }
 
 impl TaskNotes {
-    pub(super) fn finish(&mut self, id: &str, ticket: u64, acknowledged: bool) -> bool {
-        let Some(draft) = self.drafts.get_mut(id) else { return false };
-        if draft.ticket != ticket { return false; }
-        if acknowledged { self.drafts.remove(id); } else { draft.failed = true; }
-        true
+    /// On a failed current write, return the last text the server acknowledged.
+    pub(super) fn finish(&mut self, id: &str, ticket: u64, saved: Option<&str>) -> Option<String> {
+        let draft = self.drafts.get_mut(id)?;
+        if let Some(text) = saved {
+            if draft.ticket == ticket { self.drafts.remove(id); }
+            else if ticket > draft.acknowledged.0 { draft.acknowledged = (ticket, text.into()); }
+        } else if draft.ticket == ticket {
+            draft.failed = true;
+            return Some(draft.acknowledged.1.clone());
+        }
+        None
     }
 }
 
@@ -831,28 +841,32 @@ impl Page {
             tp.set_locked(locked);
             if let Some(draft) = self.task_notes.borrow().drafts.get(&id) {
                 tp.set_notes(&draft.text);
-                if !draft.failed { tp.set_notes_base(&draft.text); }
+                if draft.failed { tp.notes_failed(&draft.acknowledged.1); }
+                else { tp.set_notes_base(&draft.text); }
             }
             self.task_panel = Some(tp);
         }
     }
 
     /// Keep the submitted note available even when Tasks hides or replaces its panel.
-    pub(super) fn note_submitted(&mut self, id: &str, note: &str) -> u64 {
+    pub(super) fn note_submitted(&mut self, id: &str, note: &str, server_note: &str) -> u64 {
         let mut notes = self.task_notes.borrow_mut();
         notes.sequence += 1;
         let ticket = notes.sequence;
-        notes.drafts.insert(id.into(), TaskNoteDraft { ticket, text: note.into(), failed: false });
+        let acknowledged = notes.drafts.get(id).map_or_else(|| (0, server_note.into()), |draft| draft.acknowledged.clone());
+        notes.drafts.insert(id.into(), TaskNoteDraft { ticket, text: note.into(), acknowledged, failed: false });
+        if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) { panel.notes_submitted(); }
         ticket
     }
 
-    pub(super) fn note_finished(&mut self, id: &str, ticket: u64, acknowledged: bool, server_note: &str) {
-        let current = self.task_notes.borrow_mut().finish(id, ticket, acknowledged);
-        if current && !acknowledged {
-            if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) {
-                panel.set_notes_base(server_note);
-            }
-        }
+    pub(super) fn show_note_failure(&mut self, id: &str, acknowledged: &str) {
+        if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) { panel.notes_failed(acknowledged); }
+    }
+
+    pub(super) fn retry_note(&mut self) -> Act {
+        let Some(panel) = self.task_panel.as_mut() else { return Act::None };
+        let act = panel.retry_notes();
+        self.panel_act(act)
     }
 
     /// What the task panel asked for.
@@ -960,8 +974,14 @@ impl Page {
         self.tip_for(h, *r)
     }
 
-    pub fn split_review_button(&self) -> Option<Rect> {
-        self.hits.iter().find_map(|(hit, rect)| (*hit == Hit::ReviewSplit).then_some(*rect))
+    pub fn split_review_button(&self, finish: bool) -> Option<Rect> {
+        let hit = if finish { Hit::PreviewSplit } else { Hit::KeepOriginalSplit };
+        self.hits.iter().find_map(|(kind, rect)| (*kind == hit).then_some(*rect))
+    }
+
+    pub(super) fn confirm_split(&mut self, summary: String, plan: Option<crate::cal_editor::FinishSplit>) {
+        self.confirm_focus = super::confirm::Choice::Cancel;
+        self.ask = Some(Ask::FinishSplit { summary, plan });
     }
 
     /// Every icon-only button on screen with its tip, in reading order: the keyboard's stops of
@@ -977,7 +997,8 @@ impl Page {
         use crate::ui::tips::{self as tip, Cmd};
         if self.editor.is_some() || self.ask.is_some() || self.menu.is_some() || self.ctx.is_some() { return None; }
         let text = match h {
-            Hit::ReviewSplit => "Open original series".into(),
+            Hit::PreviewSplit => "Finish split".into(),
+            Hit::KeepOriginalSplit => "Keep original".into(),
             Hit::Prev => tip::keyed(match self.view { View::Day => "Previous day", View::Month => "Previous month", _ => "Previous week" }, Cmd::CalPrev),
             Hit::Next => tip::keyed(match self.view { View::Day => "Next day", View::Month => "Next month", _ => "Next week" }, Cmd::CalNext),
             Hit::Today => tip::keyed("Go to today", Cmd::CalToday),
@@ -1372,9 +1393,10 @@ impl Page {
             Hit::DetailsEdit => match self.details.as_ref().map(|d| d.id.clone()) { Some(id) => Act::Edit(id), None => Act::None },
             Hit::DetailsMore => match self.sel.clone() { Some(id) => self.ask_delete(id), None => Act::None },
             Hit::ScopeOpt(n) => self.answer_scope(n),
-            Hit::ReviewSplit => Act::ReviewSplit,
+            Hit::PreviewSplit => Act::PreviewSplit,
+            Hit::KeepOriginalSplit => Act::KeepOriginalSplit,
             Hit::ScopeCancel | Hit::ConfirmNo => { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } Act::Redraw }
-            Hit::ConfirmYes => match self.ask.take() { Some(Ask::Delete(id)) => Act::Delete(id, 2), Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id), _ => Act::Redraw },
+            Hit::ConfirmYes => match self.ask.take() { Some(Ask::Delete(id)) => Act::Delete(id, 2), Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id), Some(Ask::FinishSplit { plan, .. }) => Act::ConfirmSplit(plan), _ => Act::Redraw },
             _ => Act::Redraw,
         }
     }
@@ -1685,6 +1707,7 @@ impl Page {
                     Some(Key::Answer(Choice::Action)) => match self.ask.take() {
                         Some(Ask::Delete(id)) => Act::Delete(id, 2),
                         Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id),
+                        Some(Ask::FinishSplit { plan, .. }) => Act::ConfirmSplit(plan),
                         _ => Act::Redraw,
                     },
                     None => Act::None,
@@ -1770,7 +1793,7 @@ impl Page {
 
     fn split_review_height(&self) -> f32 {
         if !self.split_review { return 0.0; }
-        if self.content.w < 460.0 { 64.0 } else { 40.0 }
+        if self.content.w < 570.0 { 64.0 } else { 40.0 }
     }
 
     fn recurrence_notice_height(&self) -> f32 {
@@ -1794,15 +1817,18 @@ impl Page {
             let h = self.split_review_height().min(body.h);
             let notice = Rect::new(body.x, body.y, body.w, h);
             let stacked = h > 40.0;
-            let label = "Open original";
-            let width = overlay::dialog_button_w(p, label);
-            let button = Rect::new(notice.right() - width - 12.0, notice.bottom() - 33.0, width, 26.0);
             p.fill(notice, mix(pal.warn, pal.page, 0.9));
-            let text_width = if stacked { notice.w - 24.0 } else { button.x - notice.x - 24.0 };
+            let mut right = notice.right() - 12.0;
+            for (label, hit) in [("Finish split", Hit::PreviewSplit), ("Keep original", Hit::KeepOriginalSplit)] {
+                let width = overlay::dialog_button_w(p, label);
+                let button = Rect::new(right - width, notice.bottom() - 33.0, width, 26.0);
+                overlay::draw_dialog_button(p, pal, button, label, false, self.hover.as_ref() == Some(&hit), self.pressed.as_ref() == Some(&hit));
+                self.hits.push((hit, button));
+                right = button.x - 8.0;
+            }
+            let text_width = if stacked { notice.w - 24.0 } else { right - notice.x - 12.0 };
             p.text(Face::Ui, m.text_small, notice.x + 12.0, notice.y + 18.0,
                 crate::cal_editor::SPLIT_REVIEW_NOTICE, pal.text, text_width.max(0.0));
-            overlay::draw_dialog_button(p, pal, button, label, false, self.hover == Some(Hit::ReviewSplit), self.pressed == Some(Hit::ReviewSplit));
-            self.hits.push((Hit::ReviewSplit, button));
             body.y += h;
             body.h -= h;
         }
@@ -1989,6 +2015,7 @@ impl Page {
             Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
             Ask::Delete(_) => ("Delete this event?", "If you organise it, guests are told.\nThe event is removed from the calendar.", vec![]),
             Ask::Unsubscribe(_) => ("Unsubscribe from this calendar?", "The calendar and its events leave mdmail.\nThe web calendar itself is not changed.", vec![]),
+            Ask::FinishSplit { summary, .. } => ("Finish this split?", summary, vec![]),
         };
         let w = self.win;
         if opts.is_empty() {
@@ -1997,7 +2024,7 @@ impl Page {
                     .filter(|name| !name.trim().is_empty()).map(|name| format!("Delete “{name}”?")).unwrap_or_else(|| title.into())
             } else { title.into() };
             let title = if let Ask::Unsubscribe(id) = &ask { self.cals.iter().find(|c| &c.id == id).map(|c| format!("Unsubscribe from \u{201c}{}\u{201d}?", c.name)).unwrap_or(title) } else { title };
-            let action = if matches!(ask, Ask::Unsubscribe(_)) { "Unsubscribe" } else { "Delete" };
+            let action = match ask { Ask::Unsubscribe(_) => "Unsubscribe", Ask::FinishSplit { .. } => "Finish split", _ => "Delete" };
             let hover = match self.hover { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None };
             let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, action, hover, self.pressed == Some(Hit::ConfirmYes), self.confirm_focus);
             self.hits.push((Hit::ConfirmYes, del));
@@ -2955,7 +2982,7 @@ impl Page {
             "calendars": self.cals.iter().map(|c| serde_json::json!({"id": c.id, "name": c.name, "shown": c.shown, "writable": c.writable})).collect::<Vec<_>>(),
             "tasks": self.tasks.len(), "tasks_enabled": self.tasks_enabled, "task_focus": self.task_focus,
             "ask": self.ask.is_some(), "following_refusal": self.following_refusal.filter(|_| self.ask.is_some()),
-            "split_review": self.split_review, "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
+            "split_review": self.split_review, "split_preview": match &self.ask { Some(Ask::FinishSplit { summary, .. }) => Some(summary), _ => None }, "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
             "hours": [self.grid_hours().0, self.grid_hours().1], "all_hours": self.all_hours, "days": self.grid_days().iter().map(|d| d.to_string()).collect::<Vec<_>>(),
             "tinted": self.tinted, "month_style": self.month_style, "free_scroll": self.free_scroll, "hover_delay": self.hover_delay, "peek": self.peek,
             "scroll": self.scroll,
@@ -3262,8 +3289,8 @@ mod tests {
         let Act::TaskPatch(id, patch) = page.apply_prefs(&preferences, false) else { panic!("expected a write") };
         assert_eq!(patch["description"], "Unsaved text");
         assert!(page.task_panel.is_none() && !page.tasks_enabled);
-        let first = page.note_submitted(&id, "Unsaved text");
-        page.note_finished(&id, first, false, "Server notes");
+        let first = page.note_submitted(&id, "Unsaved text", "Server notes");
+        assert_eq!(page.task_notes.borrow_mut().finish(&id, first, None).as_deref(), Some("Server notes"));
         assert_eq!(page.task_notes.borrow().drafts[&id].text, "Unsaved text");
 
         preferences.tasks = true;
@@ -3271,12 +3298,13 @@ mod tests {
         page.tasks.push(item);
         page.select_task(Some(id.clone()));
         assert_eq!(page.panel_summary().unwrap()["notes"], "Unsaved text");
-        let Act::TaskPatch(_, retry) = page.close_task_panel() else { panic!("expected the retained note to be retried") };
+        assert_eq!(page.panel_summary().unwrap()["notes_retry"], true);
+        let Act::TaskPatch(_, retry) = page.retry_note() else { panic!("expected the retained note to be retried") };
         assert_eq!(retry["description"], "Unsaved text");
-        let second = page.note_submitted(&id, "Unsaved text");
-        page.note_finished(&id, first, true, "Unsaved text");
+        let second = page.note_submitted(&id, "Unsaved text", "Server notes");
+        page.task_notes.borrow_mut().finish(&id, first, Some("Unsaved text"));
         assert!(page.task_notes.borrow().drafts.contains_key(&id));
-        page.note_finished(&id, second, true, "Unsaved text");
+        page.task_notes.borrow_mut().finish(&id, second, Some("Unsaved text"));
         assert!(!page.task_notes.borrow().drafts.contains_key(&id));
     }
 

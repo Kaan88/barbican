@@ -269,33 +269,35 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
     let values = [&field.a, &field.b, &field.c, &field.d, &field.e];
     let before = [&old.a, &old.b, &old.c, &old.d, &old.e];
     let mut parts = address.get("components").and_then(Value::as_array).cloned().unwrap_or_default();
-    let full_only = !old.a.trim().is_empty() && old.a == field.a
-        && before[1..].iter().all(|v| v.is_empty())
+    let full_only = !old.a.trim().is_empty() && before[1..].iter().all(|v| v.is_empty())
         && address.get("street").and_then(Value::as_str).is_none_or(str::is_empty)
-        && !parts.iter().any(|p| component_kind(p, crate::vcard::STREET_KINDS))
+        && !parts.iter().any(|p| p["kind"] == "name")
         && ["full", "fullAddress"].iter().any(|k| address.get(*k).and_then(Value::as_str) == Some(old.a.as_str()));
+    if full_only && old.a != field.a {
+        for key in ["full", "fullAddress"] {
+            if address.get(key).and_then(Value::as_str) == Some(old.a.as_str()) { address.remove(key); }
+        }
+    }
     let mut structured = false;
     for ((key, old), value) in ["street", "locality", "region", "postcode", "country"].into_iter().zip(before).zip(values) {
         let value = value.trim();
         if value == old.trim() { continue; }
-        let kinds = if key == "street" { crate::vcard::STREET_KINDS } else { std::slice::from_ref(&key) };
+        let kind = if key == "street" { "name" } else { key };
+        let kinds = std::slice::from_ref(&kind);
         if address.get(key).and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
             if !value.is_empty() {
                 address.insert(key.into(), json!(value));
                 continue;
             }
             address.remove(key);
+            if key == "street" { continue; }
         }
         structured = true;
-        if key == "street" || value.is_empty() {
-            // Replace the street's components while leaving the PO box and extended address in place.
-            parts.retain(|part| !component_kind(part, kinds));
-        }
-        let kind = if key == "street" { "name" } else { key };
+        if key != "street" && value.is_empty() { parts.retain(|part| !component_kind(part, kinds)); }
         set_component(&mut parts, kinds, kind, "AddressComponent", value);
     }
     if structured {
-        if full_only { parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a})); }
+        if full_only && old.a == field.a { parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a})); }
         address.insert("components".into(), json!(parts));
     }
 }
@@ -367,7 +369,13 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
                     }
                     patched
                 } else { e };
-                if name == "address" { edit_address(&mut e, original, fl); }
+                if name == "address" {
+                    edit_address(&mut e, original, fl);
+                    let has_components = e.get("components").and_then(Value::as_array).is_some_and(|parts| !parts.is_empty());
+                    let has_address = ["street", "locality", "region", "postcode", "country", "postOfficeBox", "extendedAddress", "full", "fullAddress"]
+                        .iter().any(|key| e.get(*key).and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty()));
+                    if !has_components && !has_address { continue; }
+                }
                 m.insert(k, Value::Object(e));
             }
         }
@@ -401,7 +409,6 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
         Ok(Some(e))
     })?);
     out.insert("addresses".into(), section("address", "addresses", "a", &|fl, mut e| {
-        if [&fl.a, &fl.b, &fl.c, &fl.d, &fl.e].iter().all(|v| v.trim().is_empty()) { return Ok(None); }
         e.entry("isOrdered").or_insert(json!(false));
         e.insert("@type".into(), json!("Address"));
         ctx_or_label(fl, &mut e);
@@ -1301,6 +1308,34 @@ mod tests {
         let edited = build_card(Some(&original), &form, &fields).unwrap();
         let (street, city, ..) = crate::vcard::address_parts(&edited["addresses"]["home"]);
         assert_eq!((street.as_str(), city.as_str()), ("12 Example St, Apt 4", "Paris"));
+    }
+
+    #[test]
+    fn street_edits_preserve_other_components_and_keep_a_partially_empty_address() {
+        let original = json!({"id":"card","addresses":{"home":{"components":[
+            {"kind":"postOfficeBox","value":"Box 2"},
+            {"kind":"name","value":"Old Street","phonetic":"old"},
+            {"kind":"number","value":"12"},
+            {"kind":"extension","value":"Unit A"}
+        ]}}});
+        let (form, mut fields) = editor_of(Some(&original));
+        let address = fields.iter_mut().find(|field| field.section == "address").unwrap();
+        assert_eq!(address.a, "Old Street");
+        address.a = "New Street".into();
+        let edited = build_card(Some(&original), &form, &fields).unwrap();
+        let mut expected = original["addresses"]["home"]["components"].clone();
+        expected[1]["value"] = json!("New Street");
+        assert_eq!(edited["addresses"]["home"]["components"], expected);
+
+        fields.iter_mut().find(|field| field.section == "address").unwrap().a.clear();
+        let edited = build_card(Some(&original), &form, &fields).unwrap();
+        expected.as_array_mut().unwrap().remove(1);
+        assert_eq!(edited["addresses"]["home"]["components"], expected);
+
+        let just_street = json!({"addresses":{"home":{"components":[{"kind":"name","value":"One street"}]}}});
+        let (form, mut fields) = editor_of(Some(&just_street));
+        fields.iter_mut().find(|field| field.section == "address").unwrap().a.clear();
+        assert_eq!(build_card(Some(&just_street), &form, &fields).unwrap()["addresses"], Value::Null);
     }
 
     #[test]

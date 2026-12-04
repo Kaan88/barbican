@@ -313,6 +313,11 @@ pub(crate) fn has_rule_start(start: NaiveDateTime, rule: &Rule, at: NaiveDateTim
         .is_some_and(|end| !rule_starts_in(start, rule, at, end, 1, true).0.is_empty())
 }
 
+pub(crate) fn has_exclusion_start(start: NaiveDateTime, rule: &Rule, at: NaiveDateTime) -> bool {
+    at >= start && at.checked_add_signed(Duration::nanoseconds(1))
+        .is_some_and(|end| !rule_starts_in(start, rule, at, end, 1, false).0.is_empty())
+}
+
 fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: NaiveDateTime, max: usize, seed: bool) -> (Vec<NaiveDateTime>, bool) {
     let mut out = Vec::new();
     if start >= to || from >= to || max == 0 { return (out, false); }

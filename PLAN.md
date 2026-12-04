@@ -2388,6 +2388,42 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Dumped all 15 Settings pages with the current debug build in mockups mode on a throwaway profile. The window stayed in the background. The provider rows were demo fixtures. No Credential Manager or real Claude CLI access.
 - Updated the active backlog in ROADMAP.md and GAPS.md. The coordinator's briefs folder holds the remaining lanes in priority order. The catalogue and privacy checks passed. No code or build inputs changed, so cargo test was skipped.
 
+## v33-pin4 (2026-12-04)
+
+- Pin `mdshared-ui`, `mdshared-app` and `mdshared-text` to `d9b4e7cfee970fca9cdfaf43f49809e25484f00e`. The toolkit adds child-window reveal writes, keyed blended fills and batched text-area geometry without changing a public signature used by mdmail.
+- Composer spelling selects intersecting words by visible byte range and queries their geometry as a batch. The folded-quote pill measures only enough rows to reach its docked position. Inline thumbnails still follow image references anywhere in the draft.
+- Render-only composer timing used spelling snapshots, an open quote with 3,000 lines and a 104,871-byte wrapped paragraph. The first pass measured typing at 127.3/153.7 → 33.3/35.8 ms and scrolling at 451.0/473.1 → 36.9/38.8 ms (median/p95). In reverse action order, typing was 157.2/169.0 → 31.6/33.6 ms and scrolling was 451.6/598.8 → 36.6/37.3 ms. Input handling, dictionary work, screenshots and presentation were outside the timed draw.
+- Use the toolkit's keyed rounded fill for the folder drop mark. On simulated Mica the Settings row's existing snapshot fade and direct-fill background both stepped by at most two levels per frame. Direct fill with ordinary icon and text drawing shifted label pixels by up to 170 levels in light and 39 in dark. The Settings rows keep the snapshot fade. Toolkit ask: expose premultiplied text and icon drawing through Painter, including safe handling of the frost marker.
+- Use toolkit `BOX`, `CLOCK`, `FILTER`, `GEAR`, `LOCK` and `SHIELD`. The existing key orientation and the assistant's two-spark mark match the mockups.
+- The first toolkit build exposed an empty parent bitmap for one WGC frame as reader and card WebViews returned from a popup. It happened with priming on in 5 of 24 repeated-park trials, one separate reader menu and one card menu. With priming off it happened in 4 of 12 accepted light repeated-park trials. Draw the existing still through the returning frame, including all its damage pieces. The corrected no-prime matrix recorded zero short excursions in 94 accepted captures. Reader and card GDI priming calls are removed. Their stills and the menu fade linger are needed for the transition.
+- Files keeps its park and show priming, plus the preview still and whole-slot draw on entry. Large PDF startup flashes affected 4 of 6 light and 4 of 6 dark trials with priming, and 3 of 6 in both themes without it. The recordings show the PDF startup colours and loading toolbar. No Files-list flash was identified in the guarded A/B. Each theme-switch surface ran six trials in each direction.
+- Windows automation adds a thread-local activation and focus veto for native WebView2 requests. Three early trials triggered the foreground watcher and were excluded. WGC could not start on a private desktop. The guarded comparison used throwaway profiles at 100% scale. Focused Mica and visible-to-visible child moves were outside the capture coverage.
+- Mockshot passed 85 of 85 probes across 20 light and dark screens. See `../review/img/v33-pin4/index.md` for the frame evidence, before and after screenshots, and raw timing samples.
+
+### v33-pin4 review
+
+- Compared guarded light and dark WGC recordings at 100% scale. The baseline uses `aaf3849` rebuilt with the automation focus veto as its only source change. The installed `mdmail.exe` was copied and hashed for provenance. Each move case records the native child rectangles before and after the action.
+- Opening or widening Assistant first parks the shown HTML pages with their stills in their original slots. The parent then paints the dock while the native pages are parked. The stills are cropped at their captured scale through the return frame. The move cases include both splitters, sidebar folding and unfolding, opening, closing and resizing Assistant, and scrolling an expanded HTML conversation card.
+- Main, the original branch and the delivered release recorded 0/22, 1/22 and 0/22 Assistant opening flashes. Resize recorded 1/44, 1/44 and 4/44, including three widening and one narrowing flash in the delivered run. A brief clip on Assistant close occurred in 12/22, 14/22 and 16/22. Both splitters, sidebar fold and unfold, and conversation scroll were clear in all three builds. Both parked-theme variants had zero blank returns in 24 trials per variant per build.
+- The delivered resize path reduces the nine flashes recorded with the opening-only workaround. Direct native hiding introduced blank returns. Keeping the pages offscreen throughout the transition avoided blank slots in all 66 Assistant opening and resize recordings. Remaining resize flashes are documented in `../review/img/v33-pin4/index.md`.
+- Spelling keys its cached marks on the document caret and its screen rectangle from the text draw. A regression test scrolls an 18 px text viewport with both scrollbars absent and checks both a line change and a two-pixel scroll.
+- Toolkit ask for #215. When a visible child moves or shrinks, write the current parent bitmap into the exposed strip of its old slot before applying placement. Exclude pixels occupied by other visible children.
+- The full suite passed 2,197 unit tests and two integration tests, with 38 ignored. Release built with zero warnings and all 20 light and dark mockshot probes passed.
+
+### v33-pin4 pin11 validation
+
+- Merged `33d0545`, then the small-window and AI rail tips `242acd1` and `ed5e78f`. Kept the toolkit pin and the upstream accessibility feature, layout, and input changes.
+- Restored direct Assistant layout. Scoped the GDI write to freshly drawn parent strips exposed by Assistant opening and resizing, sidebar dragging, and conversation scrolling. The native adapter clips the write to the area outside its now-positioned children. Close uses main's move-before-present order without adding a still or primer to that path.
+- The two guarded runs per build on `ed5e78f` main and the candidate gave 3/44 and 4/44 opening flashes, 8/88 and 4/88 resize flashes, and 12/44 and 21/44 close clips. Main's two close runs were 5/22 and 7/22. The candidate ran 9/22 and 12/22. The older `aaf3849` close runs measured 12/22 and 15/22. The close clip remains a follow-up and the evidence did not establish parity. Pin10 remains installed while the pin11 promotion is held.
+- The list splitter and card scroll each recorded 2/24 on main and 1/12 on the candidate. The sidebar splitter and fold/unfold had zero flashes. The candidate had no blank Assistant returns in 132 opening and resize captures. Raw timelines, crops and mockshots are in `../review/img/v33-pin4/index.md`.
+- The full suite passed 2,295 unit tests and both integration tests, with 43 ignored. The release built with zero warnings. Both use the dedicated lane target and throwaway test state.
+
+### v33-pin4 pin12 isolation
+
+- Restored the reader and conversation-card priming, still handling, and call sites from `ed5e78f`. The only runtime differences are the `d9b4e7c` toolkit pin, the keyed folder drop mark, batched spelling geometry, the spelling cache scroll key, and the toolkit glyphs. The foreground veto was added to the benchmark copies only.
+- Guarded main recorded 2 and 3 opening flashes per 22, 1 and 2 resize flashes per 44, and 7 and 14 close clips per 22. The candidate recorded 2 and 2 openings, 4 and 4 resizes, and 6 and 12 closes. Opening and close were within the main spread when pooled. Resize exceeded both main runs with main's app code restored. No further workaround was applied and pin10 stays installed.
+- The capture JSON, timelines and crops are in `../review/img/v33-pin4/index.md`. Raw captures were kept on D with the same 96 dpi, fixture, and background guard on every run.
+
 ## v33-airail
 
 - The Assistant button sits above Notifications and shows its selected state while the Mail panel is visible. Its click and keyboard activation share Ctrl+Shift+Y, including focus and the pending-approval close prompt.
@@ -2550,3 +2586,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Unacknowledged task notes follow the login and task across page resets. Editing a contact street keeps the PO box and extended address fields.
 - Merged origin/main at `ed5e78f`. Windows passed 2,311 unit and two integration tests, with 44 ignored in the full run. The release built with zero warnings.
 - The Alice loopback split check passed and restored Alice and Bob’s calendar and event IDs. All 14 probes passed across eight light and dark background captures, including the disabled split tooltip and Open original action. Composites are under `../review/img/v34-datasafe/round2/`.
+
+### Second Astra recheck
+
+- Calendar discovers interrupted splits from their journals. Finish split previews the cutoff and submits a state-guarded truncation after confirmation. Keep original deletes only a matching successor while the original is intact and keeps a successor edited elsewhere.
+- The scope chooser supports simple repeat rules. The server path reads the original again and rejects a date excluded by a rule or override.
+- Street edits patch the street component and keep addresses with other components. Late task-note failures restore the last acknowledged baseline on the matching login and expose Retry. Device-only preferences stay out of the settings sync queue.
+- Merged origin/main at `1f16055`. Windows passed 2,314 unit and two integration tests, with 44 ignored in the full run. The release built with zero warnings. A fake client interrupted two Alice splits, and both recovery choices passed against local Stalwart. Cleanup restored Alice and Bob’s original calendar and event IDs.
+- All 23 probes passed across ten light and dark background captures. Composites are under `../review/img/v34-datasafe/round3/`.

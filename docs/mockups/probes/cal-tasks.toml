@@ -2,7 +2,7 @@
 mock = "cal-tasks"
 demo = "mockups"
 theme = "light"
-steps = ["cal open", "cal view tasks", "cal select t2", "sleep 1"]
+steps = ["cal open", "cal view tasks", "cal select t2", "cal tp fail-note Retry this note", 'cal tp state ?? "notes_retry":true', "cal tp retry", 'cal tp state ?? "notes_retry":false', 'cal tp state ?? "notes":"Retry this note"', "sleep 1"]
 
 [[probe]]
 id = "CAL.head-bottom"

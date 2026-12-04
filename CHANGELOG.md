@@ -7,9 +7,15 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Interrupted calendar splits open the original for review when the successor’s schedule differs. Split choices protect extra dates and exclusion rules. Settings keeps each login’s unsent edits, and task notes survive account switches. Editing a contact street preserves its PO box and extended address.
+- Interrupted calendar splits wait for Finish split or Keep original. A split requires simple recurrence rules and a fresh check of the selected occurrence. Late task-note failures offer Retry, street edits preserve the rest of the address, and device-only settings changes stay out of the sync queue.
 
 - Calendar confirms a split’s successor before truncating the original and recovers interrupted splits. Event edits preserve other calendar links and unchanged splits keep recurring exclusions and extra dates. Turning Tasks off submits focused notes and keeps failed edits available. Contact saves guard concurrent changes, vCards round-trip all address fields, and settings import and sync preserve unrelated changes.
+- Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.
+
+- Keep spelling underlines aligned when scrolling a short composer.
+
+- Retain the existing reader and conversation-card priming and still handling with the updated toolkit.
+
 
 - The Assistant drawer keeps its place in the full-width reader as other actions move into More. Both Assistant buttons stay selected when space is tight, and pending approvals wait until the window is wide enough.
 
