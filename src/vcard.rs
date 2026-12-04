@@ -203,6 +203,18 @@ pub fn decode_value(raw: &str) -> String {
     out
 }
 
+/// Split a structured text value before decoding its escaped delimiters.
+fn split_escaped(raw: &str, delim: char) -> impl Iterator<Item = &str> {
+    let mut escaped = false;
+    raw.split(move |ch| {
+        let split = !escaped && ch == delim;
+        escaped = !escaped && ch == '\\';
+        split
+    })
+}
+
+const ADR_KINDS: [&str; 7] = ["postOfficeBox", "apartment", "name", "locality", "region", "postcode", "country"];
+
 pub fn encode_value(v: &str) -> String {
     v.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\n', "\\n")
 }
@@ -491,11 +503,11 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
                 }
             }
             "ADR" => {
-                let p: Vec<&str> = val.split(';').collect();
-                let g = |i: usize| p.get(i).copied().filter(|x| !x.is_empty());
                 let mut comps = vec![];
-                for (i, kind) in [(2, "name"), (3, "locality"), (4, "region"), (5, "postcode"), (6, "country")] {
-                    if let Some(v) = g(i) { comps.push(json!({"kind": kind, "value": v})); }
+                for (raw, kind) in split_escaped(&decoded, ';').zip(ADR_KINDS) {
+                    for value in split_escaped(raw, ',').filter(|v| !v.is_empty()).map(decode_value) {
+                        comps.push(json!({"kind": kind, "value": value}));
+                    }
                 }
                 let a = clean(json!({"@type": "Address", "components": comps, "countryCode": pstr(&params, "CC"), "full": pstr(&params, "LABEL"),
                     "coordinates": pstr(&params, "GEO").map(|g| strip_scheme(g, "geo")), "timeZone": pstr(&params, "TZ"), "contexts": ctx, "label": label, "pref": pf}));
@@ -659,16 +671,28 @@ fn params_str(p: &[String]) -> String { if p.is_empty() { String::new() } else {
 fn vals(c: &Value, k: &str) -> Vec<Value> { c[k].as_object().map(|o| o.values().cloned().collect()).unwrap_or_default() }
 
 /// Text of one address entry: its components or flat RFC 9553 / legacy fields.
-pub(crate) const STREET_KINDS: &[&str] = &["number", "name", "block", "building", "floor", "apartment", "room", "extension", "direction", "landmark", "postOfficeBox", "subdistrict", "district"];
+pub(crate) const STREET_KINDS: &[&str] = &["number", "name", "block", "building", "floor", "room", "direction", "landmark", "subdistrict", "district"];
 
-pub fn address_parts(a: &Value) -> (String, String, String, String, String) {
-    let comp = |kinds: &[&str]| -> String {
-        a["components"].as_array().map(|c| c.iter().filter(|x| x["kind"].as_str().is_some_and(|k| kinds.contains(&k))).filter_map(|x| x["value"].as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default()
+pub fn address_parts(a: &Value) -> (String, String, String, String, String) { address_parts_for(a, false) }
+
+pub(crate) fn address_detail_parts(a: &Value) -> (String, String, String, String, String) { address_parts_for(a, true) }
+
+fn address_parts_for(a: &Value, show_all_street_parts: bool) -> (String, String, String, String, String) {
+    let comp = |kinds: &[&str], include_details: bool| -> String {
+        a["components"].as_array().into_iter().flatten()
+            .filter(|part| part["kind"].as_str().is_some_and(|kind| kinds.contains(&kind)
+                || (include_details && matches!(kind, "postOfficeBox" | "apartment" | "extension"))))
+            .filter_map(|part| part["value"].as_str()).collect::<Vec<_>>().join(" ")
     };
     let flat = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let or = |a: String, b: String| if a.is_empty() { b } else { a };
-    (or(flat("street"), comp(STREET_KINDS)),
-     or(flat("locality"), comp(&["locality"])), or(flat("region"), comp(&["region"])), or(flat("postcode"), comp(&["postcode"])), or(flat("country"), comp(&["country"])))
+    let street = if show_all_street_parts { comp(STREET_KINDS, true) } else {
+        a["components"].as_array().into_iter().flatten().find(|part| part["kind"] == "name")
+            .and_then(|part| part["value"].as_str()).unwrap_or("").to_string()
+    };
+    (or(flat("street"), street),
+     or(flat("locality"), comp(&["locality"], false)), or(flat("region"), comp(&["region"], false)),
+     or(flat("postcode"), comp(&["postcode"], false)), or(flat("country"), comp(&["country"], false)))
 }
 
 fn one(c: &Value) -> String {
@@ -721,11 +745,27 @@ fn one(c: &Value) -> String {
         if let Some(cc) = a["countryCode"].as_str() { p.push(format!("CC={cc}")); }
         if let Some(n) = a["pref"].as_i64() { p.push(format!("PREF={n}")); }
         if let Some(lab) = a["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
-        let (st, loc, reg, pc, co) = address_parts(&a);
-        let (st, loc, reg, pc, co) = if [&st, &loc, &reg, &pc, &co].iter().all(|x| x.is_empty()) {
-            (a["full"].as_str().or(a["fullAddress"].as_str()).unwrap_or("").to_string(), loc, reg, pc, co)
-        } else { (st, loc, reg, pc, co) };
-        l.push(format!("ADR{}:;;{};{};{};{};{}", params_str(&p), encode_value(&st), encode_value(&loc), encode_value(&reg), encode_value(&pc), encode_value(&co)));
+        let flat = ["postOfficeBox", "extendedAddress", "street", "locality", "region", "postcode", "country"];
+        let mut parts: Vec<_> = ADR_KINDS.iter().zip(flat).map(|(&kind, flat)| {
+            if let Some(value) = a[flat].as_str().filter(|s| !s.is_empty()) { return encode_value(value); }
+            let components = a["components"].as_array().into_iter().flatten();
+            if kind == "name" {
+                let street: Vec<_> = components.filter(|c| c["kind"].as_str().is_some_and(|k| STREET_KINDS.contains(&k)))
+                    .filter_map(|c| c["value"].as_str()).collect();
+                // Preserve a vCard street list when there are only street-name components.
+                let names_only = a["components"].as_array().into_iter().flatten().all(|c| c["kind"].as_str()
+                    .is_none_or(|k| !STREET_KINDS.contains(&k) || k == "name"));
+                if !names_only { return encode_value(&street.join(" ")); }
+                return street.into_iter().map(encode_value).collect::<Vec<_>>().join(",");
+            }
+            components.filter(|c| c["kind"] == kind || (kind == "apartment" && c["kind"] == "extension"))
+                .filter_map(|c| c["value"].as_str())
+                .map(encode_value).collect::<Vec<_>>().join(",")
+        }).collect();
+        if parts.iter().all(String::is_empty) {
+            parts[2] = encode_value(a["full"].as_str().or(a["fullAddress"].as_str()).unwrap_or(""));
+        }
+        l.push(format!("ADR{}:{}", params_str(&p), parts.join(";")));
     }
     for an in vals(c, "anniversaries") {
         let d = date_to_vcard(&an["date"]);
@@ -927,6 +967,26 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
         assert_eq!(c.len(), 1);
         assert_eq!(c[0]["name"]["components"][0]["value"], "Jürgen");
         assert_eq!(c[0]["name"]["components"][1]["value"], "Müller");
+    }
+
+    #[test]
+    fn adr_round_trips_all_slots_and_escaped_delimiters() {
+        let adr = r"ADR:Box\; 2;Suite\, 4,Building B;12 Main\\;São\; Paulo;SP;01000;Brazil";
+        let card = parse(&one_card(&format!("FN:Test\r\n{adr}"))).remove(0);
+        let address = card["addresses"].as_object().unwrap().values().next().unwrap();
+        assert_eq!(address["components"], json!([
+            {"kind":"postOfficeBox","value":"Box; 2"},
+            {"kind":"apartment","value":"Suite, 4"},
+            {"kind":"apartment","value":"Building B"},
+            {"kind":"name","value":"12 Main\\"},
+            {"kind":"locality","value":"São; Paulo"},
+            {"kind":"region","value":"SP"},
+            {"kind":"postcode","value":"01000"},
+            {"kind":"country","value":"Brazil"}
+        ]));
+        let encoded = generate(&[card.clone()]);
+        let result = parse(&encoded).remove(0);
+        assert_eq!(result["addresses"], card["addresses"]);
     }
 
     fn one_card(body: &str) -> String { format!("BEGIN:VCARD\r\nVERSION:4.0\r\n{body}\r\nEND:VCARD\r\n") }

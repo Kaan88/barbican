@@ -5,8 +5,8 @@
 //! `window/calendar_view.rs`; this module only draws, hit-tests and turns presses, drags and keys
 //! into [`Act`]s. The event editor dialog is `calendar_editor`.
 //!
-//! The page holds no JMAP objects: an occurrence is an [`Occ`] and the glue looks the event up by
-//! its id when the page asks for [`Act::Edit`].
+//! An occurrence is an [`Occ`]. The page keeps recurrence fields for the scope dialog, and the
+//! glue looks up the full event when the page asks for [`Act::Edit`].
 
 use crate::ui::textin::UndoPass;
 use super::calendar_editor::{self as ced, EdAct, Editor};
@@ -137,6 +137,10 @@ pub enum Act {
     New(NaiveDateTime, NaiveDateTime, bool),
     /// Open the editor for an occurrence (its id).
     Edit(String),
+    PreviewSplit(String),
+    ConfirmSplit(String, Option<crate::cal_editor::FinishSplit>),
+    KeepOriginalSplit(String),
+    OpenSplitSeries(String),
     /// An occurrence was picked (its id; empty: nothing): the details follow it.
     Select(String),
     Save(Box<SaveReq>),
@@ -206,7 +210,7 @@ enum Hit {
     Cal(usize), Sec(u8), TaskList(usize),
     Event(String), Slot(NaiveDateTime), Cell(NaiveDate), More1(NaiveDate), DayHead(NaiveDate),
     Row(String), TaskBox(String), TaskRow(String), TaskAdd, TaskClose,
-    DetailsEdit, DetailsMore, Rsvp(usize), RsvpNote,
+    DetailsEdit, DetailsMore, PreviewSplit(String), KeepOriginalSplit(String), OpenSplitSeries(String), Rsvp(usize), RsvpNote,
     ScopeOpt(i32), ScopeCancel, ConfirmYes, ConfirmNo,
     Menu(usize),
     /// A day's marker of the events above (true) or below the shown hours; the gutter's switch
@@ -229,6 +233,7 @@ enum Ask {
     SaveScope,
     /// Unsubscribe from a webcal calendar (its id): sure?
     Unsubscribe(String),
+    FinishSplit { uid: String, summary: String, plan: Option<crate::cal_editor::FinishSplit> },
 }
 
 #[derive(Clone, Debug)]
@@ -294,6 +299,34 @@ struct MenuState { anchor: Rect, items: Vec<(String, MenuAct)>, at: usize }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MenuAct { Refresh, GoToday, Prev, Next, View(View), Import, ImportUrl, Subscribe }
 
+struct TaskNoteDraft {
+    ticket: u64,
+    text: String,
+    acknowledged: (u64, String),
+    failed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct TaskNotes {
+    drafts: std::collections::HashMap<String, TaskNoteDraft>,
+    sequence: u64,
+}
+
+impl TaskNotes {
+    /// On a failed current write, return the last text the server acknowledged.
+    pub(super) fn finish(&mut self, id: &str, ticket: u64, saved: Option<&str>) -> Option<String> {
+        let draft = self.drafts.get_mut(id)?;
+        if let Some(text) = saved {
+            if draft.ticket == ticket { self.drafts.remove(id); }
+            else if ticket > draft.acknowledged.0 { draft.acknowledged = (ticket, text.into()); }
+        } else if draft.ticket == ticket {
+            draft.failed = true;
+            return Some(draft.acknowledged.1.clone());
+        }
+        None
+    }
+}
+
 pub struct Page {
     pub view: View,
     pub anchor: NaiveDate,
@@ -313,6 +346,9 @@ pub struct Page {
     /// Shown instead of the content: loading, a failed load, nothing to show.
     pub note: Option<String>,
     pub recurrence_limited: bool,
+    pub(super) split_review: Vec<crate::cal_editor::SplitNotice>,
+    pub split_masters: std::collections::HashMap<String, serde_json::Value>,
+    following_refusal: Option<&'static str>,
     /// The calendars are on their way (no note): the page keeps its frame, and shows its
     /// skeleton once `skel` (the pulse's phase) says it is due.
     pub loading: bool,
@@ -353,6 +389,7 @@ pub struct Page {
     pub task_sel: Option<String>,
     /// The panel of that task (its fields).
     pub task_panel: Option<TaskPanel>,
+    pub(super) task_notes: std::rc::Rc<std::cell::RefCell<TaskNotes>>,
     /// The task list the Tasks view is narrowed to (a calendar id).
     pub task_list: Option<String>,
     /// The task lists of the sidebar: id, name, colour, open tasks.
@@ -537,10 +574,10 @@ impl Page {
         task_field.set_escape_clears(true);
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
-            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, recurrence_limited: false, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
+            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, recurrence_limited: false, split_review: vec![], split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
-            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
+            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
@@ -551,7 +588,8 @@ impl Page {
 
     /// Takes the calendar settings (`calendar::cal_prefs`); `mock`: the mockups' demo, whose
     /// month shows the times. A change of the hours opens the grid where the new hours say.
-    pub fn apply_prefs(&mut self, cp: &CalPrefs, mock: bool) {
+    pub fn apply_prefs(&mut self, cp: &CalPrefs, mock: bool) -> Act {
+        let mut pending = Act::None;
         self.first_dow = cp.first_dow;
         self.h12 = cp.h12;
         self.week_numbers = cp.week_numbers;
@@ -574,6 +612,7 @@ impl Page {
         self.hover_delay = cp.hover_delay;
         if self.hover_delay < 0 { self.unpeek(); }
         if self.tasks_enabled && !cp.tasks {
+            pending = self.select_task(None);
             self.task_focus = false;
             self.task_sel = None;
             self.task_panel = None;
@@ -592,6 +631,7 @@ impl Page {
             let saved = View::parse(&cp.view_mode).filter(|v| *v != View::Tasks).unwrap_or(View::Month);
             self.set_view(saved);
         }
+        pending
     }
 
     /// The view picked here is what the calendar opens in next time (Bulwark persists one
@@ -800,8 +840,34 @@ impl Page {
             let mut tp = TaskPanel::new(&item, lists, self.today, self.first_dow);
             if let Some(s) = scroll { tp.set_scroll(s); }
             tp.set_locked(locked);
+            if let Some(draft) = self.task_notes.borrow().drafts.get(&id) {
+                tp.set_notes(&draft.text);
+                if draft.failed { tp.notes_failed(&draft.acknowledged.1); }
+                else { tp.set_notes_base(&draft.text); }
+            }
             self.task_panel = Some(tp);
         }
+    }
+
+    /// Keep the submitted note available even when Tasks hides or replaces its panel.
+    pub(super) fn note_submitted(&mut self, id: &str, note: &str, server_note: &str) -> u64 {
+        let mut notes = self.task_notes.borrow_mut();
+        notes.sequence += 1;
+        let ticket = notes.sequence;
+        let acknowledged = notes.drafts.get(id).map_or_else(|| (0, server_note.into()), |draft| draft.acknowledged.clone());
+        notes.drafts.insert(id.into(), TaskNoteDraft { ticket, text: note.into(), acknowledged, failed: false });
+        if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) { panel.notes_submitted(); }
+        ticket
+    }
+
+    pub(super) fn show_note_failure(&mut self, id: &str, acknowledged: &str) {
+        if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) { panel.notes_failed(acknowledged); }
+    }
+
+    pub(super) fn retry_note(&mut self) -> Act {
+        let Some(panel) = self.task_panel.as_mut() else { return Act::None };
+        let act = panel.retry_notes();
+        self.panel_act(act)
     }
 
     /// What the task panel asked for.
@@ -903,7 +969,23 @@ impl Page {
     /// its place. None over everything else, and while a dialog or the menu is up.
     pub fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
         let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
+        if *h == Hit::ScopeOpt(1) && matches!(self.ask, Some(Ask::Scope(_) | Ask::SaveScope)) {
+            return self.following_refusal.map(|reason| ("following-disabled".into(), reason.into(), *r));
+        }
         self.tip_for(h, *r)
+    }
+
+    pub fn split_review_button(&self, action: &str, uid: &str) -> Option<Rect> {
+        self.hits.iter().find_map(|(hit, rect)| match (action, hit) {
+            ("finish", Hit::PreviewSplit(key)) | ("keep", Hit::KeepOriginalSplit(key)) | ("open", Hit::OpenSplitSeries(key))
+                if uid.is_empty() || key == uid => Some(*rect),
+            _ => None,
+        })
+    }
+
+    pub(super) fn confirm_split(&mut self, uid: String, summary: String, plan: Option<crate::cal_editor::FinishSplit>) {
+        self.confirm_focus = super::confirm::Choice::Cancel;
+        self.ask = Some(Ask::FinishSplit { uid, summary, plan });
     }
 
     /// Every icon-only button on screen with its tip, in reading order: the keyboard's stops of
@@ -919,6 +1001,9 @@ impl Page {
         use crate::ui::tips::{self as tip, Cmd};
         if self.editor.is_some() || self.ask.is_some() || self.menu.is_some() || self.ctx.is_some() { return None; }
         let text = match h {
+            Hit::PreviewSplit(_) => "Finish split".into(),
+            Hit::KeepOriginalSplit(_) => "Keep original".into(),
+            Hit::OpenSplitSeries(_) => "Open series".into(),
             Hit::Prev => tip::keyed(match self.view { View::Day => "Previous day", View::Month => "Previous month", _ => "Previous week" }, Cmd::CalPrev),
             Hit::Next => tip::keyed(match self.view { View::Day => "Next day", View::Month => "Next month", _ => "Next week" }, Cmd::CalNext),
             Hit::Today => tip::keyed("Go to today", Cmd::CalToday),
@@ -1249,7 +1334,11 @@ impl Page {
             self.pressed = None;
             if !r.moved || r.to == (r.start, r.end) { return Act::Redraw; }
             let series = self.occ(&r.id).is_some_and(|o| o.rid.is_some());
-            if series { self.ask = Some(Ask::Scope(ScopeFor::Resize(r.id, r.to.0, r.to.1))); return Act::Redraw; }
+            if series {
+                let start_changed = self.occ(&r.id).is_some_and(|occ| occ.start != r.to.0);
+                self.set_scope(ScopeFor::Resize(r.id, r.to.0, r.to.1), start_changed);
+                return Act::Redraw;
+            }
             return Act::Resize(r.id, r.to.0, r.to.1, 2);
         }
         if let Some(d) = self.drag.take() {
@@ -1309,8 +1398,11 @@ impl Page {
             Hit::DetailsEdit => match self.details.as_ref().map(|d| d.id.clone()) { Some(id) => Act::Edit(id), None => Act::None },
             Hit::DetailsMore => match self.sel.clone() { Some(id) => self.ask_delete(id), None => Act::None },
             Hit::ScopeOpt(n) => self.answer_scope(n),
+            Hit::PreviewSplit(uid) => Act::PreviewSplit(uid),
+            Hit::KeepOriginalSplit(uid) => Act::KeepOriginalSplit(uid),
+            Hit::OpenSplitSeries(uid) => Act::OpenSplitSeries(uid),
             Hit::ScopeCancel | Hit::ConfirmNo => { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } Act::Redraw }
-            Hit::ConfirmYes => match self.ask.take() { Some(Ask::Delete(id)) => Act::Delete(id, 2), Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id), _ => Act::Redraw },
+            Hit::ConfirmYes => match self.ask.take() { Some(Ask::Delete(id)) => Act::Delete(id, 2), Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id), Some(Ask::FinishSplit { uid, plan, .. }) => Act::ConfirmSplit(uid, plan), _ => Act::Redraw },
             _ => Act::Redraw,
         }
     }
@@ -1321,16 +1413,36 @@ impl Page {
         if o.kind != 0 { return Act::Say("Delete it from its own view.".into()); }
         if !self.writable(&o.calendar) { return Act::Say("This calendar is read-only.".into()); }
         self.confirm_focus = super::confirm::Choice::Cancel;
-        self.ask = Some(if o.rid.is_some() { Ask::Scope(ScopeFor::Delete(id)) } else { Ask::Delete(id) });
+        if o.rid.is_some() { self.set_scope(ScopeFor::Delete(id), false); }
+        else { self.ask = Some(Ask::Delete(id)); }
         Act::Redraw
     }
 
     fn ask_move(&mut self, id: String, to: NaiveDateTime, all_day: bool) -> Act {
         let series = self.occ(&id).is_some_and(|o| o.rid.is_some());
-        if series { self.ask = Some(Ask::Scope(ScopeFor::Move(id, to, all_day))); Act::Redraw } else { Act::Move(id, to, all_day, 2) }
+        if series {
+            let start_changed = self.occ(&id).is_some_and(|occ| occ.start != to || occ.all_day != all_day);
+            self.set_scope(ScopeFor::Move(id, to, all_day), start_changed);
+            Act::Redraw
+        } else { Act::Move(id, to, all_day, 2) }
+    }
+
+    fn set_scope(&mut self, scope: ScopeFor, start_changed: bool) {
+        use crate::{cal_editor as ce, calendar};
+        let id = match &scope { ScopeFor::Delete(id) | ScopeFor::Move(id, ..) | ScopeFor::Resize(id, ..) => id };
+        self.following_refusal = self.split_masters.get(calendar::base_id(id)).and_then(|master| {
+            let rid = calendar::rid_of(id)?;
+            let refusal = if matches!(scope, ScopeFor::Delete(_)) { ce::split_date_refusal(master, rid) }
+                else { ce::split_edit_refusal(master, rid, &serde_json::Map::new()) };
+            refusal.or_else(|| (start_changed && ce::has_exclusion_rules(master)).then_some(ce::SPLIT_EXCLUSION))
+        });
+        self.ask = Some(Ask::Scope(scope));
     }
 
     fn answer_scope(&mut self, n: i32) -> Act {
+        if n == 1 && self.following_refusal.is_some() && matches!(self.ask, Some(Ask::Scope(_) | Ask::SaveScope)) {
+            return Act::Redraw;
+        }
         match self.ask.take() {
             Some(Ask::Scope(ScopeFor::Delete(id))) => Act::Delete(id, n),
             Some(Ask::Delete(id)) => Act::Delete(id, 2),
@@ -1354,7 +1466,16 @@ impl Page {
             EdAct::Delete(id) => { self.editor = None; self.ask_delete(id) }
             EdAct::Save => match ed.save_out() {
                 None => Act::Redraw,
-                Some(out) if out.series => { ed.keep_pending(out); self.ask = Some(Ask::SaveScope); Act::Redraw }
+                Some(out) if out.series => {
+                    self.following_refusal = out.id.as_deref().and_then(|id| self.split_masters.get(crate::calendar::base_id(id)))
+                        .zip(out.occ.as_ref()).and_then(|(master, (rid, start, end))| {
+                            let (data, _) = crate::cal_editor::build_data(&out.form, out.event.as_ref(), Some((*start, *end)));
+                            crate::cal_editor::split_edit_refusal(master, rid, &data)
+                        });
+                    ed.keep_pending(out);
+                    self.ask = Some(Ask::SaveScope);
+                    Act::Redraw
+                }
                 Some(out) => { ed.busy = true; ed.error = None; Act::Save(Box::new(SaveReq { out, scope: 2 })) }
             },
         }
@@ -1592,6 +1713,7 @@ impl Page {
                     Some(Key::Answer(Choice::Action)) => match self.ask.take() {
                         Some(Ask::Delete(id)) => Act::Delete(id, 2),
                         Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id),
+                        Some(Ask::FinishSplit { uid, plan, .. }) => Act::ConfirmSplit(uid, plan),
                         _ => Act::Redraw,
                     },
                     None => Act::None,
@@ -1675,6 +1797,14 @@ impl Page {
 
     // ---------------- drawing ----------------
 
+    fn split_notice_height(&self) -> f32 {
+        if self.content.w < 800.0 { 64.0 } else { 40.0 }
+    }
+
+    fn split_review_height(&self) -> f32 {
+        self.split_notice_height() * self.split_review.len() as f32
+    }
+
     fn recurrence_notice_height(&self) -> f32 {
         if self.recurrence_limited && self.view != View::Tasks { 30.0 } else { 0.0 }
     }
@@ -1692,6 +1822,28 @@ impl Page {
         self.content = r;
         self.draw_head(p, pal, r, m);
         let mut body = Rect::new(r.x, r.y + HEAD_H, r.w, (r.h - HEAD_H).max(0.0));
+        let h = self.split_notice_height();
+        for split in &self.split_review {
+            if body.h < h { break; }
+            let notice = Rect::new(body.x, body.y, body.w, h);
+            p.fill(notice, mix(pal.warn, pal.page, 0.9));
+            let mut right = notice.right() - 12.0;
+            for (label, hit) in [("Finish split", Hit::PreviewSplit(split.uid.clone())),
+                ("Keep original", Hit::KeepOriginalSplit(split.uid.clone())), ("Open series", Hit::OpenSplitSeries(split.uid.clone()))] {
+                if matches!(hit, Hit::PreviewSplit(_)) && !split.can_finish { continue; }
+                let width = overlay::dialog_button_w(p, label);
+                let button = Rect::new(right - width, notice.bottom() - 33.0, width, 26.0);
+                overlay::draw_dialog_button(p, pal, button, label, false, self.hover.as_ref() == Some(&hit), self.pressed.as_ref() == Some(&hit));
+                self.hits.push((hit, button));
+                right = button.x - 8.0;
+            }
+            let text_width = if h > 40.0 { notice.w - 24.0 } else { right - notice.x - 12.0 };
+            let text = format!("Interrupted split for “{}” on {}", split.title, split.cutoff);
+            p.text(Face::Ui, m.text_small, notice.x + 12.0, notice.y + 18.0, &text, pal.text, text_width.max(0.0));
+            p.fill(Rect::new(notice.x, notice.bottom() - 1.0, notice.w, 1.0), pal.line);
+            body.y += h;
+            body.h -= h;
+        }
         if self.loading {
             let clip = p.clip(body);
             self.draw_loading(p, pal, body);
@@ -1875,6 +2027,7 @@ impl Page {
             Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
             Ask::Delete(_) => ("Delete this event?", "If you organise it, guests are told.\nThe event is removed from the calendar.", vec![]),
             Ask::Unsubscribe(_) => ("Unsubscribe from this calendar?", "The calendar and its events leave mdmail.\nThe web calendar itself is not changed.", vec![]),
+            Ask::FinishSplit { summary, .. } => ("Finish this split?", summary, vec![]),
         };
         let w = self.win;
         if opts.is_empty() {
@@ -1883,7 +2036,7 @@ impl Page {
                     .filter(|name| !name.trim().is_empty()).map(|name| format!("Delete “{name}”?")).unwrap_or_else(|| title.into())
             } else { title.into() };
             let title = if let Ask::Unsubscribe(id) = &ask { self.cals.iter().find(|c| &c.id == id).map(|c| format!("Unsubscribe from \u{201c}{}\u{201d}?", c.name)).unwrap_or(title) } else { title };
-            let action = if matches!(ask, Ask::Unsubscribe(_)) { "Unsubscribe" } else { "Delete" };
+            let action = match ask { Ask::Unsubscribe(_) => "Unsubscribe", Ask::FinishSplit { .. } => "Finish split", _ => "Delete" };
             let hover = match self.hover { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None };
             let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, action, hover, self.pressed == Some(Hit::ConfirmYes), self.confirm_focus);
             self.hits.push((Hit::ConfirmYes, del));
@@ -1901,10 +2054,11 @@ impl Page {
         let mut y = card.y + 90.0;
         for (label, n) in &opts {
             let r = Rect::new(card.x + overlay::DIALOG_PAD, y, card.w - 2.0 * overlay::DIALOG_PAD, 32.0);
-            let hot = self.hover == Some(Hit::ScopeOpt(*n));
+            let disabled = *n == 1 && self.following_refusal.is_some();
+            let hot = !disabled && self.hover == Some(Hit::ScopeOpt(*n));
             p.frame(r, 5.0, if hot { pal.hover } else { mix(pal.popup, pal.text, 0.04) }, pal.popup_line);
-            p.text(Face::Ui, m.text, r.x + 14.0, r.cy(), label, pal.text, r.w - 28.0);
-            p.text_right(Face::Ui, m.text_small, r.right() - 12.0, r.cy(), &format!("{}", n + 1), pal.faint);
+            p.text(Face::Ui, m.text, r.x + 14.0, r.cy(), label, if disabled { pal.faint } else { pal.text }, r.w - 28.0);
+            if !disabled { p.text_right(Face::Ui, m.text_small, r.right() - 12.0, r.cy(), &format!("{}", n + 1), pal.faint); }
             self.hits.push((Hit::ScopeOpt(*n), r));
             y += 36.0;
         }
@@ -2477,7 +2631,7 @@ impl Page {
 
     /// How far the agenda scrolls: its height and a margin past the content under the head.
     fn agenda_max(&self) -> f32 {
-        let viewport = (self.content.h - HEAD_H - self.recurrence_notice_height()).max(0.0);
+        let viewport = (self.content.h - HEAD_H - self.recurrence_notice_height() - self.split_review_height()).max(0.0);
         (self.agenda_height() + 8.0 - viewport).max(0.0)
     }
 
@@ -2839,7 +2993,10 @@ impl Page {
             "occurrences": self.occs.len(), "recurrence_limited": self.recurrence_limited, "visible": self.visible().len(), "selected": self.sel,
             "calendars": self.cals.iter().map(|c| serde_json::json!({"id": c.id, "name": c.name, "shown": c.shown, "writable": c.writable})).collect::<Vec<_>>(),
             "tasks": self.tasks.len(), "tasks_enabled": self.tasks_enabled, "task_focus": self.task_focus,
-            "ask": self.ask.is_some(), "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
+            "ask": self.ask.is_some(), "following_refusal": self.following_refusal.filter(|_| self.ask.is_some()),
+            "split_review": !self.split_review.is_empty(), "split_notices": self.split_review.iter()
+                .map(|split| serde_json::json!({"title":split.title, "cutoff":split.cutoff, "can_finish":split.can_finish})).collect::<Vec<_>>(),
+            "split_preview": match &self.ask { Some(Ask::FinishSplit { summary, .. }) => Some(summary), _ => None }, "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
             "hours": [self.grid_hours().0, self.grid_hours().1], "all_hours": self.all_hours, "days": self.grid_days().iter().map(|d| d.to_string()).collect::<Vec<_>>(),
             "tinted": self.tinted, "month_style": self.month_style, "free_scroll": self.free_scroll, "hover_delay": self.hover_delay, "peek": self.peek,
             "scroll": self.scroll,
@@ -2967,6 +3124,18 @@ mod tests {
     }
 
     #[test]
+    fn split_review_buttons_act_on_their_own_journal() {
+        let mut page = page();
+        let first = Rect::new(100.0, 100.0, 100.0, 26.0);
+        let second = Rect::new(100.0, 140.0, 100.0, 26.0);
+        page.hits = vec![(Hit::KeepOriginalSplit("first".into()), first), (Hit::KeepOriginalSplit("second".into()), second)];
+        page.press(second.cx(), second.cy(), 1);
+        assert!(matches!(page.release(second.cx(), second.cy()), Act::KeepOriginalSplit(uid) if uid == "second"));
+        page.press(first.cx(), first.cy(), 1);
+        assert!(matches!(page.release(first.cx(), first.cy()), Act::KeepOriginalSplit(uid) if uid == "first"));
+    }
+
+    #[test]
     fn the_ranges_follow_the_view() {
         let mut p = page();
         p.view = View::Week;
@@ -3014,6 +3183,27 @@ mod tests {
         assert!(matches!(p.toggle_cal(1), Act::Shown(id, false) if id == "b"));
         assert_eq!(p.visible().len(), 1);
         assert!(!p.writable("b") && p.writable("a"));
+    }
+
+    #[test]
+    fn a_bonus_occurrence_has_two_working_options_and_a_disabled_following_tooltip() {
+        let mut p = page();
+        let rid = "2026-11-25T09:00:00";
+        let id = format!("series|{rid}");
+        p.split_masters.insert("series".into(), serde_json::json!({"start":"2026-11-23T09:00:00",
+            "recurrenceRule":{"frequency":"weekly"},"recurrenceOverrides":{rid:{}}}));
+        let from = crate::recurrence::parse_local(rid).unwrap();
+        p.set_scope(ScopeFor::Move(id.clone(), from, false), false);
+        drawn(&mut p);
+        let rect = p.hits.iter().find(|(hit, _)| *hit == Hit::ScopeOpt(1)).unwrap().1;
+        assert_eq!(p.tip_at(rect.cx(), rect.cy()).unwrap().1, "This occurrence is outside the main repeat rule.");
+        p.press(rect.cx(), rect.cy(), 1);
+        assert!(matches!(p.release(rect.cx(), rect.cy()), Act::Redraw));
+        assert!(matches!(p.key(&KeyName::Char('2'), Mods::default(), None), Act::Redraw));
+        assert!(p.has_ask());
+        assert!(matches!(p.key(&KeyName::Char('1'), Mods::default(), None), Act::Move(_, _, _, 0)));
+        p.set_scope(ScopeFor::Move(id, from, false), false);
+        assert!(matches!(p.key(&KeyName::Char('3'), Mods::default(), None), Act::Move(_, _, _, 2)));
     }
 
     #[test]
@@ -3103,6 +3293,45 @@ mod tests {
         // the head keeps its switcher in Tasks: d goes back
         assert!(matches!(p.key(&KeyName::Char('d'), Mods::default(), None), Act::Range));
         assert_eq!(p.view, View::Day);
+    }
+
+    #[test]
+    fn a_tasks_preference_refresh_flushes_focused_notes_and_reopens_a_refused_draft() {
+        let mut page = page();
+        let mut preferences = prefs();
+        preferences.tasks = true;
+        page.apply_prefs(&preferences, false);
+        page.set_view(View::Tasks);
+        let mut item = TaskItem { id: "task".into(), ..Default::default() };
+        item.form.title = "A task".into();
+        item.form.notes = "Server notes".into();
+        page.tasks.push(item.clone());
+        page.select_task(Some("task".into()));
+        let panel = page.task_panel.as_mut().unwrap();
+        panel.focus_notes();
+        panel.set_notes("Unsaved text");
+
+        preferences.tasks = false;
+        let Act::TaskPatch(id, patch) = page.apply_prefs(&preferences, false) else { panic!("expected a write") };
+        assert_eq!(patch["description"], "Unsaved text");
+        assert!(page.task_panel.is_none() && !page.tasks_enabled);
+        let first = page.note_submitted(&id, "Unsaved text", "Server notes");
+        assert_eq!(page.task_notes.borrow_mut().finish(&id, first, None).as_deref(), Some("Server notes"));
+        assert_eq!(page.task_notes.borrow().drafts[&id].text, "Unsaved text");
+
+        preferences.tasks = true;
+        page.apply_prefs(&preferences, false);
+        page.tasks.push(item);
+        page.select_task(Some(id.clone()));
+        assert_eq!(page.panel_summary().unwrap()["notes"], "Unsaved text");
+        assert_eq!(page.panel_summary().unwrap()["notes_retry"], true);
+        let Act::TaskPatch(_, retry) = page.retry_note() else { panic!("expected the retained note to be retried") };
+        assert_eq!(retry["description"], "Unsaved text");
+        let second = page.note_submitted(&id, "Unsaved text", "Server notes");
+        page.task_notes.borrow_mut().finish(&id, first, Some("Unsaved text"));
+        assert!(page.task_notes.borrow().drafts.contains_key(&id));
+        page.task_notes.borrow_mut().finish(&id, second, Some("Unsaved text"));
+        assert!(!page.task_notes.borrow().drafts.contains_key(&id));
     }
 
     #[test]
