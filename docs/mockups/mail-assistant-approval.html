@@ -61,7 +61,7 @@ if (location.search.includes("transfer-undo")) {
   document.querySelector(".assistant-log").innerHTML = prompt("Move messages to projects.") +
     card("Moved 2 messages to Alex Morgan/Projects", '<div style="margin-top:4px">Undone</div>') +
     prompt("Show the unconfirmed Trash move.") +
-    card("Trash move for 2 reviewed messages. Some of these may not have moved.", '<button class="btn subtle">Undo</button>');
+    card("Trash move for 2 reviewed messages. Some of these may not have moved.", '<button class="btn subtle">Undo</button> <button class="btn subtle">Dismiss</button>');
   document.querySelector(".assistant-submit").title = "Send";
   document.querySelector(".assistant-submit").innerHTML = '<svg viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg>';
 }
@@ -102,11 +102,13 @@ if (scenario) {
   if (scenario.details) details.textContent = scenario.details;
   else details.remove();
 }
-if (location.search.includes("review-key-refused")) {
-  document.querySelector(".assistant-user").textContent = "Send the message with a key.";
+const unreadable = location.search.includes("review-unreadable-attachment");
+if (unreadable || location.search.includes("review-key-refused")) {
+  document.querySelector(".assistant-user").textContent = unreadable ? "Send the message with an unreadable attachment." : "Send the message with a key.";
   document.querySelector(".assistant-answer").remove();
   const card = document.querySelector(".assistant-card");
-  card.textContent = "This message contains one of your AI keys. Open it in the composer to send it yourself.";
+  card.textContent = unreadable ? "This attachment is too large or unreadable for the assistant to check. Open it in the composer to send it yourself." :
+    "This message contains one of your AI keys. Open it in the composer to send it yourself.";
   card.style.background = "var(--page)";
   document.querySelector(".assistant-submit").title = "Send";
   document.querySelector(".assistant-submit").innerHTML = '<svg viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg>';

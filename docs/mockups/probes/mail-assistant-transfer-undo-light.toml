@@ -34,3 +34,12 @@ rect = [910, 199, 1270, 289]
 token = "--line"
 ctol = 4
 min = 160
+
+[[probe]]
+id = "assistant.uncertain-undo-card"
+pkg = "M13"
+kind = "present"
+rect = [910, 304, 1270, 406]
+token = "--line"
+ctol = 4
+min = 160

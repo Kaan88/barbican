@@ -2629,6 +2629,13 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Fetched origin/main at `3b9f75a`, already included in the lane. The full Windows suite passed 2,375 unit tests and two integration tests, with 46 ignored. The notice and composer suites passed 20 runs each, for 560 test executions. The release built with zero warnings.
 - All 56 probes passed across 16 light and dark captures. Every probe window started on an unswitched private desktop, and none took focus. The report and composites are under `../review/img/v34-aisafety/round7/verified/`.
 
+### Retryable Undo and charset-aware attachment inspection
+
+- The transcript retires only Undo entries confirmed by the server. An offline or partial attempt leaves Undo available. A Trash write that may still be in flight keeps its original warning and retry control until the user dismisses the card or closes the panel.
+- Send and Save Draft inspect charset-decoded text, including UTF-16 without a byte order mark. Inspection failures and detected keys show distinct composer-only refusals.
+- Fetched origin/main at `3b9f75a`. Merging reported the lane was already up to date. The full Windows suite passed 2,378 unit tests and two integration tests, with 46 ignored. The release built with zero warnings.
+- All 52 probes passed across 14 light and dark captures. Every probe window launched on an unswitched private desktop, and none took focus. The report and composites are under `../review/img/v34-aisafety/round8/verified/`.
+
 ## v34-datasafe
 
 - Calendar journals a successor UID and the intended split under the login’s profile before creating the successor. Recovery checks the UID at sign-in and on a calendar reload. The original is truncated only after the successor is confirmed and under the calendar state precondition. A concurrent edit to the original’s schedule leaves the split pending for review.

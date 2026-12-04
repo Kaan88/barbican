@@ -4,7 +4,7 @@ mod render;
 mod view;
 #[cfg(test)]
 mod tests;
-use log::{Log, ReplyTarget, Row};
+use log::{UndoStatus, Log, ReplyTarget, Row};
 use super::*;
 use crate::assistant::{
     self as ai, config, context, conversation::{AnswerEvent, Approval, Conversation},
@@ -22,7 +22,7 @@ enum DraftAction { Reply, ReplyAll, Forward, New, Copy }
 enum Hit {
     Prompt, Transcript, Send, Stop, Close, Reset, Settings, Actions, Provider, Effort, ClearSelection, Chip(usize),
     Skip(usize), Approve(usize), Step(usize), Found(usize, usize), Draft(usize, usize, DraftAction),
-    Copy(usize), Link(view::Piece, usize, usize), Navigate(usize), HtmlLinks(usize), Undo(usize), ConfirmClose,
+    Copy(usize), Link(view::Piece, usize, usize), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose,
 }
 
 #[derive(PartialEq, Eq)]
@@ -148,6 +148,7 @@ impl Panel {
 
     fn hide(&mut self) {
         self.stop();
+        self.log.close_uncertain_undos();
         self.open = false;
         self.width_hidden = false;
         self.view.hide();
@@ -180,6 +181,7 @@ impl Panel {
 
     fn suspend(&mut self) {
         self.context_changed();
+        self.log.close_uncertain_undos();
         self.open = false;
         self.width_hidden = false;
         self.view.hide();
@@ -219,8 +221,10 @@ impl Panel {
 
     fn record_transfer(&mut self, log_id: &Arc<()>, change: tools::mail::MailChange, mail: Arc<AppMail>) -> bool {
         if !Arc::ptr_eq(&self.log.id, log_id) { return false; }
-        let row = self.log.push(Row::MailTransfer { change, undo_status: None });
-        self.log.undo_mail.insert(row, mail);
+        let closed = !self.open && change.has_uncertain_undo();
+        let row = self.log.push(Row::MailTransfer { change, undo_status: UndoStatus::Ready });
+        if closed { self.log.dismiss_undo(row); }
+        else { self.log.undo_mail.insert(row, mail); }
         true
     }
 
@@ -797,10 +801,10 @@ impl Shell {
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
                 "details_scrolled": self.ai.view.details_scrolled(),
                 "html_links_open": self.ai.log.rows.iter().any(|entry| matches!(&entry.row, Row::Approval { links_open: true, .. })),
-                "undo_available": self.ai.log.rows.iter().any(|entry| matches!(&entry.row,
-                    Row::MailTransfer { change, undo_status: None } if change.can_undo())),
-                "undone": self.ai.log.rows.iter().any(|entry| matches!(&entry.row,
-                    Row::MailTransfer { undo_status: Some(status), .. } if status == "Undone")),
+                "undo_available": self.ai.log.rows.iter().filter_map(|entry| entry.row.transfer())
+                    .any(|(change, status)| change.can_undo() && status.available()),
+                "undone": self.ai.log.rows.iter().filter_map(|entry| entry.row.transfer())
+                    .any(|(_, status)| *status == UndoStatus::Undone),
                 "close_confirmation": self.ai.log.pending.is_some() && self.ai.view.close_confirmation == self.ai.log.pending,
                 "dock_focused": self.ai_has_keyboard() && self.ai.view.focus == Some(Hit::Transcript),
                 "navigation_links": self.ai.log.rows.iter().filter(|entry| matches!(&entry.row,
@@ -928,6 +932,8 @@ fn demo_answer(host: Arc<UiHost>, text: &str, cancel: &Cancel) {
     let prompt = text.to_ascii_lowercase();
     if prompt == "send the message with a key." {
         host.refuse(tools::OUTGOING_KEY);
+    } else if prompt == "send the message with an unreadable attachment." {
+        host.refuse(tools::UNREADABLE_ATTACHMENT);
     } else if prompt.contains("send an email") {
         host.emit(AnswerEvent::Text("I prepared the review update. Please check the recipients and text below.".into()));
         if host.approve("Send the review update", tools::Approve {

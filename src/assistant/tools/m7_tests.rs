@@ -301,7 +301,7 @@ fn moving_the_folder_immediately_before_the_write_never_destroys_mail_and_offers
     assert!(!store.mailboxes("a").iter().any(|folder| folder["id"] == "work"));
     assert_eq!(mailboxes(), json!({"trash":true}));
     assert!(store.calls("Email/set").iter().all(|args| args["destroy"].is_null()));
-    let changes = host.0.lock().unwrap();
+    let mut changes = host.0.lock().unwrap();
     assert_eq!(changes.len(), 1);
     changes[0].undo(&ctx).unwrap();
     assert_eq!(mailboxes(), json!({"inbox":true}));
@@ -347,6 +347,7 @@ fn reviewed_forward_matches_its_email_set_and_secret_messages_get_only_a_refusal
 
 #[test]
 fn binary_attachments_are_checked_before_either_send_or_save() {
+    use super::writing::{OUTGOING_KEY, UNREADABLE_ATTACHMENT};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     const KEY: &str = "synthetic-binary-attachment-key-Y67";
     let encoded = STANDARD.encode(format!("AI_KEY={KEY}\r\n"));
@@ -370,16 +371,20 @@ fn binary_attachments_are_checked_before_either_send_or_save() {
     Arc::make_mut(&mut ctx.settings).openai_key = KEY.into();
     let forward = |id| json!({"forward":fake::message(id),"to":["review@example.test"],"body":"For review"});
     for tool in ["send_message", "save_draft"] {
-        for (id, _) in &examples[..6] {
-            assert_eq!(run(&ctx, tool, forward(id)).unwrap_err(), super::writing::OUTGOING_KEY, "{tool}: {id}");
+        for (id, _) in &examples[..4] {
+            assert_eq!(run(&ctx, tool, forward(id)).unwrap_err(), OUTGOING_KEY, "{tool}: {id}");
+        }
+        for id in ["oversized", "missing"] {
+            assert_eq!(run(&ctx, tool, forward(id)).unwrap_err(), UNREADABLE_ATTACHMENT, "{tool}: {id}");
         }
     }
     assert!(host.asked().is_empty());
-    assert_eq!(host.refused.lock().unwrap().as_slice(), [super::writing::OUTGOING_KEY; 12]);
+    let cards = [OUTGOING_KEY, OUTGOING_KEY, OUTGOING_KEY, OUTGOING_KEY, UNREADABLE_ATTACHMENT, UNREADABLE_ATTACHMENT];
+    assert_eq!(host.refused.lock().unwrap().as_slice(), cards.repeat(2));
     assert!(store.calls("Email/set").is_empty());
     assert!(store.calls("EmailSubmission/set").is_empty());
     Arc::make_mut(&mut ctx.settings).openai_key.clear();
-    assert_eq!(run(&ctx, "save_draft", forward("oversized")).unwrap_err(), super::writing::OUTGOING_KEY);
+    assert_eq!(run(&ctx, "save_draft", forward("oversized")).unwrap_err(), UNREADABLE_ATTACHMENT);
     assert!(store.calls("Email/set").is_empty());
     Arc::make_mut(&mut ctx.settings).openai_key = KEY.into();
     run(&ctx, "save_draft", forward("safe")).unwrap();
@@ -388,6 +393,43 @@ fn binary_attachments_are_checked_before_either_send_or_save() {
     assert_eq!(creates.len(), 2);
     assert!(creates.iter().all(|args| args["create"]["d"]["bodyStructure"].to_string().contains(r#""blobId":"safe""#)));
     assert_eq!(store.calls("EmailSubmission/set").len(), 1);
+}
+
+#[test]
+fn outgoing_text_attachments_are_checked_in_their_declared_charset() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use super::writing::{OUTGOING_KEY, UNREADABLE_ATTACHMENT};
+    const KEY: &str = "synthetic-forward-charset-key-N31";
+    let text = format!("credential={KEY} 東京");
+    let little_endian = text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    let big_endian = text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>();
+    let mime = format!("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-16BE\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        STANDARD.encode(&big_endian));
+    let fixtures = [
+        ("le", "note.txt", "text/plain", "UTF-16LE", little_endian.as_slice()),
+        ("be", "note.txt", "text/plain; charset=\"UTF-16BE\"", "", big_endian.as_slice()),
+        ("mime", "attached.eml", "message/rfc822", "", mime.as_bytes()),
+        ("broken", "note.txt", "text/plain", "UTF-16LE", &[0xff][..]),
+    ];
+    let mut store = drafts();
+    for (id, name, kind, charset, bytes) in fixtures {
+        let attachment = json!({"partId":"2", "blobId":id, "name":name, "type":kind, "charset":charset});
+        store = store.email("a", fake::email(id, "inbox", "sender@example.test", "me@example.test", "Attached",
+            "2026-11-30T00:00:00Z", "Safe original text", &[attachment])).blob_bytes(id, bytes);
+    }
+    let host = Arc::new(fake::TestHost::new(true));
+    let mut ctx = context(&store, Actions::Auto, host.clone());
+    Arc::make_mut(&mut ctx.settings).openai_key = KEY.into();
+    for tool in ["send_message", "save_draft"] {
+        for (id, reason) in [("le", OUTGOING_KEY), ("be", OUTGOING_KEY), ("mime", OUTGOING_KEY), ("broken", UNREADABLE_ATTACHMENT)] {
+            let args = json!({"forward":fake::message(id),"to":["review@example.test"],"body":"For review"});
+            assert_eq!(run(&ctx, tool, args).unwrap_err(), reason, "{tool}: {id}");
+        }
+    }
+    assert_eq!(host.refused.lock().unwrap().as_slice(), [OUTGOING_KEY, OUTGOING_KEY, OUTGOING_KEY, UNREADABLE_ATTACHMENT].repeat(2));
+    assert!(host.asked().is_empty());
+    assert!(store.calls("Email/set").is_empty());
+    assert!(store.calls("EmailSubmission/set").is_empty());
 }
 
 #[test]
@@ -420,17 +462,23 @@ fn folder_trash_keeps_one_undo_when_a_lost_reply_precedes_the_write() {
     assert_eq!(store.calls("Email/get").len(), 2, "no read to reconcile the uncertain write");
     assert!(store.calls("Email/set").is_empty());
     assert_eq!(store.email_of("a", "late")["mailboxIds"], json!({"work":true}));
-    let changes = host.0.lock().unwrap();
+    let mut changes = host.0.lock().unwrap();
     assert_eq!(changes.len(), 1);
-    let undo = &changes[0];
+    let undo = &mut changes[0];
     assert_eq!(undo.summary, "Trash move for 2 reviewed messages. Some of these may not have moved.");
     assert!(undo.can_undo());
+
+    assert!(undo.undo(&ctx).unwrap_err().contains("Restored 0 of 2"));
+    assert!(undo.can_undo() && undo.has_uncertain_undo());
+    assert!(undo.summary.contains("Some of these may not have moved."));
+    assert!(store.calls("Email/set").is_empty(), "no Undo write while both messages are still in their original folders");
 
     let delayed_write = deferred.lock().unwrap().clone().unwrap();
     store.client("a").call(delayed_write).unwrap();
     assert_eq!(store.email_of("a", "late")["mailboxIds"], json!({"trash":true}));
     assert_eq!(store.email_of("a", "kept")["mailboxIds"], json!({"work":true}));
-    undo.undo(&ctx).unwrap();
+    assert!(undo.undo(&ctx).unwrap_err().contains("Restored 1 of 2"));
+    assert!(undo.can_undo(), "the entry with no confirmed Undo remains retryable");
     assert_eq!(store.email_of("a", "late")["mailboxIds"], json!({"work":true}));
     assert_eq!(store.email_of("a", "kept")["mailboxIds"], json!({"work":true}));
     assert_eq!(store.calls("Email/set").len(), 2, "Undo only writes for the message that moved");

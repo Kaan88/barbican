@@ -9,11 +9,25 @@ pub(super) type ReplyTarget = tools::mail::DraftTarget;
 pub(super) enum Row {
     User { text: String, passage: String },
     Answer { text: String, reply: Option<ReplyTarget> },
-    Step { call: ai::ToolCall, result: tools::Outcome, expanded: bool, undo_status: Option<String> },
-    MailTransfer { change: tools::mail::MailChange, undo_status: Option<String> },
+    Step { call: ai::ToolCall, result: tools::Outcome, expanded: bool, undo_status: UndoStatus },
+    MailTransfer { change: tools::mail::MailChange, undo_status: UndoStatus },
     Approval { card: Approval, approved: Option<bool>, automatic: bool, links_open: bool },
     Error(String),
     Copy { start: usize },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum UndoStatus { #[default] Ready, Running, Retry(String), Undone, Dismissed }
+
+impl UndoStatus {
+    pub fn available(&self) -> bool { matches!(self, Self::Ready | Self::Retry(_)) }
+
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Self::Ready => None, Self::Running => Some("Undoing…"), Self::Retry(status) => Some(status),
+            Self::Undone => Some("Undone"), Self::Dismissed => Some("Undo dismissed"),
+        }
+    }
 }
 
 fn redact_draft(target: &mut ReplyTarget, redact: &impl Fn(&str) -> String) {
@@ -23,6 +37,22 @@ fn redact_draft(target: &mut ReplyTarget, redact: &impl Fn(&str) -> String) {
 }
 
 impl Row {
+    pub fn transfer(&self) -> Option<(&tools::mail::MailChange, &UndoStatus)> {
+        match self {
+            Self::MailTransfer { change, undo_status } => Some((change, undo_status)),
+            Self::Step { result, undo_status, .. } => Some((result.mail_change.as_ref()?, undo_status)),
+            _ => None,
+        }
+    }
+
+    fn transfer_mut(&mut self) -> Option<(&mut tools::mail::MailChange, &mut UndoStatus)> {
+        match self {
+            Self::MailTransfer { change, undo_status } => Some((change, undo_status)),
+            Self::Step { result, undo_status, .. } => Some((result.mail_change.as_mut()?, undo_status)),
+            _ => None,
+        }
+    }
+
     fn redact(&mut self, redactor: &Redactor) {
         let safe = |text: &str| redactor.outgoing_text(text);
         let redact_optional = |text: &mut Option<String>| {
@@ -43,11 +73,11 @@ impl Row {
                 if let Some((_, label)) = &mut result.navigation { *label = safe(label); }
                 if let Some(target) = &mut result.draft_target { redact_draft(target, &safe); }
                 if let Some(change) = &mut result.mail_change { change.summary = safe(&change.summary); }
-                redact_optional(undo_status);
+                if let UndoStatus::Retry(status) = undo_status { *status = safe(status); }
             }
             Row::MailTransfer { change, undo_status } => {
                 change.summary = safe(&change.summary);
-                redact_optional(undo_status);
+                if let UndoStatus::Retry(status) = undo_status { *status = safe(status); }
             }
             Row::Approval { card, .. } => {
                 card.description = safe(&card.description);
@@ -129,9 +159,9 @@ impl Log {
             AnswerEvent::Step { call, result } => {
                 self.finish_segment();
                 if let Some(change) = result.mail_change.as_ref().filter(|_| !result.is_error) {
-                    self.push(Row::MailTransfer { change: change.clone(), undo_status: None });
+                    self.push(Row::MailTransfer { change: change.clone(), undo_status: UndoStatus::Ready });
                 } else {
-                    self.push(Row::Step { call, result, expanded: false, undo_status: None });
+                    self.push(Row::Step { call, result, expanded: false, undo_status: UndoStatus::Ready });
                 }
             }
             AnswerEvent::Approval(card) => {
@@ -169,14 +199,43 @@ impl Log {
         }
     }
 
-    pub fn set_undo_status(&mut self, i: usize, status: String) {
-        let Some(entry) = self.rows.get_mut(i) else { return; };
-        let undo_status = match &mut entry.row {
-            Row::Step { undo_status, .. } | Row::MailTransfer { undo_status, .. } => undo_status,
-            _ => return,
-        };
-        *undo_status = Some(self.redactor.outgoing_text(&status));
+    pub fn begin_undo(&mut self, i: usize) -> Option<tools::mail::MailChange> {
+        let (change, status) = self.rows.get_mut(i)?.row.transfer_mut()?;
+        if !status.available() || !change.can_undo() { return None; }
+        let change = change.clone();
+        *status = UndoStatus::Running;
         self.changed(i);
+        Some(change)
+    }
+
+    pub fn finish_undo(&mut self, i: usize, mut change: tools::mail::MailChange, result: Result<(), String>) -> bool {
+        let Some((current, status)) = self.rows.get_mut(i).and_then(|entry| entry.row.transfer_mut()) else { return false; };
+        if *status != UndoStatus::Running { return false; }
+        change.summary = std::mem::take(&mut current.summary);
+        *current = change;
+        *status = match result {
+            Ok(()) => { self.undo_mail.remove(&i); UndoStatus::Undone }
+            Err(error) => UndoStatus::Retry(self.redactor.outgoing_text(&error)),
+        };
+        self.changed(i);
+        true
+    }
+
+    pub fn dismiss_undo(&mut self, i: usize) {
+        let Some((change, status)) = self.rows.get_mut(i).and_then(|entry| entry.row.transfer_mut()) else { return; };
+        if !change.can_undo() { return; }
+        change.discard_undo();
+        *status = UndoStatus::Dismissed;
+        self.undo_mail.remove(&i);
+        self.changed(i);
+    }
+
+    pub fn close_uncertain_undos(&mut self) {
+        for i in 0..self.rows.len() {
+            if self.rows[i].row.transfer().is_some_and(|(change, _)| change.has_uncertain_undo()) {
+                self.dismiss_undo(i);
+            }
+        }
     }
 
     pub fn toggle_links(&mut self, i: usize) {

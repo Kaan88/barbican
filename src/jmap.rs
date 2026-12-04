@@ -1648,11 +1648,13 @@ impl Client {
 
     /// Download a blob of a given account (a shared account's files).
     pub fn download_from(&self, account: &str, blob_id: &str, name: &str, mime: &str) -> R<Vec<u8>> {
-        // tests: the fake server answers a "blob/download" call with {"text": ...}
         #[cfg(test)]
         if let Some(f) = &self.fake {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
             let r = f(&json!([["blob/download", {"accountId": account, "blobId": blob_id}, "d"]]))?;
-            return r.first().and_then(|x| x[1]["text"].as_str()).map(|t| t.as_bytes().to_vec()).ok_or_else(|| "Download failed (404)".into());
+            let payload = r.first().map(|x| &x[1]).ok_or("Download failed (404)")?;
+            if let Some(bytes) = payload["base64"].as_str() { return STANDARD.decode(bytes).map_err(e); }
+            return payload["text"].as_str().map(|text| text.as_bytes().to_vec()).ok_or_else(|| "Download failed (404)".into());
         }
         Ok(self.download_response(account, blob_id, name, mime)?.bytes().map_err(e)?.to_vec())
     }

@@ -1411,6 +1411,7 @@ pub(super) struct MailUndo {
     expected: Value,
     restore: Value,
     restore_missing_folders: bool,
+    uncertain: bool,
 }
 
 impl MailChange {
@@ -1429,7 +1430,7 @@ impl MailChange {
     pub(super) fn report_folder_move(ctx: &Ctx, mut undo: Vec<MailUndo>, uncertain: Vec<MailUndo>) {
         if undo.is_empty() && uncertain.is_empty() { return; }
         let had_uncertain = !uncertain.is_empty();
-        undo.extend(uncertain);
+        undo.extend(uncertain.into_iter().map(|mut entry| { entry.uncertain = true; entry }));
         let mut change = Self::new("Moved", &["Trash".into()], undo);
         if had_uncertain { change.summary = Self::uncertain_trash_summary(change.undo.len()); }
         ctx.host.mail_changed(change);
@@ -1442,25 +1443,30 @@ impl MailChange {
 
     pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
 
+    pub(crate) fn has_uncertain_undo(&self) -> bool { self.undo.iter().any(|entry| entry.uncertain) }
+
+    pub(crate) fn discard_undo(&mut self) { self.undo.clear(); }
+
     pub(crate) fn demo_uncertain_trash() -> Self {
-        Self { summary: Self::uncertain_trash_summary(2), ..Self::demo() }
+        let mut change = Self::demo();
+        change.summary = Self::uncertain_trash_summary(2);
+        change.undo[0].uncertain = true;
+        change
     }
 
     pub(crate) fn demo() -> Self {
         Self { summary: "Moved 2 messages to Alex Morgan/Projects".into(), undo: vec![MailUndo {
             login: String::new(), account: String::new(), generation: 0, id: String::new(),
-            expected: Value::Null, restore: Value::Null, restore_missing_folders: false,
+            expected: Value::Null, restore: Value::Null, restore_missing_folders: false, uncertain: false,
         }] }
     }
 
-    pub fn undo(&self, ctx: &Ctx) -> Result<(), String> {
-        let mut failed = 0;
-        for change in &self.undo {
-            if change.undo(ctx).is_err() { failed += 1; }
-        }
-        if failed == 0 { return Ok(()); }
-        Err(format!("Undid {} of {} messages. The remaining messages changed or could not be updated.",
-            self.undo.len() - failed, self.undo.len()))
+    pub fn undo(&mut self, ctx: &Ctx) -> Result<(), String> {
+        let count = self.undo.len();
+        self.undo.retain(|entry| entry.undo(ctx).is_err());
+        if self.undo.is_empty() { return Ok(()); }
+        let restored = count - self.undo.len();
+        Err(format!("Restored {restored} of {count} messages. Undo is still available."))
     }
 }
 
@@ -1473,7 +1479,7 @@ impl MailUndo {
     pub(super) fn id(&self) -> &str { &self.id }
 
     fn new(t: &Target, id: &str, expected: Value, restore: Value) -> Self {
-        Self { login: t.login.clone(), account: t.account.clone(), generation: t.generation(), id: id.into(), expected, restore, restore_missing_folders: false }
+        Self { login: t.login.clone(), account: t.account.clone(), generation: t.generation(), id: id.into(), expected, restore, restore_missing_folders: false, uncertain: false }
     }
 
     pub(super) fn folder_move(t: &Target, id: &str, expected: Value, original: &Value) -> Self {
@@ -1488,7 +1494,10 @@ impl MailUndo {
         t.guarded(ctx, |before| {
             let (rows, state) = transfer_rows(&t, &[self.id.clone()], before)?;
             let row = &rows[0];
-            if self.restore_missing_folders && row["mailboxIds"] == self.restore["mailboxIds"] { return Ok(()); }
+            // The original memberships can mean an uncertain Trash write is still in flight.
+            if self.restore_missing_folders && row["mailboxIds"] == self.restore["mailboxIds"] {
+                return Err("The message is already in its original folders.".into());
+            }
             if self.expected.as_object().is_none_or(|fields| fields.iter().any(|(field, value)| original_value(row, field) != *value)) {
                 return Err("The message changed after this action.".into());
             }
@@ -1512,7 +1521,9 @@ impl MailUndo {
             args["ifInState"] = json!(state);
             before(true)?;
             let reply = t.client.call(json!([["Email/set", args, "s"]]))?;
-            check_set(&reply[0][1], &[self.id.clone()], self.restore.is_null())
+            let confirmed = reply.iter().find(|method| method[0] == "Email/set" && method[2] == "s")
+                .ok_or("The server did not confirm the Undo.")?;
+            check_set(&confirmed[1], &[self.id.clone()], self.restore.is_null())
         })
     }
 }
@@ -1522,7 +1533,7 @@ fn transfer_rows(t: &Target, ids: &[String], before: &dyn Fn(bool) -> Result<(),
     let response = t.client.call(json!([["Email/get", {
         "accountId": t.account, "ids": ids, "properties": ["id", "mailboxIds", "keywords"]
     }, "g"]]))?;
-    let result = &response[0][1];
+    let result = response.first().map(|row| &row[1]).ok_or("The server returned no messages.")?;
     let rows = result["list"].as_array().ok_or("The server returned no messages.")?;
     let state = result["state"].as_str().ok_or("The server did not provide the message state.")?;
     let ordered = ids.iter().map(|id| rows.iter().find(|row| row["id"] == *id).cloned()
@@ -2351,7 +2362,7 @@ mod tests {
             let mut args = args;
             args["ids"] = json!([fake::message("M1"), fake::message("M1")]);
             let result = super::super::run_tool(&ToolCall { id:"transfer".into(), name:name.into(), args, invalid:false }, &ctx).unwrap();
-            let change = result.mail_change.unwrap();
+            let mut change = result.mail_change.unwrap();
             assert!(change.summary.contains(&format!("1 message to Ann Example{destination}")), "{}", change.summary);
             assert!(change.can_undo() && !host.asked()[0].always);
             // Undo preserves unrelated changes made after the assistant action.
@@ -2406,7 +2417,7 @@ mod tests {
                 args:args.clone(), invalid:false }, &ctx).unwrap();
             assert!(host.asked()[0].always && host.asked()[0].description.contains("Shared/Clients"));
             if approved {
-                let change = result.mail_change.unwrap();
+                let mut change = result.mail_change.unwrap();
                 assert_eq!(change.summary, "Copied 1 message to Shared/Clients");
                 assert_eq!(store.emails("b").len(), 1);
                 change.undo(&ctx).unwrap();
@@ -2588,7 +2599,7 @@ mod tests {
             tool.timeout_ms = Some(700);
             let run = std::thread::spawn(move || super::super::run_registered(&tool,
                 json!({"ids":[fake::message("M1"),fake::message("M2")], "folder":"Clients"}), &ctx).unwrap());
-            let first = reports.recv_timeout(Duration::from_secs(3)).unwrap();
+            let mut first = reports.recv_timeout(Duration::from_secs(3)).unwrap();
             assert_eq!(first.summary, "Moved 1 message to Ann Example/Inbox/Clients");
             assert!(first.can_undo());
             entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -2596,7 +2607,7 @@ mod tests {
             assert!(run.join().unwrap().is_error);
             *release.0.lock().unwrap() = true;
             release.1.notify_one();
-            let second = reports.recv_timeout(Duration::from_secs(3)).unwrap();
+            let mut second = reports.recv_timeout(Duration::from_secs(3)).unwrap();
             assert_eq!(second.summary, first.summary);
             let undo = Ctx::new(&settings, host, mail, Cancel::new());
             first.undo(&undo).unwrap();

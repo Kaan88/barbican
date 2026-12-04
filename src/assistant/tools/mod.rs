@@ -21,7 +21,7 @@ mod jmap;
 mod records;
 mod extras;
 mod writing;
-pub(crate) use writing::OUTGOING_KEY;
+pub(crate) use writing::{OUTGOING_KEY, UNREADABLE_ATTACHMENT};
 
 #[cfg(test)]
 pub(crate) mod fake;

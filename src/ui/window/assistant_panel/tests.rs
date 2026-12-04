@@ -519,9 +519,88 @@ fn a_late_acknowledgment_keeps_undo_in_its_original_chat() {
     let mail = Arc::new(AppMail::new(0, Vec::new()));
     assert!(panel.run.is_none(), "the stopped turn already left the panel");
     assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo(), mail.clone()));
-    assert!(matches!(&panel.log.rows[0].row, Row::MailTransfer { change, undo_status: None } if change.can_undo()));
+    assert!(matches!(&panel.log.rows[0].row, Row::MailTransfer { change, undo_status: UndoStatus::Ready } if change.can_undo()));
     assert!(Arc::ptr_eq(panel.log.undo_mail.get(&0).unwrap(), &mail));
     panel.new_chat();
     assert!(!panel.record_transfer(&chat, tools::mail::MailChange::demo(), mail));
     assert!(panel.log.rows.is_empty());
+}
+
+#[test]
+fn offline_mail_undo_stays_available_and_retry_only_repeats_unconfirmed_ids() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tools::fake;
+    let store = fake::store();
+    let originals = ["M1", "M2"].map(|id| store.email_of("a", id)["mailboxIds"].clone());
+    let ctx = tools::Ctx::new(&config::Settings { actions: config::Actions::Auto, ..Default::default() },
+        Arc::new(fake::TestHost::new(true)), Arc::new(fake::mail(&store, Vec::new())), Cancel::new());
+    let outcome = tools::run_tool(&ai::ToolCall { id: "move".into(), name: "move_messages".into(),
+        args: json!({"ids":[fake::message("M1"), fake::message("M2")],"folder":"Clients"}), invalid: false }, &ctx).unwrap();
+    let mut panel = Panel::default();
+    panel.open = true;
+    let chat = panel.log.id.clone();
+    let mail = Arc::new(AppMail::new(0, Vec::new()));
+    assert!(panel.record_transfer(&chat, outcome.mail_change.unwrap(), mail.clone()));
+    let undo_visible = |panel: &Panel| {
+        let mut bitmap = mdshared_text::Bitmap::new(430, 430);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let card = render::row(&mut painter, mdshared_ui::theme::LIGHT, 0, &panel.log.rows[0].row, 356.0, 13.0, false, None);
+        card.items.iter().any(|item| matches!(item.shape, render::Shape::Control { hit: Hit::Undo(0), enabled: true, .. }))
+    };
+    let phase = Arc::new(AtomicUsize::new(0));
+    let connection = phase.clone();
+    store.override_call(move |calls| {
+        match connection.load(Ordering::SeqCst) {
+            0 => Some(Err("Offline".into())),
+            1 if calls[0][0] == "Email/set" && calls[0][1]["update"].get("M2").is_some() => Some(Err("Lost one reply".into())),
+            _ => None,
+        }
+    });
+
+    for (stage, status, restored) in [(0, "Restored 0 of 2", false), (1, "Restored 1 of 2", true)] {
+        phase.store(stage, Ordering::SeqCst);
+        assert!(undo_visible(&panel));
+        let mut change = panel.log.begin_undo(0).unwrap();
+        assert!(!undo_visible(&panel) && panel.log.begin_undo(0).is_none());
+        let result = change.undo(&ctx);
+        assert!(result.as_ref().unwrap_err().contains(status));
+        assert!(panel.log.finish_undo(0, change, result));
+        assert!(undo_visible(&panel));
+        assert!(Arc::ptr_eq(panel.log.undo_mail.get(&0).unwrap(), &mail));
+        assert_eq!(store.email_of("a", "M1")["mailboxIds"] == originals[0], restored);
+        assert_eq!(store.email_of("a", "M2")["mailboxIds"], json!({"work":true}));
+    }
+
+    let writes = store.calls("Email/set").len();
+    phase.store(2, Ordering::SeqCst);
+    let mut change = panel.log.begin_undo(0).unwrap();
+    let result = change.undo(&ctx);
+    assert!(result.is_ok() && !change.can_undo());
+    assert!(panel.log.finish_undo(0, change, result));
+    assert!(!undo_visible(&panel) && panel.log.undo_mail.is_empty());
+    assert_eq!(store.email_of("a", "M2")["mailboxIds"], originals[1]);
+    let writes = &store.calls("Email/set")[writes..];
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0]["update"].get("M2").is_some());
+}
+
+#[test]
+fn dismissal_and_panel_close_expire_uncertain_undo_and_ignore_its_late_completion() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    let chat = panel.log.id.clone();
+    let mail = Arc::new(AppMail::new(0, Vec::new()));
+    assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo_uncertain_trash(), mail.clone()));
+    panel.log.dismiss_undo(0);
+    assert!(panel.log.begin_undo(0).is_none() && panel.log.undo_mail.is_empty());
+
+    assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo_uncertain_trash(), mail.clone()));
+    let change = panel.log.begin_undo(1).unwrap();
+    panel.hide();
+    assert!(panel.log.undo_mail.is_empty() && panel.log.begin_undo(1).is_none());
+    assert!(!panel.log.finish_undo(1, change, Err("Offline".into())));
+
+    assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo_uncertain_trash(), mail));
+    assert!(panel.log.begin_undo(2).is_none() && panel.log.undo_mail.is_empty());
 }

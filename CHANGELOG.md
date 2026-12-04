@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Keep Assistant Undo available until the server confirms each restore. Inspect text attachments using their declared charset, and show a separate refusal for oversized or unreadable attachments.
+
 - Inspect every Assistant send and draft attachment for configured AI keys, including binary and MIME-encoded attachments. Keep Undo for unconfirmed Trash moves and indicate that some messages may still be in their original folders.
 
 - Refuse Assistant sends and drafts that contain a configured AI key. Recover Undo after a lost Trash-move reply, redact streaming writing previews, and keep clipped approval controls disarmed.

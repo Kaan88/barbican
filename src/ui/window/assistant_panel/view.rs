@@ -320,7 +320,7 @@ fn assistant_escape(focus: Option<Fid>, event: &Event) -> Option<bool> {
 
 fn card_action(hit: Hit) -> bool {
     matches!(hit, Hit::Approve(_) | Hit::Skip(_) | Hit::Step(_) | Hit::Found(..)
-        | Hit::Navigate(_) | Hit::Copy(_) | Hit::HtmlLinks(_) | Hit::Undo(_) | Hit::Draft(..) | Hit::Link(..))
+        | Hit::Navigate(_) | Hit::Copy(_) | Hit::HtmlLinks(_) | Hit::Undo(_) | Hit::DismissUndo(_) | Hit::Draft(..) | Hit::Link(..))
 }
 
 fn covers(outer: Rect, inner: Rect) -> bool {
@@ -970,32 +970,29 @@ impl Shell {
     }
 
     fn ai_undo_mail(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
-        let change = match self.ai.log.rows.get(i).map(|entry| &entry.row) {
-            Some(Row::Step { result, undo_status: None, .. }) => result.mail_change.as_ref(),
-            Some(Row::MailTransfer { change, undo_status: None }) => Some(change),
-            _ => None,
-        };
-        let Some(change) = change.filter(|change| change.can_undo()).cloned() else { return; };
+        let mail = self.ai.log.undo_mail.get(&i).cloned();
+        if !self.demo && mail.is_none() { return; }
+        let Some(mut change) = self.ai.log.begin_undo(i) else { return; };
         if self.demo {
-            self.ai.log.set_undo_status(i, "Undone".into());
+            change.discard_undo();
+            self.ai.log.finish_undo(i, change, Ok(()));
             return;
         }
-        let Some(mail) = self.ai.log.undo_mail.get(&i).cloned() else { return };
-        self.ai.log.set_undo_status(i, "Undoing…".into());
+        let Some(mail) = mail else { return; };
+        let log_id = self.ai.log.id.clone();
         self.ai_redraw(cx);
         std::thread::spawn(move || {
             struct UndoHost;
             impl Host for UndoHost {
                 fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { false }
             }
-            let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(UndoHost), mail.clone(), Cancel::new());
-            let status = change.undo(&ctx).map_or_else(|error| error, |()| "Undone".into());
+            let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(UndoHost), mail, Cancel::new());
+            let result = change.undo(&ctx);
             post::hop(move |sh, cx| {
-                if !sh.ai.log.undo_mail.get(&i).is_some_and(|current| Arc::ptr_eq(current, &mail)) { return; }
-                sh.ai.log.undo_mail.remove(&i);
-                sh.ai.log.set_undo_status(i, status);
-                sh.folders_changed(cx);
-                sh.ai_redraw(cx);
+                if Arc::ptr_eq(&sh.ai.log.id, &log_id) && sh.ai.log.finish_undo(i, change, result) {
+                    sh.folders_changed(cx);
+                    sh.ai_redraw(cx);
+                }
             });
         });
     }
@@ -1038,6 +1035,7 @@ impl Shell {
             Hit::Step(i) => self.ai.log.toggle(i),
             Hit::HtmlLinks(i) => self.ai.log.toggle_links(i),
             Hit::Undo(i) => self.ai_undo_mail(cx, i),
+            Hit::DismissUndo(i) => self.ai.log.dismiss_undo(i),
             Hit::Found(i, n) => self.ai_open_found(cx, i, n),
             Hit::Navigate(i) => {
                 let Some(log::Entry { row: Row::Step { result, .. }, .. }) = self.ai.log.rows.get(i) else { return; };

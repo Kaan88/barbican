@@ -24,7 +24,7 @@ pub struct Account {
 #[derive(Default)]
 pub struct State {
     pub accounts: Vec<Account>,
-    pub blobs: HashMap<String, String>,
+    blobs: HashMap<String, Value>,
     pub requests: Vec<Value>,
     denied: HashSet<(String, String)>,
 }
@@ -201,7 +201,13 @@ impl Store {
     }
 
     pub fn blob(self, id: &str, text: &str) -> Store {
-        self.inner.lock().unwrap().blobs.insert(id.into(), text.into());
+        self.inner.lock().unwrap().blobs.insert(id.into(), json!({"text": text}));
+        self
+    }
+
+    pub fn blob_bytes(self, id: &str, bytes: &[u8]) -> Store {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        self.inner.lock().unwrap().blobs.insert(id.into(), json!({"base64": STANDARD.encode(bytes)}));
         self
     }
 
@@ -457,12 +463,12 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 json!([name, set_rows(rows, args, if kind == "ContactCard" { "ct" } else { "ev" }), id])
             }
             "blob/download" => {
-                let text = state.blobs.get(args["blobId"].as_str().unwrap_or("")).cloned();
-                json!([name, {"text": text}, id])
+                let blob = state.blobs.get(args["blobId"].as_str().unwrap_or("")).cloned();
+                json!([name, blob, id])
             }
             "blob/upload" => {
                 let blob = format!("upload{}", state.blobs.len());
-                state.blobs.insert(blob.clone(), args["text"].as_str().unwrap_or("").to_string());
+                state.blobs.insert(blob.clone(), json!({"text": args["text"].as_str().unwrap_or("")}));
                 json!([name, {"blobId": blob}, id])
             }
             other => panic!("fake: the method {other} is not implemented"),
