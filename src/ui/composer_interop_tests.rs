@@ -583,27 +583,33 @@ fn an_early_forward_close_mark_in_a_forwarded_mail_does_not_truncate_it() {
 }
 
 #[test]
-fn deeply_nested_quotes_cost_a_bounded_time_and_size() {
-    use std::time::Instant;
+fn deeply_nested_quotes_cost_a_bounded_work_and_size() {
+    use crate::rte::work;
+    // The work is counted in parsing-loop steps (rte::work), not in elapsed time, so a loaded
+    // machine cannot fail this. A quadratic pass over the same input still would: it multiplies
+    // the steps by the depth. The budgets are generous multiples of what the linear code takes.
     // 2000 "> " levels in an edited quote: no stack overflow, depth capped
     let lines: Vec<String> = (0..2000).map(|i| format!("{} line {i}", "> ".repeat(i + 1).trim_end())).collect();
-    let t = Instant::now();
+    work::reset();
     let h = crate::rte::quote::quote_html(&lines);
-    assert!(t.elapsed().as_millis() < 500, "quote_html {:?}", t.elapsed());
+    assert!(work::steps() <= 4 * lines.len() as u64, "quote_html took {} steps", work::steps());
     assert_eq!(crate::rte::html::MAX_QUOTE_DEPTH, depth(&h));
     assert_eq!(h.matches("<blockquote").count(), h.matches("</blockquote>").count());
+    // one div per line, and the blockquote tags capped by the depth, whatever the nesting
+    assert!(h.len() < 200_000, "quote_html made {} bytes", h.len());
     // 2000 blockquotes by 2000 paragraphs in 66 KB: the text stays small
     let mut big = "<blockquote>".repeat(2000);
     big.push_str(&"<p>x</p>".repeat(2000));
     big.push_str(&"</blockquote>".repeat(2000));
-    let t = Instant::now();
+    work::reset();
     let text = crate::rte::html::html_text_nested(&big);
-    assert!(t.elapsed().as_millis() < 500, "html_text_nested {:?}", t.elapsed());
+    assert!(work::steps() <= 5 * big.len() as u64, "html_text_nested took {} steps for {} bytes", work::steps(), big.len());
     assert!(text.len() < 1_000_000, "{} bytes", text.len());
-    // 20 000 nested blockquotes (520 KB) reopened from a draft
+    // 20 000 nested blockquotes (740 KB) reopened from a draft
     let nested = format!("<p>top</p>{}<p>core</p>{}", "<blockquote type=\"cite\">".repeat(20_000), "</blockquote>".repeat(20_000));
-    let t = Instant::now();
+    work::reset();
     let blocks = crate::rte::html::import_with_quotes(&nested);
-    assert!(t.elapsed().as_millis() < 1500, "import_with_quotes {:?}", t.elapsed());
+    assert!(work::steps() <= nested.len() as u64, "import_with_quotes took {} steps for {} bytes", work::steps(), nested.len());
+    assert!(blocks.len() <= 8, "import_with_quotes made {} blocks", blocks.len());
     assert!(!blocks.is_empty());
 }

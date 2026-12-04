@@ -17,6 +17,26 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Work counter for tests: every parsing loop step adds one. A test can then bound the work by
+/// input size, which is deterministic, instead of by elapsed time, which is not.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STEPS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// One more step of a parsing loop.
+    pub(crate) fn step() { STEPS.with(|s| s.set(s.get().wrapping_add(1))); }
+
+    /// The steps taken on this thread since [`reset`].
+    pub(crate) fn steps() -> u64 { STEPS.with(|s| s.get()) }
+
+    /// Count from zero again.
+    pub(crate) fn reset() { STEPS.with(|s| s.set(0)); }
+}
+
 thread_local! {
     static ED: RefCell<Editor> = RefCell::new(Editor::default());
     /// Decoded inline images by `image_key`: pixels, natural width and height.
