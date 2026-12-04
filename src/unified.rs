@@ -95,7 +95,6 @@ pub fn connect(v: &Value) -> Result<Client, String> {
         let id = crate::oauth::activate_login(&id, &observed, false)
             .map_err(|_| "The saved sign-in returned a different principal or was changed. Sign in again.".to_owned())?;
         client.bind_login(id, true);
-        crate::login_migration::bind_session(&client);
     }
     Ok(client)
 }

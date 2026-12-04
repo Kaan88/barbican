@@ -14,6 +14,12 @@
       "account": "ada@example.net",
       "subject": "Draft with an unknown server",
       "text": "This copy has no original server recorded."
+    },
+    {
+      "id": "uuid-shaped-legacy",
+      "account": "11223344-1122-4333-8444-112233445566",
+      "subject": "Draft from an older login name",
+      "text": "The old login name resembles a UUID."
     }
   ]
 }

@@ -930,7 +930,8 @@ impl Shell {
         let mut lines = last.lines();
         let (server, user) = (lines.next().unwrap_or("").trim().to_string(), lines.next().unwrap_or("").trim().to_string());
         self.signin = if self.demo { SignIn::new("", "robin@example.com") } else { SignIn::new(&server, &user) };
-        self.signin.manage_accounts = !self.accounts.is_empty() || !crate::recovery::older().is_empty();
+        self.signin.manage_accounts = !self.accounts.is_empty() || !crate::recovery::older().is_empty()
+            || crate::login_migration::unassigned().is_some();
         if !status.is_empty() { self.signin.status = status.clone(); self.signin.error = true; }
         self.session = Session::SignIn(status);
         self.focus.focus(Fid::Sign(signin::Part::Field(if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password })));

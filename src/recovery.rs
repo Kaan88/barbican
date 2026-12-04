@@ -22,6 +22,7 @@ pub struct Entry {
     pub id: String,
     /// The login it belongs to (only that account is offered it).
     pub account: String,
+    pub login_bound: bool,
     pub source_server: String,
     pub source_user: String,
     /// "Reply", "New message", ... and the message it answers (empty for a new one).
@@ -65,7 +66,8 @@ impl Entry {
     /// The entry for a draft that would go out as `o`.
     pub fn from_outgoing(id: &str, account: &str, title: &str, of: &str, from_index: usize, o: &Outgoing) -> Entry {
         Entry {
-            id: id.into(), account: account.into(), source_server: String::new(), source_user: String::new(), title: title.into(), of: of.into(),
+            id: id.into(), account: account.into(), login_bound: crate::login_store::valid_id(account),
+            source_server: String::new(), source_user: String::new(), title: title.into(), of: of.into(),
             from: o.from.clone(), from_index, from_id: o.identity_id.clone().unwrap_or_default(), from_override: o.from_override.clone(),
             sub_address: o.sub_address.clone(), read_receipt: o.read_receipt, keywords: o.keywords.clone(),
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
@@ -174,7 +176,7 @@ impl Entry {
 
     fn to_json(&self) -> Value {
         json!({
-            "id": self.id, "account": self.account, "server": self.source_server, "user": self.source_user,
+            "id": self.id, "account": self.account, "loginBound": self.login_bound, "server": self.source_server, "user": self.source_user,
             "title": self.title, "of": self.of,
             "from": self.from, "fromIndex": self.from_index, "fromId": self.from_id,
             "fromOverride": self.from_override.as_ref().map(|(n, e)| json!([n, e])),
@@ -194,7 +196,8 @@ impl Entry {
         let id = v["id"].as_str()?.to_string();
         let attachments = serde_json::from_value(v["attachments"].clone()).ok();
         Some(Entry {
-            id, account: s("account"), source_server: s("server"), source_user: s("user"),
+            id, account: s("account"), login_bound: v["loginBound"] == true,
+            source_server: s("server"), source_user: s("user"),
             title: s("title"), of: s("of"), from: s("from"),
             from_index: v["fromIndex"].as_u64().unwrap_or(0) as usize,
             from_id: s("fromId"),
@@ -298,29 +301,41 @@ pub(crate) fn lock_at(path: &Path) -> std::io::Result<std::fs::File> {
 }
 /// What is left for `account`, oldest first, less the drafts this window holds (`live` ids).
 pub fn left_for(account: &str, live: &[String]) -> Vec<Entry> {
-    let mut v: Vec<Entry> = read_at(&path()).into_iter().filter(|e| e.account == account && !live.contains(&e.id)).collect();
+    let mut v: Vec<Entry> = read_at(&path()).into_iter().filter(|e| e.account == account && !live.contains(&e.id)
+        && (e.login_bound || (crate::ui::demo::enabled() && !crate::login_store::valid_id(account)))).collect();
     v.sort_by_key(|e| e.at);
     v
 }
 
-pub fn older() -> Vec<Entry> { older_at(&path()) }
+pub fn older() -> Vec<Entry> {
+    let rows = crate::oauth::descriptors().ok();
+    older_at(&path(), rows.as_deref())
+}
 
-fn older_at(path: &Path) -> Vec<Entry> {
-    read_at(path).into_iter().filter(|e| !crate::login_store::valid_id(&e.account)).collect()
+fn manual(draft: &Entry, rows: Option<&[crate::oauth::LoginId]>) -> bool {
+    !draft.login_bound || rows.is_some_and(|rows| !rows.iter().any(|row| row.key == draft.account))
+}
+
+fn older_at(path: &Path, rows: Option<&[crate::oauth::LoginId]>) -> Vec<Entry> {
+    read_at(path).into_iter().filter(|e| manual(e, rows)).collect()
 }
 
 pub fn assign_older(id: &str, login: &crate::oauth::LoginId) -> std::io::Result<bool> {
-    let path = path();
-    let _lock = lock_at(&path)?;
-    assign_older_at(&path, id, login)
+    crate::oauth::with_inventory(|rows| {
+        if !rows.iter().any(|row| row == login && !row.conflict) { return Ok(false); }
+        let path = path();
+        let _lock = lock_at(&path)?;
+        assign_older_at(&path, id, login, rows)
+    }).map_err(|_| std::io::Error::other("The saved logins could not be verified."))?
 }
 
-fn assign_older_at(path: &Path, id: &str, login: &crate::oauth::LoginId) -> std::io::Result<bool> {
+fn assign_older_at(path: &Path, id: &str, login: &crate::oauth::LoginId, rows: &[crate::oauth::LoginId]) -> std::io::Result<bool> {
     if !crate::login_store::valid_id(&login.key) { return Ok(false); }
     let mut all: Map<String, Value> = serde_json::from_str(&std::fs::read_to_string(path)?)?;
     let drafts = all.get_mut("drafts").and_then(Value::as_array_mut).ok_or_else(|| std::io::Error::other("Draft recovery entries are missing."))?;
-    let Some(value) = drafts.iter_mut().find(|e| e["id"] == id && e["account"].as_str().is_some_and(|key| !crate::login_store::valid_id(key))) else { return Ok(false); };
+    let Some(value) = drafts.iter_mut().find(|e| e["id"] == id) else { return Ok(false); };
     let mut draft = Entry::from_json(value).ok_or_else(|| std::io::Error::other("The recovered draft could not be read."))?;
+    if !manual(&draft, Some(rows)) { return Ok(false); }
     // The original server may be different. Blob, message and sender IDs are local to it.
     if !draft.attachments.is_empty() || draft.inline.as_ref().is_some_and(|parts| !parts.is_empty()) {
         draft.missing = Some("Attachments from the older draft must be added again.".into());
@@ -343,6 +358,7 @@ fn assign_older_at(path: &Path, id: &str, login: &crate::oauth::LoginId) -> std:
     draft.keywords.clear();
     if draft.source_user.is_empty() { draft.source_user.clone_from(&draft.account); }
     draft.account.clone_from(&login.key);
+    draft.login_bound = true;
     *value = draft.to_json();
     crate::settings::write_file(path, &all)?;
     Ok(true)
@@ -379,11 +395,11 @@ mod tests {
         put_at(&p, old.clone()).unwrap();
         let other = crate::oauth::LoginId::from_entry(&json!({"user":"mail","server":"https://new.example.test"})).new();
         let selected = crate::oauth::LoginId::from_entry(&json!({"user":"mail","server":"https://chosen.example.test"})).new();
-        let before = older_at(&p).remove(0);
+        let before = older_at(&p, Some(std::slice::from_ref(&selected))).remove(0);
         assert_eq!(before.source_label(), "mail · https://old.example.test");
         assert_eq!(before.text, old.text);
-        assert!(assign_older_at(&p, "legacy", &selected).unwrap());
-        assert!(older_at(&p).is_empty());
+        assert!(assign_older_at(&p, "legacy", &selected, std::slice::from_ref(&selected)).unwrap());
+        assert!(older_at(&p, Some(std::slice::from_ref(&selected))).is_empty());
         let saved = read_at(&p).remove(0);
         assert_eq!(saved.account, selected.key);
         assert_eq!(saved.source_server, old.source_server);
@@ -391,7 +407,26 @@ mod tests {
         assert_eq!(saved.to, old.to);
         assert!(saved.attachments.is_empty() && saved.from_id.is_empty());
         assert!(saved.draft_id.is_none() && saved.draft_account.is_none() && saved.answering.is_none());
-        assert!(!assign_older_at(&p, "legacy", &other).unwrap());
+        assert!(!assign_older_at(&p, "legacy", &other, &[selected, other.clone()]).unwrap());
+    }
+
+    #[test]
+    fn removed_uuids_and_uuid_shaped_old_usernames_enter_manual_recovery() {
+        let p = tmp("orphan-and-uuid-name");
+        let old = crate::login_store::new_id();
+        let kept = crate::oauth::LoginId::from_entry(&json!({"user":"new","server":"https://test.invalid"})).new();
+        let mut legacy = sample("legacy-username", &kept.key);
+        legacy.login_bound = false;
+        let removed = sample("removed", &old);
+        let active = sample("active", &kept.key);
+        for draft in [legacy, removed, active] { put_at(&p, draft).unwrap(); }
+        let inventory = std::slice::from_ref(&kept);
+        let choices = older_at(&p, Some(inventory));
+        assert_eq!(choices.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["legacy-username", "removed"]);
+        assert_eq!(older_at(&p, None).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["legacy-username"]);
+        assert!(assign_older_at(&p, "removed", &kept, inventory).unwrap());
+        assert!(assign_older_at(&p, "legacy-username", &kept, inventory).unwrap());
+        assert!(older_at(&p, Some(inventory)).is_empty());
     }
 
     #[test]

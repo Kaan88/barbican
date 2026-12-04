@@ -14,7 +14,6 @@ pub(crate) struct Store(PathBuf);
 
 impl Store {
     pub(crate) fn profile() -> Self { Self(crate::config_dir()) }
-    pub(crate) fn directory(path: &Path) -> Self { Self(path.into()) }
 
     #[cfg(test)]
     pub(crate) fn fixture(path: &Path) -> Self { Self(path.into()) }
@@ -67,20 +66,6 @@ impl Store {
         let mut all = self.read()?;
         if all.remove(account).is_some() { crate::settings::write_file(&self.0.join(FILE), &all)?; }
         Ok(())
-    }
-
-    pub(crate) fn migrate_account(&self, old: &str, login: &str) -> io::Result<()> {
-        if old == login { return Ok(()); }
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = self.read()?;
-        if !all.contains_key(old) { return Ok(()); }
-        let mut notes = account_notes(&all, login)?;
-        for note in account_notes(&all, old)? {
-            if !notes.contains(&note) { notes.push(note); }
-        }
-        all.remove(old);
-        all.insert(login.into(), json!(notes));
-        crate::settings::write_file(&self.0.join(FILE), &all)
     }
 
     pub(crate) fn delete_legacy(&self) -> io::Result<()> { fs::remove_file(self.0.join(LEGACY)) }

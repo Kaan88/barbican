@@ -39,9 +39,11 @@ fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate
         let detail = parts.join(" · ");
         rows.push(button(format!("accounts.remove.{i}"), a.name.clone(), detail,
             if i == active && !a.needs_attention { "Sign out" } else { "Remove" }));
-        if (a.needs_attention || a.login.sign_again || offline) && i != active {
+        if (a.needs_attention || a.login.sign_again) && i != active {
             rows.push(button(format!("accounts.repair.{i}"), format!("Sign-in for {}", a.name),
                 a.login.legacy_source.clone().unwrap_or_default(), "Sign in again"));
+        } else if offline && i != active {
+            rows.push(button(format!("accounts.resume.{i}"), format!("Saved sign-in for {}", a.name), String::new(), "Use saved sign-in"));
         }
     }
     rows.push(button("accounts.add".into(), if offline { "Sign in to mdmail" } else { "Add another account" }.into(),
@@ -68,6 +70,18 @@ fn older_draft_rows(accounts: &[Account], entries: &[crate::recovery::Entry], se
         } else if destinations().next().is_some() {
             rows.push(button(format!("recovery.choose:{}", draft.id), format!("Restore {subject}"), String::new(), "Choose account"));
         }
+    }
+    rows
+}
+
+fn unassigned_rows() -> Vec<crate::ui_types::SettingRow> {
+    use crate::ui_types::SettingRow;
+    let Some(archive) = crate::login_migration::unassigned() else { return Vec::new(); };
+    let mut rows = vec![SettingRow { kind: "section".into(), label: "Legacy, unassigned".into(), ..Default::default() }];
+    for (kind, values) in archive.as_object().into_iter().flatten() {
+        let count = values.as_array().map_or(0, Vec::len);
+        rows.push(SettingRow { kind: "button".into(), key: format!("recovery.legacy:{kind}"), label: kind.clone(),
+            text: "Open read-only".into(), desc: format!("{count} saved entries"), ..Default::default() });
     }
     rows
 }
@@ -118,6 +132,7 @@ impl Shell {
         if let Some(page) = self.settings_page.as_mut() {
             page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
             page.managed_accounts.extend(older_draft_rows(&self.accounts, &crate::recovery::older(), page.recovery_target.as_deref()));
+            page.managed_accounts.extend(unassigned_rows());
             page.reset_form();
             page.load();
         }
@@ -171,6 +186,7 @@ impl Shell {
         }
         page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
         page.managed_accounts.extend(older_draft_rows(&self.accounts, &crate::recovery::older(), None));
+        page.managed_accounts.extend(unassigned_rows());
         page.load();
         if let Session::Live { client, .. } = &self.session {
             // the pages are this account's: another one's out-of-office data and identities go
@@ -466,6 +482,18 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            k if k.starts_with("recovery.legacy:") => {
+                let kind = &k["recovery.legacy:".len()..];
+                if let (Some(page), Some(archive)) = (self.settings_page.as_mut(), crate::login_migration::unassigned()) {
+                    if let Some(items) = archive.get(kind) {
+                        if let Ok(body) = serde_json::to_string_pretty(items) {
+                            page.preview_recovered(kind.into(), "Legacy, unassigned".into(), &body);
+                            page.find_focus = false;
+                            cx.request_redraw_all();
+                        }
+                    }
+                }
+            }
             k if k.starts_with("recovery.open:") => {
                 let Some(draft) = crate::recovery::older().into_iter().find(|e| e.id == k["recovery.open:".len()..]) else { return; };
                 if let Some(page) = self.settings_page.as_mut() {
@@ -485,7 +513,8 @@ impl Shell {
             k if k.starts_with("recovery.move:") => {
                 if self.draft_open_blocked(cx) { return; }
                 let Some((draft, login)) = k["recovery.move:".len()..].rsplit_once(':') else { return; };
-                let Some(row) = crate::oauth::descriptors().into_iter().find(|a| a.key == login && !a.conflict) else { return; };
+                let Ok(rows) = crate::oauth::descriptors() else { return; };
+                let Some(row) = rows.into_iter().find(|a| a.key == login && !a.conflict) else { return; };
                 self.status = match crate::recovery::assign_older(draft, &row) {
                     Ok(true) => {
                         self.recovery_offer(cx);
@@ -507,6 +536,20 @@ impl Shell {
                 if let Some(a) = k["accounts.repair.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)).cloned() {
                     self.repair_account_row(cx, &a);
                 }
+            }
+            k if k.starts_with("accounts.resume.") => {
+                let Some(row) = k["accounts.resume.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)) else { return; };
+                let Some(entry) = crate::oauth::saved_entry(&row.login).filter(crate::restore::can_restore) else {
+                    self.status = "The saved sign-in changed. Reopen Manage accounts.".into();
+                    return cx.request_redraw_all();
+                };
+                if !self.prepare_account_change(cx) { return; }
+                self.close_offline_accounts(cx);
+                self.session = Session::Restoring;
+                let st = self.shared.clone();
+                let gen = app::new_attempt();
+                std::thread::spawn(move || restore_worker(&st, entry, None, gen));
+                cx.request_redraw_all();
             }
             k if k.starts_with("ai.") => self.assistant_settings_button(cx, k),
             k if k.starts_with("memory.delete") => {

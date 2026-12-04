@@ -996,13 +996,10 @@ pub fn forget_detached_login(id: &crate::oauth::LoginId) -> Option<String> {
     })
 }
 
-pub fn migrate_owner(before: &str, after: &str) {
-    with_state(|st| {
-        if st.owner.as_deref() == Some(before) {
-            st.owner = Some(after.into());
-            persist(st);
-        }
-    });
+pub fn reload_migrated_state() {
+    if ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 fn forget(owner: &str) {

@@ -316,13 +316,14 @@ impl Client {
     }
 
     pub fn connect_oauth(server: &str, tokens: crate::oauth::Tokens) -> R<Client> {
-        Self::connect_oauth_for(server, tokens, false)
+        Self::connect_oauth_with(server, tokens, crate::oauth::refresh)
     }
 
-    pub fn connect_oauth_for(server: &str, tokens: crate::oauth::Tokens, defer_save: bool) -> R<Client> {
+    pub(crate) fn connect_oauth_with(server: &str, tokens: crate::oauth::Tokens,
+        refresh: impl FnOnce(&crate::oauth::Tokens) -> R<crate::oauth::Tokens>) -> R<Client> {
         let mut t = tokens;
         if t.expires.is_some_and(|x| x <= std::time::Instant::now()) || t.access.is_empty() {
-            t = crate::oauth::refresh_for(&t, defer_save)?;
+            t = refresh(&t)?;
         }
         Self::open(&normalize_base(server), format!("Bearer {}", t.access), Some(t), "")
     }
@@ -434,6 +435,7 @@ impl Client {
         accounts.dedup();
         crate::oauth::LoginId {
             key: String::new(), user: principal.to_owned(),
+            principal: self.session["principalId"].as_str().unwrap_or("").to_owned(),
             server: crate::login_store::canonical_server(server),
             kind: if oauth { "oauth".into() } else { "password".into() }, accounts,
             aliases: (!oauth && !typed.is_empty() && typed != principal).then(|| typed.to_owned()).into_iter().collect(),

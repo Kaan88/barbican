@@ -476,13 +476,11 @@ pub fn retry_pending(key: &str) {
     });
 }
 
-pub fn refresh(t: &Tokens) -> Result<Tokens, String> { refresh_for(t, false) }
-
-pub fn refresh_for(t: &Tokens, defer_save: bool) -> Result<Tokens, String> {
+pub fn refresh(t: &Tokens) -> Result<Tokens, String> {
     let mine = t.refresh.as_deref().ok_or(format!("{NEEDS_SIGN_IN}; sign in again."))?;
     if t.user.is_empty() { return refresh_with(&HttpServer, t, mine); }
     let Some(_lock) = RefreshLock::acquire() else { return Err("The saved sign-in is busy. Try again.".into()); };
-    let result = refresh_saved(&login_store(), &HttpServer, t, defer_save);
+    let result = refresh_saved(&login_store(), &HttpServer, t);
     if matches!(result, Ok((_, false))) {
         let key = t.user.clone();
         retry_pending(&key);
@@ -491,7 +489,7 @@ pub fn refresh_for(t: &Tokens, defer_save: bool) -> Result<Tokens, String> {
     result.map(|(tokens, _)| tokens)
 }
 
-fn refresh_saved(store: &crate::login_store::Store<'_>, server: &dyn TokenServer, t: &Tokens, defer_save: bool)
+fn refresh_saved(store: &crate::login_store::Store<'_>, server: &dyn TokenServer, t: &Tokens)
     -> Result<(Tokens, bool), String> {
     let key = &t.user;
     let expired = || format!("{NEEDS_SIGN_IN}; sign in again.");
@@ -516,7 +514,7 @@ fn refresh_saved(store: &crate::login_store::Store<'_>, server: &dyn TokenServer
                     let retrying = pending.get(key).is_some_and(|rotation| rotation.retrying);
                     pending.insert(key.clone(), Rotation { previous: disk.into(), current: next.into(), retrying });
                 }
-                return Ok((tokens, defer_save || flush_rotation(store, key)));
+                return Ok((tokens, flush_rotation(store, key)));
             }
             Err(e) => match next_token(&tried, mine, Some(disk), is_rejection(&e)) {
                 Next::Retry(token) => used = token,
@@ -675,24 +673,31 @@ fn login_store() -> crate::login_store::Store<'static> {
 }
 
 pub fn migrate_logins() -> Result<(), crate::login_store::Error> {
-    let lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
+    let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
     let store = login_store();
-    let index = store.migrate()?;
-    let pending = store.pending()?;
-    let mut settled = true;
-    for row in &pending { settled &= finish_removal(&store, row, &[]).is_ok(); }
-    drop(lock);
-    if settled && !pending.is_empty() && index.rows.is_empty() { crate::signout::wipe_last(); }
-    crate::login_migration::migrate_logins(&crate::config_dir(), &index.rows)
-        .map_err(|_| crate::login_store::Error::Write)
+    let initializing = !store.initialized()?;
+    store.migrate()?;
+    if initializing {
+        crate::settings::reload_migrated_prefs();
+        crate::settings_sync::reload_migrated_state();
+        crate::retention::reload_migrated_consent();
+    }
+    if store.owns_legacy_profile() { crate::admin::claim_legacy_key(); }
+    for row in store.pending()? { let _ = finish_removal(&store, &row, &[]); }
+    Ok(())
 }
 
 pub fn login_keys() -> Vec<String> {
-    descriptors().into_iter().map(|r| r.key).collect()
+    descriptors().unwrap_or_default().into_iter().map(|r| r.key).collect()
 }
 
-pub fn descriptors() -> Vec<LoginId> {
-    login_store().read().ok().flatten().map(|index| index.rows).unwrap_or_default()
+pub fn descriptors() -> Result<Vec<LoginId>, crate::login_store::Error> {
+    login_store().read()?.map(|index| index.rows).ok_or(crate::login_store::Error::Read)
+}
+
+pub fn with_inventory<T>(action: impl FnOnce(&[LoginId]) -> T) -> Result<T, crate::login_store::Error> {
+    let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
+    Ok(action(&descriptors()?))
 }
 
 pub fn login_label(key: &str) -> String {
@@ -762,15 +767,17 @@ pub enum LoginRemoval {
     Complete(Vec<LoginId>),
     InventoryUnavailable,
     Retry,
+    Changed,
 }
 
 /// Remove the selected login and only its startup copy. Only an inventory read and updated
 /// under the same lock can authorize cleanup of profile-wide account data.
 pub fn forget_login(id: &LoginId) -> LoginRemoval {
     let Some(_lock) = RefreshLock::acquire() else { return LoginRemoval::InventoryUnavailable; };
-    match login_store().remove(&id.key) {
+    match login_store().remove(id) {
         Ok(rows) => LoginRemoval::Complete(rows),
         Err(crate::login_store::Error::Read) => LoginRemoval::InventoryUnavailable,
+        Err(crate::login_store::Error::Changed) => LoginRemoval::Changed,
         Err(_) => LoginRemoval::Retry,
     }
 }
@@ -778,7 +785,8 @@ pub fn forget_login(id: &LoginId) -> LoginRemoval {
 fn finish_removal(store: &crate::login_store::Store<'_>, id: &LoginId, live: &[LoginId]) -> Result<(), crate::login_store::Error> {
     store.finish_delete(&id.key, |removed, inventory| {
         let remaining: Vec<_> = inventory.iter().chain(live).cloned().collect();
-        crate::signout::wipe_login(removed, Some(&remaining))
+        let scoped = crate::signout::wipe_login(removed, Some(&remaining));
+        scoped && (!remaining.is_empty() || crate::signout::wipe_last_locked())
     })?;
     ROTATIONS.lock().unwrap().remove(&id.key);
     Ok(())
@@ -1326,13 +1334,14 @@ mod tests {
         let t = Tokens { access: String::new(), refresh: Some("current".into()), expires: None,
             token_endpoint: EP.into(), client_id: "c".into(), user: login.key.clone() };
         let server = FakeServer::new(true, &[]);
-        // A restore keeps the UUID and the returned rotation in memory before committing.
-        let (first, _) = refresh_saved(&store, &server, &t, true).unwrap();
+        // A failed save retains the newest refresh token in memory.
+        b.fail_writes.set(true);
+        let (first, _) = refresh_saved(&store, &server, &t).unwrap();
         assert_eq!(first.user, login.key);
         assert_eq!(store.entry(&login).unwrap()["refresh"], "current");
         b.fail_writes.set(true);
         assert!(!flush_rotation(&store, &login.key));
-        let (second, saved) = refresh_saved(&store, &server, &t, false).unwrap();
+        let (second, saved) = refresh_saved(&store, &server, &t).unwrap();
         assert!(!saved);
         assert_eq!(second.refresh.as_deref(), Some("r_new2"));
         assert_eq!(store.entry(&login).unwrap()["refresh"], "current");
@@ -1340,6 +1349,81 @@ mod tests {
         assert!(flush_rotation(&store, &login.key));
         assert_eq!(store.entry(&login).unwrap()["refresh"], "r_new2");
         assert!(!ROTATIONS.lock().unwrap().contains_key(&login.key));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn killing_restore_during_discovery_keeps_the_rotated_token() {
+        use crate::secrets::Backend;
+        use std::{io::{BufRead, BufReader, Write}, path::PathBuf};
+
+        // A fixture vault that survives the test worker being killed. Neither process uses the OS vault.
+        struct DiskVault(PathBuf);
+        impl DiskVault {
+            fn file(&self, key: &str) -> PathBuf { self.0.join(key.replace('/', "_")) }
+        }
+        impl Backend for DiskVault {
+            fn read(&self, key: &str) -> Option<String> { std::fs::read_to_string(self.file(key)).ok() }
+            fn write(&self, key: &str, value: &str) -> bool { crate::settings::write_text(&self.file(key), value).is_ok() }
+            fn remove(&self, key: &str) { let _ = std::fs::remove_file(self.file(key)); }
+            fn read_legacy(&self, _: &str) -> Option<String> { None }
+            fn remove_legacy(&self, _: &str) {}
+        }
+
+        const CHILD: &str = "MDMAIL_FIXTURE_KILL_DISCOVERY";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            let vault = DiskVault(dir.join("vault"));
+            let store = crate::login_store::Store::new(&vault, "fixture", &dir);
+            let row = store.read().unwrap().unwrap().rows.remove(0);
+            let entry = store.entry(&row).unwrap();
+            let tokens = Tokens { access: String::new(), refresh: entry["refresh"].as_str().map(str::to_owned), expires: None,
+                token_endpoint: entry["endpoint"].as_str().unwrap().into(), client_id: "c".into(), user: row.key };
+            let _ = crate::jmap::Client::connect_oauth_with(&row.server, tokens, |tokens| {
+                refresh_saved(&store, &HttpServer, tokens).map(|(tokens, _)| tokens)
+            });
+            panic!("worker should have been stopped during the session request");
+        }
+
+        let dir = std::env::temp_dir().join(format!("mdmail-kill-restore-{}", crate::login_store::new_id()));
+        let vault = DiskVault(dir.join("vault"));
+        let store = crate::login_store::Store::new(&vault, "fixture", &dir);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let saved = json!({"kind":"oauth","server":server,"user":"hint","refresh":"before", "endpoint":format!("{server}/token"),"client":"c"});
+        let row = store.save(&LoginId::from_entry(&saved), &saved).unwrap();
+        let (hit, wait) = std::sync::mpsc::channel();
+        let (finish, hold) = std::sync::mpsc::channel();
+        let fixture = std::thread::spawn(move || {
+            let exchange = |prefix: &str| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+                let mut headers = BufReader::new(&mut stream).lines();
+                assert!(headers.next().unwrap().unwrap().starts_with(prefix));
+                for line in headers { if line.unwrap().is_empty() { break; } }
+                stream
+            };
+            let mut token = exchange("POST /token ");
+            let body = r#"{"access_token":"bearer-fixture","refresh_token":"after","expires_in":3600}"#;
+            write!(token, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            drop(token);
+            let _request = exchange("GET /.well-known/jmap ");
+            hit.send(()).unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(12));
+        });
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "oauth::tests::killing_restore_during_discovery_keeps_the_rotated_token"])
+            .env(CHILD, &dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        { use std::os::windows::process::CommandExt; command.creation_flags(0x0800_0000); }
+        let mut worker = command.spawn().unwrap();
+        let discovery = wait.recv_timeout(Duration::from_secs(12));
+        let _ = worker.kill();
+        let _ = worker.wait();
+        let _ = finish.send(());
+        assert!(discovery.is_ok());
+        fixture.join().unwrap();
+        assert_eq!(store.entry(&row).unwrap()["refresh"], "after");
         let _ = std::fs::remove_dir_all(dir);
     }
 

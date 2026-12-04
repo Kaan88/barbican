@@ -4,6 +4,7 @@ theme = "dark"
 demo = "mockups"
 login_fixture = "settings-accounts.json"
 recovery_fixture = "settings-recovered-drafts.json"
+archive_fixture = "settings-legacy-unassigned.json"
 steps = [
   "composer hold-park-save on", "composer new", "composer set subject A draft still saving", "composer park",
   "menu rail", "sleep 0.3", "menu-pick Sign out of robin@example.com",
@@ -17,6 +18,9 @@ steps = [
   "settings rows ?? Recovered drafts from an older version",
   "settings rows ?? Open read-only Draft from the previous installation",
   "settings rows ?? Open read-only Draft with an unknown server",
+  "settings rows ?? Open read-only Draft from an older login name",
+  "settings rows ?? Legacy, unassigned",
+  "settings rows ?? Open read-only Offline settings edits",
 ]
 
 [[probe]]

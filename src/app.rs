@@ -121,7 +121,6 @@ pub fn begin_session_for(st: &Shared, mut c: jmap::Client, server: &str, user: &
         }
     }
     c.bind_login(login.clone(), !login.sign_again);
-    crate::login_migration::bind_session(&c);
     let c = Arc::new(c);
     *RESTORE_PENDING.lock().unwrap() = None;
     SESSION_GEN.fetch_add(1, Ordering::SeqCst);
@@ -190,7 +189,7 @@ pub fn restore_connect(v: Value, switching: bool, source: Option<secrets::Source
             break Err(("This saved account needs attention. Sign in again from Manage accounts.".into(), true));
         }
         if !is_attempt(gen) { return None; }
-        let e = match restore::connect_for(&v, true) {
+        let e = match restore::connect(&v) {
             Ok(c) => break Ok(c),
             Err(e) => e,
         };
@@ -287,7 +286,7 @@ pub fn stop_session_services() {
 /// Forget a secondary or disconnected login using local data alone.
 pub fn remove_saved_login(id: &oauth::LoginId, active: Option<&oauth::LoginId>) -> Result<(), String> {
     let result = oauth::forget_login(id);
-    if result == oauth::LoginRemoval::Retry {
+    if matches!(result, oauth::LoginRemoval::Retry | oauth::LoginRemoval::Changed) {
         return Err(removal_issue(&result).unwrap().into());
     }
     if let Some(c) = unified::forget_login(id) { crate::writeq::global().forget(&crate::writeq::key(&c)); }
@@ -297,7 +296,6 @@ pub fn remove_saved_login(id: &oauth::LoginId, active: Option<&oauth::LoginId>) 
     } else {
         signout::wipe_login(id, None);
     }
-    if remaining.as_ref().is_some_and(Vec::is_empty) { signout::wipe_last(); }
     removal_issue(&result).map_or(Ok(()), |e| Err(e.into()))
 }
 
@@ -306,6 +304,7 @@ fn removal_issue(result: &oauth::LoginRemoval) -> Option<&'static str> {
         oauth::LoginRemoval::Complete(_) => None,
         oauth::LoginRemoval::InventoryUnavailable => Some("Could not verify all saved sign-ins. Shared data was kept. Try Remove again in Manage accounts."),
         oauth::LoginRemoval::Retry => Some("Could not remove the saved sign-in. Try Remove again in Manage accounts."),
+        oauth::LoginRemoval::Changed => Some("This account changed; reopen Manage accounts."),
     }
 }
 
@@ -375,7 +374,6 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, _account: &str) -> O
     } else if removal == Some(oauth::LoginRemoval::InventoryUnavailable) {
         signout::wipe_login(&id, None);
     }
-    if last && !cleanup_failed { signout::wipe_last(); }
     // the list's own state goes too: a page still loading must not append rows of this account
     mail::forget_list();
     // a credential that stayed in the keychain is not "signed out"

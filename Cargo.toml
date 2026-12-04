@@ -46,6 +46,7 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 # Confusables are used only for the summary. Grapheme boundaries keep marked text readable.
 unicode-security = "0.1"
+unicode-normalization = "0.1"
 unicode-segmentation = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 # The window, its widgets and painter (U4, docs/UI-TOOLKIT-EVAL.md): the owner's toolkit, pinned

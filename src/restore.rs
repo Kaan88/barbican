@@ -56,10 +56,10 @@ pub fn can_restore(v: &Value) -> bool {
     if v["conflict"] == true || v["signAgain"] == true { return false; }
     let user = v["user"].as_str().unwrap_or("");
     let server = v["server"].as_str().unwrap_or("");
-    if check_login(server, user).is_err() { return false; }
+    if check_server(server).is_err() { return false; }
     let nonempty = |k: &str| v[k].as_str().is_some_and(|s| !s.is_empty());
     match v["kind"].as_str() {
-        Some("password") => nonempty("pass"),
+        Some("password") => valid_username(v["authUser"].as_str().unwrap_or(user)) && nonempty("pass"),
         Some("oauth") => nonempty("refresh") && nonempty("client") && v["endpoint"].as_str()
             .and_then(|s| reqwest::Url::parse(s).ok()).is_some_and(|u| crate::jmap::secure_or_loopback(&u)),
         _ => false,
@@ -68,10 +68,6 @@ pub fn can_restore(v: &Value) -> bool {
 
 /// One attempt to open a remembered session. The caller owns retry and session lifetime.
 pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
-    connect_for(v, false)
-}
-
-pub fn connect_for(v: &Value, defer_save: bool) -> Result<crate::jmap::Client, String> {
     let server = v["server"].as_str().unwrap_or("");
     let user = v["user"].as_str().unwrap_or("");
     if v["kind"] == "oauth" {
@@ -83,7 +79,7 @@ pub fn connect_for(v: &Value, defer_save: bool) -> Result<crate::jmap::Client, S
             client_id: v["client"].as_str().unwrap_or("").into(),
             user: v["loginId"].as_str().unwrap_or("").to_owned(),
         };
-        crate::jmap::Client::connect_oauth_for(server, t, defer_save)
+        crate::jmap::Client::connect_oauth(server, t)
     } else if let Some(e) = crate::jmap::cleared_password_rejection(&v) {
         // a password that was cleared (two-step sign-in was turned on): nothing to try
         Err(e)

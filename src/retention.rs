@@ -122,6 +122,8 @@ pub fn consent_key(account: &str, role: &str) -> String { format!("{}|{role}", a
 /// The user's answers (read once, then kept). When both locks are needed, take FILES first.
 static CONSENT: Mutex<Option<(std::path::PathBuf, Consent)>> = Mutex::new(None);
 
+pub fn reload_migrated_consent() { *CONSENT.lock().unwrap_or_else(|e| e.into_inner()) = None; }
+
 pub fn consent() -> Consent {
     let file = dir().join("consent.json");
     if let Some(c) = cached_consent(&file) { return c; }
@@ -332,24 +334,6 @@ impl Ledger {
 /// The record file of an account (`Client::state_key`): its name is a hash of the key, so two
 /// accounts never share one and nothing of the address is in the name.
 pub fn file_for(account: &str) -> std::path::PathBuf { dir().join(format!("{}.json", account_id(account))) }
-
-pub(crate) fn migrate_scope(before: &str, after: &str) -> std::io::Result<()> {
-    let _guard = lock();
-    let old = file_for(before);
-    let new = file_for(after);
-    if old.is_file() && !new.exists() { std::fs::rename(old, new)?; }
-    let file = dir().join("consent.json");
-    let mut consents = read_consent_locked(&file);
-    let mut changed = false;
-    for (role, _, _) in ROLES {
-        if let Some(days) = consents.remove(&consent_key(before, role)) {
-            consents.entry(consent_key(after, role)).or_insert(days);
-            changed = true;
-        }
-    }
-    if changed { edit_consent_locked(|current| *current = consents)?; }
-    Ok(())
-}
 
 /// The record, read under the files' lock (held for the read only).
 fn load(account: &str) -> Ledger { let _g = lock(); Ledger::from_json(&read_json(&file_for(account))) }

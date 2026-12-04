@@ -172,18 +172,16 @@ pub fn wipe_with(r: &Roots, who: &Who, remove: &dyn Fn(&Path) -> io::Result<()>,
     report
 }
 
-/// Last-account cleanup can wait for locked files. Recheck under the same lock used to
-/// remember sign-ins before touching any data shared by the profile.
-pub fn wipe_last() {
-    std::thread::spawn(|| crate::oauth::with_empty_inventory(|| {
-        if !crate::unified::active_user().is_empty() { return; }
-        crate::admin::set_key("");
-        crate::settings::forget_trusted_senders();
-        crate::notices::forget();
-        let who = Who { user: String::new(), owner: None, avatar_scope: None, last: true,
-            webview_live: crate::platform::other_of_profile_running() };
-        wipe_with(&Roots::current(), &who, &remove_any, 5, Duration::from_millis(300));
-    }));
+/// The caller holds the checked inventory lock and leaves the journal pending until we finish.
+pub fn wipe_last_locked() -> bool {
+    if !crate::unified::active_user().is_empty() { return false; }
+    let admin = crate::admin::clear_saved_key();
+    crate::settings::forget_trusted_senders();
+    crate::notices::forget();
+    let who = Who { user: String::new(), owner: None, avatar_scope: None, last: true,
+        webview_live: crate::platform::other_of_profile_running() };
+    let files = wipe_with(&Roots::current(), &who, &remove_any, 5, Duration::from_millis(300));
+    admin && files.pending.is_empty() && crate::settings::Settings::flush_checked()
 }
 
 /// Removing a saved login preserves unsaved recovery drafts. The caller holds the
@@ -212,7 +210,7 @@ pub fn wipe_login(id: &crate::oauth::LoginId, remaining: Option<&[crate::oauth::
         for account in &id.accounts {
             if remaining.iter().any(|other| {
                 other.key != id.key && (id.same_account(other, account)
-                    || (other.accounts.is_empty() && crate::login_store::origin(&other.server) == crate::login_store::origin(&id.server)))
+                    || (other.accounts.is_empty() && other.server == id.server))
             }) { continue; }
             let scope = crate::login_store::account_scope(&id.server, account);
             let previous = format!("account:{}\n{account}", id.server);
