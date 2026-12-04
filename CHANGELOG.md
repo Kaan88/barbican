@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Contact edits stop when a structured field changed elsewhere, keeping the editor open, and a newer Contacts refresh takes precedence over an older post-save read.
+
 - Contact saves refresh and guard structured values against concurrent edits, preserve full-only streets when adding a city, and offer Retry if the saved card cannot be read. Shared event previews stay read-only until calendar rights are known, and sender photos respect current Contacts access.
 
 - Contact saves preserve structured name and address components and patch individual fields. Activity groups push refreshes and waits for saved contact data, shared calendar previews clear when access changes, and personal sender photos use the login's Contacts account.

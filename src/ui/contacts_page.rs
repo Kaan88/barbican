@@ -160,7 +160,7 @@ pub enum Mode {
     Import(ImportPlan),
 }
 
-enum SavedRead { Waiting, InFlight, Failed(String) }
+enum SavedRead { Waiting(u64), InFlight(u64), Failed(u64, String) }
 
 struct Detail {
     id: String,
@@ -468,7 +468,7 @@ impl Page {
     }
 
     pub fn await_saved_read(&mut self, id: &str) {
-        self.saved_reads.insert(id.into(), SavedRead::Waiting);
+        self.saved_reads.insert(id.into(), SavedRead::Waiting(contacts::begin_refresh()));
         self.evict_activity_for(id);
         if self.sel.as_deref() == Some(id) {
             self.detail_scroll = 0.0;
@@ -476,32 +476,46 @@ impl Page {
         }
     }
 
-    pub fn start_saved_reads(&mut self) -> Vec<String> {
+    pub fn start_saved_reads(&mut self) -> Vec<(String, u64)> {
         self.saved_reads.iter_mut().filter_map(|(id, read)| {
-            if !matches!(read, SavedRead::Waiting) { return None; }
-            *read = SavedRead::InFlight;
-            Some(id.clone())
+            if !matches!(read, SavedRead::Waiting(_)) { return None; }
+            let generation = contacts::begin_refresh();
+            *read = SavedRead::InFlight(generation);
+            Some((id.clone(), generation))
         }).collect()
     }
 
-    pub fn finish_saved_read(&mut self, id: &str, result: Result<Option<Value>, String>) {
-        if !matches!(self.saved_reads.get(id), Some(SavedRead::InFlight)) { return; }
-        match result {
-            Ok(card) => {
-                contacts::install_read_card(id, card);
+    pub fn confirm_bulk_read(&mut self, generation: u64, installed: &std::collections::HashSet<String>) {
+        self.saved_reads.retain(|id, read| {
+            let (SavedRead::Waiting(start) | SavedRead::InFlight(start) | SavedRead::Failed(start, _)) = read;
+            generation <= *start || !installed.contains(id)
+        });
+        if self.kb == Kb::Detail(Hit::RetryRead) && self.sel.as_ref().is_none_or(|id| !self.saved_reads.contains_key(id)) { self.kb = Kb::List; }
+    }
+
+    pub fn finish_saved_read(&mut self, id: &str, generation: u64, result: Result<Option<Value>, String>) -> bool {
+        if !matches!(self.saved_reads.get(id), Some(SavedRead::InFlight(start)) if *start == generation) { return false; }
+        let applied = match (contacts::refresh_is_newer(id, generation), result) {
+            (true, Err(e)) => {
+                self.saved_reads.insert(id.into(), SavedRead::Failed(generation, e));
+                false
+            }
+            (newer, result) => {
+                if let (true, Ok(card)) = (newer, result) { contacts::install_read_card(id, card, generation); }
                 self.saved_reads.remove(id);
                 if self.sel.as_deref() == Some(id) && self.kb == Kb::Detail(Hit::RetryRead) { self.kb = Kb::List; }
+                newer
             }
-            Err(e) => { self.saved_reads.insert(id.into(), SavedRead::Failed(e)); }
-        }
+        };
         self.refresh();
+        applied
     }
 
     fn retry_saved_read(&mut self) -> Act {
-        if let Some(read @ SavedRead::Failed(_)) = self.sel.as_ref().and_then(|id| self.saved_reads.get_mut(id)) {
-            *read = SavedRead::Waiting;
-            Act::RetryRead
-        } else { Act::None }
+        let Some(read) = self.sel.as_ref().and_then(|id| self.saved_reads.get_mut(id)) else { return Act::None };
+        let SavedRead::Failed(generation, _) = read else { return Act::None };
+        *read = SavedRead::Waiting(*generation);
+        Act::RetryRead
     }
 
     pub fn open_import(&mut self, plan: ImportPlan) { self.mode = Mode::Import(plan); }
@@ -1181,7 +1195,7 @@ impl Page {
             y = self.draw_group(p, cols, &g, x, y, w, m, focused);
             self.gdata = Some(g);
         } else if let Some(read) = self.sel.as_ref().and_then(|id| self.saved_reads.get(id)) {
-            if let SavedRead::Failed(error) = read {
+            if let SavedRead::Failed(_, error) = read {
                 let message = format!("Could not refresh the contact: {error}");
                 p.paragraph(Face::Ui, text, x, y, w, &message, pal.muted);
                 y += p.paragraph_height(Face::Ui, text, w, &message) + 12.0;

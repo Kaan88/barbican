@@ -4,7 +4,7 @@ use crate::jmap::Client;
 use crate::ui_types::Color;
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const CAP: &str = "urn:ietf:params:jmap:contacts";
@@ -57,11 +57,33 @@ struct State {
     photos: HashMap<(String, String), crate::avatars::ContactPhoto>,
     revisions: HashMap<String, u64>,
     next_revision: u64,
+    next_refresh: u64,
+    card_refresh: HashMap<String, u64>,
     groups: Vec<Value>,
     books: Vec<Value>,
     query: String,
     /// Sidebar selection (Bulwark ContactCategory): "" all, "book:ID", "group:ID", "kw:NAME", "uncat".
     filter: String,
+}
+
+pub fn begin_refresh() -> u64 {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.next_refresh += 1;
+        s.next_refresh
+    })
+}
+
+pub fn reset_refreshes() { ST.with(|s| s.borrow_mut().card_refresh.clear()); }
+
+pub fn refresh_is_newer(id: &str, generation: u64) -> bool {
+    ST.with(|s| s.borrow().card_refresh.get(id).is_none_or(|last| generation > *last))
+}
+
+fn accept_refresh(id: &str, generation: u64) -> bool {
+    if !refresh_is_newer(id, generation) { return false; }
+    ST.with(|s| s.borrow_mut().card_refresh.insert(id.into(), generation));
+    true
 }
 
 thread_local! {
@@ -242,6 +264,20 @@ pub fn install(books: Vec<Value>, mut cards: Vec<Value>) {
     });
 }
 
+/// Install the full snapshot without replacing individual cards read more recently.
+pub fn install_bulk(books: Vec<Value>, mut incoming: Vec<Value>, generation: u64) -> HashSet<String> {
+    let mut installed = HashSet::new();
+    incoming.retain(|c| c["id"].as_str().is_some_and(|id| {
+        accept_refresh(id, generation) && installed.insert(id.to_owned())
+    }));
+    incoming.extend(cards().into_iter().chain(groups()).filter(|c| c["id"].as_str().is_some_and(|id| {
+        // Record removals too, so an older targeted response cannot resurrect a card.
+        !installed.contains(id) && !accept_refresh(id, generation)
+    })));
+    install(books, incoming);
+    installed
+}
+
 /// Apply AddressBook and ContactCard deltas to the books and to every card (groups included).
 fn apply_deltas(books: &mut Vec<Value>, all: &mut Vec<Value>, primary: &str, ds: &[crate::livesync::Applied]) {
     for (ty, acc, _, d) in ds {
@@ -254,9 +290,16 @@ fn apply_deltas(books: &mut Vec<Value>, all: &mut Vec<Value>, primary: &str, ds:
 }
 
 /// Live update (livesync): apply the deltas to the held books and cards.
-pub fn apply_live(ds: &[crate::livesync::Applied]) {
+pub fn apply_live(mut ds: Vec<crate::livesync::Applied>, generation: u64) {
     let (mut books, mut all) = ST.with(|s| { let s = s.borrow(); (s.books.clone(), s.cards.iter().chain(s.groups.iter()).cloned().collect::<Vec<_>>()) });
-    apply_deltas(&mut books, &mut all, &account().unwrap_or_default(), ds);
+    let primary = account().unwrap_or_default();
+    for (ty, account, _, delta) in &mut ds {
+        if ty != "ContactCard" { continue; }
+        let accept = |id: &str| accept_refresh(&crate::calendar::ns(&primary, account, id), generation);
+        delta.destroyed.retain(|id| accept(id));
+        delta.fetched.retain(|card| card["id"].as_str().is_some_and(accept));
+    }
+    apply_deltas(&mut books, &mut all, &primary, &ds);
     install(books, all);
 }
 
@@ -277,7 +320,8 @@ pub fn read_card(c: &Client, account: &str, id: &str) -> Result<(Option<Value>, 
     Err("The server did not return the contact.".into())
 }
 
-pub fn install_read_card(id: &str, card: Option<Value>) {
+pub fn install_read_card(id: &str, card: Option<Value>, generation: u64) {
+    if !accept_refresh(id, generation) { return; }
     let mut all = cards();
     all.extend(groups());
     all.retain(|c| c["id"] != id);

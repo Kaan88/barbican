@@ -1628,6 +1628,7 @@ impl Shell {
             if self.allow_full_pim_catch_up(view, cx.now()) { self.full_pim_catch_up(cx, view); }
             return;
         }
+        let contacts_refresh = (view == Contacts).then(crate::contacts::begin_refresh);
         std::thread::spawn(move || {
             let Some(result) = sync::run_deltas(view, &client) else { return };
             post::hop(move |sh, cx| {
@@ -1641,7 +1642,7 @@ impl Shell {
                     if next.apply {
                         match view {
                             Calendar => sh.apply_calendar_push(cx, &client, &ds),
-                            Contacts => sh.apply_contacts_push(&ds),
+                            Contacts => sh.apply_contacts_push(ds, contacts_refresh.expect("contacts refresh generation")),
                             Files => sh.apply_files_push(&ds),
                             Identities => if let Some(ids) = sync::apply_identities(&client, &ds) {
                                 sh.install_sender_identities(cx, &client, &ids);

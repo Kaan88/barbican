@@ -107,17 +107,25 @@ fn live_contact_structured_fields_and_split_photo() {
     let original = read();
     assert_eq!(original["name"]["components"][1]["phonetic"], "lʌvleɪs");
     assert_eq!(original["addresses"]["a"]["components"][2]["kind"], "apartment");
-    let (mut form, mut fields) = contacts_x::editor_of(Some(&original));
-    form.given = "Augusta".into();
-    fields.iter_mut().find(|f| f.key.as_deref() == Some("a")).unwrap().b = "Paris".into();
-    let full = fields.iter_mut().find(|f| f.key.as_deref() == Some("only")).unwrap();
-    assert_eq!(full.a, "25 Example Road, Apt 6");
-    full.b = "Lyon".into();
-    fields.iter_mut().find(|f| f.section == "phone").unwrap().a = "+1 555 0101".into();
+    let edit = |card: &Value| {
+        let (mut form, mut fields) = contacts_x::editor_of(Some(card));
+        form.given = "Augusta".into();
+        fields.iter_mut().find(|f| f.key.as_deref() == Some("a")).unwrap().b = "Paris".into();
+        let full = fields.iter_mut().find(|f| f.key.as_deref() == Some("only")).unwrap();
+        assert_eq!(full.a, "25 Example Road, Apt 6");
+        full.b = "Lyon".into();
+        fields.iter_mut().find(|f| f.section == "phone").unwrap().a = "+1 555 0101".into();
+        (form, fields)
+    };
+    let (form, fields) = edit(&original);
     let mut concurrent_name = original["name"]["components"].clone();
     concurrent_name[1]["phonetic"] = json!("lʌvleɪs-updated");
     contacts::patch_card(&alice, &id, json!({"phones/p/label":"Office","name/components":concurrent_name})).unwrap();
-    contacts_x::save_contact(&alice, Some(&original), &form, &fields, &contacts_x::PhotoEdit::Unchanged, None).unwrap();
+    assert_eq!(contacts_x::save_contact(&alice, Some(&original), &form, &fields, &contacts_x::PhotoEdit::Unchanged, None).unwrap_err(),
+        contacts_x::CONTACT_CHANGED);
+    let latest = read();
+    let (form, fields) = edit(&latest);
+    contacts_x::save_contact(&alice, Some(&latest), &form, &fields, &contacts_x::PhotoEdit::Unchanged, None).unwrap();
     let saved = read();
     assert_eq!(saved["name"]["components"][0]["value"], "Augusta");
     assert_eq!(saved["name"]["components"][1], concurrent_name[1]);

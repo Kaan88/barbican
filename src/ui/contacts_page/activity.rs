@@ -777,13 +777,14 @@ mod tests {
         let (before, _) = p.mail_wanted().unwrap();
         p.await_saved_read("a");
         assert!(!before.current());
-        assert_eq!(p.start_saved_reads(), ["a"]);
+        let [(id, generation)] = p.start_saved_reads().try_into().unwrap();
+        assert_eq!(id, "a");
         p.refresh();
         p.start_edit();
         assert!(!p.editing());
         assert!(p.mail_wanted().is_none() && p.events_wanted().is_none());
-        p.finish_saved_read("a", Err("Connection lost".into()));
-        assert!(matches!(p.saved_reads.get("a"), Some(SavedRead::Failed(e)) if e == "Connection lost"));
+        p.finish_saved_read("a", generation, Err("Connection lost".into()));
+        assert!(matches!(p.saved_reads.get("a"), Some(SavedRead::Failed(_, e)) if e == "Connection lost"));
         draw(&mut p);
         assert!(p.activity_hit(Hit::RetryRead).is_some());
         p.start_edit();
@@ -792,10 +793,11 @@ mod tests {
 
         assert_eq!(p.key(&KeyName::Tab, Mods::default(), None), Act::Redraw);
         assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::RetryRead);
-        assert_eq!(p.start_saved_reads(), ["a"]);
+        let [(id, generation)] = p.start_saved_reads().try_into().unwrap();
+        assert_eq!(id, "a");
         let mut card = contacts::card("a").unwrap();
         card["emails"]["e"]["address"] = json!("new@example.test");
-        p.finish_saved_read("a", Ok(Some(card)));
+        p.finish_saved_read("a", generation, Ok(Some(card)));
         let (after, _) = p.mail_wanted().unwrap();
         assert_eq!(after.key.addrs, BTreeSet::from(["new@example.test".into()]));
         p.start_edit();
@@ -804,9 +806,40 @@ mod tests {
         p.await_saved_read("a");
         assert!(!after.current());
         assert!(p.mail_wanted().is_none());
-        assert_eq!(p.start_saved_reads(), ["a"]);
-        p.finish_saved_read("a", Ok(None));
+        let [(id, generation)] = p.start_saved_reads().try_into().unwrap();
+        assert_eq!(id, "a");
+        p.finish_saved_read("a", generation, Ok(None));
         assert_eq!(p.activity_account(), Some("account-b"));
+    }
+
+    #[test]
+    fn bulk_contacts_reads_unlock_the_card_and_win_over_older_targeted_results() {
+        let mut p = page();
+        let (early, stale) = (contacts::begin_refresh(), contacts::cards());
+        p.await_saved_read("a");
+        let installed = contacts::install_bulk(vec![], stale.clone(), early);
+        p.confirm_bulk_read(early, &installed);
+        p.refresh();
+        p.start_edit();
+        assert!(!p.editing(), "a bulk read started before the write cannot unlock the card");
+
+        let [(id, targeted)] = p.start_saved_reads().try_into().unwrap();
+        assert_eq!(id, "a");
+        let mut fresh = stale.clone();
+        fresh.iter_mut().find(|c| c["id"] == "a").unwrap()["emails"]["e"]["address"] = json!("new@example.test");
+        let bulk = contacts::begin_refresh();
+        let installed = contacts::install_bulk(vec![], fresh, bulk);
+        p.confirm_bulk_read(bulk, &installed);
+        p.refresh();
+        p.start_edit();
+        assert!(p.editing());
+        p.close_editor();
+
+        assert!(!p.finish_saved_read("a", targeted, Ok(stale.iter().find(|c| c["id"] == "a").cloned())));
+        assert!(contacts::install_bulk(vec![], stale, early).is_empty());
+        assert_eq!(contacts::card("a").unwrap()["emails"]["e"]["address"], "new@example.test");
+        let (next, _) = p.mail_wanted().unwrap();
+        assert_eq!(next.key.addrs, BTreeSet::from(["new@example.test".into()]));
     }
 
     #[test]

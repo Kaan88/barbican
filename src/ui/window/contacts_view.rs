@@ -43,6 +43,7 @@ impl Shell {
     /// Another session or account: nothing of the last one's contacts is kept.
     pub(super) fn contacts_reset(&mut self) {
         contacts::install(vec![], vec![]);
+        contacts::reset_refreshes();
         contacts::set_filter("");
         contacts::search("");
         contacts::set_client(None);
@@ -121,6 +122,7 @@ impl Shell {
                     let c = client.clone();
                     let view = crate::livesync::View::Contacts;
                     let gen = crate::livesync::begin_load(view);
+                    let refresh = contacts::begin_refresh();
                     std::thread::spawn(move || {
                         let res = contacts::fetch(&c);
                         post::hop(move |sh, cx| {
@@ -132,7 +134,8 @@ impl Shell {
                                         sh.pim_reconnect_pending.insert(view);
                                     }
                                     contacts::set_client(Some(c.clone()));
-                                    contacts::install(f.books, f.cards);
+                                    let installed = contacts::install_bulk(f.books, f.cards, refresh);
+                                    if let Some(p) = sh.contacts.page.as_mut() { p.confirm_bulk_read(refresh, &installed); }
                                     sh.contacts.loaded = true;
                                     sh.contacts.error = None;
                                 }
@@ -156,8 +159,8 @@ impl Shell {
         self.contacts_refresh();
     }
 
-    pub(super) fn apply_contacts_push(&mut self, ds: &[crate::livesync::Applied]) {
-        contacts::apply_live(ds);
+    pub(super) fn apply_contacts_push(&mut self, ds: Vec<crate::livesync::Applied>, generation: u64) {
+        contacts::apply_live(ds, generation);
         self.contacts_refresh();
     }
 
@@ -202,7 +205,7 @@ impl Shell {
         if self.contacts.loading { return; }
         let Some(c) = self.live() else { return };
         let Some(page) = self.contacts.page.as_mut() else { return };
-        for id in page.start_saved_reads() {
+        for (id, generation) in page.start_saved_reads() {
             let c = c.clone();
             std::thread::spawn(move || {
                 let (account, raw) = contacts::server_ref(&c, &id);
@@ -212,8 +215,8 @@ impl Shell {
                     let new_book = result.as_ref().ok().and_then(Option::as_ref).is_some_and(|card| {
                         card["addressBookIds"].as_object().is_some_and(|books| books.keys().any(|book| contacts::book_info(book).is_none()))
                     });
-                    if let Some(p) = sh.contacts.page.as_mut() { p.finish_saved_read(&id, result); }
-                    if new_book { sh.contacts_load(true); }
+                    let installed = sh.contacts.page.as_mut().is_some_and(|p| p.finish_saved_read(&id, generation, result));
+                    if installed && new_book { sh.contacts_load(true); }
                     cx.request_redraw_all();
                 });
             });
@@ -391,7 +394,11 @@ impl Shell {
                                 sh.contacts_close_editor();
                                 sh.contacts_card_written(cx, said, &new_id, true);
                             }
-                            Err(e) => { if let Some(p) = sh.contacts.page.as_mut() { p.busy = None; } sh.status = format!("Could not save: {e}"); cx.request_redraw_all(); }
+                            Err(e) => {
+                                if let Some(p) = sh.contacts.page.as_mut() { p.busy = None; }
+                                sh.status = if e == contacts_x::CONTACT_CHANGED { e } else { format!("Could not save: {e}") };
+                                cx.request_redraw_all();
+                            }
                         }
                     });
                 });

@@ -496,68 +496,12 @@ fn contains_array(v: &Value) -> bool {
     v.is_array() || v.as_object().is_some_and(|m| m.values().any(contains_array))
 }
 
-/// Replay an editor change on the latest property, keeping the other data in that property.
-fn rebase_contact_value(before: &Value, edited: &Value, current: &Value) -> Result<Value, String> {
-    if before == edited { return Ok(current.clone()); }
-    if let Some(edited) = edited.as_array() {
-        let before = before.as_array().map(Vec::as_slice).unwrap_or_default();
-        let current = current.as_array().map(Vec::as_slice).unwrap_or_default();
-        return rebase_contact_array(before, edited, current).map(Value::Array);
-    }
-    if let Some(edited) = edited.as_object() {
-        let mut out = current.as_object().cloned().unwrap_or_default();
-        let empty = Map::new();
-        let before = before.as_object().unwrap_or(&empty);
-        for key in before.keys().filter(|k| !edited.contains_key(*k)) { out.remove(key); }
-        for (key, value) in edited {
-            let old = before.get(key).unwrap_or(&Value::Null);
-            if old != value { out.insert(key.clone(), rebase_contact_value(old, value, &current[key])?); }
-        }
-        return Ok(Value::Object(out));
-    }
-    Ok(edited.clone())
-}
-
-fn rebase_contact_array(before: &[Value], edited: &[Value], current: &[Value]) -> Result<Vec<Value>, String> {
-    let mut remaining: Vec<_> = edited.iter().map(Some).collect();
-    let mut changed = Vec::new();
-    for old in before {
-        if let Some(i) = remaining.iter().position(|v| *v == Some(old)) { remaining[i] = None; }
-        else { changed.push(old); }
-    }
-    let mut result: Vec<_> = current.iter().cloned().map(Some).collect();
-    let mut used = vec![false; current.len()];
-    for old in changed {
-        // The editor changes the value in place for each component kind (or the first org unit).
-        let mut replacements = remaining.iter().enumerate().filter_map(|(i, v)| {
-            v.filter(|v| v.is_object() && old.is_object() && v["kind"] == old["kind"]).map(|_| i)
-        });
-        let replacement = replacements.next();
-        let conflict = "A contact component changed while you were editing. Reopen the contact and try again.";
-        if replacements.next().is_some() { return Err(conflict.into()); }
-        let exact = current.iter().enumerate().position(|(i, v)| !used[i] && v == old);
-        let index = if let Some(i) = exact { i } else {
-            // Match the displayed value if only metadata changed on the server.
-            let label = if old["value"].is_string() { "value" } else { "name" };
-            let mut matches = current.iter().enumerate().filter(|(i, v)| {
-                !used[*i] && old[label].is_string() && old[label] == v[label] && old["kind"] == v["kind"]
-            }).map(|(i, _)| i);
-            let i = matches.next().ok_or(conflict)?;
-            if matches.next().is_some() { return Err(conflict.into()); }
-            i
-        };
-        used[index] = true;
-        result[index] = replacement.map(|i| {
-            rebase_contact_value(old, remaining[i].take().expect("unused component"), &current[index])
-        }).transpose()?;
-    }
-    Ok(result.into_iter().flatten().chain(remaining.into_iter().flatten().cloned()).collect())
-}
+pub(crate) const CONTACT_CHANGED: &str = "This contact was changed elsewhere. Reload to see the changes, then edit again.";
 
 fn update_contact(c: &Client, account: &str, id: &str, orig: &Value, patch: Map<String, Value>) -> Result<Vec<Value>, String> {
     let paths: Vec<_> = patch.iter().filter_map(|(path, edited)| {
         let ptr = format!("/{path}");
-        (contains_array(edited) || orig.pointer(&ptr).is_some_and(contains_array)).then_some((path, ptr))
+        (contains_array(edited) || orig.pointer(&ptr).is_some_and(contains_array)).then_some(ptr)
     }).collect();
     if paths.is_empty() {
         return c.call(json!([["ContactCard/set", {"accountId": account, "update": { id: patch }}, "s"]]));
@@ -565,21 +509,21 @@ fn update_contact(c: &Client, account: &str, id: &str, orig: &Value, patch: Map<
     for attempt in 0..2 {
         let (live, state) = crate::contacts::read_card(c, account, id)?;
         let live = live.ok_or("That contact is gone.")?;
-        let mut rebased = patch.clone();
-        for (path, ptr) in &paths {
-            let old = orig.pointer(ptr).unwrap_or(&Value::Null);
-            let current = live.pointer(ptr).unwrap_or(&Value::Null);
-            rebased.insert((*path).clone(), rebase_contact_value(old, &patch[*path], current)?);
+        // The patch was built against the editor's arrays. Reuse it only while those
+        // properties still match, including after a stateMismatch.
+        if paths.iter().any(|ptr| orig.pointer(ptr) != live.pointer(ptr)) {
+            return Err(CONTACT_CHANGED.into());
         }
         #[cfg(test)]
         if c.base == "http://127.0.0.1:18090" && std::env::var_os("MDMAIL_TEST_CONTACT_PATCH_TRACE").is_some() {
-            let shapes: Vec<_> = rebased.iter().map(|(path, value)| (path, if value.is_array() { "array" } else { "value" })).collect();
+            let shapes: Vec<_> = patch.iter().map(|(path, value)| (path, if value.is_array() { "array" } else { "value" })).collect();
             eprintln!("ContactCard/set with ifInState, properties {shapes:?}");
         }
-        let result = c.request(json!([["ContactCard/set", {"accountId": account, "ifInState": state, "update": {id: rebased}}, "s"]]))?;
+        let result = c.request(json!([["ContactCard/set", {"accountId": account, "ifInState": state, "update": {id: patch}}, "s"]]))?;
         let mismatch = result.first().is_some_and(|r| (r[0] == "error" && r[1]["type"] == "stateMismatch")
             || r[1]["notUpdated"][id]["type"] == "stateMismatch");
-        if !mismatch || attempt == 1 { return Ok(result); }
+        if !mismatch { return Ok(result); }
+        if attempt == 1 { return Err(CONTACT_CHANGED.into()); }
     }
     unreachable!()
 }
@@ -1370,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_save_rebases_and_retries_once_without_array_index_paths() {
+    fn structured_save_retries_once_when_the_array_is_unchanged() {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
         let orig = json!({"id":"card","name":{"full":"Ada Lovelace","components":[
             {"kind":"given","value":"Ada"},{"kind":"surname","value":"Lovelace"}]},
@@ -1388,16 +1332,13 @@ mod tests {
                     assert_eq!(head[0], "ContactCard/get");
                     assert_eq!(head[1]["ids"], json!(["card"]));
                     let mut latest = baseline.clone();
-                    latest["name"]["components"][0]["phonetic"] = json!("eɪdə");
-                    latest["name"]["components"][1]["phonetic"] = json!(if step == 0 { "first" } else { "second" });
-                    latest["name"]["components"].as_array_mut().unwrap().insert(0, json!({"kind":"title","value":"Dr."}));
+                    latest["phones"]["p"]["label"] = json!("Office");
                     return Ok(vec![json!(["ContactCard/get", {"accountId":"A","state":state,"list":[latest]}, "g"])]);
                 }
                 assert_eq!(head[0], "ContactCard/set");
                 assert_eq!(head[1]["ifInState"], state);
                 assert_eq!(head[1]["update"]["card"], json!({
-                    "name/components":[{"kind":"title","value":"Dr."},{"kind":"given","value":"Augusta","phonetic":"eɪdə"},
-                        {"kind":"surname","value":"Lovelace","phonetic":if step == 1 { "first" } else { "second" }}],
+                    "name/components":[{"kind":"given","value":"Augusta"},{"kind":"surname","value":"Lovelace"}],
                     "name/full":"Augusta Lovelace", "phones/p/number":"5550101"
                 }));
                 if step == 1 || persistent_conflict { Ok(vec![json!(["error", {"type":"stateMismatch"}, "s"])]) }
@@ -1407,10 +1348,46 @@ mod tests {
             form.given = "Augusta".into();
             fields[0].a = "5550101".into();
             let result = save_contact(&client, Some(&orig), &form, &fields, &PhotoEdit::Unchanged, None);
-            if persistent_conflict { assert!(result.unwrap_err().contains("changed")); }
+            if persistent_conflict { assert_eq!(result.unwrap_err(), CONTACT_CHANGED); }
             else { assert_eq!(result.unwrap(), "card"); }
             assert_eq!(steps.load(Ordering::SeqCst), 4);
         }
+    }
+
+    #[test]
+    fn deleting_a_duplicate_org_unit_during_save_prevents_renaming_the_survivor() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let orig = json!({"id":"card","name":{"full":"Ada"},"organizations":{"o":{"name":"Example","units":[
+            {"@type":"OrgUnit","name":"Sales","sortAs":"First"},
+            {"@type":"OrgUnit","name":"Sales","sortAs":"Other"}
+        ]}}});
+        let baseline = orig.clone();
+        let steps = Arc::new(AtomicUsize::new(0));
+        let count = steps.clone();
+        let client = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(vec![json!(["ContactCard/get",{"accountId":"A","state":"before","list":[baseline]},"g"])]),
+                1 => {
+                    assert_eq!(calls[0][0], "ContactCard/set");
+                    assert_eq!(calls[0][1]["ifInState"], "before");
+                    let units = &calls[0][1]["update"]["card"]["organizations/o/units"];
+                    assert_eq!(units[0]["name"], "Support");
+                    assert_eq!(units[1], baseline["organizations"]["o"]["units"][1]);
+                    Ok(vec![json!(["error",{"type":"stateMismatch"},"s"])])
+                }
+                2 => {
+                    assert_eq!(calls[0][0], "ContactCard/get");
+                    let mut latest = baseline.clone();
+                    latest["organizations"]["o"]["units"].as_array_mut().unwrap().remove(0);
+                    Ok(vec![json!(["ContactCard/get",{"accountId":"A","state":"after","list":[latest]},"g"])])
+                }
+                _ => panic!("the survivor must not be patched"),
+            }
+        });
+        let (mut form, fields) = editor_of(Some(&orig));
+        form.dept = "Support".into();
+        assert_eq!(save_contact(&client, Some(&orig), &form, &fields, &PhotoEdit::Unchanged, None).unwrap_err(), CONTACT_CHANGED);
+        assert_eq!(steps.load(Ordering::SeqCst), 3);
     }
 
     #[test]
