@@ -245,7 +245,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "composing" => "Writing, replying, signatures, sending and templates.",
         "rules" => "The automatic reply while you are away, and the rules the server runs on new mail.",
         "folders" => "Your folders, and messages deleted for good that the server can still put back.",
-        "calendar" => "Views, working days, invitations and tasks, and your calendars.",
+        "calendar" => "Views, working days, calendars and tasks.",
         "contacts" => "The contact list, import and export, and your address books.",
         "files" => "How files show, and how messages saved as files are named.",
         "ai" => "When you ask, the assistant sends your request and relevant mail data to the selected service.",

@@ -645,7 +645,7 @@ const COMPOSING: [Group; 4] = [
 const CALENDAR: [Group; 3] = [
     ("Views", "", &["calendarViewMode", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
     ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["workday:"]),
-    ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
+    ("Birthdays & tasks", "", &[ "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];
 
 fn layout(tab: &str) -> Option<&'static [Group]> {
