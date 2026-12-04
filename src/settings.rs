@@ -621,10 +621,10 @@ type Group = (&'static str, &'static str, &'static [&'static str]);
 const APPEARANCE: [Group; 6] = [
     ("Theme", "", &["theme"]),
     ("Text & layout", "", &["fontSize", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
-    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead", "showSharedMailAccounts", "compactSharedMailboxes"]),
+    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
     ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
     ("Shape", "How round the corners are and how much popup menus lift off the page.", &["cornerRadius", "menuShadow"]),
-    ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "includeGroupInUnified", "tintListRowsByAccount"]),
+    ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 3] = [
     ("Message list", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "emailsPerPage", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
@@ -900,7 +900,7 @@ impl Settings {
         });
         if kept.is_empty() && tags.is_none() { return Err("No setting in this file could be used.".into()); }
         if let Some(tags) = tags { crate::tags::store(&mut self.prefs, &login, tags); }
-        for key in [crate::shared_mail::HIDDEN, crate::shared_mail::ORDER, crate::shared_mail::ALL_FOLDERS,
+        for key in [crate::shared_mail::ALL_FOLDERS,
             crate::identities::KEY_PREFERRED, "sharedCalendarColors"] {
             if let Some(Value::Object(imported)) = kept.get_mut(key) {
                 if let Some(existing) = self.prefs.get(key).and_then(Value::as_object) {
@@ -972,7 +972,7 @@ impl Settings {
                 _ if k == crate::identities::KEY_PREFERRED => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
                 _ if k == "birthdayCalendarColor" => v.is_string(),
                 _ if k == "nestedTags" || k == crate::shared_mail::ALL_VIEW => v.is_boolean(),
-                _ if matches!(k.as_str(), crate::shared_mail::HIDDEN | crate::shared_mail::ORDER | crate::shared_mail::ALL_FOLDERS) => crate::shared_mail::valid_pref(&v),
+                _ if k == crate::shared_mail::ALL_FOLDERS => crate::shared_mail::valid_pref(&v),
                 _ if k == "subAddressDelimiter" => v.as_str().is_some_and(crate::identities::valid_delimiter),
                 None => k == "explicitSettings" && v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some("toggle") => v.is_boolean(),
@@ -1617,7 +1617,7 @@ mod tests {
             "preferredIdentityIds":{"a@host":"changed"}
         }})).unwrap();
         assert_eq!(settings.prefs["allMailFolderIds"], json!({"login-a":["new"],"login-b":["keep"],"login-c":["added"]}));
-        assert_eq!(settings.prefs["hiddenSharedMailAccounts"], json!({"login-a":[],"login-b":["shared"]}));
+        assert_eq!(settings.prefs["hiddenSharedMailAccounts"], json!({"login-b":["shared"]}));
         assert_eq!(settings.prefs["preferredIdentityIds"], json!({"a@host":"changed","b@host":"second"}));
     }
 

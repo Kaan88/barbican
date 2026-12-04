@@ -409,7 +409,7 @@ pub fn session_ended(st: &Shared, srv: &server_settings::Shared, _account: &str,
 /// A stream opening checks all supported sources. Each view can use its own saved
 /// state to catch up without transferring the collection again.
 fn reconnect_types(c: &jmap::Client) -> std::collections::HashSet<String> {
-    livesync::push_types(c, true).into_iter().chain(["SharedMailbox", "SharedEmail", "Reconnect"])
+    livesync::push_types(c, true).into_iter().chain(["Reconnect"])
         .map(String::from).collect()
 }
 
@@ -419,8 +419,7 @@ fn every_reconnect_checks_mail_and_supported_pim_types() {
         &[crate::calendar::CAL, "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:submission",
           "urn:ietf:params:jmap:principals", crate::files::CAP], |_| unreachable!());
     let types = reconnect_types(&c);
-    for ty in ["Reconnect", "Mailbox", "SharedMailbox", "Identity", "ShareNotification",
-        "CalendarEventNotification", "AddressBook", "CalendarEvent", "FileNode"] {
+    for ty in ["Reconnect", "Mailbox", "Identity", "AddressBook", "CalendarEvent", "FileNode"] {
         assert!(types.contains(ty), "{ty}");
     }
 }
@@ -449,7 +448,7 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
                     _ => return true,
                 };
                 if !types.is_empty() {
-                    if activity.is_none() || types.contains("ShareNotification") { let _ = c.refresh_session(); }
+                    if activity.is_none() { let _ = c.refresh_session(); }
                     on_change(types, activity);
                 }
                 true

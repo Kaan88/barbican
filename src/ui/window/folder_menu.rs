@@ -49,8 +49,6 @@ pub enum FCmd {
     Import(String),
     ImportFiles(String, bool),
     CancelTransfer,
-    SharedSettings,
-    SharedPreference(String),
 }
 
 /// What the confirm dialog asks about.
@@ -161,23 +159,7 @@ impl Shell {
         let mut opens: Vec<(usize, Vec<MarkedItem<Pick>>)> = Vec::new();
         let items: Vec<MarkedItem<Pick>> = match &key {
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
-            Key::Section(Section::Shared) => vec![Item::new(f(FCmd::SharedSettings), "Manage shared mail accounts").icon(icons::GEAR).into()],
             Key::Section(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
-            Key::Folder(id) if crate::shared_mail::is_shared(id) => {
-                let Some((_, account, real)) = crate::shared_mail::folder_ref(id) else { return };
-                let mut items = Vec::new();
-                if let Some(box_) = crate::shared_mail::folder(id) {
-                    let can_mark = matches!(&self.session, Session::Live { client } if
-                        crate::shared_mail::check_read_filter(client, client.login_key(), account, &json!({"inMailbox": real})).is_ok())
-                        && box_["unreadEmails"].as_i64().unwrap_or(0) > 0;
-                    items.push(Item::new(f(FCmd::MarkRead(id.clone(), false)), "Mark all as read").icon(icons::UNREAD).enabled(can_mark).into());
-                }
-                if real == crate::shared_mail::ACCOUNT_HEADER || self.tree.outline.parent(&key) == Some(&Key::Section(Section::Shared)) {
-                    items.push(Item::new(f(FCmd::SharedPreference(format!("{}visibility:{account}", crate::shared_mail::ACTION))), "Hide shared account").into());
-                    items.push(Item::new(f(FCmd::SharedSettings), "Manage shared mail accounts").icon(icons::GEAR).into());
-                }
-                items
-            }
             Key::Folder(id) if id == PENDING || mail::is_virtual_folder(id) => return,
             Key::Folder(id) => {
                 let role = mail::mailbox_role(id);
@@ -293,11 +275,6 @@ impl Shell {
         self.rx.last = format!("folder {c:?}");
         match c {
             FCmd::MarkRead(id, tree) => self.folder_mark_read(cx, &id, tree),
-            FCmd::SharedPreference(key) => self.shared_setting(cx, &key),
-            FCmd::SharedSettings => {
-                self.go_view(cx, RailItem::Settings);
-                if let Some(page) = self.settings_page.as_mut() { page.open_id("appearance"); }
-            }
             FCmd::NewFolder(parent) => {
                 if let Some(i) = self.tree.add_pending(parent.as_deref()) {
                     self.reveal_tree_row(cx, i);

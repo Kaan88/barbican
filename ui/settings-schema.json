@@ -684,12 +684,12 @@
     {
      "kind": "section",
      "label": "Multiple accounts",
-     "desc": "How your accounts and shared mailboxes appear together."
+     "desc": "How your mailboxes appear together."
     },
     {
      "kind": "toggle",
      "label": "Unified mailbox",
-     "desc": "Show combined folders (Inbox, Sent, etc.) for the active account and its shared folders. The section only appears when there is something to combine: \"Across all accounts\" is on with more than one account connected, a group inbox is included below, or All mail, Unread or Starred is on. Those three are separate options that only show up once your admin turns them on.",
+     "desc": "Show combined folders such as Inbox and Sent when Across all accounts is on and more than one account is connected.",
      "key": "enableUnifiedMailbox",
      "default": false
     },
@@ -699,13 +699,6 @@
      "desc": "Merge the unified mailbox across every connected account instead of staying within the active account.",
      "key": "unifiedCrossAccount",
      "default": false
-    },
-    {
-     "kind": "toggle",
-     "label": "Include group inboxes",
-     "desc": "Also merge shared/group inboxes into the unified view.",
-     "key": "includeGroupInUnified",
-     "default": true
     },
     {
      "kind": "select",
@@ -726,20 +719,6 @@
        "Nothing"
       ]
      ],
-     "default": false
-    },
-    {
-     "kind": "toggle",
-     "label": "Show shared mail accounts",
-     "desc": "List the folders of mailboxes shared with you under Shared in the sidebar. Turn off to hide them all, or hide single accounts below. Their calendars and contacts stay.",
-     "key": "showSharedMailAccounts",
-     "default": true
-    },
-    {
-     "kind": "toggle",
-     "label": "Compact shared mailboxes",
-     "desc": "Show each shared mailbox as one row that opens its inbox, with its folders below it. Empty ones such as Drafts or Trash are left out.",
-     "key": "compactSharedMailboxes",
      "default": false
     },
     {

@@ -364,8 +364,6 @@ pub fn pushed_types(change: &Value, account: &str) -> HashSet<String> {
             if acc == account { continue; }
             if let Some(t) = types.as_object() {
                 out.extend(t.keys().filter(|k| SHARED_TYPES.contains(&k.as_str())).cloned());
-                if t.contains_key("Mailbox") { out.insert("SharedMailbox".into()); }
-                if t.contains_key("Email") || t.contains_key("Thread") { out.insert("SharedEmail".into()); }
             }
         }
     }
@@ -998,7 +996,7 @@ mod tests {
             "C": {"ShareNotification": "n1", "Mailbox": "m"}}});
         let mut got: Vec<String> = pushed_types(&ch, "A").into_iter().collect();
         got.sort();
-        assert_eq!(got, ["CalendarEvent", "Email", "FileNode", "Identity", "SharedEmail", "SharedMailbox"]);
+        assert_eq!(got, ["CalendarEvent", "Email", "FileNode", "Identity"]);
         assert!(pushed_types(&json!({"changed": {}}), "A").is_empty());
     }
 

@@ -755,7 +755,6 @@ impl Shell {
     /// The open Trash or Junk's retention line (Bulwark's notice, or the offer to turn it on):
     /// its role and the note; None elsewhere, while searching, or with no days set.
     pub(super) fn retention_note(&self) -> Option<(&'static str, crate::retention::Note)> {
-        if self.shared_has_open() { return None; }
         if self.searching.is_some() { return None; }
         let role = mail::mailbox_role(self.open.as_deref()?);
         let role = crate::retention::ROLES.iter().find(|r| r.0 == role)?.0;

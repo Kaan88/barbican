@@ -150,7 +150,6 @@ impl Shell {
                     Ok(n) => marked_note(n),
                     Err(e) => format!("Could not mark them as read: {e}"),
                 };
-                if account_is_shared { sh.shared_refresh(false); }
                 sh.reload_folders_from(false);
                 sh.reload_list();
                 cx.request_redraw_all();

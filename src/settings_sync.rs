@@ -82,7 +82,7 @@ fn denied(key: &str) -> bool {
 }
 
 /// Kept as this device has them once it holds several logins (Bulwark CROSS_ACCOUNT_VIEW_KEYS).
-const CROSS_ACCOUNT: &[&str] = &["enableUnifiedMailbox", "includeGroupInUnified", "unifiedCrossAccount"];
+const CROSS_ACCOUNT: &[&str] = &["enableUnifiedMailbox", "unifiedCrossAccount"];
 
 fn publishable(key: &str, keep_cross: bool) -> bool { !keep_cross || !CROSS_ACCOUNT.contains(&key) }
 /// Maps keyed by Bulwark's account id: a pull takes only the pulling account's entry, a push
