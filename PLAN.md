@@ -2921,11 +2921,17 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 ## v35-rich2
 
 - Add an opt-in formatting toolbar and rich-body keyboard shortcuts for bold, italic, underline, strikethrough, inline code, links, headings, lists, list nesting, block quotes, and clear formatting. Use the existing editor history for one undo step per action, including pending marks at a caret.
-- Lay out headings and list and quote gutters around the toolkit block. Use the same position for hit testing, find, spelling, the IME, and the toolkit high-contrast selection. The opt-in still applies only to new drafts. Plain text mode hides the formatting controls.
+- Lay out headings and list and quote gutters around the toolkit block. Use the same position for hit testing, find, spelling, the IME, and the toolkit high-contrast selection. Plain text mode hides the formatting controls.
 - Save and send through the existing Bulwark-compatible HTML and JMAP multipart exporter. Preserve heading levels, explicit marks on links, list nesting, and soft returns on HTML round-trip. The plain-text alternative includes a contiguous link's destination once.
-- Rich paste, pictures, signature editing, and reopening formatted drafts remain in later lanes.
+- Rich paste, pictures, signature editing, and broader formatted-draft import remain in later lanes.
 
 - The full Windows suite passed 2,372 unit tests and two integration tests, with 47 ignored. The release built with zero warnings and passed parity validation. All 104 probes passed across 16 light and dark private-desktop captures in ../review/img/v35-rich2/.
+
+### Formatting review follow-up
+
+- Backspace at the start of a heading, quote, or list item removes one level of formatting. Tab and Shift+Tab adjust list nesting. Ctrl+Shift+F1 through F3 apply the three heading levels, F4 clears formatting, and F5 restores body style with the same modifiers.
+- With `MDMAIL_RICH_COMPOSE=1`, Drafts and crash recovery reopen formatted bodies the rich surface supports. Saved drafts retain HTML even when sending in plain text is preferred. The plain surface keeps the original formatted document when an edit touches generated markers or crosses block boundaries.
+- List normalization preserves nesting through Enter and text edits. Indent carries descendants, headings retain their three sizes and empty line, and table cells keep heading text in the cell. Clear Formatting retains links, moving the caret drops unapplied mark history, and the link dialog uses field timers. The editable HTML path accepts HTTP, HTTPS, and mailto links.
 
 ## v35-rich1
 

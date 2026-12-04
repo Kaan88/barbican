@@ -113,20 +113,20 @@ fn lift_body(mut doc: crate::rte::model::Doc) -> (String, Option<crate::rte::quo
 }
 
 fn has_draft_formatting(doc: &crate::rte::model::Doc) -> bool {
+    has_body_formatting(doc) || doc.blocks.iter().any(|b| b.signature)
+}
+
+fn has_body_formatting(doc: &crate::rte::model::Doc) -> bool {
     use crate::rte::model::{Kind, Marks};
     doc.blocks.iter().any(|b| {
-        b.signature || !matches!(b.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
+        !matches!(b.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
             || b.align != Default::default()
             || b.runs.iter().any(|r| r.marks != Marks::default())
     })
 }
 
-fn rich_preview_enabled() -> bool {
-    std::env::var("MDMAIL_RICH_COMPOSE").as_deref() == Ok("1")
-}
-
 fn opt_in_body(doc: &crate::rte::model::Doc, enabled: bool) -> Option<Box<RichBody>> {
-    (enabled && !compose::reopened() && RichBody::supported(doc))
+    (enabled && (!compose::reopened() || has_draft_formatting(doc)) && RichBody::supported(doc))
         .then(|| Box::new(RichBody::new(doc.clone())))
 }
 
@@ -378,7 +378,7 @@ impl Composer {
     /// A composer for `title` with the opening `compose::start` (or `start_draft`) made; the body
     /// is what `compose` put into the editor (the quote, a draft's text).
     pub fn new(title: &str, of: &str, o: &compose::Opening) -> Composer {
-        Self::new_with_editor(title, of, o, rich_preview_enabled())
+        Self::new_with_editor(title, of, o, compose::rich_editor_enabled())
     }
 
     fn new_with_editor(title: &str, of: &str, o: &compose::Opening, rich_enabled: bool) -> Composer {
@@ -911,6 +911,7 @@ impl Composer {
         } else {
             !inline_images && self.quote.is_none()
                 && !self.rich_body.as_ref().is_some_and(|b| has_draft_formatting(&b.editor.doc))
+                && !(compose::reopened() && self.authored_formatting())
         };
         Fields {
             to: self.recip[0].clone(),
@@ -944,11 +945,19 @@ impl Composer {
     /// The form with what is typed in the recipient fields counted (what a draft keeps).
     pub fn saved_form(&self) -> Fields {
         let mut f = self.form();
+        if self.authored_formatting() { f.plain = false; }
         for (field, typed) in [&mut f.to, &mut f.cc, &mut f.bcc].into_iter().zip(f.typed.iter_mut()) {
             *field = crate::chips::commit(field, typed);
             typed.clear();
         }
         f
+    }
+
+    fn authored_formatting(&self) -> bool {
+        match &self.rich_body {
+            Some(body) => has_body_formatting(&body.editor.doc),
+            None => self.rich_body_text.is_some() && crate::rte::with(|e| has_body_formatting(&e.doc)),
+        }
     }
 
     /// Puts back what `check_send` changed in the fields (typed recipients committed).
@@ -982,12 +991,16 @@ impl Composer {
         let mut signature = None;
         if let Some(old) = self.rich_body_text.take() {
             let body = self.body.text();
+            if body == old {
+                self.rich_body_text = Some(old);
+                self.body_dirty = false;
+                return;
+            }
             let (start, end, after) = crate::rte::quote::edit_region(&old, body);
             let before = crate::rte::doc();
             let projected = self.writing_projection(&before, &old);
-            signature = crate::rte::quote::signature_bytes(&projected, &old)
-                .map(|span| crate::rte::quote::shift_signature(span, (start, end, after)));
-            if let Some(doc) = crate::rte::replace_projected(before, &projected, &old, start..end, &body[start..after]) {
+            let formatted = has_body_formatting(&before);
+            if let Some(doc) = crate::rte::replace_projected(before, &projected, &old, start..end, &body[start..after], formatted) {
                 let (visible, quote) = crate::rte::quote::QuoteView::lift(&self.writing_projection(&doc, body));
                 if visible.trim_end_matches('\n') == body.trim_end_matches('\n') {
                     self.quote = quote;
@@ -998,6 +1011,21 @@ impl Composer {
                     return;
                 }
             }
+            if formatted {
+                // This projection includes list markers and link targets which are not body text.
+                let (_, quote) = crate::rte::quote::QuoteView::lift(&projected);
+                self.quote = quote;
+                self.set_textarea_body(&old);
+                self.body.set_caret(start);
+                self.rich_body_text = Some(old);
+                self.track_quote();
+                self.body_dirty = false;
+                self.note = "This edit could not keep the draft’s formatting. The original text was kept.".into();
+                self.note_error = true;
+                return;
+            }
+            signature = crate::rte::quote::signature_bytes(&projected, &old)
+                .map(|span| crate::rte::quote::shift_signature(span, (start, end, after)));
         }
         if self.quote.as_ref().is_some_and(|q| !q.alive(self.body.text())) { self.quote = None; }
         let mut doc = match &self.quote {
@@ -1188,7 +1216,8 @@ impl Composer {
         if target.range.is_empty() && !target.original.is_empty() && !target.original.starts_with('\n') {
             text.push_str("\n\n");
         }
-        let Some(doc) = crate::rte::replace_projected(before.clone(), &projected, &target.original, target.range.clone(), &text) else { return false };
+        let Some(doc) = crate::rte::replace_projected(before.clone(), &projected, &target.original, target.range.clone(), &text,
+            has_body_formatting(&before)) else { return false };
         let (new, quote) = QuoteView::lift(&self.writing_projection(&doc, &target.original));
         if new == target.original { return true; }
         let prefix = &target.original[..target.range.start];
@@ -1286,7 +1315,7 @@ impl Composer {
     /// The body again from `compose`'s document (a signature went into it): the quote is taken
     /// out of it again, folded or open as it was.
     pub fn reload_body(&mut self) {
-        self.reload_body_with_editor(rich_preview_enabled());
+        self.reload_body_with_editor(compose::rich_editor_enabled());
     }
 
     fn reload_body_with_editor(&mut self, rich_enabled: bool) {
@@ -2632,6 +2661,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn supported_formatted_drafts_and_crash_recovery_reopen_in_the_opt_in_body() {
+        use crate::rte::{html, model::{Doc, Kind}};
+        use serde_json::json;
+        compose::reset();
+        let doc = Doc { blocks: html::import("<h2>Özet</h2><ol><li>Bir</li><li><a href=\"https://example.test/plan\">Plan</a></li></ol><blockquote>Not</blockquote>") };
+        let source = html::export(&doc);
+        let draft = json!({"id": "local-draft", "keywords": {"$draft": true},
+            "htmlBody": [{"partId": "h", "type": "text/html"}], "bodyValues": {"h": {"value": source}}});
+        assert!(compose::composer_draft_with_editor(&draft, true));
+        assert!(!compose::composer_draft_with_editor(&draft, false));
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new_with_editor("Draft", "", &opening, true);
+        assert!(c.rich_body_active());
+        assert_eq!(c.body.text(), "Özet\nBir\nPlan\nNot");
+        assert_eq!(c.rich_body.as_ref().unwrap().editor.doc, doc);
+        c.reload_body_with_editor(true);
+        assert!(c.rich_body_active());
+        assert!(c.apply_format(Format::Mark(crate::rte::model::Mark::Bold)));
+        c.sync_body();
+        let out = compose::outgoing(&c.saved_form());
+        let entry = crate::recovery::Entry::from_outgoing("recovered", "local", "Draft", "", 0, &out);
+        let (recovered, quoted_inline, complete) = entry.document();
+        assert!(complete);
+        compose::set_recovered(compose::Recovered {
+            in_reply_to: entry.in_reply_to.clone(), references: entry.references.clone(),
+            answering: entry.answering.clone(), forwarding: entry.forwarding, attachments: entry.attachments(),
+            draft_id: entry.draft_id.clone(), draft_account: entry.draft_account.clone(), quoted_inline,
+        });
+        crate::rte::set_doc(recovered);
+        let c = Composer::new_with_editor("Recovered draft", "", &opening, true);
+        assert_eq!(c.format_editor().unwrap().doc.blocks[3].kind, Kind::Quote);
+        assert_eq!(c.body.text(), "Özet\nBir\nPlan\nNot");
+    }
+
+    #[test]
+    fn plain_fallback_keeps_formats_and_refuses_to_store_synthetic_marks() {
+        use crate::rte::{html, model::Doc};
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let doc = Doc { blocks: html::import("<h2>Özet</h2><ol><li>Bir</li></ol><p><a href=\"https://example.test/plan\">Plan</a></p>") };
+        let draft = json!({"id": "local-draft", "htmlBody": [{"partId": "h", "type": "text/html"}],
+            "bodyValues": {"h": {"value": html::export(&doc)}}});
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new_with_editor("Draft", "", &opening, false);
+        assert!(!c.rich_body_active());
+        assert!(c.body.replace_range(0.."Özet".len(), "Summary"));
+        c.body_dirty = true;
+        c.sync_body();
+        let clean = crate::rte::doc();
+        assert_eq!(clean.blocks[0].text(), "Summary");
+        assert_eq!(clean.blocks[0].kind, doc.blocks[0].kind);
+        assert_eq!(clean.blocks[1..], doc.blocks[1..]);
+        let projection = c.body.text().to_string();
+        for synthetic in ["1. ", "<https://example.test/plan>"] {
+            let start = projection.find(synthetic).unwrap();
+            assert!(c.body.replace_range(start..start + synthetic.len(), "edited marker"));
+            c.body_dirty = true;
+            c.sync_body();
+            assert_eq!(crate::rte::doc(), clean);
+            assert_eq!(c.body.text(), projection);
+            assert!(c.note.contains("original text was kept"));
+            assert!(!c.body_dirty);
+        }
+        // Joining the heading to another formatted block would discard a block style.
+        let cross_block = projection.find("Summary").unwrap()..projection.find("Bir").unwrap() + 1;
+        assert!(c.body.replace_range(cross_block, "Joined"));
+        c.body_dirty = true;
+        c.sync_body();
+        assert_eq!(crate::rte::doc(), clean);
+        assert_eq!(c.body.text(), projection);
+        assert_eq!(compose::outgoing(&c.saved_form()).html, Some(html::export(&clean)));
+        crate::settings::set_pref("plainTextMode", json!(true));
+        assert!(c.form().plain);
+        assert_eq!(compose::outgoing(&c.saved_form()).html, Some(html::export(&clean)));
+    }
+
+    #[test]
     fn rich_toolbar_edits_use_the_same_draft_and_send_body_builder() {
         use crate::rte::{html, model::{Doc, Mark}};
         use serde_json::json;
@@ -2664,7 +2771,8 @@ mod tests {
         }
         crate::settings::set_pref("plainTextMode", json!(true));
         assert!(composer.format_editor().is_none());
-        assert!(compose::outgoing(&composer.saved_form()).html.is_none());
+        assert!(compose::outgoing(&composer.form()).html.is_none());
+        assert_eq!(compose::outgoing(&composer.saved_form()).html, Some(html::export(&expected)));
     }
 
     #[test]

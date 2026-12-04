@@ -348,6 +348,31 @@ fn inline_style(m: &mut Marks, attrs: &[(String, String)]) {
     if let Some(s) = style_prop(attrs, "font-size").and_then(|s| css_size_px(&s)) { m.size = (s != 14).then_some(s); }
 }
 
+/// Editable hyperlinks use only schemes the mail client can send as ordinary links.
+pub(crate) fn safe_link(value: &str) -> bool {
+    if value.is_empty() || value.len() > 2048 || value.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(value) else { return false; };
+    match url.scheme() {
+        "http" | "https" => value.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(url.scheme())) && url.has_host()
+            && url.username().is_empty() && url.password().is_none(),
+        "mailto" => url.path().contains('@') && !url.path().contains('/'),
+        _ => false,
+    }
+}
+
+pub(crate) fn link_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    let scheme = value.split_once(':').is_some_and(|(prefix, _)| {
+        prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+            && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    });
+    if scheme { return safe_link(value).then(|| value.to_owned()); }
+    let url = if value.starts_with("//") { format!("https:{value}") } else { format!("https://{value}") };
+    safe_link(&url).then_some(url)
+}
+
 fn image_from(attrs: &[(String, String)]) -> Option<ImageData> {
     let src = attr(attrs, "src")?.trim().to_string();
     if src.is_empty() { return None; }
@@ -407,8 +432,9 @@ pub fn import(html: &str) -> Vec<Block> {
                     }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         b.block_break();
+                        if b.in_cell() { continue; }
                         b.flush();
-                        b.heading = Some(n.as_bytes()[1] - b'0');
+                        b.heading = Some((n.as_bytes()[1] - b'0').min(3));
                         b.aligns.push((n.to_string(), align.unwrap_or(b.align())));
                         b.ensure();
                     }
@@ -418,6 +444,9 @@ pub fn import(html: &str) -> Vec<Block> {
                     "li" => {
                         if b.in_cell() { b.block_break(); continue; }
                         b.flush();
+                        // The exporter may supply an invisible parent for an orphaned nested
+                        // list. It supplies depth, never an editable bullet of its own.
+                        if attr(&attrs, "style") == Some("list-style:none") { continue; }
                         let mut blk = Block::new(if b.lists.last().copied().unwrap_or(false) { Kind::Ordered } else { Kind::Bullet });
                         blk.indent = b.lists.len().saturating_sub(1) as u8;
                         blk.align = b.align();
@@ -470,7 +499,7 @@ pub fn import(html: &str) -> Vec<Block> {
                     "a" => {
                         let href = attr(&attrs, "href").map(String::from);
                         b.push_marks(n, |m| {
-                            m.link = href.filter(|h| !h.is_empty() && !h.starts_with('#'));
+                            m.link = href.filter(|href| safe_link(href));
                             // The exporter's default link paint is separate from explicit marks.
                             if attr(&attrs, "style") != Some("color:#2563eb;text-decoration:underline") {
                                 inline_style(m, &attrs);
@@ -508,6 +537,7 @@ pub fn import(html: &str) -> Vec<Block> {
                         b.pop_to(n);
                     }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        if b.in_cell() { b.block_break(); continue; }
                         b.flush();
                         b.heading = None;
                         if let Some(i) = b.aligns.iter().rposition(|(t, _)| t == n) { b.aligns.truncate(i); }
@@ -618,7 +648,7 @@ pub fn runs_html(runs: &[Run], in_code: bool) -> String {
         if let Some(c) = &m.highlight { style.push_str(&format!("background-color:{c};")); }
         if let Some(s) = m.size { style.push_str(&format!("font-size:{s}px;")); }
         if !style.is_empty() { t = format!("<span style=\"{style}\">{t}</span>"); }
-        if let Some(l) = &m.link {
+        if let Some(l) = m.link.as_deref().filter(|link| safe_link(link)) {
             let c = m.color.as_deref().unwrap_or(LINK_COLOR);
             t = format!("<a href=\"{}\" style=\"color:{c};text-decoration:underline\">{t}</a>", esc_attr(l));
         }
@@ -667,7 +697,7 @@ pub fn export(doc: &Doc) -> String {
             }
             Kind::Heading(l) => {
                 let (size, weight) = match l { 1 => (24, 700), 2 => (20, 600), _ => (17, 600) };
-                h.push_str(&format!("<h{l} style=\"font-size:{size}px;font-weight:{weight};line-height:1.3;margin:8px 0;{al}\">{}</h{l}>", block_html(b, false)));
+                h.push_str(&format!("<h{l} style=\"font-size:{size}px;font-weight:{weight};line-height:1.3;margin:8px 0;{al}\">{}</h{l}>", block_html(b, true)));
                 i += 1;
             }
             Kind::Quote => {
@@ -810,7 +840,7 @@ pub(crate) fn text_parts(doc: &Doc) -> Vec<(usize, String)> {
         let mut result = String::new();
         let mut remaining = runs;
         while let Some((first, rest)) = remaining.split_first() {
-            let Some(link) = &first.marks.link else {
+            let Some(link) = first.marks.link.as_ref().filter(|link| safe_link(link)) else {
                 result.push_str(&first.text);
                 remaining = rest;
                 continue;
@@ -914,6 +944,44 @@ mod tests {
                    d2.blocks.iter().map(|b| (&b.kind, b.indent, b.text())).collect::<Vec<_>>());
         assert!(html.contains("<strong>bold</strong> and <em>"));
         assert!(html.contains("<ol"));
+    }
+
+    #[test]
+    fn heading_placeholders_are_preserved_without_opening_a_second_table_cell() {
+        let h = Doc { blocks: vec![Block::new(Kind::Heading(1)), Block::new(Kind::Heading(3))] };
+        let output = export(&h);
+        assert!(output.contains("<br></h1>") && output.contains("<br></h3>"));
+        assert_eq!(import(&output), h.blocks);
+        assert_eq!(import("<h6>Small</h6>")[0].kind, Kind::Heading(3));
+        let cell = import("<table><tr><td><h2></h2>Still one cell</td><td>Next</td></tr></table>");
+        assert_eq!(cell.len(), 2);
+        assert!(cell.iter().all(|block| block.kind.is_cell()));
+        assert_eq!(cell[0].text(), "Still one cell");
+    }
+
+    #[test]
+    fn spacer_list_item_is_not_imported_as_an_editable_bullet() {
+        let blocks = import("<ul><li style=\"list-style:none\"><ul><li>Nested</li></ul></li></ul>");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text(), "Nested");
+        assert_eq!(blocks[0].indent, 1);
+    }
+
+    #[test]
+    fn import_and_export_keep_only_web_and_mail_links() {
+        for href in ["javascript:alert(1)", "data:text/plain,hello", "file:///unsafe", "tel:+15550100", "#hidden"] {
+            let html = format!("<p><a href=\"{href}\">Text</a></p>");
+            assert!(import(&html)[0].runs[0].marks.link.is_none(), "{href}");
+            let mut block = Block::para("Text");
+            block.runs[0].marks.link = Some(href.into());
+            let doc = Doc { blocks: vec![block] };
+            assert!(!export(&doc).contains("href="), "{href}");
+            assert_eq!(to_text(&doc), "Text");
+        }
+        for href in ["http://example.test", "https://example.test/a", "mailto:demo@example.test"] {
+            let html = format!("<a href=\"{href}\">Text</a>");
+            assert_eq!(import(&html)[0].runs[0].marks.link.as_deref(), Some(href));
+        }
     }
 
     #[test]

@@ -177,16 +177,7 @@ impl RichBody {
     // The current stable composer handles atomic images, reply/forward islands, and signature
     // boundaries. Enable this surface only where every displayed block has direct RTE offsets.
     pub(super) fn supported(doc: &Doc) -> bool {
-        !doc.blocks.is_empty()
-            && doc.blocks.iter().all(|b| {
-                b.kind == Kind::Para
-                    && !b.signature
-                    && b.runs.iter().all(|run| {
-                        !run.text.chars().any(|c| {
-                            matches!(c, '\u{2028}' | '\u{2029}') || (c.is_control() && !matches!(c, '\n' | '\t'))
-                        })
-                    })
-            })
+        crate::rte::model::rich_compose_supported(doc)
     }
 
     pub(super) fn new(doc: Doc) -> Self {
@@ -732,6 +723,12 @@ impl RichBody {
         let mut range = self.selection();
         if range.is_empty() {
             let (index, at) = self.caret();
+            let kind = &self.editor.doc.blocks[index].kind;
+            if backward && at.offset == 0 && (kind.is_list() || matches!(kind, Kind::Heading(_) | Kind::Quote)) {
+                self.editor.backspace(word);
+                self.changed();
+                return true;
+            }
             let block = self.layout_row(gfx, style, index).0;
             let step = match (backward, word) {
                 (true, true) => block.word_before(at.offset),
@@ -1024,6 +1021,43 @@ fn edit_outcome(changed: bool) -> Outcome {
 mod tests {
     use super::*;
     use mdshared_ui::{gfx::Face, textfield::Preedit};
+
+    #[test]
+    fn all_three_heading_levels_have_distinct_display_sizes() {
+        use crate::rte::model::Block;
+        let blocks = (1..=3).map(|n| Block::with_text(Kind::Heading(n), "Başlık", Default::default())).collect();
+        let body = RichBody::new(Doc { blocks });
+        let style = style();
+        let sizes = [0, 1, 2].map(|i| body.row_size(style, i));
+        assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2] && sizes[2] > style.area.size);
+    }
+
+    #[test]
+    fn backspace_at_a_formatted_block_start_unstyles_without_merging() {
+        use crate::rte::model::Block;
+        let mut gfx = Gfx::new();
+        for kind in [Kind::Heading(2), Kind::Quote, Kind::Bullet, Kind::Ordered] {
+            let mut doc = Doc { blocks: vec![Block::with_text(kind.clone(), "Önce", Default::default()),
+                Block::with_text(kind.clone(), "Sonra", Default::default())] };
+            if kind.is_list() { doc.blocks[1].indent = 1; }
+            let mut body = RichBody::new(doc.clone());
+            body.editor.set_caret(Pos::new(1, 0));
+            assert!(body.delete(&mut gfx, style(), true, false));
+            assert_eq!(body.text(), "Önce\nSonra");
+            assert_eq!(body.editor.sel.focus, Pos::new(1, 0));
+            if kind.is_list() {
+                assert_eq!(body.editor.doc.blocks[1].kind, kind);
+                assert_eq!(body.editor.doc.blocks[1].indent, 0);
+                assert!(body.delete(&mut gfx, style(), true, false));
+                assert_eq!(body.editor.doc.blocks[1].kind, Kind::Para);
+                assert!(body.editor.undo());
+            } else {
+                assert_eq!(body.editor.doc.blocks[1].kind, Kind::Para);
+            }
+            assert!(body.editor.undo());
+            assert_eq!(body.editor.doc, doc);
+        }
+    }
 
     #[test]
     fn unit_drag_keeps_the_initial_click_selection_and_extends_in_both_directions() {

@@ -789,6 +789,14 @@ pub fn is_plain_draft(m: &Value) -> bool {
 /// from a reply (its quote is the blockquote `rte::html::export` writes: the composer takes it
 /// out of the text, and the text it shows is the rest).
 pub fn composer_draft(m: &Value) -> bool {
+    composer_draft_with_editor(m, rich_editor_enabled())
+}
+
+pub(crate) fn rich_editor_enabled() -> bool {
+    std::env::var("MDMAIL_RICH_COMPOSE").as_deref() == Ok("1")
+}
+
+pub(crate) fn composer_draft_with_editor(m: &Value, rich: bool) -> bool {
     if crate::reader::displayed_truncated(m) { return false; }
     if is_plain_draft(m) { return true; }
     let html = cid_html(m);
@@ -800,6 +808,14 @@ pub fn composer_draft(m: &Value) -> bool {
         return false;
     }
     let blocks = rte::html::import_with_quotes(&rte::html::clean_draft_html(&html));
+    // Accept the text formatting this writer can round-trip. Raw HTML equality also catches
+    // unsupported tags, styles, and protected material hidden by the import or sanitizer.
+    if rich && cids.is_empty() {
+        let doc = Doc { blocks: blocks.clone() };
+        if rte::model::rich_compose_supported(&doc) && rte::html::export(&doc) == html.trim() {
+            return true;
+        }
+    }
     let plain = |b: &Block| b.kind == Kind::Para && b.align == rte::model::Align::Left
         && b.runs.iter().all(|run| run.marks.is_plain());
     // Historical mdmail reply drafts keep their original quote island intact. The exact

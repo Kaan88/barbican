@@ -244,6 +244,18 @@ pub struct Doc {
     pub blocks: Vec<Block>,
 }
 
+/// The rich surface can give every byte of these blocks a layout position. Protected
+/// signatures, forwarded/quoted originals, pictures, code blocks and tables use other paths.
+pub(crate) fn rich_compose_supported(doc: &Doc) -> bool {
+    !doc.blocks.is_empty() && doc.blocks.iter().all(|block| {
+        matches!(block.kind, Kind::Para | Kind::Heading(1..=3) | Kind::Bullet | Kind::Ordered | Kind::Quote)
+            && !block.signature
+            && block.runs.iter().all(|run| !run.text.chars().any(|ch| {
+                matches!(ch, '\u{2028}' | '\u{2029}') || (ch.is_control() && !matches!(ch, '\n' | '\t'))
+            }))
+    })
+}
+
 impl Default for Doc {
     fn default() -> Self { Doc { blocks: vec![Block::new(Kind::Para)] } }
 }

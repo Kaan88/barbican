@@ -84,6 +84,7 @@ pub fn ai_replace(text: &str, whole: bool) { with(|e| e.replace_text(text, whole
 /// are resolved by the composer, so only the prefix before the reply boundary is editable here.
 pub(crate) fn replace_projected(
     doc: Doc, projected: &Doc, body: &str, range: std::ops::Range<usize>, text: &str,
+    keep_block_boundaries: bool,
 ) -> Option<Doc> {
     let mut offset = 0;
     let mut start = None;
@@ -98,9 +99,15 @@ pub(crate) fn replace_projected(
             }
             let raw = block.text();
             let from = point - offset;
-            if from == 0 { return Some(Pos::new(index, 0)); }
-            if from == part.len() { return Some(Pos::new(index, raw.len())); }
-            let prefix = part.strip_suffix(&raw)?.len();
+            // A list marker, quote prefix or link target in the projection is not part
+            // of the body text, even at the outer boundary of a block.
+            let prefix = if (block.kind.is_list() || block.kind == Kind::Quote) && part != raw {
+                part.strip_suffix(&raw)?.len()
+            } else if part.starts_with(&raw) {
+                0
+            } else {
+                return None;
+            };
             let byte = from.checked_sub(prefix)?;
             raw.is_char_boundary(byte).then(|| Pos::new(index, byte))
         };
@@ -111,6 +118,7 @@ pub(crate) fn replace_projected(
         offset = last + 1;
     }
     let (a, b) = (start?, end?);
+    if keep_block_boundaries && a.b != b.b { return None; }
     if doc.blocks[a.b..=b.b].iter().any(|b| b.kind.is_atomic() || b.kind.is_cell()) { return None; }
     let mut editor = Editor::new(doc);
     editor.replace_suggestion(a, b, text);

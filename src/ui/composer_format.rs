@@ -1,5 +1,5 @@
 //! Formatting controls for the opt-in RTE body.
-use crate::rte::{editor::Editor, model::{Kind, Mark, Marks}};
+use crate::rte::{editor::Editor, html::link_url, model::{Kind, Mark, Marks}};
 use mdshared_ui::{
     controls::{button, field::{self, FramedField}},
     gfx::{Face, Painter, Rect},
@@ -38,9 +38,7 @@ impl Format {
             Self::Heading(1) => "Heading 1",
             Self::Heading(2) => "Heading 2",
             Self::Heading(3) => "Heading 3",
-            Self::Heading(4) => "Heading 4",
-            Self::Heading(5) => "Heading 5",
-            Self::Heading(_) => "Heading 6",
+            Self::Heading(_) => "Heading 3",
             Self::Mark(Mark::Bold) => "Bold",
             Self::Mark(Mark::Italic) => "Italic",
             Self::Mark(Mark::Underline) => "Underline",
@@ -58,49 +56,52 @@ impl Format {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Heading(0) => "Ctrl+Alt+0",
-            Self::Heading(1) => "Ctrl+Alt+1",
-            Self::Heading(2) => "Ctrl+Alt+2",
-            Self::Heading(3) => "Ctrl+Alt+3",
-            Self::Heading(4) => "Ctrl+Alt+4",
-            Self::Heading(5) => "Ctrl+Alt+5",
-            Self::Heading(6) => "Ctrl+Alt+6",
+            Self::Heading(0) => "Ctrl+Shift+F5",
+            Self::Heading(1) => "Ctrl+Shift+F1",
+            Self::Heading(2) => "Ctrl+Shift+F2",
+            Self::Heading(3) => "Ctrl+Shift+F3",
             Self::Mark(Mark::Bold) => "Ctrl+B",
             Self::Mark(Mark::Italic) => "Ctrl+I",
             Self::Mark(Mark::Underline) => "Ctrl+U",
             Self::Mark(Mark::Strike) => "Ctrl+Shift+X",
             Self::Mark(Mark::Code) => "Ctrl+E",
-            Self::Bullet => "Ctrl+Shift+8",
-            Self::Ordered => "Ctrl+Shift+7",
-            Self::Indent => "Ctrl+]",
-            Self::Outdent => "Ctrl+[",
-            Self::Quote => "Ctrl+Shift+9",
+            Self::Bullet => "Ctrl+Shift+U",
+            Self::Ordered => "Ctrl+Shift+O",
+            Self::Indent => "Tab in a list",
+            Self::Outdent => "Shift+Tab in a list",
+            Self::Quote => "Ctrl+Shift+Q",
             Self::Link => "Ctrl+K",
-            Self::Clear => "Ctrl+\\",
+            Self::Clear => "Ctrl+Shift+F4",
             _ => "",
         }
     }
 
-    pub fn shortcut(key: &KeyPress) -> Option<Self> {
-        let KeyName::Char(ch) = key.name.as_ref()? else { return None };
-        if !key.mods.ctrl || key.mods.control
-            || (key.mods.alt && key.text.as_deref().is_some_and(|s| s.chars().any(|c| !c.is_control()))) {
-            return None;
+    pub fn shortcut(key: &KeyPress, in_list: bool) -> Option<Self> {
+        let name = key.name.as_ref()?;
+        let mods = key.mods;
+        if mods.alt || mods.control { return None; }
+        if !mods.ctrl {
+            return (in_list && *name == KeyName::Tab).then_some(if mods.shift { Self::Outdent } else { Self::Indent });
         }
-        match (key.mods.alt, key.mods.shift, ch.to_ascii_lowercase()) {
-            (false, false, 'b') => Some(Self::Mark(Mark::Bold)),
-            (false, false, 'i') => Some(Self::Mark(Mark::Italic)),
-            (false, false, 'u') => Some(Self::Mark(Mark::Underline)),
-            (false, false, 'e') => Some(Self::Mark(Mark::Code)),
-            (false, true, 'x') => Some(Self::Mark(Mark::Strike)),
-            (false, false, 'k') => Some(Self::Link),
-            (false, false, '[') => Some(Self::Outdent),
-            (false, false, ']') => Some(Self::Indent),
-            (false, false, '\\') => Some(Self::Clear),
-            (false, true, '7' | '&') => Some(Self::Ordered),
-            (false, true, '8' | '*') => Some(Self::Bullet),
-            (false, true, '9' | '(') => Some(Self::Quote),
-            (true, false, digit @ '0'..='6') => Some(Self::Heading(digit as u8 - b'0')),
+        if let (true, KeyName::F(n)) = (mods.shift, name) {
+            return match *n {
+                1..=3 => Some(Self::Heading(*n)),
+                4 => Some(Self::Clear),
+                5 => Some(Self::Heading(0)),
+                _ => None,
+            };
+        }
+        let KeyName::Char(ch) = *name else { return None; };
+        match (mods.shift, ch.to_ascii_lowercase()) {
+            (false, 'b') => Some(Self::Mark(Mark::Bold)),
+            (false, 'i' | 'ı' | 'İ') => Some(Self::Mark(Mark::Italic)),
+            (false, 'u') => Some(Self::Mark(Mark::Underline)),
+            (false, 'e') => Some(Self::Mark(Mark::Code)),
+            (true, 'x') => Some(Self::Mark(Mark::Strike)),
+            (false, 'k') => Some(Self::Link),
+            (true, 'o') => Some(Self::Ordered),
+            (true, 'u') => Some(Self::Bullet),
+            (true, 'q') => Some(Self::Quote),
             _ => None,
         }
     }
@@ -109,7 +110,7 @@ impl Format {
         match self {
             Self::Mark(mark) => editor.toggle_mark(mark),
             Self::Heading(0) => editor.set_block(Kind::Para),
-            Self::Heading(n @ 1..=6) if !editor.block_is(&Kind::Heading(n)) => editor.set_block(Kind::Heading(n)),
+            Self::Heading(n @ 1..=3) if !editor.block_is(&Kind::Heading(n)) => editor.set_block(Kind::Heading(n)),
             Self::Bullet => editor.set_block(Kind::Bullet),
             Self::Ordered => editor.set_block(Kind::Ordered),
             Self::Quote => editor.set_block(Kind::Quote),
@@ -198,24 +199,6 @@ fn glyph(command: Format) -> &'static str {
     }
 }
 
-/// Only these schemes are written by the editor. The send/draft exporter escapes the URL.
-pub fn link_url(url: &str) -> Option<String> {
-    let url = url.trim();
-    if url.is_empty() || url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') { return None; }
-    let full = if url.starts_with("//") { format!("https:{url}") }
-        else if url.contains("://") || url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) { url.to_string() }
-        else if url.contains('@') && !url.contains(['/', ':']) { format!("mailto:{url}") }
-        else { format!("https://{url}") };
-    let parsed = reqwest::Url::parse(&full).ok()?;
-    match parsed.scheme() {
-        "http" | "https" if parsed.has_host() && parsed.username().is_empty() && parsed.password().is_none() => {}
-        "mailto" if parsed.path().contains('@') && !parsed.path().contains('/') => {}
-        _ => return None,
-    }
-    // Preserve the address as typed (Url would append a slash to a host-only link).
-    Some(if parsed.scheme() == "mailto" { format!("mailto:{}", &full[7..]) } else { full })
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkPart { Text, Address, Remove, Cancel, Apply }
 
@@ -249,6 +232,17 @@ impl LinkDialog {
     pub fn ime_rect(&self) -> Option<Rect> {
         let field = match self.focus { LinkPart::Address => &self.address, LinkPart::Text => &self.text, _ => return None };
         (field.2.w > 0.0).then(|| field.0.text_rect(field.2))
+    }
+
+    fn timer_field(&mut self, name: &str) -> Option<&mut (FramedField, FieldInput, Rect)> {
+        if self.address.1.timer() == name { Some(&mut self.address) }
+        else if self.edit_text && self.text.1.timer() == name { Some(&mut self.text) }
+        else { None }
+    }
+
+    pub fn timer<M: 'static>(&mut self, cx: &mut Cx<'_, M>, name: &str) -> bool {
+        let Some((field, input, rect)) = self.timer_field(name) else { return false; };
+        field.on_timer(cx, input, *rect, name).taken()
     }
 
     fn act(&mut self, part: LinkPart) -> LinkAction {
@@ -396,7 +390,7 @@ mod tests {
     fn headings_body_quote_and_clear_round_trip_with_selection_and_undo() {
         let mut editor = edit("Title\nNext");
         editor.select(Pos::new(0, 0), Pos::new(1, 0));
-        for n in 1..=6 {
+        for n in 1..=3 {
             Format::Heading(n).apply(&mut editor);
             assert_eq!(style_label(&editor), Format::Heading(n).label());
             assert_eq!(editor.doc.blocks[1].kind, Kind::Para);
@@ -456,7 +450,7 @@ mod tests {
 
     #[test]
     fn a_soft_return_in_each_formatted_block_survives_html_export() {
-        for style in [Format::Heading(4), Format::Bullet, Format::Ordered, Format::Quote] {
+        for style in [Format::Heading(3), Format::Bullet, Format::Ordered, Format::Quote] {
             let mut editor = edit("A line");
             style.apply(&mut editor);
             editor.set_caret(editor.doc.end());
@@ -502,28 +496,49 @@ mod tests {
         for bad in ["file:///x.txt", "javascript:alert(1)", "data:text/html,example", "https://user@example.test", "https://ex ample.test"] {
             assert_eq!(link_url(bad), None, "{bad}");
         }
-        assert_eq!(link_url(" contact@example.test "), Some("mailto:contact@example.test".into()));
+        assert_eq!(link_url(" mailto:contact@example.test "), Some("mailto:contact@example.test".into()));
+        assert_eq!(link_url("contact@example.test"), None);
         assert_eq!(link_url("//example.test"), Some("https://example.test".into()));
+        assert_eq!(link_url("example.test/path?next=https://other.test"), Some("https://example.test/path?next=https://other.test".into()));
+        assert_eq!(link_url("tel:+15550100"), None);
         let mut dialog = LinkDialog::new("Text", "file:///file", true, false);
         assert!(matches!(dialog.act(LinkPart::Apply), LinkAction::Stay));
         assert!(dialog.error);
     }
 
     #[test]
-    fn formatting_shortcuts_dispatch_and_preserve_altgr_text() {
-        let key = |ch, shift, alt, text: Option<&str>| KeyPress {
-            name: Some(KeyName::Char(ch)), mods: Mods { ctrl: true, shift, alt, control: false },
-            text: text.map(str::to_owned), repeat: false,
+    fn formatting_shortcuts_work_with_turkish_i_and_leave_altgr_alone() {
+        let key = |name, ctrl, shift, alt| KeyPress {
+            name: Some(name), mods: Mods { ctrl, shift, alt, control: false },
+            text: None, repeat: false,
         };
-        let cases = [('b', false, false, Format::Mark(Mark::Bold)), ('i', false, false, Format::Mark(Mark::Italic)),
-            ('u', false, false, Format::Mark(Mark::Underline)), ('X', true, false, Format::Mark(Mark::Strike)),
-            ('e', false, false, Format::Mark(Mark::Code)), ('*', true, false, Format::Bullet),
-            ('7', true, false, Format::Ordered), ('(', true, false, Format::Quote), (']', false, false, Format::Indent),
-            ('[', false, false, Format::Outdent), ('2', false, true, Format::Heading(2)),
-            ('k', false, false, Format::Link), ('\\', false, false, Format::Clear)];
-        for (ch, shift, alt, format) in cases {
-            assert_eq!(Format::shortcut(&key(ch, shift, alt, None)), Some(format));
+        let cases = [('b', false, Format::Mark(Mark::Bold)), ('ı', false, Format::Mark(Mark::Italic)),
+            ('İ', false, Format::Mark(Mark::Italic)), ('u', false, Format::Mark(Mark::Underline)),
+            ('X', true, Format::Mark(Mark::Strike)), ('e', false, Format::Mark(Mark::Code)),
+            ('u', true, Format::Bullet), ('o', true, Format::Ordered), ('q', true, Format::Quote), ('k', false, Format::Link)];
+        for (ch, shift, format) in cases {
+            assert_eq!(Format::shortcut(&key(KeyName::Char(ch), true, shift, false), false), Some(format));
         }
-        assert_eq!(Format::shortcut(&key('2', false, true, Some("²"))), None);
+        for (f, command) in [(1, Format::Heading(1)), (2, Format::Heading(2)), (3, Format::Heading(3)), (4, Format::Clear), (5, Format::Heading(0))] {
+            assert_eq!(Format::shortcut(&key(KeyName::F(f), true, true, false), false), Some(command));
+        }
+        for (shift, command) in [(false, Format::Indent), (true, Format::Outdent)] {
+            let tab = key(KeyName::Tab, false, shift, false);
+            assert_eq!(Format::shortcut(&tab, true), Some(command));
+            assert_eq!(Format::shortcut(&tab, false), None);
+        }
+        for ch in ['[', ']', '\\', '²', 'ı'] {
+            assert_eq!(Format::shortcut(&key(KeyName::Char(ch), true, false, true), false), None);
+        }
+    }
+
+    #[test]
+    fn link_timers_find_the_address_and_only_the_editable_text_field() {
+        let mut dialog = LinkDialog::new("Label", "example.test", true, false);
+        assert_eq!(dialog.timer_field("mdmail.field.compose-link-text").unwrap().0.text(), "Label");
+        assert_eq!(dialog.timer_field("mdmail.field.compose-link-address").unwrap().0.text(), "example.test");
+        assert!(dialog.timer_field("mdmail.field.compose-subject").is_none());
+        dialog.edit_text = false;
+        assert!(dialog.timer_field("mdmail.field.compose-link-text").is_none());
     }
 }

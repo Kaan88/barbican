@@ -9,13 +9,18 @@ pub enum EditKind { Typing, Delete, Other }
 
 type Snapshot = (Doc, Sel, Option<Marks>);
 
+struct Step {
+    snapshot: Snapshot,
+    marks_only: bool,
+}
+
 pub struct Editor {
     pub doc: Doc,
     pub sel: Sel,
     /// Marks toggled at a collapsed caret, applied to the next typed text.
     pub stored: Option<Marks>,
-    undo: VecDeque<(Snapshot, usize)>,
-    redo: Vec<Snapshot>,
+    undo: VecDeque<(Step, usize)>,
+    redo: Vec<Step>,
     undo_bytes: usize,
     history_budget: Option<usize>,
     last: Option<(EditKind, Instant)>,
@@ -56,11 +61,15 @@ impl Editor {
     // ------------------------------------------------------------ history
 
     pub fn checkpoint(&mut self, k: EditKind) {
+        self.checkpoint_step(k, false);
+    }
+
+    fn checkpoint_step(&mut self, k: EditKind, marks_only: bool) {
         let now = Instant::now();
         let merge = matches!(k, EditKind::Typing | EditKind::Delete)
             && self.last.is_some_and(|(lk, t)| lk == k && now.duration_since(t) < Duration::from_millis(1200));
         if !merge {
-            self.push_undo((self.doc.clone(), self.sel, self.stored.clone()));
+            self.push_undo(Step { snapshot: (self.doc.clone(), self.sel, self.stored.clone()), marks_only });
         }
         self.redo.clear();
         self.last = Some((k, now));
@@ -74,9 +83,9 @@ impl Editor {
     pub fn can_redo(&self) -> bool { !self.redo.is_empty() }
 
     pub fn undo(&mut self) -> bool {
-        let Some(((d, s, marks), bytes)) = self.undo.pop_back() else { return false };
+        let Some((Step { snapshot: (d, s, marks), marks_only }, bytes)) = self.undo.pop_back() else { return false };
         self.undo_bytes -= bytes;
-        self.redo.push((std::mem::replace(&mut self.doc, d), self.sel, self.stored.take()));
+        self.redo.push(Step { snapshot: (std::mem::replace(&mut self.doc, d), self.sel, self.stored.take()), marks_only });
         self.sel = s;
         self.after_change();
         self.stored = marks;
@@ -84,18 +93,18 @@ impl Editor {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some((d, s, marks)) = self.redo.pop() else { return false };
+        let Some(Step { snapshot: (d, s, marks), marks_only }) = self.redo.pop() else { return false };
         let old = std::mem::replace(&mut self.doc, d);
         let stored = self.stored.take();
-        self.push_undo((old, self.sel, stored));
+        self.push_undo(Step { snapshot: (old, self.sel, stored), marks_only });
         self.sel = s;
         self.after_change();
         self.stored = marks;
         true
     }
 
-    fn push_undo(&mut self, snapshot: Snapshot) {
-        let doc = &snapshot.0;
+    fn push_undo(&mut self, step: Step) {
+        let doc = &step.snapshot.0;
         // Bytes shared by Arc (image payloads) are not copied into each snapshot.
         let bytes = self.history_budget.map_or(0, |_| {
             std::mem::size_of_val(doc.blocks.as_slice()) + doc.blocks.iter().map(|block| {
@@ -111,7 +120,7 @@ impl Editor {
                 }).sum::<usize>()
             }).sum::<usize>()
         });
-        self.undo.push_back((snapshot, bytes));
+        self.undo.push_back((step, bytes));
         self.undo_bytes += bytes;
         while self.undo.len() > HISTORY || (self.undo.len() > 1
             && self.history_budget.is_some_and(|budget| self.undo_bytes > budget)) {
@@ -130,14 +139,19 @@ impl Editor {
     // ------------------------------------------------------------ selection
 
     pub fn set_caret(&mut self, p: Pos) {
-        self.sel = Sel::caret(self.doc.clamp(p));
-        self.stored = None;
-        self.break_group();
+        self.select(p, p);
     }
 
     pub fn select(&mut self, anchor: Pos, focus: Pos) {
-        self.sel = Sel { anchor: self.doc.clamp(anchor), focus: self.doc.clamp(focus) };
-        self.stored = None;
+        let next = Sel { anchor: self.doc.clamp(anchor), focus: self.doc.clamp(focus) };
+        if self.sel != next {
+            while self.undo.back().is_some_and(|(step, _)| step.marks_only) {
+                if let Some((_, bytes)) = self.undo.pop_back() { self.undo_bytes -= bytes; }
+            }
+            self.redo.retain(|step| !step.marks_only);
+            self.stored = None;
+        }
+        self.sel = next;
         self.break_group();
     }
 
@@ -255,7 +269,7 @@ impl Editor {
                 _ => None,
             };
             if let Some(k) = kind {
-                self.push_undo((self.doc.clone(), self.sel, self.stored.clone()));
+                self.push_undo(Step { snapshot: (self.doc.clone(), self.sel, self.stored.clone()), marks_only: false });
                 let b = &mut self.doc.blocks[p.b];
                 b.cut(0, p.o);
                 b.kind = k;
@@ -275,7 +289,7 @@ impl Editor {
             if inner.is_empty() || inner.starts_with(' ') || inner.ends_with(' ') { continue; }
             if d == "*" && (inner.contains('*') || before[..open].ends_with('*')) { continue; }
             if d == "`" && inner.contains('`') { continue; }
-            self.push_undo((self.doc.clone(), self.sel, self.stored.clone()));
+            self.push_undo(Step { snapshot: (self.doc.clone(), self.sel, self.stored.clone()), marks_only: false });
             let b = &mut self.doc.blocks[p.b];
             b.cut(close, close + d.len());
             b.cut(open, open + d.len());
@@ -291,6 +305,11 @@ impl Editor {
     }
 
     pub fn enter(&mut self, shift: bool) {
+        self.enter_block(shift);
+        self.normalize_indent();
+    }
+
+    fn enter_block(&mut self, shift: bool) {
         let marks = self.current_marks();
         self.checkpoint(EditKind::Other);
         self.delete_selection();
@@ -356,9 +375,14 @@ impl Editor {
             return;
         }
         if kind.is_list() || matches!(kind, Kind::Quote | Kind::Heading(_) | Kind::Code) {
+            if kind.is_list() {
+                self.indent(-1);
+                return;
+            }
             self.checkpoint(EditKind::Other);
             let b = &mut self.doc.blocks[p.b];
-            if kind.is_list() && b.indent > 0 { b.indent -= 1; } else { b.kind = Kind::Para; b.indent = 0; }
+            b.kind = Kind::Para;
+            b.indent = 0;
             return;
         }
         if kind.is_cell() || p.b == 0 { return; }
@@ -424,7 +448,7 @@ impl Editor {
             let before = m.clone();
             f(&mut m);
             if m == before { return; }
-            self.checkpoint(EditKind::Other);
+            self.checkpoint_step(EditKind::Other, true);
             self.stored = Some(m);
             return;
         }
@@ -493,26 +517,41 @@ impl Editor {
     }
 
     pub(crate) fn can_indent(&self, delta: i32) -> bool {
-        self.block_range().any(|i| {
-            let b = &self.doc.blocks[i];
-            b.kind.is_list() && (delta < 0 || (i > 0 && b.indent < 6
-                && self.doc.blocks[i - 1].kind.is_list() && b.indent <= self.doc.blocks[i - 1].indent))
-        })
+        !self.indent_items(delta).is_empty()
+    }
+
+    fn indent_items(&self, delta: i32) -> Vec<std::ops::Range<usize>> {
+        let mut items = Vec::new();
+        let blocks = &self.doc.blocks;
+        let range = self.block_range();
+        let mut first = *range.start();
+        while first <= *range.end() && delta != 0 {
+            let root = &blocks[first];
+            if !root.kind.is_list() {
+                first += 1;
+                continue;
+            }
+            let end = first + 1 + blocks[first + 1..].iter().take_while(|b| b.kind.is_list() && b.indent > root.indent).count();
+            if delta < 0 || (first > 0 && blocks[first - 1].kind.is_list() && root.indent <= blocks[first - 1].indent
+                && blocks[first..end].iter().all(|b| b.indent < 6)) {
+                items.push(first..end);
+            }
+            first = end;
+        }
+        items
     }
 
     /// Indent (+1) or outdent (-1) list items; returns false if nothing to do.
     pub fn indent(&mut self, delta: i32) -> bool {
-        if delta == 0 || !self.can_indent(delta) { return false; }
-        let r = self.block_range();
+        let items = self.indent_items(delta);
+        if items.is_empty() { return false; }
         self.checkpoint(EditKind::Other);
-        for i in r {
-            let prev_level = if i > 0 && self.doc.blocks[i - 1].kind.is_list() { Some(self.doc.blocks[i - 1].indent) } else { None };
-            let b = &mut self.doc.blocks[i];
-            if !b.kind.is_list() { continue; }
-            if delta > 0 {
-                // only one level deeper than the previous item
-                if prev_level.is_some_and(|l| b.indent <= l) && b.indent < 6 { b.indent += 1; }
-            } else if b.indent > 0 { b.indent -= 1; } else { b.kind = Kind::Para; }
+        for item in items {
+            for b in &mut self.doc.blocks[item] {
+                if delta > 0 { b.indent += 1; }
+                else if b.indent > 0 { b.indent -= 1; }
+                else { b.kind = Kind::Para; }
+            }
         }
         self.normalize_indent();
         true
@@ -535,26 +574,27 @@ impl Editor {
         let unstyled = self.doc.blocks[self.block_range()].iter().all(|blk| {
             blk.kind == Kind::Para && blk.align == Align::Left && blk.indent == 0
         });
+        let plain = |marks: &Marks| *marks == Marks { link: marks.link.clone(), ..Default::default() };
         let plain = if self.sel.is_collapsed() {
-            self.current_marks().is_plain()
+            plain(&self.current_marks())
         } else {
             (a.b..=b.b).all(|i| {
                 let blk = &self.doc.blocks[i];
                 blk.runs_in(if i == a.b { a.o } else { 0 }, if i == b.b { b.o } else { blk.len() })
-                    .iter().all(|run| run.marks.is_plain())
+                    .iter().all(|run| plain(&run.marks))
             })
         };
         if unstyled && plain { return; }
-        self.checkpoint(EditKind::Other);
+        self.checkpoint_step(EditKind::Other, unstyled && self.sel.is_collapsed());
         if self.sel.is_collapsed() {
-            self.stored = Some(Marks::default());
+            self.stored = Some(Marks { link: self.current_marks().link, ..Default::default() });
         } else {
             for i in a.b..=b.b {
                 let blk = &mut self.doc.blocks[i];
                 if blk.kind.is_atomic() { continue; }
                 let s = if i == a.b { a.o } else { 0 };
                 let e = if i == b.b { b.o } else { blk.len() };
-                blk.map_marks(s, e, &|m| *m = Marks::default());
+                blk.map_marks(s, e, &|m| *m = Marks { link: m.link.take(), ..Default::default() });
             }
         }
         for i in self.block_range() {
@@ -605,8 +645,8 @@ impl Editor {
     pub fn set_link(&mut self, url: &str, text: &str) {
         let url = url.trim();
         let link = if url.is_empty() { None } else {
-            Some(if url.contains("://") || url.starts_with("mailto:") || url.starts_with("tel:") { url.to_string() }
-                 else if url.contains('@') && !url.contains('/') { format!("mailto:{url}") } else { format!("https://{url}") })
+            let Some(link) = super::html::link_url(url) else { return; };
+            Some(link)
         };
         if self.sel.is_collapsed() {
             if let Some((s, e, old)) = self.link_range() {
@@ -860,6 +900,7 @@ impl Editor {
         self.sel = Sel::caret(at);
         self.stored = if self.doc.blocks[at.b].is_empty() { Some(marks) } else { None };
         self.goal_x = None;
+        self.normalize_indent();
     }
 
     pub fn toggle_quoted(&mut self, b: usize) {
@@ -870,6 +911,66 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structural_edits_rebase_children_and_indent_carries_each_subtree_once() {
+        let list = |level, text| {
+            let mut block = Block::with_text(Kind::Bullet, text, Marks::default());
+            block.indent = level;
+            block
+        };
+        let mut e = Editor::new(Doc { blocks: vec![list(0, "First"), list(0, "Parent"), list(1, "Child"), list(2, "Grandchild")] });
+        e.select(Pos::new(1, 0), e.doc.end());
+        assert!(e.indent(1));
+        assert_eq!(e.doc.blocks.iter().map(|b| b.indent).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert!(e.indent(-1));
+        assert_eq!(e.doc.blocks.iter().map(|b| b.indent).collect::<Vec<_>>(), [0, 0, 1, 2]);
+        assert!(e.undo());
+        assert_eq!(e.doc.blocks.iter().map(|b| b.indent).collect::<Vec<_>>(), [0, 1, 2, 3]);
+
+        let mut e = Editor::new(Doc { blocks: vec![list(0, ""), list(1, "Child")] });
+        e.enter(false);
+        assert_eq!((e.doc.blocks[0].kind.clone(), e.doc.blocks[1].indent), (Kind::Para, 0));
+        assert!(e.undo());
+        e.edit_text(Sel { anchor: Pos::new(0, 0), focus: Pos::new(1, 0) }, "", EditKind::Other);
+        assert_eq!(e.doc.blocks[0].indent, 0);
+        assert_eq!(e.doc.blocks[0].text(), "Child");
+    }
+
+    #[test]
+    fn clear_keeps_links_and_caret_movement_discards_unapplied_marks() {
+        let mut e = Editor::new(Doc::from_text("Link"));
+        e.select_all();
+        e.set_link("https://example.test", "");
+        e.toggle_mark(Mark::Bold);
+        e.clear_format();
+        assert_eq!(e.current_link().as_deref(), Some("https://example.test"));
+        assert!(!e.current_marks().bold);
+
+        let mut e = Editor::new(Doc::from_text("Word"));
+        e.toggle_mark(Mark::Bold);
+        e.toggle_mark(Mark::Italic);
+        assert!(e.undo()); // There is now a pending mark step on both history stacks.
+        e.set_caret(Pos::new(0, 2));
+        assert!(!e.can_undo() && !e.can_redo());
+        assert!(e.current_marks().is_plain());
+        e.toggle_mark(Mark::Bold);
+        e.edit_text(e.sel, "a", EditKind::Typing);
+        e.set_caret(Pos::new(0, 0));
+        assert!(e.undo(), "moving the caret does not discard an actual edit");
+        assert_eq!(e.doc.blocks[0].text(), "Word");
+    }
+
+    #[test]
+    fn editor_rejects_unsafe_links_without_altering_content_or_history() {
+        let mut e = Editor::new(Doc::from_text("Keep me"));
+        e.select_all();
+        for url in ["file:///temp/unsafe", "javascript:alert(1)", "tel:+15550100", "custom:target"] {
+            e.set_link(url, "changed");
+            assert_eq!(e.selected_text(), "Keep me");
+            assert!(e.current_link().is_none() && !e.can_undo());
+        }
+    }
 
     fn ed(text: &str) -> Editor {
         let mut e = Editor::new(Doc::from_text(text));

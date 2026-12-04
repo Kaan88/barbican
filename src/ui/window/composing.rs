@@ -1118,7 +1118,9 @@ impl Shell {
             || !self.composer.as_ref().is_some_and(|c| c.format_allowed() && !c.body_composing() && c.busy.is_none()) {
             return false;
         }
-        let Some(command) = Format::shortcut(key) else { return false; };
+        let in_list = self.composer.as_ref().is_some_and(|c| c.ghost_shown().is_none() &&
+            c.format_editor().is_some_and(|e| e.focus_block().kind.is_list()));
+        let Some(command) = Format::shortcut(key, in_list) else { return false; };
         if !key.repeat { self.composer_act(cx, CPart::Format(command)); }
         true
     }
@@ -1178,7 +1180,7 @@ impl Shell {
                 if !command.enabled(editor) { return; }
                 if command == Format::Style {
                     let Some(r) = c.rect(part) else { return };
-                    let items: Vec<_> = (0..=6).map(|n| {
+                    let items: Vec<_> = (0..=3).map(|n| {
                         let style = Format::Heading(n);
                         let kind = if n == 0 { crate::rte::model::Kind::Para } else { crate::rte::model::Kind::Heading(n) };
                         Item::new(Pick::ComposeFormat(style), style.label()).hint(style.hint()).radio(editor.block_is(&kind))

@@ -4966,6 +4966,7 @@ impl App for Shell {
             if field.on_timer(cx, input, r, name).taken() { return self.after(cx); }
         }
         if let Some(k) = self.composer.as_mut() {
+            if k.link_dialog.as_mut().is_some_and(|link| link.timer(cx, name)) { return self.after(cx); }
             for fld in k.shown_fields() {
                 let Some(r) = k.rect(super::composer::Part::Field(fld)) else { continue };
                 let (field, input) = &mut k.fields[fld as usize];
