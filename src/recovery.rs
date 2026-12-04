@@ -33,6 +33,9 @@ pub struct Entry {
     /// The identity's server id (two identities may share one address).
     pub from_id: String,
     pub from_override: Option<(String, String)>,
+    pub sub_address: Option<String>,
+    pub read_receipt: bool,
+    pub keywords: Vec<String>,
     pub to: String,
     pub cc: String,
     pub bcc: String,
@@ -49,6 +52,7 @@ pub struct Entry {
     /// (blob id, name, type, size) of the attachments already uploaded.
     pub attachments: Vec<(String, String, String, usize)>,
     pub draft_id: Option<String>,
+    pub draft_account: Option<String>,
     pub priority: i8,
     pub classification: Option<crate::classification::Label>,
     /// When it was written (Unix ms).
@@ -61,9 +65,9 @@ impl Entry {
     /// The entry for a draft that would go out as `o`.
     pub fn from_outgoing(id: &str, account: &str, title: &str, of: &str, from_index: usize, o: &Outgoing) -> Entry {
         Entry {
-            id: id.into(), account: account.into(), source_server: String::new(), source_user: String::new(),
-            title: title.into(), of: of.into(),
-            from: o.from.clone(), from_index, from_id: String::new(), from_override: o.from_override.clone(),
+            id: id.into(), account: account.into(), source_server: String::new(), source_user: String::new(), title: title.into(), of: of.into(),
+            from: o.from.clone(), from_index, from_id: o.identity_id.clone().unwrap_or_default(), from_override: o.from_override.clone(),
+            sub_address: o.sub_address.clone(), read_receipt: o.read_receipt, keywords: o.keywords.clone(),
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
             html: o.html.clone(),
             draft_signature: o.draft_signature,
@@ -72,14 +76,11 @@ impl Entry {
             }).collect()),
             in_reply_to: o.in_reply_to.clone(), references: o.references.clone(), answering: o.answering.clone(), forwarding: o.forwarding,
             attachments: o.attachments.iter().map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size)).collect(),
-            draft_id: o.replaces_draft.clone(), priority: o.priority, classification: o.classification,
+            draft_id: o.replaces_draft.clone(), draft_account: o.mail_account.clone(), priority: o.priority, classification: o.classification,
             at: chrono::Utc::now().timestamp_millis(),
             missing: o.missing_attachments.clone(),
         }
     }
-
-    /// The same entry naming identity `id`.
-    pub fn with_from_id(mut self, id: &str) -> Entry { self.from_id = id.to_string(); self }
 
     pub fn with_source(mut self, login: Option<&crate::oauth::LoginId>) -> Entry {
         if let Some(login) = login {
@@ -153,13 +154,16 @@ impl Entry {
         });
         let inline = crate::jmap::unique_inline(images.chain(quoted));
         Outgoing {
+            operation_scope: Some(self.id.clone()),
+            mail_account: self.draft_account.clone(),
             html: self.html.as_ref().filter(|_| complete).map(|_| crate::rte::html::export(&doc)),
             inline,
             from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
             subject: self.subject.clone(), text: crate::rte::strip_image_markers(&self.text).into_owned(), attachments: self.attachments(),
             in_reply_to: self.in_reply_to.clone(), references: self.references.clone(), answering: self.answering.clone(),
             forwarding: self.forwarding, replaces_draft: self.draft_id.clone().filter(|_| complete), priority: self.priority, classification: self.classification,
-            from_override: self.from_override.clone(),
+            from_override: self.from_override.clone(), sub_address: self.sub_address.clone(),
+            read_receipt: self.read_receipt, keywords: self.keywords.clone(),
             identity_id: (!self.from_id.is_empty()).then(|| self.from_id.clone()),
             missing_attachments: self.missing.clone(),
             draft_signature: crate::rte::html::signature_lines(&doc),
@@ -173,11 +177,12 @@ impl Entry {
             "title": self.title, "of": self.of,
             "from": self.from, "fromIndex": self.from_index, "fromId": self.from_id,
             "fromOverride": self.from_override.as_ref().map(|(n, e)| json!([n, e])),
+            "subAddress": self.sub_address, "readReceipt": self.read_receipt, "keywords": self.keywords,
             "to": self.to, "cc": self.cc, "bcc": self.bcc, "subject": self.subject, "text": self.text,
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
             "html": self.html, "inline": self.inline, "draftSignature": self.draft_signature,
-            "draftId": self.draft_id, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
+            "draftId": self.draft_id, "draftAccount": self.draft_account, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
             "classification": self.classification.map(crate::classification::Label::name),
         })
     }
@@ -193,6 +198,8 @@ impl Entry {
             from_index: v["fromIndex"].as_u64().unwrap_or(0) as usize,
             from_id: s("fromId"),
             from_override: v["fromOverride"].as_array().and_then(|a| Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))),
+            sub_address: v["subAddress"].as_str().map(String::from),
+            read_receipt: v["readReceipt"].as_bool().unwrap_or(false), keywords: list("keywords"),
             to: s("to"), cc: s("cc"), bcc: s("bcc"), subject: s("subject"), text: s("text"),
             in_reply_to: list("inReplyTo"), references: list("references"),
             answering: v["answering"].as_str().map(String::from), forwarding: v["forwarding"].as_bool().unwrap_or(false),
@@ -202,6 +209,7 @@ impl Entry {
             inline: (attachments.is_some() && v.get("html").is_some_and(|html| html.is_null() || html.is_string()))
                 .then(|| serde_json::from_value(v["inline"].clone()).ok()).flatten(),
             draft_id: v["draftId"].as_str().map(String::from),
+            draft_account: v["draftAccount"].as_str().map(String::from),
             priority: v["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8,
             classification: v["classification"].as_str().and_then(crate::classification::Label::from_name),
             at: v["at"].as_i64().unwrap_or(0),
@@ -219,39 +227,74 @@ pub fn new_id() -> String {
 /// The store of the current profile.
 fn path() -> PathBuf { crate::config_dir().join("recovery").join("drafts.json") }
 
-pub(crate) fn read_at(p: &Path) -> Vec<Entry> {
-    let Ok(text) = std::fs::read_to_string(p) else { return vec![] };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return vec![] };
-    v["drafts"].as_array().map(|a| a.iter().filter_map(Entry::from_json).collect()).unwrap_or_default()
+pub(crate) fn read_at(p: &Path) -> Vec<Entry> { read_checked(p).unwrap_or_default() }
+
+fn read_checked(p: &Path) -> std::io::Result<Vec<Entry>> {
+    let text = match std::fs::read_to_string(p) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error),
+    };
+    let value: Value = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    let drafts = value["drafts"].as_array().ok_or_else(|| std::io::Error::other("Draft recovery entries are missing."))?;
+    Ok(drafts.iter().filter_map(Entry::from_json).collect())
 }
 
-fn write_at(p: &Path, all: &[Entry]) {
+fn write_at(p: &Path, all: &[Entry]) -> std::io::Result<()> {
     if all.is_empty() {
-        let _ = std::fs::remove_file(p);
-        return;
+        return match std::fs::remove_file(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
     }
     let mut m = Map::new();
     m.insert("drafts".into(), Value::Array(all.iter().map(Entry::to_json).collect()));
-    // a failed write is not reported with the draft's content: the open draft still has it
-    let _ = crate::settings::write_file(p, &m);
+    crate::settings::write_file(p, &m)
 }
 
-pub(crate) fn put_at(p: &Path, e: Entry) {
-    let mut all = read_at(p);
+pub(crate) fn put_at(p: &Path, e: Entry) -> std::io::Result<()> {
+    let mut all = read_checked(p)?;
     match all.iter_mut().find(|x| x.id == e.id) { Some(x) => *x = e, None => all.push(e) }
-    write_at(p, &all);
+    write_at(p, &all)
 }
 
-fn remove_at(p: &Path, id: &str) {
-    let all = read_at(p);
-    if !all.iter().any(|x| x.id == id) { return; }
-    write_at(p, &all.into_iter().filter(|x| x.id != id).collect::<Vec<_>>());
+fn remove_at(p: &Path, id: &str) -> std::io::Result<()> {
+    let all = read_checked(p)?;
+    if !all.iter().any(|x| x.id == id) { return Ok(()); }
+    write_at(p, &all.into_iter().filter(|x| x.id != id).collect::<Vec<_>>())
 }
+
+#[cfg(test)]
+fn forget_at(p: &Path, account: &str) {
+    let all = read_at(p);
+    if !all.iter().any(|x| x.account == account) { return; }
+    let _ = write_at(p, &all.into_iter().filter(|x| x.account != account).collect::<Vec<_>>());
+}
+
+pub(crate) const WRITE_FAILED: &str = "Could not save draft recovery. Retrying…";
 
 /// Writes (or replaces) entry `e`.
-pub fn put(e: Entry) { put_at(&path(), e) }
+pub fn put(e: Entry) -> std::io::Result<()> {
+    let path = path();
+    let _lock = lock_at(&path)?;
+    put_at(&path, e)
+}
 /// The server holds draft `id` now, or it is gone on purpose: its entry goes.
-pub fn remove(id: &str) { if !id.is_empty() { remove_at(&path(), id) } }
+pub fn remove(id: &str) { let _ = remove_checked(id); }
+pub(crate) fn remove_checked(id: &str) -> std::io::Result<()> {
+    if id.is_empty() { return Ok(()); }
+    let path = path();
+    let _lock = lock_at(&path)?;
+    remove_at(&path, id)
+}
+
+pub(crate) fn lock_at(path: &Path) -> std::io::Result<std::fs::File> {
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("Draft recovery folder is missing."))?;
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("drafts.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
 /// What is left for `account`, oldest first, less the drafts this window holds (`live` ids).
 pub fn left_for(account: &str, live: &[String]) -> Vec<Entry> {
     let mut v: Vec<Entry> = read_at(&path()).into_iter().filter(|e| e.account == account && !live.contains(&e.id)).collect();
@@ -266,13 +309,17 @@ fn older_at(path: &Path) -> Vec<Entry> {
 }
 
 pub fn assign_older(id: &str, login: &crate::oauth::LoginId) -> std::io::Result<bool> {
-    assign_older_at(&path(), id, login)
+    let path = path();
+    let _lock = lock_at(&path)?;
+    assign_older_at(&path, id, login)
 }
 
 fn assign_older_at(path: &Path, id: &str, login: &crate::oauth::LoginId) -> std::io::Result<bool> {
     if !crate::login_store::valid_id(&login.key) { return Ok(false); }
-    let mut all = read_at(path);
-    let Some(draft) = all.iter_mut().find(|e| e.id == id && !crate::login_store::valid_id(&e.account)) else { return Ok(false); };
+    let mut all: Map<String, Value> = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let drafts = all.get_mut("drafts").and_then(Value::as_array_mut).ok_or_else(|| std::io::Error::other("Draft recovery entries are missing."))?;
+    let Some(value) = drafts.iter_mut().find(|e| e["id"] == id && e["account"].as_str().is_some_and(|key| !crate::login_store::valid_id(key))) else { return Ok(false); };
+    let mut draft = Entry::from_json(value).ok_or_else(|| std::io::Error::other("The recovered draft could not be read."))?;
     // The original server may be different. Blob, message and sender IDs are local to it.
     if !draft.attachments.is_empty() || draft.inline.as_ref().is_some_and(|parts| !parts.is_empty()) {
         draft.missing = Some("Attachments from the older draft must be added again.".into());
@@ -281,6 +328,7 @@ fn assign_older_at(path: &Path, id: &str, login: &crate::oauth::LoginId) -> std:
     draft.inline = Some(Vec::new());
     draft.html = None;
     draft.draft_id = None;
+    draft.draft_account = None;
     draft.answering = None;
     draft.of.clear();
     draft.in_reply_to.clear();
@@ -289,8 +337,11 @@ fn assign_older_at(path: &Path, id: &str, login: &crate::oauth::LoginId) -> std:
     draft.from_id.clear();
     draft.from_index = 0;
     draft.from_override = None;
+    draft.sub_address = None;
+    draft.keywords.clear();
     draft.account.clone_from(&login.key);
-    crate::settings::write_file(path, json!({"drafts":all.iter().map(Entry::to_json).collect::<Vec<_>>()}).as_object().unwrap())?;
+    *value = draft.to_json();
+    crate::settings::write_file(path, &all)?;
     Ok(true)
 }
 
@@ -312,7 +363,46 @@ mod tests {
             replaces_draft: Some("d7".into()), priority: 1, from_override: Some(("Robin".into(), "r@x.org".into())),
             ..Default::default()
         };
-        Entry::from_outgoing(id, account, "Reply", "e1", 2, &o).with_from_id("ident-b")
+        let o = Outgoing { identity_id: Some("ident-b".into()), ..o };
+        Entry::from_outgoing(id, account, "Reply", "e1", 2, &o)
+    }
+
+    #[test]
+    fn an_older_draft_is_readable_and_only_moves_to_the_selected_login_without_server_ids() {
+        let p = tmp("older-draft");
+        let mut old = sample("legacy", "mail");
+        old.source_server = "https://old.example.test".into();
+        old.draft_account = Some("old-account".into());
+        put_at(&p, old.clone()).unwrap();
+        let other = crate::oauth::LoginId::from_entry(&json!({"user":"mail","server":"https://new.example.test"})).new();
+        let selected = crate::oauth::LoginId::from_entry(&json!({"user":"mail","server":"https://chosen.example.test"})).new();
+        let before = older_at(&p).remove(0);
+        assert_eq!(before.source_label(), "mail · https://old.example.test");
+        assert_eq!(before.text, old.text);
+        assert!(assign_older_at(&p, "legacy", &selected).unwrap());
+        assert!(older_at(&p).is_empty());
+        let saved = read_at(&p).remove(0);
+        assert_eq!(saved.account, selected.key);
+        assert_eq!(saved.source_server, old.source_server);
+        assert_eq!(saved.text, old.text);
+        assert_eq!(saved.to, old.to);
+        assert!(saved.attachments.is_empty() && saved.from_id.is_empty());
+        assert!(saved.draft_id.is_none() && saved.draft_account.is_none() && saved.answering.is_none());
+        assert!(!assign_older_at(&p, "legacy", &other).unwrap());
+    }
+
+    #[test]
+    fn an_unwritable_recovery_path_returns_failure_and_accepts_the_same_entry_on_retry() {
+        let path = tmp("write-retry");
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(dir, "block the recovery directory").unwrap();
+        let entry = sample("retry", "a@x");
+        assert!(put_at(&path, entry.clone()).is_err());
+        assert!(!path.is_file());
+        std::fs::remove_file(dir).unwrap();
+        put_at(&path, entry.clone()).unwrap();
+        assert_eq!(read_at(&path)[0].id, entry.id);
     }
 
     #[test]
@@ -324,7 +414,7 @@ mod tests {
         })];
         let entry = Entry::from_outgoing("img", "a", "Draft", "", 0, &out);
         let path = tmp("image");
-        put_at(&path, entry.clone());
+        put_at(&path, entry.clone()).unwrap();
         let out = read_at(&path).remove(0).to_outgoing();
         assert_eq!(out.replaces_draft.as_deref(), Some("d7"));
         assert_eq!(out.inline[0].1.size, 123);
@@ -340,7 +430,7 @@ mod tests {
     fn an_entry_survives_the_file_and_comes_back_as_the_same_outgoing() {
         let p = tmp("round");
         let e = sample("one", "robin@example.com");
-        put_at(&p, e.clone());
+        put_at(&p, e.clone()).unwrap();
         let back = read_at(&p);
         assert_eq!(back, vec![e.clone()]);
         let o = back[0].to_outgoing();
@@ -359,12 +449,12 @@ mod tests {
         let p = tmp("missing");
         let mut e = sample("one", "robin@example.com");
         e.missing = Some("plan.pdf: no answer".into());
-        put_at(&p, e.clone());
+        put_at(&p, e.clone()).unwrap();
         let restored = &read_at(&p)[0];
         assert_eq!(restored.missing.as_deref(), Some("plan.pdf: no answer"));
         assert_eq!(restored.to_outgoing().missing_attachments.as_deref(), restored.missing.as_deref());
         let p2 = tmp("missing-old");
-        put_at(&p2, sample("two", "a@x"));
+        put_at(&p2, sample("two", "a@x")).unwrap();
         assert_eq!(read_at(&p2)[0].missing, None);
     }
 
@@ -372,17 +462,27 @@ mod tests {
     fn writing_again_replaces_and_a_saved_draft_leaves_no_file() {
         let p = tmp("replace");
         let mut e = sample("one", "a@x");
-        put_at(&p, e.clone());
+        put_at(&p, e.clone()).unwrap();
         e.text = "newer".into();
-        put_at(&p, e.clone());
-        put_at(&p, sample("two", "a@x"));
+        put_at(&p, e.clone()).unwrap();
+        put_at(&p, sample("two", "a@x")).unwrap();
         let all = read_at(&p);
         assert_eq!(all.len(), 2);
         assert_eq!(all.iter().find(|x| x.id == "one").unwrap().text, "newer");
-        remove_at(&p, "one");
-        remove_at(&p, "two");
+        remove_at(&p, "one").unwrap();
+        remove_at(&p, "two").unwrap();
         assert!(read_at(&p).is_empty());
         assert!(!p.exists(), "nothing left: no file");
+    }
+
+    #[test]
+    fn a_sign_out_forgets_only_that_account() {
+        let p = tmp("forget");
+        put_at(&p, sample("one", "a@x")).unwrap();
+        put_at(&p, sample("two", "b@y")).unwrap();
+        forget_at(&p, "a@x");
+        let all = read_at(&p);
+        assert_eq!(all.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["two"]);
     }
 
     #[test]

@@ -1320,6 +1320,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_rotated_token_survives_a_failed_save_and_is_used_for_the_next_refresh() {
+        let b = Fake::default();
+        let dir = std::env::temp_dir().join(format!("mdmail-rotation-{}", crate::login_store::new_id()));
+        let store = crate::login_store::Store::new(&b, "fixture", &dir);
+        let saved = legacy_entry("fixture", HOST, "current");
+        let login = store.save(&LoginId::from_entry(&saved), &saved).unwrap();
+        let t = Tokens { access: String::new(), refresh: Some("current".into()), expires: None,
+            token_endpoint: EP.into(), client_id: "c".into(), user: login.key.clone() };
+        let server = FakeServer::new(true, &[]);
+        // A restore keeps the UUID and the returned rotation in memory before committing.
+        let (first, _) = refresh_saved(&store, &server, &t, true).unwrap();
+        assert_eq!(first.user, login.key);
+        assert_eq!(store.entry(&login).unwrap()["refresh"], "current");
+        b.fail_writes.set(true);
+        assert!(!flush_rotation(&store, &login.key));
+        let (second, saved) = refresh_saved(&store, &server, &t, false).unwrap();
+        assert!(!saved);
+        assert_eq!(second.refresh.as_deref(), Some("r_new2"));
+        assert_eq!(store.entry(&login).unwrap()["refresh"], "current");
+        b.fail_writes.set(false);
+        assert!(flush_rotation(&store, &login.key));
+        assert_eq!(store.entry(&login).unwrap()["refresh"], "r_new2");
+        assert!(!ROTATIONS.lock().unwrap().contains_key(&login.key));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     const P: &str = "default";
     const HOST: &str = "https://mail.example.test";
     const U: &str = "x@example.test";

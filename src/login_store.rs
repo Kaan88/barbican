@@ -20,6 +20,8 @@ pub struct LoginId {
     pub conflict: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sign_again: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_source: Option<String>,
 }
 
 impl LoginId {
@@ -31,7 +33,8 @@ impl LoginId {
         accounts.dedup();
         Self { key: field("loginId"), user: field("user"), server: canonical_server(&field("server")),
             kind: field("kind"), accounts, aliases: serde_json::from_value(v["aliases"].clone()).unwrap_or_default(),
-            conflict: v["conflict"] == true, sign_again: v["signAgain"] == true }
+            conflict: v["conflict"] == true, sign_again: v["signAgain"] == true,
+            legacy_source: v["legacySource"].as_str().map(str::to_owned) }
     }
 
     pub fn new(mut self) -> Self {
@@ -447,28 +450,30 @@ impl<'a> Store<'a> {
             if let Some(session) = session {
                 if !session.is_object() { return Err(Error::Read); }
                 let first = startup.is_none();
-                let id = Self::import_entry(session, &mut entries)?;
+                let id = Self::import_entry(session, "Previous startup sign-in", &mut entries)?;
                 if first { startup = Some(id); }
             }
             if let Some(list) = list {
-                for v in list.as_array().ok_or(Error::Read)? { Self::import_entry(v.clone(), &mut entries)?; }
+                for v in list.as_array().ok_or(Error::Read)? { Self::import_entry(v.clone(), "Previous account list", &mut entries)?; }
             }
         }
         let mut changes = Vec::new();
         for (mut row, payload) in entries.iter().cloned().rev() {
             row.conflict = entries.iter().any(|(other, _)| other.key != row.key && other.descriptor_eq(&row));
+            if !row.conflict { row.legacy_source = None; }
             changes.push((Change::Put(row), Some(payload)));
         }
         self.transact(marker, Index::default(), startup, changes)
     }
 
-    fn import_entry(entry: Value, entries: &mut Vec<(LoginId, Value)>) -> Result<String, Error> {
+    fn import_entry(entry: Value, source: &str, entries: &mut Vec<(LoginId, Value)>) -> Result<String, Error> {
         if !entry.is_object() { return Err(Error::Read); }
-        let row = LoginId::from_entry(&entry).new();
+        let mut row = LoginId::from_entry(&entry).new();
         let secret = Self::credential(&entry);
         if let Some((old, _)) = entries.iter().find(|(old, payload)| old.descriptor_eq(&row) && *payload == secret) {
             return Ok(old.key.clone());
         }
+        row.legacy_source = Some(source.into());
         let key = row.key.clone();
         entries.push((row, secret));
         Ok(key)
@@ -513,6 +518,7 @@ impl<'a> Store<'a> {
             row = row.new();
         }
         row.conflict = false;
+        row.legacy_source = None;
         let secret = Self::credential(entry);
         let remember = crate::restore::can_restore(&Self::combined(&row, &secret));
         row.sign_again = !remember;

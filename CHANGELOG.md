@@ -7,11 +7,19 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Bind saved credentials to their login identity and rebuild a damaged account index from the keystore. Keep conflicting legacy sign-ins for review, recover older drafts into a chosen account, and retry saving renewed browser credentials.
+
 - Store each saved sign-in under its own login ID. mdmail verifies migrated credentials before publishing their index and keeps the old lists as backups. Removal keeps shared account settings when another login reaches the same JMAP account.
 
 - Sign in with a Stalwart username and an explicit server, or use a full email address for discovery. mdmail remembers a login after authentication and JMAP session loading succeed. Sign-out waits for draft saves and requires a verified account list before deleting shared data.
 
 - Manage accounts lists every saved login and can remove a broken entry without connecting to its server.
+
+- Send anyway keeps the approval for the current message. Recovery recognizes sent messages with receipt and sender options, and explicit submission refusals can be retried.
+
+- Permanent deletion checks the exact folders confirmed. Ambiguous sends stay in checking, recovered edits remain available as drafts, and Undo Send retries independently in the correct account.
+
+- Permanent deletion and conversation Undo recheck changes from other clients. Undo Send keeps recoverable mail on the server and offers Retry. Draft saves preserve folders and keywords, detect attachment replacements, and reconcile lost write replies.
 
 - Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.
 

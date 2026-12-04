@@ -65,6 +65,11 @@ static FILES: Mutex<Revoked> = Mutex::new(BTreeMap::new());
 static LOOKING: AtomicBool = AtomicBool::new(false);
 /// A pending consent prompt is stale if a retention role changed while it was open.
 static ROLE_REVISION: Mutex<u64> = Mutex::new(0);
+static CONSENT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn revision() -> Option<(u64, u64)> {
+    role_revision().map(|role| (role, CONSENT_REVISION.load(Ordering::SeqCst)))
+}
 
 fn lock() -> std::sync::MutexGuard<'static, Revoked> { FILES.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -161,7 +166,10 @@ fn edit_consent_locked(edit: impl FnOnce(&mut Consent)) -> std::io::Result<()> {
     let before = consent_from(&read_checked(&file)?);
     let mut c = before.clone();
     edit(&mut c);
-    if c != before { write_json(&file, &json!(c))?; }
+    if c != before {
+        write_json(&file, &json!(c))?;
+        CONSENT_REVISION.fetch_add(1, Ordering::SeqCst);
+    }
     *CONSENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((file, c));
     Ok(())
 }
@@ -401,6 +409,7 @@ pub struct Plan {
     pub name: String,
     pub days: i64,
     pub ids: Vec<String>,
+    revision: Option<(u64, u64)>,
 }
 
 // ---------------------------------------------------------------- the server
@@ -471,12 +480,12 @@ pub struct Done { pub deleted: usize, pub stopped: Option<String> }
 
 /// Destroys `ids` in chunks, each only while the account is still in `state` (`ifInState`; each
 /// answer's newState is the next chunk's). A refusal or an error stops it: what went is told.
-pub fn destroy_in_state(c: &crate::jmap::Client, ids: &[String], state: &str, may_go: &dyn Fn() -> bool) -> Done {
+fn destroy_in_state(c: &crate::jmap::Client, ids: &[String], state: &str, stop: impl Fn() -> Option<&'static str>) -> Done {
     let mut done = Done::default();
     let mut state = state.to_string();
     for chunk in ids.chunks(c.max_set()) {
         // mail writes of the account waiting (a move back may be one): not now
-        if !may_go() { done.stopped = Some("mail changes are still being sent".into()); return done; }
+        if let Some(why) = stop() { done.stopped = Some(why.into()); return done; }
         let r = match c.request(json!([["Email/set", {"accountId": c.account, "ifInState": state, "destroy": chunk}, "d"]])) {
             Ok(r) => r,
             Err(e) => { done.stopped = Some(e); return done; }
@@ -514,6 +523,7 @@ pub fn scan(c: &crate::jmap::Client, prefs: &crate::settings::Settings, now: i64
 fn scan_with(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent: impl FnOnce() -> Consent, now: i64) -> Result<Vec<Plan>, String> {
     if LOOKING.swap(true, Ordering::SeqCst) { return Ok(vec![]); }
     let _looking = Looking;
+    let revision = revision();
     let consent = &consent();
     let account = c.account_scope();
     let mut l = load(&account);
@@ -544,7 +554,7 @@ fn scan_with(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent
             if !due.is_empty() {
                 let picked = select(&read(c, &due)?.0, folder, &seen, days, now);
                 if !picked.is_empty() {
-                    plans.push(Plan { account: account.clone(), role: role.into(), folder: folder.clone(), name: name.into(), days, ids: picked });
+                    plans.push(Plan { account: account.clone(), role: role.into(), folder: folder.clone(), name: name.into(), days, ids: picked, revision });
                 }
             }
         }
@@ -562,15 +572,16 @@ fn scan_with(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent
 /// days, the role still that folder, the clock, no mail writes waiting for the account; the
 /// messages are read and chosen again, anything changed since the last look is left, and the
 /// destroy is refused by the server if the mail changed after that read.
-pub fn apply(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Settings, now: i64) -> Result<Done, String> {
-    apply_with(c, p, prefs, consent, now)
+pub fn apply(c: &crate::jmap::Client, p: &Plan, now: i64) -> Result<Done, String> {
+    apply_with(c, p, || enabled(&crate::settings::Settings::load(), &consent(), &p.account, &p.role)
+        == Some(p.days) && p.revision.is_some() && revision() == p.revision, now)
 }
 
-fn apply_with(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Settings, consent: impl FnOnce() -> Consent, now: i64) -> Result<Done, String> {
+fn apply_with(c: &crate::jmap::Client, p: &Plan, authorized: impl Fn() -> bool, now: i64) -> Result<Done, String> {
     let wait = |why: &str| Ok(Done { deleted: 0, stopped: Some(why.into()) });
     if LOOKING.swap(true, Ordering::SeqCst) { return wait("another look runs"); }
     let _looking = Looking;
-    if c.account_scope() != p.account || enabled(prefs, &consent(), &p.account, &p.role) != Some(p.days) { return wait("retention changed"); }
+    if c.account_scope() != p.account || !authorized() { return wait("retention changed"); }
     let lane = crate::writeq::key(c);
     let may_go = || crate::writeq::global().pending_for(&lane) == 0;
     if !may_go() { return wait("mail changes are still being sent"); }
@@ -587,7 +598,15 @@ fn apply_with(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Settin
     let mut ids = select(&msgs, &p.folder, seen, p.days, now);
     ids.retain(|i| !changed.contains(i));
     if ids.is_empty() { return Ok(Done::default()); }
-    Ok(destroy_in_state(c, &ids, &read_state, &may_go))
+    Ok(destroy_in_state(c, &ids, &read_state, || {
+        if !authorized() { return Some("retention changed"); }
+        if !roles_now(c).is_ok_and(|roles| roles.get(&p.role) == Some(&p.folder)) {
+            return Some("the folder changed");
+        }
+        if !authorized() { Some("retention changed") }
+        else if !may_go() { Some("mail changes are still being sent") }
+        else { None }
+    }))
 }
 
 /// The status line after a deletion.
@@ -623,7 +642,7 @@ mod tests {
     }
 
     fn apply(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Settings, consent: &Consent, now: i64) -> Result<Done, String> {
-        apply_with(c, p, prefs, || consent.clone(), now)
+        apply_with(c, p, || enabled(prefs, consent, &p.account, &p.role) == Some(p.days), now)
     }
     /// The tests that look or delete run one at a time (`LOOKING` is the process's).
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -760,14 +779,16 @@ mod tests {
     fn reassigning_trash_and_spam_revokes_only_that_accounts_consent_and_history() {
         let _serial = serial();
         let _dir = ConsentDir::new("retention-test-role");
-        let a = crate::jmap::Client::fake("https://example.test", "role-change", &[], |request| {
+        let mut a = crate::jmap::Client::fake("https://example.test/Jmap", "role-change", &[], |request| {
             let call = &request[0];
             assert_eq!(call[0], "Mailbox/set");
             let updated: serde_json::Map<_, _> = call[1]["update"].as_object().unwrap().keys()
                 .map(|id| (id.clone(), Value::Null)).collect();
             Ok(vec![json!(["Mailbox/set", {"updated": updated}, call[2]])])
         });
-        let a_key = a.state_key();
+        a.bind_login(a.login_descriptor(&a.base, "mail").new(), false);
+        let a_key = a.account_scope();
+        assert_ne!(a_key, a.state_key());
         let other = "role-change-other";
         let old_revision = role_revision().unwrap();
         for who in [a_key.as_str(), other] {
@@ -927,12 +948,12 @@ mod tests {
         let account = c.account_scope();
         let yes = yes_for(&account, &[("trash", 30)]);
         // another account's yes is not this one's
-        assert_eq!(apply(&c, &Plan { account: account.clone(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec!["old".into()] },
+        assert_eq!(apply(&c, &Plan { account: account.clone(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec!["old".into()], revision: revision() },
             &p, &yes_for("someone else", &[("trash", 30)]), NOW).unwrap().deleted, 0);
         let mut l = Ledger { state: Some("s4".into()), last_look: Some(NOW - 60), ..Default::default() };
         l.seen.insert(seen_key("trash", "t"), seen(&[("old", NOW - 40 * DAY), ("both", NOW - 40 * DAY), ("moved", NOW - 40 * DAY)]));
         save(&account, &l);
-        let plan = Plan { account: account.clone(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec!["old".into(), "both".into(), "moved".into()] };
+        let plan = Plan { account: account.clone(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec!["old".into(), "both".into(), "moved".into()], revision: revision() };
         // without the user's yes for these days: nothing is asked of the server at all
         assert_eq!(apply(&c, &plan, &p, &Consent::new(), NOW).unwrap().deleted, 0);
         assert!(log.lock().unwrap().is_empty());
@@ -968,12 +989,64 @@ mod tests {
             let ids = calls[0][1]["destroy"].as_array().unwrap().clone();
             Ok(vec![json!(["Email/set", {"newState": "s2", "destroyed": [ids[0]], "notDestroyed": {"x": {"type": "notFound"}}}, "d"])])
         });
-        let d = destroy_in_state(&c, &["a".into(), "x".into()], "s1", &|| true);
+        let d = destroy_in_state(&c, &["a".into(), "x".into()], "s1", || None);
         assert_eq!(d.deleted, 1);
         assert!(d.stopped.is_some());
-        let p = Plan { account: "a".into(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec![] };
+        let p = Plan { account: "a".into(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec![], revision: revision() };
         assert_eq!(said(&p, &d), "Deleted 1 message from Trash that had been there more than 30 days; the rest stayed (the server kept some of them).");
         assert_eq!(said(&p, &Done { deleted: 0, stopped: Some("x".into()) }), "Nothing was deleted from Trash: x.");
+    }
+
+    #[test]
+    fn turning_retention_off_after_a_destroy_stops_the_remaining_batch() {
+        retention_stops_after_first_batch(false);
+    }
+
+    #[test]
+    fn remote_role_change_after_a_destroy_stops_the_remaining_batch() {
+        retention_stops_after_first_batch(true);
+    }
+
+    fn retention_stops_after_first_batch(remote_role_change: bool) {
+        let _serial = serial();
+        let _dir = ConsentDir::new("retention-test-switch-off-between-batches");
+        let requests = std::sync::atomic::AtomicUsize::new(0);
+        let c = crate::jmap::Client::fake("https://retention-revoked.example.test", "u", &[], move |calls| {
+            let args = &calls[0][1];
+            let tag = &calls[0][2];
+            Ok(vec![match calls[0][0].as_str().unwrap() {
+                "Mailbox/get" => {
+                    let folder = if remote_role_change && requests.load(Ordering::Relaxed) > 0 { "new" } else { "t" };
+                    json!(["Mailbox/get", {"list": [{"id": folder, "role": "trash"}]}, tag])
+                }
+                "Email/get" => {
+                    let list = args["ids"].as_array().unwrap().iter().map(|id|
+                        msg(id.as_str().unwrap(), &["t"], NOW - 40 * DAY)).collect::<Vec<_>>();
+                    json!(["Email/get", {"list": list, "state": "s2"}, tag])
+                }
+                "Email/changes" => json!(["Email/changes", {"oldState": "s1", "newState": "s2", "hasMoreChanges": false,
+                    "created": [], "updated": [], "destroyed": []}, tag]),
+                "Email/set" => {
+                    assert_eq!(requests.fetch_add(1, Ordering::Relaxed), 0, "no further batch after revoke");
+                    if !remote_role_change { set_consent(None, "trash", None).unwrap(); }
+                    json!(["Email/set", {"newState": "s3", "destroyed": args["destroy"]}, tag])
+                }
+                other => panic!("unexpected method {other}"),
+            }])
+        });
+        let account = c.state_key();
+        c.set_server_now(Some(NOW));
+        set_consent(Some(&account), "trash", Some(30)).unwrap();
+        let ids = (0..c.max_set() + 1).map(|i| format!("m{i}")).collect::<Vec<_>>();
+        let mut ledger = Ledger { state: Some("s1".into()), last_look: Some(NOW - 60), ..Default::default() };
+        ledger.seen.insert(seen_key("trash", "t"), ids.iter().map(|id| (id.clone(), NOW - 40 * DAY)).collect());
+        save(&account, &ledger);
+        let p = Plan { account, role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids, revision: revision() };
+        let prefs = prefs(&[("retentionTrashDays", 30)]);
+        let done = apply_with(&c, &p, || enabled(&prefs, &consent(), &p.account, &p.role) == Some(p.days)
+            && p.revision == revision(), NOW).unwrap();
+        let reason = if remote_role_change { "the folder changed" } else { "retention changed" };
+        assert_eq!(done, Done { deleted: c.max_set(), stopped: Some(reason.into()) });
     }
 
     #[test]
@@ -987,11 +1060,11 @@ mod tests {
         let ids: Vec<String> = (0..600).map(|i| format!("m{i}")).collect();
         // writes appear after the first chunk went (500 per chunk here): the second is not sent
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let d = destroy_in_state(&c, &ids, "s1", &|| calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0);
+        let d = destroy_in_state(&c, &ids, "s1", || (calls.fetch_add(1, Ordering::SeqCst) > 0).then_some("mail changes are still being sent"));
         assert_eq!((d.deleted, sets.load(std::sync::atomic::Ordering::SeqCst)), (500, 1));
         assert!(d.stopped.as_deref().unwrap().contains("still being sent"));
         // waiting from the start: nothing is sent
-        let d = destroy_in_state(&c, &ids, "s1", &|| false);
+        let d = destroy_in_state(&c, &ids, "s1", || Some("mail changes are still being sent"));
         assert_eq!((d.deleted, sets.load(std::sync::atomic::Ordering::SeqCst)), (0, 1));
     }
 

@@ -43,7 +43,9 @@ pub fn migrate_logins(dir: &Path, rows: &[LoginId]) -> io::Result<()> {
 }
 
 fn migrate_drafts(dir: &Path, rows: &[LoginId]) -> io::Result<()> {
-    edit(&dir.join("recovery").join("drafts.json"), |root| {
+    let path = dir.join("recovery").join("drafts.json");
+    let _guard = crate::recovery::lock_at(&path)?;
+    edit(&path, |root| {
         let mut changed = false;
         for draft in root.get_mut("drafts").and_then(Value::as_array_mut).into_iter().flatten() {
             let Some(old) = draft["account"].as_str() else { continue; };
@@ -151,7 +153,9 @@ pub fn bind_session(c: &crate::jmap::Client) {
 fn an_ambiguous_legacy_draft_is_kept_and_never_assigned_to_another_server() {
     let dir = std::env::temp_dir().join(format!("mdmail-recovery-index-{}", login_store::new_id()));
     let path = dir.join("recovery").join("drafts.json");
-    let data = serde_json::json!({"drafts":[{"id":"ambiguous","account":"mail"},{"id":"specific","account":"single"}]});
+    let data = serde_json::json!({"drafts":[{"id":"ambiguous","account":"mail"},
+        {"id":"unique-name-only","account":"single"},
+        {"id":"specific","account":"single","server":"https://b.example.test"} ]});
     crate::settings::write_file(&path, data.as_object().unwrap()).unwrap();
     let row = |user, server| LoginId::from_entry(&serde_json::json!({"user":user,"server":server,"kind":"password"})).new();
     let a = row("mail", "https://a.example.test");
@@ -161,6 +165,29 @@ fn an_ambiguous_legacy_draft_is_kept_and_never_assigned_to_another_server() {
     migrate_logins(&dir, &[a, only.clone()]).unwrap();
     let data: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(data["drafts"][0]["account"], "mail");
-    assert_eq!(data["drafts"][1]["account"], only.key);
+    assert_eq!(data["drafts"][1]["account"], "single");
+    assert_eq!(data["drafts"][2]["account"], only.key);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn principal_and_saved_username_both_contribute_to_migrated_account_data() {
+    let dir = std::env::temp_dir().join(format!("mdmail-legacy-names-{}", login_store::new_id()));
+    let row = LoginId::from_entry(&serde_json::json!({"user":"Principal","aliases":["mail@example.test"],
+        "server":"https://example.test","kind":"password"})).new();
+    let (one, two) = (crate::reminders::owner_key(&row.server, &row.user), crate::reminders::owner_key(&row.server, &row.aliases[0]));
+    let old = serde_json::json!({"acked":{(one.clone()):{"a":10},(two.clone()):{"b":20}},
+        "lastCheck":{(one):10,(two):20}});
+    let path = dir.join(crate::reminders::STATE_FILE);
+    crate::settings::write_file(&path, old.as_object().unwrap()).unwrap();
+    let notes = crate::assistant::memory::Store::directory(&dir);
+    for user in row.names() {
+        notes.add(&crate::assistant::logins::login_key(&row.server, user), user).unwrap();
+    }
+    migrate_keys(&dir, std::slice::from_ref(&row), &row).unwrap();
+    assert_eq!(notes.notes(&row.key).unwrap(), [row.user.clone(), row.aliases[0].clone()]);
+    let updated: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(updated["acked"][&row.key], serde_json::json!({"a":10,"b":20}));
+    assert_eq!(updated["lastCheck"][&row.key], 20);
     let _ = std::fs::remove_dir_all(dir);
 }

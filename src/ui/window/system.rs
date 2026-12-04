@@ -132,8 +132,7 @@ impl Shell {
     /// stopped early, why; the folders and the list are read again. A deletion that stopped is
     /// tried again after `retention::RETRY_AFTER`, not at the next folder reload.
     fn retention_delete(c: Arc<crate::jmap::Client>, p: crate::retention::Plan) {
-        let prefs = settings::Settings::load();
-        let res = crate::retention::apply(&c, &p, &prefs, chrono::Utc::now().timestamp());
+        let res = crate::retention::apply(&c, &p, chrono::Utc::now().timestamp());
         post::hop(move |sh, cx| {
             if !sh.is_live(&c) { return; }
             if let Ok(d) = &res {
@@ -559,6 +558,7 @@ impl Shell {
     /// only): each login's client (connected on a worker when it is not yet), its own runner
     /// and acknowledged state, read as the session's is. A login signed out since loses its runner.
     fn fetch_other_reminders(&mut self, session: &Arc<jmap::Client>, force: bool) {
+        if self.signing_out { return; }
         let active = crate::unified::login_of(session);
         // the account list the window holds (read from the keychain when the session came up, not
         // on every fetch); a login the server turned down has no runner until it signs in again
@@ -581,7 +581,7 @@ impl Shell {
     fn fetch_other(&mut self, user: String, c: Arc<jmap::Client>, session: Arc<jmap::Client>, force: bool) {
         // signed out, switched, or this login is the session's now
         // and still one of the signed-in logins, not turned down (the list may have changed since)
-        if !self.is_live(&session) || crate::unified::login_of(&session) == user { return; }
+        if self.signing_out || !self.is_live(&session) || crate::unified::login_of(&session) == user { return; }
         if !self.accounts.iter().any(|a| a.login.key == user) || crate::unified::login_rejected(&user) { self.other_reminders.remove(&user); return; }
         let r = match self.other_reminders.entry(user.clone()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -598,7 +598,7 @@ impl Shell {
     }
 
     pub(super) fn reminder_tick(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.reminders.is_none() && self.other_reminders.is_empty() { return; }
+        if !matches!(self.session, Session::Live { .. }) && self.reminders.is_none() && self.other_reminders.is_empty() { return; }
         if self.desk.fetched_at.is_none_or(|t| cx.now().saturating_duration_since(t) >= Duration::from_secs(reminders::REFETCH_SECS)) {
             self.fetch_reminders(cx, false);
         }
@@ -892,6 +892,18 @@ fn reminder_logins<'a>(rows: impl Iterator<Item = &'a crate::oauth::LoginId>, ac
                        rejected: impl Fn(&str) -> bool) -> Vec<String> {
     rows.filter(|row| !row.key.is_empty() && row.key != active && !rejected(&row.key))
         .map(|row| row.key.clone()).collect()
+}
+
+#[test]
+fn every_other_reminder_runner_uses_its_login_id_even_when_labels_match() {
+    let row = |server| crate::oauth::LoginId::from_entry(&json!({"user":"mail","server":server})).new();
+    let active = row("https://active.test");
+    let a = row("https://one.test");
+    let b = row("https://two.test");
+    let rejected = row("https://three.test");
+    let rows = [&active, &a, &b, &rejected];
+    assert_eq!(reminder_logins(rows.into_iter(), &active.key, |key| key == rejected.key),
+        [a.key, b.key]);
 }
 
 fn other_login_label(calendar: &str, login: &str) -> String {

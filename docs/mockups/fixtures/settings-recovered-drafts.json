@@ -1,0 +1,19 @@
+{
+  "drafts": [
+    {
+      "id": "older-review",
+      "account": "mail",
+      "user": "mail",
+      "server": "https://prior.example.test",
+      "subject": "Draft from the previous installation",
+      "text": "This is a local copy of the unfinished message.",
+      "to": "review@example.test"
+    },
+    {
+      "id": "older-unknown",
+      "account": "ada@example.net",
+      "subject": "Draft with an unknown server",
+      "text": "This copy has no original server recorded."
+    }
+  ]
+}

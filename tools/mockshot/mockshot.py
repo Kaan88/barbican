@@ -207,7 +207,7 @@ class App:
     every moment the foreground window belongs to the app, with the command being run then.
     """
 
-    def __init__(self, exe, out, port, profile, demo="1", login_fixture=None):
+    def __init__(self, exe, out, port, profile, demo="1", login_fixture=None, recovery_fixture=None):
         self.exe, self.out, self.port = exe, out, port
         self.cmd = "(start)"
         self.foreground = []  # (seconds since start, command running)
@@ -216,11 +216,15 @@ class App:
         import shutil
         shutil.rmtree(root, ignore_errors=True)
         root.mkdir(parents=True, exist_ok=True)
+        profile_dir = root / "mdmail" / "profiles" / profile
         if login_fixture:
-            profile_dir = root / "mdmail" / "profiles" / profile
-            profile_dir.mkdir(parents=True)
+            profile_dir.mkdir(parents=True, exist_ok=True)
             # Only the demo's in-memory backend loads this file.
             shutil.copyfile(MOCKS / "fixtures" / login_fixture, profile_dir / "demo-logins.json")
+        if recovery_fixture:
+            recovery = profile_dir / "recovery"
+            recovery.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(MOCKS / "fixtures" / recovery_fixture, recovery / "drafts.json")
         if not port_free(port):
             raise SystemExit(f"mockshot: port {port} is taken: another app would be driven")
         env = dict(os.environ, MDMAIL_AUTOMATION="1", MDMAIL_DEMO=demo, MDMAIL_PROFILE=profile,
@@ -298,7 +302,7 @@ def capture_app(screen, cfg, exe, out, port, verbose):
     # the mail screens run on the mockup data set (the mockups' own senders, folders and tags), the
     # rest on the old demo; a probe file may say `demo = "1"` or `demo = "mockups"`
     demo = cfg.get("demo") or ("mockups" if str(cfg.get("mock", screen)).startswith("mail-") else "1")
-    app = App(exe, out, port, "mockshot", demo, cfg.get("login_fixture"))
+    app = App(exe, out, port, "mockshot", demo, cfg.get("login_fixture"), cfg.get("recovery_fixture"))
     notes, failed = [], False
     try:
         app.send("sleep 1.5")

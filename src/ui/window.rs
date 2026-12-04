@@ -45,11 +45,15 @@ use searching::SearchUi;
 mod reader_actions;
 
 #[cfg(test)]
-pub(crate) fn restore_in_folder_for_test(client: &Arc<jmap::Client>, role: &'static str, patches: Vec<(String, Value)>) -> Result<usize, String> {
+pub(crate) fn restore_conversation_for_test(client: &Arc<jmap::Client>, plan: crate::mail::ApplyPlan) -> Result<usize, String> {
+    let patches = plan.restore_patches.into_iter().map(|(id, mut patch)| {
+        patch["__restoreDestination"] = plan.restore_destinations[&id].clone();
+        (id, patch)
+    }).collect::<Vec<_>>();
     let ids = patches.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
     let (tx, rx) = std::sync::mpsc::channel();
     reader_actions::queue_restore(crate::writeq::global(), client, &client.username, &ids, patches,
-        reader_actions::RestoreGuard::InFolder(role), |_| None, move |r| { let _ = tx.send(r); })?;
+        reader_actions::RestoreGuard::Conversation, |_| None, move |r| { let _ = tx.send(r); })?;
     rx.recv_timeout(Duration::from_secs(15)).map_err(|e| e.to_string())?
 }
 use super::folder_tree::{FolderTree, Key};
@@ -155,6 +159,7 @@ enum Target {
     Comp(super::composer::Part),
     /// The status line's Undo link (undo send).
     Undo,
+    RetryUndoSend(u64),
     /// The Undo link of a mail action's toast (its entry on the undo stack).
     UndoMail(u64),
     /// The close button of a toast (its key).
@@ -895,6 +900,7 @@ impl Shell {
         if let Some(u) = self.undo.take() { composing::learn_style(&u); }
         // nothing of one account is undone through another
         self.undo_stack.clear();
+        self.clear_send_restore();
         self.comp.rcpt = None;
         self.comp.mention_directory = None;
         self.comp.mention_directory_loading = false;
@@ -2111,7 +2117,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::UndoMail(_) | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::RetryUndoSend(_) | Target::UndoMail(_) | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
         })
     }
 
@@ -2305,6 +2311,7 @@ impl Shell {
             Target::Part(p) => self.reader_part(cx, p),
             Target::Sign(p) => self.sign_part(cx, p),
             Target::Undo => { self.undo_send(cx); }
+            Target::RetryUndoSend(key) => self.retry_undo_send(cx, key),
             Target::UndoMail(seq) => { self.undo_entry(cx, seq); }
             Target::ToastClose(k) => self.close_toast(k),
             Target::RetryNow => self.retry_now(cx),

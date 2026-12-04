@@ -35,11 +35,13 @@ fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate
         if !a.email.is_empty() && a.email != a.name { parts.push(&a.email); }
         if !server.is_empty() { parts.push(&server); }
         if duplicate { parts.push(if a.login.kind == "oauth" { "Single sign-on" } else { "Password" }); }
+        if let Some(source) = a.login.legacy_source.as_deref() { parts.push(source); }
         let detail = parts.join(" · ");
         rows.push(button(format!("accounts.remove.{i}"), a.name.clone(), detail,
             if i == active && !a.needs_attention { "Sign out" } else { "Remove" }));
         if (a.needs_attention || a.login.sign_again || offline) && i != active {
-            rows.push(button(format!("accounts.repair.{i}"), format!("Sign-in for {}", a.name), String::new(), "Sign in again"));
+            rows.push(button(format!("accounts.repair.{i}"), format!("Sign-in for {}", a.name),
+                a.login.legacy_source.clone().unwrap_or_default(), "Sign in again"));
         }
     }
     rows.push(button("accounts.add".into(), if offline { "Sign in to mdmail" } else { "Add another account" }.into(),
@@ -84,6 +86,19 @@ fn account_settings_offer_actions_for_every_switcher_entry() {
     }
     assert!(rows.iter().any(|r| r.label == "mail" && r.desc.contains("Needs attention")));
     assert!(rows.iter().any(|r| r.key == "accounts.repair.4" && r.text == "Sign in again"));
+}
+
+#[test]
+fn older_drafts_show_their_source_and_offer_only_explicit_destinations() {
+    let id = crate::oauth::LoginId::from_entry(&json!({"user":"mail","server":"https://new.example.test"})).new();
+    let accounts = [Account::from_saved(crate::oauth::SavedLogin { id: id.clone(), needs_attention: false })];
+    let drafts = [crate::recovery::Entry { id: "older".into(), account: "mail".into(), subject: "Hello".into(),
+        source_server: "https://old.example.test".into(), ..Default::default() }];
+    let closed = older_draft_rows(&accounts, &drafts, None);
+    assert!(closed.iter().any(|r| r.text == "Open read-only" && r.desc == "mail · https://old.example.test"));
+    assert!(!closed.iter().any(|r| r.key.starts_with("recovery.move:")));
+    assert!(older_draft_rows(&accounts, &drafts, Some("older")).iter()
+        .any(|r| r.key == format!("recovery.move:older:{}", id.key)));
 }
 
 impl Shell {
@@ -678,6 +693,7 @@ impl Shell {
         if !self.prepare_account_change(cx) { return; }
         let live = self.accounts.get(self.active).map(|a| a.login.clone());
         self.signing_out = true;
+        self.other_reminders.remove(&account.login.key);
         std::thread::spawn(move || {
             let result = app::remove_saved_login(&account.login, live.as_ref());
             post::hop(move |sh, cx| {

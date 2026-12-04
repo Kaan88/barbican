@@ -56,17 +56,18 @@ pub enum FCmd {
 /// What the confirm dialog asks about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
-    Empty(String), Delete(String), TagDelete(String),
+    Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
     Contact(String), Group(String),
     Files(Vec<(String, bool)>),
     Draft(u64),
+    SendWithoutRecovery { gen: u64, key: u64, at: Option<i64> },
     Recovered(Vec<String>),
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
     SettingsReset,
     OpenLink(String),
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
-    Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<String>, conversations: Option<usize> },
+    Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>, conversations: Option<usize> },
     Phish { ids: Vec<String>, address: String, omitted: String, conversations: Option<usize> },
     CopyConversation { ids: Vec<String>, dest: crate::copymsg::Dest, generation: u64, conversations: usize },
     BlockSender { id: String, sender: String, rule: Value },
@@ -94,6 +95,7 @@ pub enum Naming { Folder(String), NewFolder, Tag(String) }
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
+    empty_request: u64,
     /// When the question came up: a careful one takes no input for [`ASK_SETTLE`] after.
     ask_at: Option<std::time::Instant>,
     ask_focus: crate::ui::confirm::Choice,
@@ -298,7 +300,7 @@ impl Shell {
                 crate::tags::save(&defs);
                 self.folders_changed(cx);
             }
-            FCmd::Empty(id) => self.ask_open(Ask::Empty(id)),
+            FCmd::Empty(id) => self.ask_empty(cx, id),
             FCmd::Delete(id) if crate::folders::subtree_has_role(&mail::mailboxes(), &id) => self.status = "That folder holds a system folder and is not deleted.".into(),
             FCmd::Delete(id) => self.ask_open(Ask::Delete(id)),
             FCmd::TagDelete(id) => self.ask_open(Ask::TagDelete(id)),
@@ -417,12 +419,17 @@ impl Shell {
     /// A folder write in the account's lane: the folders are read again after it (the local
     /// change stays meanwhile); a failure says so, and the read puts the server's back.
     pub(super) fn folder_write(&mut self, run: impl FnOnce(&jmap::Client) -> Result<(), String> + Send + 'static, done: String) {
-        let Session::Live { client, .. } = &self.session else { self.status = done; return };
+        let demo_status = done.clone();
+        self.folder_write_status(move |c| run(c).map(|()| done), demo_status);
+    }
+
+    fn folder_write_status(&mut self, run: impl FnOnce(&jmap::Client) -> Result<String, String> + Send + 'static, demo_status: String) {
+        let Session::Live { client, .. } = &self.session else { self.status = demo_status; return };
         let c = client.clone();
         crate::writeq::other(crate::writeq::global(), client, run, move |res| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                sh.status = match res { Ok(()) => done, Err(e) => format!("Could not change the folder: {e}") };
+                sh.status = match res { Ok(status) => status, Err(e) => format!("Could not change the folder: {e}") };
                 crate::ctxmenu::folders_changed(&crate::unified::login_of(&c));
                 if sh.view == RailItem::Settings {
                     sh.settings_server_tab.clear();
@@ -523,7 +530,43 @@ impl Shell {
 
     // ---------------- the confirm dialog ----------------
 
+    fn ask_empty(&mut self, cx: &mut Cx<'_, Msg>, folder: String) {
+        let Session::Live { client, .. } = &self.session else {
+            if let Session::Demo { account } = self.session {
+                let total = demo::total(account, &folder);
+                let page = demo::page(account, &folder, 0, total, self.demo_now, false);
+                let ids: Vec<_> = page.emails.iter().filter_map(|m| {
+                    let id = m["id"].as_str().filter(|id| !self.demo_out.gone.contains(*id))?;
+                    Some((id.into(), jmap::DeleteConfirmation::new(m, jmap::DeleteReason::Empty(folder.clone()))?))
+                }).collect();
+                self.ask_open(Ask::Empty { folder, ids: ids.into() });
+            }
+            return;
+        };
+        let c = client.clone();
+        self.fm.empty_request += 1;
+        let request = self.fm.empty_request;
+        self.status = "Checking messages to delete…".into();
+        std::thread::spawn(move || {
+            let snapshot = c.empty_mailbox_snapshot(&folder);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) || sh.fm.empty_request != request { return; }
+                match snapshot {
+                    Ok(ids) if ids.is_empty() => sh.status = "The folder is already empty.".into(),
+                    Ok(ids) => {
+                        sh.status.clear();
+                        sh.ask_open(Ask::Empty { folder, ids: ids.into() });
+                    }
+                    Err(error) => sh.status = format!("Could not check messages to delete: {error}"),
+                }
+                cx.request_redraw_all();
+            });
+        });
+        cx.request_redraw_all();
+    }
+
     pub(super) fn ask_open(&mut self, a: Ask) {
+        self.fm.empty_request += 1;
         self.fm.ask_focus = a.default_choice();
         self.fm.ask = Some(a);
         self.fm.ask_at = Some(std::time::Instant::now());
@@ -535,10 +578,10 @@ impl Shell {
     fn ask_words(&self, a: &Ask) -> (String, String, &'static str) {
         let folder = |id: &str| self.tree.label(&Key::Folder(id.to_string()));
         match a {
-            Ask::Empty(id) => {
-                let n = mail::mailboxes().iter().find(|m| m["id"] == id.as_str()).and_then(|m| m["totalEmails"].as_i64()).unwrap_or(0);
-                let what = if n == 1 { "The message in it is".to_string() } else { format!("The {n} messages in it are") };
-                (format!("Empty {}?", folder(id)), format!("{what} deleted for good.\nThis cannot be undone."), "Delete for good")
+            Ask::Empty { folder: id, ids } => {
+                let n = ids.len();
+                let noun = if n == 1 { "message" } else { "messages" };
+                (format!("Empty {}?", folder(id)), format!("{n} {noun} will be deleted for good.\nThis cannot be undone."), "Delete for good")
             }
             Ask::Delete(id) => {
                 let kids = crate::folders::has_children(&mail::mailboxes(), id);
@@ -582,6 +625,11 @@ impl Shell {
                 ("Open this link?".into(), body, "Open")
             }
             Ask::FolderRole { label, .. } => ("Change folder role?".into(), label.clone(), "Change role"),
+            Ask::SendWithoutRecovery { .. } => (
+                "Send without local recovery?".into(),
+                "Could not write the recovery copy on this device.".into(),
+                "Send anyway",
+            ),
             Ask::AfterFolderExport { ids, action, .. } => (
                 if *action == "archive" { format!("Archive {} exported messages?", ids.len()) }
                 else { format!("Move {} exported messages to Trash?", ids.len()) },
@@ -629,18 +677,33 @@ impl Shell {
         if let Ask::Retention { account, role, folder, days, revision, .. } = a {
             return self.retention_answer(cx, account, role, folder, days, revision, yes);
         }
-        if !yes { return cx.request_redraw_all(); }
+        if !yes {
+            if matches!(a, Ask::SendWithoutRecovery { .. }) { self.cancel_send_without_recovery(); }
+            return cx.request_redraw_all();
+        }
         match a {
-            Ask::Empty(id) => {
-                let name = self.tree.label(&Key::Folder(id.clone()));
-                if self.open.as_deref() == Some(id.as_str()) {
-                    mail::remove_local(&mail::list_ids());
+            Ask::Empty { folder, ids } => {
+                let name = self.tree.label(&Key::Folder(folder.clone()));
+                if self.demo {
+                    let rows = ids.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+                    self.demo_out.gone.extend(rows.iter().cloned());
+                    mail::remove_local(&rows);
                     self.mlist.rebuild(mail::list_rows());
-                    self.close_reader(cx);
+                    if self.open.as_deref() == Some(folder.as_str()) { self.close_reader(cx); }
+                    mail::patch_mailboxes(|boxes| {
+                        if let Some(m) = boxes.iter_mut().find(|m| m["id"] == folder) {
+                            m["totalEmails"] = json!(0);
+                            m["unreadEmails"] = json!(0);
+                        }
+                    });
+                    self.folders_changed(cx);
                 }
-                mail::patch_mailboxes(|l| { if let Some(m) = l.iter_mut().find(|m| m["id"] == id.as_str()) { m["totalEmails"] = json!(0); m["unreadEmails"] = json!(0); } });
-                self.folders_changed(cx);
-                self.folder_write(move |c| c.empty_mailbox(&id).map(|_| ()), format!("{name} emptied"));
+                let done = format!("Deleted {} confirmed messages from {name}.", ids.len());
+                self.folder_write_status(move |c| {
+                    let failures = c.destroy_confirmed(&ids);
+                    if failures.is_empty() { return Ok(done); }
+                    Ok(format!("{} of {} messages were skipped. {}", failures.len(), ids.len(), failures[0].1))
+                }, format!("{name} emptied"));
             }
             Ask::Delete(id) => {
                 let name = self.tree.label(&Key::Folder(id.clone()));
@@ -666,6 +729,7 @@ impl Shell {
             Ask::Group(id) => self.contacts_delete_group(cx, id),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
+            Ask::SendWithoutRecovery { gen, key, at } => self.send_without_recovery(cx, gen, key, at),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
             Ask::SettingsReset => self.settings_reset(cx),
@@ -684,10 +748,8 @@ impl Shell {
                     .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::has_email(id) })).flatten();
                 let folder = if card { mail::CONV } else { self.open.as_deref().unwrap_or_default() };
                 let ids = ids.filter(|ids| {
-                    let now: HashSet<_> = mail::role_groups(folder, ids).into_iter()
-                        .filter(|(role, _)| action == "delete" && mail::delete_destroys(role))
-                        .flat_map(|(_, ids)| ids).collect();
-                    now.len() == permanent.len() && permanent.iter().all(|id| now.contains(id))
+                    let now = reading::permanent_confirmations(&mail::role_groups(folder, ids), &action);
+                    now.len() == permanent.len() && permanent.iter().all(|entry| now.contains(entry))
                 });
                 match ids {
                     Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
@@ -1089,6 +1151,11 @@ impl Shell {
                 }).collect();
                 Value::Array(rows).to_string()
             }
+            "fask" if self.demo && rest == "preview-empty-trash" => {
+                let Some(folder) = mail::role_id("trash") else { return "no Trash folder".into() };
+                self.ask_empty(cx, folder);
+                "ok".into()
+            }
             "fask" if self.demo && rest == "preview-export" => {
                 self.ask_open(Ask::AfterFolderExport { folder: String::new(), ids: vec![String::new(); 4],
                     action: "archive", summary: String::new() });
@@ -1186,7 +1253,7 @@ mod careful_tests {
         // input waits for it to settle; other questions do not
         assert!(settling(&a, Some(std::time::Duration::from_millis(100))));
         assert!(!settling(&a, Some(ASK_SETTLE)));
-        assert!(!settling(&Ask::Empty("t".into()), Some(std::time::Duration::from_millis(100))));
+        assert!(!settling(&Ask::Empty { folder: "t".into(), ids: Arc::from([]) }, Some(std::time::Duration::from_millis(100))));
     }
 
     #[test]

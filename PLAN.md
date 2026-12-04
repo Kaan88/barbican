@@ -2567,6 +2567,31 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Calendar can open a read-only shared event preview while the full calendar is loading. It refreshes the Tasks preference when opening Calendar and clears the recurrence notice when a revoked preview leaves no events.
 - The merged suite passed 2,256 unit tests and 2 integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across 12 light and dark background captures. Composites are under `review/img/v33-calendar/contacts-merge/`.
+
+## v34-mailsafe — concurrent mail and draft writes (2026-12-04)
+
+- Empty Trash and Junk confirm a fixed ID list. Permanent Delete and Empty recheck mailbox memberships and the Email state in each batch, and report skipped messages.
+- Conversation Undo records each destination and restores only messages still there. It rereads memberships on a state conflict. Retention checks the account’s current setting, consent and revision before each destroy batch.
+- Undo Send keeps the canceled message on the server until Drafts restoration is acknowledged. Retry uses the canceled submission, and a concurrently opened composer stays open.
+- Draft replacement carries current memberships and untouched keywords through a guarded create. Attachment fingerprints include the part identities. Recovery writes retry without advancing the content key after a disk error.
+- Draft creates and submissions persist an operation ID before writing. An uncertain reply is checked by Message-ID or submission Email ID. Sending stays in a checking state while the outcome is unknown.
+- Fault-injection tests cover all eight paths. The loopback Alice and Bob run exercised Empty and permanent Delete, restoration of a canceled send after refusal, and conversation Undo after a second client moved messages. Both accounts matched their starting fixtures afterward.
+- Four light and dark background probes cover the Empty confirmation and Undo Send Retry toast. In the background demo, Retry restored the canceled message while the new composer kept its subject and body.
+
+### Astra recheck of 0b2839d
+
+- Permanent deletion carries each confirmed membership set and its deletion reason. The global permanent setting works from any folder and skips messages whose folders changed.
+- Ambiguous submission responses retain the operation journal and leave Send in checking. A pre-dispatch failure clears its create journal. A confirmed lost reply retires a previous draft only while its journaled version still matches.
+- Recovered edits get a separate draft when the earlier send is confirmed. Undo Send retry belongs to its submission. Restored draft IDs, attachments and subsequent writes stay in the submission account.
+- Retention reads the server’s folder roles before every destroy batch. A failed pre-send recovery write leaves the composer editable and requires a fresh write or explicit Send anyway.
+- The Retry toast stays available through other notifications. After the oldest pending restore succeeds, Retry advances to the next submission.
+
+
+### Astra round-three recheck
+
+- Explicit submission refusals show the server error and free Send for a new attempt. Send anyway uses the approved message and schedule without repeating the warnings.
+- Recovery preserves the read-receipt flag, tags and sender options. Its fingerprint follows the restored content, and a failed recovery cleanup keeps the journal and reuses the separate draft on retry.
+
 ## v34-accounts
 
 - Manage accounts lists the same local logins as the switcher. The current login has Sign out and each other login has Remove. Malformed entries show Needs attention and Sign in again. A malformed startup sign-in opens the local accounts page without attempting a connection.
@@ -2587,3 +2612,9 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Browser authentication uses the JMAP username and reports a change from the hint. Only the current attempt can install the client or persist its credentials. The switcher and background clients route by UUID. Account-level folder, retention and identity preferences use the server and JMAP account ID, so another alias retains its shared settings.
 - Recovery drafts, reminder ownership, local assistant notes and chat paths use login UUIDs. Legacy keys with a unique owner are migrated. Ambiguous username-only drafts and notes remain on disk without being attached to a different login. Sign-out blocks new composers during removal and keeps unsaved recovery drafts. Manage accounts reloads credential status after repair.
 - Merged origin/main at 1f16055. The full suite passed 2,309 unit tests and two integration tests, with 43 ignored. The release built with zero warnings. All 18 probes passed on four light and dark captures. Background demo automation verified UUID migration, read-only listing, draft blocking during removal, and removal of only the selected login in both themes. Captures are in ../review/img/v34-accounts/round3/. Authentication tests used fixtures.
+
+### Round 4
+
+- The keystore stores the bound descriptor beside each credential. A checked generation marker and a per-change journal rebuild the index and preserve tombstones. The journal rolls back incomplete credential changes and resumes removal cleanup. Legacy startup and list credentials that disagree appear as separate choices. Existing unbound Round 3 credentials require a fresh sign-in to establish their identity. Their UUIDs and local data are retained.
+- Authenticated JMAP principals are identified by origin and authentication method. Mailbox grants update the descriptor without changing the UUID. Unremembered and two-factor sign-ins keep the UUID without retaining a credential. OAuth holds a rotated token in memory while a failed save is retried. Background reminders route by login UUID, and retention role changes revoke consent under the account scope used to read it.
+- Legacy data migrates from uniquely attributable username variants. Drafts with no provable server stay in the older drafts list with source details, a read-only preview and an explicit destination choice. Recovery removes server-local IDs when assigning one of these drafts to a login.

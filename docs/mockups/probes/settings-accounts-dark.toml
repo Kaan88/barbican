@@ -3,6 +3,7 @@ mock = "settings-accounts"
 theme = "dark"
 demo = "mockups"
 login_fixture = "settings-accounts.json"
+recovery_fixture = "settings-recovered-drafts.json"
 steps = [
   "composer hold-park-save on", "composer new", "composer set subject A draft still saving", "composer park",
   "menu rail", "sleep 0.3", "menu-pick Sign out of robin@example.com",
@@ -13,6 +14,9 @@ steps = [
   "settings rows ?? Remove Support desk", "settings rows ?? Remove ada@example.net",
   "settings rows ?? Remove mail", "settings rows ?? Sign in again Sign-in for mail",
   'shell ?? "email":"mail","loginId":"',
+  "settings rows ?? Recovered drafts from an older version",
+  "settings rows ?? Open read-only Draft from the previous installation",
+  "settings rows ?? Open read-only Draft with an unknown server",
 ]
 
 [[probe]]

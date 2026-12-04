@@ -220,7 +220,11 @@ pub fn restore_connect(v: Value, switching: bool, source: Option<secrets::Source
     }
     // start-up: "Try again" when the server was not asked
     if let Err((_, false)) = &res { if !switching { *RESTORE_PENDING.lock().unwrap() = Some(v.clone()); } }
-    Some((res, v))
+    Some((res.map_err(|(message, rejected)| {
+        let _guard = ATTEMPT_GATE.lock().unwrap();
+        let warning = if is_attempt(gen) { v["loginId"].as_str().and_then(oauth::flush_saved_tokens) } else { None };
+        (warning.map_or(message.clone(), |warning| format!("{message} {warning}")), rejected)
+    }), v))
 }
 
 /// "Try again" on the login form: the stored value as it is now (another window may have rotated
