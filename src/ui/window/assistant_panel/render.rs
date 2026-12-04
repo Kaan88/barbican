@@ -4,35 +4,38 @@ use ai::markdown::{self, Align, Block, Inline};
 use mdshared_ui::gfx::Brush;
 use parley_panel::{Alignment, AlignmentOptions, FontFamily, FontStyle, FontWeight, Layout, LayoutContext, LineHeight, StyleProperty};
 use std::ops::Range;
+use std::cell::Cell;
+use std::rc::Rc;
 
 thread_local! {
     static SHAPER: std::cell::RefCell<(parley_panel::FontContext, LayoutContext<Brush>)> =
         std::cell::RefCell::new((mdshared_text::shared_fonts(), LayoutContext::new()));
 }
 
-#[derive(Clone, Default)]
-struct Style<'a> {
+#[derive(Clone, Default, Hash)]
+struct Style {
     bold: bool,
     italic: bool,
     strike: bool,
     code: bool,
-    href: Option<&'a str>,
+    link: bool,
 }
 
 #[derive(Default)]
-struct Rich<'a> {
+struct Rich {
     text: String,
-    spans: Vec<(Range<usize>, Style<'a>)>,
+    spans: Vec<(Range<usize>, Style)>,
+    links: Vec<(Range<usize>, String)>,
 }
 
-impl<'a> Rich<'a> {
-    fn run(&mut self, text: &str, style: Style<'a>) {
+impl Rich {
+    fn run(&mut self, text: &str, style: Style) {
         let start = self.text.len();
         self.text.push_str(text);
         self.spans.push((start..self.text.len(), style));
     }
 
-    fn inlines(&mut self, content: &'a [Inline], style: Style<'a>) {
+    fn inlines(&mut self, content: &[Inline], style: Style) {
         for part in content {
             match part {
                 Inline::Text(s) => self.run(s, style.clone()),
@@ -40,16 +43,42 @@ impl<'a> Rich<'a> {
                 Inline::Strong(children) => self.inlines(children, Style { bold: true, ..style.clone() }),
                 Inline::Emph(children) => self.inlines(children, Style { italic: true, ..style.clone() }),
                 Inline::Strike(children) => self.inlines(children, Style { strike: true, ..style.clone() }),
-                Inline::Link { href, content } => self.inlines(content, Style { href: Some(href), ..style.clone() }),
-                Inline::Image { alt, href } => self.run(&format!("[img] {alt}"), Style { href: Some(href), ..style.clone() }),
+                Inline::Link { href, content } => {
+                    let start = self.text.len();
+                    let valid = !style.link && transcript::safe_link(href);
+                    self.inlines(content, Style { link: style.link || valid, ..style.clone() });
+                    if valid { self.link(start, href); }
+                }
+                Inline::Image { alt, href } => {
+                    let start = self.text.len();
+                    let valid = !style.link && transcript::safe_link(href);
+                    self.run(&format!("[img] {alt}"), Style { link: style.link || valid, ..style.clone() });
+                    if valid { self.link(start, href); }
+                }
                 Inline::Break => self.run("\n", style.clone()),
             }
         }
     }
 
-    fn shape(self, scale: f32, font: Font, width: Option<f32>, align: Alignment, accent: Rgb) -> Text {
+    fn link(&mut self, start: usize, href: &str) {
+        if start < self.text.len() { self.links.push((start..self.text.len(), href.into())); }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shaping {
+    scale: f32,
+    font: Font,
+    width: Option<f32>,
+    align: Alignment,
+    accent: Rgb,
+}
+
+impl Text {
+    fn shape(&self) -> Layout<Brush> {
+        let Shaping { scale, font, width, align, accent } = self.shaping;
         let rgb = |c: Rgb| [c[0], c[1], c[2], 0];
-        let layout = SHAPER.with_borrow_mut(|(fonts, cx)| {
+        SHAPER.with_borrow_mut(|(fonts, cx)| {
             let mut b = cx.ranged_builder(fonts, &self.text, scale, true);
             let family = if font.mono { crate::rte::layout::MONO_FONT } else { crate::rte::layout::BODY_FONT };
             b.push_default(StyleProperty::FontFamily(FontFamily::named(family)));
@@ -57,12 +86,12 @@ impl<'a> Rich<'a> {
             b.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(1.4)));
             b.push_default(StyleProperty::Brush(rgb(font.ink)));
             if font.bold { b.push_default(StyleProperty::FontWeight(FontWeight::SEMI_BOLD)); }
-            for (range, style) in &self.spans {
+            for (range, style) in &self.runs {
                 if style.bold { b.push(StyleProperty::FontWeight(FontWeight::BOLD), range.clone()); }
                 if style.italic { b.push(StyleProperty::FontStyle(FontStyle::Italic), range.clone()); }
                 if style.strike { b.push(StyleProperty::Strikethrough(true), range.clone()); }
                 if style.code { b.push(StyleProperty::FontFamily(FontFamily::named(crate::rte::layout::MONO_FONT)), range.clone()); }
-                if style.href.is_some() {
+                if style.link {
                     b.push(StyleProperty::Brush(rgb(accent)), range.clone());
                     b.push(StyleProperty::Underline(true), range.clone());
                 }
@@ -71,9 +100,7 @@ impl<'a> Rich<'a> {
             layout.break_all_lines(width.map(|w| w.max(1.0) * scale));
             layout.align(align, AlignmentOptions::default());
             layout
-        });
-        let links = self.spans.into_iter().filter_map(|(range, style)| Some((range, style.href?.to_owned()))).collect();
-        Text { layout, text: self.text, links }
+        })
     }
 }
 
@@ -85,24 +112,33 @@ struct Font {
     mono: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Text {
-    pub layout: Layout<Brush>,
+    pub layout: Option<Rc<Layout<Brush>>>,
     pub text: String,
     pub links: Vec<(Range<usize>, String)>,
+    pub spans: Vec<mdshared_ui::seltext::rich::Span>,
+    pub key: Option<u64>,
+    cache_key: transcript::LayoutKey,
+    shaping: Shaping,
+    runs: Vec<(Range<usize>, Style)>,
 }
 
+#[derive(Clone)]
 pub(super) enum Shape {
     Text(Text),
     Fill(Rgb),
     Bubble,
     Frame { radius: f32, fill: Rgb, line: Rgb },
     Control { hit: Hit, label: String, kind: button::Kind, enabled: bool },
-    Scroll { children: Vec<Item>, extent: f32, horizontal: bool, ordered_lines: bool },
+    Scroll { children: Vec<Item>, extent: f32, horizontal: bool, ordered_lines: bool, key: Option<u64> },
 }
 
+#[derive(Clone)]
 pub(super) struct Item {
     pub rect: Rect,
     pub shape: Shape,
+    source: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -113,6 +149,7 @@ struct Prefix {
     drafts: usize,
 }
 
+#[derive(Clone)]
 struct FencePreview {
     syntax: markdown::Fence,
     body_start: usize,
@@ -121,26 +158,117 @@ struct FencePreview {
     complete_items: usize,
     complete_height: f32,
     complete_extent: f32,
+    source: usize,
+    first_key: u32,
 }
 
+#[derive(Clone)]
 pub(super) struct Page {
     pub items: Vec<Item>,
     pub height: f32,
     prefix: Prefix,
     answer_len: usize,
     fence: Option<FencePreview>,
+    source: usize,
+    revision: Option<(u64, bool)>,
+    frozen: Option<Frozen>,
+    projection: Option<(Vec<Item>, f32)>,
+    #[cfg(test)]
+    parses: usize,
+}
+
+#[derive(Clone)]
+struct Frozen {
+    items: Vec<Item>,
+    first: usize,
+    last: usize,
+    source_end: usize,
+    fence: Option<FencePreview>,
+    streaming: bool,
 }
 
 impl Page {
-    pub(super) fn new() -> Self { Self { items: vec![], height: 0.0, prefix: Prefix::default(), answer_len: 0, fence: None } }
+    pub(super) fn new() -> Self {
+        Self { items: vec![], height: 0.0, prefix: Prefix::default(), answer_len: 0, fence: None,
+            source: 0, revision: None, frozen: None, projection: None,
+            #[cfg(test)]
+            parses: 0,
+        }
+    }
+
+    pub fn shown(&self) -> &[Item] {
+        self.projection.as_ref().map_or(&self.items, |(items, _)| items)
+    }
+
+    pub fn shown_height(&self) -> f32 {
+        self.projection.as_ref().map_or(self.height, |(_, height)| *height)
+    }
+
+    pub fn readable(&self) -> String {
+        fn text<'a>(items: &'a [Item], output: &mut Vec<&'a str>) {
+            for item in items {
+                match &item.shape {
+                    Shape::Text(t) if t.key.is_some() => output.push(&t.text),
+                    Shape::Scroll { children, .. } => text(children, output),
+                    _ => {}
+                }
+            }
+        }
+        let mut output = Vec::new();
+        text(self.shown(), &mut output);
+        output.join("\n")
+    }
+
+    pub fn link_labels(&self) -> Vec<(u64, u64, &str)> {
+        fn collect<'a>(items: &'a [Item], output: &mut Vec<(u64, u64, &'a str)>) {
+            for item in items {
+                match &item.shape {
+                    Shape::Text(text) => {
+                        if let Some(piece) = text.key {
+                            for (i, (range, _)) in text.links.iter().enumerate() {
+                                if let Some(label) = text.text.get(range.clone()) { output.push((piece, i as u64, label)); }
+                            }
+                        }
+                    }
+                    Shape::Scroll { children, .. } => collect(children, output),
+                    _ => {}
+                }
+            }
+        }
+        let mut links = Vec::new();
+        collect(self.shown(), &mut links);
+        links
+    }
+
+    pub fn needs_update(&self, revision: u64, streaming: bool, selected: bool) -> bool {
+        self.revision != Some((revision, streaming)) || (self.frozen.is_some() && !selected)
+    }
+
+    pub fn keep_layouts(&mut self, cache: &std::cell::RefCell<transcript::Layouts>, keep: bool) {
+        fn walk(items: &mut [Item], cache: &std::cell::RefCell<transcript::Layouts>, keep: bool) {
+            for item in items {
+                match &mut item.shape {
+                    Shape::Text(text) if keep && text.layout.is_none() => {
+                        text.layout = Some(cache.borrow_mut().get(text.cache_key, text.text.len(), || text.shape()));
+                    }
+                    Shape::Text(text) if !keep => text.layout = None,
+                    Shape::Scroll { children, .. } => walk(children, cache, keep),
+                    _ => {}
+                }
+            }
+        }
+        walk(&mut self.items, cache, keep);
+        if let Some(frozen) = &mut self.frozen { walk(&mut frozen.items, cache, keep); }
+        if let Some((items, _)) = &mut self.projection { walk(items, cache, keep); }
+    }
 
     fn push(&mut self, rect: Rect, shape: Shape) {
-        self.items.push(Item { rect, shape });
+        self.items.push(Item { rect, shape, source: self.source });
         self.height = self.height.max(rect.bottom());
     }
 
     fn background(&mut self, rect: Rect, radius: f32, fill: Rgb, line: Rgb) {
-        self.items.insert(0, Item { rect, shape: Shape::Frame { radius, fill, line } });
+        self.items.insert(0, Item { rect, shape: Shape::Frame { radius, fill, line }, source: self.source });
         self.height = self.height.max(rect.bottom());
     }
 
@@ -158,29 +286,69 @@ struct Flow<'a, 'p> {
     draft_count: usize,
     reply: Option<&'a ReplyTarget>,
     draft_failure: Option<(usize, DraftAction, &'a str)>,
+    row_id: u64,
+    cache: Option<&'a std::cell::RefCell<transcript::Layouts>>,
+    source: usize,
+    next_key: Cell<u32>,
 }
 
 impl Flow<'_, '_> {
     fn font(&self, size: f32, ink: Rgb) -> Font { Font { size, ink, bold: false, mono: false } }
 
+    fn key(&self) -> u64 {
+        let next = self.next_key.get();
+        self.next_key.set(next + 1);
+        ((self.source as u64) << 32) | u64::from(next)
+    }
+
+    fn block(&mut self, page: &mut Page, source: usize) {
+        self.source = source;
+        self.next_key.set(0);
+        page.source = source;
+    }
+
     fn text(&self, page: &mut Page, x: f32, y: f32, w: f32, content: &str, font: Font) {
         let mut rich = Rich::default();
         rich.run(content, Style::default());
-        self.rich(page, x, y, Some(w), rich, font, Alignment::Start);
+        self.rich(page, x, y, Some(w), rich, font, Alignment::Start, false);
     }
 
-    fn rich(&self, page: &mut Page, x: f32, y: f32, w: Option<f32>, rich: Rich<'_>, font: Font, align: Alignment) {
+    fn literal(&self, page: &mut Page, x: f32, y: f32, w: f32, content: &str, font: Font) {
+        self.rich(page, x, y, Some(w), Rich { text: content.into(), ..Default::default() }, font, Alignment::Start, true);
+    }
+
+    fn shape(&self, rich: Rich, font: Font, width: Option<f32>, align: Alignment, selectable: bool) -> Text {
         let scale = self.p.scale;
-        let text = rich.shape(scale, font, w, align, self.pal.accent);
-        let height = (text.layout.height() / scale).ceil();
-        let width = w.unwrap_or_else(|| (text.layout.full_width() / scale).ceil());
+        let key = self.key();
+        let accent = self.pal.accent;
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        (&rich.text, &rich.links, &rich.spans, font.size.to_bits(), font.ink, font.bold, font.mono,
+            align as u8, accent, self.high_contrast).hash(&mut digest);
+        let cache_key = transcript::LayoutKey::new(self.row_id, key, width.map(|w| w.max(1.0)), scale, digest.finish());
+        let spans = rich.links.iter().enumerate().map(|(i, (range, _))| {
+            mdshared_ui::seltext::rich::Span::new(range.clone(), i as u64)
+        }).collect();
+        let mut text = Text { layout: None, text: rich.text, links: rich.links, spans, key: selectable.then_some(key),
+            cache_key, shaping: Shaping { scale, font, width, align, accent }, runs: rich.spans };
+        text.layout = Some(self.cache.map_or_else(|| Rc::new(text.shape()), |cache| {
+            cache.borrow_mut().get(cache_key, text.text.len(), || text.shape())
+        }));
+        text
+    }
+
+    fn rich(&self, page: &mut Page, x: f32, y: f32, w: Option<f32>, rich: Rich, font: Font, align: Alignment, selectable: bool) {
+        let text = self.shape(rich, font, w, align, selectable);
+        let layout = text.layout.as_ref().unwrap();
+        let height = (layout.height() / self.p.scale).ceil();
+        let width = w.unwrap_or_else(|| (layout.full_width() / self.p.scale).ceil());
         page.push(Rect::new(x, y, width, height), Shape::Text(text));
     }
 
     fn prose(&self, page: &mut Page, x: f32, y: f32, w: f32, runs: &[Inline], font: Font, align: Alignment) {
         let mut rich = Rich::default();
         rich.inlines(runs, Style::default());
-        self.rich(page, x, y, Some(w), rich, font, align);
+        self.rich(page, x, y, Some(w), rich, font, align, true);
     }
 
     fn blocks(&mut self, page: &mut Page, x: f32, mut y: f32, w: f32, blocks: &[Block]) {
@@ -188,7 +356,7 @@ impl Flow<'_, '_> {
             let font = self.font(self.size, self.pal.text);
             match block {
                 Block::Paragraph(runs) | Block::Text(runs) => self.prose(page, x, y, w, runs, font, Alignment::Start),
-                Block::Plain(text) => self.text(page, x, y, w, text, font),
+                Block::Plain(text) => self.literal(page, x, y, w, text, font),
                 Block::Heading { level, content } => {
                     let size = self.size + f32::from(7 - level);
                     self.prose(page, x, y, w, content, Font { size, bold: true, ..font }, Alignment::Start);
@@ -208,8 +376,16 @@ impl Flow<'_, '_> {
                             (None, true) => format!("{}.", start.saturating_add(i as u64)),
                             _ => "•".into(),
                         };
-                        self.text(page, x + 1.0, top, indent, &marker, font);
-                        self.blocks(page, x + indent, top, w - indent, &item.content);
+                        if let Some((Block::Text(runs) | Block::Paragraph(runs), rest)) = item.content.split_first() {
+                            let mut rich = Rich::default();
+                            rich.run(&format!("{marker} "), Style::default());
+                            rich.inlines(runs, Style::default());
+                            self.rich(page, x + 1.0, top, Some(w - 1.0), rich, font, Alignment::Start, true);
+                            self.blocks(page, x + indent, page.height + 8.0, w - indent, rest);
+                        } else {
+                            self.literal(page, x + 1.0, top, indent, &marker, font);
+                            self.blocks(page, x + indent, top, w - indent, &item.content);
+                        }
                         top = page.height + 2.0;
                     }
                 }
@@ -222,6 +398,7 @@ impl Flow<'_, '_> {
     }
 
     fn code(&self, page: &mut Page, x: f32, y: f32, w: f32, lang: &str, text: &str) {
+        let key = self.key();
         let mut content = Page::new();
         let mut top = 6.0;
         if !lang.is_empty() {
@@ -235,21 +412,22 @@ impl Flow<'_, '_> {
             extent = extent.max(item.rect.right() + 8.0);
             content.items.push(item);
         }
-        self.scroller(page, x, y, w, top + 6.0, content, extent, true, true);
+        self.scroller(page, x, y, w, top + 6.0, content, extent, true, true, Some(key));
     }
 
     fn code_line(&self, line: &str, y: f32) -> Item {
         let size = self.size - 1.0;
         let font = Font { mono: true, ..self.font(size, self.pal.text) };
         let scale = self.p.scale;
-        let rich = Rich { text: line.to_owned(), spans: vec![] };
-        let text = rich.shape(scale, font, None, Alignment::Start, self.pal.accent);
-        let height = (text.layout.height() / scale).max(1.4 * size).ceil();
-        let width = (text.layout.full_width() / scale).ceil();
-        Item { rect: Rect::new(8.0, y, width, height), shape: Shape::Text(text) }
+        let text = self.shape(Rich { text: line.into(), ..Default::default() }, font, None, Alignment::Start, true);
+        let layout = text.layout.as_ref().unwrap();
+        let height = (layout.height() / scale).max(1.4 * size).ceil();
+        let width = (layout.full_width() / scale).ceil().max(1.0);
+        Item { rect: Rect::new(8.0, y, width, height), shape: Shape::Text(text), source: self.source }
     }
 
     fn begin_fence(&self, page: &mut Page, syntax: markdown::Fence, start: usize, w: f32) {
+        let key = self.key();
         let mut content = Page::new();
         if !syntax.lang.is_empty() {
             self.text(&mut content, 8.0, 6.0, (w - 16.0).max(1.0), &syntax.lang, self.font(self.size - 2.0, self.pal.muted));
@@ -258,13 +436,16 @@ impl Flow<'_, '_> {
         let complete_height = if complete_items == 0 { 6.0 } else { content.height + 3.0 };
         let scroll = page.items.len() + 1;
         let top = if page.items.is_empty() { 0.0 } else { page.height + 8.0 };
-        self.scroller(page, 0.0, top, w, complete_height + 6.0, content, w, true, true);
+        self.scroller(page, 0.0, top, w, complete_height + 6.0, content, w, true, true, Some(key));
         page.fence = Some(FencePreview { syntax, body_start: start, next_line: start, scroll, complete_items,
-            complete_height, complete_extent: w });
+            complete_height, complete_extent: w, source: self.source, first_key: self.next_key.get() });
     }
 
-    fn append_fence(&mut self, page: &mut Page, source: &str, streaming: bool) -> bool {
+    fn append_fence(&mut self, page: &mut Page, source: &str, streaming: bool, promote_email: bool) -> bool {
         let Some(mut fence) = page.fence.take() else { return false; };
+        self.block(page, fence.source);
+        let caption = usize::from(!fence.syntax.lang.is_empty());
+        self.next_key.set(fence.first_key + (fence.complete_items - caption) as u32);
         let item = &mut page.items[fence.scroll];
         let Shape::Scroll { children, extent, .. } = &mut item.shape else { unreachable!("fence preview is a scroller"); };
         children.truncate(fence.complete_items);
@@ -300,7 +481,7 @@ impl Flow<'_, '_> {
             children.push(item);
         }
         *extent = widest;
-        item.rect.h = top + 6.0 + if widest > w { 9.0 } else { 0.0 };
+        item.rect.h = top + 6.0 + bar_band(w, widest);
         let rect = item.rect;
         page.items[fence.scroll - 1].rect = rect;
         page.height = rect.bottom();
@@ -308,7 +489,7 @@ impl Flow<'_, '_> {
             if streaming { page.fence = Some(fence); }
             return true;
         };
-        if fence.syntax.lang == "email" {
+        if promote_email && fence.syntax.lang == "email" {
             // An open email fence is a code preview. Its finished card switches to wrapped
             // prose and gains actions, so this transition builds the draft layout once.
             let body = visible_text(&source[fence.body_start..closing]).replace("\r\n", "\n").replace('\r', "\n");
@@ -316,6 +497,7 @@ impl Flow<'_, '_> {
             let body = body.split('\n').map(|line| fence.syntax.body_line(line)).collect::<Vec<_>>().join("\n");
             page.items.truncate(fence.scroll - 1);
             page.height = page.prefix.height;
+            self.next_key.set(0);
             self.draft(page, rect.x, rect.y, w, &body);
         }
         page.prefix = Prefix { bytes: next, shapes: page.items.len(), height: page.height, drafts: self.draft_count };
@@ -323,6 +505,7 @@ impl Flow<'_, '_> {
     }
 
     fn table(&mut self, page: &mut Page, x: f32, y: f32, w: f32, aligns: &[Align], head: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]) {
+        let key = self.key();
         let all = || std::iter::once(head).chain(rows.iter().map(Vec::as_slice));
         let widths: Vec<_> = (0..head.len()).map(|col| {
             all().filter_map(|r| r.get(col))
@@ -343,7 +526,7 @@ impl Flow<'_, '_> {
             }
             let bottom = content.height + 5.0;
             if i == 0 {
-                content.items.insert(first, Item { rect: Rect::new(0.0, top, extent, bottom - top), shape: Shape::Fill(self.pal.bar) });
+                content.items.insert(first, Item { rect: Rect::new(0.0, top, extent, bottom - top), shape: Shape::Fill(self.pal.bar), source: self.source });
             }
             content.push(Rect::new(0.0, bottom, extent, 1.0), Shape::Fill(self.pal.line));
         }
@@ -352,14 +535,14 @@ impl Flow<'_, '_> {
             left += width;
             content.push(Rect::new(left, 0.0, 1.0, content.height), Shape::Fill(self.pal.line));
         }
-        self.scroller(page, x, y, w.min(extent), content.height, content, extent, true, false);
+        self.scroller(page, x, y, w.min(extent), content.height, content, extent, true, false, Some(key));
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scroller(&self, page: &mut Page, x: f32, y: f32, w: f32, h: f32, content: Page, extent: f32, horizontal: bool, ordered_lines: bool) {
-        let r = Rect::new(x, y, w, h + if horizontal && extent > w { 9.0 } else { 0.0 });
+    fn scroller(&self, page: &mut Page, x: f32, y: f32, w: f32, h: f32, content: Page, extent: f32, horizontal: bool, ordered_lines: bool, key: Option<u64>) {
+        let r = Rect::new(x, y, w, h + if horizontal { bar_band(w, extent) } else { 0.0 });
         page.push(r, Shape::Frame { radius: 5.0, fill: self.pal.field, line: self.pal.line });
-        page.push(r, Shape::Scroll { children: content.items, extent, horizontal, ordered_lines });
+        page.push(r, Shape::Scroll { children: content.items, extent, horizontal, ordered_lines, key });
     }
 
     fn draft(&mut self, page: &mut Page, x: f32, y: f32, w: f32, text: &str) {
@@ -374,7 +557,7 @@ impl Flow<'_, '_> {
             self.text(page, x + 10.0, body_y, w - 20.0, &label, self.font(self.size - 1.0, self.pal.muted));
             body_y = page.height + 8.0;
         }
-        self.text(page, x + 10.0, body_y, w - 20.0, text, self.font(self.size, self.pal.text));
+        self.literal(page, x + 10.0, body_y, w - 20.0, text, self.font(self.size, self.pal.text));
         let split = page.height + 8.0;
         let mut top = split + 6.0;
         let mut left = x + 8.0;
@@ -398,7 +581,7 @@ impl Flow<'_, '_> {
         }
         page.push(Rect::new(x + 1.0, split, w - 2.0, 1.0), Shape::Fill(self.pal.line));
         let rect = Rect::new(x, y, w, page.height - y + 6.0);
-        page.items.insert(first_item, Item { rect, shape: Shape::Frame { radius: 8.0, fill: self.pal.field, line: self.pal.line } });
+        page.items.insert(first_item, Item { rect, shape: Shape::Frame { radius: 8.0, fill: self.pal.field, line: self.pal.line }, source: self.source });
         page.height = rect.bottom();
     }
 
@@ -431,7 +614,7 @@ impl Flow<'_, '_> {
             let mut content = Page::new();
             self.text(&mut content, 6.0, 5.0, w - 34.0, details, self.font(self.size - 1.0, pal.text));
             let extent = content.height + 5.0;
-            self.scroller(page, 10.0, page.height + 7.0, w - 20.0, extent.min(240.0), content, extent, false, false);
+            self.scroller(page, 10.0, page.height + 7.0, w - 20.0, extent.min(240.0), content, extent, false, false, None);
         }
         if let Some(links) = &card.html_links {
             let label = if links_open { "⌄  HTML links" } else { "›  HTML links" };
@@ -441,7 +624,7 @@ impl Flow<'_, '_> {
                 let mut content = Page::new();
                 self.text(&mut content, 6.0, 5.0, w - 34.0, links, self.font(self.size - 1.0, pal.text));
                 let extent = content.height + 5.0;
-                self.scroller(page, 10.0, page.height + 3.0, w - 20.0, extent.min(140.0), content, extent, false, false);
+                self.scroller(page, 10.0, page.height + 3.0, w - 20.0, extent.min(140.0), content, extent, false, false, None);
             }
         }
         if pending {
@@ -458,6 +641,10 @@ impl Flow<'_, '_> {
     }
 }
 
+fn bar_band(width: f32, extent: f32) -> f32 {
+    if extent > width + 0.5 { mdshared_ui::seltext::rich::BAR_BAND } else { 0.0 }
+}
+
 fn step_argument(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -469,14 +656,17 @@ fn step_argument(v: &Value) -> String {
 pub(super) fn blocks(text: &str) -> Vec<Block> { markdown::parse(&visible_text(text)) }
 
 // Match the line breaks that the Markdown parser normalizes.
-fn after_lines(text: &str, lines: usize) -> usize {
+fn line_offsets(text: &str) -> impl Iterator<Item = usize> + '_ {
     let bytes = text.as_bytes();
-    let mut breaks = bytes.iter().enumerate().filter_map(|(i, byte)| match byte {
+    bytes.iter().enumerate().filter_map(|(i, byte)| match byte {
         b'\n' => Some(i + 1),
         b'\r' if bytes.get(i + 1) != Some(&b'\n') => Some(i + 1),
         _ => None,
-    });
-    lines.checked_sub(1).and_then(|n| breaks.nth(n)).unwrap_or(0)
+    })
+}
+
+fn after_lines(text: &str, lines: usize) -> usize {
+    lines.checked_sub(1).and_then(|n| line_offsets(text).nth(n)).unwrap_or(0)
 }
 
 fn next_fence_line(raw: &str, streaming: bool) -> (&str, Option<usize>) {
@@ -523,21 +713,40 @@ fn restore_fence_line(source: &str, fence: &FencePreview, line: &str, advance: O
     (shown.into(), unsettled)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_answer(p: &mut Painter, pal: Palette, i: usize, page: &mut Page, row: &Row,
     w: f32, size: f32, hc: bool, streaming: bool, draft_failure: Option<(usize, DraftAction, &str)>) {
+    update(p, pal, i, 0, None, page, row, w, size, hc, streaming, draft_failure);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update(p: &mut Painter, pal: Palette, i: usize, row_id: u64, cache: Option<&std::cell::RefCell<transcript::Layouts>>,
+    page: &mut Page, row: &Row, w: f32, size: f32, hc: bool, streaming: bool,
+    draft_failure: Option<(usize, DraftAction, &str)>) {
     let Row::Answer { text, reply } = row else { return; };
-    if page.answer_len == text.len() && (streaming || page.fence.is_none()) { return; }
     page.answer_len = text.len();
-    let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: page.prefix.drafts, reply: reply.as_ref(), draft_failure };
-    if flow.append_fence(page, text, streaming) { return; }
+    let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: page.prefix.drafts, reply: reply.as_ref(), draft_failure,
+        row_id, cache, source: 0, next_key: Cell::new(0) };
+    if flow.append_fence(page, text, streaming, true) { return; }
     let start = page.prefix;
     page.items.truncate(start.shapes);
     page.height = start.height;
     let tail = &text[start.bytes..];
-    let markdown::LayoutParse { blocks, stable_lines, stable_blocks, open_fence } = markdown::parse_for_layout(&visible_text(tail), streaming);
+    #[cfg(test)]
+    { page.parses += 1; }
+    let markdown::LayoutParse { blocks, block_lines, stable_lines, stable_blocks, open_fence } =
+        markdown::parse_for_layout(&visible_text(tail), streaming);
     let stable_bytes = start.bytes + after_lines(tail, stable_lines);
-    for (n, block) in blocks.iter().enumerate() {
+    let mut lines = line_offsets(tail);
+    let mut line = 0;
+    let mut offset = 0;
+    for (n, (block, source_line)) in blocks.iter().zip(block_lines).enumerate() {
+        if source_line > line {
+            offset = lines.nth(source_line - line - 1).unwrap_or(offset);
+            line = source_line;
+        }
+        flow.block(page, start.bytes + offset);
         let top = if page.items.is_empty() { 0.0 } else { page.height + 8.0 };
         flow.blocks(page, 0.0, top, w, std::slice::from_ref(block));
         if n + 1 == stable_blocks {
@@ -547,8 +756,9 @@ pub(super) fn update_answer(p: &mut Painter, pal: Palette, i: usize, page: &mut 
     if let Some((line, syntax)) = open_fence {
         let body_start = start.bytes + after_lines(tail, line);
         if body_start == text.len() && text.ends_with('\r') { return; }
+        flow.block(page, start.bytes + after_lines(tail, line - 1));
         flow.begin_fence(page, syntax, body_start, w);
-        flow.append_fence(page, text, streaming);
+        flow.append_fence(page, text, streaming, true);
     }
 }
 
@@ -568,15 +778,23 @@ pub(super) fn draft_text(text: &str, index: usize) -> Option<String> {
     drafts.into_iter().nth(index)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, size: f32, hc: bool,
     draft_failure: Option<(usize, DraftAction, &str)>) -> Page {
+    make_row(p, pal, i, 0, None, row, w, size, hc, draft_failure)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_row(p: &mut Painter, pal: Palette, i: usize, row_id: u64, cache: Option<&std::cell::RefCell<transcript::Layouts>>,
+    row: &Row, w: f32, size: f32, hc: bool, draft_failure: Option<(usize, DraftAction, &str)>) -> Page {
     let mut page = Page::new();
     if matches!(row, Row::Answer { .. }) {
-        update_answer(p, pal, i, &mut page, row, w, size, hc, false, draft_failure);
+        update(p, pal, i, row_id, cache, &mut page, row, w, size, hc, false, draft_failure);
         return page;
     }
-    let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: 0, reply: None, draft_failure };
+    let mut flow = Flow { p, pal, size, row: i, high_contrast: hc, draft_count: 0, reply: None, draft_failure,
+        row_id, cache, source: 0, next_key: Cell::new(0) };
     let font = flow.font(size, pal.text);
     let small = flow.font(size - 1.0, pal.muted);
     match row {
@@ -593,9 +811,9 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
                 flow.text(&mut page, x + 10.0, 6.0, width - 20.0, &label, small);
             }
             let y = if passage.is_empty() { 6.0 } else { page.height + 2.0 };
-            flow.text(&mut page, x + 10.0, y, width - 20.0, text, font);
+            flow.literal(&mut page, x + 10.0, y, width - 20.0, text, font);
             page.height += 6.0;
-            page.items.insert(0, Item { rect: Rect::new(x, 0.0, width, page.height), shape: Shape::Bubble });
+            page.items.insert(0, Item { rect: Rect::new(x, 0.0, width, page.height), shape: Shape::Bubble, source: 0 });
         }
         Row::Answer { .. } => unreachable!("answer rows have an incremental layout"),
         Row::Step { call, result, expanded, undo_status } => {
@@ -645,6 +863,159 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
         Row::Copy { .. } => page.control(Rect::new(0.0, 0.0, 64.0, 23.0), Hit::Copy(i), "Copy", button::Kind::Subtle, true),
     }
     page
+}
+
+/// Keep the presentation that owns the selected endpoints while the canonical parse advances.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn measure(p: &mut Painter, pal: Palette, index: usize, entry: &mut log::Entry,
+    cache: &std::cell::RefCell<transcript::Layouts>, width: f32, size: f32, hc: bool, streaming: bool,
+    failure: Option<(usize, DraftAction, &str)>) -> f32 {
+    let style = (width, size, p.scale, pal, hc);
+    let old_style = entry.style;
+    entry.style = Some(style);
+    let Some(view) = &entry.rich else {
+        if old_style != Some(style) || entry.page.is_none() {
+            entry.page = Some(make_row(p, pal, index, entry.id, Some(cache), &entry.row, width, size, hc, failure));
+        }
+        let page = entry.page.as_mut().unwrap();
+        page.keep_layouts(cache, true);
+        return page.height;
+    };
+    let selected = view.has_selection();
+    if entry.page.as_ref().is_some_and(|page| old_style == Some(style) && !page.needs_update(entry.revision, streaming, selected)) {
+        let page = entry.page.as_mut().unwrap();
+        page.keep_layouts(cache, true);
+        return page.shown_height();
+    }
+    let mut page = entry.page.take().unwrap_or_else(Page::new);
+    let old_scale = old_style.map_or(p.scale, |(_, _, scale, _, _)| scale);
+    let snapshot = selected.then(|| selection_snapshot(view, &page, old_scale)).flatten();
+    let mut frozen = selected.then(|| page.frozen.take()).flatten();
+    page.projection = None;
+    if old_style != Some(style) { page = Page::new(); }
+    if let Row::Answer { text, reply } = &entry.row {
+        if page.revision != Some((entry.revision, streaming)) {
+            update(p, pal, index, entry.id, Some(cache), &mut page, &entry.row, width, size, hc, streaming, failure);
+        }
+        if frozen.is_none() {
+            if let Some((range, value, scopes, before)) = snapshot {
+                let geometry = transcript::RowFlow::new(&page.items, 0.0, 0.0);
+                let flow = geometry.flow(p.scale);
+                let actual = selection_scrollers(&geometry, range);
+                if view.selection(&flow) != Some(range) || actual != scopes || view.selected_text(&flow) != value {
+                    frozen = Some(before);
+                }
+            }
+        }
+        if let Some(keep) = &mut frozen {
+            if old_style != Some(style) {
+                let incomplete = Row::Answer { text: text[..keep.source_end].into(), reply: reply.clone() };
+                let mut at_width = Page::new();
+                update(p, pal, index, entry.id, Some(cache), &mut at_width, &incomplete, width, size, hc,
+                    keep.streaming, failure);
+                keep.items = at_width.items.into_iter().filter(|item| (keep.first..=keep.last).contains(&item.source)).collect();
+            }
+            page.projection = Some(project_frozen(p, pal, index, entry.id, cache, &page.items, keep, text, width, size, hc, streaming));
+        }
+    } else {
+        page = make_row(p, pal, index, entry.id, Some(cache), &entry.row, width, size, hc, failure);
+    }
+    page.frozen = frozen;
+    page.revision = Some((entry.revision, streaming));
+    page.keep_layouts(cache, true);
+    let height = page.shown_height();
+    entry.page = Some(page);
+    height
+}
+
+type Endpoints = ((u64, usize), (u64, usize));
+
+fn selection_scrollers(geometry: &transcript::RowFlow<'_>, (a, b): Endpoints) -> Vec<(u64, Option<u64>)> {
+    let first = geometry.texts.iter().position(|(t, _)| t.key == Some(a.0));
+    let last = geometry.texts.iter().position(|(t, _)| t.key == Some(b.0));
+    first.zip(last).and_then(|(first, last)| geometry.texts.get(first..=last)).unwrap_or_default()
+        .iter().filter_map(|(text, scroll)| Some((text.key?, *scroll))).collect()
+}
+
+fn selection_snapshot(view: &mdshared_ui::seltext::rich::RichView, page: &Page, scale: f32)
+    -> Option<(Endpoints, String, Vec<(u64, Option<u64>)>, Frozen)> {
+    let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+    let flow = geometry.flow(scale);
+    let range = view.selection(&flow)?;
+    let first = (range.0.0 >> 32) as usize;
+    let last = (range.1.0 >> 32) as usize;
+    let source_end = page.shown().iter().find(|item| item.source > last).map_or(page.answer_len, |item| item.source);
+    let items = page.shown().iter().filter(|item| (first..=last).contains(&item.source)).cloned().collect();
+    let fence = page.fence.as_ref().filter(|fence| fence.source == last).cloned();
+    let frozen = Frozen { items, first, last, source_end, fence, streaming: page.revision.is_some_and(|(_, streaming)| streaming) };
+    Some((range, view.selected_text(&flow), selection_scrollers(&geometry, range), frozen))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_frozen(p: &mut Painter, pal: Palette, row: usize, row_id: u64, cache: &std::cell::RefCell<transcript::Layouts>,
+    canonical: &[Item], frozen: &Frozen, source: &str, width: f32, size: f32, hc: bool, streaming: bool) -> (Vec<Item>, f32) {
+    fn add_group(page: &mut Page, source: &[Item]) {
+        let Some(top) = source.iter().map(|item| item.rect.y).min_by(f32::total_cmp) else { return; };
+        let delta = if page.items.is_empty() { 0.0 } else { page.height + 8.0 } - top;
+        for mut item in source.iter().cloned() {
+            item.rect.y += delta;
+            page.height = page.height.max(item.rect.bottom());
+            page.items.push(item);
+        }
+    }
+    let mut result = Page::new();
+    let start = canonical.partition_point(|item| item.source < frozen.first);
+    let end = canonical.partition_point(|item| item.source <= frozen.last);
+    let new_boundary = canonical.get(end).map_or(source.len(), |item| item.source);
+    add_group(&mut result, &canonical[..start]);
+    let mut flow = Flow { p, pal, size, row, high_contrast: hc, draft_count: 0, reply: None, draft_failure: None,
+        row_id, cache: Some(cache), source: frozen.last, next_key: Cell::new(u32::MAX - 1) };
+    if let Some(fence) = &frozen.fence {
+        let old_block = frozen.items.iter().find_map(|item| match &item.shape {
+            Shape::Scroll { children, .. } if item.source == frozen.last => Some(children),
+            _ => None,
+        });
+        let before = frozen.items.partition_point(|item| item.source < frozen.last);
+        add_group(&mut result, &frozen.items[..before]);
+        flow.block(&mut result, frozen.last);
+        flow.begin_fence(&mut result, fence.syntax.clone(), fence.body_start, width);
+        flow.append_fence(&mut result, &source[..new_boundary], streaming, false);
+        let n = result.items.len();
+        let item = &mut result.items[n - 1];
+        if let (Some(old_block), Shape::Scroll { children, extent, .. }) = (old_block, &mut item.shape) {
+            let top = item.rect.y;
+            for (i, old) in old_block.iter().enumerate() {
+                let Shape::Text(old_text) = &old.shape else { continue; };
+                if old_text.key.is_none() { continue; }
+                if let Some(new) = children.get_mut(i) {
+                    if matches!(&new.shape, Shape::Text(new_text) if !new_text.text.starts_with(&old_text.text)) {
+                        let y = new.rect.y;
+                        *new = old.clone();
+                        new.rect.y = y;
+                        *extent = extent.max(new.rect.right() + 8.0);
+                    }
+                } else {
+                    children.push(old.clone());
+                    *extent = extent.max(old.rect.right() + 8.0);
+                }
+            }
+            if let Some(last) = children.last() {
+                item.rect.h = last.rect.bottom() + 6.0 + bar_band(width, *extent);
+                result.height = top + item.rect.h;
+                result.items[n - 2].rect.h = result.items[n - 1].rect.h;
+            }
+        }
+    } else {
+        add_group(&mut result, &frozen.items);
+        let added = visible_text(source.get(frozen.source_end..new_boundary).unwrap_or(""));
+        if !added.is_empty() {
+            result.source = frozen.last;
+            let top = result.height + 8.0;
+            flow.literal(&mut result, 0.0, top, width, &added, flow.font(size, pal.text));
+        }
+    }
+    add_group(&mut result, &canonical[end..]);
+    (result.items, result.height)
 }
 
 
@@ -738,4 +1109,206 @@ fn streamed_code_restores_an_escaped_tag_across_lines_and_chunks() {
     update_answer(&mut p, pal, 0, &mut page, &row, 356.0, 13.0, false, false, None);
     let Shape::Scroll { children, .. } = &page.items[1].shape else { panic!("closed code"); };
     assert!(matches!(&children[2].shape, Shape::Text(t) if t.text == "  /"));
+}
+
+#[cfg(test)]
+mod rich_tests {
+    use super::*;
+    use mdshared_ui::seltext::rich::{RichView, Target};
+
+    fn painter_test(check: impl FnOnce(&mut Painter<'_>), scale: f32) {
+        let mut bitmap = mdshared_text::Bitmap::new(680, 440);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        check(&mut Painter::new(&mut bitmap, &mut gfx, scale));
+    }
+
+    fn measure_answer(p: &mut Painter, log: &mut Log, width: f32) {
+        let entry = &mut log.rows[0];
+        let height = measure(p, mdshared_ui::theme::LIGHT, 0, entry, &log.layouts, width, 13.0, false, log.streaming == Some(0), None);
+        log.feed.set_height(0, height);
+    }
+
+    fn display(log: &Log, scale: f32) -> (String, Vec<(String, String)>) {
+        let entry = &log.rows[0];
+        let page = entry.page.as_ref().unwrap();
+        let view = entry.rich.as_ref().unwrap();
+        let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+        let links = view.targets(&geometry.flow(scale)).into_iter().filter_map(|at| {
+            let (label, href) = geometry.link(at.target)?;
+            Some((label.into(), href.into()))
+        }).collect();
+        (page.readable(), links)
+    }
+
+    #[test]
+    fn final_pieces_match_for_whole_and_split_markdown() {
+        let answer = concat!("**Thursday** and `monospace` 😊 e\u{301} שלום and ",
+            "[**a styled** label](https://example.test).\r\n\r\n",
+            "3. three\r\n   - nested\r\n\r\n",
+            "~~~text\r\n\tline  \r\n<\r\n  \\/\r\n attachment_backup>\r\n\r\n~~~\r\n\r\n",
+            "```email\r\nDraft body\r\n```\r\n\r\n```email\r\nUnfinished");
+        painter_test(|p| {
+            let mut whole = Log::default();
+            whole.event(AnswerEvent::Text(answer.into()), None);
+            whole.event(AnswerEvent::Done, None);
+            measure_answer(p, &mut whole, 210.0);
+            let mut split = Log::default();
+            for ch in answer.chars() {
+                split.event(AnswerEvent::Text(ch.to_string()), None);
+                measure_answer(p, &mut split, 210.0);
+            }
+            split.event(AnswerEvent::Done, None);
+            measure_answer(p, &mut split, 210.0);
+            let (shown, links) = display(&whole, p.scale);
+            assert_eq!(display(&split, p.scale), (shown.clone(), links.clone()));
+            assert_eq!(links, [("a styled label".into(), "https://example.test".into())]);
+            assert!(shown.contains("Thursday and monospace 😊 e\u{301} שלום"));
+            assert!(shown.contains("3. three\n• nested"));
+            assert!(shown.contains("\tline  \n<\n  /\n attachment_backup>\n"));
+            assert!(shown.ends_with("Draft body\nUnfinished"));
+            let controls = whole.rows[0].page.as_ref().unwrap().shown().iter()
+                .filter(|item| matches!(item.shape, Shape::Control { hit: Hit::Draft(..), .. })).count();
+            assert_eq!(controls, 2);
+        }, 1.0);
+    }
+
+    #[test]
+    fn copy_joins_unwrapped_code_lines_verbatim_at_both_scales() {
+        for scale in [1.0, 1.5] {
+            painter_test(|p| {
+                let body = format!("\talpha  \n\n{}\n", "long ".repeat(45));
+                let page = row(p, mdshared_ui::theme::LIGHT, 0,
+                    &Row::Answer { text: format!("~~~text\n{body}\n~~~"), reply: None }, 160.0, 13.0, false, None);
+                let mut view = RichView::new().select_across(true);
+                let geometry = transcript::RowFlow::new(page.shown(), 12.0, 20.0);
+                let flow = geometry.flow(scale);
+                assert!(view.select_all(&flow));
+                assert_eq!(view.selected_text(&flow), body);
+                let scroll = view.wheel(&flow, 120.0, 46.0, -20.0, 12.0, false);
+                assert!(scroll.moved);
+                assert_eq!(scroll.rest.1, 12.0);
+            }, scale);
+        }
+    }
+
+    #[test]
+    fn selection_keeps_literal_bytes_until_the_delimiter_can_be_reparsed() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.event(AnswerEvent::Text("**Thursday".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            let entry = &mut log.rows[0];
+            let page = entry.page.as_ref().unwrap();
+            let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+            let flow = geometry.flow(p.scale);
+            let text = geometry.texts[0].0;
+            let layout = text.layout.as_deref().unwrap();
+            let cursor = |index| parley_panel::Cursor::from_byte_index(layout, index, parley_panel::Affinity::Downstream);
+            let word = parley_panel::Selection::new(cursor(2), cursor(10));
+            let fragment = word.geometry(layout)[0].0;
+            let view = entry.rich.as_mut().unwrap();
+            let now = std::time::Instant::now();
+            let (x, y) = ((fragment.x0 + fragment.x1) as f32 / 2.0, (fragment.y0 + fragment.y1) as f32 / 2.0);
+            view.press(&flow, x, y, Mods::default(), 2, now);
+            view.release(&flow, x, y);
+            assert_eq!(view.selected_text(&flow), "Thursday");
+            log.event(AnswerEvent::Text("**\n\nLater paragraph".into()), None);
+            log.event(AnswerEvent::Done, None);
+            measure_answer(p, &mut log, 220.0);
+            let entry = &mut log.rows[0];
+            let page = entry.page.as_ref().unwrap();
+            assert!(page.readable().ends_with("Later paragraph"));
+            let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+            assert_eq!(entry.rich.as_ref().unwrap().selected_text(&geometry.flow(p.scale)), "Thursday");
+            entry.rich.as_mut().unwrap().clear_selection();
+            measure_answer(p, &mut log, 220.0);
+            assert_eq!(display(&log, p.scale).0, "Thursday\nLater paragraph");
+        }, 1.0);
+    }
+
+    #[test]
+    fn one_wrapped_target_with_styled_and_unicode_text_is_hit_at_scale_one_and_a_half() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.event(AnswerEvent::Text("[**Very long** linked label éclair 👩‍💻 שלום](mailto:person@example.test)".into()), None);
+            measure_answer(p, &mut log, 78.0);
+            let entry = &mut log.rows[0];
+            let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), 91.0, 57.0);
+            let flow = geometry.flow(p.scale);
+            let view = entry.rich.as_mut().unwrap();
+            let targets = view.targets(&flow);
+            assert_eq!(targets.len(), 1);
+            let at = &targets[0];
+            assert_eq!(geometry.presented_href(at.target, "mailto:person@example.test"), Some("mailto:person@example.test"));
+            assert!(geometry.presented_href(at.target, "mailto:old@example.test").is_none());
+            assert!(at.rects.len() > 1);
+            let rect = at.rects[1];
+            let (x, y) = (rect.x + rect.w / 2.0, rect.cy());
+            let now = std::time::Instant::now();
+            view.press(&flow, x, y, Mods::default(), 1, now);
+            assert_eq!(view.release(&flow, x, y), mdshared_ui::seltext::rich::Outcome::Activated(at.target));
+            assert!(matches!(at.target, Target::Link { .. }));
+            view.press(&flow, x, y, Mods::default(), 1, now);
+            view.pointer_move(&flow, at.rects.last().unwrap().right() - 1.0, at.rects.last().unwrap().cy(), now);
+            assert!(view.has_selection());
+            assert!(!matches!(view.release(&flow, x, y), mdshared_ui::seltext::rich::Outcome::Activated(_)));
+            assert!(view.select_all(&flow));
+            assert_eq!(view.selected_text(&flow), "Very long linked label éclair 👩‍💻 שלום");
+        }, 1.5);
+    }
+
+    #[test]
+    fn a_selected_email_preview_defers_its_draft_controls_and_keeps_other_blocks_live() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.event(AnswerEvent::Text("~~~email\n\tReview text  ".into()), None);
+            measure_answer(p, &mut log, 240.0);
+            let entry = &mut log.rows[0];
+            let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), 0.0, 0.0);
+            entry.rich.as_mut().unwrap().select_all(&geometry.flow(p.scale));
+            log.event(AnswerEvent::Text("\nNext line\n~~~\n\nApprove this? This is ordinary model text.".into()), None);
+            measure_answer(p, &mut log, 195.0);
+            let entry = &mut log.rows[0];
+            let page = entry.page.as_ref().unwrap();
+            let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+            assert_eq!(entry.rich.as_ref().unwrap().selected_text(&geometry.flow(p.scale)), "\tReview text  ");
+            assert_eq!(page.readable(), "\tReview text  \nNext line\nApprove this? This is ordinary model text.");
+            assert!(!page.shown().iter().any(|item| matches!(item.shape, Shape::Control { .. })));
+            entry.rich.as_mut().unwrap().clear_selection();
+            measure_answer(p, &mut log, 195.0);
+            let page = log.rows[0].page.as_ref().unwrap();
+            assert!(page.shown().iter().any(|item| matches!(item.shape, Shape::Control { hit: Hit::Draft(..), .. })));
+            assert!(!page.shown().iter().any(|item| matches!(item.shape, Shape::Control { hit: Hit::Approve(_) | Hit::Skip(_), .. })));
+        }, 1.5);
+    }
+
+    #[test]
+    fn open_fence_only_shapes_the_growing_line_and_eviction_preserves_selected_bytes() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.event(AnswerEvent::Text(format!("~~~text\n{}part", "completed code\n".repeat(310))), None);
+            measure_answer(p, &mut log, 225.0);
+            let count = log.layouts.borrow().shapes();
+            let parses = log.rows[0].page.as_ref().unwrap().parses;
+            log.event(AnswerEvent::Text("ial".into()), None);
+            measure_answer(p, &mut log, 225.0);
+            assert_eq!(log.layouts.borrow().shapes() - count, 1);
+            assert_eq!(log.rows[0].page.as_ref().unwrap().parses, parses);
+            let entry = &mut log.rows[0];
+            let page = entry.page.as_mut().unwrap();
+            let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+            let view = entry.rich.as_mut().unwrap();
+            view.select_all(&geometry.flow(p.scale));
+            let copied = view.selected_text(&geometry.flow(p.scale));
+            page.keep_layouts(&log.layouts, false);
+            for id in 0..3200 {
+                let key = transcript::LayoutKey::new(0, id, None, p.scale, 0);
+                log.layouts.borrow_mut().get(key, 0, Layout::new);
+            }
+            page.keep_layouts(&log.layouts, true);
+            let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+            view.relayout(&geometry.flow(p.scale));
+            assert_eq!(view.selected_text(&geometry.flow(p.scale)), copied);
+        }, 1.0);
+    }
 }

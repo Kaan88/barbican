@@ -5,6 +5,30 @@ The long plan is `ROADMAP.md`. The UI milestones are U0-U12 in `docs/UI-TOOLKIT-
 in flight, what has been decided, and what is still open. Keep it current. A chat history is not the
 record.
 
+## v35-aitext
+
+- Assistant user messages and answer segments each own a persistent RichView inside the Feed.
+  Selection and Ctrl+A stay within one message. The existing Copy answer button spans answer
+  segments, and horizontal code scrollers preserve tabs, spaces and blank lines on copy.
+- The UI, app and text packages use toolkit revision ec0eed2c46900b858a12c9b7a9bb9c3451549a22.
+  The two-generation layout cache charges text bytes plus 1,024 per entry. Streaming reuses
+  the completed Markdown prefix and code lines, and holds provisional display bytes when a
+  reparse would change the active selection.
+- An upward Feed scroll detaches immediately. End or Ctrl+End resumes following. The reader
+  dispatches answer links with the originating message's account-qualified blocking policy.
+- AccessKit names the conversation, messages, links, prompt and approval controls. A screen
+  reader can read the literal approval payload and focus Approve or Skip. Invoke is unavailable.
+  An unsolicited Invoke focuses the button and announces its Enter shortcut. The live approval
+  guard still requires real hardware input.
+- Mockshot checks 100% only. Rust tests exercise shaping, hit-testing and code copy at scale 1.5.
+- The full Rust suite passed 2,372 unit tests and two integration tests, with 47 ignored.
+  The 100% private-desktop run passed 58 interaction assertions and six visual probes across
+  light, dark and both toolkit high-contrast palettes. The demo kept approval pending.
+  Review captures are in `../review/img/v35-aitext/`.
+- Toolkit asks are high-contrast selection colors for RichView, validated selection endpoints
+  for immediate Markdown reformatting, an optional RichLayouts adapter, and an accessibility
+  activation path with trusted input provenance.
+
 ## v35 menu and focus lane (partial)
 
 - Address overflow items and keyboard routing now belong to `RowControls::more_items_full`; the

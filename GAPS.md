@@ -14,8 +14,10 @@ partial, 53 deferred and 60 wont-do.
    waits for the toolkit IME part.
 2. **Visual signature editor (S).** Signatures are edited as sanitised HTML source today [G-024].
    Planned with the rich composer.
-3. **AI panel rich transcript (M).** The panel handles streamed chat, approval and draft cards. The
-   selectable rich transcript waits for toolkit K-sel (#252, #255, #257) [AI-M13].
+3. **AI panel accessibility (S).** The transcript supports selection and copy within a message,
+   and the panel exposes messages, links and approval controls to AccessKit. High-contrast selection
+   needs a toolkit opt-in. Screen-reader users focus an approval button and press Enter to use the
+   existing hardware input guard [AI-M13].
 4. **Explorer drag and drop (M).** Toolkit `file_drop_points` (#251) is on main; dropping files from
    Explorer is not wired or tested yet [G-102]. Needs the owner's hand check.
 5. **Menu and focus adoption (M).** Tag and Copy use rich cascades. Move still needs a filterable

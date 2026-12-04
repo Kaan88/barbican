@@ -1,4 +1,20 @@
 use super::*;
+
+#[test]
+fn answer_link_policy_keeps_the_original_account_and_carried_block() {
+    let identity = MessageId { login: "login".into(), account: "account-a".into(), id: "same-id".into() };
+    let unrelated = MessageId { account: "account-b".into(), ..identity.clone() };
+    let source = |carried| LinkSource::Message { identity: identity.clone(), row: "row".into(), carried };
+    assert!(source(true).blocked(Some((&identity, false))));
+    assert!(source(false).blocked(Some((&unrelated, false))));
+    assert!(source(false).blocked(Some((&identity, true))));
+    assert!(source(false).blocked(None));
+    assert!(!source(false).blocked(Some((&identity, false))));
+    assert!(LinkSource::Unknown.blocked(None));
+    assert!(!LinkSource::ContextFree.blocked(None));
+    assert!(source(true).without_new_message(true).blocked(Some((&identity, false))));
+    assert!(!source(true).without_new_message(false).blocked(None));
+}
 use ai::fake::{FakeServer, Reply};
 
 #[test]

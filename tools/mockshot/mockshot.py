@@ -28,6 +28,10 @@ TOKENS = ["page", "pane", "bar", "field", "popup", "popup-line", "text", "muted"
           "dialog-footer-fill"]
 
 
+class PrivateDesktopAbort(SystemExit):
+    """End the run immediately when its isolation cannot be verified."""
+
+
 class _JobLimits(ctypes.Structure):
     _fields_ = [("a", ctypes.c_int64 * 2), ("LimitFlags", ctypes.c_uint32), ("b", ctypes.c_size_t * 2),
                 ("ActiveProcessLimit", ctypes.c_uint32), ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32),
@@ -130,7 +134,7 @@ def render_mocks(jobs, out, private_desktop=False):
         if ws is None:
             raise SystemExit("mockshot: headless Chrome did not start")
         if private_desktop and not p.desktop_verified():
-            raise SystemExit("mockshot: Chrome did not start on the private desktop")
+            raise PrivateDesktopAbort("mockshot: Chrome did not start on the private desktop")
         seq = [0]
 
         def req(method, **params):
@@ -283,8 +287,9 @@ class App:
             raise SystemExit(f"mockshot: the app did not open port {port} (see {out / 'runtime' / 'app.log'})")
         self.f = self.sock.makefile("rw", encoding="utf-8", newline="\n")
         if private_desktop and not self.p.desktop_verified():
+            self.p.kill()
             self.close()
-            raise SystemExit("mockshot: mdmail did not start on the private desktop")
+            raise PrivateDesktopAbort("mockshot: mdmail did not start on the private desktop")
 
     def _watch(self):
         u = ctypes.windll.user32
@@ -296,6 +301,8 @@ class App:
             time.sleep(0.03)
 
     def send(self, line):
+        if self.private_desktop and self.foreground:
+            raise PrivateDesktopAbort(f"mockshot: mdmail came to the foreground during {self.foreground[-1][1]}")
         if line.startswith("sleep "):
             time.sleep(float(line[6:]))
             return "ok"
@@ -362,6 +369,8 @@ def capture_app(screen, cfg, exe, out, port, verbose, private_desktop=False):
     finally:
         app.close()
     if app.foreground:
+        if private_desktop:
+            raise PrivateDesktopAbort(f"mockshot: mdmail came to the foreground during {app.foreground[-1][1]}")
         notes.append("FAIL MDMAIL CAME TO THE FRONT during: " + "; ".join(f"{t}s `{c}`" for t, c in app.foreground))
         failed = True
     return notes, bool(app.foreground), failed
@@ -628,6 +637,8 @@ def main():
             print(f"capturing {n} ...")
             try:
                 notes, fg, failed = capture_app(n, c, exe, out, port, a.verbose, a.private_desktop)
+            except PrivateDesktopAbort:
+                raise
             except SystemExit as e:
                 notes, fg, failed = [f"FAIL capture: {e}"], False, True
             front |= fg

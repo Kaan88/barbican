@@ -4421,6 +4421,10 @@ impl App for Shell {
             children.push(id);
             if self.focus.is_focused(fid) { focus = id; }
         }
+        if let Some((region, actual)) = self.ai_accessibility(cx, tree) {
+            children.push(region);
+            if let Some(actual) = actual { focus = actual; }
+        }
         tree.add(root, a11y::window(cx.title(), cx.scale(), children));
         focus
     }
@@ -4500,6 +4504,7 @@ impl App for Shell {
         self.ai.input = self.approval_input_time(cx.now(), native);
         if let Event::Action(action) = &event {
             use mdshared_ui::a11y::{self, accesskit::Action};
+            if self.ai_access_action(cx, action) { self.after(cx); return; }
             let control = if action.target_node == a11y::id("reader.assistant") && self.reader_drawer_on() {
                 Some((Fid::AssistantDrawer, Target::AssistantDrawer))
             } else if action.target_node == a11y::id("rail.assistant") && self.assistant_rail_on() {

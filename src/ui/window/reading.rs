@@ -442,6 +442,7 @@ impl Shell {
         }
         let carried = self.rx.carry.take().is_some_and(|c| c == id);
         let links_off = actions::links_off_at_open(&m, carried);
+        if links_off { self.ai_note_links_off(id); }
         let prepared = prepared.unwrap_or_else(|| crate::prepare_message_body(&m));
         let allow = crate::allow_remote(false, &m);
         let atts = crate::tnef::shown_attachments(&m).as_array().cloned().unwrap_or_default();

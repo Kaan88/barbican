@@ -1,0 +1,100 @@
+mock = "mail-assistant"
+theme = "dark"
+demo = "mockups"
+steps = [
+  "assistant open",
+  "sleep 0.3",
+  "assistant text-fixture",
+  "sleep 0.25",
+  "assistant text-state ?? \"focus\":\"Some(Prompt)\"",
+  "key Escape",
+  "key Home",
+  "sleep 0.25",
+  "assistant text-state ?? \"Assistant conversation\"",
+  "assistant text-state ?? \"You, message 1\"",
+  "assistant text-state ?? \"Assistant, message 2\"",
+  "assistant text-state ?? \"Message to assistant\"",
+  "key Tab",
+  "assistant text-state ?? \"focus\":\"Some(Link(",
+  "key Shift+Tab",
+  "assistant text-state ?? \"focus\":\"Some(Transcript)\"",
+  "assistant text-probe select",
+  "key Ctrl+C",
+  "assistant text-state ?? \"copy\":\"Review is on ",
+  "assistant text-probe clear-copy",
+  "key Shift+F10",
+  "assistant state ?? \"menu\":true",
+  "key Enter",
+  "assistant text-state ?? \"copy\":\"Review is on ",
+  "key Ctrl+A",
+  "key Ctrl+C",
+  "assistant text-state ?? \"copy\":\"Review is on Thursday.",
+  "assistant text-probe code",
+  "assistant text-state ?? \"code_scrolled\":true",
+  "assistant text-probe link",
+  "assistant text-state ?? \"link\":\"browser https://example.test/review\"",
+  "key End",
+  "sleep 0.2",
+  "assistant text-probe wheel",
+  "sleep 0.2",
+  "assistant text-state ?? \"stuck\":false",
+  "assistant text-probe mark",
+  "assistant text-chunk",
+  "sleep 0.2",
+  "assistant text-state ?? \"anchor_held\":true",
+  "key Ctrl+End",
+  "sleep 0.2",
+  "assistant text-state ?? \"stuck\":true",
+  "key Up",
+  "sleep 0.2",
+  "assistant text-state ?? \"stuck\":false",
+  "assistant text-probe mark",
+  "assistant text-chunk",
+  "sleep 0.2",
+  "assistant text-state ?? \"anchor_held\":true",
+  "key End",
+  "sleep 0.2",
+  "assistant text-probe thumb",
+  "sleep 0.2",
+  "assistant text-state ?? \"stuck\":false",
+  "assistant text-probe mark",
+  "assistant text-chunk",
+  "sleep 0.2",
+  "assistant text-state ?? \"anchor_held\":true",
+  "assistant text-finish",
+  "sleep 0.2",
+  "assistant text-state ?? \"anchor_held\":true",
+  "key Ctrl+End",
+  "sleep 1.0",
+  "assistant text-probe copy-answer",
+  "assistant text-state ?? \"copy\":\"Review is on **Thursday**",
+  "assistant text-approval",
+  "sleep 0.25",
+  "assistant text-state ?? \"approval\":true",
+  "assistant text-state ?? \"Send email\"",
+  "assistant text-state ?? \"Skip\"",
+  "assistant open",
+  "sleep 0.2",
+  "key Escape",
+  "key Home",
+  "sleep 0.2",
+  "assistant text-probe select",
+  "assistant text-state ?? \"selected\":\"Review is on ",
+  "assistant text-state ?? \"approval\":true",
+]
+
+[[probe]]
+id = "assistant.transcript.edge"
+pkg = "M13"
+kind = "color"
+at = [1267, 380]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "assistant.header"
+pkg = "M13"
+kind = "color"
+at = [950, 104]
+token = "--bar"
+tol = 3

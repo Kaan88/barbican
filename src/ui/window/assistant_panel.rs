@@ -2,6 +2,7 @@
 mod log;
 mod render;
 mod settings_popover;
+mod transcript;
 mod view;
 pub use settings_popover::Setting as AssistantSetting;
 #[cfg(test)]
@@ -24,7 +25,7 @@ enum DraftAction { Reply, ReplyAll, Forward, New, Copy }
 enum Hit {
     Prompt, Transcript, Send, Stop, Close, Reset, Settings, OpenAiSettings, Actions, Provider, Effort, ClearSelection, Chip(usize),
     Skip(usize), Approve(usize), Step(usize), Found(usize, usize), Draft(usize, usize, DraftAction),
-    Copy(usize), Link(view::Piece, usize, usize), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose,
+    Copy(usize), Link(usize, u64, u64), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose,
 }
 
 impl Hit {
@@ -32,7 +33,7 @@ impl Hit {
         match self {
             Self::Skip(i) | Self::Approve(i) | Self::Step(i) | Self::Found(i, _) | Self::Draft(i, ..)
             | Self::Copy(i) | Self::Navigate(i) | Self::HtmlLinks(i) | Self::Undo(i) | Self::DismissUndo(i) => Some(i),
-            Self::Link(piece, ..) => Some(piece.row()),
+            Self::Link(row, ..) => Some(row),
             _ => None,
         }
     }
@@ -88,6 +89,8 @@ pub(super) struct Panel {
     reply: Option<ReplyTarget>,
     selection: Option<Passage>,
     view: view::View,
+    announcements: std::collections::VecDeque<(u64, &'static str)>,
+    announcement_id: u64,
     pub(super) native_input: Option<crate::ui::code_dialog::InputTime>,
     pub(super) input: Option<crate::ui::code_dialog::InputTime>,
 }
@@ -101,6 +104,28 @@ struct Passage {
     identity: Option<MessageId>,
 }
 
+#[derive(Clone)]
+enum LinkSource {
+    ContextFree,
+    Unknown,
+    Message { identity: MessageId, row: String, carried: bool },
+}
+
+impl LinkSource {
+    fn without_new_message(&self, retained_conversation: bool) -> Self {
+        if retained_conversation { self.clone() } else { Self::ContextFree }
+    }
+
+    fn blocked(&self, latest: Option<(&MessageId, bool)>) -> bool {
+        match self {
+            Self::ContextFree => false,
+            Self::Unknown => true,
+            Self::Message { identity, carried, .. } => *carried
+                || latest.is_none_or(|(current, off)| current != identity || off),
+        }
+    }
+}
+
 impl Default for Panel {
     fn default() -> Self {
         Self {
@@ -110,17 +135,23 @@ impl Default for Panel {
                 .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.assistant"),
             settings: config::Settings::default(), providers: vec![], preferred: None,
             log: Log::default(), run: None, conversation: None, reply: None, selection: None,
-            view: view::View::default(), native_input: None, input: None,
+            view: view::View::default(), announcements: Default::default(), announcement_id: 0, native_input: None, input: None,
         }
     }
 }
 
 impl Panel {
+    fn announce(&mut self, text: &'static str) {
+        self.announcement_id += 1;
+        self.announcements.push_back((self.announcement_id, text));
+        if self.announcements.len() > 4 { self.announcements.pop_front(); }
+    }
+
     fn configure(&mut self, settings: config::Settings) {
         if self.settings.default_provider != settings.default_provider || self.settings.claude_model != settings.claude_model {
             self.preferred = None;
         }
-        self.log.set_redactor(settings.provider_redactor());
+        if self.log.set_redactor(settings.provider_redactor()) { self.view.invalidate_geometry(); }
         self.providers = config::available_providers(&settings);
         self.settings = settings;
     }
@@ -226,6 +257,7 @@ impl Panel {
         self.conversation = None;
         self.reply = None;
         self.log.keep_undo_history();
+        self.announcements.clear();
         self.log.set_redactor(self.settings.provider_redactor());
         self.prompt.set_text("");
         self.view.clear_log();
@@ -254,7 +286,14 @@ impl Panel {
         }
         let undo = matches!(&event, AnswerEvent::Step { result, .. }
             if result.mail_change.as_ref().is_some_and(tools::mail::MailChange::can_undo));
+        match &event {
+            AnswerEvent::Done => self.announce("Assistant answer complete"),
+            AnswerEvent::Approval(card) if card.reply.is_some() => self.announce("Assistant approval pending"),
+            _ => {}
+        }
+        let redactions = self.log.redactions;
         self.log.event(event, self.reply.as_ref());
+        if redactions != self.log.redactions { self.view.invalidate_geometry(); }
         if undo {
             if let Some(mail) = self.run.as_ref().and_then(|run| run.mail.clone()) {
                 self.log.undo_mail.insert(self.log.rows.len() - 1, mail);
@@ -673,6 +712,7 @@ impl Shell {
 
     pub(super) fn ai_leave_keyboard(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai_close_settings_popover();
+        self.ai_cancel_press();
         self.ai.view.blur();
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
         self.ime = None;
@@ -820,6 +860,8 @@ impl Shell {
                 self.ai.prompt.set_text(text);
                 self.ai_send(cx);
             }
+            "text-fixture" | "text-chunk" | "text-finish" | "text-approval" | "text-probe" | "text-state"
+                if self.background => return self.ai_text_fixture(cx, verb, text),
             "state" => return json!({
                 "open": self.ai_panel_visible(&self.frame(cx)), "requested": self.ai.open, "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
                 "drawer": self.reader_drawer_on(), "controls_active": self.ai_open_intent(),
@@ -864,6 +906,38 @@ impl Shell {
         sources
     }
 
+    fn ai_link_identity(&self, row: &str, sources: &Sources) -> Option<MessageId> {
+        if let Session::Demo { account } = self.session {
+            return Some(MessageId { login: "demo".into(), account: account.to_string(), id: row.into() });
+        }
+        row_identity(row, sources).map(|(identity, _)| identity)
+    }
+
+    fn ai_message_policy(&self, row: &str) -> Option<bool> {
+        let on_reader = self.rx.shown_row.as_deref() == Some(row) && self.reader.guard.current() == Some(row);
+        let known = |message: &Value| message["keywords"].is_object().then(|| crate::ui::actions::links_off_at_open(message, false));
+        let reader = on_reader.then(|| self.rx.msg.as_deref()).flatten().and_then(known);
+        let card = self.reader.cards.get(row).and_then(|card| card.msg.as_deref()).and_then(known);
+        let list = mail::email(row).as_ref().and_then(known);
+        let carried = (on_reader && crate::mailview::links_off()) || self.card_page(row).is_some_and(|page| page.2);
+        [reader, card, list, carried.then_some(true)].into_iter().flatten().reduce(|a, b| a || b)
+    }
+
+    pub(super) fn ai_note_links_off(&mut self, row: &str) {
+        let Some(identity) = self.ai_link_identity(row, &self.ai_sources()) else { return; };
+        for source in std::iter::once(&mut self.ai.log.source).chain(self.ai.log.rows.iter_mut().map(|entry| &mut entry.source)) {
+            if let LinkSource::Message { identity: source_id, carried, .. } = source {
+                if *source_id == identity { *carried = true; }
+            }
+        }
+    }
+
+    fn ai_link_off(&self, source: &LinkSource) -> bool {
+        let LinkSource::Message { row, .. } = source else { return source.blocked(None); };
+        let actual = self.ai_link_identity(row, &self.ai_sources());
+        source.blocked(actual.as_ref().zip(self.ai_message_policy(row)))
+    }
+
     fn ai_send(&mut self, cx: &mut Cx<'_, Msg>) {
         let text = self.ai.prompt.text().trim().to_owned();
         if text.is_empty() { return; }
@@ -894,11 +968,22 @@ impl Shell {
             (self.shown_assistant_identity(), self.rx.msg.as_deref())
         };
         let opened = visible.as_deref().and_then(|row| row_identity(row, &sources));
+        let source = match visible.as_deref() {
+            None => self.ai.log.source.without_new_message(self.ai.conversation.is_some()),
+            Some(row) => self.ai_link_identity(row, &sources).map_or(LinkSource::Unknown, |identity| {
+                let carried = self.ai_message_policy(row)
+                    .or_else(|| original.filter(|m| m["keywords"].is_object())
+                        .map(|m| crate::ui::actions::links_off_at_open(m, false)))
+                    .unwrap_or(true);
+                LinkSource::Message { identity, row: row.into(), carried }
+            }),
+        };
         if visible.is_some() {
             self.ai.reply = opened.as_ref().and_then(|(id, client)| {
                 reader_draft_target(id, loaded_id.as_ref()?, original?, client)
             });
         }
+        self.ai.log.source = source;
         let opened = opened.map(|(id, _)| id);
         let conversation = self.ai.conversation.take();
         let mut run = Run::new(visible.map(|row| (row, opened.clone())), passage_subject);

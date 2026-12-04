@@ -95,6 +95,11 @@ impl Row {
 pub(super) struct Entry {
     pub row: Row,
     pub page: Option<super::render::Page>,
+    pub id: u64,
+    pub revision: u64,
+    pub rich: Option<mdshared_ui::seltext::rich::RichView>,
+    pub source: LinkSource,
+    pub style: Option<(f32, f32, f32, Palette, bool)>,
 }
 
 pub(super) struct Log {
@@ -105,29 +110,38 @@ pub(super) struct Log {
     pub pending: Option<usize>,
     pub feed: Feed,
     pub dirty: Option<usize>,
+    pub layouts: std::cell::RefCell<transcript::Layouts>,
+    pub source: LinkSource,
+    pub redactions: u64,
     pub undo_mail: std::collections::HashMap<usize, Arc<AppMail>>,
     undo_attempts: std::collections::HashMap<usize, Arc<()>>,
 }
 
 impl Default for Log {
     fn default() -> Self {
+        let mut feed = Feed::new(0.0).with_gap(12.0).with_padding(12.0, 12.0).with_stick_slop(120.0);
+        feed.set_unstick_on_any_user_scroll(true);
         Self {
             id: Arc::new(()), redactor: Redactor::default(), rows: Vec::new(),
             streaming: None, pending: None, dirty: None, undo_mail: Default::default(), undo_attempts: Default::default(),
-            feed: Feed::new(0.0).with_gap(12.0).with_padding(12.0, 12.0).with_stick_slop(120.0),
+            feed, layouts: Default::default(), source: LinkSource::ContextFree, redactions: 0,
         }
     }
 }
 
 impl Log {
-    pub fn set_redactor(&mut self, redactor: Redactor) {
-        if self.redactor == redactor { return; }
+    pub fn set_redactor(&mut self, redactor: Redactor) -> bool {
+        if self.redactor == redactor { return false; }
         self.redactor = redactor;
         for entry in &mut self.rows {
             entry.row.redact(&self.redactor);
             entry.page = None;
+            entry.revision += 1;
+            if let Some(view) = &mut entry.rich { view.clear_selection(); view.cancel(); }
         }
+        self.layouts = Default::default();
         if !self.rows.is_empty() { self.mark_dirty(0); }
+        true
     }
 
     pub fn safe_text(&self, text: &str) -> String { self.redactor.outgoing_text(text) }
@@ -135,7 +149,12 @@ impl Log {
     pub fn push(&mut self, mut row: Row) -> usize {
         row.redact(&self.redactor);
         let index = self.rows.len();
-        self.rows.push(Entry { row, page: None });
+        static NEXT_ROW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ROW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rich = matches!(&row, Row::User { .. } | Row::Answer { .. }).then(|| {
+            mdshared_ui::seltext::rich::RichView::new().select_across(true).timer_name(transcript::TIMER)
+        });
+        self.rows.push(Entry { row, page: None, id, revision: 0, rich, source: self.source.clone(), style: None });
         self.feed.push(0.0);
         self.changed(index);
         index
@@ -143,10 +162,11 @@ impl Log {
 
     fn changed(&mut self, i: usize) {
         self.rows[i].page = None;
+        self.rows[i].revision += 1;
         self.mark_dirty(i);
     }
 
-    fn mark_dirty(&mut self, i: usize) {
+    pub(super) fn mark_dirty(&mut self, i: usize) {
         self.dirty = Some(self.dirty.map_or(i, |old| old.min(i)));
     }
 
@@ -155,9 +175,18 @@ impl Log {
             AnswerEvent::Text(text) if text.is_empty() => {}
             AnswerEvent::Text(text) => {
                 if let Some(i) = self.streaming {
-                    if let Row::Answer { text: old, .. } = &mut self.rows[i].row {
+                    let entry = &mut self.rows[i];
+                    if let Row::Answer { text: old, .. } = &mut entry.row {
                         old.push_str(&text);
-                        *old = self.redactor.outgoing_text(old);
+                        let safe = self.redactor.outgoing_text(old);
+                        if safe != *old {
+                            *old = safe;
+                            entry.page = None;
+                            self.layouts.get_mut().forget(entry.id);
+                            self.redactions += 1;
+                            if let Some(view) = &mut entry.rich { view.clear_selection(); view.cancel(); }
+                        }
+                        entry.revision += 1;
                     }
                     self.mark_dirty(i);
                 } else {
@@ -198,6 +227,8 @@ impl Log {
         if matches!(&self.rows[i].row, Row::Answer { text, .. } if text.trim().is_empty()) {
             self.rows.pop();
             self.feed.pop();
+        } else {
+            self.rows[i].revision += 1;
         }
         self.mark_dirty(i);
     }
@@ -305,6 +336,55 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_key_and_thumb_detach_inside_the_old_slop_through_completion() {
+        for input in ["wheel", "key", "thumb"] {
+            let mut log = Log::default();
+            log.feed.set_view(125.0);
+            for _ in 0..4 {
+                let row = log.push(Row::User { text: "old".into(), passage: String::new() });
+                log.feed.set_height(row, 60.0);
+            }
+            log.event(AnswerEvent::Text("growing".into()), None);
+            let tail = log.streaming.unwrap();
+            log.feed.set_height(tail, 220.0);
+            log.feed.set_tail(20.0);
+            assert!(log.feed.is_stuck());
+            let last = log.feed.scroll();
+            match input {
+                "wheel" => {
+                    let mut view = mdshared_ui::seltext::rich::RichView::new();
+                    let wheel = view.wheel(&mdshared_ui::seltext::rich::Flow::new(1.0, &[]), 0.0, 0.0, 0.0, 10.0, false);
+                    log.feed.scroll_by(-f64::from(wheel.rest.1));
+                }
+                "key" => { log.feed.scroll_by(-32.0); }
+                _ => {
+                    let (track, thumb) = log.feed.thumb(Rect::new(0.0, 0.0, 350.0, 125.0)).unwrap();
+                    let y = thumb.y - (track.h - thumb.h) * 10.0 / log.feed.max_scroll() as f32;
+                    let to = mdshared_ui::scroll::offset_for_thumb(track, thumb.h, y, log.feed.content() as f32, log.feed.view());
+                    log.feed.scroll_to(f64::from(to));
+                }
+            }
+            assert!(last - log.feed.scroll() > 0.5 && last - log.feed.scroll() < 120.0, "{input}");
+            let anchor = log.feed.visible().start;
+            let offset = log.feed.scroll() - log.feed.top(anchor);
+            assert!(!log.feed.is_stuck(), "{input}");
+            log.event(AnswerEvent::Text(" another chunk".into()), None);
+            log.feed.set_height(tail, 268.0);
+            log.event(AnswerEvent::Done, None);
+            log.feed.set_height(log.rows.len() - 1, 23.0);
+            log.feed.set_tail(0.0);
+            assert_eq!(log.feed.visible().start, anchor);
+            assert!((log.feed.scroll() - log.feed.top(anchor) - offset).abs() <= 0.5, "{input}");
+            log.feed.jump_to_latest();
+            assert!(log.feed.is_stuck());
+            log.feed.scroll_by(-10.0);
+            assert!(!log.feed.is_stuck());
+            log.feed.set_view(2000.0);
+            assert!(log.feed.is_stuck());
+        }
+    }
 
     #[test]
     fn the_feed_follows_streaming_and_holds_a_focused_row_in_place() {

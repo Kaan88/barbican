@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Select and copy formatted Assistant messages, including unwrapped code, and keep your place while answers stream. Screen readers can read the conversation and review pending approvals.
+
 - Keep Settings actions clickable after edits, ignore repeated Escape in Settings editors, and restore API-key help after a test result.
 
 - Keep shown AI keys protected, put connection tests on their key rows, and use system high-contrast selection colors in the reader and editors.

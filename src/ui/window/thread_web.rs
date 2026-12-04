@@ -1067,8 +1067,10 @@ impl Shell {
             let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) else { continue };
             let images = self.rx.cards.images.contains(&id);
             let (html, script, page_bg, blocked) = crate::page_for(&m, prep, images, &prefs);
+            let links_off = crate::ui::actions::links_off_at_open(&m, false);
+            if links_off { self.ai_note_links_off(&id); }
             let w = &mut self.rx.cards.webs[at];
-            w.web.set_links_off(crate::ui::actions::links_off_at_open(&m, false));
+            w.web.set_links_off(links_off);
             w.seq = w.web.show(&html, script, &page_bg);
             w.owner = Some(id.clone());
             w.bg = bg.clone();
