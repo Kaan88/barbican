@@ -217,28 +217,32 @@ impl View {
         for &(hit, rect) in &self.hit_rects {
             if transcript_menu || !card_action(hit) || !visible(rect) { continue; }
             let frame = self.card_painted.entry(hit).or_insert(CardFrame { rect, first: false, since: None, stamp: None });
-            if frame.since.is_some() { continue; }
             if covers(damage, rect) {
-                if frame.stamp.is_some() { frame.first = false; }
-                frame.stamp = Some(stamp);
                 sample.get_or_insert(rect);
-            } else if frame.stamp.is_none() {
+                if frame.since.is_none() {
+                    if frame.stamp.is_some() { frame.first = false; }
+                    frame.stamp = Some(stamp);
+                }
+            } else if frame.since.is_none() && frame.stamp.is_none() {
                 repaint = true;
             }
         }
         (repaint, sample)
     }
 
-    fn verify_cards(&mut self, stamp: Instant, input: InputTime, verified: bool) -> bool {
+    fn card_presented(&mut self, visible: bool, sampled: Option<(Instant, bool)>, input: InputTime) -> bool {
+        if !visible || sampled.is_some_and(|(_, pixel_verified)| !pixel_verified) {
+            self.card_painted.clear();
+            self.pressed = self.pressed.filter(|hit| !card_action(*hit));
+            return false;
+        }
+        let Some((stamp, _)) = sampled else { return false };
         let mut next = false;
-        self.card_painted.retain(|_, frame| {
-            if frame.stamp != Some(stamp) { return true; }
-            if !verified { return false; }
+        for frame in self.card_painted.values_mut().filter(|frame| frame.stamp == Some(stamp)) {
             frame.stamp = None;
             if frame.first { frame.since = Some(input); }
             else { frame.first = true; next = true; }
-            true
-        });
+        }
         next
     }
 
@@ -247,10 +251,10 @@ impl View {
         let (repaint, sample) = self.record_geometry(panel, damage, now, covered, prompt_menu);
         if sample.is_some() {
             let input = InputTime::new(now, None);
-            self.verify_cards(now, input, true);
+            self.card_presented(true, Some((now, true)), input);
             let stamp = now + Duration::from_nanos(1);
             self.record_geometry(panel, damage, stamp, self.covered.clone(), prompt_menu);
-            self.verify_cards(stamp, input, true);
+            self.card_presented(true, Some((stamp, true)), input);
         }
         repaint
     }
@@ -779,11 +783,16 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn ai_frame_presented(&mut self, cx: &mut Cx<'_, Msg>, report: &mdshared_ui::host::Presented) {
-        if report.repeat { return; }
-        let Some((stamp, sample)) = self.ai.view.card_sample.take() else { return };
-        let verified = report.ok && report.on_screen && !cx.hidden() && !cx.window().is_minimized().unwrap_or(false)
-            && sample.as_ref().map_or_else(|| self.demo_approval_automation(), |sample| sample.verified(cx.window()));
-        if self.ai.view.verify_cards(stamp, InputTime::frame(Instant::now()), verified) { self.ai_redraw(cx); }
+        let visible = report.ok && report.on_screen && !cx.hidden() && !cx.window().is_minimized().unwrap_or(false);
+        // A report applies even if damage avoided every card, so no pixel sample was queued.
+        let sampled = if report.repeat || !visible { None } else {
+            self.ai.view.card_sample.take().map(|(stamp, sample)| {
+                let verified = sample.as_ref().map_or_else(|| self.demo_approval_automation(), |sample| sample.verified(cx.window()));
+                (stamp, verified)
+            })
+        };
+        if !visible { self.ai.view.card_sample = None; }
+        if self.ai.view.card_presented(visible, sampled, InputTime::frame(Instant::now())) { self.ai_redraw(cx); }
     }
 
     pub(in crate::ui::window) fn ai_cancel_press(&mut self) { self.ai.view.pressed = None; }
@@ -1444,14 +1453,14 @@ mod tests {
         let input = |tick| Some(InputTime::new(later, Some(tick)));
         assert!(view.record_geometry(panel, panel, now, vec![], false).1.is_some());
         assert_eq!(view.keyboard_action(&enter, input(1_000), guard), None);
-        assert!(!view.verify_cards(now, InputTime::new(now, Some(frame_tick)), false));
+        assert!(!view.card_presented(true, Some((now, false)), InputTime::new(now, Some(frame_tick))));
         let first = now + Duration::from_millis(10);
         view.record_geometry(panel, panel, first, vec![], false);
-        assert!(view.verify_cards(first, InputTime::new(first, Some(frame_tick - 10)), true));
+        assert!(view.card_presented(true, Some((first, true)), InputTime::new(first, Some(frame_tick - 10))));
         assert_eq!(view.keyboard_action(&enter, input(1_000), guard), None);
         let second = first + Duration::from_millis(10);
         view.record_geometry(panel, panel, second, vec![], false);
-        assert!(!view.verify_cards(second, InputTime::new(second, Some(frame_tick)), true));
+        assert!(!view.card_presented(true, Some((second, true)), InputTime::new(second, Some(frame_tick))));
         for tick in [frame_tick - 1, frame_tick, frame_tick.wrapping_add(599)] {
             assert_eq!(view.keyboard_action(&enter, input(tick), guard), None);
             view.press_hit(Some(hit), 1, input(tick), guard);
@@ -1489,6 +1498,53 @@ mod tests {
         assert!(view.pressed.is_none()); // holding through the grace period never arms a click
         view.press_hit(Some(confirm), 1, Some(InputTime::new(now + guard * 2, None)), guard);
         assert_eq!(view.pressed, Some(confirm));
+    }
+
+    #[test]
+    fn an_offscreen_present_disarms_a_focused_approval_even_without_a_sample() {
+        let now = Instant::now();
+        let guard = Duration::from_millis(500);
+        let panel = Rect::new(0.0, 0.0, 280.0, 500.0);
+        let button = Rect::new(10.0, 70.0, 90.0, 26.0);
+        let approve = Hit::Approve(0);
+        let enter = activation_key(KeyName::Enter);
+        let mut sh = Shell::new(false);
+        sh.ai.open = true;
+        let (card, reply) = approval_event("Send a message", tools::Approve {
+            report_after: false, html_links: None, name: "send_message", details: None,
+            confirm_label: None, always: true, danger: true,
+        });
+        sh.ai.event(card);
+        let reply = reply.unwrap();
+        let view = &mut sh.ai.view;
+        view.add(approve, button, true);
+        view.record_draw(panel, panel, now, vec![], false);
+        view.focus = Some(approve);
+        let hardware = |seconds| Some(InputTime::new(now + Duration::from_secs(seconds), Some(1000 * seconds as u32)));
+        assert_eq!(view.keyboard_action(&enter, hardware(2), guard), Some(approve));
+        view.press_hit(Some(approve), 1, hardware(2), guard);
+        assert_eq!(view.pressed, Some(approve));
+
+        let offscreen = now + Duration::from_secs(3);
+        let (_, sample) = view.record_geometry(panel, Rect::new(0.0, 0.0, 20.0, 20.0), offscreen, vec![], false);
+        assert!(sample.is_none());
+        view.card_presented(false, None, InputTime::new(offscreen, Some(3000)));
+        assert_eq!(view.focus, Some(approve));
+        assert_eq!(view.pressed, None);
+        assert_eq!(view.keyboard_action(&enter, hardware(4), guard), None);
+        assert_eq!(sh.ai.log.pending, Some(0));
+        assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        for (seconds, ready) in [(5, false), (6, true)] {
+            let at = now + Duration::from_secs(seconds);
+            assert!(view.record_geometry(panel, panel, at, vec![], false).1.is_some());
+            view.card_presented(true, Some((at, true)), hardware(seconds).unwrap());
+            assert_eq!(view.keyboard_action(&enter, hardware(seconds + 1), guard), ready.then_some(approve));
+        }
+        let at = now + Duration::from_secs(8);
+        assert!(view.record_geometry(panel, panel, at, vec![], false).1.is_some(), "repaint of an armed control is sampled");
+        view.card_presented(true, Some((at, false)), hardware(8).unwrap());
+        assert_eq!(view.keyboard_action(&enter, hardware(9), guard), None);
     }
 
     #[test]

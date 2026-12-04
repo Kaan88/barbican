@@ -1120,9 +1120,8 @@ mod tests {
         most: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    fn blocking(method: &'static str) -> Blocking {
+    fn blocking(store: fake::Store, method: &'static str) -> Blocking {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let store = fake::store();
         let (entered_tx, entered) = mpsc::channel();
         let (release, release_rx) = mpsc::channel::<()>();
         let release_rx = std::sync::Mutex::new(release_rx);
@@ -1154,6 +1153,12 @@ mod tests {
         call("delete_messages", json!({"ids": [fake::message("M1")], "permanent": true}))
     }
 
+    fn prepared_delete(ctx: &Ctx) -> Value {
+        let mut args = delete_permanently().args;
+        find("delete_messages").unwrap().describe.unwrap()(&mut args, ctx).unwrap();
+        args
+    }
+
     /// The tool with a short limit, for the timeout tests.
     fn quick(name: &str, ms: u64) -> Tool {
         let t = find(name).unwrap();
@@ -1164,7 +1169,7 @@ mod tests {
     fn stop_after_a_write_was_sent_is_outcome_unknown_not_cancelled() {
         // finding: Stop while the approved delete waits in the transport said "Stopped by the
         // user." although the delete then reached the server
-        let b = blocking("Email/set");
+        let b = blocking(fake::store(), "Email/set");
         let cancel = Cancel::new();
         let workers = Workers::new(4);
         let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&b.store, vec![])), cancel.clone())
@@ -1186,11 +1191,13 @@ mod tests {
 
     #[test]
     fn stop_before_the_write_never_sends_it() {
-        let b = blocking("Email/get");
+        let store = fake::store();
         let cancel = Cancel::new();
         let workers = Workers::new(4);
-        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&b.store, vec![])), cancel.clone())
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&store, vec![])), cancel.clone())
             .with_workers(workers.clone());
+        let prepared = prepared_delete(&ctx);
+        let b = blocking(store, "Email/get");
         let run = find("delete_messages").unwrap();
         let entered = b.entered;
         let stopper = std::thread::spawn(move || {
@@ -1198,7 +1205,7 @@ mod tests {
             cancel.cancel();
         });
         // past the approval: Stop comes while the tool checks the message
-        let out = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx).unwrap();
+        let out = run_limited(run, Risk::Confirm, run.run.unwrap(), prepared, &ctx).unwrap();
         stopper.join().unwrap();
         assert_eq!(out, Outcome::error(STOPPED));
         b.release.send(()).unwrap();
@@ -1211,10 +1218,12 @@ mod tests {
     fn repeated_timeouts_do_not_pile_up_workers_or_requests() {
         // finding: each timed-out call left its worker in the transport, and the next call sent
         // its own request beside it
-        let b = blocking("Email/get");
+        let store = fake::store();
         let workers = Workers::new(2);
-        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&b.store, vec![])), Cancel::new())
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&store, vec![])), Cancel::new())
             .with_workers(workers.clone());
+        let prepared = prepared_delete(&ctx);
+        let b = blocking(store, "Email/get");
         let read = quick("read_message", 100);
         for _ in 0..4 {
             let o = run_limited(&read, Risk::Read, read.run.unwrap(), json!({"id": fake::message("M1")}), &ctx).unwrap();
@@ -1225,7 +1234,7 @@ mod tests {
         assert_eq!(b.most.load(std::sync::atomic::Ordering::SeqCst), 1);
         // a change that timed out before sending anything says nothing was changed
         let delete = quick("delete_messages", 100);
-        let o = run_limited(&delete, Risk::Confirm, delete.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx).unwrap();
+        let o = run_limited(&delete, Risk::Confirm, delete.run.unwrap(), prepared, &ctx).unwrap();
         assert_eq!(o, Outcome::error(not_sent_text("delete_messages", 100)));
         b.release.send(()).unwrap();
         eventually("every worker ends", || workers.live() == 0);
@@ -1313,6 +1322,9 @@ mod tests {
         let other = fake::Store::new().account("a", "Other");
         let mail = Arc::new(mail::MailStore::new(vec![mail::Login::with_id(fake::LOGIN, store.client("a"))], vec![]));
         let before = mail::Mail::logins(mail.as_ref())[0].clone();
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new())
+            .with_workers(Workers::new(4));
+        let prepared = prepared_delete(&ctx);
         let (m, s, o) = (mail.clone(), store.clone(), other.clone());
         store.on_request(move |calls| {
             if calls[0][0] == "Email/get" {
@@ -1320,10 +1332,8 @@ mod tests {
                 m.set_logins(vec![mail::Login::with_id(fake::LOGIN, s.client("a")), mail::Login::with_id("l2", o.client("a"))]);
             }
         });
-        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new())
-            .with_workers(Workers::new(4));
         let run = find("delete_messages").unwrap();
-        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), prepared, &ctx);
         assert_eq!(r, Ok(Outcome::ok("Deleted permanently.")));
         let after = mail::Mail::logins(mail.as_ref());
         assert_eq!(after.len(), 2);
@@ -1342,15 +1352,16 @@ mod tests {
         // finding: the login resolved at the start of a call stayed usable after sign-out
         let store = fake::store();
         let mail = Arc::new(fake::mail(&store, vec![]));
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new());
+        let prepared = prepared_delete(&ctx);
         let m = mail.clone();
         store.on_request(move |calls| {
             if calls[0][0] == "Email/get" {
                 m.sign_out(fake::LOGIN);
             }
         });
-        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new());
         let run = find("delete_messages").unwrap();
-        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), prepared, &ctx);
         assert_eq!(r, Err(LOGGED_OUT.into()));
         assert!(store.calls("Email/set").is_empty(), "the signed-out login wrote");
         // the next call does not find the message's login at all
@@ -1360,19 +1371,21 @@ mod tests {
 
     #[test]
     fn a_new_sign_in_under_the_same_id_is_not_the_old_login() {
-        use crate::assistant::tools::mail::Mail;
+        use std::sync::atomic::{AtomicBool, Ordering};
         let store = fake::store();
         let mail = Arc::new(fake::mail(&store, vec![]));
+        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new());
+        let prepared = prepared_delete(&ctx);
         let (m, s) = (mail.clone(), store.clone());
+        let signed_in_again = AtomicBool::new(false);
         store.on_request(move |calls| {
-            if calls[0][0] == "Email/get" && m.logins().len() == 1 && s.calls("Email/get").is_empty() {
+            if calls[0][0] == "Email/get" && !signed_in_again.swap(true, Ordering::SeqCst) {
                 m.sign_out(fake::LOGIN);
                 m.sign_in(mail::Login::with_id(fake::LOGIN, s.client("a")));
             }
         });
-        let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), mail.clone(), Cancel::new());
         let run = find("delete_messages").unwrap();
-        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), prepared, &ctx);
         assert_eq!(r, Err(LOGGED_OUT.into()));
         assert!(store.calls("Email/set").is_empty());
         // a call that starts after the new sign-in uses it
@@ -1383,6 +1396,7 @@ mod tests {
     fn an_invalidated_context_sends_nothing_more() {
         let store = fake::store();
         let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(TestHost::new(true)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let prepared = prepared_delete(&ctx);
         let held = std::sync::Mutex::new(ctx.clone());
         store.on_request(move |calls| {
             if calls[0][0] == "Email/get" {
@@ -1390,7 +1404,7 @@ mod tests {
             }
         });
         let run = find("delete_messages").unwrap();
-        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), json!({"ids": [fake::message("M1")], "permanent": true}), &ctx);
+        let r = run_limited(run, Risk::Confirm, run.run.unwrap(), prepared, &ctx);
         assert_eq!(r, Err(LOGGED_OUT.into()));
         assert!(store.calls("Email/set").is_empty());
         let before = store.requests().len();

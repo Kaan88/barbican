@@ -221,3 +221,39 @@ fn folder_delete_requires_fresh_approval_if_a_parent_changes() {
     assert_eq!(store.calls("Mailbox/set").len(), 2);
     assert!(!store.email_of("a", "pinned").is_null());
 }
+
+#[test]
+fn folder_delete_stops_if_the_path_changes_between_batches() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut store = fake::store().mailbox("a", json!({"id":"projects","name":"Projects"}));
+    let batch_size = store.client("a").max_get().min(store.client("a").max_set());
+    for n in 0..=batch_size {
+        store = store.email("a", fake::email(&format!("reviewed-{n:04}"), "work", "a@example.test",
+            "b@example.test", "Reviewed", "2026-11-30T00:00:00Z", "", &[]));
+    }
+    let observed = store.clone();
+    let changed = Arc::new(AtomicBool::new(false));
+    let changed_in_hook = changed.clone();
+    store.on_request(move |requests| {
+        let checking_path = requests.as_array().into_iter().flatten().any(|req| req[0] == "Mailbox/get");
+        let wrote_batch = !observed.calls("Email/set").is_empty();
+        if checking_path && wrote_batch && !changed_in_hook.swap(true, Ordering::SeqCst) {
+            observed.client("a").call(json!([["Mailbox/set", {"accountId":"a",
+                "update":{"work":{"parentId":"projects"}}}, "reparent"]])).unwrap();
+        }
+    });
+
+    let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(true)));
+    let result = run(&ctx, "delete_folder", json!({"folder":"Clients"}));
+    store.on_request(|_| {});
+    assert!(changed.load(Ordering::SeqCst));
+    let error = result.unwrap_err();
+    assert!(error.contains("folder paths changed") && error.contains("ask again"), "{error}");
+    let writes = store.calls("Email/set");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["destroy"].as_array().unwrap().len(), batch_size);
+    assert!(writes[0]["ifInState"].is_string());
+    assert_eq!(store.email_of("a", &format!("reviewed-{batch_size:04}"))["mailboxIds"], json!({"work":true}));
+    assert!(store.calls("Mailbox/set").iter().all(|args| args["destroy"].is_null()));
+}

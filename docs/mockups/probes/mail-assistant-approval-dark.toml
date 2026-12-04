@@ -8,7 +8,7 @@ steps = [
   "click 1252 774", "sleep 0.3", "assistant state ?? \"busy\":false",
   "click 1207 107", "assistant state ?? \"rows\":0",
   "assistant send Send an email about the project review.", "sleep 0.3", "assistant state ?? \"approval\":true",
-  "key Enter", "sleep 0.3", "assistant state ?? \"approval\":true",
+  "key Enter", "key-repeat Enter", "sleep 0.3", "assistant state ?? \"approval\":true",
   "filters", "key Ctrl+R", "shell ?? \"composer\":null", "key Escape",
   "assistant open", "reply-menu", "key Ctrl+R", "shell ?? \"menu\":true", "key Escape",
   "sleep 0.3", "click 1125 107", "assistant state ?? \"menu\":true",

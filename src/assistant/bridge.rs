@@ -66,6 +66,7 @@ impl Server {
                         let (used, handling, serial) = (used.clone(), handling.clone(), serial.clone());
                         if let Ok(worker) = std::thread::Builder::new().name("assistant-mcp-peer".into()).spawn(move || {
                             let _ = connection(socket, &expected, |rpc| {
+                                let redactor = ctx.settings.provider_redactor();
                                 let mut response = dispatch(rpc, &tools, |call| {
                                     let _serial = serial.lock().unwrap_or_else(|e| e.into_inner());
                                     used.store(true, Ordering::Release);
@@ -73,11 +74,10 @@ impl Server {
                                     let result = tools::run_tool(&call, &ctx).unwrap_or_else(|message| {
                                         Outcome::error(tools::cap(&format!("Failed: {message}"), tools::MAX_RESULT))
                                     });
-                                    let _ = step.send((call, result.clone()));
+                                    let _ = step.send(super::agent::display_step(&redactor, &call, &result));
                                     handling.store(false, Ordering::Release);
                                     result
                                 });
-                                let redactor = ctx.settings.provider_redactor();
                                 if let Err(problem) = redactor.check_protocol(&response) {
                                     return error(&rpc["id"], -32603, &problem.message);
                                 }

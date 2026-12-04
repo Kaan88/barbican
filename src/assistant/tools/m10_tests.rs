@@ -144,7 +144,7 @@ fn raw_jmap_rejects_write_methods_and_arguments_before_any_dispatch() {
             ("EmailSubmission/get", json!({})), ("Future/write", json!({})),
             ("x:MaskedEmail/set", json!({"create": {"new": {"enable":true}}})),
             ("Email/get", json!({"onSuccessDestroyEmail":false})),
-            ("Email/parse", json!({"#onSuccessUpdateEmail":{"path":"/ids"}})),
+            ("Email/get", json!({"#onSuccessUpdateEmail":{"path":"/ids"}})),
             ("Email/query", json!({"filter":{"on-success-update-email":null}})),
             ("Core/echo", json!({"dummy/Destroy":[]})),
         ] {
@@ -214,4 +214,68 @@ fn raw_jmap_refuses_push_subscriptions_and_sensitive_result_paths_before_dispatc
         assert!(denied.contains("result references cannot select"), "{path}: {denied}");
     }
     assert!(store.requests().is_empty());
+}
+
+#[test]
+fn raw_jmap_rejects_blob_body_access_before_dispatch() {
+    let store = fake::store();
+    let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
+    for (name, args) in [
+        ("Blob/get", json!({"ids":["b2"]})),
+        ("vendor.BLOB/get", json!({})),
+        ("Email/parse", json!({"blobIds":["b2"]})),
+        ("SieveScript/get", json!({})),
+        ("Email/get", json!({"fetchAllBodyValues":true})),
+        ("Email/get", json!({"properties":["id","bodyValues"]})),
+        ("Email/get", json!({"#properties":{"resultOf":"q","name":"Core/echo","path":"/properties"}})),
+    ] {
+        let result = call(&ctx, "jmap_request", json!({"calls":[
+            {"name":"Core/echo", "callId":"q", "args":{"properties":["bodyValues"]}}, {"name":name, "args":args}
+        ]}));
+        assert!(result.contains("cannot read blob bodies") && result.contains("jmap_download"), "{result}");
+    }
+    assert!(store.requests().is_empty());
+    let result = call(&ctx, "jmap_request", json!({"calls":[{"name":"Email/get","args":{"accountId":"a","ids":["M2"],"properties":["id","blobId"]}}]}));
+    assert!(result.contains("blobId"), "{result}");
+}
+
+#[test]
+fn sensitive_stems_are_scrubbed_in_data_and_refused_in_references() {
+    let fields = ["private_key_pem", "PRIVATE_KEY_PKCS8", "privateKeyBase64", "privATE-KEY-Bytes", "usersecretV2",
+        "PASSWORDHash", "legacy-passwd-value", "session-token-value", "actual_API_key_value", "apiKeyV4",
+        "CredentialStoreId", "publicPEMBytes", "verify-verification_code_text"];
+    let store = fake::store();
+    let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
+    for field in fields {
+        let output = call(&ctx, "jmap_request", json!({"calls":[
+            {"name":"Core/echo","args":{"data":{"safe":"visible", (field):"raw-secret-fixture"}}}
+        ]}));
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["responses"][0][1]["data"], json!({"safe":"visible"}), "{field}");
+    }
+    let before = store.requests().len();
+    for field in fields {
+        let output = call(&ctx, "jmap_request", json!({"calls":[
+            {"name":"Core/echo","callId":"q"},
+            {"name":"Mailbox/get","args":{"#ids":{"resultOf":"q","name":"Core/echo","path":format!("/items/*/{field}")}}}
+        ]}));
+        assert!(output.contains("result references cannot select"), "{field}: {output}");
+    }
+    assert_eq!(store.requests().len(), before);
+}
+
+#[test]
+fn raw_download_accepts_exactly_sixteen_mib_and_refuses_one_more_byte() {
+    let limit = 16 * 1024 * 1024;
+    let text = "v".repeat(limit);
+    let store = fake::store().blob("at-limit", &text).blob("over-limit", &(text + "x"));
+    let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
+    let output = call(&ctx, "jmap_download", json!({"blobId":"at-limit","type":"text/plain"}));
+    let value: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["size"], limit);
+    assert_eq!(value["truncated"], true);
+    assert!(value["text"].as_str().unwrap().starts_with("vvvv"));
+    let over = run_tool(&ToolCall { id:"test".into(), name:"jmap_download".into(),
+        args: json!({"blobId":"over-limit","type":"text/plain"}), invalid:false }, &ctx);
+    assert!(over.unwrap_err().contains("too large to inspect safely"));
 }

@@ -501,20 +501,22 @@ impl<'a> BlobText<'a> {
         self.chars = self.chars.saturating_add(text.chars().count());
     }
 
-    fn output(self, budget: usize, neutralise: bool) -> String {
-        let end = self.chars.min(MAX_RESULT);
-        let text = if neutralise { neutralise_tool_tags(&self.prefix) } else { self.prefix };
-        let count = self.chars - end + text.chars().count();
-        let mut cut = budget.min(count);
-        loop {
-            let omitted = count - cut;
-            let note = if omitted == 0 { String::new() } else { format!("\n… (cut off, {omitted} more characters)") };
-            let limit = budget.saturating_sub(note.chars().count());
-            if cut <= limit {
-                return format!("{}{note}", text.chars().take(cut).collect::<String>());
-            }
-            cut = limit;
+    fn output(self, budget: usize) -> String {
+        truncate_blob(self.prefix, budget, self.chars.saturating_sub(MAX_RESULT))
+    }
+}
+
+fn truncate_blob(text: String, budget: usize, omitted_from_source: usize) -> String {
+    let count = omitted_from_source + text.chars().count();
+    let mut cut = budget.min(count);
+    loop {
+        let omitted = count - cut;
+        let note = if omitted == 0 { String::new() } else { format!("\n… (cut off, {omitted} more characters)") };
+        let limit = budget.saturating_sub(note.chars().count());
+        if cut <= limit {
+            return format!("{}{note}", text.chars().take(cut).collect::<String>());
         }
+        cut = limit;
     }
 }
 
@@ -769,12 +771,7 @@ pub fn tools() -> Vec<Tool> {
             description: "Delete messages: to the Trash, or permanently with permanent=true. The user is always asked first. Only when the user asked to delete.",
             parameters: obj(json!({"ids": ids_schema(), "permanent": bool_("Skip the Trash. Cannot be undone.")}), &["ids"]),
             risk: Risk::Confirm,
-            describe: Some(|a, ctx| {
-                let ids = message_ids(a)?;
-                check_messages(ctx, &groups(&ids, ctx)?)?;
-                let head = if a["permanent"].as_bool() == Some(true) { "PERMANENTLY delete (cannot be undone)" } else { "Move to the Trash:" };
-                Ok(format!("{head} {}", subjects(&ids, ctx)?))
-            }),
+            describe: Some(describe_delete_messages),
             details: Some(|a| {
                 let ids = message_ids(a).ok()?;
                 Some(ids.iter().map(|m| format!(
@@ -1142,7 +1139,7 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     if raw {
         let m = message_get(ctx, &t, &id, json!({"properties": ["id", "blobId", "subject", "from"]}))?;
         let blob = m["blobId"].as_str().filter(|s| !s.is_empty()).ok_or("This message has no source to download.")?;
-        let mut result = Outcome::ok(t.download(ctx, blob, "message.eml", "message/rfc822")?.output(MAX_RESULT, false));
+        let mut result = Outcome::ok(t.download(ctx, blob, "message.eml", "message/rfc822")?.output(MAX_RESULT));
         result.draft_target = DraftTarget::verified(id, &m, &t.client, false);
         return Ok(result);
     }
@@ -1280,11 +1277,12 @@ fn read_attachment(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let Some(blob) = att["blobId"].as_str() else {
         return Ok(Outcome::error(format!("No attachment \"{name}\". It has: none.")));
     };
-    let text = t.download(ctx, blob, att_name, mime)?;
-    let open = format!("<attachment name=\"{}\" type=\"{}\">\n", attr(att_name), attr(mime));
+    let (_, typ, text) = super::jmap::inspect_blob(&t, ctx, blob, att_name, mime)?;
+    let att_name = ctx.settings.provider_redactor().outgoing(att_name);
+    let open = format!("<attachment name=\"{}\" type=\"{}\">\n", attr(&att_name), attr(&typ));
     const CLOSE: &str = "\n</attachment>";
     let budget = MAX_RESULT.saturating_sub(open.chars().count() + CLOSE.len());
-    Ok(Outcome::ok(format!("{open}{}{CLOSE}", text.output(budget, true))))
+    Ok(Outcome::ok(format!("{open}{}{CLOSE}", truncate_blob(neutralise_tool_tags(&text), budget, 0))))
 }
 
 /// A value inside an attribute: one short line, no literal quotes or angle brackets.
@@ -1851,28 +1849,88 @@ fn tag_keys(names: &[String], tags: &[TagDef]) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn delete_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
-    let permanent = bool_arg(a, "permanent") == Some(true);
-    let groups = groups(&message_ids(a)?, ctx)?;
-    check_messages(ctx, &groups)?;
-    if permanent {
-        for (t, ids) in groups {
-            for chunk in ids.chunks(t.client.max_set()) {
-                let r = t.request(ctx, "Email/set", json!({"destroy": chunk}))?;
-                check_set(&r, chunk, true)?;
-            }
-        }
-    } else {
-        // Resolve every destination before changing any mail.
-        let mut folders = Vec::new();
-        for (t, _) in &groups {
-            folders.push(role_folder(ctx, t, "trash")?.ok_or("This account has no trash folder.")?);
-        }
-        for ((t, ids), folder) in groups.into_iter().zip(folders) {
-            update(ctx, &t, &ids, &json!({"mailboxIds": { (folder): true }}))?;
+pub(super) fn delete_snapshot(ctx: &Ctx, t: &Target, ids: &[String]) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut snapshot = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(t.client.max_get()) {
+        let rows = t.get(ctx, "Email/get", json!({"ids": chunk, "properties": ["id", "mailboxIds"]}))?;
+        for id in chunk {
+            let row = rows.iter().find(|row| row["id"] == *id)
+                .ok_or_else(|| gone(MessageRef { id, login: &t.login, account: &t.account }))?;
+            let confirmation = crate::jmap::DeleteConfirmation::new(row, crate::jmap::DeleteReason::Setting)
+                .ok_or("The server did not provide the folders for a message to be deleted.")?;
+            snapshot.push((id.clone(), confirmation.mailboxes().to_vec()));
         }
     }
-    Ok(Outcome::ok(if permanent { "Deleted permanently." } else { "Moved to the Trash." }))
+    Ok(snapshot)
+}
+
+fn describe_delete_messages(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let ids = message_ids(a)?;
+    let groups = groups(&ids, ctx)?;
+    let heading = if bool_arg(a, "permanent") == Some(true) {
+        let mut targets = Vec::new();
+        for (t, ids) in &groups {
+            targets.push(json!({"target": super::records::pin(t), "messages": delete_snapshot(ctx, t, ids)?}));
+        }
+        a["_permanentTargets"] = json!(targets);
+        "PERMANENTLY delete (cannot be undone)"
+    } else {
+        check_messages(ctx, &groups)?;
+        "Move to the Trash:"
+    };
+    Ok(format!("{heading} {}", subjects(&ids, ctx)?))
+}
+
+pub(super) fn approved_deletions(value: &Value) -> Result<Vec<(String, crate::jmap::DeleteConfirmation)>, String> {
+    let messages: Vec<(String, Vec<String>)> = serde_json::from_value(value.clone())
+        .map_err(|_| "Missing approved message folders.")?;
+    messages.into_iter().map(|(id, folders)| {
+        let confirmation = crate::jmap::DeleteConfirmation::from_mailboxes(folders, crate::jmap::DeleteReason::Setting)
+            .ok_or("Missing approved message folders.")?;
+        Ok((id, confirmation))
+    }).collect()
+}
+
+pub(super) fn check_confirmed_deletes(failures: Vec<(String, String)>) -> Result<(), String> {
+    if failures.is_empty() { return Ok(()); }
+    let reasons = failures.into_iter().map(|(id, reason)| format!("{id}: {reason}")).collect::<Vec<_>>().join("; ");
+    Err(format!("Some approved deletions were refused. Others may already have happened. Review before retrying. {reasons}"))
+}
+
+fn delete_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    if bool_arg(a, "permanent") == Some(true) {
+        let approved = a["_permanentTargets"].as_array().filter(|items| !items.is_empty()).ok_or("Missing approved messages.")?;
+        let mut groups = Vec::new();
+        for group in approved {
+            let key = &group["target"];
+            let t = target_of(ctx.mail.as_ref(), str_arg(key, "login"), str_arg(key, "account"))?;
+            if Some(t.generation()) != key["generation"].as_u64() { return Err(LOGGED_OUT.into()); }
+            groups.push((t, approved_deletions(&group["messages"])?));
+        }
+        let mut failures = Vec::new();
+        for (t, messages) in groups {
+            t.guarded(ctx, |before| {
+                for batch in messages.chunks(t.client.max_get().min(t.client.max_set())) {
+                    failures.extend(t.client.destroy_confirmed_batch(batch, before)?);
+                }
+                Ok(())
+            })?;
+        }
+        check_confirmed_deletes(failures)?;
+        return Ok(Outcome::ok("Deleted permanently."));
+    }
+
+    let groups = groups(&message_ids(a)?, ctx)?;
+    check_messages(ctx, &groups)?;
+    // Resolve every destination before changing any mail.
+    let mut folders = Vec::new();
+    for (t, _) in &groups {
+        folders.push(role_folder(ctx, t, "trash")?.ok_or("This account has no trash folder.")?);
+    }
+    for ((t, ids), folder) in groups.into_iter().zip(folders) {
+        update(ctx, &t, &ids, &json!({"mailboxIds": { (folder): true }}))?;
+    }
+    Ok(Outcome::ok("Moved to the Trash."))
 }
 
 fn create_tag(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -2131,6 +2189,21 @@ mod tests {
         let target = o.draft_target.unwrap();
         assert_eq!(target.message.id, "M1");
         assert_eq!(target.subject, "Lunch on Thursday");
+    }
+
+    #[test]
+    fn read_attachment_uses_the_shared_structured_secret_inspector() {
+        let body = json!({"private_key_pem":"hidden-attachment-material","safe":"text az9","account-az9":"ok"});
+        let attachment = json!({"partId":"fixture","name":"fixture.json","type":"application/octet-stream","blobId":"key-fixture"});
+        let store = fake::store().blob("key-fixture", &body.to_string())
+            .email("a", fake::email("has-attachment", "inbox", "a@example.test", "b@example.test", "Fixture",
+                "2026-11-30T00:00:00Z", "", &[attachment]));
+        let mut f = Fixture::with(store);
+        std::sync::Arc::make_mut(&mut f.ctx.settings).anthropic_key = "az9".into();
+        let outcome = f.call("read_attachment", json!({"id":fake::message("has-attachment"),"name":"fixture.json"}));
+        let body = outcome.content.split_once('\n').unwrap().1.strip_suffix("\n</attachment>").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({"safe":"text [redacted key]","account-[redacted key]":"ok"}));
+        assert!(!outcome.content.contains("hidden-attachment-material"));
     }
 
     #[test]
@@ -2450,6 +2523,28 @@ mod tests {
     }
 
     #[test]
+    fn permanent_delete_preserves_a_message_restored_during_approval() {
+        struct Restore(fake::Store);
+        impl crate::assistant::tools::Host for Restore {
+            fn approve(&self, _: &str, opts: crate::assistant::tools::Approve<'_>, _: &Cancel) -> bool {
+                assert_eq!(opts.confirm_label.as_deref(), Some("Delete permanently"));
+                self.0.client("a").call(json!([["Email/set", {"accountId":"a",
+                    "update":{"reviewed":{"mailboxIds":{"inbox":true}}}}, "restore"]])).unwrap();
+                true
+            }
+        }
+        let store = fake::store().email("a", fake::email("reviewed", "trash", "a@example.test", "b@example.test", "Reviewed",
+            "2026-11-30T00:00:00Z", "", &[]));
+        let ctx = Ctx::new(&Settings::default(), std::sync::Arc::new(Restore(store.clone())),
+            std::sync::Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let error = run_tool(&ToolCall { id: "delete".into(), name: "delete_messages".into(),
+            args: json!({"ids":[fake::message("reviewed")], "permanent":true}), invalid:false }, &ctx).unwrap_err();
+        assert!(error.contains("folders changed since confirmation"), "{error}");
+        assert_eq!(store.email_of("a", "reviewed")["mailboxIds"], json!({"inbox":true}));
+        assert!(store.calls("Email/set").iter().all(|args| args["destroy"].is_null()));
+    }
+
+    #[test]
     fn stale_and_denied_writes_are_not_reported_as_success() {
         let f = Fixture::with(fake::store().deny_write("a", "M2"));
         let stale = f.call("delete_messages", json!({"ids": [fake::message("M1"), fake::message("gone")], "permanent": true}));
@@ -2462,13 +2557,14 @@ mod tests {
             ("delete_messages", json!({"ids": [fake::message("M2")]})),
             ("delete_messages", json!({"ids": [fake::message("M2")], "permanent": true})),
         ] {
+            let reason = if args["permanent"] == true { "M2: You do not have permission" } else { "M2: forbidden" };
             let o = f.call(name, args);
-            assert!(o.is_error && o.content.contains("M2: forbidden"), "{name}: {}", o.content);
+            assert!(o.is_error && o.content.contains(reason), "{name}: {}", o.content);
         }
         assert_eq!(f.store.email_of("a", "M2")["mailboxIds"], json!({"inbox": true}));
 
         let partial = f.call("delete_messages", json!({"ids": [fake::message("M1"), fake::message("M2")], "permanent": true}));
-        assert!(partial.is_error && partial.content.contains("some may already have happened"));
+        assert!(partial.is_error && partial.content.contains("Others may already have happened"));
         assert!(f.store.email_of("a", "M1").is_null(), "the first fake item was confirmed");
         assert!(!f.store.email_of("a", "M2").is_null(), "the denied fake item was left alone");
     }

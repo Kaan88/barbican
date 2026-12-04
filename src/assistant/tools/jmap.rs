@@ -139,11 +139,28 @@ pub(super) fn allowed_methods(a: &Value) -> Result<(), String> {
     for call in a["calls"].as_array().into_iter().flatten() {
         check_method(str_arg(call, "name"))?;
         if write_arguments(&call["args"]) { return Err(READ_ONLY.into()); }
+        if str_arg(call, "name").eq_ignore_ascii_case("Email/get") && body_arguments(&call["args"]) {
+            return Err(BLOB_BODY.into());
+        }
         if sensitive_reference(&call["args"]) {
             return Err("Raw JMAP result references cannot select credential or security fields.".into());
         }
     }
     Ok(())
+}
+
+const BLOB_BODY: &str = "Raw JMAP cannot read blob bodies. Use jmap_download or the named mail reading tools.";
+
+fn body_arguments(args: &Value) -> bool {
+    args.as_object().is_some_and(|fields| fields.iter().any(|(key, value)| {
+        match normalized_field(key).as_str() {
+            "fetchtextbodyvalues" | "fetchhtmlbodyvalues" | "fetchallbodyvalues" => value != &Value::Bool(false),
+            "properties" => key.starts_with('#') || value.as_array().is_some_and(|names| {
+                names.iter().any(|name| name.as_str().is_some_and(|name| normalized_field(name) == "bodyvalues"))
+            }),
+            _ => false,
+        }
+    }))
 }
 
 const READ_ONLY: &str = "Raw JMAP is read-only. Use the named assistant tools to make changes.";
@@ -172,6 +189,10 @@ fn check_method(name: &str) -> Result<(), String> {
     if kind.is_empty() || verb.contains('/') || name.chars().any(char::is_whitespace) { return Err(READ_ONLY.into()); }
     let kind = kind.to_ascii_lowercase();
     let verb = verb.to_ascii_lowercase();
+    let object = kind.rsplit([':', '.']).next().unwrap_or(&kind);
+    if object == "blob" || matches!((object, verb.as_str()), ("email", "parse") | ("sievescript", "get")) {
+        return Err(BLOB_BODY.into());
+    }
     let security_term = |part: &str| {
         ["password", "apikey", "publickey", "privatekey", "credential", "security", "totp", "otp", "encryption", "authentication"]
             .iter().any(|term| part.contains(term))
@@ -193,12 +214,11 @@ fn check_method(name: &str) -> Result<(), String> {
 }
 
 fn secret_field(field: &str) -> bool {
-    field.split('/').any(|part| {
-        let normalized = normalized_field(part);
-        ["password", "passphrase", "secret", "token", "otp", "authorization", "credential", "recoverycode", "backupcode", "verificationcode", "bearer"]
-            .iter().any(|term| normalized.contains(term))
-            || ["key", "keys", "keymaterial"].iter().any(|suffix| normalized.ends_with(suffix))
-    })
+    let normalized = normalized_field(field);
+    ["privatekey", "secret", "password", "passwd", "token", "apikey", "credential", "pem", "verificationcode",
+        "passphrase", "otp", "authorization", "recoverycode", "backupcode", "bearer"]
+        .iter().any(|stem| normalized.contains(stem))
+        || ["key", "keys", "keymaterial"].iter().any(|suffix| normalized.ends_with(suffix))
 }
 
 fn sensitive_reference(args: &Value) -> bool {
@@ -304,6 +324,8 @@ fn mime<'a>(a: &'a Value, fallback: &'a str) -> &'a str {
     a["type"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(fallback)
 }
 
+pub(super) const BLOB_INSPECT_LIMIT: usize = 16 * 1024 * 1024;
+
 // Keep enough of the complete attachment to inspect JSON and match keys across the output boundary.
 struct InspectableBlob<'a> {
     ctx: &'a Ctx,
@@ -312,9 +334,8 @@ struct InspectableBlob<'a> {
 
 impl std::io::Write for InspectableBlob<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        const MAX_BYTES: usize = 16 * 1024 * 1024;
         self.ctx.checkpoint().map_err(std::io::Error::other)?;
-        if bytes.len() > MAX_BYTES - self.bytes.len() {
+        if bytes.len() > BLOB_INSPECT_LIMIT - self.bytes.len() {
             return Err(std::io::Error::other("The attachment is too large to inspect safely."));
         }
         self.bytes.extend_from_slice(bytes);
@@ -324,24 +345,31 @@ impl std::io::Write for InspectableBlob<'_> {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
-fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
-    let t = select(a, ctx)?;
-    let blob = a["blobId"].as_str().filter(|i| !i.is_empty()).ok_or("Give the blob id.")?;
-    let typ = mime(a, "application/octet-stream");
+pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &str) -> Result<(u64, String, String), String> {
     let mut body = InspectableBlob { ctx, bytes: Vec::new() };
-    let (size, content_type) = t.send(ctx, false, || t.client.download_to_with_type(&t.account, blob, "", typ, &mut body))?;
+    let (size, content_type) = t.send(ctx, false, || t.client.download_to_with_type(&t.account, blob, name, typ, &mut body))?;
     let redactor = ctx.settings.provider_redactor();
-    let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let is_json = |typ: &str| {
+        let mime = typ.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        mime.ends_with("/json") || mime.ends_with("+json")
+    };
     let source = String::from_utf8_lossy(&body.bytes);
     let json_text = source.strip_prefix('\u{feff}').unwrap_or(&source);
-    let inspected = if mime.ends_with("/json") || mime.ends_with("+json") || json_text.trim_start().starts_with(['{', '[']) {
+    let inspected = if is_json(&content_type) || is_json(typ) || name.to_ascii_lowercase().ends_with(".json")
+        || json_text.trim_start().starts_with(['{', '[']) {
         let mut value: Value = serde_json::from_str(json_text).map_err(|_| "The attachment looks like JSON but could not be inspected.")?;
         redactor.scrub(&mut value, &secret_field, true);
         value.to_string()
     } else {
         redactor.outgoing(&source)
     };
-    let content_type = redactor.outgoing(&content_type);
+    Ok((size, redactor.outgoing(&content_type), inspected))
+}
+
+fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let t = select(a, ctx)?;
+    let blob = a["blobId"].as_str().filter(|i| !i.is_empty()).ok_or("Give the blob id.")?;
+    let (size, content_type, inspected) = inspect_blob(&t, ctx, blob, "", mime(a, "application/octet-stream"))?;
     let chars = inspected.chars().count();
     let mut budget = MAX_RESULT.saturating_sub(pretty(&json!({
         "size": size, "text": "", "contentType": content_type, "truncated": false

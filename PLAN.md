@@ -2593,6 +2593,14 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Folder deletion reviews every folder path and pins the IDs and names of each ancestor. A changed path or parent requires a fresh review. Masked-address approvals label the website and description from the prepared fields.
 - Merged origin/main at `3b9f75a`. Windows passed 2,358 unit tests and two integration tests, with 46 ignored. The release built with zero warnings. All 50 probes passed across 14 light and dark captures, with no foreground activation. Composites and the report are under `../review/img/v34-aisafety/round3/`.
 
+### Blob reads, guarded deletion and approval repaint
+
+- Raw JMAP refuses blob objects, Email/parse and Email/get requests for message body values. The named attachment reader and jmap_download share the 16 MiB inspector. Structured text is scrubbed before truncation, and sensitive field stems are blocked in result references.
+- Permanent deletion pins each message's mailbox memberships before review. Folder deletion also checks the reviewed paths before each batch and uses the same state-guarded delete. Restored messages and messages outside the approved memberships are preserved.
+- A failed or off-screen present clears all armed Assistant controls, even if the damage did not touch a button. Repainted controls are sampled, and rearming takes two verified presents. The activity log receives a redacted display copy of tool results.
+- Fetched origin/main at `3b9f75a`, already in the lane. Windows passed 2,366 unit tests and two integration tests, with 46 ignored. The release built with zero warnings. All 50 probes passed across 14 light and dark background captures with no foreground activation. Composites and the report are under `../review/img/v34-aisafety/round4/`.
+
+
 ## v34-datasafe
 
 - Calendar journals a successor UID and the intended split under the login’s profile before creating the successor. Recovery checks the UID at sign-in and on a calendar reload. The original is truncated only after the successor is confirmed and under the calendar state precondition. A concurrent edit to the original’s schedule leaves the split pending for review.

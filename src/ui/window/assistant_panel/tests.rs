@@ -142,6 +142,38 @@ fn fake_provider_streams_through_the_panel_and_waits_at_a_real_tool_gate() {
 }
 
 #[test]
+fn tool_results_and_arguments_are_redacted_before_the_activity_row() {
+    const KEY: &str = "synthetic-activity-credential-B92";
+    let first = Reply::stream(200, vec![format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{
+        "tool_calls":[{"index":0,"id":"read-attachment","function":{
+            "name":"read_attachment","arguments":json!({"id":tools::fake::message("M2"),"name":KEY}).to_string()
+        }}]
+    }}]})).into_bytes()]);
+    let second = Reply::stream(200, vec![b"data: [DONE]\n\n".to_vec()]);
+    let server = FakeServer::start(vec![first, second]);
+    let settings = config::Settings { openai_base_url: format!("{}/v1", server.base), openai_model: "test".into(),
+        anthropic_key: KEY.into(), ..Default::default() };
+    let provider = config::pick_provider(&settings, Some("openai")).unwrap();
+    let mail = tools::fake::mail(&tools::fake::store(), vec![]);
+    let ctx = tools::Ctx::new(&settings, Arc::new(tools::fake::TestHost::new(false)), Arc::new(mail), Cancel::new());
+    let mut panel = Panel::default();
+    panel.open = true;
+    Conversation::new("Reader").send(&provider, &ctx, "Read an attachment", None, "", |event| panel.event(event)).unwrap();
+    let index = panel.log.rows.iter().position(|entry| matches!(entry.row, Row::Step { .. })).unwrap();
+    let Row::Step { call, result, expanded, .. } = &mut panel.log.rows[index].row else { unreachable!() };
+    assert!(result.is_error);
+    assert!(result.content.contains("No attachment \"[redacted key]\""));
+    assert_eq!(call.args["name"], "[redacted key]");
+    *expanded = true;
+    let mut bitmap = mdshared_text::Bitmap::new(430, 430);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+    let row = render::row(&mut painter, mdshared_ui::theme::LIGHT, index, &panel.log.rows[index].row, 356.0, 13.0, false, None);
+    assert!(row.items.iter().any(|item| matches!(&item.shape, render::Shape::Text(text)
+        if text.text.contains("No attachment") && text.text.contains("[redacted key]") && !text.text.contains(KEY))));
+}
+
+#[test]
 fn answer_tags_are_restored_as_literal_text() {
     use ai::markdown::{Block, Inline};
     let blocks = render::blocks(r"<\/text> <\/ATTACHMENT> < \/ all-headers> <b>hello</b>");
