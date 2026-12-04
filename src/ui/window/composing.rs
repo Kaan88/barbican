@@ -134,8 +134,6 @@ struct PendingSend {
 pub struct CompState {
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
     pub rcpt: Option<Rc<Sources>>,
-    pub(super) mention_directory: Option<Vec<(String, String)>>,
-    pub(super) mention_directory_loading: bool,
     template_request: u64,
     /// The identities were asked for with this reply; kept until they arrive (a send before
     /// then asks again instead of letting the server pick the sender).
@@ -478,7 +476,6 @@ impl Shell {
             self.load_identities(reply);
         }
         self.load_recipients();
-        self.load_mention_directory();
         self.load_inline_previews();
         self.load_masked(None);
         self.compose_baseline();
@@ -608,67 +605,17 @@ impl Shell {
                 let c = client.clone();
                 std::thread::spawn(move || {
                     let src = crate::chips::fetch_sources(&c);
-                    post::hop(move |sh, cx| {
+                    post::hop(move |sh, _| {
                         if !sh.is_live(&c) { return; }
                         let src = Rc::new(src);
                         sh.cal_sources_arrived(&src);
                         sh.comp.rcpt = Some(src);
-                        if sh.focus.focused() == Some(Fid::Comp(CPart::Body)) {
-                            sh.refresh_composer_mentions();
-                            cx.request_redraw_all();
-                        }
                     });
                 });
             }
             Session::Demo { .. } => self.comp.rcpt = Some(Rc::new(demo::recipients())),
             _ => {}
         }
-    }
-
-    pub(super) fn load_mention_directory(&mut self) {
-        if self.comp.mention_directory.is_some() || self.comp.mention_directory_loading
-            || !settings::bool_pref("recipientMentionsEnabled", true)
-            || settings::str_pref("mentionAddsRecipientTo", "to") == "off" { return; }
-        match &self.session {
-            Session::Live { client, .. } => {
-                if !client.has("urn:ietf:params:jmap:principals") {
-                    self.comp.mention_directory = Some(Vec::new());
-                    return;
-                }
-                let c = client.clone();
-                self.comp.mention_directory_loading = true;
-                std::thread::spawn(move || {
-                    let result = crate::contacts_x::load_directory(&c).map(|(rows, _)| {
-                        rows.into_iter().filter_map(|row| {
-                            let email = row["email"].as_str().filter(|e| crate::recipients::is_valid_email(e))?;
-                            Some((row["name"].as_str().unwrap_or("").to_string(), email.to_string()))
-                        }).collect()
-                    });
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        sh.comp.mention_directory_loading = false;
-                        sh.comp.mention_directory = result.ok();
-                        if sh.focus.focused() == Some(Fid::Comp(CPart::Body)) {
-                            sh.refresh_composer_mentions();
-                            cx.request_redraw_all();
-                        }
-                    });
-                });
-            }
-            Session::Demo { .. } => self.comp.mention_directory = Some(vec![("Rowan Fielding".into(), "rowan@example.org".into())]),
-            _ => {}
-        }
-    }
-
-    fn refresh_composer_mentions(&mut self) {
-        let Some(k) = self.composer.as_mut() else { return };
-        let enabled = settings::bool_pref("recipientMentionsEnabled", true);
-        let allow_add = settings::str_pref("mentionAddsRecipientTo", "to") != "off";
-        let contacts: Vec<_> = if enabled && allow_add && compose::mention_query(k.body.text(), k.body.caret().0).is_some() {
-            self.comp.rcpt.iter().flat_map(|s| s.contacts.iter().chain(&s.recent))
-                .chain(self.comp.mention_directory.iter().flatten()).cloned().collect()
-        } else { Vec::new() };
-        k.mention_refresh(enabled, &contacts);
     }
 
     /// The identities of the account (the From list), then the From the message calls for and
@@ -935,7 +882,6 @@ impl Shell {
                     if let Some((edit, text)) = replacement { k.track_replacement(edit, text); } else { k.track_quote(); }
                     k.note.clear();
                     k.discard_armed = None;
-                    self.refresh_composer_mentions();
                     self.ghost_refresh();
                     return true;
                 }
@@ -965,7 +911,7 @@ impl Shell {
                 // where it is (moving it would commit what is typed before the pick)
                 let to = match part {
                     Some(CPart::Chip(f, _) | CPart::ChipX(f, _)) => Some(CPart::Field(f)),
-                    Some(CPart::Sugg(_) | CPart::Mention(_) | CPart::FindPrev | CPart::FindNext) => None,
+                    Some(CPart::Sugg(_) | CPart::FindPrev | CPart::FindNext) => None,
                     p => p,
                 };
                 if let Some(p) = to { self.focus.focus(Fid::Comp(p)); self.focus.pointer_used(); }
@@ -1050,12 +996,11 @@ impl Shell {
         if kp.mods.ctrl || kp.mods.alt { return false; }
         let src = self.comp.rcpt.clone();
         let Some(k) = self.composer.as_mut() else { return false };
-        if k.mention.is_some() && !k.mention_current() { k.mention = None; }
         if k.ghost.is_some() && k.ghost_shown().is_none() { k.ghost = None; }
         let done = match (focused, name) {
             // the suggested greeting or sign-off: Tab (or Right, as it shows only at the end of
             // the line) takes it, Escape drops it; anything else goes on to the text
-            (Some(CPart::Body), name) if k.ghost.is_some() && k.mention.is_none() => {
+            (Some(CPart::Body), name) if k.ghost.is_some() => {
                 use crate::smart_compose::{key_act, Key, KeyAct};
                 let key = match name { KeyName::Tab => Key::Tab, KeyName::Right => Key::Right, KeyName::Escape => Key::Escape, _ => Key::Other };
                 match key_act(k.ghost_shown().is_some(), key, kp.mods.shift) {
@@ -1064,20 +1009,6 @@ impl Shell {
                     KeyAct::Pass => false,
                 }
             }
-            (Some(CPart::Body), name) if k.mention.is_some() => match name {
-                KeyName::Down => { k.mention_step(true); true }
-                KeyName::Up => { k.mention_step(false); true }
-                KeyName::Escape => { k.mention = None; true }
-                // Enter after just "@" and a letter is a new line; Tab or a click picks
-                KeyName::Enter if !k.mention_enter_picks() => false,
-                KeyName::Enter | KeyName::Tab if !kp.mods.shift => {
-                    if kp.repeat { return true; }
-                    let i = k.mention.as_ref().map_or(0, |m| m.hl);
-                    k.mention_take(i, settings::str_pref("mentionAddsRecipientTo", "to") == "cc");
-                    true
-                }
-                _ => false,
-            },
             (Some(CPart::Find), KeyName::Enter) => { k.find_step(!kp.mods.shift); true }
             (Some(CPart::OverName | CPart::OverAddr), KeyName::Enter) => {
                 let ok = k.commit_override();
@@ -1193,11 +1124,6 @@ impl Shell {
                 }
             }
             CPart::Priority => if let Some(k) = self.composer.as_mut() { k.cycle_priority(); },
-            CPart::Mention(i) => {
-                let cc = settings::str_pref("mentionAddsRecipientTo", "to") == "cc";
-                if let Some(k) = self.composer.as_mut() { k.mention_take(i as usize, cc); }
-                self.focus.focus(Fid::Comp(CPart::Body));
-            }
             CPart::FromFiles => self.open_file_picker(cx),
             CPart::AttMore => if let Some(k) = self.composer.as_mut() { k.atts_open = !k.atts_open; },
             CPart::CcBcc | CPart::BccLink => {
@@ -1344,7 +1270,6 @@ impl Shell {
                 let fields = crate::tplflow::applied(&template, &content, k.input(Fld::Subject).trim().is_empty());
                 k.body_dirty |= k.insert_body_text(&content.body);
                 k.track_quote();
-                k.mention = None;
                 k.note.clear();
                 if let Some(subject) = fields.subject { k.set_text(Fld::Subject, &subject); }
                 for (field, addrs) in [(Fld::To, fields.to), (Fld::Cc, fields.cc), (Fld::Bcc, fields.bcc)] {
@@ -1479,7 +1404,6 @@ impl Shell {
         c.writing_enabled = true;
         c.prepare_body_menu(None);
         c.ghost = None;
-        c.mention = None;
         c.sugg = None;
         let settings = if live { crate::assistant::config::Settings::load() } else { Default::default() };
         if settings.hidden { return; }
@@ -2363,7 +2287,6 @@ impl Shell {
                     "time_list": k.dialog.as_ref().is_some_and(Dialog::time_list_open),
                     "custom_time": k.dialog.as_ref().and_then(Dialog::custom_time), "priority": k.priority,
                     "classification": k.classification.map(crate::classification::Label::name),
-                    "mentions": k.mention.as_ref().map(|m| m.list.iter().map(|x| &x.label).collect::<Vec<_>>()),
                     "quote": k.quote.as_ref().map(|q| serde_json::json!({"open": q.open, "pill": q.foldable()})),
                     "attachments": compose::attachment_rows().iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
                     "draft_saved": crate::autosave::is_saved(compose::content_key(&k.saved_form())),
@@ -2419,7 +2342,6 @@ impl Shell {
                     // trims), the greeting or sign-off suggestion made again
                     if k.insert_body_text(&text.replace("\\s", " ").replace("\\n", "\n")) { k.body_dirty = true; k.track_quote(); }
                     self.focus.focus(Fid::Comp(CPart::Body));
-                    self.refresh_composer_mentions();
                     self.ghost_refresh();
                     cx.request_redraw_all();
                     return "ok".into();

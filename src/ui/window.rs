@@ -1018,8 +1018,6 @@ impl Shell {
         self.undo_stack.clear();
         self.clear_send_restore();
         self.comp.rcpt = None;
-        self.comp.mention_directory = None;
-        self.comp.mention_directory_loading = false;
         self.comp.ids_pending = None;
         self.comp.quitting = false;
         self.timers.cancel(Timer::QuitWait);

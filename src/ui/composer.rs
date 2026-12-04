@@ -181,8 +181,6 @@ pub enum Part {
     SpellingNext,
     ImagePrev,
     ImageNext,
-    /// A row of the @mention list.
-    Mention(u16),
     /// The find bar: its field, previous, next, close.
     Find,
     FindPrev,
@@ -210,17 +208,6 @@ pub struct InlineHead {
     pub when: String,
 }
 
-/// The "@" list over the body (G-075): who the typed "@query" can name.
-#[derive(Clone, Debug)]
-pub struct MentionList {
-    /// Where the "@" is in the body (a byte offset).
-    pub start: usize,
-    pub list: Vec<compose::Mention>,
-    pub hl: usize,
-    /// The arrows moved the highlight.
-    pub moved: bool,
-}
-
 /// The composer's state on screen.
 pub struct Composer {
     /// The answered message's attachments could not be carried into the account that sends
@@ -241,7 +228,6 @@ pub struct Composer {
     pub recovered_html: bool,
     pub recovered_keywords: Vec<String>,
     pub classification: Option<crate::classification::Label>,
-    pub mention: Option<MentionList>,
     /// The greeting or sign-off suggested after the caret (`smart_compose`), drawn faint; Tab
     /// takes it.
     pub ghost: Option<crate::smart_compose::Ghost>,
@@ -396,7 +382,6 @@ impl Composer {
             recovered_html: false,
             recovered_keywords: Vec::new(),
             classification: None,
-            mention: None,
             ghost: None,
             ghost_taken: None,
             title: title.to_string(),
@@ -1225,7 +1210,7 @@ impl Composer {
     }
 
     pub fn any_menu_open(&self) -> bool {
-        self.mention.is_some() || self.sugg.is_some() || self.body.menu_open() || self.fields.iter().any(|(_, i)| i.menu_open())
+        self.sugg.is_some() || self.body.menu_open() || self.fields.iter().any(|(_, i)| i.menu_open())
             || self.over.as_ref().is_some_and(|o| o.iter().any(|(_, i)| i.menu_open()))
             || self.find.as_ref().is_some_and(|f| f.1.menu_open())
     }
@@ -1355,21 +1340,6 @@ impl Composer {
     /// The inline reply becomes the full composer (same message, same state).
     pub fn pop_out(&mut self) { self.inline = None; }
 
-    /// The "@" list for what is typed at the caret: recipients first, then `contacts` (name,
-    /// address) not on the message. Off, or with a selection, it is none.
-    pub fn mention_refresh(&mut self, enabled: bool, contacts: &[(String, String)]) {
-        self.mention = None;
-        if !enabled || self.body.has_selection() { return; }
-        let Some((start, q)) = compose::mention_query(self.body.text(), self.body.caret().0) else { return };
-        let recips = compose::mention_recipients(&self.recip[0], &self.recip[1]);
-        // everyone on the message, Bcc too: an "@" never offers them as someone to add
-        let on: Vec<String> = self.recip.iter()
-            .flat_map(|f| crate::recipients::expand(&crate::recipients::parse_list(f)).into_iter().map(|r| r.email))
-            .collect();
-        let list = compose::mention_suggestions(&recips, contacts, &on, &q);
-        if !list.is_empty() { self.mention = Some(MentionList { start, list, hl: 0, moved: false }); }
-    }
-
     /// The sending identity's display name: the override's, else the chosen identity's.
     pub fn sender_name(&self) -> String {
         match &self.from_override {
@@ -1408,7 +1378,7 @@ impl Composer {
     pub fn ghost_refresh(&mut self, enabled: bool, contacts: &[(String, String)], style: &crate::smart_compose::Style) {
         use chrono::Timelike;
         self.ghost = None;
-        if !enabled || self.body.has_selection() || self.body.preedit().is_some() || self.mention.is_some() { return; }
+        if !enabled || self.body.has_selection() || self.body.preedit().is_some() { return; }
         let text = self.body.text();
         let caret = self.body.caret().0;
         let quote = self.quote.as_ref().map(|q| q.span(text));
@@ -1450,51 +1420,6 @@ impl Composer {
         if !self.replace_body_range(g.at..g.at, &g.insert) { return false; }
         // an undo brings back this text and caret: the same suggestion is not offered there again
         self.ghost_taken = Some((g.at, g.key));
-        true
-    }
-
-    /// Whether the "@" list still belongs to what is at the caret (the caret may have moved).
-    pub fn mention_current(&self) -> bool {
-        let Some(mn) = self.mention.as_ref() else { return false };
-        matches!(compose::mention_query(self.body.text(), self.body.caret().0), Some((s, _)) if s == mn.start)
-    }
-
-    /// Whether Enter picks from the "@" list: with just "@" and one letter typed it is a new
-    /// line (Tab or a click picks), with two or more letters, or once the arrows moved the
-    /// highlight, it picks.
-    pub fn mention_enter_picks(&self) -> bool {
-        let Some(mn) = self.mention.as_ref() else { return false };
-        mn.moved || self.body.caret().0.saturating_sub(mn.start + 1) >= 2
-    }
-
-    /// Moves the "@" list's highlight.
-    pub fn mention_step(&mut self, down: bool) {
-        if let Some(m) = self.mention.as_mut() {
-            let n = m.list.len();
-            m.hl = if down { (m.hl + 1) % n } else { (m.hl + n - 1) % n };
-            m.moved = true;
-        }
-    }
-
-    /// Takes entry `i` of the "@" list: "@Name " goes into the body in place of the query (one
-    /// undo step), and a contact who was not on the message goes into To (or Cc).
-    pub fn mention_take(&mut self, i: usize, adds_cc: bool) -> bool {
-        let Some(mn) = self.mention.take() else { return false };
-        let Some(pick) = mn.list.get(i).cloned() else { return false };
-        let caret = self.body.caret().0;
-        let old = self.body.text().to_string();
-        if mn.start > caret || caret > old.len() { return false; }
-        let (text, at) = compose::mention_apply(&old, mn.start, caret, &pick.label);
-        let tail = old.len() - caret;
-        let ins = text[mn.start..text.len() - tail].to_string();
-        self.replace_body_range(mn.start..caret, &ins);
-        self.body.set_caret(at.min(self.body.text().len()));
-        if pick.adds {
-            let f = if adds_cc { Fld::Cc } else { Fld::To };
-            let one = crate::recipients::format_recipient(&pick.name, &pick.email);
-            self.recip[f as usize] = crate::chips::commit(&self.recip[f as usize], &one);
-            if adds_cc { self.show_cc = true; }
-        }
         true
     }
 
@@ -2450,36 +2375,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             c.parts.push((Part::Sugg(i as u16), rr));
         }
     }
-    // ---- the "@" list at the caret
-    // the text area gives its caret in window coordinates already (it fills it there)
     let caret_abs = caret.filter(|_| focused);
-    if !focused { c.mention = None; }
-    if let (Some(mn), Some(cr)) = (c.mention.clone(), caret_abs) {
-        let row_h = 36.0;
-        let shown = mn.list.len().min(6);
-        let first = mn.hl.saturating_sub(shown - 1);
-        let lw = 300.0f32.min(w - 16.0);
-        let lh = row_h * shown as f32 + 8.0;
-        let lx = cr.x.min(area.right() - lw - 8.0).max(area.x + 8.0);
-        let ly = if cr.bottom() + 4.0 + lh <= area.bottom() { cr.bottom() + 4.0 } else { (cr.y - 4.0 - lh).max(area.y) };
-        let lr = Rect::new(lx, ly, lw, lh);
-        crate::ui::elevation::mid(p, lr, 8.0, pal.dark);
-        p.frame(lr, m.radius, pal.popup, pal.popup_line);
-        for (row, (i, x)) in mn.list.iter().enumerate().skip(first).take(shown).enumerate() {
-            let rr = Rect::new(lr.x + 4.0, lr.y + 4.0 + row as f32 * row_h, lr.w - 8.0, row_h);
-            if i == mn.hl || hot(Part::Mention(i as u16)) { p.rbox(rr, m.radius, pal.hover); }
-            p.icon(icons::USER, 14.0, rr.x + 16.0, rr.cy(), pal.muted);
-            let name = if x.name.is_empty() { x.email.clone() } else { x.name.clone() };
-            let detail = if x.adds { format!("{} (adds to the message)", x.email) } else { x.email.clone() };
-            if x.name.is_empty() && !x.adds {
-                p.text(Face::Ui, m.text, rr.x + 34.0, rr.cy(), &name, pal.text, rr.w - 40.0);
-            } else {
-                p.text(Face::Ui, m.text, rr.x + 34.0, rr.y + 12.0, &name, pal.text, rr.w - 40.0);
-                p.text(Face::Ui, m.text_small, rr.x + 34.0, rr.y + 27.0, &detail, pal.muted, rr.w - 40.0);
-            }
-            c.parts.push((Part::Mention(i as u16), rr));
-        }
-    }
     // the keyboard's place on the buttons
     if look.ring {
         if let Some(r) = look.focus.filter(|f| !matches!(f, Part::Field(_) | Part::Body | Part::Find)).and_then(|f| c.rect(f)) {
@@ -3566,72 +3462,6 @@ mod tests {
         assert!(!c.external(&chip(&c, 0)));
         c.recip[0] = crate::chips::commit(&c.recip[0], "Ivo <ivo@elsewhere.test>");
         assert!(c.external(&chip(&c, 1)), "someone the user added is still marked");
-    }
-
-    #[test]
-    fn enter_in_the_at_list_is_a_new_line_until_two_letters_or_an_arrow() {
-        let mut c = Composer::new("New message", "", &opening("Ada Fernwood <ada@example.org>, Adam West <adam@example.org>", "", "Hi"));
-        c.body.set_text("@");
-        c.body.set_caret(1);
-        c.mention_refresh(true, &[]);
-        assert!(c.mention.is_some() && !c.mention_enter_picks(), "just the at");
-        c.body.set_text("@a");
-        c.body.set_caret(2);
-        c.mention_refresh(true, &[]);
-        assert!(c.mention.is_some() && !c.mention_enter_picks(), "one letter: Enter is a new line");
-        c.mention_step(true);
-        assert!(c.mention_enter_picks(), "the arrows moved the highlight");
-        c.body.set_text("@ad");
-        c.body.set_caret(3);
-        c.mention_refresh(true, &[]);
-        assert!(c.mention_enter_picks(), "two letters");
-        assert!(c.mention_take(0, false), "Tab or a click picks at any length");
-    }
-
-    #[test]
-    fn an_at_in_the_body_offers_people_and_a_pick_names_them_and_adds_a_contact() {
-        let mut c = Composer::new("New message", "", &opening("Ada Fernwood <ada@example.org>", "", "Hi"));
-        let contacts = vec![("Adam West".to_string(), "adam@example.net".to_string()), ("Bcc Person".to_string(), "hidden@example.net".to_string())];
-        c.recip[2] = "hidden@example.net".into();
-        c.body.set_text("Hello @ad");
-        c.body.set_caret(9);
-        c.mention_refresh(true, &contacts);
-        let labels: Vec<_> = c.mention.as_ref().unwrap().list.iter().map(|m| m.label.clone()).collect();
-        assert_eq!(labels, ["Ada", "Adam"]);
-        // off, or an address typed with an at, offers nothing
-        c.mention_refresh(false, &contacts);
-        assert!(c.mention.is_none());
-        c.body.set_text("mail ada@ad");
-        c.body.set_caret(11);
-        c.mention_refresh(true, &contacts);
-        assert!(c.mention.is_none());
-        c.body.set_text("Hello @ad");
-        c.body.set_caret(9);
-        c.mention_refresh(true, &contacts);
-        c.mention_step(true);
-        assert!(c.mention_take(1, false));
-        assert_eq!(c.body.text(), "Hello @Adam ");
-        assert_eq!(c.body.caret().0, 12);
-        assert!(c.recip[0].contains("adam@example.net"), "{}", c.recip[0]);
-        assert!(c.mention.is_none() && c.body_dirty);
-        // a recipient is named without being added again; a Cc pick opens the Cc row
-        c.body.set_text("@bas");
-        c.body.set_caret(4);
-        c.mention_refresh(true, &[("Basil Quarry".into(), "basil@example.net".into())]);
-        assert!(c.mention_take(0, true));
-        assert!(c.show_cc && c.recip[1].contains("basil@example.net"));
-        c.body.set_text("@ad");
-        c.body.set_caret(3);
-        c.mention_refresh(true, &[]);
-        assert!(c.mention_take(0, false));
-        assert_eq!(c.recip[0].matches("ada@example.org").count(), 1);
-        // the caret moved off the query: the list is stale
-        c.body.set_text("Hi @ad");
-        c.body.set_caret(6);
-        c.mention_refresh(true, &[]);
-        assert!(c.mention_current());
-        c.body.set_caret(2);
-        assert!(!c.mention_current());
     }
 
     #[test]

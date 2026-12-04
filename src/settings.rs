@@ -637,7 +637,7 @@ const READING: [Group; 3] = [
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
 ];
 const COMPOSING: [Group; 4] = [
-    ("Writing", "", &["plainTextMode", "recipientMentionsEnabled", "mentionAddsRecipientTo", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
+    ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
     ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch"]),
     ("Signatures", "Each address has its own signature, edited with the address on Account & addresses.", &["signaturePosition", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signatureSeparatorEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "requestReadReceiptDefault"]),
