@@ -23,7 +23,7 @@ class ProcessInfo(c.Structure):
 
 
 class PrivateProcess:
-    def __init__(self, exe, env, log):
+    def __init__(self, exe, env, log, args=()):
         self.user = c.WinDLL("user32", use_last_error=True)
         kernel = c.WinDLL("kernel32", use_last_error=True)
         self.user.CreateDesktopW.argtypes = [w.LPCWSTR, w.LPCWSTR, c.c_void_p, w.DWORD, w.DWORD, c.c_void_p]
@@ -50,7 +50,7 @@ class PrivateProcess:
                 try:
                     startup = StartupInfo(cb=c.sizeof(StartupInfo), desktop="WinSta0\\" + self.name,
                                           flags=0x101, show=4, stdin=source, stdout=sink, stderr=sink)
-                    command = c.create_unicode_buffer(subprocess.list2cmdline([str(exe)]))
+                    command = c.create_unicode_buffer(subprocess.list2cmdline([str(exe), *args]))
                     block = c.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())) + "\0")
                     if not kernel.CreateProcessW(str(exe), command, None, None, True, 0x400, block, None,
                                                  c.byref(startup), c.byref(self.info)):

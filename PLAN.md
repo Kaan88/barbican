@@ -2848,6 +2848,15 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Ran the test 20 times in a row: 20 passes, 0.12-0.13 s each.
 - Merged origin/main `4ca39bc` (v34-htmlcard) as `45100b3a`; CHANGELOG.md and PLAN.md kept both sides. Windows passed 2,271 unit tests and both integration tests with 44 ignored. The release built with zero warnings, and the privacy check passed.
 
+## v35-fontpass — polish font pass
+
+- Compared Bulwark’s Tailwind and CSS with the approved desktop mockups. The [mismatch table and toolkit requests](docs/mockups/v35-fontpass.md) record sizes, weights, leading and spacing by view.
+- mdmail now scales caption and secondary type, wraps the reader subject on narrow panes, and gives larger type space in the sender header, composer, Settings heading, contact profile, Files and confirmation cards. Calendar chips and timed events fit their available height. Assistant controls align their label and icon on the same centre line.
+- Review pairs are in `../review/img/v35-fontpass/`. Chrome and mdmail run on unswitched private desktops with an isolated mockups demo profile. The dedicated reader probe exercises 200% text at 520 × 520. Windows system High Contrast was left at the host’s setting.
+- Windows passed 2,271 unit tests and both integration tests, with 43 ignored. The release build emitted zero warnings. All 256 probes across 30 review screens and 42 probes across 12 adjacent reader and responsive screens passed in light and dark, with no focus changes.
+- Merged `3c9477c9`. Form, Menu, Table and dialog control scaling are deferred under S-fontSize. Selectable-text line height is the active toolkit request. The merged release built without warnings, and Windows passed 2,271 unit tests and both integration tests, with 44 ignored.
+- The merged build passed all 298 probes across 42 light and dark screens on unswitched private desktops. The review pairs and reports are in `../review/img/v35-fontpass/merge-3c9477c/`.
+
 ## v35-pin6
 
 - Pin `mdshared-ui`, `mdshared-app` and the picture crate `mdshared-text` to toolkit main `562bbfb`.
@@ -2861,3 +2870,7 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - The Assistant gear opens a toolkit Popover for the current AI service and, where available, effort. It links to Settings → AI for provider setup. Escape closes a nested list before dismissing the popover, and dismissal restores keyboard focus to the gear.
 - Retain the toolkit pin at `562bbfb` and the default Reveal behavior. The flash recorder was not run in this round. Private-desktop captures are in `../review/img/v35-pin6/merge-3c9477c/`.
+
+### Merge at 42f4be7
+
+- Keep the Assistant provider box, context label and Actions font metrics from the font pass alongside the settings Popover and transcript Feed. Both lane probe sets run on private desktops. Review captures are in `../review/img/v35-pin6/merge-42f4be7/`.

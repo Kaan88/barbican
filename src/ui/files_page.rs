@@ -1356,8 +1356,11 @@ impl Page {
 
     /// The tiles: a folder or a file, its picture or icon, the name and the size.
     fn draw_grid(&mut self, p: &mut Painter, pal: &Palette, area: Rect, m: &Metrics) {
-        let (text, small) = (m.text, m.text_small);
+        let text = m.text;
         self.list_area = area;
+        let name_line = (text * 1.38).ceil();
+        let caption_line = (m.text_caption * 1.38).ceil();
+        let thumb_h = (TILE_H - 9.0 - 6.0 - name_line - 6.0 - caption_line - 9.0).min(104.0);
         let usable = (area.w - 32.0).max(0.0);
         self.cols = (((usable + GRID_GAP) / (148.0 + GRID_GAP)).floor() as usize).max(1);
         let tw = (usable - (self.cols as f32 - 1.0) * GRID_GAP) / self.cols as f32;
@@ -1375,11 +1378,11 @@ impl Page {
                     let (col, line) = (i % self.cols, i / self.cols);
                     let t = Rect::new(area.x + 16.0 + col as f32 * (tw + GRID_GAP), area.y + 12.0 + line as f32 * (TILE_H + GRID_GAP), tw, TILE_H);
                     if t.y > area.bottom() { break; }
-                    let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, 104.0);
+                    let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, thumb_h);
                     p.rbox(th, 6.0, c);
-                    let ny = th.bottom() + 6.0 + 9.0;
+                    let ny = th.bottom() + 6.0 + name_line / 2.0;
                     skeleton::bar(p, c, t.x + 9.0, ny, (t.w - 18.0) * [0.7, 0.5, 0.6][i % 3], 10.0);
-                    skeleton::bar(p, c, t.x + 9.0, ny + 9.0 + 6.0 + 8.0, (t.w - 18.0) * 0.45, 8.0);
+                    skeleton::bar(p, c, t.x + 9.0, ny + name_line / 2.0 + 6.0 + caption_line / 2.0, (t.w - 18.0) * 0.45, 8.0);
                     i += 1;
                 }
             }
@@ -1391,22 +1394,21 @@ impl Page {
             let selected = self.selected_keys.contains(&row.id);
             let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
             if selected { p.frame(t, 8.0, pal.on, mix(pal.on, pal.accent, 0.40)); } else if hot { p.rbox(t, 8.0, pal.hover); }
-            let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, 104.0);
+            let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, thumb_h);
             if !row.folder { p.frame(th, 6.0, pal.pane, pal.line); }
             let (icon, tint) = row_icon(row, &fs, pal);
             if !fs.show_thumbnails || !draw_thumb(&mut self.thumbs, p, &row.id, th.inset(1.0)) {
                 p.icon(icon, 40.0, th.cx(), th.cy(), tint);
             }
             if selected || hot { table::draw_check(p, pal, Rect::new(t.x + 6.0, t.y + 6.0, 32.0, 32.0), Tick::new(selected)); }
-            let ny = th.bottom() + 6.0 + 9.0;
+            let ny = th.bottom() + 6.0 + name_line / 2.0;
             p.text(Face::Ui, text, t.x + 9.0, ny, &row.name, if row.cut { pal.faint } else { pal.text }, t.w - 18.0);
             let sub = if row.folder { format!("{} \u{b7} {}", items_text(files::children(&row.id).len()), row.modified) } else { format!("{} \u{b7} {}", row.size, row.modified) };
-            p.text(Face::Ui, 11.5, t.x + 9.0, ny + 9.0 + 6.0 + 8.0, &sub, pal.muted, t.w - 18.0);
+            p.text(Face::Ui, m.text_caption, t.x + 9.0, ny + name_line / 2.0 + 6.0 + caption_line / 2.0, &sub, pal.muted, t.w - 18.0);
             self.hits.push((Hit::Row(i), t));
             self.hits.push((Hit::Check(i), Rect::new(t.x + 6.0, t.y + 6.0, 32.0, 32.0)));
         }
         p.restore(clip);
-        let _ = small;
         self.draw_scroll(p, pal, area);
     }
 
@@ -1462,8 +1464,9 @@ impl Page {
         let (icon, tint) = row_icon(&row, &fs, pal);
         if !fs.show_thumbnails || !self.draw_thumb(p, &row.id, prev.inset(1.0)) { p.icon(icon, 48.0, prev.cx(), prev.cy(), tint); }
         y = prev.bottom() + 14.0;
-        p.text(Face::Semibold, 15.0, x, y + 9.0, &row.name, pal.text, w);
-        y += 18.0 + 14.0;
+        let name_line = 18.0 * m.text_scale.max(1.0);
+        p.text(Face::Semibold, 15.0 * m.text_scale, x, y + name_line / 2.0, &row.name, pal.text, w);
+        y += name_line + 14.0;
         // the actions: Open, Download, more
         let open_w = p.measure(Face::Semibold, button::TEXT, "Open") + 24.0;
         let mut bx = x;
@@ -1491,13 +1494,14 @@ impl Page {
             ("Created", created),
             ("Location", files::location(&row.id)),
         ];
+        let fact_line = 18.0 * m.text_scale.max(1.0);
         for (i, (k, v)) in facts.iter().enumerate() {
             if v.is_empty() { continue; }
-            let cy = y + 8.0;
+            let cy = y + fact_line / 2.0 - 1.0;
             p.text(Face::Ui, text, x, cy, k, pal.muted, 96.0);
             let c = if *k == "Location" { pal.accent } else { pal.text };
             p.text(Face::Ui, text, x + 96.0 + 12.0, cy, v, c, w - 108.0);
-            y += 18.0 + if i + 1 < facts.len() { 6.0 } else { 0.0 };
+            y += fact_line + if i + 1 < facts.len() { 6.0 } else { 0.0 };
         }
     }
 

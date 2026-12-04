@@ -9,6 +9,18 @@ demo = "mockups"
 steps = ["head off", "settings open", "settings tab reading", "settings set disableThreading off",
          "settings close", "open 0", "sleep 1.5", 'reader ?? "conv":null', "quote", "sleep 0.5"]
 
+[[probe]]
+id = "font.reader-sender-top"
+kind = "edge"
+axis = "y"
+band = [743, 816]
+from = 136
+to = 185
+bg = "--page"
+expect = 149
+tol = 3
+delta = 55
+
 # no 1px frame round the body: no long vertical --line run in x 738-746, started anywhere in y 520-600 (below the banners, above the attachments); the mock's quote rail (kit .quoted, 3 px --line, x 742-744) is 38 long, a frame runs the body's height
 [[probe]]
 id = "B1.compose-top"

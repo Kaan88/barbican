@@ -5,6 +5,14 @@ theme = "light"
 steps = ["cal open", "cal view agenda", "sleep 1"]
 
 [[probe]]
+id = "font.agenda-day-label"
+kind = "ink-width"
+rect = [298, 102, 520, 121]
+expect = 165
+tol = 8
+delta = 35
+
+[[probe]]
 id = "CAL.head-bottom"
 pkg = "CAL"
 kind = "edge"

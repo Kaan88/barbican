@@ -1958,7 +1958,7 @@ impl Page {
         if self.view == View::Tasks {
             let tt = self.tasks_title();
             let tx = head.x + 16.0;
-            let tw = p.text(Face::Semibold, 20.0, tx, cy, &tt, pal.text, (end - tx - 8.0).max(0.0));
+            let tw = p.text(Face::Semibold, 20.0 * m.text_scale, tx, cy, &tt, pal.text, (end - tx - 8.0).max(0.0));
             let open = self.tasks.iter().filter(|t| !t.done).count();
             p.text(Face::Ui, m.text_small, tx + tw + 12.0, cy + 1.0, &format!("{open} open"), pal.muted, (end - tx - tw - 20.0).max(0.0));
         } else {
@@ -1985,7 +1985,7 @@ impl Page {
             if shown < 3 { self.toolbar_hidden.push(("Go to today".into(), MenuAct::GoToday)); }
             let title = self.title();
             let tx = x + 8.0;
-            let tw = p.text(Face::Semibold, 20.0, tx, cy, &title, pal.text, (end - 8.0 - tx).max(0.0));
+            let tw = p.text(Face::Semibold, 20.0 * m.text_scale, tx, cy, &title, pal.text, (end - 8.0 - tx).max(0.0));
             if let Some(h) = self.hidden_hint() {
                 let hx = tx + tw + 12.0;
                 if hx < end - 40.0 { p.text(Face::Ui, m.text_small, hx, cy + 1.0, &h, pal.muted, end - 16.0 - hx); }
@@ -2414,14 +2414,17 @@ impl Page {
         let (title_ink, sub_ink) = if self.tinted || dragging { (pal.text, pal.muted) } else { (ink, mix(c, ink, 0.85)) };
         let clip = p.clip(r);
         let tx = r.x + 8.0;
-        let mut ty = r.y + 11.0;
+        let title_size = m.text_small.min((r.h - 2.0) / 1.3);
+        let title_line = (title_size * 1.3).ceil();
+        let caption_line = (m.text_caption * 1.3).ceil();
+        // Short events keep one complete title line. Larger events can fit the time too.
+        let ty = r.y + (3.0 + title_line / 2.0).min(r.h / 2.0);
         let w = r.w - 12.0;
-        p.text(Face::Semibold, m.text_small, tx, ty, &o.title, title_ink, w);
-        if r.h >= 34.0 {
-            ty += 15.0;
+        p.text(Face::Semibold, title_size, tx, ty, &o.title, title_ink, w);
+        if r.h >= 3.0 + title_line + caption_line + 3.0 {
             let range = self.fmt.time_range(o.start, o.end);
             let sub = if o.location.is_empty() { range } else { format!("{range} \u{b7} {}", o.location) };
-            p.text(Face::Ui, 11.5, tx, ty, &sub, sub_ink, w);
+            p.text(Face::Ui, m.text_caption, tx, r.y + 3.0 + title_line + caption_line / 2.0, &sub, sub_ink, w);
         }
         p.restore(clip);
         self.hits.push((Hit::Event(o.id.clone()), r));
@@ -2440,6 +2443,7 @@ impl Page {
     /// events in month view may draw a one-day timed event as coloured text or a dot and text,
     /// with no fill (Bulwark EventCard "span", event-card.tsx:363).
     fn draw_chip(&mut self, p: &mut Painter, pal: &Palette, r: Rect, o: &Occ, m: &Metrics, month: bool) {
+        let caption = m.text_caption.min((r.h - 2.0) / 1.38);
         let c = self.color_of_occ(o);
         let sel = self.sel.as_deref() == Some(o.id.as_str()) || self.ctx_target(&o.id);
         let one_day_timed = !o.all_day && o.kind == 0 && o.end - o.start < Duration::days(1) && (o.end - Duration::seconds(1)).date() <= o.start.date();
@@ -2453,10 +2457,10 @@ impl Page {
             // the time where there is room for it (Bulwark @min-[5.5rem])
             if r.w >= 88.0 {
                 let t = self.fmt.time(o.start);
-                x += p.text(Face::Ui, 11.5, x, r.cy(), &t, pal.muted, r.right() - x) + 5.0;
+                x += p.text(Face::Ui, caption, x, r.cy(), &t, pal.muted, r.right() - x) + 5.0;
             }
             let ink = if style == 1 { readable_tint(c, pal.text, &[pal.page, mix(pal.page, pal.text, 0.03), pal.hover]) } else { pal.text };
-            p.text(Face::Semibold, 11.5, x, r.cy(), &o.title, ink, (r.right() - x - 4.0).max(0.0));
+            p.text(Face::Semibold, caption, x, r.cy(), &o.title, ink, (r.right() - x - 4.0).max(0.0));
             self.hits.push((Hit::Event(o.id.clone()), r));
             return;
         }
@@ -2476,12 +2480,11 @@ impl Page {
             if self.tinted { p.rbox(Rect::new(x, r.cy() - 3.5, 7.0, 7.0), 1.5, c); x += 12.0; }
             if self.month_time {
                 let t = self.fmt.time(o.start);
-                x += p.text(Face::Ui, 11.5, x, r.cy(), &t, if self.tinted { pal.muted } else { mix(c, ink, 0.85) }, r.right() - x) + 5.0;
+                x += p.text(Face::Ui, caption, x, r.cy(), &t, if self.tinted { pal.muted } else { mix(c, ink, 0.85) }, r.right() - x) + 5.0;
             }
         }
-        p.text(Face::Ui, 11.5, x, r.cy(), &o.title, text_ink, (r.right() - x - 4.0).max(0.0));
+        p.text(Face::Ui, caption, x, r.cy(), &o.title, text_ink, (r.right() - x - 4.0).max(0.0));
         self.hits.push((Hit::Event(o.id.clone()), r));
-        let _ = m;
     }
 
     // ---------------- month ----------------
@@ -2650,7 +2653,7 @@ impl Page {
             if !r.header.is_empty() {
                 let h = Rect::new(area.x, y, area.w, 36.0 * scale);
                 if h.bottom() > area.y && h.y < area.bottom() {
-                    p.text(Face::Semibold, m.text, h.x + 20.0, h.cy(), &r.header, if r.today { pal.accent } else { pal.muted }, h.w - 40.0);
+                    p.text(Face::Semibold, m.text_label, h.x + 16.0, h.cy(), &r.header, if r.today { pal.accent } else { pal.muted }, h.w - 32.0);
                 }
                 y += 36.0 * scale;
             }

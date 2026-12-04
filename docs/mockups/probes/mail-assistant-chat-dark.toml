@@ -84,3 +84,26 @@ rect = [911, 228, 1160, 314]
 token = "--line"
 ctol = 3
 min = 250
+
+[[probe]]
+id = "font.assistant-provider-top"
+kind = "edge"
+axis = "y"
+band = [1068, 1168]
+from = 98
+to = 114
+expect = 102
+tol = 1
+delta = 45
+
+[[probe]]
+id = "font.reader-subject-top-after-dock"
+kind = "edge"
+axis = "y"
+band = [605, 700]
+from = 88
+to = 133
+bg = "--page"
+expect = 111
+tol = 3
+delta = 45

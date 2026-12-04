@@ -7,6 +7,18 @@ steps = ["settings open", "settings tab appearance", "settings set showFolderTot
          "theme dark", "open 0", "sleep 1.5", 'reader ?? "conv":null', "theme light", "sleep 1.5"]
 
 [[probe]]
+id = "font.reader-sender-top"
+kind = "edge"
+axis = "y"
+band = [743, 816]
+from = 136
+to = 185
+bg = "--page"
+expect = 149
+tol = 3
+delta = 55
+
+[[probe]]
 id = "A1.page-left"
 pkg = "A1"
 kind = "color"
@@ -39,7 +51,7 @@ id = "A1.attachment-x"
 pkg = "A1"
 kind = "edge"
 axis = "x"
-line = 640
+band = [624, 666]
 from = 680
 to = 900
 bg = "--page"
