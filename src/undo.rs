@@ -160,14 +160,17 @@ impl Stack {
         keep
     }
 
-    pub fn completed(&mut self, seq: u64, ids: &[String], receipts: &std::collections::HashMap<String, Value>) {
+    pub fn completed(&mut self, seq: u64, ids: &[String], receipts: &std::collections::HashMap<String, Value>,
+                     destinations: &std::collections::HashMap<String, Value>) {
         if let Some((_, _, Entry::Mail(u))) = self.items.iter_mut().find(|(s, _, _)| *s == seq) {
             let ids: std::collections::HashSet<_> = ids.iter().map(String::as_str).collect();
             u.pending.retain(|id| !ids.contains(id.as_str()));
             for (_, message) in &mut u.rows {
                 if let Some(row) = message["id"].as_str().filter(|row| ids.contains(row)) {
-                    if let Some(receipt) = receipts.get(crate::unified::real_id(row)) {
+                    let real = crate::unified::real_id(row);
+                    if let (Some(receipt), Some(destination)) = (receipts.get(real), destinations.get(real)) {
                         message["__scopedRestore"] = receipt.clone();
+                        message["__restoreDestination"] = destination.clone();
                     }
                 }
             }

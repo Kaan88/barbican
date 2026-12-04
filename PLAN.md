@@ -2600,5 +2600,29 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Full-only contact addresses survive trimmed-equivalent or empty street edits. A replacement street can replace the original formatted value.
 - This and following supports simple daily, weekly, monthly and yearly rules. Plain byDay is limited to frequencies where expansion honors it.
 - Each interrupted split has a notice with the original title and cutoff date. Finish split checks the recorded successor before previewing the change. Keep original and Open series target the selected journal.
-- Origin/main remained at `1f16055`. Windows passed 2,317 unit and two integration tests, with 44 ignored in the full run. The release built with zero warnings.
+- Merged origin/main at `48cc71f`. Windows passed 2,330 unit and two integration tests, with 46 ignored in the full run. The release built with zero warnings.
 - All eight probes passed across four light and dark background captures. The calendar click-through opened and cleared the second journal, then finished the first. Composites are under `../review/img/v34-datasafe/round4/`.
+
+## v34-mailsafe — concurrent mail and draft writes (2026-12-04)
+
+- Empty Trash and Junk confirm a fixed ID list. Permanent Delete and Empty recheck mailbox memberships and the Email state in each batch, and report skipped messages.
+- Conversation Undo records each destination and restores only messages still there. It rereads memberships on a state conflict. Retention checks the account’s current setting, consent and revision before each destroy batch.
+- Undo Send keeps the canceled message on the server until Drafts restoration is acknowledged. Retry uses the canceled submission, and a concurrently opened composer stays open.
+- Draft replacement carries current memberships and untouched keywords through a guarded create. Attachment fingerprints include the part identities. Recovery writes retry without advancing the content key after a disk error.
+- Draft creates and submissions persist an operation ID before writing. An uncertain reply is checked by Message-ID or submission Email ID. Sending stays in a checking state while the outcome is unknown.
+- Fault-injection tests cover all eight paths. The loopback Alice and Bob run exercised Empty and permanent Delete, restoration of a canceled send after refusal, and conversation Undo after a second client moved messages. Both accounts matched their starting fixtures afterward.
+- Four light and dark background probes cover the Empty confirmation and Undo Send Retry toast. In the background demo, Retry restored the canceled message while the new composer kept its subject and body.
+
+### Astra recheck of 0b2839d
+
+- Permanent deletion carries each confirmed membership set and its deletion reason. The global permanent setting works from any folder and skips messages whose folders changed.
+- Ambiguous submission responses retain the operation journal and leave Send in checking. A pre-dispatch failure clears its create journal. A confirmed lost reply retires a previous draft only while its journaled version still matches.
+- Recovered edits get a separate draft when the earlier send is confirmed. Undo Send retry belongs to its submission. Restored draft IDs, attachments and subsequent writes stay in the submission account.
+- Retention reads the server’s folder roles before every destroy batch. A failed pre-send recovery write leaves the composer editable and requires a fresh write or explicit Send anyway.
+- The Retry toast stays available through other notifications. After the oldest pending restore succeeds, Retry advances to the next submission.
+
+
+### Astra round-three recheck
+
+- Explicit submission refusals show the server error and free Send for a new attempt. Send anyway uses the approved message and schedule without repeating the warnings.
+- Recovery preserves the read-receipt flag, tags and sender options. Its fingerprint follows the restored content, and a failed recovery cleanup keeps the journal and reuses the separate draft on retry.

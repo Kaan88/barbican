@@ -130,9 +130,9 @@ impl Shell {
     fn undo_mail(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, u: MailUndo) {
         self.hide_undo_mail_toast(seq);
         self.rx.last = format!("undo {} {}", u.action, u.ids().join(","));
-        if let Some(role) = conversation_restore_role(&u) {
+        if u.rows.iter().any(|(_, m)| m.get("__restoreDestination").is_some()) {
             if let Session::Live { client, user } = &self.session {
-                self.undo_conversation_move(cx, &u, role, client.clone(), user.clone());
+                self.undo_conversation_move(cx, &u, client.clone(), user.clone());
                 return;
             }
         }
@@ -162,7 +162,7 @@ impl Shell {
     }
 
     /// Wait for the server's current memberships before restoring conversation moves.
-    fn undo_conversation_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo, role: &'static str, client: Arc<jmap::Client>, user: String) {
+    fn undo_conversation_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo, client: Arc<jmap::Client>, user: String) {
         use super::reader_actions::{pool_login, queue_restore, undo_groups, RestoreGuard};
         let loaded = mail::mailboxes().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect::<Vec<_>>();
         let inbox = mail::role_folder("inbox");
@@ -180,7 +180,7 @@ impl Shell {
                 }
                 progress.0 -= 1;
                 if progress.0 != 0 { return; }
-                sh.status = conversation_undo_status(role, progress.1, &progress.2);
+                sh.status = conversation_undo_status(progress.1, &progress.2);
                 sh.reload_folders();
                 sh.sync_list();
                 cx.request_redraw_all();
@@ -188,7 +188,7 @@ impl Shell {
         };
         self.status = "Restoring messages…".into();
         for (ids, patches) in groups {
-            if let Err(error) = queue_restore(crate::writeq::global(), &client, &user, &ids, patches, RestoreGuard::InFolder(role), pool_login, done.clone()) {
+            if let Err(error) = queue_restore(crate::writeq::global(), &client, &user, &ids, patches, RestoreGuard::Conversation, pool_login, done.clone()) {
                 done(Err(error));
             }
         }
@@ -296,23 +296,16 @@ impl Shell {
     }
 }
 
-fn conversation_restore_role(u: &MailUndo) -> Option<&'static str> {
-    if !u.rows.iter().any(|(_, m)| m.get("__scopedRestore").is_some()) { return None; }
-    match u.action.as_str() { "delete" => Some("trash"), "spam" => Some("junk"), _ => None }
-}
-
-fn conversation_undo_status(role: &str, skipped: usize, errors: &[String]) -> String {
+fn conversation_undo_status(skipped: usize, errors: &[String]) -> String {
     let mut status = if errors.is_empty() { "Action undone".into() } else { undo_error(&errors.join("; ")) };
     if skipped > 0 {
         let noun = if skipped == 1 { "message" } else { "messages" };
-        let folder = if role == "trash" { "Trash" } else { "Junk" };
-        let skipped = format!("Skipped {skipped} {noun} no longer in {folder}");
+        let skipped = format!("Skipped {skipped} {noun} because their folders changed.");
         if errors.is_empty() { return skipped; }
         status.push_str(&format!(" · {skipped}"));
     }
     status
 }
-
 /// How soon a second Ctrl+Z skips the entry the first one refused.
 const SKIP_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 

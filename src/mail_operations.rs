@@ -1,0 +1,178 @@
+//! Durable IDs for JMAP creates whose HTTP response can be lost.
+//! Only operation metadata is stored locally. Mail content stays in the draft store or on JMAP.
+use crate::jmap::{Client, Outgoing};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+
+static ACTIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(crate) const SEND_UNKNOWN: &str = "Sending status unknown — checking…";
+pub(crate) const DRAFT_UNKNOWN: &str = "Draft save status unknown. Checking for the server copy…";
+
+#[derive(Clone)]
+pub(crate) enum Phase {
+    Create,
+    Submit(String),
+    Saved(String),
+    Sent(String),
+}
+
+pub(crate) enum RecoveredSend {
+    None,
+    Draft(String),
+    Sent { same_content: bool },
+}
+
+pub(crate) struct Operation {
+    path: PathBuf,
+    pub message_id: String,
+    content: String,
+    draft_content: String,
+    pub same_content: bool,
+    pub same_draft: bool,
+    pub original: Option<Value>,
+    pub phase: Option<Phase>,
+}
+
+fn digest(value: impl AsRef<[u8]>) -> String { format!("{:x}", Sha256::digest(value)) }
+
+fn draft_fields(o: &Outgoing) -> Value {
+    let attachments = o.attachments.iter().map(|a| json!([a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
+    let inline = o.inline.iter().map(|(cid, a)| json!([cid, a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
+    json!({
+        "from": o.from, "override": o.from_override, "subAddress": o.sub_address,
+        "identity": o.identity_id, "to": o.to, "cc": o.cc, "bcc": o.bcc, "subject": o.subject,
+        "text": o.text, "html": o.html, "attachments": attachments, "inline": inline,
+        "inReplyTo": o.in_reply_to, "references": o.references, "answering": o.answering,
+        "forwarding": o.forwarding, "receipt": o.read_receipt, "priority": o.priority,
+        "classification": o.classification.map(|label| label.name()), "keywords": o.keywords,
+        "missing": o.missing_attachments, "signature": o.draft_signature
+    })
+}
+
+impl Operation {
+    pub fn open(c: &Client, kind: &str, o: &Outgoing, replace: Option<&str>) -> Result<Self, String> {
+        let draft = draft_fields(o);
+        let exact_draft = digest(draft.to_string());
+        // Compare recovered content in the same form as the editor restores it. Keep the
+        // exact message fingerprint for Send retries and for matching older journals.
+        let draft_content = if kind == "send" {
+            let recovered = crate::recovery::Entry::from_outgoing("", "", "", "", 0, o).to_outgoing();
+            digest(draft_fields(&recovered).to_string())
+        } else { exact_draft.clone() };
+        let content = digest(json!([draft, o.hold_seconds, o.send_at]).to_string());
+        // Older unscoped journals used this digest as their file name.
+        let mut legacy = draft;
+        legacy["hold"] = json!(o.hold_seconds);
+        legacy["at"] = json!(o.send_at);
+        let legacy_content = digest(legacy.to_string());
+        let scope = o.operation_scope.as_deref().or(replace).unwrap_or(&legacy_content);
+        let name = digest(json!([c.state_key(), kind, scope]).to_string());
+        let file = format!("{name}.json");
+        let root = crate::config_dir();
+        let current = root.join("mail-operations").join(&file);
+        let legacy = root.join("recovery").join("mail-operations").join(file);
+        let unknown = if kind == "send" { SEND_UNKNOWN } else { DRAFT_UNKNOWN };
+        // The send journal has its own directory so a blocked recovery file does not block
+        // Send anyway. Continue to reconcile journals left under the earlier directory.
+        let path = match legacy.try_exists() {
+            Ok(true) => legacy,
+            Ok(false) => current,
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => current,
+            Err(_) => return Err(unknown.into()),
+        };
+        if !ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) { return Err(unknown.into()); }
+        let mut op = Self { path, message_id: String::new(), content, draft_content,
+            same_content: true, same_draft: true, original: None, phase: None };
+        match std::fs::read_to_string(&op.path) {
+            Ok(text) => {
+                let data: Value = serde_json::from_str(&text).map_err(|_| unknown)?;
+                let invalid = unknown;
+                op.message_id = data["messageId"].as_str().filter(|s| !s.is_empty()).ok_or(invalid)?.into();
+                let stored = data["content"].as_str().ok_or(invalid)?;
+                op.same_content = stored == op.content || stored == legacy_content;
+                op.same_draft = data["draftContent"].as_str()
+                    .map_or(op.same_content, |hash| hash == op.draft_content || hash == exact_draft);
+                op.content = stored.to_string();
+                op.draft_content = data["draftContent"].as_str().unwrap_or("").to_string();
+                op.original = data["original"].as_object().map(|object| Value::Object(object.clone()));
+                op.phase = Some(match data["phase"].as_str() {
+                    Some("create") => Phase::Create,
+                    Some("submit") => Phase::Submit(object_id(&data).ok_or(invalid)?.into()),
+                    Some("saved") => Phase::Saved(object_id(&data).ok_or(invalid)?.into()),
+                    Some("sent") => Phase::Sent(object_id(&data).ok_or(invalid)?.into()),
+                    _ => return Err(invalid.into()),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut random = [0u8; 16];
+                getrandom::getrandom(&mut random).map_err(|_| "Could not generate a mail operation ID.")?;
+                let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+                op.message_id = format!("{token}@mdmail.invalid");
+            }
+            Err(_) => return Err(unknown.into()),
+        }
+        Ok(op)
+    }
+
+    pub fn record(&mut self, phase: Phase) -> Result<(), String> {
+        let (name, email) = match &phase {
+            Phase::Create => ("create", None),
+            Phase::Submit(id) => ("submit", Some(id)),
+            Phase::Saved(id) => ("saved", Some(id)),
+            Phase::Sent(id) => ("sent", Some(id)),
+        };
+        let data = json!({"messageId": self.message_id, "content": self.content, "draftContent": self.draft_content,
+            "phase": name, "emailId": email, "original": self.original});
+        crate::settings::write_text(&self.path, &data.to_string()).map_err(|_| "Could not save the mail operation on this device.")?;
+        self.phase = Some(phase);
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        self.phase = None;
+    }
+}
+
+fn object_id(data: &Value) -> Option<&str> { data["emailId"].as_str().filter(|id| !id.is_empty()) }
+
+impl Drop for Operation {
+    fn drop(&mut self) { ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.path); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sent_rich_draft_with_delivery_options_matches_its_disk_recovery() {
+        let client = Client::fake("https://recovered-receipt.example.test", "a", &[], |_| unreachable!());
+        let mut sent = Outgoing {
+            operation_scope: Some("receipt-test".into()),
+            from: "Sender <sender@example.test>".into(), to: "to@example.test".into(),
+            subject: "Recovery options".into(), text: "Bold and plain".into(),
+            html: Some("<div><strong>Bold</strong> and plain</div>".into()),
+            identity_id: Some("identity-id".into()), sub_address: Some("sender+tag@example.test".into()),
+            read_receipt: true, keywords: vec!["$flagged".into()], hold_seconds: 5, ..Default::default()
+        };
+        let path = crate::config_dir().join("recovery-option-test").join("drafts.json");
+        let entry = crate::recovery::Entry::from_outgoing("receipt-test", "a", "Draft", "", 0, &sent);
+        crate::recovery::put_at(&path, entry).unwrap();
+        let entry = crate::recovery::read_at(&path).remove(0);
+        let restored = entry.to_outgoing();
+        assert!(restored.read_receipt);
+        assert_eq!(restored.keywords, sent.keywords);
+        assert_eq!(restored.sub_address, sent.sub_address);
+        assert_eq!(restored.identity_id, sent.identity_id);
+        let mut operation = Operation::open(&client, "send", &sent, None).unwrap();
+        operation.record(Phase::Sent("submission".into())).unwrap();
+        drop(operation);
+        assert!(matches!(client.recovered_send(&restored).unwrap(), RecoveredSend::Sent { same_content: true }));
+        sent.subject.push_str(" edited");
+        assert!(matches!(client.recovered_send(&sent).unwrap(), RecoveredSend::Sent { same_content: false }));
+    }
+}

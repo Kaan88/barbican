@@ -41,11 +41,13 @@ pub(super) struct Toasts {
     undo_next: Option<(u64, &'static str)>,
     /// The mail action toasts up: (toast key, undo entry).
     undo_keys: Vec<(u64, u64)>,
+    send_restore: Vec<(u64, String)>,
+    send_restore_toast: Option<(u64, u64)>,
 }
 
 impl Toasts {
     pub(super) fn new() -> Toasts {
-        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, undo_next: None, undo_keys: Vec::new() }
+        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, undo_next: None, undo_keys: Vec::new(), send_restore: Vec::new(), send_restore_toast: None }
     }
 
     /// The status line changed to `next` (None: cleared). The old line's toast goes when the line
@@ -64,6 +66,19 @@ impl Toasts {
 
     /// The status line about to be set is mail action `seq`'s, shown with `glyph` and an Undo link.
     pub(super) fn offer_undo(&mut self, seq: u64, glyph: &'static str) { self.undo_next = Some((seq, glyph)); }
+
+    /// Keep one visible Retry for the oldest pending restore, even if ordinary toasts
+    /// bumped it out of the stack. Resolving it brings the next submission's Retry up.
+    fn sync_send_restore(&mut self) {
+        let pending = self.send_restore.first().map(|(id, _)| *id);
+        if self.send_restore_toast.is_some_and(|(id, key)|
+            Some(id) == pending && self.stack.current().any(|(shown, _)| shown == key)) { return; }
+        if let Some((_, key)) = self.send_restore_toast.take() { self.stack.hide(key); }
+        if let Some((id, error)) = self.send_restore.first() {
+            let key = self.stack.push(Toast::new(error.clone()).glyph(WARN).action("Retry"), None);
+            self.send_restore_toast = Some((*id, key));
+        }
+    }
 
     /// The toast key of undo entry `seq`, while its toast is up.
     fn undo_key(&self, seq: u64) -> Option<u64> { self.undo_keys.iter().find(|x| x.1 == seq).map(|x| x.0) }
@@ -130,10 +145,31 @@ impl Shell {
                 self.toasts.stack.replace(k, toast, None);
             }
         }
+        self.toasts.sync_send_restore();
         if self.toasts.stack.tick(now) { cx.request_redraw_all(); }
         if let Some(at) = self.toasts.stack.deadline() {
             self.timers.arm_in(Timer::Toast, cx.now(), at.saturating_duration_since(now));
         }
+    }
+
+    pub(super) fn offer_send_restore_retry(&mut self, submission: u64, error: &str) {
+        self.toasts.send_restore.retain(|(id, _)| *id != submission);
+        if !self.undo_offered() {
+            self.toasts.status_changed(None, false);
+            self.toasts.seen = error.to_string();
+        }
+        self.toasts.send_restore.push((submission, error.to_string()));
+        self.toasts.sync_send_restore();
+    }
+
+    pub(super) fn hide_send_restore_retry(&mut self, submission: u64) {
+        self.toasts.send_restore.retain(|(id, _)| *id != submission);
+        self.toasts.sync_send_restore();
+    }
+
+    pub(super) fn visible_send_retry(&self) -> Option<u64> {
+        let (id, key) = self.toasts.send_restore_toast?;
+        self.toasts.hits.iter().any(|(shown, toast)| *shown == key && toast.action.is_some()).then_some(id)
     }
 
     /// The toast for the status line now; `closable` gives it a close button (a problem, or a
@@ -144,7 +180,7 @@ impl Shell {
 
     /// The Undo toast goes when its offer is over.
     fn hide_undo_toast(&mut self) {
-        if let Some(k) = self.toasts.stack.find(|t| t.text() == "Message sent.").map(|(k, _)| k) { self.toasts.stack.hide(k); }
+        if let Some(k) = self.toasts.stack.find(|t| t.text().ends_with("Message sent.")).map(|(k, _)| k) { self.toasts.stack.hide(k); }
     }
 
     /// The timer: a toast's time is up. When it was the status line's own, the line is empty again.
@@ -165,6 +201,8 @@ impl Shell {
         let pal = self.col.pal;
         let hover = match self.hover {
             Some(Target::Undo) => self.toasts.key.map(|k| (k, ToastHit::Action)),
+            Some(Target::RetryUndoSend(submission)) => self.toasts.send_restore_toast
+                .filter(|(id, _)| *id == submission).map(|(_, key)| (key, ToastHit::Action)),
             Some(Target::UndoMail(seq)) => self.toasts.undo_key(seq).map(|k| (k, ToastHit::Action)),
             Some(Target::ToastClose(k)) => Some((k, ToastHit::Close)),
             _ => None,
@@ -196,7 +234,14 @@ impl Shell {
             if !self.toasts.stack.current().any(|(k, _)| k == *key) { continue; }
             match rt.hit(x, y) {
                 Some(ToastHit::Action) if Some(*key) == undo_key => return Some(Target::Undo),
-                Some(ToastHit::Action) => if let Some(seq) = self.toasts.undo_keys.iter().find(|x| x.0 == *key).map(|x| x.1) { return Some(Target::UndoMail(seq)); },
+                Some(ToastHit::Action) => {
+                    if let Some((id, _)) = self.toasts.send_restore_toast.filter(|(_, toast)| toast == key) {
+                        return Some(Target::RetryUndoSend(id));
+                    }
+                    if let Some((_, seq)) = self.toasts.undo_keys.iter().find(|(toast, _)| toast == key) {
+                        return Some(Target::UndoMail(*seq));
+                    }
+                }
                 Some(ToastHit::Close) => return Some(Target::ToastClose(*key)),
                 _ => {}
             }
@@ -286,6 +331,25 @@ fn preview_has_latest_undo(stack: &crate::undo::Stack, now: Instant, send_live: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_restore_failures_keep_distinct_retry_actions_after_toast_eviction() {
+        let mut toasts = Toasts::new();
+        let error = "Could not restore to Drafts.".to_string();
+        toasts.send_restore = vec![(1, error.clone()), (2, error)];
+        toasts.sync_send_restore();
+        let first = toasts.send_restore_toast.unwrap();
+        for n in 0..4 { toasts.stack.push(Toast::new(format!("Ordinary toast {n}")), None); }
+        toasts.sync_send_restore();
+        let restored = toasts.send_restore_toast.unwrap();
+        assert_eq!(restored.0, 1);
+        assert_ne!(restored.1, first.1);
+        toasts.send_restore.remove(0);
+        toasts.sync_send_restore();
+        let next = toasts.send_restore_toast.unwrap();
+        assert_eq!(next.0, 2);
+        assert_ne!(next.1, restored.1);
+    }
 
     #[test]
     fn files_preview_only_routes_undo_to_the_latest_action_with_a_toast() {

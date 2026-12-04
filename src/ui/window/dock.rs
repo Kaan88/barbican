@@ -58,6 +58,7 @@ pub(super) struct Dock {
     /// The open composer's recovery entry (`crate::recovery`) and the content it holds.
     rec_written: Option<String>,
     rec_key: u64,
+    rec_slots: HashSet<u64>,
     /// Drafts the last run left unsaved, offered (Restore or Discard) at the dock.
     pub recovered: Vec<crate::recovery::Entry>,
 }
@@ -130,7 +131,9 @@ impl Shell {
         let save = if crate::autosave::in_flight() { Save::Waiting(crate::autosave::gen()) }
             else if has_draft && crate::autosave::is_saved(key) { Save::Saved }
             else { Save::Unsaved };
-        let out = compose::outgoing(&f);
+        let mut out = compose::outgoing(&f);
+        if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
+        out.operation_scope = Some(k.recovery.clone());
         let doc = crate::rte::doc();
         let Some(mut comp) = self.composer.take() else { return true };
         comp.suspend_writing();
@@ -146,12 +149,13 @@ impl Shell {
         if saved { self.rec_remove_slot(id); } else { self.rec_put_slot(id); }
         // the open composer's state goes (the slot has it); the next composer starts clean
         self.files.picker = None;
-        self.timers.cancel(Timer::Autosave);
+        if self.dock.rec_slots.is_empty() { self.timers.cancel(Timer::Autosave); }
+        else { self.timers.arm(Timer::Autosave, cx.now()); }
         self.timers.cancel(Timer::SendWait);
         crate::autosave::reset();
         compose::reset();
         if unsaved { self.park_save(cx, id); }
-        self.status = PARKED_NOTE.into();
+        self.status = if self.dock.rec_slots.contains(&id) { crate::recovery::WRITE_FAILED } else { PARKED_NOTE }.into();
         self.focus.focus(if self.list_shown() { Fid::List } else { Fid::Reader });
         cx.request_redraw_all();
         true
@@ -183,17 +187,55 @@ impl Shell {
                 let c = client.clone();
                 let replace = o.replaces_draft.clone();
                 std::thread::spawn(move || {
-                    let r = c.save_draft(&o, replace.as_deref(), &protected);
+                    use crate::mail_operations::RecoveredSend;
+                    let writing = c.in_account(o.mail_account.as_deref());
+                    let outcome = writing.recovered_send(&o);
+                    let sent = matches!(outcome, Ok(RecoveredSend::Sent { .. }));
+                    let r = outcome.and_then(|outcome| match outcome {
+                        RecoveredSend::Sent { same_content: true } => Ok(None),
+                        RecoveredSend::Sent { same_content: false } => {
+                            writing.save_recovered_edit(&o, &protected).map(Some)
+                        }
+                        RecoveredSend::Draft(id) => {
+                            o.replaces_draft = Some(id.clone());
+                            writing.save_draft(&o, Some(&id), &protected).map(Some)
+                        }
+                        RecoveredSend::None => writing.save_draft(&o, replace.as_deref(), &protected).map(Some),
+                    });
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        sh.park_saved(cx, id, r.map(|d| (d, key)));
+                        match r {
+                            Ok(None) => {
+                                let Some(slot) = sh.dock.slot(id) else { return };
+                                if slot.key != key {
+                                    slot.state.clear_draft_id();
+                                    slot.out.replaces_draft = None;
+                                    sh.rec_put_slot(id);
+                                    sh.park_save(cx, id);
+                                    return;
+                                }
+                                if let Some(scope) = o.operation_scope.as_deref() {
+                                    let _ = writing.finish_recovered_send(scope, crate::recovery::remove_checked);
+                                }
+                                sh.dock.rec_slots.remove(&id);
+                                sh.dock.slots.retain(|s| s.id != id);
+                                sh.refresh_protected_drafts();
+                                sh.status = "The server confirmed that the recovered message was sent.".into();
+                                sh.reload_folders();
+                                sh.sync_list();
+                                sh.quit_when_done(cx);
+                                cx.request_redraw_all();
+                            }
+                            Ok(Some(draft)) => sh.park_saved(cx, id, Ok((draft, key)), sent.then_some(writing.as_ref())),
+                            Err(error) => sh.park_saved(cx, id, Err(error), None),
+                        }
                     });
                 });
             }
             Session::Demo { .. } => {
                 self.demo_out.drafts += 1;
                 let d = format!("demo-draft-{}", self.demo_out.drafts);
-                self.park_saved(cx, id, Ok((d, key)));
+                self.park_saved(cx, id, Ok((d, key)), None);
             }
             Session::Restoring | Session::SignIn(_) => {}
         }
@@ -201,7 +243,7 @@ impl Shell {
     }
 
     /// A save of parked draft `id` landed: `Ok((draft id, content key saved))`.
-    fn park_saved(&mut self, cx: &mut Cx<'_, Msg>, id: u64, r: Result<(String, u64), String>) {
+    fn park_saved(&mut self, cx: &mut Cx<'_, Msg>, id: u64, r: Result<(String, u64), String>, confirmed_send: Option<&jmap::Client>) {
         if r.is_err() { compose::note_save_failed(); }
         let quitting = self.comp.quitting;
         let Some(s) = self.dock.slot(id) else { return };
@@ -217,7 +259,15 @@ impl Shell {
         let (save, then) = parked::on_saved(res, s.key, s.then);
         s.save = save;
         s.then = then;
-        if s.save == Save::Saved { let r = s.comp.recovery.clone(); crate::recovery::remove(&r); }
+        if s.save == Save::Saved {
+            let recovery = &s.comp.recovery;
+            if let Some(client) = confirmed_send {
+                let _ = client.finish_recovered_send(recovery, crate::recovery::remove_checked);
+                self.status = "Earlier message sent. Your edits were saved as a separate draft.".into();
+            } else {
+                crate::recovery::remove(recovery);
+            }
+        }
         // newer content than the save carried: the rest goes now; nothing reopens while quitting
         match parked::next_after_save(&s.save, s.then, quitting) {
             parked::Next::Resave => self.park_save(cx, id),
@@ -244,7 +294,7 @@ impl Shell {
         let Some(id) = self.dock.slots.iter().find(|s| s.save == Save::Waiting(gen)).map(|s| s.id) else { return false };
         // a failed autosave: the slot saves its whole content itself
         let res = match r { Ok(d) => Ok((d.clone(), key)), Err(_) => { if let Some(s) = self.dock.slot(id) { s.save = Save::Unsaved; } self.park_save(cx, id); return true; } };
-        self.park_saved(cx, id, res);
+        self.park_saved(cx, id, res, None);
         true
     }
 
@@ -262,6 +312,7 @@ impl Shell {
         if self.composer.is_some() && !self.park(cx) { return; }
         let Some(i) = self.dock.slots.iter().position(|s| s.id == id) else { return };
         let s = self.dock.slots.remove(i);
+        self.dock.rec_slots.remove(&id);
         let saved = s.save == Save::Saved;
         // the reply goes under its message again when that one is in the list (else full)
         let of = s.comp.of.clone();
@@ -341,6 +392,7 @@ impl Shell {
         let busy = s.save.busy();
         if !busy { s.save = Save::Unsaved; }
         self.rec_put_slot(id);
+        if self.dock.rec_slots.contains(&id) { self.timers.arm(Timer::Autosave, cx.now()); }
         if !busy { self.park_save(cx, id); }
         cx.request_redraw_all();
     }
@@ -372,33 +424,51 @@ impl Shell {
     /// Writes parked draft `id` to the recovery store.
     fn rec_put_slot(&mut self, id: u64) {
         let account = self.rec_account();
-        let Some(s) = self.dock.slot(id) else { return };
+        let Some(s) = self.dock.slot(id).filter(|s| s.save != Save::Saved) else {
+            self.dock.rec_slots.remove(&id);
+            return;
+        };
         if s.comp.recovery.is_empty() { s.comp.recovery = crate::recovery::new_id(); }
-        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out).with_from_id(&s.comp.from_id);
-        crate::recovery::put(e);
+        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out);
+        if crate::recovery::put(e).is_ok() { self.dock.rec_slots.remove(&id); }
+        else { self.dock.rec_slots.insert(id); }
     }
 
+    pub(super) fn recovery_slots_tick(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.dock.rec_slots.is_empty() { return; }
+        for id in self.dock.rec_slots.iter().copied().collect::<Vec<_>>() { self.rec_put_slot(id); }
+        if !self.dock.rec_slots.is_empty() { self.status = crate::recovery::WRITE_FAILED.into(); }
+        else if self.status == crate::recovery::WRITE_FAILED { self.status.clear(); }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn recovery_slots_pending(&self) -> bool { !self.dock.rec_slots.is_empty() }
+
     fn rec_remove_slot(&mut self, id: u64) {
+        self.dock.rec_slots.remove(&id);
         if let Some(s) = self.dock.slot(id) { let r = s.comp.recovery.clone(); crate::recovery::remove(&r); }
     }
 
     /// The autosave tick with the open composer's content `key`: while the server lacks it, the
     /// recovery store holds it (written when it changed); once the server has it, it goes.
     pub(super) fn recovery_tick(&mut self, key: u64, f: &compose::Fields) {
-        if crate::autosave::is_saved(key) {
+        let retry = self.composer.as_ref().is_some_and(|k| k.recovery_failed);
+        if crate::autosave::is_saved(key) && !retry {
             if let Some(r) = self.dock.rec_written.take() { crate::recovery::remove(&r); }
             return;
         }
-        if crate::autosave::unedited(key) || key == self.dock.rec_key || !compose::worth_keeping(f) { return; }
+        if !retry && (crate::autosave::unedited(key) || key == self.dock.rec_key || !compose::worth_keeping(f)) { return; }
         let account = self.rec_account();
         let Some(k) = self.composer.as_mut() else { return };
         if k.busy == Some("Sending\u{2026}") { return; }
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
         let o = compose::outgoing(f);
-        let id = compose::identity_id_at(k.from_index);
-        crate::recovery::put(crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o).with_from_id(&id));
-        self.dock.rec_written = Some(k.recovery.clone());
-        self.dock.rec_key = key;
+        let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o);
+        k.recovery_failed = crate::recovery::put(entry).is_err();
+        if !k.recovery_failed {
+            self.dock.rec_written = Some(k.recovery.clone());
+            self.dock.rec_key = key;
+        }
     }
 
     /// A save of the open composer landed with content `key`: when that is what the recovery
@@ -414,8 +484,10 @@ impl Shell {
     pub(super) fn dock_rec_debug(&self) -> (Option<String>, String) { (self.dock.rec_written.clone(), format!("{:x}", self.dock.rec_key)) }
 
     /// The composer went (sent, discarded, or saved and closed): its recovery entry goes.
-    pub(super) fn recovery_done(&mut self, id: &str) {
-        crate::recovery::remove(id);
+    pub(super) fn recovery_done(&mut self, id: &str, account: Option<&str>) {
+        if crate::recovery::remove_checked(id).is_ok() {
+            if let Session::Live { client, .. } = &self.session { client.in_account(account).acknowledge_mail_operation("draft", id); }
+        }
         if self.dock.rec_written.as_deref() == Some(id) { self.dock.rec_written = None; }
         self.dock.rec_key = 0;
     }
@@ -457,7 +529,7 @@ impl Shell {
             compose::set_recovered(compose::Recovered {
                 in_reply_to: e.in_reply_to.clone(), references: e.references.clone(), answering: e.answering.clone(),
                 forwarding: e.forwarding, attachments: e.attachments(),
-                draft_id: e.draft_id.clone().filter(|_| complete), quoted_inline,
+                draft_id: e.draft_id.clone().filter(|_| complete), draft_account: e.draft_account.clone(), quoted_inline,
             });
             crate::rte::set_doc(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
@@ -516,8 +588,9 @@ impl Shell {
 
     /// The parked draft whose server draft is `draft` (a draft opened from Drafts that is
     /// already parked comes back from its slot instead of a second composer on it).
-    pub(super) fn parked_with_draft(&self, draft: &str) -> Option<u64> {
-        self.dock.slots.iter().find(|s| s.state.draft_id() == Some(draft)).map(|s| s.id)
+    pub(super) fn parked_with_draft(&self, draft: &str, account: Option<&str>) -> Option<u64> {
+        self.dock.slots.iter().find(|s| s.state.draft_id() == Some(draft)
+            && self.same_draft_account(s.state.draft_account(), account)).map(|s| s.id)
     }
 
     /// Quitting: every parked draft the server lacks is saved (true when any must be waited for).

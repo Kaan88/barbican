@@ -132,8 +132,7 @@ impl Shell {
     /// stopped early, why; the folders and the list are read again. A deletion that stopped is
     /// tried again after `retention::RETRY_AFTER`, not at the next folder reload.
     fn retention_delete(c: Arc<crate::jmap::Client>, p: crate::retention::Plan) {
-        let prefs = settings::Settings::load();
-        let res = crate::retention::apply(&c, &p, &prefs, chrono::Utc::now().timestamp());
+        let res = crate::retention::apply(&c, &p, chrono::Utc::now().timestamp());
         post::hop(move |sh, cx| {
             if !sh.is_live(&c) { return; }
             if let Ok(d) = &res {
