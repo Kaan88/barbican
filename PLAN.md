@@ -2425,3 +2425,94 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The archived build of origin/main at aaf3849 reproduced the Search Filters click-through at 710 logical pixels with a simulated approval. The Filters panel was visible over the button, and clicking that point approved the demo action.
 - Windows verification passed 2,228 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 85 probes passed across 22 light and dark screens with background windows. The focused demo verified that Search Filters kept the approval pending, Undo received the click over the assistant prompt, and the first F6 reached the restored panel. Review images are in `../review/img/v33-smallwin/round5/`.
 - Assistant keyboard recheck. Window overlays get first refusal, then the focused assistant and its menus. Mail shortcuts resume when focus returns to Mail. The release passed 2,228 unit tests, two integration tests and 85 light and dark background probes, with zero build warnings. The keyboard checks and before-and-after captures are in `../review/img/v33-smallwin/round6/`.
+- Follow-up. When the focused assistant declines a key, let Ctrl+K and Ctrl+1–4 reach the window while keeping Mail shortcuts with the assistant's keyboard scope.
+
+## v33-contacts (2026-12-04)
+
+- G-011 adds recent mail and upcoming events to the contact detail. Mail pages show up to five results from the active mail account and check every saved contact address against From, To, Cc and Bcc. Each page reads at most 75 envelopes, excludes drafts and offers a reload if the query changes while paging. The reader opens the exact message ID.
+- Upcoming events follow Bulwark's five-result, one-year window. The calendar query filters by participant where supported and reads up to 500 candidates. Rows link to the matching occurrence. Related people resolve by UID, address or full name within the active Contacts account and the source contact's address books. Duplicate matches offer a chooser and missing names offer a prefilled contact editor.
+- The Windows test suite passed 2,201 unit tests and both integration tests, with 39 ignored. The loopback test ran separately. It used Alice's existing Bob contact, clicked two delivered messages through the painted contact page and loaded both in the reader, and verified the temporary calendar event's activity link. Cleanup restored the same fixture IDs. Counts in order of mail, submissions, mailboxes, cards, address books, calendars and events were Alice `[12, 31, 6, 3, 1, 1, 0]` and Bob `[7, 42, 5, 2, 1, 1, 0]`.
+- The release build emitted zero warnings. All 12 light and dark mockshot probes passed. Background mockshots and the paging, reader, event and related-person interaction captures are in `../review/img/v33-contacts/`. The lane uses the pinned toolkit.
+
+### v33-contacts review round
+
+- Contacts loads advertised shared address books and tracks each card's source account. Activity, reader and calendar navigation, related lookup and contact writes use that account. Mail and Calendar sections stay empty when the source account lacks the corresponding capability.
+- Activity caches the last selections for 45 seconds. Separate request tickets prevent stale pages from replacing the preview and let another contact load independently. Keyboard paging holds focus on the header while loading and moves it to the first result or a paging control. Calendar pushes invalidate the affected accounts and opening an event checks the latest occurrence.
+- The related-person editor filters writable books and rechecks the chosen book before saving. Recovering a missing UUID keeps that UID. Edits patch only changed relation entries and retain untouched relation types and name metadata.
+- Full Windows tests passed 2,211 unit tests and both integration tests, with 39 ignored. The deeply nested quotes timing test passed. Local Stalwart exposed no shared address book, so the live check used separate Alice and Bob logins. Bob-only mail stayed out of Alice's contact activity. The test confirmed both delivered messages, event revalidation, UID recovery and preservation of the untouched relation and name. Cleanup restored the same fixture IDs and counts as the first round.
+- The release build emitted zero warnings. All 26 probes passed across eight background light and dark mockshots. Review images and interaction captures are in `../review/img/v33-contacts/round-2/`.
+
+### v33-contacts second review round
+
+- Activity checks current account grants before showing cached results. Mail and calendar pushes invalidate the named accounts. Results expire 45 seconds after fetch, and a changed or deleted card drops its previous activity and requests. Calendar refreshes restore keyboard focus by occurrence ID or hold it on the section heading.
+- A revalidated shared occurrence can open while the rest of Calendar loads or when the primary load fails. Sender photos are indexed by source account and email address.
+- The contact editor patches only changed JSContact properties and entries. Export writes all enabled RELATED types. Preserving unknown properties in vCard import remains a separate follow-up.
+- Windows tests passed 2,219 unit tests and both integration tests, with 39 ignored. On loopback Stalwart, Alice's mail push invalidated the loaded timeline, a RELATED-only edit evicted the contact's pending activity, and saving preserved a concurrent phone change and every phone feature. Alice and Bob's fixture IDs and counts matched their starting snapshots after cleanup.
+- The release build emitted zero warnings. All 56 probes passed across 12 background light and dark mockshots. Review images are in `../review/img/v33-contacts/round-3/`.
+
+### v33-contacts third review round
+
+- Calendar checks the source grant before opening or displaying a contact event preview when the bulk calendar load is unavailable. Calendar pushes for that account clear the preview and its selection.
+- Contacts updates existing structured components in place and sends leaf patches for changed values. Mail and Calendar activity each allow one worker per account and one queued refresh. Activity waits for a successful source-account read started after the contact save or deletion.
+- Personal sender photos use the login's primary Contacts account. Shared mail rows still use their source account.
+- Windows tests passed 2,224 unit tests and both integration tests, with 40 ignored. The nested-quotes timing test passed. On loopback Stalwart, a city edit preserved the apartment component, a given-name edit preserved surname metadata, and a number edit preserved a concurrent phone label. Both logins supplied distinct stored photos for the same address. Since the fixture uses one primary ID for Mail and Contacts, the split ID was modeled in the local lookup. Cleanup restored the original fixture IDs and counts.
+- The release build emitted zero warnings. All 56 probes passed across 12 background light and dark screens, and both click-throughs passed. Review images are in `../review/img/v33-contacts/round-4/`.
+
+### v33-contacts fourth review round
+
+- Cold event previews require calendar metadata before offering edits. Revoking their source grant clears the preview and closes a matching editor. Sender photos require the chosen account's current Contacts grant.
+- Contact saves replace affected arrays from a fresh ContactCard read, preserving concurrent changes to the other components. The write uses `ifInState` and retries one state mismatch. Map entries still use field paths, and adding a city carries forward the street shown for a full-only address.
+- A written contact stays closed to edits until its targeted read completes. A failed read shows an inline error and Retry for that contact.
+- Windows tests passed 2,226 unit tests and both integration tests, with 40 ignored. The Alice loopback save preserved a concurrently updated surname component and phone label, kept the apartment, and retained the full-only street after adding a city. The request log showed whole arrays at `name/components`, `addresses/a/components` and `addresses/only/components`, a leaf at `phones/p/number`, and the state precondition. Cleanup restored the starting fixture IDs and counts.
+- The release build emitted zero warnings. All 64 probes passed across 14 background light and dark screens. The contact save round-trip and the activity and related-person click-throughs passed in both themes. Review images are in `../review/img/v33-contacts/round-5/`.
+
+### v33-contacts fifth review round
+
+- Contact saves retry one state mismatch only while the affected array properties still match the editor's starting card. A conflict leaves the draft visible. Tests cover an unrelated state change and the deletion of one of two same-named organization units.
+- Contact reads take a generation at start. A newer bulk read that returns the card unlocks it and supersedes an older targeted read. An older bulk read cannot unlock a card after a newer write.
+- Windows tests passed 2,228 unit tests and both integration tests after a composer interop test passed on rerun. The Alice loopback save rejected a concurrent array change, succeeded after reopening the card, and restored fixture IDs and counts.
+
+## v33-calendar (2026-12-04)
+
+- **S-enableCalendarTasks.** When Tasks is off, the segment, task lists, New task, palette commands, and the L shortcut and its help are hidden. If Tasks was open, the calendar returns to the saved event view on the same date, with focus out of the task field or panel. Turning Tasks on restores access to the existing lists and tasks.
+- **G-106.** More > Import from URL opens an address field with the same public HTTP warning as subscriptions. The feed guard checks the endpoint and every redirect, refuses HTTPS downgrades, and bounds and checks the response before parsing. The ordinary import review handles the target calendar, selected events and reminders. A one-time import leaves no subscription. Find a time stays cut.
+- **Verification.** The full suite passed 2,204 tests. The release built with zero warnings. The loopback fixture covered a successful fetch, a blocked redirect, an oversized response, a non-calendar response and a 404. Local Stalwart parsed and imported four events into Alice's disposable calendar. After cleanup Alice and Bob each had one calendar and zero events, as before. Alice's subscription records were unchanged.
+- **Visual review.** All 45 probes passed across 14 light and dark captures. The release captures used the mockups demo on an isolated profile with the window in the background. Review composites are in `review/img/v33-calendar/`. No toolkit changes were needed.
+
+### Review round 2
+
+- Recurrence expansion checks date and duration arithmetic and stops at the requested window even when a period has no matches. Rules without a count seek to the window. Overrides are indexed by recurrence date, including instances moved into the window from farther away.
+- An import accepts up to 1,000 calendar items, eight combined inclusion and exclusion rules and 512 overrides per item, and 128 rules and 4,096 overrides across the file. Selector arrays have their own bounds. Workers validate and format the preview. Timed rows use the grid’s local clock.
+- Cancel and Escape close the URL reader and stop its fetch. A 60-second deadline covers DNS, redirects, the response body, and the upload and parse handoff. A late DNS answer or upload cannot start the next stage. A partial import reports each refused link or create on its row and keeps those rows available for retry.
+- The Settings rail commits pending task Notes before navigation. New task from the palette focuses Calendar, and Tasks off pauses replay of snoozed task reminders. The assistant omits dedicated task tools and rejects task edits and deletes even when a previous tool list is still active.
+- Stalwart’s JSCalendar 2.0 `recurrenceRule` survives import and expands alongside the legacy `recurrenceRules` format. The full suite passed 2,215 tests. The loopback Stalwart check imported six events into Alice’s disposable calendar, including a meeting with Bob and a leap-day series whose yearly interval was 65,535. The calendar grid rendered the leap-day week and the following year’s empty week. After cleanup both accounts had one calendar and zero events. Bob’s mailbox stayed at seven messages, with no scheduling mail for the import.
+- The release built with zero warnings. All 95 probes passed across 22 light and dark release captures. The background probes exercised Cancel and Escape during a pending URL read, palette focus from Calendar search, and a Notes edit saved through the Settings rail before toggling Tasks. Composites are in `review/img/v33-calendar/round2/`.
+
+### Review round 3
+
+- The assistant checks raw JMAP calls against the live Calendar Tasks setting when they dispatch. Explicit task methods and task objects are refused. Calendar also saves pending task edits before navigation, including Ctrl+1 to Mail before opening Settings.
+- The recurring editor reads the server's singular rule and the legacy array. Edits and “This and following” write back in the event's original format.
+- Calendar imports and subscription refreshes accept up to 20,000 simple events per file. Recurrence complexity limits still apply. The calendar displays a notice when expanding a view reaches those limits.
+- Cancel and Escape close the URL dialog immediately. The 60-second deadline covers the feed download. A JMAP upload, parse, or OAuth renewal that already started can finish, and the result is discarded if its dialog closed. Events are created only after review.
+- Partial imports retain unsubmitted rows across retries. Refused and unconfirmed writes are shown separately. Before retrying an unconfirmed write, the importer looks up its UID and skips or links the event if it already exists.
+- Local Stalwart imported 2,000 events into Alice's disposable calendar. An imported weekly series showed Weekly in the editor, and “This and following” split the series at the selected occurrence. The attendee and long-interval leap-day fixture passed again. Bob's mailbox stayed at seven messages, and both accounts returned to one calendar and zero events.
+- The full suite passed 2,221 tests, and the release built with zero warnings. All 103 probes passed across 24 light and dark release captures. The window stayed in the background. Composites are in `review/img/v33-calendar/round3/`.
+
+### Review round 4
+
+- With Tasks off, raw JMAP refuses an entire batch containing a calendar or task method before dispatch. The refusal directs the assistant to the typed calendar tools for events. With Tasks on, raw requests keep server-side result references and the original response.
+- “This and following” keeps future EXDATEs and modified instances when the rule stays the same. Earlier exceptions stay with the original. The live Stalwart import and split kept the cancelled week absent. Alice and Bob each returned to one calendar and zero events.
+- An import write with an unknown outcome stays in the review as “Waiting for result” with retry disabled. Check results confirms a matching UID in the original target calendar. An empty lookup leaves the row waiting. Confirmed refusals can be retried after a UID lookup.
+- Agenda uses the viewport below the recurrence notice to determine its scroll limit. Import review supports Page Up, Page Down, Home, End, and dragging the toolkit scrollbar thumb.
+- The full suite passed 2,225 tests. The release built with zero warnings, and all 38 probes passed across 14 light and dark captures. The large import probes also dragged to the last row. The window stayed in the background. Composites are under `review/img/v33-calendar/round4/`.
+
+### Review round 5
+
+- Calendar checks uncertain imports automatically after the request ends and a ten-second grace period passes. A matching UID in the original target confirms the write. A missing UID makes the row retryable, and Retry checks the UID again. Manual Check results is still available.
+- The Tasks-off raw JMAP gate includes Principal/getAvailability. When moving a series split, exceptions keep their original dates on the successor's schedule, and the save confirmation reports how many were dropped. The import review releases its scrollbar thumb on focus or capture loss.
+- All 2,227 tests passed. The release built with zero warnings. All 6 probes passed across 4 light and dark background captures. Composites are under `review/img/v33-calendar/round5/`.
+
+### Merge with v33-contacts
+
+- Calendar can open a read-only shared event preview while the full calendar is loading. It refreshes the Tasks preference when opening Calendar and clears the recurrence notice when a revoked preview leaves no events.
+- The merged suite passed 2,256 unit tests and 2 integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across 12 light and dark background captures. Composites are under `review/img/v33-calendar/contacts-merge/`.

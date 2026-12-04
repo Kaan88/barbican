@@ -302,7 +302,7 @@ impl Shell {
             desk::OPEN => self.show_main(cx),
             desk::NEW => {
                 self.show_main(cx);
-                self.view = RailItem::Mail;
+                self.set_view(cx, RailItem::Mail);
                 if self.has_folders() { self.compose_new(cx, "", "", "", "", ""); }
             }
             desk::CHECK => self.check_mail(cx),
@@ -461,7 +461,7 @@ impl Shell {
     /// the notification, or be gone). `fresh`: the account was switched to just now.
     pub(super) fn open_here(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef, fresh: bool) {
         self.leave_settings();
-        self.view = RailItem::Mail;
+        self.set_view(cx, RailItem::Mail);
         self.menu = None;
         let then = self.view_now(&r.id);
         let v = if fresh { notify::View { folder: String::new(), narrowed: false, listed: false, ..then.clone() } } else { then.clone() };

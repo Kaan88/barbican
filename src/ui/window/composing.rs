@@ -432,7 +432,7 @@ impl Shell {
         let first = if c.text(Fld::To).trim().is_empty() { CPart::Field(Fld::To) } else { CPart::Body };
         // from Settings (Compose, a mailto): the composer is in the Mail view
         self.leave_settings();
-        self.view = RailItem::Mail;
+        self.set_view(cx, RailItem::Mail);
         self.composer = Some(c);
         self.refresh_protected_drafts();
         self.style_scan();
@@ -1458,7 +1458,7 @@ impl Shell {
             writing::Action::Settings => {
                 c.suspend_writing();
                 if self.park(cx) {
-                    self.open_settings();
+                    self.open_settings(cx);
                     if let Some(page) = self.settings_page.as_mut() { page.open_id("ai"); }
                 }
             }
@@ -1545,7 +1545,7 @@ impl Shell {
             composer::FROM_NEW_MASKED => return self.new_masked(cx),
             composer::FROM_EDIT_IDS => {
                 // the composer stays (its draft is kept); the Account page lists the identities
-                self.open_settings();
+                self.open_settings(cx);
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("account"); }
             }
             _ => if let Some(m) = composer::masked_of(i) {
@@ -2037,6 +2037,7 @@ impl Shell {
     }
 
     pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.flush_calendar_task(cx);
         self.ai.reset();
         self.ai.open = false;
         // a settings text row being typed is applied first

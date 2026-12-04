@@ -678,7 +678,7 @@ impl Shell {
                 else { self.status = "The list changed. Check the selection and try again.".into(); }
             }
             Ask::BlockSender { id, rule, .. } => self.save_reader_rule(cx, &id, rule),
-            Ask::ReplaceContact { name, address } => self.open_sender_contact(&name, &address),
+            Ask::ReplaceContact { name, address } => self.open_sender_contact(cx, &name, &address),
             Ask::Mail { ids, action, generation, card, permanent, conversations } => {
                 let ids = (generation == mail::list_generation())
                     .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::has_email(id) })).flatten();

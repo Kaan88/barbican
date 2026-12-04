@@ -77,6 +77,7 @@ pub struct Ctx {
     pub mail_flagged: bool,
     pub in_junk: bool,
     pub cal_view: i32,
+    pub tasks_enabled: bool,
     pub in_trash: bool,
     pub calendars: bool,
     pub contacts: bool,
@@ -123,11 +124,13 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
             1 => {
                 let g = "Calendar";
                 v.push(cmd("cal:new", g, I_ADD, "New event", &k("c")));
+                if x.tasks_enabled { v.push(cmd("cal:task", g, I_ADD, "New task", "")); }
                 v.push(cmd("cal:search", g, I_SEARCH, "Search events", ""));
                 v.push(cmd("cal:today", g, I_TODAY, "Go to today", &k("t")));
                 for (i, (key, label)) in [("d", "Day view"), ("w", "Week view"), ("m", "Month view")].iter().enumerate() {
                     if x.cal_view != i as i32 { v.push(cmd(&format!("cal:view{i}"), g, I_CAL, label, &k(key))); }
                 }
+                if x.tasks_enabled && x.cal_view != 4 { v.push(cmd("cal:tasks", g, I_CAL, "Tasks view", &k("l"))); }
                 v.push(cmd("cal:refresh", g, I_REFRESH, "Refresh", "F5"));
             }
             2 => {
@@ -339,6 +342,15 @@ pub fn enter_action(actions: &[String], active: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_task_commands_follow_the_setting() {
+        let mut c = Ctx { app: 1, tasks_enabled: false, ..base() };
+        assert!(commands(&c).iter().all(|cmd| !matches!(cmd.id.as_str(), "cal:task" | "cal:tasks")));
+        c.tasks_enabled = true;
+        assert!(commands(&c).iter().any(|cmd| cmd.id == "cal:task"));
+        assert!(commands(&c).iter().any(|cmd| cmd.id == "cal:tasks" && cmd.shortcut == "l"));
+    }
 
     fn base() -> Ctx {
         Ctx { calendars: true, contacts: true, files: true, single_keys: true, dark: true, account: "me@x.org".into(),

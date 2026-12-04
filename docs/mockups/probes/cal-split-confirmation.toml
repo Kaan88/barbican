@@ -1,0 +1,18 @@
+# Calendar confirms the exception that cannot follow a change of weekday.
+mock = "cal-week"
+demo = "mockups"
+theme = "light"
+steps = ["cal open", "cal view week", "cal demo split-exceptions", "cal goto 2026-12-02", "cal move demo-split|2026-12-02T09:00:00 2026-12-03T10:00 1", 'cal state ?? 1 recurring exception dropped', "sleep 0.4"]
+
+[[probe]]
+id = "CAL.header"
+pkg = "CAL"
+kind = "edge"
+axis = "y"
+line = 1000
+from = 30
+to = 50
+token = "--line"
+ctol = 3
+expect = 40
+tol = 1

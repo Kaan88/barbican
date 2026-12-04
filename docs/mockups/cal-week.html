@@ -39,7 +39,9 @@
 (function(){var h=document.documentElement,q=location.hash;
 function rd(k){try{return localStorage.getItem(k)}catch(e){return null}}function wr(k,v){try{localStorage.setItem(k,v)}catch(e){}}
 var t=/dark/.test(q)?'dark':(/light/.test(q)?'light':(rd('bb-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')));
-h.dataset.theme=t;var tb=document.getElementById('mk-theme');tb.setAttribute('aria-pressed',t==='dark');
+h.dataset.theme=t;
+if (location.search.startsWith('?cal-tasks-hidden')) document.querySelector('[title="Tasks (k)"]').remove();
+var tb=document.getElementById('mk-theme');tb.setAttribute('aria-pressed',t==='dark');
 tb.onclick=function(){t=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=t;wr('bb-theme',t);tb.setAttribute('aria-pressed',t==='dark')};
 })();
 </script>

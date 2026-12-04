@@ -13,6 +13,29 @@ const LIMIT: usize = 300;
 const NO_CALENDAR: &str = "There is no calendar that can take this. Turn on or add a calendar in the Calendar tab first.";
 const UNCONFIRMED: &str = "The calendar didn't confirm this change. Tell the user briefly to check before repeating it.";
 
+pub(super) const TASKS_OFF: &str = "Calendar Tasks is switched off in Settings.";
+
+pub(super) fn task_only_tool(name: &str) -> bool { matches!(name, "list_tasks" | "create_task") }
+
+pub(super) fn describe_event_only(def: &mut crate::assistant::ToolDef) {
+    match def.name.as_str() {
+        "list_calendars" => def.description = "List event calendars.".into(),
+        "update_calendar_item" => {
+            def.description = "Change an event by id. Changes to a recurring event affect the entire series.".into();
+            if let Some(properties) = def.parameters["properties"].as_object_mut() {
+                properties.remove("due");
+                properties.remove("completed");
+            }
+        }
+        "delete_calendar_item" => def.description = "Delete an event by id. A recurring event deletes the whole series. The user is always asked first.".into(),
+        _ => {}
+    }
+}
+
+fn require_tasks(ctx: &Ctx, task: bool) -> Result<(), String> {
+    if task && !ctx.tasks_enabled() { Err(TASKS_OFF.into()) } else { Ok(()) }
+}
+
 pub(super) fn tools() -> Vec<Tool> {
     let p = || str_("");
     let read = |name, description, parameters, run| Tool {
@@ -74,11 +97,12 @@ fn matches(t: &Target, c: &Value, spec: &str) -> bool {
 
 fn list(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let mut list = vec![];
+    let tasks = ctx.tasks_enabled();
     for t in records::targets(ctx, cal::CAL) {
-        list.extend(calendars(&t, ctx)?.into_iter().map(|c| json!({
+        list.extend(calendars(&t, ctx)?.into_iter().filter(|c| tasks || supports(c, false)).map(|c| json!({
             "id": records::id(&t, str_arg(&c, "id")), "name": c["name"], "type": "jmap",
             "readOnly": !writable(&t, &c), "disabled": disabled(&c),
-            "supportsEvents": supports(&c, false), "supportsTasks": supports(&c, true)
+            "supportsEvents": supports(&c, false), "supportsTasks": tasks && supports(&c, true)
         })));
     }
     Ok(Outcome::ok(pretty(&json!(list))))
@@ -257,6 +281,7 @@ fn describe_event(a: &mut Value, ctx: &Ctx) -> Result<String, String> { describe
 fn describe_task(a: &mut Value, ctx: &Ctx) -> Result<String, String> { describe_new(a, ctx, true) }
 
 fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> {
+    require_tasks(ctx, task)?;
     let user = crate::vacation::user_tz();
     let title = str_arg(a, "title").trim();
     if title.is_empty() { return Err("Give it a title.".into()); }
@@ -368,6 +393,7 @@ fn edit_fields(a: &Value, e: &Value, user: Tz) -> Result<Map<String, Value>, Str
 
 fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let (t, e, c, state) = lookup(ctx, str_arg(a, "id"), str_arg(a, "calendar").trim())?;
+    require_tasks(ctx, cal::is_task(&e))?;
     if !writable(&t, &c) { return Err("This calendar does not take changes.".into()); }
     let patch = edit_fields(a, &e, crate::vacation::user_tz())?;
     let changes: Vec<_> = ["title", "start", "end", "allDay", "due", "location", "description", "completed"].into_iter()
@@ -385,6 +411,7 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
 
 fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let (t, e, c, state) = lookup(ctx, str_arg(a, "id"), str_arg(a, "calendar").trim())?;
+    require_tasks(ctx, cal::is_task(&e))?;
     if !writable(&t, &c) { return Err("This calendar does not take changes.".into()); }
     let kind = if cal::is_task(&e) { "task" } else { "event" };
     let series = if recurring(&e) { " (the whole series)" } else { "" };
@@ -401,6 +428,7 @@ fn describe_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
 }
 
 fn set(a: &Value, ctx: &Ctx) -> Result<(Target, Value), String> {
+    require_tasks(ctx, cal::is_task(&a["_item"]) || cal::is_task(&a["_set"]["create"]["n"]))?;
     let t = records::approved(ctx, cal::CAL, &a["_target"])?;
     let mut request = a["_set"].clone();
     request["sendSchedulingMessages"] = json!(false);

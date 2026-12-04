@@ -85,11 +85,11 @@ impl Shell {
     }
 
     /// The rail's Admin.
-    pub(super) fn open_admin(&mut self) {
+    pub(super) fn open_admin(&mut self, cx: &mut Cx<'_, Msg>) {
         // leaving Settings reads the key again: it may have just been removed there
         self.leave_settings();
         if !self.admin_on() { return; }
-        self.view = RailItem::Admin;
+        self.set_view(cx, RailItem::Admin);
         self.search.clear();
         self.status.clear();
         if self.admin.page.is_none() {
@@ -382,7 +382,7 @@ impl Shell {
         if sub == "open" || sub == "go" {
             if matches!(self.session, Session::Demo { .. }) { self.admin.demo_on = true; }
             if !self.admin_on() { return "no admin key for this session".into(); }
-            if self.view != RailItem::Admin { self.open_admin(); }
+            if self.view != RailItem::Admin { self.open_admin(cx); }
             if !a1.is_empty() {
                 let Some(n) = Nav::parse(a1) else { return format!("no admin page {a1}") };
                 if let Some(p) = self.admin.page.as_mut() { p.go(n, a2); }

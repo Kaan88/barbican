@@ -2,7 +2,20 @@
 mock = "contacts-list-detail"
 theme = "light"
 demo = "mockups"
-steps = ["contacts open", "contacts select 0", "sleep 1"]
+steps = [
+    "contacts open", "contacts select 0", "sleep 0.4",
+    "contacts activity ?? Q3 planning: draft agenda for Thursday",
+    "contacts activity ?? Upcoming events | Q3 planning",
+    "click 942 582", "sleep 0.25",
+    'shell ?? "reader_subject":"Q3 planning: draft agenda for Thursday"',
+    "contacts open", "sleep 0.25",
+    "click 942 704", "sleep 0.25", "cal state ?? e-q3|",
+    "contacts open", "contacts select 2", "sleep 0.25",
+    "contacts select 0", "sleep 0.25",
+    "contacts activity ?? Mail page 1 | Q3 planning: draft agenda for Thursday",
+    "contacts activity ?? Upcoming events | Q3 planning",
+    "hover 1262 780",
+]
 
 [[probe]]
 id = "C6.list-edge"
@@ -32,7 +45,7 @@ tol = 1
 id = "C6.page-right"
 pkg = "C6"
 kind = "color"
-at = [1200, 700]
+at = [1262, 700]
 token = "--page"
 tol = 3
 
@@ -45,3 +58,31 @@ rect = [646, 251, 661, 272]
 delta = 55
 expect = 10
 tol = 2
+
+[[probe]]
+id = "G-011.mail-card"
+pkg = "C6"
+kind = "edge"
+axis = "y"
+line = 1050
+from = 517
+to = 536
+token = "--line"
+ctol = 4
+expect = 526
+tol = 2
+on_mock = { from = 546, to = 564, expect = 555 }
+
+[[probe]]
+id = "G-011.event-card"
+pkg = "C6"
+kind = "edge"
+axis = "y"
+line = 1050
+from = 641
+to = 658
+token = "--line"
+ctol = 4
+expect = 648
+tol = 2
+on_mock = { from = 673, to = 689, expect = 681 }

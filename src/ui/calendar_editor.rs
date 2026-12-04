@@ -249,6 +249,8 @@ fn plain(label: &str, text: &str) -> FramedField {
 }
 
 impl Editor {
+    pub fn event_id(&self) -> Option<&str> { self.event.as_ref()?.get("id")?.as_str() }
+
     fn base(cals: &[Value], me: Vec<String>) -> Editor {
         let list: Vec<(String, String, Rgb)> = cals.iter().filter(|c| ce::writable(c, false) && c["_shared"] != true || (c["_shared"] == true && ce::writable(c, false)))
             .map(|c| (c["id"].as_str().unwrap_or("").to_string(), ce::calendar_label(c), super::calendar_page::color_of(cals, c["id"].as_str().unwrap_or("")))).collect();
@@ -311,7 +313,7 @@ impl Editor {
         let (rep, custom) = ce::repeat_choice(&event);
         e.repeat = rep;
         e.custom = custom;
-        e.series = event["recurrenceRules"].as_array().is_some_and(|a| !a.is_empty()) || occ.as_ref().is_some_and(|o| !o.0.is_empty());
+        e.series = !crate::recurrence::rules(&event).is_empty() || occ.as_ref().is_some_and(|o| !o.0.is_empty());
         e.organizer = ce::user_organizes(&event, &e.me) || event["participants"].as_object().is_none_or(|p| p.len() <= 1);
         e.guests = ce::attendees_of(&event);
         e.sync_tokens();
