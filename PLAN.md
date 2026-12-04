@@ -2916,6 +2916,15 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Keep the reader card and writing-help fixes alongside the nested tags tree, tag management and the tag picker’s New tag action. Review captures are in `../review/img/v35-readerfix/merge-ac4c750/`.
 
+## v35-signinfix
+
+- Discovery waits 800 ms after address edits and requires a dot-separated alphabetic TLD of at least two letters. An edit cancels queued probes and makes in-flight results stale. The form awaits an explicit press after an off-domain discovery result. A generic Basic or Bearer challenge at the well-known path needs the same confirmation on subdomains. JMAP session JSON and a same-origin response at the explicit JMAP session path can support automatic continuation within the email domain.
+- Manage accounts offers confirmed removal of the legacy profile's accounts and session credential entries after the fresh-start move completes. Removing a current-format secondary OAuth account attempts revocation after committed local erasure, against the saved grant's provider. Legacy cleanup only erases the two legacy entries.
+- Fresh-start backup and rollback problems show a one-time note with the profile path. A later successful move writes the normal receipt. Upgrading pins the existing vault namespace in the profile folder. Newly initialized profiles receive a random ID, including if a fresh profile takes the old location of a moved profile.
+- The sign-in and restore workers load credentials, wait for the refresh lock, commit the vault and read the inventory before posting the account view. Cancellation stays responsive up to the point where the worker claims the commit. Settings inventory checks also run on workers.
+- Windows passed 2,288 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All eight probes passed across four light and dark private-desktop captures without taking focus. The off-domain fixture stayed on the form after the first press. Review images are under `../review/img/v35-signinfix/`.
+- Merged origin/main at `cee42bc` and kept both documentation entries. The merged Windows run passed 2,305 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All eight private-desktop sign-in probes passed across four light and dark captures. Review images are under `../review/img/v35-signinfix/merge-cee42bc/`.
+
 ## v35-aifix — Assistant read-only review follow-up
 
 - Read and inspect attachment text with the same charset decoder. Oversized, unreadable, and unsupported archive or document attachments require the composer. Tool output decodes encoded headers and redacts HTML source before publication and clipping.
@@ -2929,3 +2938,7 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Kept the upstream reader and nested-tag notes alongside the Assistant safety notes in PLAN and the changelog. The composer merge keeps redaction and the writing popover's focus-loss behavior.
 - Post-merge Windows verification passed 2,306 unit tests and two integration tests, with 44 ignored. The release built with zero warnings.
 - All 12 writing help, Assistant settings and Undo history probes passed across six light and dark captures on unswitched private desktops. The report and composites are under `../review/img/v35-aifix/merge-cee42bc7/`.
+
+### Merge of ab3ed96f
+
+- Kept the sign-in review and saved-account lifecycle notes alongside the Assistant safety work and the previous merge record.

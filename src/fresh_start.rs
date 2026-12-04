@@ -6,6 +6,8 @@ use std::{io, path::{Path, PathBuf}};
 pub const DATA_DIR: &str = "accounts-data-v6";
 const PLAN: &str = "legacy-backup-pending.json";
 const RECEIPT: &str = "legacy-backup-v6.json";
+const PROBLEM_SHOWN: &str = "legacy-backup-problem-shown";
+static PROBLEMS: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
 const DEVICE_PREFS: &str = "prefs-v6.json";
 
 const OLD: &[&str] = &[
@@ -145,7 +147,9 @@ fn prepare_with(root: &Path, rename: impl Fn(&Path, &Path) -> io::Result<()>) ->
         journal(&root.join(RECEIPT), &Receipt { backup: Some(batch.backup.clone()), shown: false })
     });
     if let Err(error) = result {
-        rollback(root, &batch)?;
+        if let Err(rollback) = rollback(root, &batch) {
+            return Err(io::Error::other(format!("{error}. Restoring the original files also failed: {rollback}")));
+        }
         return Err(error);
     }
     std::fs::remove_file(root.join(PLAN))
@@ -158,7 +162,23 @@ pub fn prepare(root: &Path) -> io::Result<()> {
     prepare_with(root, |from, to| std::fs::rename(from, to))
 }
 
+pub fn record_problem(root: &Path, error: io::Error) {
+    if root.join(PROBLEM_SHOWN).is_file() { return; }
+    let note = format!("Could not finish backing up previous account data in {}. mdmail will try again at the next start. {error}", root.display());
+    PROBLEMS.lock().unwrap().push((root.to_owned(), note));
+}
+
+pub fn completed(root: &Path) -> bool {
+    load::<Receipt>(&root.join(RECEIPT)).ok().flatten().is_some_and(|r| r.backup.as_deref().is_none_or(valid_backup))
+}
+
 pub fn take_notice(root: &Path) -> Option<String> {
+    let mut pending = PROBLEMS.lock().unwrap();
+    if let Some(i) = pending.iter().position(|(path, _)| path == root) {
+        let _ = crate::settings::write_text(&root.join(PROBLEM_SHOWN), "shown");
+        return Some(pending.swap_remove(i).1);
+    }
+    drop(pending);
     let mut receipt = load::<Receipt>(&root.join(RECEIPT)).ok().flatten()?;
     let backup = receipt.backup.as_deref().filter(|name| valid_backup(name))?;
     if receipt.shown { return None; }
@@ -196,6 +216,33 @@ mod tests {
         let prompt = take_notice(root).unwrap();
         assert!(prompt.contains(&dest.display().to_string()));
         prepare(root).unwrap();
+        assert!(take_notice(root).is_none());
+    }
+
+    #[test]
+    fn rollback_failure_is_reported_once_and_the_later_start_writes_the_receipt() {
+        let dir = Temp(std::env::temp_dir().join(crate::login_store::new_id()));
+        let root = &dir.0;
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("calendar.json"), b"original").unwrap();
+        std::fs::write(root.join("login.txt"), b"fixture").unwrap();
+        let error = prepare_with(root, |from, to| {
+            if from.ends_with("login.txt") {
+                std::fs::write(root.join("calendar.json"), b"collision")?;
+                return Err(io::Error::other("fixture move refused"));
+            }
+            std::fs::rename(from, to)
+        }).unwrap_err();
+        assert!(!completed(root));
+        record_problem(root, error);
+        let note = take_notice(root).unwrap();
+        assert!(note.contains(root.to_str().unwrap()) && note.contains("Restoring the original files also failed"));
+        record_problem(root, io::Error::other("still blocked"));
+        assert!(take_notice(root).is_none());
+        std::fs::remove_file(root.join("calendar.json")).unwrap();
+        prepare(root).unwrap();
+        assert!(completed(root));
+        assert!(take_notice(root).unwrap().contains("legacy-backup-"));
         assert!(take_notice(root).is_none());
     }
 
