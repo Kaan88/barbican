@@ -1426,7 +1426,8 @@ impl Page {
         let h = if self.hc { anim.forget(("settings-nav-hover", i)); if want { 1.0 } else { 0.0 } } else { anim.toggle(("settings-nav-hover", i), want, document::HOVER) };
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
-        super::fx::fade_fill(p, r, radius, pal.hover, h, |p| {
+        p.rbox_a_over_chrome(r, radius, pal.hover, h);
+        p.over_chrome_ink(|p| {
             p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
             p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
         });
@@ -1606,7 +1607,7 @@ mod tests {
     /// drawn by the toolkit's painter on chrome marked for the backdrop (`frost::mark`), taken off
     /// the key as the host's present does (`frost::key_out`) and laid over a Mica colour `mica`
     /// as the compositor does (premultiplied over). Answers the shade at the row's right end for
-    /// each `h` (`fx::fade_fill`, or the old single blended fill), and the frames as BGRA rows.
+    /// each `h` (the chrome-aware hover or the old ordinary alpha fill), and the frames as BGRA rows.
     fn frosted_hover(dark: bool, mica: [u8; 3], old: bool, hs: &[f32]) -> (Vec<[u8; 3]>, Vec<Vec<u8>>) {
         use mdshared_ui::frost::{self, Key};
         let pal = crate::ui::metrics::Colours::resolve(if dark { "dark" } else { "light" }, None, "theme", "").pal;
@@ -1631,7 +1632,8 @@ mod tests {
                     if t > 0.0 { p.rbox_a(row, 6.0, pal.hover, t); }
                     label(&mut p);
                 } else {
-                    super::super::fx::fade_fill(&mut p, row, 6.0, pal.hover, t, label);
+                    p.rbox_a_over_chrome(row, 6.0, pal.hover, t);
+                    p.over_chrome_ink(label);
                 }
             }
             // the present: marked pixels off the key; then the compositor: premultiplied over Mica
@@ -1668,12 +1670,16 @@ mod tests {
             // the old fill jumps on the fade's last frame (from the tinted backdrop to the flat grey)
             assert_eq!(at, hs.len() - 1, "dark {dark}: {before:?}");
             assert!(old_step >= 8, "dark {dark}: the old fill's last step {old_step}: {before:?}");
-            // the new one moves by a little every frame of the fade
+            // The chrome-aware fill fades smoothly and leaves the corner outside the row.
             assert!(new_step <= 3, "dark {dark}: a step of {new_step}: {after:?}");
+            let corner = (4 * 220 + 4) * 4;
+            for frame in &af {
+                assert_eq!(&frame[corner..corner + 4], &af[0][corner..corner + 4], "dark {dark}");
+            }
             // both start on the backdrop and end on the same flat hover colour
             assert_eq!(before[0], after[0]);
             assert_eq!(before.last(), after.last());
-            // the frames as pictures (tools/flicker): MDMAIL_FLICKER_OUT=<dir> cargo test frosted
+            // Export the rendered frames as a strip when MDMAIL_FLICKER_OUT is set.
             if let Some(dir) = std::env::var_os("MDMAIL_FLICKER_OUT") {
                 let strip = |fr: &[Vec<u8>]| -> Vec<u8> {
                     let mut v = Vec::new();

@@ -3017,3 +3017,55 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Adopt the recovery draft or retire its unchanged version when another copy is known to exist. If delivery raced removal of the send copy, warn that there may be no copy in Sent.
 - Fetched main at `ba68d78f`, already included in the branch. The full suite passed 2,348 tests. Six live Stalwart tests restored Alice and Bob, including parking and reopening after an unconfirmed submission. Stalwart rejected the late original create with `stateMismatch` after the replay committed. The live case covers a request arriving with stale state, while concurrently admitted requests still depend on the server's write isolation.
 - The release built with zero warnings. All eight light and dark probes passed on private desktops with no focus change. The resend probes checked that Enter cancels and the explicit action sends one copy. See `../review/img/v35-mailfix/fable3/`.
+
+## v35-pin7 — toolkit 732ec70
+
+- Built from main 4ee30a7. The three Cargo packages share toolkit revision
+  732ec70cbe89907558abc9752dc369370b9f55d9 so the host, painter and text types come from the
+  same checkout.
+- #261 makes rich carets and movement results extensible. The composer already accepts unknown
+  movement results and reads the affinity without an exhaustive match. It uses logical Home and
+  End within a visual line, with visual Left and Right. The RTL test and both desktop probes
+  exercise these actions. Bidi seams and inline box direction also improve in shared layout,
+  including ordinary single-line fields. The rich cache now evicts superseded block revisions.
+- #266 keeps plain Reveal for the reader and conversation cards, with the existing single-reader
+  frame opt-out during Assistant splitter drags. Exposed strips and SWP_NOCOPYBITS belong to
+  RevealWithStrips, which mdmail does not request. Map or clip failures report reveal_ok=false,
+  and a no-damage expose repeats the last frame number. The code confirmation already ignores
+  repeated frames, and the Assistant keeps visible repeats out of its timing decisions.
+- #253 uses the host's per-frame frost key, rbox_a_over_chrome and over_chrome_ink for Settings
+  category hover. Stacked fills now composite alpha too. Plain icons and text retain ClearType on
+  opaque and keyed pixels and use grey edges over partly transparent pixels. The offline frost
+  probe composites light and dark Mica samples without requiring native focus.
+- Other changes since 3166581. BarPointer consumes the release of a thumb that vanished during
+  the drag. Calendar import already forwards release and capture loss, and both large import
+  probes exercise the bar. Sheet hit testing follows a held card press past its edge, hatch
+  bounds use wider arithmetic, and rail outcomes are extensible. mdmail has no direct calls to
+  these changed paths. Search styling, form Show/Hide and trailing buttons, thin progress
+  outlines, the timeline and #255 RichView are opt-in. Existing form fields keep their current
+  keyboard and masking defaults. mdmail still calls draw_progress, whose defaults are unchanged.
+  The range has no changes to toolkit Focus, Sections or mdshared-app runtime code.
+- Foreground timing remains pending owner approval. tools/flicker/pin7_compare.py drives the two
+  release executables via the demo port and reuses v35-webflash a1f81418 toggle scoring and the
+  flash-254 exposed-strip scorer. It queries native child rectangles for the two releases,
+  which do not include the experiment's automation command. The run uses 22 trials per palette
+  per gesture and per build (44 each for open, close and resize), 1280 × 800 at 96 DPI. Budget
+  about 4–6 minutes including scoring and allow several GB for the raw PNGs.
+
+### pin7 review follow-up
+
+- Restored the Settings hover radius and tested the transparent corner in both frosted palettes.
+  Offline strips show the label leaving and returning to ClearType at the fade endpoints. After
+  subtracting the local fill, sampled endpoint steps peak at 50 levels on the light strip and
+  46 on dark. Sampled interior steps are at most 3. The review leaves that toolkit behavior as-is.
+- Added editor Home and End coverage for a mixed-direction middle line with a trailing run in
+  the other direction, in both paragraph directions. End excludes the line break.
+- The recorder saves resize app frames under the same demo screenshot root as toggles and
+  moves the closed resize batches to the flash-254 layout. Its private mode exercises the TCP
+  gestures, child geometry and app-frame files without WGC.
+- Both saved Wry + Reveal datasets were rescored with the same a1f81418 before/after WGC
+  references and latest in-window app draw, then the published matrix-01 native upper-right
+  strip check. The original 21/22 main-light wrong-origin count included unchanged native
+  layouts. The common gate yields 3/22 on main light and 5/22 on matrix light. Matrix light
+  and dark together reproduce 9/44 wrong-origin, 11/44 translated and 6/44 blank opens.
+  The pin7 follow-up did not start a new visible capture.
