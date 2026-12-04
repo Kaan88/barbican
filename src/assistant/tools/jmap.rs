@@ -195,13 +195,16 @@ fn check_method(name: &str) -> Result<(), String> {
     let read = matches!(verb.as_str(), "get" | "query" | "querychanges" | "changes" | "parse")
         || matches!((kind.as_str(), verb.as_str()), ("core", "echo") | ("principal", "getavailability"));
     if kind == "emailsubmission" || !read { return Err(READ_ONLY.into()); }
+    if object == "searchsnippet" && verb == "get" {
+        return Err("Use the named search_mail tool to read search results.".into());
+    }
     if kind == "pushsubscription" {
         return Err("Push subscription details are unavailable through raw JMAP.".into());
     }
     Ok(())
 }
 
-fn secret_field(field: &str) -> bool {
+pub(super) fn secret_field(field: &str) -> bool {
     let decoded = field.replace("~1", "/").replace("~0", "~");
     sensitive_name(&decoded) || decoded.split(['/', '.']).any(sensitive_name)
 }
@@ -269,6 +272,37 @@ fn calendar_method(method: &str) -> bool {
         || (kind == "principal" && action.eq_ignore_ascii_case("getAvailability"))
 }
 
+pub(super) fn decode_header(value: &str) -> String {
+    if !value.contains("=?") { return value.to_owned(); }
+    let parsed = mail_parser::HeaderForm::Text.parse(value.as_bytes());
+    parsed.value().as_text().unwrap_or(value).to_owned()
+}
+
+fn decode_raw_headers(result: &mut Value) {
+    fn decode(value: &mut Value) {
+        match value {
+            Value::String(text) => *text = decode_header(text),
+            Value::Array(items) => items.iter_mut().for_each(decode),
+            Value::Object(fields) => fields.values_mut().for_each(decode),
+            _ => {}
+        }
+    }
+    match result {
+        Value::Object(fields) => for (field, value) in fields {
+            if field.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("header:")) {
+                decode(value);
+            } else if field.eq_ignore_ascii_case("headers") {
+                if let Some(headers) = value.as_array_mut() {
+                    headers.retain(|header| !header["name"].as_str().is_some_and(secret_field));
+                    for header in headers { if let Some(value) = header.get_mut("value") { decode(value); } }
+                }
+            } else { decode_raw_headers(value); }
+        },
+        Value::Array(items) => items.iter_mut().for_each(decode_raw_headers),
+        _ => {}
+    }
+}
+
 fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     allowed_methods(a)?;
     let calendar = a["calls"].as_array().into_iter().flatten().any(|call| calendar_method(str_arg(call, "name")));
@@ -282,6 +316,7 @@ fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     })?;
     let mut result = json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]});
     let redactor = ctx.settings.provider_redactor();
+    decode_raw_headers(&mut result);
     redactor.scrub(&mut result, &secret_field, true);
     Ok(Outcome::ok(pretty(&result)))
 }
@@ -339,11 +374,11 @@ impl std::io::Write for InspectableBlob<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum BlobRead { Message, Attachment }
 
-fn message_preview(bytes: &[u8]) -> Result<String, String> {
+fn message_preview(bytes: &[u8], redactor: &super::super::redact::Redactor) -> Result<String, String> {
     use mail_parser::{HeaderForm, MessageParser, MessagePart};
     use std::fmt::Write;
 
-    fn append_part(out: &mut String, part: MessagePart<'_>) {
+    fn append_part(out: &mut String, part: MessagePart<'_>, redactor: &super::super::redact::Redactor) {
         let headers = part.headers();
         if part.has_problems() || headers.all("Content-Type").count() > 1
             || (headers.get("Content-Type").is_some() && part.content_type().is_none()) {
@@ -355,10 +390,11 @@ fn message_preview(bytes: &[u8]) -> Result<String, String> {
         let mime = mime.as_deref().unwrap_or(if part.is_text() { "text/plain" } else { "application/octet-stream" });
         let attachment = part.is_attachment() || part.attachment_name().is_some() || part.is_message();
         if !attachment && part.is_multipart() {
-            for child in part.children() { append_part(out, child); }
+            for child in part.children() { append_part(out, child, redactor); }
         } else if !attachment && (mime.eq_ignore_ascii_case("text/plain") || mime.eq_ignore_ascii_case("text/html"))
             && (part.in_text_body() || part.in_html_body()) {
             if let Some(text) = part.text() {
+                let text = if mime.eq_ignore_ascii_case("text/html") { redactor.html_source(&text) } else { redactor.outgoing_text(&text) };
                 out.push_str(&text);
                 if !text.ends_with('\n') { out.push_str("\r\n"); }
             }
@@ -385,11 +421,11 @@ fn message_preview(bytes: &[u8]) -> Result<String, String> {
         }
     }
     out.push_str("\r\n");
-    append_part(&mut out, root);
+    append_part(&mut out, root, redactor);
     Ok(out)
 }
 
-pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &str, read: BlobRead) -> Result<(u64, String, String), String> {
+pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &str, charset: Option<&str>, read: BlobRead) -> Result<(u64, String, String), String> {
     let mut body = InspectableBlob { ctx, bytes: Vec::new() };
     let (size, content_type) = t.send(ctx, false, || t.client.download_to_with_type(&t.account, blob, name, typ, &mut body))?;
     let redactor = ctx.settings.provider_redactor();
@@ -397,11 +433,12 @@ pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &
     let types = [mime(typ), mime(&content_type)];
     let inspected = if matches!(read, BlobRead::Message) || name.to_ascii_lowercase().ends_with(".eml")
         || types.iter().any(|typ| matches!(typ.as_str(), "message/rfc822" | "message/global")) {
-        redactor.outgoing_text(&message_preview(&body.bytes)?)
+        redactor.outgoing_text(&message_preview(&body.bytes, &redactor)?)
     } else {
-        let source = String::from_utf8_lossy(&body.bytes);
-        let part_type = &types[0];
-        if part_type.ends_with("/json") || part_type.ends_with("+json") || name.to_ascii_lowercase().ends_with(".json") {
+        let declared = super::attachment::declared_charset(typ).or_else(|| super::attachment::declared_charset(&content_type));
+        let (source, _) = super::attachment::decode_text(&body.bytes, charset.or(declared.as_deref()))
+            .map_err(|()| "The attachment charset could not be inspected.")?;
+        if types.iter().any(|part_type| part_type.ends_with("/json") || part_type.ends_with("+json")) || name.to_ascii_lowercase().ends_with(".json") {
             let json_text = source.strip_prefix('\u{feff}').unwrap_or(&source);
             let mut value: Value = serde_json::from_str(json_text).map_err(|_| "The JSON attachment could not be inspected.")?;
             redactor.scrub(&mut value, &secret_field, true);
@@ -416,16 +453,17 @@ pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &
 fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = select(a, ctx)?;
     let blob = a["blobId"].as_str().filter(|i| !i.is_empty()).ok_or("Give the blob id.")?;
-    let (size, content_type, inspected) = inspect_blob(&t, ctx, blob, "", mime(a, "message/rfc822"), BlobRead::Message)?;
+    let (size, content_type, inspected) = inspect_blob(&t, ctx, blob, "", mime(a, "message/rfc822"), None, BlobRead::Message)?;
     let chars = inspected.chars().count();
     let mut budget = MAX_RESULT.saturating_sub(pretty(&json!({
         "size": size, "text": "", "contentType": content_type, "truncated": false
     })).chars().count());
-    let text: String = inspected.chars().take_while(|c| {
+    let cut: usize = inspected.chars().take_while(|c| {
         // JSON escaping can grow one character to as many as six.
         let n = match c { '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2, '\0'..='\u{1f}' => 6, _ => 1 };
         if let Some(remainder) = budget.checked_sub(n) { budget = remainder; true } else { false }
-    }).collect();
+    }).map(char::len_utf8).sum();
+    let text = &inspected[..super::super::redact::marker_boundary(&inspected, cut)];
     let truncated = text.chars().count() < chars;
     Ok(Outcome::ok(pretty(&json!({"contentType": content_type, "size": size, "text": text, "truncated": truncated}))))
 }

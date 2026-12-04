@@ -996,7 +996,7 @@ impl Shell {
             return;
         }
         let Some(mail) = mail else { return; };
-        let log_id = self.ai.log.id.clone();
+        let Some(attempt) = self.ai.log.undo_attempt(i) else { return; };
         self.ai_redraw(cx);
         std::thread::spawn(move || {
             struct UndoHost;
@@ -1006,7 +1006,7 @@ impl Shell {
             let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(UndoHost), mail, Cancel::new());
             let result = change.undo(&ctx);
             post::hop(move |sh, cx| {
-                if Arc::ptr_eq(&sh.ai.log.id, &log_id) && sh.ai.log.finish_undo(i, change, result) {
+                if sh.ai.log.finish_attempt(&attempt, change, result) {
                     sh.folders_changed(cx);
                     sh.ai_redraw(cx);
                 }

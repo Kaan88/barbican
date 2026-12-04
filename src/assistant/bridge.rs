@@ -76,7 +76,7 @@ impl Server {
                                     used.store(true, Ordering::Release);
                                     handling.store(true, Ordering::Release);
                                     let result = tools::run_tool(&call, &ctx).unwrap_or_else(|message| {
-                                        Outcome::error(tools::cap(&format!("Failed: {message}"), tools::MAX_RESULT))
+                                        Outcome::error(tools::cap_publication(&format!("Failed: {message}"), tools::MAX_RESULT, &redactor))
                                     });
                                     let _ = step.send((call, result.clone()));
                                     handling.store(false, Ordering::Release);

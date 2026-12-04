@@ -21,6 +21,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Manage your tags in Settings > Folders: rename one, change its colour, delete it (it leaves the list only, never the messages), and make a new tag with a slash to nest it. The tag picker's New tag makes one there and puts it on the message.
 
+- Keep Assistant Undo in chat history, move cross-account copies to the destination Trash on Undo, and preserve shared folder memberships during folder deletion. Decode and redact attachment text and raw mail before clipping tool results.
+
 - Drop files from Explorer onto a message, a folder in Files, Calendar or Contacts. A drop in Mail opens a new draft when no composer is open.
 - Explorer continues attaching after individual file failures, identifies each skipped file, and explains when an open dialog or editor blocks a drop. On Windows, file reads allow cloud placeholders and reject redirecting links.
 

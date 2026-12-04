@@ -3,7 +3,8 @@
 use super::mail::{self, one_message, str_arg, str_list_arg, Login, Target};
 use super::{bool_, obj, str_, str_list, Ctx, Outcome, Risk, Tool};
 use crate::{compose, jmap, recipients, rte};
-use mail_parser::{decoders::charsets::Charset, Encoding, HeaderForm};
+use mail_parser::{Encoding, HeaderForm};
+use super::attachment::{decode_text, declared_charset};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -127,6 +128,7 @@ fn check_outgoing(ctx: &Ctx, t: &Target, calls: &[Value], original: &Value, deta
 
 fn attachment_has_key<'a>(redactor: &crate::assistant::redact::Redactor, bytes: &[u8], mime: &str, name: &str,
     source_charsets: impl Iterator<Item = &'a str>) -> Result<bool, ()> {
+    if uninspectable(bytes, mime, name) { return Err(()); }
     let mime_header = HeaderForm::ContentType.parse(mime.as_bytes());
     let content_type = mime_header.value().as_content_type();
     let html = content_type.is_some_and(|ct| ct.ctype() == "text" && ct.subtype() == Some("html"))
@@ -137,21 +139,16 @@ fn attachment_has_key<'a>(redactor: &crate::assistant::redact::Redactor, bytes: 
     };
     let has_bytes = |bytes: &[u8], html| {
         if redactor.contains_key_bytes(bytes) { return true; }
-        let text = if bytes.starts_with(&[0xfe, 0xff]) || bytes.starts_with(&[0xff, 0xfe]) {
-            Charset::from_label(b"utf-16").unwrap().decode(bytes)
-        } else { String::from_utf8_lossy(bytes) };
-        has_text(&text, html)
+        decode_text(bytes, None).is_ok_and(|(text, _)| has_text(&text, html))
     };
-    let charset = |label: &str| Charset::from_label(label.as_bytes());
-    let mime_charset = content_type.and_then(|ct| ct.attribute("charset")).map(str::trim).filter(|label| !label.is_empty());
-    let charsets: Vec<_> = source_charsets.map(str::trim).filter(|label| !label.is_empty()).map(charset)
-        .chain(mime_charset.map(charset)).collect();
+    let mime_charset = declared_charset(mime);
+    let charsets: Vec<_> = source_charsets.map(str::trim).filter(|label| !label.is_empty()).map(str::to_owned)
+        .chain(mime_charset).collect();
     let mut readable = vec![false; charsets.len()];
     let mut inspect = |variant: &[u8]| {
         if has_bytes(variant, html) { return true; }
         for (charset, readable) in charsets.iter().zip(&mut readable) {
-            if let Some(charset) = charset {
-                let (text, malformed) = charset.decode_checked(variant);
+            if let Ok((text, malformed)) = decode_text(variant, Some(charset)) {
                 if has_text(&text, html) { return true; }
                 *readable |= !malformed;
             }
@@ -163,9 +160,16 @@ fn attachment_has_key<'a>(redactor: &crate::assistant::redact::Redactor, bytes: 
     // transfer encodings, including folding and quoted-printable soft breaks.
     if bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || b"+/= \t\r\n".contains(byte)) {
         let (decoded, malformed) = Encoding::Base64.decode_checked(bytes);
-        if !malformed && inspect(&decoded) { return Ok(true); }
+        if !malformed {
+            if uninspectable(&decoded, "", "") { return Err(()); }
+            if inspect(&decoded) { return Ok(true); }
+        }
     }
-    if bytes.contains(&b'=') && inspect(&Encoding::QuotedPrintable.decode(bytes)) { return Ok(true); }
+    if bytes.contains(&b'=') {
+        let decoded = Encoding::QuotedPrintable.decode(bytes);
+        if uninspectable(&decoded, "", "") { return Err(()); }
+        if inspect(&decoded) { return Ok(true); }
+    }
 
     // A mislabeled attachment can contain a complete MIME entity with its own encoding.
     let is_message = mime.trim().to_ascii_lowercase().starts_with("message/") || name.to_ascii_lowercase().ends_with(".eml");
@@ -182,18 +186,34 @@ fn attachment_has_key<'a>(redactor: &crate::assistant::redact::Redactor, bytes: 
             if part.has_problems() { return Err(()); }
             if part.is_multipart() || part.is_message() { continue; }
             let (decoded, problems) = part.decoded_checked();
+            let mime = part.content_type().map(|ct| format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("")));
+            if uninspectable(&decoded, mime.as_deref().unwrap_or(""), part.attachment_name().unwrap_or("")) { return Err(()); }
             let html = part.is_content_type("text", "html");
             if has_bytes(&decoded, html) { return Ok(true); }
             if !problems.is_empty() { return Err(()); }
             if let Some(label) = part.content_type().filter(|ct| ct.ctype() == "text").and_then(|ct| ct.attribute("charset")) {
-                let charset = Charset::from_label(label.trim().as_bytes()).ok_or(())?;
-                let (text, malformed) = charset.decode_checked(&decoded);
+                let (text, malformed) = decode_text(&decoded, Some(label))?;
                 if has_text(&text, html) { return Ok(true); }
                 if malformed { return Err(()); }
             }
         }
     }
     if readable.into_iter().all(|valid| valid) { Ok(false) } else { Err(()) }
+}
+
+fn uninspectable(bytes: &[u8], mime: &str, name: &str) -> bool {
+    let mime = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
+    matches!(mime.as_str(), "application/pdf" | "application/zip" | "application/x-zip-compressed" | "application/msword"
+        | "application/rtf" | "text/rtf")
+        || mime.starts_with("application/vnd.openxmlformats-officedocument.") || mime.starts_with("application/vnd.ms-")
+        || mime.starts_with("application/vnd.oasis.opendocument.")
+        || ext.as_deref().is_some_and(|ext| matches!(ext, "zip" | "pdf" | "doc" | "docx" | "docm" | "dot" | "dotx" | "dotm"
+            | "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "xltx" | "xltm" | "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "ppsm"
+            | "pot" | "potx" | "potm" | "rtf" | "odt" | "ods" | "odp"))
+        || [b"PK\x03\x04".as_slice(), b"PK\x05\x06", b"PK\x07\x08", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"]
+            .iter().any(|magic| bytes.starts_with(magic))
+        || bytes.get(..bytes.len().min(1024)).is_some_and(|prefix| prefix.windows(5).any(|w| w == b"%PDF-"))
 }
 
 fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {

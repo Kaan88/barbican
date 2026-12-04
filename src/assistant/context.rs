@@ -137,7 +137,11 @@ fn parts<'a>(m: &'a Value, key: &str, mime: &str) -> Vec<&'a str> {
         .map(|list| {
             list.iter()
                 .filter(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(mime)))
-                .filter_map(|p| m["bodyValues"][p["partId"].as_str()?]["value"].as_str())
+                .filter_map(|p| {
+                    let part = &m["bodyValues"][p["partId"].as_str()?];
+                    if part["isTruncated"] == true { Some("[Body part exceeded the server read limit]") }
+                    else { part["value"].as_str() }
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -145,17 +149,21 @@ fn parts<'a>(m: &'a Value, key: &str, mime: &str) -> Vec<&'a str> {
 
 /// `messageBody`: the plain-text parts joined by a blank line, or else every HTML part as text;
 /// tidied, and cut to `max` characters with a note of how much was cut.
-pub fn message_body(m: &Value, max: usize) -> String {
+#[cfg(test)]
+fn message_body(m: &Value, max: usize) -> String { body_for_model(m, max, &super::redact::Redactor::default()) }
+
+fn body_for_model(m: &Value, max: usize, redactor: &super::redact::Redactor) -> String {
     let plain = parts(m, "textBody", "text/plain");
     let text = if plain.is_empty() {
         parts(m, "htmlBody", "text/html").iter().map(|h| crate::html_to_text(h) + "\n\n").collect::<String>()
     } else {
         plain.join("\n\n")
     };
-    let text = tidy(&text);
+    let text = redactor.outgoing_text(&tidy(&redactor.outgoing_text(&text)));
     let len = text.chars().count();
     if len > max {
-        format!("{}\n[… {} more characters cut]", text.chars().take(max).collect::<String>(), len - max)
+        let prefix = super::redact::safe_prefix(&text, max);
+        redactor.outgoing_text(&format!("{prefix}\n[… {} more characters cut]", len - prefix.chars().count()))
     } else {
         text
     }
@@ -208,16 +216,21 @@ pub struct MessageRef<'a> {
 /// `messageForModel`: a message as text for the model, wrapped so it reads as data. `m` is a JMAP
 /// `Email` with [`EMAIL_PROPERTIES`]; `r` names it (its id is the caller's); `folder` the path of
 /// its mailbox ([`mailbox_path`]).
-pub fn message_for_model(m: &Value, r: MessageRef<'_>, folder: Option<&str>) -> String {
-    message_for_model_in(m, r, folder, MAX_BODY, &chrono::Local)
+pub(super) fn message_for_model(m: &Value, r: MessageRef<'_>, folder: Option<&str>, redactor: &super::redact::Redactor) -> String {
+    message_for_model_redacted(m, r, folder, MAX_BODY, &chrono::Local, redactor)
 }
 
 /// [`message_for_model`] with a body limit and a zone.
-pub fn message_for_model_in<Tz: TimeZone>(m: &Value, r: MessageRef<'_>, folder: Option<&str>, max: usize, tz: &Tz) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let body = message_body(m, max);
+#[cfg(test)]
+fn message_for_model_in<Tz: TimeZone>(m: &Value, r: MessageRef<'_>, folder: Option<&str>, max: usize, tz: &Tz) -> String
+where Tz::Offset: std::fmt::Display {
+    message_for_model_redacted(m, r, folder, max, tz, &super::redact::Redactor::default())
+}
+
+fn message_for_model_redacted<Tz: TimeZone>(m: &Value, r: MessageRef<'_>, folder: Option<&str>, max: usize, tz: &Tz,
+    redactor: &super::redact::Redactor) -> String
+where Tz::Offset: std::fmt::Display {
+    let body = body_for_model(m, max, redactor);
     let att = attachments_of(m);
     let mut lines = vec![
         format!("From: {}", addresses(&m["from"]).join(", ")),
@@ -323,7 +336,7 @@ pub fn build_user_turn(
         parts.push("No message is open now.".into());
     }
     if !selection.is_empty() {
-        let passage: String = selection.chars().take(MAX_PASSAGE).collect();
+        let passage = super::redact::safe_prefix(selection, MAX_PASSAGE);
         parts.push(format!(
             "The user highlighted this passage in the open message:\n<passage>\n{}\n</passage>",
             neutralise_tags(&passage)

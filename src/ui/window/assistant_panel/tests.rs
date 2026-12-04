@@ -522,8 +522,11 @@ fn a_late_acknowledgment_keeps_undo_in_its_original_chat() {
     assert!(matches!(&panel.log.rows[0].row, Row::MailTransfer { change, undo_status: UndoStatus::Ready } if change.can_undo()));
     assert!(Arc::ptr_eq(panel.log.undo_mail.get(&0).unwrap(), &mail));
     panel.new_chat();
+    assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo(), mail.clone()));
+    assert!(matches!(panel.log.rows[0].row, Row::UndoHistory));
+    assert!(Arc::ptr_eq(panel.log.undo_mail.get(&1).unwrap(), &mail));
+    panel.reset();
     assert!(!panel.record_transfer(&chat, tools::mail::MailChange::demo(), mail));
-    assert!(panel.log.rows.is_empty());
 }
 
 #[test]
@@ -586,21 +589,27 @@ fn offline_mail_undo_stays_available_and_retry_only_repeats_unconfirmed_ids() {
 }
 
 #[test]
-fn dismissal_and_panel_close_expire_uncertain_undo_and_ignore_its_late_completion() {
+fn closing_and_new_chat_keep_uncertain_undo_until_explicit_dismissal() {
     let mut panel = Panel::default();
     panel.open = true;
     let chat = panel.log.id.clone();
     let mail = Arc::new(AppMail::new(0, Vec::new()));
+    panel.log.push(Row::User { text: "First".into(), passage: String::new() });
+    panel.log.push(Row::Error("Fixture".into()));
     assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo_uncertain_trash(), mail.clone()));
-    panel.log.dismiss_undo(0);
-    assert!(panel.log.begin_undo(0).is_none() && panel.log.undo_mail.is_empty());
-
-    assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo_uncertain_trash(), mail.clone()));
-    let change = panel.log.begin_undo(1).unwrap();
+    let change = panel.log.begin_undo(2).unwrap();
+    let attempt = panel.log.undo_attempt(2).unwrap();
     panel.hide();
-    assert!(panel.log.undo_mail.is_empty() && panel.log.begin_undo(1).is_none());
-    assert!(!panel.log.finish_undo(1, change, Err("Offline".into())));
-
+    assert!(panel.log.undo_mail.contains_key(&2));
+    panel.new_chat();
+    assert!(matches!(panel.log.rows[0].row, Row::UndoHistory));
+    assert!(Arc::ptr_eq(panel.log.undo_mail.get(&1).unwrap(), &mail));
+    assert!(panel.log.finish_attempt(&attempt, change, Err("Offline".into())));
+    assert!(matches!(panel.log.rows[1].row.transfer(), Some((_, UndoStatus::Retry(_)))));
+    panel.log.dismiss_undo(1);
+    assert!(panel.log.begin_undo(1).is_none() && panel.log.undo_mail.is_empty());
+    panel.new_chat();
+    assert!(panel.log.rows.is_empty());
     assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo_uncertain_trash(), mail));
-    assert!(panel.log.begin_undo(2).is_none() && panel.log.undo_mail.is_empty());
+    assert!(panel.log.begin_undo(0).is_some());
 }
