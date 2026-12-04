@@ -609,6 +609,14 @@ pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, t
             rows.splice(at..at, meters);
             rows.extend(rest);
         } else if tab == "composing" { rows.extend(extra); }
+        else if tab == "organize" {
+            // the server describes the folders; the tags are mdmail's own rows (Bulwark's Email
+            // tags section, which holds Show tags as a tree) and stand at the page's top, where
+            // they are found above a long folder list
+            let mut keep = own_rows(tab, rows);
+            keep.extend(extra);
+            rows = keep;
+        }
         else if tab == "security" {
             // the server's account security (and masked addresses) replaces the schema's empty headings it covers
             rows.retain(|r| !(r.kind == "section" && matches!(r.label.as_str(), "Account security" | "Encryption")));
@@ -617,6 +625,27 @@ pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, t
     }
     if tab == "security" { rows = settings::security_or_note(rows, server_settings::security_answered_empty(srv)); }
     rows
+}
+
+/// A server-backed part with no server (the demo, signed out): its note that the rows are on the
+/// server, under the page's own rows (the tags), which need none.
+pub fn with_offline_rows(tab: &str, rows: Vec<crate::ui_types::SettingRow>) -> Vec<crate::ui_types::SettingRow> {
+    match server_settings::offline_rows(tab) {
+        Some(note) => {
+            let mut out = own_rows(tab, rows);
+            out.extend(note);
+            out
+        }
+        // a part with no note of its own keeps the rows it came with
+        None => rows,
+    }
+}
+
+/// The rows of a server-backed page that are mdmail's own rather than the server's: the tags
+/// (Bulwark's Email tags section). Kept whatever comes back for the rest of the page.
+fn own_rows(tab: &str, rows: Vec<crate::ui_types::SettingRow>) -> Vec<crate::ui_types::SettingRow> {
+    if tab != "organize" { return vec![]; }
+    rows.into_iter().filter(|r| r.key == "nestedTags" || (r.kind == "section" && r.label == "Email tags")).collect()
 }
 
 /// Load a server-backed settings page for the signed-in account (blocking); then rebuild it with
