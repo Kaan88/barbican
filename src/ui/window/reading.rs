@@ -930,7 +930,7 @@ impl Shell {
                 if !sh.is_live(&c) { return; }
                 match res {
                     Ok(()) => {
-                        if let Some(seq) = seq { sh.undo_stack.completed(seq, &group, &plan.restore_patches); }
+                        if let Some(seq) = seq { sh.undo_stack.completed(seq, &group, &plan.restore_patches, &plan.restore_destinations); }
                         if plan.failures.is_empty() {
                             mail::settle(&revert, true);
                             sh.writes_ok();
@@ -947,7 +947,11 @@ impl Shell {
                             sh.reload_folders();
                             sh.reload_list();
                             let reasons = plan.failures.iter().take(3).map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n");
-                            sh.status = format!("{} of {} messages could not be changed. {reasons}", failed.len(), group.len());
+                            sh.status = if plan.permanent {
+                                format!("{} of {} messages were skipped. {reasons}", failed.len(), group.len())
+                            } else {
+                                format!("{} of {} messages could not be changed. {reasons}", failed.len(), group.len())
+                            };
                         }
                     }
                     Err(e) => {

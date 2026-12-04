@@ -1,0 +1,13 @@
+mock = "shell-toasts"
+theme = "dark"
+demo = "mockups"
+steps = ["composer new bob@barbican.test", "composer set subject Held message", "composer set body Undo Send restore test.", "composer send",
+         'composer state ?? "undo_link":true', "composer fail-undo-restore", "composer undo", "composer state ?? server kept the message", "sleep 0.8"]
+
+[[probe]]
+id = "mailsafe.undo-retry-action"
+kind = "present"
+rect = [390, 630, 1200, 790]
+token = "--accent"
+ctol = 40
+min = 12

@@ -136,6 +136,7 @@ impl Entry {
         });
         let inline = crate::jmap::unique_inline(images.chain(quoted));
         Outgoing {
+            operation_scope: Some(self.id.clone()),
             html: self.html.as_ref().filter(|_| complete).map(|_| crate::rte::html::export(&doc)),
             inline,
             from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
@@ -200,45 +201,59 @@ pub fn new_id() -> String {
 /// The store of the current profile.
 fn path() -> PathBuf { crate::config_dir().join("recovery").join("drafts.json") }
 
-pub(crate) fn read_at(p: &Path) -> Vec<Entry> {
-    let Ok(text) = std::fs::read_to_string(p) else { return vec![] };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return vec![] };
-    v["drafts"].as_array().map(|a| a.iter().filter_map(Entry::from_json).collect()).unwrap_or_default()
+pub(crate) fn read_at(p: &Path) -> Vec<Entry> { read_checked(p).unwrap_or_default() }
+
+fn read_checked(p: &Path) -> std::io::Result<Vec<Entry>> {
+    let text = match std::fs::read_to_string(p) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => return Err(error),
+    };
+    let value: Value = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    let drafts = value["drafts"].as_array().ok_or_else(|| std::io::Error::other("Draft recovery entries are missing."))?;
+    Ok(drafts.iter().filter_map(Entry::from_json).collect())
 }
 
-fn write_at(p: &Path, all: &[Entry]) {
+fn write_at(p: &Path, all: &[Entry]) -> std::io::Result<()> {
     if all.is_empty() {
-        let _ = std::fs::remove_file(p);
-        return;
+        return match std::fs::remove_file(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
     }
     let mut m = Map::new();
     m.insert("drafts".into(), Value::Array(all.iter().map(Entry::to_json).collect()));
-    // a failed write is not reported with the draft's content: the open draft still has it
-    let _ = crate::settings::write_file(p, &m);
+    crate::settings::write_file(p, &m)
 }
 
-pub(crate) fn put_at(p: &Path, e: Entry) {
-    let mut all = read_at(p);
+pub(crate) fn put_at(p: &Path, e: Entry) -> std::io::Result<()> {
+    let mut all = read_checked(p)?;
     match all.iter_mut().find(|x| x.id == e.id) { Some(x) => *x = e, None => all.push(e) }
-    write_at(p, &all);
+    write_at(p, &all)
 }
 
-fn remove_at(p: &Path, id: &str) {
-    let all = read_at(p);
-    if !all.iter().any(|x| x.id == id) { return; }
-    write_at(p, &all.into_iter().filter(|x| x.id != id).collect::<Vec<_>>());
+fn remove_at(p: &Path, id: &str) -> std::io::Result<()> {
+    let all = read_checked(p)?;
+    if !all.iter().any(|x| x.id == id) { return Ok(()); }
+    write_at(p, &all.into_iter().filter(|x| x.id != id).collect::<Vec<_>>())
 }
 
 fn forget_at(p: &Path, account: &str) {
     let all = read_at(p);
     if !all.iter().any(|x| x.account == account) { return; }
-    write_at(p, &all.into_iter().filter(|x| x.account != account).collect::<Vec<_>>());
+    let _ = write_at(p, &all.into_iter().filter(|x| x.account != account).collect::<Vec<_>>());
 }
 
+pub(crate) const WRITE_FAILED: &str = "Could not save draft recovery. Retrying…";
+
 /// Writes (or replaces) entry `e`.
-pub fn put(e: Entry) { put_at(&path(), e) }
+pub fn put(e: Entry) -> std::io::Result<()> { put_at(&path(), e) }
 /// The server holds draft `id` now, or it is gone on purpose: its entry goes.
-pub fn remove(id: &str) { if !id.is_empty() { remove_at(&path(), id) } }
+pub fn remove(id: &str) { let _ = remove_checked(id); }
+pub(crate) fn remove_checked(id: &str) -> std::io::Result<()> {
+    if id.is_empty() { return Ok(()); }
+    remove_at(&path(), id)
+}
 /// An explicit sign-out: the account's entries go.
 pub fn forget_account(account: &str) { forget_at(&path(), account) }
 /// What is left for `account`, oldest first, less the drafts this window holds (`live` ids).
@@ -270,6 +285,20 @@ mod tests {
     }
 
     #[test]
+    fn an_unwritable_recovery_path_returns_failure_and_accepts_the_same_entry_on_retry() {
+        let path = tmp("write-retry");
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(dir, "block the recovery directory").unwrap();
+        let entry = sample("retry", "a@x");
+        assert!(put_at(&path, entry.clone()).is_err());
+        assert!(!path.is_file());
+        std::fs::remove_file(dir).unwrap();
+        put_at(&path, entry.clone()).unwrap();
+        assert_eq!(read_at(&path)[0].id, entry.id);
+    }
+
+    #[test]
     fn image_recovery_keeps_the_blocks_and_checks_every_part_before_replacing() {
         let mut out = sample("img", "a").to_outgoing();
         out.html = Some("<p>Edited</p><img src=\"cid:logo@example.test\">".into());
@@ -278,7 +307,7 @@ mod tests {
         })];
         let entry = Entry::from_outgoing("img", "a", "Draft", "", 0, &out);
         let path = tmp("image");
-        put_at(&path, entry.clone());
+        put_at(&path, entry.clone()).unwrap();
         let out = read_at(&path).remove(0).to_outgoing();
         assert_eq!(out.replaces_draft.as_deref(), Some("d7"));
         assert_eq!(out.inline[0].1.size, 123);
@@ -294,7 +323,7 @@ mod tests {
     fn an_entry_survives_the_file_and_comes_back_as_the_same_outgoing() {
         let p = tmp("round");
         let e = sample("one", "robin@example.com");
-        put_at(&p, e.clone());
+        put_at(&p, e.clone()).unwrap();
         let back = read_at(&p);
         assert_eq!(back, vec![e.clone()]);
         let o = back[0].to_outgoing();
@@ -313,12 +342,12 @@ mod tests {
         let p = tmp("missing");
         let mut e = sample("one", "robin@example.com");
         e.missing = Some("plan.pdf: no answer".into());
-        put_at(&p, e.clone());
+        put_at(&p, e.clone()).unwrap();
         let restored = &read_at(&p)[0];
         assert_eq!(restored.missing.as_deref(), Some("plan.pdf: no answer"));
         assert_eq!(restored.to_outgoing().missing_attachments.as_deref(), restored.missing.as_deref());
         let p2 = tmp("missing-old");
-        put_at(&p2, sample("two", "a@x"));
+        put_at(&p2, sample("two", "a@x")).unwrap();
         assert_eq!(read_at(&p2)[0].missing, None);
     }
 
@@ -326,15 +355,15 @@ mod tests {
     fn writing_again_replaces_and_a_saved_draft_leaves_no_file() {
         let p = tmp("replace");
         let mut e = sample("one", "a@x");
-        put_at(&p, e.clone());
+        put_at(&p, e.clone()).unwrap();
         e.text = "newer".into();
-        put_at(&p, e.clone());
-        put_at(&p, sample("two", "a@x"));
+        put_at(&p, e.clone()).unwrap();
+        put_at(&p, sample("two", "a@x")).unwrap();
         let all = read_at(&p);
         assert_eq!(all.len(), 2);
         assert_eq!(all.iter().find(|x| x.id == "one").unwrap().text, "newer");
-        remove_at(&p, "one");
-        remove_at(&p, "two");
+        remove_at(&p, "one").unwrap();
+        remove_at(&p, "two").unwrap();
         assert!(read_at(&p).is_empty());
         assert!(!p.exists(), "nothing left: no file");
     }
@@ -342,8 +371,8 @@ mod tests {
     #[test]
     fn a_sign_out_forgets_only_that_account() {
         let p = tmp("forget");
-        put_at(&p, sample("one", "a@x"));
-        put_at(&p, sample("two", "b@y"));
+        put_at(&p, sample("one", "a@x")).unwrap();
+        put_at(&p, sample("two", "b@y")).unwrap();
         forget_at(&p, "a@x");
         let all = read_at(&p);
         assert_eq!(all.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["two"]);

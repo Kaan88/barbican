@@ -423,7 +423,7 @@ fn live_shared_mailbox() {
     let plan = crate::mail::ApplyPlan {
         action: "star".into(), ids: vec![id.into()], shared: Some(bob.account.clone()), permanent: false, read_after: false,
         removed: false, archive_mode: String::new(), received: vec![], close_reader: false, open_next: None,
-        expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(),
+        expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(),
     };
     crate::mail::apply_remote(&alice, &plan).expect("star using Alice's shared permissions");
     assert_eq!(bob.email_body(id).unwrap()["keywords"]["$flagged"], true);
@@ -945,6 +945,111 @@ fn review_message(tag: &str, i: usize, thread: bool, box_ids: Value, seen: bool,
 
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_mailsafe_confirmed_deletion_cancel_and_conversation_undo() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let alice = Arc::new(connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD"));
+    let bob = Arc::new(connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD"));
+    let other_bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let baseline = [fixture_snapshot(&alice), fixture_snapshot(&bob)];
+    let tag = format!("v34mailsafe{}", chrono::Utc::now().timestamp_millis());
+    {
+        let roles = bob.role_ids().unwrap();
+        let (trash, inbox, junk, sent) = (&roles["trash"], &roles["inbox"], &roles["junk"], &roles["sent"]);
+        let mut fixture = ReviewFixture { client: &bob, ids: vec![] };
+        let create = |i, mailbox_ids| review_message(&tag, i, true, mailbox_ids, true, "2026-12-03T09:00:00Z");
+        let early = fixture.create(vec![create(0, json!({trash: true})), create(1, json!({trash: true}))]);
+        let confirmed = bob.empty_mailbox_snapshot(trash).unwrap().into_iter()
+            .filter(|id| early.contains(id)).collect::<Vec<_>>();
+        assert_eq!(confirmed.len(), 2);
+        let arrival = fixture.create(vec![create(2, json!({trash: true}))]).remove(0);
+        assert_eq!(other_bob.move_to(&early[0..1], inbox).unwrap().0, 1);
+        let failures = bob.destroy_confirmed(&confirmed, Some(trash));
+        assert_eq!(failures.iter().map(|(id, _)| id).collect::<Vec<_>>(), [&early[0]]);
+        assert_eq!(bob.email_mailboxes(&early[0]).unwrap(), Some(vec![inbox.clone()]));
+        assert_eq!(bob.email_mailboxes(&early[1]).unwrap(), None);
+        assert_eq!(bob.email_mailboxes(&arrival).unwrap(), Some(vec![trash.clone()]));
+
+        let hard = fixture.create(vec![create(3, json!({junk: true})), create(4, json!({junk: true}))]);
+        assert_eq!(other_bob.update("Email/set", &other_bob.account, vec![
+            (hard[1].clone(), json!({jmap::mailbox_path(inbox): true}))
+        ]).unwrap().0, 1);
+        let mut plan = crate::mail::ApplyPlan {
+            action: "delete".into(), permanent: true, ids: hard.clone(), expanded: false, shared: None,
+            move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(),
+            read_after: false, received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None,
+        };
+        crate::mail::apply_remote_record(&bob, &mut plan).unwrap();
+        assert_eq!(plan.failures.iter().map(|(id, _)| id).collect::<Vec<_>>(), [&hard[1]]);
+        assert_eq!(bob.email_mailboxes(&hard[0]).unwrap(), None);
+        assert!(bob.email_mailboxes(&hard[1]).unwrap().unwrap().contains(inbox));
+
+        let conversation = fixture.create(vec![
+            create(5, json!({inbox: true})), create(6, json!({inbox: true})), create(7, json!({inbox: true}))
+        ]);
+        plan.ids = conversation.clone();
+        plan.expanded = true;
+        plan.permanent = false;
+        plan.failures.clear();
+        plan.move_scope = conversation.iter().map(|id| (id.clone(), inbox.clone())).collect();
+        crate::mail::apply_remote_record(&bob, &mut plan).unwrap();
+        assert!(plan.failures.is_empty());
+        assert_eq!(other_bob.update("Email/set", &other_bob.account, vec![
+            (conversation[1].clone(), json!({"mailboxIds": {sent: true}})),
+            (conversation[2].clone(), json!({jmap::mailbox_path(sent): true})),
+        ]).unwrap().0, 2);
+        assert_eq!(crate::ui::window::restore_conversation_for_test(&bob, plan).unwrap(), 1);
+        assert_eq!(bob.email_mailboxes(&conversation[0]).unwrap(), Some(vec![inbox.clone()]));
+        assert_eq!(bob.email_mailboxes(&conversation[1]).unwrap(), Some(vec![sent.clone()]));
+        assert_eq!(bob.email_mailboxes(&conversation[2]).unwrap().unwrap().into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([inbox.clone(), sent.clone()]));
+        eprintln!("PASS frozen Empty and permanent Delete, and conversation Undo after another client moved mail");
+
+        let mut held = ReviewFixture { client: &alice, ids: vec![] };
+        let output = jmap::Outgoing { to: bob.username.clone(), subject: format!("{tag} held"),
+            text: "Local held-send fixture".into(), hold_seconds: 120, ..Default::default() };
+        let sid = alice.send_message(&output).expect("submit local message").expect("held submission");
+        let account = alice.account_for("urn:ietf:params:jmap:submission");
+        let info = alice.call(json!([["EmailSubmission/get", {"accountId": account, "ids": [&sid]}, "g"]])).unwrap();
+        let eid = info[0][1]["list"][0]["emailId"].as_str().unwrap().to_string();
+        held.ids.push(eid.clone());
+        struct Submission<'a>(&'a Client, String, String);
+        impl Drop for Submission<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.call(json!([["EmailSubmission/set", {
+                    "accountId": self.1, "update": {&self.2: {"undoStatus": "canceled"}}
+                }, "c"], ["EmailSubmission/set", {"accountId": self.1, "destroy": [&self.2]}, "d"]]));
+            }
+        }
+        let submission = Submission(&alice, account, sid.clone());
+        let fail_restore = Arc::new(AtomicBool::new(true));
+        let fail = fail_restore.clone();
+        let real = alice.clone();
+        let fault = Client::fake(URL, &alice.account, &[], move |calls| {
+            if fail.load(Ordering::Relaxed) && calls[0][0] == "Email/set" {
+                assert!(calls[0][1].get("destroy").is_none(), "undo may only restore the server copy");
+                let id = calls[0][1]["update"].as_object().unwrap().keys().next().unwrap();
+                return Ok(vec![json!(["Email/set", {"notUpdated": {id: {"type": "forbidden"}}}, calls[0][2]])]);
+            }
+            real.request(calls.clone())
+        });
+        assert!(fault.cancel_submission(&sid).unwrap_err().contains("server kept the message"));
+        let roles = alice.role_ids().unwrap();
+        assert_eq!(alice.email_mailboxes(&eid).unwrap(), Some(vec![roles["sent"].clone()]));
+        fail_restore.store(false, Ordering::Relaxed);
+        assert_eq!(fault.cancel_submission(&sid).unwrap().as_deref(), Some(eid.as_str()));
+        let restored = alice.email_full(&eid, false).unwrap();
+        assert_eq!(restored["mailboxIds"], json!({&roles["drafts"]: true}));
+        assert_eq!(restored["keywords"]["$draft"], true);
+        let message_id = restored["messageId"][0].as_str().unwrap();
+        assert_eq!(alice.operation_email(message_id).unwrap().as_deref(), Some(eid.as_str()));
+        drop(submission);
+        eprintln!("PASS canceled held send kept its Sent copy on failure, retried to Drafts, and matched its operation Message-ID");
+    }
+    assert_eq!([fixture_snapshot(&alice), fixture_snapshot(&bob)], baseline, "fixture accounts must be restored");
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_low_review_regressions() {
     use crate::notices;
     use std::collections::BTreeSet;
@@ -991,12 +1096,12 @@ fn live_low_review_regressions() {
     let original = json!({inbox: true, sent: true});
     let ids = messages.create((0..3).map(|i| review_message(&tag, i, true, original.clone(), false, "2026-12-03T09:00:00Z")).collect());
     let other_bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
-    for (action, role) in [("delete", "trash"), ("spam", "junk")] {
+    for action in ["delete", "spam"] {
         let reset = ids.iter().map(|id| (id.clone(), json!({"mailboxIds": original}))).collect();
         assert_eq!(bob.update("Email/set", &bob.account, reset).unwrap().0, ids.len());
         let mut plan = crate::mail::ApplyPlan { action: action.into(), expanded: true, ids: ids.clone(),
             move_scope: ids.iter().map(|id| (id.clone(), inbox.clone())).collect(), failures: vec![],
-            restore_patches: Default::default(), shared: None, permanent: false, read_after: false,
+            restore_patches: Default::default(), restore_destinations: Default::default(), shared: None, permanent: false, read_after: false,
             received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None };
         crate::mail::apply_remote_record(&bob, &mut plan).unwrap();
         assert!(plan.failures.is_empty(), "{:?}", plan.failures);
@@ -1006,7 +1111,7 @@ fn live_low_review_regressions() {
             (ids[2].clone(), json!({&add: true})),
         ]).unwrap();
         assert_eq!(ok, 2, "{errors:?}");
-        assert_eq!(crate::ui::window::restore_in_folder_for_test(&bob, role, plan.restore_patches.into_iter().collect()).unwrap(), 1);
+        assert_eq!(crate::ui::window::restore_conversation_for_test(&bob, plan).unwrap(), 1);
         let current = bob.get_all("Email/get", &bob.account, &ids.iter().map(|id| json!(id)).collect::<Vec<_>>(),
             Some(&json!(["id", "mailboxIds"]))).unwrap();
         for (id, expected) in ids.iter().zip([original.clone(), json!({&added.1: true}), json!({inbox: true, sent: true, &added.1: true})]) {
@@ -1862,7 +1967,7 @@ fn recovery_crash_child() {
     let mut outgoing = crate::compose::outgoing(&editor.form());
     outgoing.from = "alice@barbican.test".into();
     let entry = crate::recovery::Entry::from_outgoing("crash", "alice@barbican.test", "Draft", "", 0, &outgoing);
-    crate::recovery::put_at(&dir.join("drafts.json"), entry);
+    crate::recovery::put_at(&dir.join("drafts.json"), entry).unwrap();
     std::thread::sleep(std::time::Duration::from_secs(15));
 }
 

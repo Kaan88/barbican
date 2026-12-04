@@ -41,11 +41,12 @@ pub(super) struct Toasts {
     undo_next: Option<(u64, &'static str)>,
     /// The mail action toasts up: (toast key, undo entry).
     undo_keys: Vec<(u64, u64)>,
+    send_restore: Option<u64>,
 }
 
 impl Toasts {
     pub(super) fn new() -> Toasts {
-        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, undo_next: None, undo_keys: Vec::new() }
+        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, undo_next: None, undo_keys: Vec::new(), send_restore: None }
     }
 
     /// The status line changed to `next` (None: cleared). The old line's toast goes when the line
@@ -136,6 +137,18 @@ impl Shell {
         }
     }
 
+    pub(super) fn offer_send_restore_retry(&mut self, error: &str) {
+        self.hide_send_restore_retry();
+        self.toasts.status_changed(None, false);
+        self.toasts.seen = error.to_string();
+        let toast = Toast::new(error.to_string()).glyph(WARN).action("Retry");
+        self.toasts.send_restore = Some(self.toasts.stack.show(toast, None));
+    }
+
+    pub(super) fn hide_send_restore_retry(&mut self) {
+        if let Some(key) = self.toasts.send_restore.take() { self.toasts.stack.hide(key); }
+    }
+
     /// The toast for the status line now; `closable` gives it a close button (a problem, or a
     /// toast with no end time).
     fn status_toast(&self, undo: bool, closable: bool) -> Toast {
@@ -144,7 +157,7 @@ impl Shell {
 
     /// The Undo toast goes when its offer is over.
     fn hide_undo_toast(&mut self) {
-        if let Some(k) = self.toasts.stack.find(|t| t.text() == "Message sent.").map(|(k, _)| k) { self.toasts.stack.hide(k); }
+        if let Some(k) = self.toasts.stack.find(|t| t.text().ends_with("Message sent.")).map(|(k, _)| k) { self.toasts.stack.hide(k); }
     }
 
     /// The timer: a toast's time is up. When it was the status line's own, the line is empty again.
@@ -165,6 +178,7 @@ impl Shell {
         let pal = self.col.pal;
         let hover = match self.hover {
             Some(Target::Undo) => self.toasts.key.map(|k| (k, ToastHit::Action)),
+            Some(Target::RetryUndoSend) => self.toasts.send_restore.map(|k| (k, ToastHit::Action)),
             Some(Target::UndoMail(seq)) => self.toasts.undo_key(seq).map(|k| (k, ToastHit::Action)),
             Some(Target::ToastClose(k)) => Some((k, ToastHit::Close)),
             _ => None,
@@ -196,6 +210,7 @@ impl Shell {
             if !self.toasts.stack.current().any(|(k, _)| k == *key) { continue; }
             match rt.hit(x, y) {
                 Some(ToastHit::Action) if Some(*key) == undo_key => return Some(Target::Undo),
+                Some(ToastHit::Action) if Some(*key) == self.toasts.send_restore => return Some(Target::RetryUndoSend),
                 Some(ToastHit::Action) => if let Some(seq) = self.toasts.undo_keys.iter().find(|x| x.0 == *key).map(|x| x.1) { return Some(Target::UndoMail(seq)); },
                 Some(ToastHit::Close) => return Some(Target::ToastClose(*key)),
                 _ => {}

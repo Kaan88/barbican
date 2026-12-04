@@ -2516,3 +2516,13 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Calendar can open a read-only shared event preview while the full calendar is loading. It refreshes the Tasks preference when opening Calendar and clears the recurrence notice when a revoked preview leaves no events.
 - The merged suite passed 2,256 unit tests and 2 integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across 12 light and dark background captures. Composites are under `review/img/v33-calendar/contacts-merge/`.
+
+## v34-mailsafe — concurrent mail and draft writes (2026-12-04)
+
+- Empty Trash and Junk confirm a fixed ID list. Permanent Delete and Empty recheck mailbox memberships and the Email state in each batch, and report skipped messages.
+- Conversation Undo records each destination and restores only messages still there. It rereads memberships on a state conflict. Retention checks the account’s current setting, consent and revision before each destroy batch.
+- Undo Send keeps the canceled message on the server until Drafts restoration is acknowledged. Retry uses the canceled submission, and a concurrently opened composer stays open.
+- Draft replacement carries current memberships and untouched keywords through a guarded create. Attachment fingerprints include the part identities. Recovery writes retry without advancing the content key after a disk error.
+- Draft creates and submissions persist an operation ID before writing. An uncertain reply is checked by Message-ID or submission Email ID. Sending stays in a checking state while the outcome is unknown.
+- Fault-injection tests cover all eight paths. The loopback Alice and Bob run exercised Empty and permanent Delete, restoration of a canceled send after refusal, and conversation Undo after a second client moved messages. Both accounts matched their starting fixtures afterward.
+- Four light and dark background probes cover the Empty confirmation and Undo Send Retry toast. In the background demo, Retry restored the canceled message while the new composer kept its subject and body.

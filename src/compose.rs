@@ -896,6 +896,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
         let from = usize::try_from(f.from_index).ok().and_then(|i| s.identities.get(i)).cloned().unwrap_or_default();
         let from_email = from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').to_string()).unwrap_or(from);
         Outgoing {
+            operation_scope: None,
             from: from_email,
             // contact groups go out as their members, IDN domains in ASCII form
             to: crate::recipients::expand_for_send(&f.to),
@@ -944,19 +945,24 @@ pub fn cheap_key(f: &Fields) -> u64 {
     (f.from_custom, &f.from_name, &f.from_email).hash(&mut h);
     ST.with(|s| s.borrow().sub_tag.clone()).hash(&mut h);
     f.tag_on.hash(&mut h);
-    ST.with(|s| s.borrow().attachments.iter().map(|a| (a.name.clone(), a.size)).collect::<Vec<_>>()).hash(&mut h);
+    ST.with(|s| {
+        let s = s.borrow();
+        for attachment in &s.attachments { (&attachment.name, &attachment.mime, attachment.size, &attachment.blob_id).hash(&mut h); }
+        for (cid, attachment) in &s.quoted_inline { (cid, &attachment.blob_id).hash(&mut h); }
+    });
     h.finish()
 }
 
-/// What a draft would hold, hashed (Bulwark compares this before each autosave). Blob ids
-/// stay out of it: they change with every saved version.
+/// What a draft would hold, hashed (Bulwark compares this before each autosave).
+/// Part blob IDs distinguish different bytes with the same attachment metadata.
 pub fn content_key(f: &Fields) -> u64 {
     use std::hash::{Hash, Hasher};
     let o = outgoing(f);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&o.from, &o.to, &o.cc, &o.bcc, &o.subject, o.html.as_ref().unwrap_or(&o.text)).hash(&mut h);
     (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
-    o.attachments.iter().map(|a| (&a.name, &a.mime, a.size)).collect::<Vec<_>>().hash(&mut h);
+    for attachment in &o.attachments { (&attachment.name, &attachment.mime, attachment.size, &attachment.blob_id).hash(&mut h); }
+    for (cid, attachment) in &o.inline { (cid, &attachment.blob_id).hash(&mut h); }
     (&o.keywords, o.read_receipt, o.priority, o.classification, &o.missing_attachments, o.draft_signature).hash(&mut h);
     h.finish()
 }
@@ -1937,6 +1943,21 @@ mod gate_tests {
     #[test]
     fn clean_draft_passes() {
         assert_eq!(gate(None, 1, Intent::Send, || None, || None), Ok(()));
+    }
+
+    #[test]
+    fn same_name_type_and_size_attachment_replacement_changes_both_keys() {
+        reset();
+        let f = Fields::default();
+        let attachment = |blob_id: &str| Attachment {
+            blob_id: blob_id.into(), name: "report.txt".into(), mime: "text/plain".into(), size: 12,
+        };
+        add_attachments(vec![attachment("original-bytes")]);
+        let original = (cheap_key(&f), content_key(&f));
+        ST.with(|s| s.borrow_mut().attachments = vec![attachment("different-bytes")]);
+        assert_ne!(cheap_key(&f), original.0);
+        assert_ne!(content_key(&f), original.1);
+        reset();
     }
 
     #[test]

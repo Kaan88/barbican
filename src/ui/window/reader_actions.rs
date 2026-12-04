@@ -60,7 +60,8 @@ pub(super) fn undo_groups(u: &crate::undo::MailUndo, loaded: &[String], inbox: O
         let selected: std::collections::HashSet<_> = ids.iter().map(String::as_str).collect();
         let patches = u.rows.iter().filter(|(_, m)| m["id"].as_str().is_some_and(|i| selected.contains(i))).filter_map(|(_, m)| {
             let id = m["id"].as_str()?;
-            let p = if !src.is_empty() { crate::undo::restore_patch(m, &u.action, u.read_after) } else { crate::undo::restore_patch_in(m, &u.action, u.read_after, loaded, inbox)? };
+            let mut p = if !src.is_empty() { crate::undo::restore_patch(m, &u.action, u.read_after) } else { crate::undo::restore_patch_in(m, &u.action, u.read_after, loaded, inbox)? };
+            if let Some(destination) = m.get("__restoreDestination") { p["__restoreDestination"] = destination.clone(); }
             (p["mailboxIds"].as_object().is_some_and(|o| !o.is_empty())
                 || m.get("__scopedRestore").is_some()).then(|| (crate::unified::real_id(id).to_string(), p))
         }).collect();
@@ -69,25 +70,46 @@ pub(super) fn undo_groups(u: &crate::undo::MailUndo, loaded: &[String], inbox: O
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum RestoreGuard { None, Phishing, InFolder(&'static str) }
+pub(super) enum RestoreGuard { None, Phishing, Conversation }
 
-fn restore_in_folder(w: &jmap::Client, patches: &[(String, Value)], role: &str, shared: bool) -> Result<usize, String> {
-    if patches.is_empty() { return Ok(0); }
-    let Some(folder) = w.role_ids()?.remove(role) else { return Ok(patches.len()) };
-    let ids: Vec<_> = patches.iter().map(|(id, _)| json!(id)).collect();
-    let current = w.get_all("Email/get", &w.account, &ids, Some(&json!(["id", "mailboxIds"])))?;
-    let still_there: HashSet<_> = current.iter().filter(|m| m["mailboxIds"][&folder] == true)
-        .filter_map(|m| m["id"].as_str()).collect();
-    let eligible: Vec<_> = patches.iter().filter(|(id, _)| still_there.contains(id.as_str())).cloned().collect();
-    let sent = eligible.len();
-    if sent == 0 { return Ok(patches.len()); }
-    if shared { crate::shared_mail::check_restore(w, &eligible)?; }
-    let (updated, errors) = w.update("Email/set", &w.account, eligible)?;
-    if !errors.is_empty() { return Err(errors.join("; ")); }
-    if updated != sent { return Err("The server did not confirm the restore.".into()); }
-    Ok(patches.len() - sent)
+fn restore_conversation(w: &jmap::Client, patches: &[(String, Value)], shared: bool) -> Result<usize, String> {
+    let mut skipped = 0;
+    for batch in patches.chunks(w.max_get().min(w.max_set())) {
+        skipped += restore_conversation_batch(w, batch, shared)?;
+    }
+    Ok(skipped)
 }
 
+fn restore_conversation_batch(w: &jmap::Client, batch: &[(String, Value)], shared: bool) -> Result<usize, String> {
+    let ids = batch.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+    for _ in 0..4 {
+        let (state, messages) = w.email_snapshot(&ids, &["id", "mailboxIds"])?;
+        let by_id = messages.iter().filter_map(|m| Some((m["id"].as_str()?, m))).collect::<HashMap<_, _>>();
+        let mut skipped = 0;
+        let mut eligible = Vec::new();
+        for (id, patch) in batch {
+            let still_there = patch["__restoreDestination"].as_str().is_some_and(|destination|
+                by_id.get(id.as_str()).is_some_and(|m| m["mailboxIds"][destination] == true));
+            if !still_there {
+                skipped += 1;
+                continue;
+            }
+            let mut patch = patch.as_object().cloned().unwrap_or_default();
+            patch.remove("__restoreDestination");
+            if !patch.is_empty() { eligible.push((id.clone(), Value::Object(patch))); }
+        }
+        if eligible.is_empty() { return Ok(skipped); }
+        if shared { crate::shared_mail::check_restore(w, &eligible)?; }
+        let update = eligible.iter().cloned().collect::<serde_json::Map<_, _>>();
+        let Some(reply) = w.email_set_in_state(&state, json!({"update": update}))? else { continue; };
+        for (id, _) in &eligible {
+            if let Some(error) = reply["notUpdated"].get(id) { return Err(jmap::set_error(error)); }
+            if reply["updated"].get(id).is_none() { return Err("The server did not confirm the restore.".into()); }
+        }
+        return Ok(skipped);
+    }
+    Err("The mailbox kept changing. Could not restore the messages.".into())
+}
 /// Queue one account's restore in its own write lane. The callback reports skipped messages.
 pub(super) fn queue_restore(q: &crate::writeq::Queues, session: &Arc<jmap::Client>, active: &str, ids: &[String], patches: Vec<(String, Value)>, guard: RestoreGuard,
                             login: impl Fn(&str) -> Option<Arc<jmap::Client>>, done: impl FnOnce(Result<usize, String>) + Send + 'static) -> Result<(), String> {
@@ -96,7 +118,7 @@ pub(super) fn queue_restore(q: &crate::writeq::Queues, session: &Arc<jmap::Clien
     crate::writeq::other(q, &owner, move |w: &jmap::Client| {
         // the client is scoped to the rows' account: its own id is theirs
         let acct = w.account.clone();
-        if let RestoreGuard::InFolder(role) = guard { return restore_in_folder(w, &patches, role, shared); }
+        if matches!(guard, RestoreGuard::Conversation) { return restore_conversation(w, &patches, shared); }
         if shared { crate::shared_mail::check_restore(w, &patches)?; }
         if matches!(guard, RestoreGuard::Phishing) {
             let junk = w.role_ids()?.remove("junk").ok_or("Junk folder no longer exists.")?;
@@ -201,6 +223,9 @@ mod row_source_tests {
                 let name = c[0].as_str().unwrap_or("").to_string();
                 out.push(match name.as_str() {
                     "Mailbox/get" => json!([name, {"list": [{"id": "in", "role": "inbox", "name": "Inbox"}, {"id": format!("trash-{acct}"), "role": "trash", "name": "Trash"}], "state": "s"}, c[2]]),
+                    "Email/get" => json!([name, {"state": "s", "list": [{
+                        "id": "m1", "mailboxIds": {format!("trash-{acct}"): true}
+                    }]}, c[2]]),
                     "Email/set" if c[1]["destroy"].is_array() => json!([name, {"destroyed": c[1]["destroy"]}, c[2]]),
                     _ => json!([name, {"updated": {}}, c[2]]),
                 });
@@ -210,7 +235,7 @@ mod row_source_tests {
     }
 
     fn plan(action: &str, shared: Option<&str>) -> mail::ApplyPlan {
-        mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, read_after: false, received: vec![],
+        mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, read_after: false, received: vec![],
             archive_mode: "single".into(), removed: false, close_reader: false, open_next: None }
     }
 
@@ -219,29 +244,38 @@ mod row_source_tests {
     /// and never to the account on screen (before, the action went through the active
     /// account's lane and could overtake the mark-read, or change its own message "m1").
     #[test]
-    fn restoring_a_conversation_skips_moved_mail_and_ignores_unrelated_email_state() {
-        for role in ["trash", "junk"] {
-            let client = jmap::Client::fake("https://restore.example.test", "A", &[], move |req| {
-                match req[0][0].as_str() {
-                    Some("Mailbox/get") => Ok(vec![json!(["Mailbox/get", {"list": [{"id": "target", "role": role}]}, "m"])]),
-                    Some("Email/get") => Ok(vec![json!(["Email/get", {"state": "before-unrelated-change", "list": [
-                        {"id": "keep", "mailboxIds": {"target": true, "archive": true}},
-                        {"id": "moved", "mailboxIds": {"archive": true}}
-                    ]}, "g"])]),
-                    Some("Email/set") => {
-                        assert!(req[0][1].get("ifInState").is_none());
-                        assert_eq!(req[0][1]["update"], json!({"keep": {"mailboxIds/target": null, "mailboxIds/inbox": true}}));
-                        Ok(vec![json!(["Email/set", {"oldState": "after-unrelated-change", "updated": {"keep": null}}, "u"])])
-                    }
-                    _ => panic!("unexpected test request: {req}"),
+    fn restoring_a_conversation_rechecks_each_destination_after_state_mismatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = AtomicUsize::new(0);
+        let client = jmap::Client::fake("https://restore.example.test", "A", &[], move |req| {
+            let args = &req[0][1];
+            let tag = &req[0][2];
+            Ok(vec![match req[0][0].as_str() {
+                Some("Email/get") => {
+                    let first = reads.fetch_add(1, Ordering::Relaxed) == 0;
+                    json!(["Email/get", {"state": if first { "s1" } else { "s2" }, "list": [
+                        {"id": "keep", "mailboxIds": {"t1": true}},
+                        {"id": "moved", "mailboxIds": {if first { "t2" } else { "inbox" }: true}}
+                    ]}, tag])
                 }
-            });
-            let patches = ["keep", "moved", "missing"]
-                .map(|id| (id.into(), json!({"mailboxIds/target": null, "mailboxIds/inbox": true})));
-            assert_eq!(restore_in_folder(&client, &patches, role, false).unwrap(), 2);
-        }
+                Some("Email/set") if args["ifInState"] == "s1" => {
+                    assert_eq!(args["update"].as_object().unwrap().len(), 2);
+                    json!(["error", {"type": "stateMismatch"}, tag])
+                }
+                Some("Email/set") => {
+                    assert_eq!(args["ifInState"], "s2");
+                    assert_eq!(args["update"], json!({"keep": {"mailboxIds/inbox": true, "mailboxIds/t1": null}}));
+                    json!(["Email/set", {"updated": {"keep": null}}, tag])
+                }
+                _ => panic!("unexpected test request: {req}"),
+            }])
+        });
+        let patches = [
+            ("keep".into(), json!({"__restoreDestination": "t1", "mailboxIds/inbox": true, "mailboxIds/t1": null})),
+            ("moved".into(), json!({"__restoreDestination": "t2", "mailboxIds/inbox": true, "mailboxIds/t2": null})),
+        ];
+        assert_eq!(restore_conversation(&client, &patches, false).unwrap(), 1);
     }
-
     #[test]
     fn a_shared_rows_mark_read_and_next_action_share_one_lane_in_order() {
         let log: Calls = Default::default();
@@ -302,8 +336,11 @@ mod row_source_tests {
         p.permanent = true;
         mail::apply_remote(&c, &p).expect("destroyed");
         let calls = log.lock().unwrap().clone();
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert_eq!((calls[0][0].clone(), calls[0][1]["accountId"].clone(), calls[0][1]["destroy"].clone()), (json!("Email/set"), json!("G"), json!(["m1"])));
+        assert!(calls.iter().all(|c| c[1]["accountId"] == "G"));
+        let writes = calls.iter().filter(|c| c[0] == "Email/set").collect::<Vec<_>>();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0][1]["ifInState"], "s");
+        assert_eq!(writes[0][1]["destroy"], json!(["m1"]));
     }
 
     /// v31-xacct live: alice on screen, bob signed in beside her (the unified pool's two logins).
