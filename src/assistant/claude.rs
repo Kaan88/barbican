@@ -20,7 +20,7 @@ const NOT_FOUND: &str = "Claude Code wasn't found. Set its executable path in th
 
 fn io_error(e: io::Error) -> ProviderError { ProviderError::new(format!("Could not run Claude Code: {e}")) }
 
-fn find(path: &str) -> Result<PathBuf, ProviderError> {
+pub(super) fn find(path: &str) -> Result<PathBuf, ProviderError> {
     let explicit = Path::new(path.trim());
     #[cfg(test)]
     {

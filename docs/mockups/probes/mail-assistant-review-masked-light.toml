@@ -1,0 +1,26 @@
+mock = "mail-assistant-approval"
+theme = "light"
+demo = "mockups"
+steps = [
+  "open 0", "sleep 3.0", "assistant open", "sleep 0.6",
+  "assistant send Create a masked address.", "sleep 1.6",
+  "assistant state ?? \"approval\":true",
+  "hover 1100 650"
+]
+
+[[probe]]
+id = "assistant.review-card"
+pkg = "M13"
+kind = "present"
+rect = [910, 199, 1270, 550]
+token = "--danger"
+ctol = 3
+min = 240
+
+[[probe]]
+id = "assistant.composer"
+pkg = "M13"
+kind = "color"
+at = [1130, 743]
+token = "--field"
+tol = 3

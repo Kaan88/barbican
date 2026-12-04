@@ -63,9 +63,45 @@ if (location.search.includes("transfer-undo")) {
   document.querySelector(".assistant-submit").title = "Send";
   document.querySelector(".assistant-submit").innerHTML = '<svg viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg>';
 }
+const review = {
+  "review-copy": {
+    prompt: "Copy the reviewed messages.",
+    description: "Copy 14 messages to Shared Projects/Archive",
+    details: [
+      "Destination login: robin@example.test (fixture)",
+      "Destination account: Shared Projects (team)",
+      "Destination folder: /Archive (archive)", "",
+      ...Array.from({length: 14}, (_, i) => "review" + (i + 1) + "  Full subject " + (i + 1))
+    ].join("\n"),
+    button: "Copy messages"
+  },
+  "review-folder": {
+    prompt: "Delete the reviewed folder.",
+    description: "Delete the folder Projects, including “Q3 report”, and the 2 reviewed messages. New mail will keep the folder from being deleted.",
+    details: "Reviewed message IDs\nreview1\nreview2",
+    button: "Delete folder"
+  },
+  "review-masked": {
+    prompt: "Create a masked address.",
+    description: "Create an enabled masked address on Robin (shop.example)",
+    button: "Create address"
+  }
+};
+const scenario = Object.entries(review).find(([name]) => location.search.includes(name))?.[1];
+if (scenario) {
+  document.querySelector(".assistant-user").textContent = scenario.prompt;
+  document.querySelector(".assistant-answer").remove();
+  document.querySelector(".assistant-links").remove();
+  const card = document.querySelector(".assistant-card");
+  card.querySelector("div").textContent = scenario.description;
+  card.querySelector(".assistant-risk").textContent = scenario.button;
+  const details = card.querySelector("pre");
+  if (scenario.details) details.textContent = scenario.details;
+  else details.remove();
+}
 const theme = location.hash === "#dark" ? "dark" : "light";
 document.documentElement.dataset.theme = theme;
-document.querySelector("iframe").src = "mail-3pane.html?assistant#" + theme;
+document.querySelector("iframe").src = "mail-3pane.html?assistant=open#" + theme;
 </script>
 </body>
 </html>

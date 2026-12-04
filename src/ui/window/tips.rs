@@ -72,6 +72,7 @@ impl Shell {
     fn focus_tip(&self, id: Fid) -> Option<String> {
         Some(match id {
             Fid::Rail(i) => tip::rail(i, self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0)),
+            Fid::AssistantDrawer => tip::assistant(),
             Fid::Compose if self.folded() => tip::keyed("New message", Cmd::Compose),
             Fid::Fold => (if self.folded() { "Show the folders" } else { "Hide the folders" }).to_string(),
             Fid::Comp(p) => self.comp_tip(p)?,
@@ -190,7 +191,7 @@ impl Shell {
         }
         if f.rail.contains(x, y) {
             let unread = self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0);
-            return layout::rail_items(f.rail, &self.m, self.admin_on()).into_iter().find(|(_, r)| r.contains(x, y))
+            return self.rail_items(f.rail).into_iter().find(|(_, r)| r.contains(x, y))
                 .and_then(|(i, r)| over(format!("{BESIDE}rail:{i:?}"), tip::rail(i, unread), r));
         }
         if let Some(Target::ToastClose(k)) = self.toast_at(x, y) {
@@ -232,6 +233,7 @@ impl Shell {
         }
         // the shell's own parts (the mail view's, and the sidebar's in every view)
         match self.target(cx, x, y)? {
+            Target::AssistantDrawer => over("reader:assistant".into(), tip::assistant(), self.focus_rect(cx, Fid::AssistantDrawer)?),
             Target::Tool(t) => {
                 let r = self.reader.tool_rect(t)?;
                 let starred = self.reader.head.as_ref().is_some_and(|h| h.flagged);

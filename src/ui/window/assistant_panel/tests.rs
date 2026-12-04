@@ -346,6 +346,35 @@ fn pane_shortcut_refocuses_before_it_closes() {
     assert_eq!(panel_shortcut(true, true), Shortcut::Close);
 }
 
+#[test]
+fn reader_drawer_uses_rail_visibility_in_mail_even_without_a_message() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.demo = false;
+    shell.pane_off = false;
+    shell.assistant_configured = false;
+    assert!(!shell.reader_drawer_on());
+
+    shell.assistant_configured = true;
+    shell.reader.clear(0);
+    assert!(shell.reader_drawer_on());
+    shell.reader.shown = rp::Shown::Ready;
+    assert!(shell.reader_drawer_on());
+
+    shell.responsive = layout::Responsive::at(520.0);
+    assert!(!shell.reader_drawer_on());
+    shell.reading = true;
+    assert!(shell.reader_drawer_on());
+
+    shell.ai.open = true;
+    assert!(shell.ai.sync_width(416.0 - shell.m.reader_min));
+    assert!(!shell.ai_fits_layout(416.0 - shell.m.reader_min));
+    assert!(shell.ai_open_intent());
+
+    shell.view = RailItem::Calendar;
+    assert!(shell.assistant_rail_on());
+    assert!(!shell.reader_drawer_on());
+}
 
 #[test]
 fn width_hiding_preserves_the_run_and_all_approval_replies() {
@@ -408,4 +437,18 @@ fn width_hiding_releases_assistant_focus_without_touching_search_ime() {
 
     sh.focus.focus(Fid::Assistant);
     assert!(sh.ai_release_focus(), "the old assistant caret must be cleared");
+}
+
+#[test]
+fn a_late_acknowledgment_keeps_undo_in_its_original_chat() {
+    let mut panel = Panel::default();
+    let chat = panel.log.id.clone();
+    let mail = Arc::new(AppMail::new(0, Vec::new()));
+    assert!(panel.run.is_none(), "the stopped turn already left the panel");
+    assert!(panel.record_transfer(&chat, tools::mail::MailChange::demo(), mail.clone()));
+    assert!(matches!(&panel.log.rows[0].row, Row::MailTransfer { change, undo_status: None } if change.can_undo()));
+    assert!(Arc::ptr_eq(panel.log.undo_mail.get(&0).unwrap(), &mail));
+    panel.new_chat();
+    assert!(!panel.record_transfer(&chat, tools::mail::MailChange::demo(), mail));
+    assert!(panel.log.rows.is_empty());
 }

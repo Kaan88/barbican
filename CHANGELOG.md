@@ -7,7 +7,24 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- The assistant blocks raw credential methods, redacts configured API keys, reviews pinned deletions, and offers Undo for mail transfers. Send cards show Reply-To and reveal HTML link destinations.
+- Raw JMAP is read-only in the assistant. Named actions review the exact messages before folder deletion or cross-account copy, and each confirmed transfer batch offers Undo even after Stop. The assistant redacts provider keys and shows Reply-To and HTML link destinations on send cards.
+
+- Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.
+
+- Keep spelling underlines aligned when scrolling a short composer.
+
+- Retain the existing reader and conversation-card priming and still handling with the updated toolkit.
+
+
+- The Assistant drawer keeps its place in the full-width reader as other actions move into More. Both Assistant buttons stay selected when space is tight, and pending approvals wait until the window is wide enough.
+
+- Links in expanded conversation cards work when the main message is collapsed or scrolled away.
+
+- Keep scrolled reader actions inside their visible area. Assistant buttons check for saved keys without reading or migrating them, and keyless OpenAI-compatible endpoints can use LAN hostnames.
+
+- Toggle the Assistant drawer from the top-right of the reader, including when no message is selected. The button stays in place as the drawer opens, and crowded message actions move into More.
+
+- Open the Assistant from the sidebar when an AI provider is configured. The button opens Mail when needed and uses the same focus and close behavior as Ctrl+Shift+Y.
 
 - Open popups and the focused assistant get keyboard input before Mail shortcuts, so a shortcut typed in the assistant cannot change the message or dismiss a pending approval.
 

@@ -5,7 +5,7 @@ steps = [
   "open 0", "sleep 3.0", "assistant open", "sleep 0.6",
   "assistant send Move messages to projects.", "sleep 1.0",
   "assistant state ?? \"undo_available\":true",
-  "sleep 0.8", "click 955 202", "sleep 0.4", "assistant state ?? \"undone\":true",
+  "sleep 0.8", "click 955 246", "sleep 0.4", "assistant state ?? \"undone\":true",
   "assistant send Move messages to projects.", "sleep 0.8",
   "assistant state ?? \"undo_available\":true", "assistant state ?? \"undone\":true", "hover 1100 650"
 ]
@@ -30,7 +30,7 @@ tol = 3
 id = "assistant.undo-card"
 pkg = "M13"
 kind = "present"
-rect = [910, 155, 1270, 245]
+rect = [910, 199, 1270, 289]
 token = "--line"
 ctol = 4
 min = 160

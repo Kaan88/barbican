@@ -1,0 +1,54 @@
+mock = "mail-assistant"
+theme = "light"
+demo = "mockups"
+steps = [
+  "assistant state ?? \"open\":false",
+  "click 26 644", "sleep 0.3", "assistant state ?? \"open\":true", "assistant state ?? \"focused\":true",
+  "key F6", "assistant state ?? \"focused\":false",
+  "click 26 644", "assistant state ?? \"open\":true", "assistant state ?? \"focused\":true",
+  "sleep 0.3", "click 26 644", "assistant state ?? \"open\":false",
+  "click 26 62", "key Down", "key Down", "key Down", "key Down",
+  "shell ?? \"focus\":\"Rail(Assistant)\"", "hover 26 644", "sleep 0.6", "shell ?? Assistant  Ctrl+Shift+Y",
+  "key Enter", "assistant state ?? \"open\":true", "key Ctrl+Shift+Y", "assistant state ?? \"open\":false",
+  "click 26 62", "key Down", "key Down", "key Down", "key Down",
+  "key Space", "assistant state ?? \"open\":true",
+  "assistant send Send an email about the project review.", "sleep 0.3",
+  "assistant state ?? \"approval\":true", "click 26 644",
+  "assistant state ?? \"close_confirmation\":true", "key Escape",
+  "assistant state ?? \"close_confirmation\":false", "key Ctrl+Shift+Y", "sleep 0.2", "key Ctrl+Shift+Y",
+  "assistant state ?? \"open\":false",
+  "composer new", "composer state ?? \"open\":true",
+  "click 26 644", "assistant state ?? \"open\":false",
+  "key Ctrl+Shift+Y", "assistant state ?? \"open\":false",
+  "composer close", "composer state ?? \"open\":false",
+  "key Ctrl+2", "shell ?? \"view\":\"Calendar\"", "click 26 644",
+  "shell ?? \"view\":\"Mail\"", "sleep 0.3", "assistant state ?? \"open\":true",
+  "open 0", "sleep 0.5", "click 1207 107",
+  "assistant send Summarize the project update.", "sleep 0.3", "assistant state ?? \"rows\":3",
+  "hover 600 20"
+]
+
+[[probe]]
+id = "assistant.rail-selected"
+pkg = "V33"
+kind = "color"
+at = [10, 644]
+token = "--on"
+tol = 3
+
+[[probe]]
+id = "assistant.rail-mark"
+pkg = "V33"
+kind = "color"
+at = [7, 644]
+token = "--accent"
+tol = 3
+
+[[probe]]
+id = "assistant.rail-sparkle"
+pkg = "V33"
+kind = "present"
+rect = [18, 633, 36, 652]
+token = "--text"
+ctol = 8
+min = 9

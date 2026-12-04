@@ -215,6 +215,13 @@ impl Panel {
         self.view.focus = Some(Hit::Prompt);
     }
 
+    fn record_transfer(&mut self, log_id: &Arc<()>, change: tools::mail::MailChange, mail: Arc<AppMail>) -> bool {
+        if !Arc::ptr_eq(&self.log.id, log_id) { return false; }
+        let row = self.log.push(Row::MailTransfer { change, undo_status: None });
+        self.log.undo_mail.insert(row, mail);
+        true
+    }
+
     fn event(&mut self, event: AnswerEvent) {
         let event = match event {
             AnswerEvent::Approval(mut card) if !self.accepts_approval() => {
@@ -461,10 +468,7 @@ impl tools::Host for UiHost {
         let log_id = self.log_id.clone();
         let generation = self.generation;
         post::hop(move |sh, cx| {
-            if !app::is_current(generation) || !Arc::ptr_eq(&sh.ai.log.id, &log_id) { return; }
-            let row = sh.ai.log.push(Row::MailTransfer { change, undo_status: None });
-            sh.ai.log.undo_mail.insert(row, mail);
-            sh.ai_redraw(cx);
+            if app::is_current(generation) && sh.ai.record_transfer(&log_id, change, mail) { sh.ai_redraw(cx); }
         });
     }
 
@@ -648,6 +652,10 @@ impl Shell {
     fn ai_open(&mut self, cx: &mut Cx<'_, Msg>) {
         if !matches!(self.session, Session::Live { .. } | Session::Demo { .. })
             || self.switching || self.signing_out || self.modal_open() || self.cal_modal() { return; }
+        if self.ai_open_intent() {
+            self.ai_reveal(cx);
+            return;
+        }
         let settings = if self.demo {
             config::Settings {
                 openai_base_url: "http://127.0.0.1:1/v1".into(), openai_model: "Demo".into(),
@@ -662,8 +670,12 @@ impl Shell {
         self.ai.open = true;
         self.ai.view.invalidate_geometry();
         self.ai_sync_width(cx);
+        self.ai_reveal(cx);
+    }
+
+    fn ai_reveal(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.frame(cx).assistant.w <= 0.0 {
-            self.status = "The AI assistant will open when the window is wide enough.".into();
+            self.status = "Widen the window to show the assistant.".into();
             return cx.request_redraw_all();
         }
         if self.ai.run.is_some() { self.ai_wake(cx); }
@@ -672,6 +684,28 @@ impl Shell {
 
     pub(super) fn ai_enabled(&self) -> bool {
         self.demo || !crate::ai::Config::load_local().hidden
+    }
+
+    pub(super) fn read_assistant_configured(demo: bool) -> bool {
+        !demo && !crate::automation::enabled() && config::assistant_configured()
+    }
+
+    pub(super) fn refresh_assistant_rail(&mut self) {
+        self.assistant_configured = Self::read_assistant_configured(self.demo);
+    }
+
+    pub(super) fn assistant_rail_on(&self) -> bool {
+        !self.signed_out() && if self.demo { self.ai_enabled() } else { self.assistant_configured }
+    }
+
+    pub(super) fn reader_drawer_on(&self) -> bool {
+        self.assistant_rail_on() && self.reader_shown() && self.forced != states::Forced::Error
+    }
+
+    pub(super) fn reader_drawer_bar(&self, f: &Frame) -> Option<Rect> {
+        self.reader_drawer_on().then(|| Rect::new(
+            f.reader.x, f.reader.y, f.content.right() - f.reader.x, self.m.toolbar_h,
+        ))
     }
 
     pub(super) fn ai_passage(&mut self, cx: &mut Cx<'_, Msg>, source: String, message: Option<Value>,
@@ -699,8 +733,12 @@ impl Shell {
         self.view == RailItem::Mail && self.composer.is_none() && !self.signed_out()
     }
 
+    pub(super) fn ai_open_intent(&self) -> bool {
+        self.ai.open && self.ai_available_view()
+    }
+
     pub(super) fn ai_fits_layout(&self, room: f32) -> bool {
-        self.ai.open && self.ai_available_view() && !self.ai.width_hidden && room >= layout::ASSISTANT_MIN
+        self.ai_open_intent() && !self.ai.width_hidden && room >= layout::ASSISTANT_MIN
     }
 
     pub(super) fn ai_panel_visible(&self, frame: &Frame) -> bool {
@@ -749,7 +787,9 @@ impl Shell {
             }
             "state" => return json!({
                 "open": self.ai_panel_visible(&self.frame(cx)), "requested": self.ai.open, "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
+                "drawer": self.reader_drawer_on(), "controls_active": self.ai_open_intent(),
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
+                "details_scrolled": self.ai.view.details_scrolled(),
                 "html_links_open": self.ai.log.rows.iter().any(|entry| matches!(&entry.row, Row::Approval { links_open: true, .. })),
                 "undo_available": self.ai.log.rows.iter().any(|entry| matches!(&entry.row,
                     Row::MailTransfer { change, undo_status: None } if change.can_undo())),
@@ -898,9 +938,9 @@ The project review is on Thursday.".into()),
     } else if prompt == "copy the reviewed messages." || prompt == "delete the reviewed folder." || prompt == "create a masked address." {
         let (description, name, details, confirm_label) = match prompt.as_str() {
             "copy the reviewed messages." => (
-                "Copy 9 messages to Shared Projects/Archive", "copy_messages",
+                "Copy 14 messages to Shared Projects/Archive", "copy_messages",
                 Some("Destination login: robin@example.test (fixture)\nDestination account: Shared Projects (team)\nDestination folder: /Archive (archive)\n\n"
-                    .to_owned() + &(1..=9).map(|n| format!("review{n}  Full subject {n}")).collect::<Vec<_>>().join("\n")),
+                    .to_owned() + &(1..=14).map(|n| format!("review{n}  Full subject {n}")).collect::<Vec<_>>().join("\n")),
                 "Copy messages",
             ),
             "delete the reviewed folder." => (
