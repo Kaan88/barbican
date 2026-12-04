@@ -10,6 +10,12 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Show tags as a tree in the sidebar from Settings > Folders > Email tags. A tag like Work/Clients nests under Work, parents fold like folders, and a level with no tag of its own is a heading. Off, the tags stay one flat list.
 
 - Manage your tags in Settings > Folders: rename one, change its colour, delete it (it leaves the list only, never the messages), and make a new tag with a slash to nest it. The tag picker's New tag makes one there and puts it on the message.
+- Drop files from Explorer onto a message, a folder in Files, Calendar or Contacts. A drop in Mail opens a new draft when no composer is open.
+- Explorer continues attaching after individual file failures, identifies each skipped file, and explains when an open dialog or editor blocks a drop. On Windows, file reads allow cloud placeholders and reject redirecting links.
+
+- Open quick AI service and effort settings from the Assistant gear, with a link to the full AI settings page.
+
+- Update the UI toolkit. AI writing help returns focus to its button when dismissed, and the Assistant transcript follows streaming while keeping the focused row in place when it grows.
 
 - Align typography and spacing with the approved desktop mockups. Give reader subjects a second line in narrow panes and improve larger text in the composer, contacts, files and confirmation dialogs.
 

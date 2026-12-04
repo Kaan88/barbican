@@ -605,6 +605,13 @@ impl Page {
         }
     }
 
+    /// Windows Explorer can upload into a visible folder row or tile.
+    pub(super) fn upload_folder_at(&self, x: f32, y: f32) -> Option<String> {
+        if self.in_trash() || !self.list_area.contains(x, y) { return None; }
+        let hit = self.hit(x, y)?;
+        matches!(hit, Hit::Row(_) | Hit::Check(_)).then(|| self.dest_for(hit)).flatten()
+    }
+
     fn drop_hit(&self, x: f32, y: f32) -> Option<Hit> {
         let hit = match self.hit(x, y)? {
             Hit::Check(i) => Hit::Row(i),
@@ -1838,6 +1845,27 @@ mod tests {
         assert_eq!(p.activate(0), Act::Open("f1".into()));
         p.up();
         assert_eq!(p.cwd, "");
+    }
+
+    #[test]
+    fn external_upload_hits_only_visible_folder_rows_and_tiles() {
+        load();
+        let mut p = Page::new(false);
+        p.refresh();
+        for (grid, row_height) in [(false, 28.0), (true, 160.0)] {
+            p.grid = grid;
+            p.list_area = Rect::new(300.0, 140.0, 300.0, 380.0);
+            let folder = Rect::new(310.0, 135.0, 145.0, row_height);
+            let check = Rect::new(314.0, 141.0, 18.0, 18.0);
+            let file = Rect::new(465.0, 140.0, 130.0, row_height);
+            p.hits = vec![(Hit::Row(0), folder), (Hit::Check(0), check), (Hit::Row(1), file)];
+            assert_eq!(p.upload_folder_at(360.0, 150.0).as_deref(), Some("d1"));
+            assert_eq!(p.upload_folder_at(check.cx(), check.cy()).as_deref(), Some("d1"));
+            assert_eq!(p.upload_folder_at(360.0, 137.0), None, "the folder is clipped");
+            assert_eq!(p.upload_folder_at(file.cx(), file.cy()), None);
+        }
+        p.cwd = files::TRASH_LOC.into();
+        assert_eq!(p.upload_folder_at(360.0, 150.0), None);
     }
 
     #[test]

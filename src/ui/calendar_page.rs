@@ -945,8 +945,22 @@ impl Page {
     /// pickers and suggestions), a question, the head's More menu, the task panel's dropdown or
     /// date picker, the right-click menu, or a drag in progress. The window's page-tools stop then leaves the keys alone.
     pub fn popup_open(&self) -> bool {
-        self.modal() || self.menu.is_some() || self.ctx.is_some() || self.drag.is_some()
+        self.modal() || self.menu.is_some() || self.ctx.is_some() || self.drag.is_some() || self.resize.is_some()
             || self.task_panel.as_ref().is_some_and(|t| t.overlay_open())
+    }
+
+    pub(super) fn file_drop_refusal(&self) -> Option<&'static str> {
+        if self.editor.is_some() || self.busy.is_some() {
+            Some("Finish editing the calendar first, then drop the files again.")
+        } else if self.menu.is_some() || self.ctx.is_some() {
+            Some("Close the open menu first, then drop the files again.")
+        } else if self.drag.is_some() || self.resize.is_some() {
+            Some("Finish the calendar drag first, then drop the files again.")
+        } else if self.popup_open() {
+            Some("Close the calendar overlay first, then drop the files again.")
+        } else {
+            None
+        }
     }
 
     /// The right-click menu is open.
@@ -3728,6 +3742,36 @@ mod tests {
     /// The grid column of day `d` as last drawn (not its all-day cell).
     fn grid_col(p: &Page, d: NaiveDate) -> Rect {
         p.cols.iter().find(|(day, r)| *day == d && r.y >= p.grid_body.y - 1.0).map(|(_, r)| *r).expect("the day's column")
+    }
+
+    #[test]
+    fn a_calendar_context_menu_drag_or_task_popup_refuses_external_drops() {
+        let mut p = page();
+        let day = p.today;
+        p.cals = cal_a();
+        p.view = View::Day;
+        p.occs = vec![ev("talk", day, 10, 0, 60)];
+        drawn(&mut p);
+        let r = p.rect_of_event("talk").unwrap();
+        assert!(p.file_drop_refusal().is_none());
+        p.context(r.cx(), r.cy());
+        assert!(p.file_drop_refusal().unwrap().contains("open menu"));
+        p.close_ctx();
+        p.press(r.cx(), r.cy(), 1);
+        p.pointer_move(r.cx(), r.cy() + 30.0);
+        assert!(p.file_drop_refusal().unwrap().contains("calendar drag"));
+        p.tasks_enabled = true;
+        p.set_view(View::Tasks);
+        let mut item = TaskItem { id: "task".into(), ..Default::default() };
+        item.form.title = "A task".into();
+        p.tasks.push(item);
+        p.select_task(Some("task".into()));
+        drawn(&mut p);
+        let panel = p.task_panel.as_mut().unwrap();
+        panel.key(&KeyName::Tab, Mods::default(), None);
+        panel.key(&KeyName::Tab, Mods::default(), None);
+        panel.key(&KeyName::Enter, Mods::default(), None);
+        assert!(p.file_drop_refusal().unwrap().contains("calendar overlay"));
     }
 
     /// Presses event `id` near its top, moves to (x, y) and lets go: the move the page asks for.

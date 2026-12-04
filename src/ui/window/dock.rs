@@ -78,11 +78,14 @@ pub(super) struct Dock {
 impl Dock {
     fn slot(&mut self, id: u64) -> Option<&mut Slot> { self.slots.iter_mut().find(|s| s.id == id) }
     /// A slot waits for a quit (or a close): its content is not on the server.
-    pub fn unsaved(&self) -> usize { parked::quit_waits(&self.slots.iter().map(|s| &s.save).collect::<Vec<_>>()) }
+    pub fn unsaved(&self) -> usize {
+        let saving = parked::quit_waits(&self.slots.iter().map(|s| &s.save).collect::<Vec<_>>());
+        saving + self.slots.iter().filter(|s| s.save == Save::Saved && self.uploading(s.comp.gen) > 0).count()
+    }
     /// An upload for the composer of generation `gen` started.
     pub fn upload_started(&mut self, gen: u64) { self.uploads.push(gen); }
     fn upload_done(&mut self, gen: u64) { if let Some(i) = self.uploads.iter().position(|g| *g == gen) { self.uploads.remove(i); } }
-    fn uploading(&self, gen: u64) -> usize { self.uploads.iter().filter(|g| parked::resolve_gen(&self.renames, **g) == gen).count() }
+    pub(super) fn uploading(&self, gen: u64) -> usize { self.uploads.iter().filter(|g| parked::resolve_gen(&self.renames, **g) == gen).count() }
 }
 
 impl Shell {
@@ -91,6 +94,13 @@ impl Shell {
     pub(super) fn dock_shown(&self) -> bool {
         (!self.dock.slots.is_empty() || !self.dock.recovered.is_empty() || self.dock.removed_recovery)
             && self.view == RailItem::Mail && self.has_folders() && !self.signed_out()
+    }
+
+    pub(super) fn parked_drop_hits(&self) -> impl Iterator<Item = (u64, Rect)> + '_ {
+        self.dock.hits.iter().filter_map(|(hit, rect)| match hit {
+            DockHit::Chip(id) if self.dock.slots.iter().any(|s| s.id == *id) => Some((*id, *rect)),
+            _ => None,
+        })
     }
 
     /// The dock's place: under the panes (`frame` takes its height off them).
@@ -396,15 +406,32 @@ impl Shell {
     pub(super) fn attachments_landed(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, atts: Vec<crate::jmap::Attachment>, err: Option<String>) {
         self.dock.upload_done(gen);
         let g = parked::resolve_gen(&self.dock.renames, gen);
-        let note = |k: &mut Composer| match &err { Some(e) => { k.note = format!("Not attached: {e}"); k.note_error = true; } None => k.note.clear() };
+        let uploading = self.dock.uploading(g) > 0;
+        let error_note = err.map(|e| format!("Not attached: {e}"));
+        let note = |k: &mut Composer| match &error_note {
+            Some(e) => { k.note.clone_from(e); k.note_error = true; }
+            None => { k.note = if uploading { "Uploading…".into() } else { String::new() }; k.note_error = false; }
+        };
         if self.composer.as_ref().is_some_and(|k| k.gen == g) && crate::autosave::gen() == g {
             if let Some(k) = self.composer.as_mut() { note(k); }
             compose::add_attachments(atts);
+            if self.comp.quitting {
+                if let Some(why) = &error_note { self.quit_refused(cx, why); }
+                else if !uploading && self.composer.as_ref().is_some_and(|k| k.busy.is_none()) {
+                    self.compose_save(cx, true);
+                    self.quit_when_done(cx);
+                }
+            }
             return cx.request_redraw_all();
         }
         let Some(id) = self.dock.slots.iter().find(|s| s.comp.gen == g).map(|s| s.id) else { return };
+        if let Some(why) = &error_note {
+            if self.comp.quitting { self.quit_refused(cx, why); }
+            else { self.status.clone_from(why); }
+        }
         if atts.is_empty() {
             if let Some(s) = self.dock.slot(id) { note(&mut s.comp); }
+            self.quit_when_done(cx);
             return cx.request_redraw_all();
         }
         let blobs: Vec<String> = atts.iter().map(|a| a.blob_id.clone()).collect();
@@ -756,6 +783,10 @@ impl Shell {
 
     /// The chip's close button: it goes once the server holds the draft (it stays in Drafts).
     fn dock_close(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
+        if self.dock.slots.iter().any(|s| s.id == id && self.dock.uploading(s.comp.gen) > 0) {
+            self.status = "Wait for the attachments to finish uploading.".into();
+            return cx.request_redraw_all();
+        }
         let Some(s) = self.dock.slot(id) else { return };
         match parked::on_close(&s.save, &mut s.then) {
             Step::Now => { self.rec_remove_slot(id); self.dock.slots.retain(|s| s.id != id); self.refresh_protected_drafts(); self.status = "Draft saved.".into(); }
@@ -832,6 +863,7 @@ impl Shell {
             DockHit::Chip(id) => {
                 let s = self.dock.slots.iter().find(|s| s.id == *id)?;
                 let what = match &s.save { Save::Failed(e) => format!("Not saved ({e}): click to go on writing"), _ => "Go on writing".into() };
+                let what = if s.comp.note.starts_with("Not attached:") { format!("{} · {what}", s.comp.note) } else { what };
                 (format!("dock:{id}"), what)
             }
             DockHit::Close(id) => (format!("dockx:{id}"), "Close (it stays in Drafts)".into()),
@@ -886,9 +918,11 @@ impl Shell {
         let n = self.dock.slots.len();
         for (i, s) in self.dock.slots.iter().enumerate() {
             let label = parked::chip_label(&s.comp.text(composer::Fld::Subject), &s.comp.title);
-            let note = parked::chip_note(&s.save);
+            let attach_error = s.comp.note.starts_with("Not attached:");
+            let note = if self.dock.uploading(s.comp.gen) > 0 { Some("Uploading…") }
+                else if attach_error { Some(s.comp.note.as_str()) } else { parked::chip_note(&s.save) };
             let lw = p.measure(Face::Ui, m.text, &label);
-            let nw = note.map(|t| p.measure(Face::Ui, m.text_small, t) + 8.0).unwrap_or(0.0);
+            let nw = note.map(|t| p.measure(Face::Ui, m.text_small, t).min(CHIP_MAX * 0.53) + 8.0).unwrap_or(0.0);
             let w = (12.0 + 16.0 + 8.0 + lw + nw + 4.0 + CHIP_X + 4.0).min(CHIP_MAX);
             let left = n - i - 1;
             // room for this chip and, when more follow, the "+N" after it
@@ -908,7 +942,7 @@ impl Shell {
             let room = (chip.right() - CHIP_X - 8.0 - nw - tx).max(0.0);
             let drawn = p.text(Face::Ui, m.text, tx, cy, &label, pal.text, room);
             if let Some(t) = note {
-                let ink = if matches!(s.save, Save::Failed(_)) { pal.danger } else { pal.muted };
+                let ink = if attach_error || matches!(s.save, Save::Failed(_)) { pal.danger } else { pal.muted };
                 p.text(Face::Ui, m.text_small, tx + drawn + 8.0, cy, t, ink, nw);
             }
             let xr = Rect::new(chip.right() - CHIP_X - 4.0, cy - CHIP_X / 2.0, CHIP_X, CHIP_X);

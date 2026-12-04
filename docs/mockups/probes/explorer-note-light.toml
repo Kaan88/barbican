@@ -1,0 +1,49 @@
+mock = "shell-toasts"
+theme = "light"
+demo = "mockups"
+steps = [
+    "open 0",
+    "sleep 0.5",
+    "drop-files 945 430 docs/mockups/assets/team-offsite.ics",
+    "composer state ?? \"title\":\"New message\"",
+    "drop-files 930 420 docs/mockups/assets/missing-open.pdf|packaging/icons/mdmail-64.png",
+    "composer state ?? \"attachments\":[\"team-offsite.ics\",\"mdmail-64.png\"]",
+    "composer state ?? Not attached: missing-open.pdf (",
+    "composer set subject Explorer draft",
+    "composer park",
+    "sleep 0.4",
+    "drop-files 335 780 docs/mockups/assets/missing-parked.pdf|docs/mockups/assets/team-offsite.ics",
+    "shell ?? Not attached: missing-parked.pdf (",
+    "composer fixture-parked-upload start",
+    "close-to-tray off",
+    "window close",
+    "drop-files 335 780 docs/mockups/assets/team-offsite.ics ?? mdmail is closing.",
+    "composer fixture-parked-upload fail",
+    "shell ?? Not attached: fixture.mkv (upload failed). Quit again",
+    "composer resume 0",
+    "composer state ?? Not attached: fixture.mkv (upload failed)",
+    "composer state ?? \"attachments\":[\"team-offsite.ics\",\"mdmail-64.png\",\"team-offsite.ics\"]",
+    "composer close",
+    "open 0",
+    "sleep 0.5",
+    "quick-reply",
+    "drop-files 315 430 packaging/icons/mdmail-64.png",
+    "shell ?? Drop files on a message you're writing, or in Files.",
+    "drop-files 945 430 packaging/icons/mdmail-64.png",
+    "composer state ?? \"attachments\":[\"mdmail-64.png\"]",
+    "composer close",
+    "cal open",
+    "drop-files 945 430 docs/mockups/assets",
+    "shell ?? Folders cannot be dropped.",
+    "drop-files 945 430 packaging/icons/mdmail-64.png",
+    "shell ?? Drop files on a message you're writing, or in Files.",
+]
+
+[[probe]]
+id = "G102.drop-note"
+pkg = "G102"
+kind = "present"
+rect = [400, 690, 1200, 791]
+token = "--popup"
+ctol = 2
+min = 1200

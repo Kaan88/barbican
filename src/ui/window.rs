@@ -12,6 +12,7 @@ mod centre;
 mod assistant_panel;
 mod composing;
 mod dock;
+pub(super) mod file_drop;
 mod contacts_view;
 mod admin_view;
 mod files_view;
@@ -111,6 +112,10 @@ pub enum Fid {
     Sign(signin::Part),
     /// A part of the composer.
     Comp(super::composer::Part),
+    WritingCard,
+    Writing(super::composer_writing::Control),
+    AssistantSettingsCard,
+    AssistantSetting(assistant_panel::AssistantSetting),
     /// The Files view, or the composer's Files picker over it.
     Files,
     /// The Calendar screen.
@@ -287,6 +292,7 @@ pub struct Shell {
     caret_blink_bg: bool,
     shots: Vec<(PathBuf, Sender<String>)>,
     status: String,
+    file_drop: file_drop::DropUi,
     /// The status line's text as toasts (`window/toasts.rs`).
     toasts: toasts::Toasts,
     /// The tooltip of the control under the pointer or the keyboard (`window/tips.rs`).
@@ -501,6 +507,7 @@ impl Shell {
             caret_blink_bg: false,
             shots: Vec::new(),
             status: String::new(),
+            file_drop: file_drop::DropUi::default(),
             toasts: toasts::Toasts::new(),
             tips: tips::Tips::default(),
             dock: dock::Dock::default(),
@@ -864,6 +871,7 @@ impl Shell {
             focus::draw_ring(p, &pal, cancel, 4.0);
         }
         let (w, h) = cx.size();
+        self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
     }
 
@@ -3070,6 +3078,11 @@ impl Shell {
     /// field has a rect (a form that was not drawn yet has none): until then it stays unsent and
     /// the next event or frame sends it.
     fn sync_ime(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(popup) = self.composer.as_ref().and_then(|c| c.writing.as_ref()).filter(|_| self.view == RailItem::Mail) {
+            self.ime = None;
+            cx.set_ime_focus(if cx.focused() { popup.ime_rect() } else { None });
+            return;
+        }
         if self.ai_has_keyboard() {
             self.ime = None;
             cx.set_ime_focus(if cx.focused() { self.ai_caret() } else { None });
@@ -3097,6 +3110,7 @@ impl Shell {
     fn automation(&mut self, cx: &mut Cx<'_, Msg>, line: &str, reply: &Sender<String>) -> Option<String> {
         let (cmd, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
         let rest = rest.trim();
+        if cmd == "drop-files" && self.demo { return Some(self.file_drop_command(cx, rest)); }
         if self.account_transition_active() {
             if cmd == "switch-cancel" {
                 self.cancel_account_transition(cx);
@@ -3106,6 +3120,13 @@ impl Shell {
             if !matches!(cmd, "shell" | "screenshot") { return Some("Account change in progress.".into()); }
         }
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
+        if cmd == "drop-hover" && self.demo {
+            return Some(match rest {
+                "enter" | "leave" => { self.file_hover(cx, file_drop::DropSource::Host, rest == "enter"); "ok".into() }
+                "state" => format!("hover {}", self.file_drop.hovered()),
+                _ => "usage: drop-hover enter|leave|state".into(),
+            });
+        }
         if super::framerec::recording() { super::framerec::event(&format!("cmd {}", line.trim())); }
         if cmd == "rec" { return Some(super::framerec::command(rest)); }
         if cmd == "fixture-contacts-reload" && self.demo {
@@ -3495,6 +3516,10 @@ impl Shell {
     }
 
     fn declare_focus(&mut self, frame: &Frame) {
+        if self.focus.scope() == Some(Fid::WritingCard)
+            && (self.view != RailItem::Mail || !self.composer.as_ref().is_some_and(|c| c.writing.is_some())) {
+            self.close_writing_scope();
+        }
         let folded = self.folded();
         let has_folders = self.has_folders();
         let (list, reader) = (self.list_shown(), self.reader_shown());
@@ -3532,6 +3557,10 @@ impl Shell {
         let assistant_rail = self.assistant_rail_on();
         let assistant_drawer = self.reader_drawer_on();
         let assistant = self.ai_panel_visible(frame);
+        if self.focus.scope() == Some(Fid::AssistantSettingsCard) && (!assistant || !self.ai_settings_popover_open()) {
+            self.ai_close_settings_popover();
+        }
+        let assistant_settings = self.ai_settings_stops();
         let reader_tools: Vec<_> = [Tool::Back, Tool::More].into_iter().filter(|&t| reader
             && match t { Tool::Back => self.reading, _ => self.reader.is_ready() }
             && self.reader.tool_in_view(t, self.reader_tool_pane(frame)).is_some()).collect();
@@ -3567,7 +3596,10 @@ impl Shell {
             if assistant_drawer { f.add_in_group(Fid::GReader, Fid::AssistantDrawer); }
             f.add_in_group(Fid::GReader, Fid::Reader);
         }
-        if assistant { f.add_in_group(Fid::GAssistant, Fid::Assistant); }
+        if assistant {
+            f.add_in_group(Fid::GAssistant, Fid::Assistant);
+            for setting in assistant_settings { f.add_in(Fid::AssistantSettingsCard, Fid::AssistantSetting(setting)); }
+        }
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
@@ -3580,7 +3612,14 @@ impl Shell {
         if contacts_on && !folded { f.add_in_group(Fid::GSide, Fid::ContactsSide); }
         if cal_on { f.add_in_group(Fid::GReader, Fid::Calendar); }
         if self.fm.transfer.as_ref().is_some_and(|job| job.cancellable()) { f.add_in_group(Fid::GReader, Fid::TransferCancel); }
+        let writing = self.composer.as_ref().and_then(|c| c.writing.as_ref()).filter(|_| self.view == RailItem::Mail);
+        if let Some(popup) = writing {
+            let mut stops = popup.stops().peekable();
+            if stops.peek().is_none() { f.add_in(Fid::WritingCard, Fid::Writing(popup.focus())); }
+            for stop in stops { f.add_in(Fid::WritingCard, Fid::Writing(stop)); }
+        }
         f.end_frame();
+        if let Some(popup) = writing { f.focus(Fid::Writing(popup.focus())); }
     }
 
     /// Where the focus ring of `id` goes.
@@ -4306,6 +4345,18 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // The recorder must never see paths dragged in from the desktop.
+        match event {
+            Event::FilesDropped(drop) => {
+                self.files_dropped(cx, file_drop::DropSource::Host, drop.at, drop.paths);
+                self.after(cx);
+                return;
+            }
+            Event::FileHovered(_) => { self.file_hover(cx, file_drop::DropSource::Host, true); return; }
+            Event::FileHoverCancelled => { self.file_hover(cx, file_drop::DropSource::Host, false); return; }
+            Event::FileDropped(_) => return,
+            _ => {}
+        }
         if self.editor_write_pending() {
             if matches!(event, Event::Resize { .. } | Event::Scale(_)) { cx.request_redraw_all(); }
             return;
@@ -4397,7 +4448,7 @@ impl App for Shell {
                 return;
             }
         }
-        if self.writing_event(cx, &event) { self.after(cx); return; }
+        if self.writing_event(cx, &event) || self.ai_settings_popover_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
@@ -4720,6 +4771,10 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == file_drop::REFUSAL_TIMER {
+            if self.file_drop.refusal.take().is_some() { cx.request_redraw_all(); }
+            return;
+        }
         if name == super::cal_dialogs::IMPORT_BAR_TIMER {
             if self.cal_on() {
                 if let Some(d) = self.cal.page.as_mut().filter(|p| !p.has_ask_pub()).and_then(|p| p.dlg.as_mut()) { d.bar_timer(cx); }
@@ -4939,7 +4994,7 @@ impl App for Shell {
                     }
                 }
                 self.restore_page_tool();
-                self.declare_focus(&f);
+                if self.focus.scope() != Some(Fid::WritingCard) { self.declare_focus(&f); }
                 self.motion_content(cx, p);
                 self.settings_motion_content(cx, p);
                 if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
@@ -4989,6 +5044,7 @@ impl App for Shell {
         // the tag ticks as the messages have them now (a reopened Tag submenu included)
         self.sync_tag_rows();
         self.draw_writing(p, &pal, Rect::new(0.0, 0.0, w, h));
+        if self.focus.scope() == Some(Fid::WritingCard) { self.declare_focus(&f); self.sync_ime(cx); }
         if let Some(m) = self.menu.as_mut() {
             // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
             // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
@@ -5029,6 +5085,10 @@ impl App for Shell {
             Some(at) => cx.timer_at(super::caret::TIMER, at),
             None => { cx.cancel_timer(super::caret::TIMER); }
         }
+        if self.file_drop.hovered() && self.file_drop_refusal().is_none() {
+            p.outline(Rect::new(1.0, 1.0, w - 2.0, h - 2.0), 0.0, pal.accent);
+        }
+        self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);

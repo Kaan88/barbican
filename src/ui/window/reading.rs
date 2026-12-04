@@ -321,7 +321,8 @@ impl Shell {
     /// (`capture_child`, else WebView2's own picture), so the page can be parked under it.
     pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
         // the page is a native child: left in place it would hide a popup and take its pointer
-        let open = self.popups().any();
+        // Keep native pages from receiving a press intended to dismiss the Assistant settings.
+        let open = self.popups().any() || self.ai_settings_popover_open() || self.file_drop.refusal.is_some();
         // a popup that closed over the pages fades out where it was (`fx.popup`): they stay parked
         // under their stills until it has, and for the frame it closed in, so the fade is of the
         // still and not cut where a page comes back over it, and the last frame copied under the

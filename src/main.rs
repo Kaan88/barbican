@@ -72,6 +72,7 @@ mod unified;
 mod shared_mail;
 mod oauth;
 mod other_addresses;
+mod local_file;
 mod login_store;
 mod fresh_start;
 mod profile;

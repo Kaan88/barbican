@@ -1,0 +1,37 @@
+mock = "cal-import"
+theme = "light"
+demo = "mockups"
+steps = [
+    "cal open",
+    "cal view week",
+    "drop-files default docs/mockups/assets/team-offsite.ics",
+    "sleep 0.6",
+    "cal dialog ?? \"kind\":\"import\"",
+]
+
+[[probe]]
+id = "DLG.card"
+pkg = "DLG"
+kind = "color"
+at = [640, 200]
+token = "--popup"
+tol = 3
+
+[[probe]]
+id = "DLG.primary"
+pkg = "DLG"
+kind = "present"
+rect = [640, 560, 920, 700]
+token = "--accent"
+ctol = 6
+min = 600
+
+# G-004: the four events each ticked, and Keep the reminders ticked
+[[probe]]
+id = "IMP.ticks"
+pkg = "IMP"
+kind = "present"
+rect = [380, 250, 480, 520]
+token = "--accent"
+ctol = 6
+min = 600

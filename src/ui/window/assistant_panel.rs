@@ -1,7 +1,9 @@
 //! Docked assistant panel and the bridge between its transcript and the assistant core.
 mod log;
 mod render;
+mod settings_popover;
 mod view;
+pub use settings_popover::Setting as AssistantSetting;
 #[cfg(test)]
 mod tests;
 use log::{UndoStatus, Log, ReplyTarget, Row};
@@ -20,9 +22,20 @@ enum DraftAction { Reply, ReplyAll, Forward, New, Copy }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Hit {
-    Prompt, Transcript, Send, Stop, Close, Reset, Settings, Actions, Provider, Effort, ClearSelection, Chip(usize),
+    Prompt, Transcript, Send, Stop, Close, Reset, Settings, OpenAiSettings, Actions, Provider, Effort, ClearSelection, Chip(usize),
     Skip(usize), Approve(usize), Step(usize), Found(usize, usize), Draft(usize, usize, DraftAction),
     Copy(usize), Link(view::Piece, usize, usize), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose,
+}
+
+impl Hit {
+    fn feed_row(self) -> Option<usize> {
+        match self {
+            Self::Skip(i) | Self::Approve(i) | Self::Step(i) | Self::Found(i, _) | Self::Draft(i, ..)
+            | Self::Copy(i) | Self::Navigate(i) | Self::HtmlLinks(i) | Self::Undo(i) | Self::DismissUndo(i) => Some(i),
+            Self::Link(piece, ..) => Some(piece.row()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -624,6 +637,7 @@ impl Shell {
     }
 
     fn ai_clear_focus(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai_close_settings_popover();
         let owned_ime = self.ai_release_focus();
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
         if owned_ime {
@@ -660,6 +674,7 @@ impl Shell {
     }
 
     pub(super) fn ai_leave_keyboard(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai_close_settings_popover();
         self.ai.view.blur();
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
         self.ime = None;
@@ -824,6 +839,10 @@ impl Shell {
                 "width": self.frame(cx).assistant.w,
                 "input_lines": self.ai.prompt.text().split('\n').count(),
                 "menu": self.ai.view.menu.is_some(),
+                "settings_popover": self.ai_settings_popover_open(),
+                "provider": self.ai.provider().map(|provider| provider.id),
+                "effort": self.ai.settings.effort,
+                "settings_focus": format!("{:?}", self.focus.focused()),
             }).to_string(),
             _ => return "usage: assistant open|send TEXT|state".into(),
         }
