@@ -229,23 +229,23 @@ pub fn atts_of(m: &Value, hide_inline: bool) -> Vec<AttRow> {
     }).collect()).unwrap_or_default()
 }
 
-/// The text the reader shows for message `m`, and whether it came from HTML: its plain-text
-/// parts when it has them (the text body that is `text/plain`), else the text of its HTML.
+/// The text shown when the reader cannot display a page, and whether it came from HTML.
+/// Derive it from the selected HTML when available, including the labels of links.
 pub fn body_of(m: &Value) -> (String, bool) {
     if m["_tnefBody"].is_object() && !crate::tnef::has_real_html_body(m) {
-        if let Some(text) = m["_tnefBody"]["text"].as_str() { return (text.into(), false); }
         if let Some(html) = m["_tnefBody"]["html"].as_str() { return (crate::html_to_text(html), true); }
+        if let Some(text) = m["_tnefBody"]["text"].as_str() { return (text.into(), false); }
     }
-    let parts = |key: &str, ty: Option<&str>| -> Vec<String> {
-        m[key].as_array().map(|a| a.iter().filter(|p| ty.is_none_or(|t| p["type"] == t)).filter_map(|p| {
-            m["bodyValues"][p["partId"].as_str()?]["value"].as_str().map(String::from)
+    let parts = |key: &str, ty: &str| -> Vec<&str> {
+        m[key].as_array().map(|a| a.iter().filter(|p| p["type"] == ty).filter_map(|p| {
+            m["bodyValues"][p["partId"].as_str()?]["value"].as_str()
         }).collect()).unwrap_or_default()
     };
-    let plain = parts("textBody", Some("text/plain"));
+    let html = parts("htmlBody", "text/html");
+    let html = if html.iter().all(|s| s.trim().is_empty()) { parts("textBody", "text/html") } else { html };
+    if html.iter().any(|s| !s.trim().is_empty()) { return (crate::html_to_text(&html.join("\n")), true); }
+    let plain = parts("textBody", "text/plain");
     if !plain.is_empty() { return (plain.join("\n"), false); }
-    let html = parts("htmlBody", Some("text/html"));
-    let html = if html.is_empty() { parts("textBody", Some("text/html")) } else { html };
-    if !html.is_empty() { return (crate::html_to_text(&html.join("\n")), true); }
     (m["preview"].as_str().unwrap_or("").to_string(), false)
 }
 
@@ -298,20 +298,26 @@ impl CardBody {
         }
     }
 
-    /// The message landed: its header, attachments and text (`html`: the page shows it instead,
-    /// with its remote content `blocked`).
-    pub fn landed(&mut self, m: Arc<Value>, me: &[String], hide_inline: bool, html: bool, blocked: bool) {
+    /// The message landed: its header, attachments and fallback text. Page ownership is set
+    /// by the conversation's pool after the body is ready.
+    pub fn landed(&mut self, m: Arc<Value>, me: &[String], hide_inline: bool) {
         self.head = head_of(&m, me);
         self.atts = atts_of(&m, hide_inline);
         let (text, _) = body_of(&m);
         self.set_text(&text);
         // the same message again (fetched twice): its page and its height stay as they are
         let same = self.msg.as_ref().is_some_and(|o| o["id"] == m["id"]);
-        self.html = html;
-        self.images_blocked = html && blocked;
-        if !same { self.page_h = None; self.page_shown = false; }
+        if !same { self.release_page(); }
         self.msg = Some(m);
         self.state = Shown::Ready;
+    }
+
+    pub fn release_page(&mut self) {
+        self.html = false;
+        self.page_h = None;
+        self.page_shown = false;
+        self.images_blocked = false;
+        self.still = None;
     }
 
     pub fn failed(&mut self, e: String) { self.state = Shown::Failed(e); }
@@ -695,10 +701,7 @@ impl Reader {
             Ok(m) => {
                 self.head = Some(head_of(m, me));
                 self.atts = atts_of(m, hide_inline);
-                let (text, html) = body_of(m);
-                self.from_html = html;
-                self.set_body_text(&text);
-                self.geo.lines_for = None;
+                self.set_message_text(m);
                 self.fresh = true;
                 self.shown = Shown::Ready;
             }
@@ -709,6 +712,13 @@ impl Reader {
             }
         }
         true
+    }
+
+    pub fn set_message_text(&mut self, m: &Value) {
+        let (text, from_html) = body_of(m);
+        self.from_html = from_html;
+        self.set_body_text(&text);
+        self.geo.lines_for = None;
     }
 
     /// Sets the text body: the quoted history of a received message (`fold_text`) is left out
@@ -2281,16 +2291,19 @@ mod tests {
         let m = Arc::new(json!({"id": "m1", "from": [{"name": "A", "email": "a@x.test"}], "subject": "s", "receivedAt": "2026-12-01T10:00:00Z",
             "htmlBody": [{"partId": "1", "type": "text/html"}], "bodyValues": {"1": {"value": "<p>hi</p>"}}}));
         let mut b = CardBody::loading(Head::default());
-        b.landed(m.clone(), &[], true, true, false);
+        b.landed(m.clone(), &[], true);
+        b.html = true;
         b.page_h = Some(480.0);
         b.page_shown = true;
         // a second fetch of it (a Reply while it loaded) changes nothing of the page
-        b.landed(m, &[], true, true, false);
+        b.landed(m, &[], true);
+        assert!(b.html);
         assert_eq!(b.page_h, Some(480.0));
         assert!(b.page_shown);
         // another message in the card's place starts over
         let other = Arc::new(json!({"id": "m2", "subject": "t", "receivedAt": "2026-12-01T10:00:00Z"}));
-        b.landed(other, &[], true, true, false);
+        b.landed(other, &[], true);
+        assert!(!b.html);
         assert_eq!(b.page_h, None);
         assert!(!b.page_shown);
     }
@@ -2416,9 +2429,12 @@ mod tests {
 
     #[test]
     fn html_mail_shows_its_text() {
-        let plain = json!({"textBody": [{"partId": "1", "type": "text/plain"}], "htmlBody": [{"partId": "2", "type": "text/html"}],
-            "bodyValues": {"1": {"value": "Plain words"}, "2": {"value": "<p>Rich words</p>"}}});
-        assert_eq!(body_of(&plain), ("Plain words".into(), false), "the text part when there is one");
+        let mut alternatives = json!({"textBody": [{"partId": "1", "type": "text/plain"}], "htmlBody": [{"partId": "2", "type": "text/html"}],
+            "bodyValues": {"1": {"value": "[Logo]<https://example.test>\nLatest news<https://example.test/latest>"},
+                "2": {"value": "<p><img src=\"cid:logo\" alt=\"Logo\"><a href=\"https://example.test/latest\">Latest news</a></p>"}}});
+        assert_eq!(body_of(&alternatives), ("Latest news".into(), true));
+        alternatives["bodyValues"]["2"]["value"] = json!("");
+        assert_eq!(body_of(&alternatives), (alternatives["bodyValues"]["1"]["value"].as_str().unwrap().into(), false));
         let html = json!({"textBody": [{"partId": "2", "type": "text/html"}], "htmlBody": [{"partId": "2", "type": "text/html"}],
             "bodyValues": {"2": {"value": "<html><style>p{color:red}</style><p>Rich &amp; bold</p><p>Two</p></html>"}}});
         let (t, from_html) = body_of(&html);

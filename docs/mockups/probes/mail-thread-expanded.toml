@@ -3,7 +3,7 @@
 mock = "mail-thread-expanded"
 demo = "mockups"
 theme = "dark"
-steps = ["open 8", "sleep 1.5", "thread 4", "sleep 1.5"]
+steps = ['open 8', 'sleep 1.5', 'thread 4', 'sleep 1.5', 'reader ?? "body":"page"']
 
 [[probe]]
 id = "T.page-on-card"

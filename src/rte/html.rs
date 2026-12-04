@@ -53,6 +53,8 @@ fn tokenize_with_raw_tags(h: &str, preserve_raw_tags: bool) -> Vec<Tok> {
     let b = h.as_bytes();
     let mut i = 0;
     while i < b.len() {
+        #[cfg(test)]
+        super::work::step();
         if b[i] == b'<' {
             if h[i..].starts_with("<!--") {
                 i = h[i..].find("-->").map(|e| i + e + 3).unwrap_or(b.len());
@@ -1046,6 +1048,8 @@ pub fn html_text_nested(h: &str) -> String {
     // levels past the cap flatten into the deepest one (a mail of thousands of nested quotes
     // must not grow the text by a prefix per line)
     while i < h.len() {
+        #[cfg(test)]
+        super::work::step();
         let rest = &lower[i..];
         let Some(lt) = rest.find('<') else { marked.push_str(&h[i..]); break };
         marked.push_str(&h[i..i + lt]);
@@ -1072,6 +1076,8 @@ pub fn html_text_nested(h: &str) -> String {
     let mut marks = String::new();
     let mut out: Vec<String> = vec![];
     for b in import(&marked) {
+        #[cfg(test)]
+        super::work::step();
         match b.text().trim() {
             t if t == OPEN.to_string() => { depth += 1; marks.push_str("> "); }
             t if t == CLOSE.to_string() => { if depth > 0 { depth -= 1; marks.truncate(depth * 2); } }
@@ -1200,6 +1206,8 @@ pub fn without_marks(h: &str) -> String {
 /// Import a whole message body (drafts): a top-level `<blockquote type="cite">`
 /// becomes the collapsible quoted block again.
 pub fn import_with_quotes(h: &str) -> Vec<Block> {
+    #[cfg(test)]
+    super::work::step();
     // a forward's original comes first: it can hold blockquotes of its own
     // the marks carry this installation's secret: the first open and the last close are the composer's
     let (fo, fc) = (fwd_open(), fwd_close());
@@ -1249,6 +1257,8 @@ fn quote_end(lower: &str, inner_start: usize) -> Option<(usize, usize)> {
     let (mut opens, mut closes) = (lower[inner_start..].match_indices("<blockquote").peekable(),
         lower[inner_start..].match_indices("</blockquote").peekable());
     loop {
+        #[cfg(test)]
+        super::work::step();
         let take_open = match (opens.peek(), closes.peek()) {
             (Some((open, _)), Some((close, _))) => open < close,
             (Some(_), None) => true,

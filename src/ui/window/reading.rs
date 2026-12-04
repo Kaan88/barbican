@@ -148,6 +148,8 @@ pub struct Rx {
     /// The demo's body for the messages opened next (`reader-pref body-from FILE`, automation):
     /// a real message's body parts, so a delivered mail can be shown in the demo window.
     pub demo_body: Option<Value>,
+    /// An automation fixture replayed through the demo reader and cards.
+    pub demo_thread: Vec<Value>,
     /// Copy code's preview, while it is up (`ui/code_dialog.rs`).
     pub code: Option<crate::ui::code_dialog::CodeDialog>,
     /// The conversation's card pages and what its cards wait for (`window/thread_web.rs`).
@@ -655,10 +657,15 @@ impl Shell {
                         // only the body is replaced: the thread, the banners and their steps stay
                         let allow = crate::current_state().is_some_and(|s| s.2);
                         let atts = crate::tnef::shown_attachments(&full).as_array().cloned().unwrap_or_default();
+                        let has_html = prepared.html.is_some();
                         let full = Arc::new(full);
                         crate::set_current(Some(crate::current_for(prepared, allow, off)), Some((full.clone(), atts)));
+                        if !sh.reader.source_mode {
+                            sh.reader.set_message_text(&full);
+                            sh.reader.html = has_html && sh.web_ok(cx);
+                            if sh.reader.html { sh.show_page(); }
+                        }
                         sh.rx.msg = Some(full);
-                        if sh.reader.html { sh.show_page(); }
                         sh.refresh_banners();
                     }
                     Err(e) => { crate::reader::set_banner_step(&id, Banner::FullBody, Step::Failed(e)); sh.refresh_banners(); }
@@ -2152,7 +2159,11 @@ impl Shell {
                         Some(m) if m.is_object() => self.rx.demo_body = Some(m),
                         _ => return Some("error body-from: no message JSON there".into()),
                     },
-                    _ => return Some("usage: reader-pref showRowActionButton on|off | fixture on | body-from FILE".into()),
+                    r if r.starts_with("thread-from ") => match std::fs::read_to_string(r[12..].trim()).ok().and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()) {
+                        Some(messages) if !messages.is_empty() && messages.iter().all(|m| m["id"].is_string()) => self.rx.demo_thread = messages,
+                        _ => return Some("error thread-from: expected a nonempty JSON array of messages".into()),
+                    },
+                    _ => return Some("usage: reader-pref showRowActionButton on|off | fixture on | body-from FILE | thread-from FILE".into()),
                 }
                 cx.request_redraw_all();
                 "ok".into()
