@@ -230,10 +230,10 @@ pub fn atts_of(m: &Value, hide_inline: bool) -> Vec<AttRow> {
 }
 
 /// The text shown when the reader cannot display a page, and whether it came from HTML.
-/// Derive it from the selected HTML when available, including the labels of links.
+/// Derive it from the selected HTML when available, including the labels and targets of links.
 pub fn body_of(m: &Value) -> (String, bool) {
     if m["_tnefBody"].is_object() && !crate::tnef::has_real_html_body(m) {
-        if let Some(html) = m["_tnefBody"]["html"].as_str() { return (crate::html_to_text(html), true); }
+        if let Some(html) = m["_tnefBody"]["html"].as_str() { return (crate::rte::html::reader_text(html), true); }
         if let Some(text) = m["_tnefBody"]["text"].as_str() { return (text.into(), false); }
     }
     let parts = |key: &str, ty: &str| -> Vec<&str> {
@@ -243,7 +243,7 @@ pub fn body_of(m: &Value) -> (String, bool) {
     };
     let html = parts("htmlBody", "text/html");
     let html = if html.iter().all(|s| s.trim().is_empty()) { parts("textBody", "text/html") } else { html };
-    if html.iter().any(|s| !s.trim().is_empty()) { return (crate::html_to_text(&html.join("\n")), true); }
+    if html.iter().any(|s| !s.trim().is_empty()) { return (crate::rte::html::reader_text(&html.join("\n")), true); }
     let plain = parts("textBody", "text/plain");
     if !plain.is_empty() { return (plain.join("\n"), false); }
     (m["preview"].as_str().unwrap_or("").to_string(), false)
@@ -275,7 +275,7 @@ pub struct CardBody {
     quote_full: String,
     quote_at: Option<usize>,
     pub quote_open: bool,
-    /// The body shows in a page of its own (`window/thread_web.rs`), else as text.
+    /// A page is assigned or being prepared by the pool. Draw its skeleton until it shows.
     pub html: bool,
     /// The page's height once its shell measured it (CSS px), and whether it is on screen.
     pub page_h: Option<f32>,
@@ -2062,7 +2062,7 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
         Shown::Ready if b.html => {
             let slot = Rect::new(tx - WEB_MARGIN, body_r.y, g.bw + WEB_MARGIN, body_r.h);
             p.fill(slot, card_fill(&pal));
-            if !b.page_shown {
+            if !b.page_shown || !still {
                 let line = p.paragraph_height(Face::Ui, m.text_body, g.bw, "Ag");
                 let sk = p.clip(body_r);
                 super::skeleton::body(p, &pal, tx, body_r.y + 2.0, g.bw, line, rd.skeleton.unwrap_or(0.5));
@@ -2428,11 +2428,19 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_fallback_emits_each_distinct_link_target_once() {
+        let message = json!({"htmlBody": [{"type": "text/html", "partId": "main"}],
+            "bodyValues": {"main": {"value": "<p><a href='https://example.test/?x=1&amp;y=2'><b>Latest</b> news</a> and <a href=https://example.test/status>https://example.test/status</a>.</p>"}}});
+        assert_eq!(body_of(&message),
+            ("Latest news (https://example.test/?x=1&y=2) and https://example.test/status.".into(), true));
+    }
+
+    #[test]
     fn html_mail_shows_its_text() {
         let mut alternatives = json!({"textBody": [{"partId": "1", "type": "text/plain"}], "htmlBody": [{"partId": "2", "type": "text/html"}],
             "bodyValues": {"1": {"value": "[Logo]<https://example.test>\nLatest news<https://example.test/latest>"},
                 "2": {"value": "<p><img src=\"cid:logo\" alt=\"Logo\"><a href=\"https://example.test/latest\">Latest news</a></p>"}}});
-        assert_eq!(body_of(&alternatives), ("Latest news".into(), true));
+        assert_eq!(body_of(&alternatives), ("Latest news (https://example.test/latest)".into(), true));
         alternatives["bodyValues"]["2"]["value"] = json!("");
         assert_eq!(body_of(&alternatives), (alternatives["bodyValues"]["1"]["value"].as_str().unwrap().into(), false));
         let html = json!({"textBody": [{"partId": "2", "type": "text/html"}], "htmlBody": [{"partId": "2", "type": "text/html"}],

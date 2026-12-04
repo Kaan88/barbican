@@ -23,10 +23,10 @@ pub const FILE_BG: &str = "#ffffff";
 /// a web URL to the browser and cancel the load), but `target=_top/_parent` reaches the view's
 /// own top-level navigation on every platform. New windows open in the browser or the composer.
 const SHELL_JS: &str = r#"(function(){
-var cur=null,nxt=null,kept=null,seq=0,arrows=false,going=[],conv=false,atY=0;
+var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0;
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
-function kd(e){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
+function kd(e,f){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
 var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,back=k==='ArrowLeft'&&a&&!c&&!e.shiftKey&&!arrows;
 if(!back&&t&&(t.isContentEditable||n==='INPUT'||n==='TEXTAREA'||n==='SELECT'))return;
 var fw=back;
@@ -36,7 +36,7 @@ else if(!a){fw=k.length===1&&k!==' '||k==='Escape'||k==='Delete'||k==='F5'||k===
 // in a conversation the page does not scroll itself: its scroll keys go to the reader, unless a
 // scrolling area inside the message can still move that way
 if(!fw&&conv&&!c&&!a&&SK.indexOf(k)>=0&&!inner(t,(k==='ArrowUp'||k==='PageUp'||k==='Home'||k===' '&&e.shiftKey)?-1:1))fw=true;
-if(!fw)return;e.preventDefault();post('key:'+(c?'c':'')+(e.shiftKey?'s':'')+(a?'a':'')+(e.repeat?'r':'')+'|'+(k.length===1&&c?k.toLowerCase():k))}catch(x){}}
+if(!fw)return;e.preventDefault();post('key:'+(f?f._s:cur?cur._s:0)+':'+(c?'c':'')+(e.shiftKey?'s':'')+(a?'a':'')+(e.repeat?'r':'')+'|'+(k.length===1&&c?k.toLowerCase():k))}catch(x){}}
 document.addEventListener('keydown',kd,true);
 // in a conversation the reader scrolls: a vertical wheel over the page goes to it
 var SK=['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '];
@@ -63,11 +63,22 @@ gImgDone=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'complete').
 function imgsDone(d){try{var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){if(!gImgDone.call(im[i]))return false}return true}catch(e){return true}}
 function fix(d,f){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
-addL.call(d,'keydown',kd,true);addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p);
+addL.call(d,'keydown',function(e){kd(e,f)},true);
+if(card){addL.call(d,'click',function(e){cardLink(e,f,0)},true);addL.call(d,'auxclick',function(e){cardLink(e,f,1)},true)}
+addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p);
 // the body's own right-click menu (ui/body_menu.rs JS)
  var at=window.__bb&&window.__bb.menuAttach;if(at)at(d);
  readerTools(d,f)}}catch(e){}}
- function readerTools(d,f){
+ // Card links carry the source frame's show number. The native navigation callbacks
+// cannot identify a frame after the controller has been assigned to another card.
+var near=EP.closest,attr=EP.getAttribute,hrefA=Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype,'href').get,
+hrefArea=Object.getOwnPropertyDescriptor(HTMLAreaElement.prototype,'href').get;
+function cardLink(e,f,button){try{if(!e.isTrusted||e.defaultPrevented||e.button!==button)return;
+var t=e.target;if(gNT.call(t)!==1)t=gPE.call(t);if(!t)return;
+var a=near.call(t,'a,area');if(!a)return;
+var tag=gTN.call(a),url=tag==='AREA'?hrefArea.call(a):tag==='A'?hrefA.call(a):attr.call(a,'href')||attr.call(a,'xlink:href');
+if(!url)return;e.preventDefault();if(cur===f)post('link:'+f._s+':'+url)}catch(x){}}
+function readerTools(d,f){
  // Mail cannot run its own script. Only the shell's own Copy code buttons post code text (for the app's preview).
  var style=mkEl.call(d,'style');
  style.textContent='::highlight(mdmail-search){background:#f3cb82;color:#20160d}';
@@ -205,6 +216,7 @@ var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){re
 setTimeout(function(){for(var i=0;i<mine.length;i++){var g=mine[i],k=going.indexOf(g);if(k>=0)going.splice(k,1);if(g!==cur&&g!==nxt)g.remove()}},180)}
 else{f.style.opacity='1';f.style.visibility='visible';if(old)old.remove()}
 watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
+card:function(){card=true},
 conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
 at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}if(cbox)codePlace()},
 keep:function(){if(nxt)nxt._keep=1},

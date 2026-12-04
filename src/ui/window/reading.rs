@@ -58,8 +58,11 @@ pub enum Cmd {
     CopyFolders(crate::copymsg::Place),
     CopyTo(crate::copymsg::Dest),
     Tag,
-    /// The tag flyout's "Create tag" and "Manage tags": the settings page that holds the tags.
+    /// The tag flyout's "Manage tags": the settings page that holds the tags.
     ManageTags,
+    /// The tag flyout's "New tag…": a name field there, which makes the tag and puts it on the
+    /// messages the flyout was opened for.
+    NewTag,
     Source,
     ForwardAttachment,
     Files(Option<usize>),
@@ -117,6 +120,8 @@ pub struct Rx {
     pub last: String,
     pub draft: Option<Draft>,
     pub picker: Option<Picker>,
+    /// The tag picker's "New tag…" card, while it is up (`window/tag_new.rs`).
+    pub tag_new: Option<super::tag_new::TagNew>,
     pub thumbs: ThumbGuard,
     /// Links clicked in the page and what was done with them.
     pub links: Vec<String>,
@@ -1277,7 +1282,7 @@ impl Shell {
             return cx.request_redraw_all();
         }
         let items = self.tag_rows(&ids, from_list);
-        if items.len() <= 2 { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
+        if items.is_empty() { return; }
         // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
         let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
         let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0)
@@ -1297,14 +1302,14 @@ impl Shell {
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref());
         let current = mail::view_login();
         let login = |id: &String| mail::owner(id).unwrap_or_else(|| current.clone());
-        let owner = ids.first().map(&login).unwrap_or_else(|| current.clone());
-        let defs = if ids.iter().all(|id| login(id) == owner) { crate::tags::defs_for(&owner) } else { Vec::new() };
-        let mut items: Vec<MarkedItem<Pick>> = defs.into_iter().map(|t| {
+        let owner = tag_owner(ids, &login);
+        let defs = owner.as_deref().map(crate::tags::defs_for).unwrap_or_default();
+        let mut items: Vec<MarkedItem<Pick>> = defs.iter().map(|t| {
             let on = menu_has_tag(first.as_ref(), &t.id, from_list);
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
-            Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
+            Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&crate::tags::full_path(&defs, t))).multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
         }).collect();
-        items.push(Item::new(Pick::Do(Cmd::ManageTags), "Create tag").icon(icons::PLUS).sep().into());
+        if owner.is_some() { items.push(Item::new(Pick::Do(Cmd::NewTag), "New tag…").icon(icons::PLUS).sep().into()); }
         items.push(Item::new(Pick::Do(Cmd::ManageTags), "Manage tags").icon(icons::EDIT).into());
         items
     }
@@ -1401,6 +1406,7 @@ impl Shell {
                 self.open_settings(cx);
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
             }
+            Cmd::NewTag => { if let Some(l) = live { self.open_tag_new(cx, l, expand); } }
             Cmd::Tag => { if let Some(l) = live { let p = self.pointer; self.tag_menu_ids(cx, l, expand, p); } }
             Cmd::Source if open.as_deref() == Some(reader_id) && self.close_reader_source(cx) => {}
             Cmd::Source => self.reader_source(cx, reader_id),
@@ -1624,6 +1630,7 @@ impl Shell {
 
     /// The picker and the composer placeholder over the window (after the content, before the menu).
     pub(super) fn draw_modals(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        self.draw_tag_new(cx, p);
         self.draw_picker(cx, p);
         self.draw_draft(cx, p);
         self.draw_risky(cx, p);
@@ -1689,6 +1696,7 @@ impl Shell {
 
     /// Events while the picker or the composer placeholder is up: they take them all. True: taken.
     pub(super) fn modal_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.rx.tag_new.is_some() { return self.tag_new_event(cx, event); }
         if self.rx.code.is_some() { return self.code_event(cx, event); }
         if self.rx.risky.is_some() {
             match event {
@@ -2134,6 +2142,7 @@ impl Shell {
                 "focus": format!("{:?}", d.focus), "offset": d.scroll.offset(), "card": d.card, "text": d.preview.text})),
             "risky": self.rx.risky.as_ref().map(|q| json!({"name": q.name, "age_ms": cx.now().saturating_duration_since(q.at).as_millis() as u64})),
             "draft": self.rx.draft.as_ref().map(|d| json!({"kind": d.kind, "to": d.to, "cc": d.cc, "bcc": d.bcc, "subject": d.subject, "of": d.of})),
+            "tag_new": self.rx.tag_new.as_ref().map(|t| json!({"name": t.field.text(), "error": t.error, "ids": t.ids.len()})),
             "picker": self.rx.picker.as_ref().map(|p| json!({"ids": p.ids, "chosen": p.chosen(), "source": p.source, "names": p.outline.visible().iter().map(|r| p.names.get(&r.id).map(|n| n.0.clone()).unwrap_or_default()).collect::<Vec<_>>(), "rows": p.outline.visible().iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
             "menu": self.menu.as_ref().map(|m| m.root().items.iter().map(|i| i.label.replace('&', "")).collect::<Vec<_>>()),
             "links": self.rx.links,
@@ -2411,6 +2420,11 @@ fn menu_has_tag(message: Option<&Value>, tag: &str, from_list: bool) -> bool {
 
 /// Brings the tag rows of `lv` to what the messages have (`has(tag)`): the tick, and the id the
 /// next press runs.
+pub(super) fn tag_owner(ids: &[String], login: &impl Fn(&String) -> String) -> Option<String> {
+    let owner = login(ids.first()?);
+    ids.iter().all(|id| login(id) == owner).then_some(owner)
+}
+
 fn tick_tag_rows(lv: &mut Menu<Pick>, has: &dyn Fn(&str) -> bool) {
     for it in lv.items.iter_mut() {
         let Some(tag) = tag_of(&it.id) else { continue };

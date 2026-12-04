@@ -1,0 +1,43 @@
+# The tag picker's New tag row (dark), at the end of the flyout above Manage tags: it opens
+# field there, and the tag it makes goes on the message (Bulwark's tag picker, MAIL-31).
+mock = "mail-tag-new"
+theme = "dark"
+demo = "mockups"
+steps = ["settings open", "settings tab folders", "settings set nestedTags off", "settings close",
+         "open 0", "sleep 1.5", "tag-menu", "sleep 0.8"]
+
+# the row's plus icon, in the flyout's lead column
+[[probe]]
+id = "TAG.new-plus-x"
+pkg = "TAG"
+kind = "edge"
+axis = "x"
+line = 352
+band = [344, 362]
+from = 975
+to = 1060
+expect = 1006
+tol = 3
+
+# its label, after the icon
+[[probe]]
+id = "TAG.new-label-x"
+pkg = "TAG"
+kind = "edge"
+axis = "x"
+line = 352
+band = [344, 362]
+from = 1020
+to = 1130
+expect = 1030
+tol = 4
+
+# Manage tags follows it, one row below
+[[probe]]
+id = "TAG.manage-open"
+pkg = "TAG"
+kind = "present"
+rect = [1025, 374, 1110, 396]
+token = "--text"
+ctol = 40
+min = 20

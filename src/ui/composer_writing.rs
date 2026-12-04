@@ -483,6 +483,19 @@ impl Popup {
     }
 }
 
+/// Losing the window keyboard doesn't cancel work or dismiss the draft's writing tools.
+pub(super) fn keep_open_on_focus_loss(
+    popover: &mut mdshared_ui::flyout::popover::Popover,
+    outcome: &mdshared_ui::flyout::popover::Outcome,
+) -> bool {
+    use mdshared_ui::flyout::popover::{Dismiss, Outcome};
+    if matches!(outcome, Outcome::Closed { why: Dismiss::FocusLost, .. }) {
+        popover.open();
+        return true;
+    }
+    false
+}
+
 pub fn tick_after(now: Instant) -> Instant { now + Duration::from_millis(40) }
 
 #[cfg(test)]
@@ -556,6 +569,38 @@ mod tests {
         finish(&mut popup);
         assert_eq!(popup.result(), "Echo [redacted key]");
         assert_eq!(popup.output.text(), popup.result());
+    }
+
+    #[test]
+    fn focus_loss_keeps_the_prompt_and_a_running_answer() {
+        use mdshared_ui::flyout::{Flyout, popover::Popover};
+
+        let sse = |text| format!("data: {}\n\n", serde_json::json!({"choices":[{"delta":{"content":text}}]})).into_bytes();
+        let (release, chunks) = std::sync::mpsc::channel();
+        let server = FakeServer::start(vec![Reply::stream(200, vec![
+            sse("First "), sse("part"), b"data: [DONE]\n\n".to_vec(),
+        ]).gate_chunks(chunks)]);
+        let settings = config::Settings { openai_base_url: server.base.clone(), openai_model: "fake".into(), ..Default::default() };
+        let mut writing = Popup::new(target(), settings, false);
+        writing.ask.set_text("Keep the details.");
+        writing.start(Job::Rewrite { how: "Make it shorter.".into() });
+        let until = Instant::now() + Duration::from_secs(5);
+        while writing.result().is_empty() && Instant::now() < until {
+            writing.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(writing.result().trim_end(), "First");
+        let mut popover = Popover::new(Flyout::new(Rect::default(), (180.0, 90.0)));
+        let loss = popover.focus_lost();
+        assert!(keep_open_on_focus_loss(&mut popover, &loss));
+        assert!(popover.is_open());
+        assert!(writing.running());
+        assert_eq!(writing.ask.text(), "Keep the details.");
+        assert_eq!(writing.result().trim_end(), "First");
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        finish(&mut writing);
+        assert_eq!(writing.result(), "First part");
     }
 
     #[test]
