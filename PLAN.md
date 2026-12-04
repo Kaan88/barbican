@@ -2399,6 +2399,7 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The drawer uses a right-facing version of the toolkit's sidebar outline. The current pin has a left-sidebar glyph. The next pin's `HALF` is a split circle and `WINDOW` has a horizontal title divider.
 - Review fixes clip the scrolling toolbar, attachment controls and embedded mail pages to the reader viewport. The fixed bar owns its entire hit area. A click that dismisses the Provider menu leaves the panel open.
 - Assistant visibility uses credential metadata and the provider picker's configuration rules. OpenAI-compatible services can work without keys, including on LAN hostnames. Credential migration and origin checks remain in their existing settings and request paths.
+- WebView link events keep the source card's tag through both navigation callbacks. The background CDP test covers a visible card link with the main HTML body collapsed and scrolled out.
 
 ## v33-contacts (2026-12-04)
 
