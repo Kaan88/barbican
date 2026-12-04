@@ -187,6 +187,8 @@ impl Shell {
     pub(crate) fn web_event(&mut self, cx: &mut Cx<'_, Msg>, ev: WebEvent) {
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
+        if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..))
+            && (self.rx.covered || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()) { return; }
         match ev {
             WebEvent::FileNavigationFailed(_) => {}
             WebEvent::Shell => {

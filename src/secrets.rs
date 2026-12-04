@@ -26,6 +26,16 @@ pub trait Backend {
     fn remove_legacy(&self, name: &str);
 }
 
+/// A metadata-only lookup, separate from the interface that can read or change secret values.
+pub(crate) trait Presence {
+    fn contains(&self, target: &str) -> bool;
+    fn contains_legacy(&self, name: &str) -> bool;
+}
+
+pub(crate) fn contains(b: &dyn Presence, profile: &str, name: &str) -> bool {
+    b.contains(&target(profile, name)) || (profile::is_default(profile) && b.contains_legacy(name))
+}
+
 /// Where a secret read came from (for the one diagnostic line per start; never a value).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -87,6 +97,7 @@ pub(crate) fn store() -> &'static Os { &Os }
 pub(crate) fn store() -> &'static mem::Mem { &mem::Mem }
 
 pub fn get(name: &str) -> Option<String> { load(store(), profile::current(), name) }
+pub(crate) fn exists(name: &str) -> bool { contains(store(), profile::current(), name) }
 pub fn set(name: &str, value: &str) -> bool { save(store(), profile::current(), name, value) }
 pub fn delete(name: &str) { forget(store(), profile::current(), name) }
 
@@ -104,6 +115,10 @@ mod mem {
 
     /// The in-process store the `get`/`set`/`delete` of a test process use.
     pub struct Mem;
+    impl super::Presence for Mem {
+        fn contains(&self, t: &str) -> bool { with(|m| m.contains_key(t)) }
+        fn contains_legacy(&self, _: &str) -> bool { false }
+    }
     impl Backend for Mem {
         fn read(&self, t: &str) -> Option<String> { with(|m| m.get(t).cloned()) }
         fn write(&self, t: &str, v: &str) -> bool { with(|m| m.insert(t.into(), v.into())); true }
@@ -116,6 +131,11 @@ mod mem {
 // (a test process uses the in-memory store instead, see `store`)
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) struct Os;
+
+impl Presence for Os {
+    fn contains(&self, target: &str) -> bool { os::contains(target) }
+    fn contains_legacy(&self, name: &str) -> bool { os::contains_legacy(name) }
+}
 
 impl Backend for Os {
     fn read(&self, target: &str) -> Option<String> { os::read(target) }
@@ -136,6 +156,46 @@ mod os {
     };
 
     fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
+    /// The system listing returns metadata for one target and keeps its credential blob out of mdmail.
+    pub fn contains(target: &str) -> bool {
+        use std::os::windows::{ffi::OsStringExt, process::CommandExt};
+        use windows::Win32::System::{SystemInformation::GetSystemDirectoryW, Threading::CREATE_NO_WINDOW};
+        let mut dir = [0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
+        if len == 0 || len >= dir.len() { return false; }
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&dir[..len])).join("cmdkey.exe");
+        std::process::Command::new(path)
+            .arg(format!("/list:{target}")).creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(std::process::Stdio::null()).output().is_ok_and(|out| {
+                out.status.success() && listed_generic_target(&out.stdout, target)
+            })
+    }
+
+    fn listed_generic_target(stdout: &[u8], target: &str) -> bool {
+        const PREFIX: &[u8] = b"LegacyGeneric:target=";
+        stdout.split(|b| *b == b'\n').any(|line| {
+            let line = line.trim_ascii_end();
+            let Some(offset) = line.len().checked_sub(PREFIX.len() + target.len()) else { return false; };
+            line[offset..offset + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+                && line[offset + PREFIX.len()..].eq_ignore_ascii_case(target.as_bytes())
+        })
+    }
+
+    pub fn contains_legacy(name: &str) -> bool {
+        // keyring's Windows default target is user.service, the same name the old reader used.
+        contains(&format!("{name}.Barbican"))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn metadata_listing_matches_only_the_exact_generic_target() {
+        let stdout = b"    Destino: LegacyGeneric:target=mdmail/default/ai-api-key\r\n";
+        assert!(listed_generic_target(stdout, "mdmail/DEFAULT/ai-api-key"));
+        assert!(!listed_generic_target(stdout, "mdmail/default/ai"));
+        assert!(!listed_generic_target(b"    Target: Domain:target=mdmail/default/ai-api-key\n", "mdmail/default/ai-api-key"));
+        assert!(listed_generic_target(b"    Target: LegacyGeneric:target=ai-api-key.Barbican\n", "ai-api-key.Barbican"));
+    }
 
     pub fn read(target: &str) -> Option<String> {
         let t = wide(target);
@@ -182,6 +242,28 @@ mod os {
 
 #[cfg(not(windows))]
 mod os {
+    use std::collections::HashMap;
+    use zbus::{blocking::{Connection, Proxy}, zvariant::OwnedObjectPath};
+
+    fn listed(service: &str, user: &str) -> zbus::Result<bool> {
+        let conn = Connection::session()?;
+        let dest = "org.freedesktop.secrets";
+        let proxy = Proxy::new(&conn, dest, "/org/freedesktop/secrets", "org.freedesktop.Secret.Service")?;
+        let mut attributes = HashMap::from([("service", service), ("username", user), ("target", "default")]);
+        let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = proxy.call("SearchItems", &(attributes.clone(),))?;
+        if !unlocked.is_empty() || !locked.is_empty() { return Ok(true); }
+        // Older keyring entries lacked the target attribute and were stored in the default collection.
+        let collection: OwnedObjectPath = proxy.call("ReadAlias", &("default",))?;
+        if collection.as_str() == "/" { return Ok(false); }
+        let collection = Proxy::new(&conn, dest, collection, "org.freedesktop.Secret.Collection")?;
+        attributes.remove("target");
+        let items: Vec<OwnedObjectPath> = collection.call("SearchItems", &(attributes,))?;
+        Ok(!items.is_empty())
+    }
+
+    pub fn contains(target: &str) -> bool { listed("mdmail", target).unwrap_or(false) }
+    pub fn contains_legacy(name: &str) -> bool { listed("Barbican", name).unwrap_or(false) }
+
     fn entry(target: &str) -> Option<keyring::Entry> { keyring::Entry::new("mdmail", target).ok() }
     pub fn read(target: &str) -> Option<String> { entry(target)?.get_password().ok() }
     pub fn write(target: &str, value: &str) -> bool { entry(target).is_some_and(|e| e.set_password(value).is_ok()) }
@@ -198,6 +280,11 @@ pub(crate) mod testkit {
 
     #[derive(Default)]
     pub struct Fake { pub new: RefCell<HashMap<String, String>>, pub old: RefCell<HashMap<String, String>>, pub fail_writes: Cell<bool> }
+
+    impl super::Presence for Fake {
+        fn contains(&self, t: &str) -> bool { self.new.borrow().contains_key(t) }
+        fn contains_legacy(&self, n: &str) -> bool { self.old.borrow().contains_key(n) }
+    }
 
     impl Backend for Fake {
         fn read(&self, t: &str) -> Option<String> { self.new.borrow().get(t).cloned() }
@@ -224,6 +311,19 @@ mod tests {
         assert_ne!(target("dev", "session"), target("default", "session"));
         // the names of 0.1.0 (user `session` under service `Barbican`) are never produced
         assert!(target("default", "session").contains('/'));
+    }
+
+    #[test]
+    fn presence_checks_legacy_without_migrating_and_keeps_profiles_separate() {
+        let b = Fake::default();
+        b.old.borrow_mut().insert("ai-api-key".into(), "legacy fixture".into());
+        assert!(contains(&b, "default", "ai-api-key"));
+        assert!(!contains(&b, "dev", "ai-api-key"));
+        assert!(b.new.borrow().is_empty());
+        assert_eq!(b.old.borrow().get("ai-api-key").map(String::as_str), Some("legacy fixture"));
+        b.new.borrow_mut().insert(target("dev", "ai-api-key"), "unbound fixture".into());
+        assert!(contains(&b, "dev", "ai-api-key"));
+        assert_eq!(b.new.borrow().get(&target("dev", "ai-api-key")).map(String::as_str), Some("unbound fixture"));
     }
 
     #[test]
@@ -299,6 +399,7 @@ mod tests {
     /// The real store, under a throwaway profile (never the user's entries).
     #[cfg(windows)]
     #[test]
+    #[ignore = "uses the real Windows Credential Manager"]
     fn real_store_round_trip() {
         let p = format!("test-{}", std::process::id());
         let (t, v) = (target(&p, "unit"), "a\u{e9}\u{4e2d} secret");

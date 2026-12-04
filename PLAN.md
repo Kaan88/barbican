@@ -2410,6 +2410,21 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Toolkit ask for #215. When a visible child moves or shrinks, write the current parent bitmap into the exposed strip of its old slot before applying placement. Exclude pixels occupied by other visible children.
 - The full suite passed 2,197 unit tests and two integration tests, with 38 ignored. Release built with zero warnings and all 20 light and dark mockshot probes passed.
 
+## v33-airail
+
+- The Assistant button sits above Notifications and shows its selected state while the Mail panel is visible. Its click and keyboard activation share Ctrl+Shift+Y, including focus and the pending-approval close prompt.
+- The rail follows saved provider settings, including API key presence, keyless OpenAI-compatible endpoints and Claude Code executable discovery. Settings Save, import and reset refresh the rail immediately. Demo mode keeps the Assistant available.
+- At the merged 520 × 480 minimum, the rail still leaves 54 px between Admin and Assistant with both enabled. The pinned toolkit has no sparkle glyph, so the rail shares mdmail’s existing Assistant panel icon.
+- Tests cover changes to saved configuration with a fake keystore and CLI. The light and dark mockshot probes cover rail geometry, keyboard and pointer activation, returning from Calendar, composer blocking and pending approvals.
+
+- The reader's shared top bar puts the Assistant drawer toggle after More and above the open panel. The configured button also appears over an empty reader. Under the Below Subject preference, message actions stay below the subject and the drawer keeps its top-right position.
+- The drawer uses a right-facing version of the toolkit's sidebar outline. The current pin has a left-sidebar glyph. The next pin's `HALF` is a split circle and `WINDOW` has a horizontal title divider.
+- Review fixes clip the scrolling toolbar, attachment controls and embedded mail pages to the reader viewport. The fixed bar owns its entire hit area. A click that dismisses the Provider menu leaves the panel open.
+- Assistant visibility uses credential metadata and the provider picker's configuration rules. OpenAI-compatible services can work without keys, including on LAN hostnames. Credential migration and origin checks remain in their existing settings and request paths.
+- WebView link events keep the source card's tag through both navigation callbacks. The background CDP test covers a visible card link with the main HTML body collapsed and scrolled out.
+
+- The compact reader reserves space for the drawer before measuring toolbar overflow. Both toggles show the open request while the panel is hidden by width and prompt the user to widen the window without changing any pending approval.
+
 ## v33-smallwin — small-window mail layout
 
 - Mail folds the folder sidebar at 900 logical pixels and switches to a single pane below 760. The strip can temporarily expand to reach nested folders. A click or Enter opens the full-width reader. Back and Escape bring back the selected row. Widening restores the saved splitters and the manual fold preference.

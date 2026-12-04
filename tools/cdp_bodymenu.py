@@ -12,6 +12,7 @@ Cases: the reader's HTML page (row 2), a conversation card's own page (row 8, ca
 in each a right-click on text, the Menu key and Shift+F10 (both reach the page's `contextmenu`
 listener: CDP keys pass WebView2's accelerator hook), each checked on the app's `body` probe
 (the menu open, of that page, keyboard or pointer as sent).
+The card's links also go to the demo browser log with the main body collapsed or scrolled away.
 
 Usage: python tools/cdp_bodymenu.py EXE OUTDIR [--port N] [--cdp N] [--expect-closed]
   --expect-closed: the run is of a build with the bug: every case must stay closed (proves the
@@ -145,6 +146,27 @@ def run():
         record(f"{case}: Shift+F10", opened == expect, d)
         s("key escape"); time.sleep(0.4)
 
+    def check_card_link(case, page, cid, main_open):
+        reader = j("reader")
+        main = next(c for c in reader["conv"]["cards"] if c["main"])
+        card_on_screen = any(c["id"] == cid and c["on_screen"] for c in j("body")["cards"])
+        if not (reader["html"] and reader["web"]["slot"] is None and main["open"] == main_open and card_on_screen):
+            record(case, False, {"html": reader["html"], "main_open": main["open"],
+                                 "main_slot": reader["web"]["slot"], "card_on_screen": card_on_screen})
+            return
+        count = len(reader["links"])
+        href = page.req("Runtime.evaluate", expression="""(() => {
+            const link = window.__bb.cur().contentDocument.querySelector('a[href^="https:"]');
+            link.click();
+            return link.href;
+        })()""", userGesture=True, returnByValue=True)["result"]["value"]
+        for _ in range(25):
+            links = j("reader")["links"][count:]
+            if links:
+                break
+            time.sleep(0.1)
+        record(case, links == ["browser " + href], links)
+
     try:
         s("sleep 1.5"); s("resize 1280 800"); s("theme light")
         # where isTrusted lives in this WebView2 (the reason for the bug): never on Event.prototype
@@ -166,6 +188,11 @@ def run():
         page.close()
 
         # a conversation card's own page
+        fixture = out / "link-main-body.json"
+        fixture.write_text(json.dumps({"subject": "Server move checklist",
+                                      "htmlBody": [{"partId": "1", "type": "text/html"}],
+                                      "bodyValues": {"1": {"value": "<p>Main message fixture.</p>" * 35}}}))
+        s(f"reader-pref body-from {fixture.resolve()}")
         s("open 8"); time.sleep(2.0)
         ids = [c["id"] for c in j("reader")["conv"]["cards"]]
         cid = next(i for i in ids if i.endswith("-m104"))
@@ -184,6 +211,15 @@ def run():
         page = Page(card_pages[0][0]["webSocketDebuggerUrl"])
         page.req("Emulation.setFocusEmulationEnabled", enabled=True)
         check("card page", page, f"card {cid}", 30, 12)
+        if not a.expect_closed:
+            main = next(i for i, c in enumerate(j("reader")["conv"]["cards"]) if c["main"])
+            s(f"thread {main}"); time.sleep(0.6)
+            check_card_link("card link: main collapsed", page, cid, False)
+            s(f"thread {main}"); time.sleep(0.6)
+            s("resize 1280 480"); time.sleep(0.5)
+            card_top = next(c["screen"][0] for c in j("reader")["conv"]["cards"] if c["id"] == cid)
+            s(f"wheel 1000 300 0 {round(265 - card_top)}"); time.sleep(0.5)
+            check_card_link("card link: main scrolled out", page, cid, True)
         page.close()
         record("never came to the front", not app.foreground, app.foreground)
     finally:

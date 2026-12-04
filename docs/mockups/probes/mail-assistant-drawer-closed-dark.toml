@@ -1,0 +1,72 @@
+mock = "mail-3pane"
+theme = "dark"
+demo = "mockups"
+steps = [
+  "resize 800 560",
+  "sleep 0.35",
+  "open 0",
+  "sleep 0.4",
+  "click 742 63",
+  "reader ?? Mark as",
+  "key Escape",
+  "click 776 63",
+  "assistant state ?? \"requested\":true",
+  "assistant state ?? \"open\":false",
+  "resize 1280 800",
+  "sleep 0.6",
+  "assistant state ?? \"open\":true",
+  "assistant open", "key Ctrl+Shift+Y",
+  "assistant state ?? \"open\":false",
+  "settings open",
+  "settings tab appearance",
+  "settings set toolbarPosition 1",
+  "settings set showToolbarLabels off",
+  "settings close",
+  "open 0",
+  "sleep 0.5",
+  "hover 802 166",
+  "sleep 0.6",
+  "shell ?? Archive",
+  "wheel 850 390 0 -104",
+  "sleep 0.5",
+  "hover 802 62",
+  "sleep 0.6",
+  "shell ?? \"tip\":null",
+  "click 802 62",
+  "click 836 62",
+  "sleep 0.5",
+  "reader ?? \"id\":\"a0-inbox-m0\"",
+  "settings open",
+  "settings tab appearance",
+  "settings set toolbarPosition 0",
+  "settings set showToolbarLabels on",
+  "settings close",
+  "open 0",
+  "sleep 0.5",
+  "hover 600 20"
+]
+
+[[probe]]
+id = "drawer.glyph"
+pkg = "V33"
+kind = "present"
+rect = [1248, 55, 1265, 71]
+token = "--text"
+ctol = 9
+min = 12
+
+[[probe]]
+id = "drawer.more-to-left"
+pkg = "V33"
+kind = "ink-width"
+rect = [1213, 56, 1234, 69]
+expect = 11
+tol = 2
+
+[[probe]]
+id = "drawer.inactive"
+pkg = "V33"
+kind = "color"
+at = [1244, 63]
+token = "--page"
+tol = 3
