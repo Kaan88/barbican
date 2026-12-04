@@ -2831,3 +2831,10 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The archive review follow-up protects contact-group references during duplicate merges, retains the split occurrence’s exception when editing a recurring event, and verifies the Assistant’s destination before asking for approval. All mail refreshes the current settings tab. Older backups can skip retired keys, and a pending retired setting remains in its original login’s sync journal until acknowledged.
 - Merged `f844c26` and kept My other addresses scoped to the login. The release’s offline suite passed 2,271 unit tests and two integration tests, with 43 ignored.
 - The release built without warnings and passed privacy and parity validation with 53 deferred rows. All 162 probes passed across 20 light and dark captures on the unswitched private desktop, including the All mail Show/Hide regression and My other addresses. Captures are in `../review/img/v34-archive/after-merge-f844c26/`.
+
+## v35-fontpass — polish font pass
+
+- Compared Bulwark’s Tailwind and CSS with the approved desktop mockups. The [mismatch table and toolkit requests](docs/mockups/v35-fontpass.md) record sizes, weights, leading and spacing by view.
+- mdmail now scales caption and secondary type, wraps the reader subject on narrow panes, and gives larger type space in the sender header, composer, Settings heading, contact profile, Files and confirmation cards. Calendar chips and timed events fit their available height. Assistant controls align their label and icon on the same centre line.
+- Review pairs are in `../review/img/v35-fontpass/`. Chrome and mdmail run on unswitched private desktops with an isolated mockups demo profile. The dedicated reader probe exercises 200% text at 520 × 520. Windows system High Contrast was left at the host’s setting.
+- Windows passed 2,271 unit tests and both integration tests, with 43 ignored. The release build emitted zero warnings. All 256 probes across 30 review screens and 42 probes across 12 adjacent reader and responsive screens passed in light and dark, with no focus changes.

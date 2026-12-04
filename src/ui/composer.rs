@@ -1829,7 +1829,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let mut y = area.y;
     let head_glyph = match (c.inline.is_some(), c.title.as_str()) { (false, _) => icons::EDIT, (_, "Reply all") => icons::REPLY_ALL, (_, "Forward") => icons::FWD, _ => icons::REPLY };
     p.icon(head_glyph, 16.0, x + 16.0 + 8.0, y + HEAD_H / 2.0, pal.accent);
-    p.text(Face::Semibold, m.composer_text_size(), x + 16.0 + 16.0 + 8.0, y + HEAD_H / 2.0, &c.title, pal.text, w - 120.0);
+    p.text(Face::Semibold, m.text, x + 16.0 + 16.0 + 8.0, y + HEAD_H / 2.0, &c.title, pal.text, w - 120.0);
     let cr = Rect::new(x + w - 8.0 - ICON_BTN, y + (HEAD_H - ICON_BTN) / 2.0, ICON_BTN, ICON_BTN);
     button::draw(p, pal, cr, "", button::Kind::Subtle, lk(Part::Close));
     p.icon(icons::CROSS, 16.0, cr.cx(), cr.cy(), pal.text);
@@ -1850,7 +1850,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     y += HEAD_H;
     hairline(p, pal, x, y - 1.0, w);
     let label_x = x + ROW_PAD;
-    let x0 = label_x + LABEL_W + 8.0;
+    let label_w = LABEL_W.max(p.measure(Face::Ui, m.text, "Subject").ceil());
+    let x0 = label_x + label_w + 8.0;
     let right = x + w - ROW_PAD;
     // ---- the attachment tray's layout first (the rows and the body share what is left)
     let foot_top = area.bottom() - FOOT_H;
@@ -1904,7 +1905,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     // ---- From: the identity, the From menu (identities, masked addresses, another sender) and
     // "Override"; or, while overriding, a name and an address of its own
     if c.over.is_some() {
-        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "From", pal.muted, LABEL_W);
+        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "From", pal.muted, label_w);
         let dw = button::width(p, "Done", button::Kind::Primary);
         let cw = button::width(p, "Cancel", button::Kind::Subtle);
         let br = right - dw - 6.0 - cw;
@@ -1952,7 +1953,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             Some((n, e)) => format!("{n} <{e}>"),
             None => compose::shown_from(c.from_index),
         };
-        p.text(Face::Ui, m.text, label_x, y + MID, "From", pal.muted, LABEL_W);
+        p.text(Face::Ui, m.text, label_x, y + MID, "From", pal.muted, label_w);
         let ow = p.measure(Face::Ui, m.text_small, "Override") + 12.0;
         let orr = Rect::new(right - ow + 6.0, y + 6.0, ow, ROW_H - 12.0);
         if hot(Part::Override) { p.rbox(orr, m.radius, pal.hover); }
@@ -1983,9 +1984,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let mut sugg_anchor: Option<Rect> = None;
     let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
     let (wfill, wline) = warning(pal, look.high_contrast);
+    let chip_h = CHIP_H.max((m.text_small * 1.38 + 4.0).ceil());
+    let line_h = LINE_H.max(chip_h + 8.0);
     for fld in c.shown_fields() {
         let top = y;
-        p.text(Face::Ui, m.text, label_x, top + MID, fld.label(), pal.muted, LABEL_W);
+        p.text(Face::Ui, m.text, label_x, top + MID, fld.label(), pal.muted, label_w);
         let mut fr_right = right;
         if fld == Fld::To && !c.show_cc {
             // "Cc" and "Bcc": each opens the two rows, the keyboard going to its own
@@ -2012,16 +2015,16 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
                 // button takes 18 px more while the pointer is on the chip or it is selected
                 let open = hot(Part::Chip(fld, i as u16)) || hot(Part::ChipX(fld, i as u16)) || chip.selected;
                 let cw = (1.0 + 3.0 + 16.0 + 6.0 + tw + 8.0 + 1.0 + if open { 18.0 } else { 0.0 }).min(cr - cl);
-                if cx + cw > cr && cx > cl { cx = cl; ly += LINE_H; }
-                placed.push((i, Rect::new(cx, ly + (LINE_H - CHIP_H) / 2.0, cw, CHIP_H), open));
+                if cx + cw > cr && cx > cl { cx = cl; ly += line_h; }
+                placed.push((i, Rect::new(cx, ly + (line_h - chip_h) / 2.0, cw, chip_h), open));
                 cx += cw + 4.0;
             }
-            if cx + INPUT_MIN > cr && cx > cl { cx = cl; ly += LINE_H; }
+            if cx + INPUT_MIN > cr && cx > cl { cx = cl; ly += line_h; }
         }
         // no chip on its line: the field's text lines up with the From line's
         let fx = if cx == cl { x0 - 8.0 } else { cx };
-        let r = Rect::new(fx, ly + 1.0, (cr - fx).max(INPUT_MIN.min(cr - cl)), LINE_H - 2.0);
-        let row_h = (ly + LINE_H + 4.0 - top).max(ROW_H);
+        let r = Rect::new(fx, ly + 1.0, (cr - fx).max(INPUT_MIN.min(cr - cl)), line_h - 2.0);
+        let row_h = (ly + line_h + 4.0 - top).max(ROW_H);
         let fl = field::Look { focused: look.focus == Some(Part::Field(fld)), high_contrast: look.high_contrast, disabled: c.busy.is_some(), ..field::Look::default() };
         let rowr = Rect::new(x0 - 8.0, top, cr - x0 + 8.0, row_h);
         // the input's rect first (what `rect` finds), then the row: a press between the chips
@@ -2038,13 +2041,13 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
                 _ if chip.kind == 1 => (pal.hover, pal.accent),
                 _ => (if hot(Part::Chip(fld, i as u16)) { pal.press } else { pal.hover }, pal.line),
             };
-            p.frame(r, CHIP_H / 2.0, bg, edge);
+            p.frame(r, chip_h / 2.0, bg, edge);
             avatar(p, cols, Rect::new(r.x + 4.0, r.cy() - 8.0, 16.0, 16.0), &chip.label, look.high_contrast);
             let ink = if chip.kind == 2 { pal.danger } else { pal.text };
             p.text(Face::Ui, m.text_small, r.x + 4.0 + 16.0 + 6.0, r.cy(), &chip.label, ink, (r.w - 35.0 - if open { 18.0 } else { 0.0 }).max(0.0));
             c.parts.push((Part::Chip(fld, i as u16), r));
             if open {
-                let xr = Rect::new(r.right() - 25.0, r.y + 3.0, 18.0, 18.0);
+                let xr = Rect::new(r.right() - 25.0, r.cy() - 9.0, 18.0, 18.0);
                 if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, 9.0, pal.press); }
                 p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
                 c.parts.push((Part::ChipX(fld, i as u16), xr));
@@ -2054,7 +2057,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         // the field's own underline edge (toolkit): drawn on a rect that ends at the row's
         // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
         // underline are invisible (the rows have no box)
-        let dr = Rect::new(r.x, ly - 2.0, r.w, LINE_H + 5.0);
+        let dr = Rect::new(r.x, ly - 2.0, r.w, line_h + 5.0);
         field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
         if !fl.focused || fl.disabled {
             p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
@@ -2066,7 +2069,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     // ---- the find bar (Ctrl+F), a row of its own
     if c.find.is_some() {
         let fr = Rect::new(x0 - 8.0, y + 4.0, 260.0f32.min(w - 240.0).max(120.0), 32.0);
-        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "Find", pal.muted, LABEL_W);
+        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "Find", pal.muted, label_w);
         let fl = field::Look { focused: look.focus == Some(Part::Find), high_contrast: look.high_contrast, ..field::Look::default() };
         let caret = look.caret_on && fl.focused;
         if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, crate::ui::caret::on(caret, fr)); }

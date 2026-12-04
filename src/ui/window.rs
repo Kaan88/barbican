@@ -3726,8 +3726,9 @@ impl Shell {
             self.avatar(p, av, &a.name);
             let tx = av.right() + 10.0;
             let tw = s.head.right() - 28.0 - tx;
-            p.text(Face::Semibold, m.text, tx, s.head.cy() - 9.0, &a.name, pal.text, tw);
-            p.text(Face::Ui, m.text_small, tx, s.head.cy() + 8.0, &a.email, pal.muted, tw);
+            // The account name and address share a 1.25 line height (kit.css .acct-head).
+            p.text(Face::Semibold, m.text, tx, s.head.cy() - m.text_small * 0.625, &a.name, pal.text, tw);
+            p.text(Face::Ui, m.text_small, tx, s.head.cy() + m.text * 0.625, &a.email, pal.muted, tw);
             p.icon(glyph::DOWN, 12.0, s.head.right() - 14.0, s.head.cy(), pal.muted);
         }
         self.draw_compose(p, s.compose, false);
@@ -3774,7 +3775,7 @@ impl Shell {
             let text_x = icon_cx + 18.0;
             match &row.id {
                 Key::Section(sec) => {
-                    p.text(Face::Semibold, m.text_small, b.x + 30.0, b.cy() - 1.0, sec.label(), pal.muted, b.right() - x - 34.0);
+                    p.text(Face::Semibold, m.text_secondary, b.x + 30.0, b.cy() - 1.0, sec.label(), pal.muted, b.right() - x - 34.0);
                 }
                 Key::Tag(t) => {
                     let c = self.tree.tag(t).map(|t| rgb_of(t.color)).unwrap_or(pal.muted);
