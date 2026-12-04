@@ -2417,3 +2417,10 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The reader refreshes its retained star and tags independently of which pane receives commands.
 - Toolkit ask for markdown-shared-rs. Expose a successful-present callback with the frame's damage so the app can confirm the OS accepted the drawing.
 - Windows verification passed 2,225 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 60 probes passed across 14 light and dark screens. In the background demo, releasing a held press and pressing Enter, Space or clicking at the old location left the hidden approval pending. The suite also simulated the DPI transition. Review images are in `../review/img/v33-smallwin/round4/`.
+
+### Small-window popup and focus recheck
+
+- The window routes popup input before the assistant, including toast buttons. It records assistant controls after painting Search Filters, dropdowns, menus, the notification centre, tooltips, toasts and popup fades. Dialogs and field menus own input while open. Calendar and composer date pickers are in views that exclude the assistant.
+- Covering or scrolling a card out drops its readiness and cancels a held press. Exposing it starts the action delay on the new drawing. The focused assistant keeps Escape during geometry changes, and a restored panel registers its F6 stop when drawn.
+- The archived build of origin/main at aaf3849 reproduced the Search Filters click-through at 710 logical pixels with a simulated approval. The Filters panel was visible over the button, and clicking that point approved the demo action.
+- Windows verification passed 2,228 unit tests and two integration tests, with 38 ignored. The release build had zero warnings. All 85 probes passed across 22 light and dark screens with background windows. The focused demo verified that Search Filters kept the approval pending, Undo received the click over the assistant prompt, and the first F6 reached the restored panel. Review images are in `../review/img/v33-smallwin/round5/`.

@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Popups receive input before the assistant. Covered approval buttons wait until visible again, and scrolling a pressed card out of view cancels the press. Escape stays with the focused assistant during resize, and F6 reaches it as soon as it returns.
+
 - Assistant cards wait until their controls have been drawn and the action delay has elapsed after a resize. Compact Mail keeps the full conversation selection in More, requires one message for replies and forwards, and refreshes the reader’s star after widening.
 
 - Mail commands follow the visible selection in compact windows. Moving between display scales keeps the layout stable, clicking a draft preview opens it for editing, and Back dismisses reader popups. The assistant preserves search input and waits for extra room before reappearing.

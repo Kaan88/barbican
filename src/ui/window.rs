@@ -2083,6 +2083,7 @@ impl Shell {
         self.tip_hide();
         self.drop_hover(cx);
         self.pressed = None;
+        self.ai_cancel_press();
         self.cancel_folder_drag();
         self.reader.release();
         if self.side.release() | self.list.release() { self.timers.arm(Timer::SaveLayout, cx.now()); }
@@ -3937,6 +3938,12 @@ impl App for Shell {
         if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(); }
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
         self.tip_event(cx, &event);
+        let popup_owns_pointer = popup::event_point(&event, self.pointer)
+            .is_some_and(|(x, y)| self.popups().over(x, y));
+        if matches!(event, Event::Press { .. } | Event::PressLost { .. } | Event::Focus(false)) ||
+            (popup_owns_pointer && matches!(event, Event::Release { .. })) {
+            self.ai_cancel_press();
+        }
         let escape = matches!(event, Event::Key(ref k) if k.name == Some(KeyName::Escape));
         if let Event::Key(k) = &event {
             if escape && self.menu.is_some() {
@@ -3951,8 +3958,6 @@ impl App for Shell {
             }
         }
         if self.writing_event(cx, &event) { self.after(cx); return; }
-        // Escape reaches the assistant after the window's own popups and the search field.
-        if !escape && self.ai_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
@@ -4021,7 +4026,6 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        if escape && self.ai_event(cx, &event) { self.after(cx); return; }
         if self.menu.is_none() && !composer_modal && !self.signed_out() && self.admin_event(cx, &event) {
             self.after(cx);
             return;
@@ -4050,6 +4054,14 @@ impl App for Shell {
             self.after(cx);
             return;
         }
+        // Overlays have first refusal. In particular, a toast action must be hit-tested
+        // before the assistant, which is drawn under the toast stack.
+        if self.ai.open && !popup_owns_pointer && self.toast_event(cx, &event) {
+            self.ai_cancel_press();
+            self.after(cx);
+            return;
+        }
+        if !popup_owns_pointer && self.ai_event(cx, &event) { self.after(cx); return; }
         let (w, h) = cx.size();
         let f = self.frame(cx);
         let body = layout::body(w, h, &self.m);
@@ -4462,8 +4474,7 @@ impl App for Shell {
                 if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
             }
             if meets(damage, f.assistant) && f.assistant.w > 0.0 && f.assistant.h > 0.0 {
-                self.draw_ai(cx, p, &f, damage);
-                self.sync_ime(cx);
+                self.draw_ai(cx, p, &f);
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
             if self.dock_shown() {
@@ -4483,10 +4494,10 @@ impl App for Shell {
         let mut toast_page = self.toast_page(&f, w, h);
         let preview = self.files_has_preview();
         if !preview { self.draw_toasts(p, cx.anim(), toast_page); }
-        self.draw_transfer(cx, p);
+        let transfer = self.draw_transfer(cx, p);
         // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
         // the dialogs, menus and popups (none shows while one is open)
-        self.draw_tip(p, w, h);
+        let tip = self.draw_tip(p, w, h);
         let toast_height = if preview { self.preview_toast_height() } else { 0.0 };
         self.draw_files_overlays(p, &f, toast_height);
         if preview {
@@ -4514,7 +4525,26 @@ impl App for Shell {
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_text_menus(p, w, h);
         self.settings_motion_end(cx, p);
-        self.motion_end(cx, p, &f);
+        let faded_popup = self.motion_end(cx, p, &f);
+        if f.assistant.w > 0.0 && f.assistant.h > 0.0 {
+            let popups = self.popups();
+            let covered = if self.modal_open() || self.cal_modal() || popups.field_menu
+                || self.fm.rename.is_some() || self.folder_drag_preview() {
+                // Modal scrims, text edit menus and drag previews own the window. The other
+                // views' date/file pickers and the composer's popups cannot share this pane.
+                vec![f.assistant]
+            } else {
+                [
+                    self.menu.as_ref().map(|menu| menu.bounds()),
+                    self.menu.is_none().then(|| self.sx.cover()).flatten(),
+                    self.ov.centre.as_ref().map(|_| self.centre_rect_now()),
+                    self.dock_shown().then(|| self.dock_rect(&f)),
+                    transfer, tip, faded_popup,
+                ].into_iter().flatten().chain(self.toast_rects())
+                    .filter(|r| r.w > 0.0 && r.h > 0.0 && meets(*r, f.assistant)).collect()
+            };
+            self.finish_ai_frame(cx, &f, damage, covered);
+        }
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }

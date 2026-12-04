@@ -1054,6 +1054,10 @@ impl Shell {
         cx.set_ime_focus(caret);
     }
 
+    pub(super) fn folder_drag_preview(&self) -> bool {
+        self.fm.drag.is_dragging() || self.fm.reorder.is_dragging()
+    }
+
     /// Over everything but the menus: the drag card and the confirm dialog.
     pub(super) fn draw_folder_ui(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
         let (w, h) = cx.size();

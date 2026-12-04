@@ -70,6 +70,7 @@ pub(super) struct View {
     presented: Option<Rect>,
     pub(super) focus_after_draw: bool,
     card_painted: HashMap<Hit, (Rect, Instant)>,
+    covered: Vec<Rect>,
     pub menu: Option<menu::Menu<Choice>>,
     menu_press: bool,
     hit_rects: Vec<(Hit, Rect)>,
@@ -115,7 +116,7 @@ impl View {
 
     pub fn request_close(&mut self, pending: Option<usize>) -> bool {
         if pending.is_none() { return true; }
-        if self.close_confirmation == pending && self.rect(Hit::ConfirmClose).is_some() { return true; }
+        if self.close_confirmation == pending && self.control_visible(Hit::ConfirmClose) { return true; }
         self.offer_close(pending);
         false
     }
@@ -155,6 +156,7 @@ impl View {
 
     pub fn hide(&mut self) {
         self.presented = None;
+        self.covered.clear();
         self.focus_after_draw = false;
         self.blur();
         self.invalidate_geometry();
@@ -179,7 +181,7 @@ impl View {
 
     pub(super) fn presented_in(&self, panel: Rect) -> bool { self.presented == Some(panel) }
 
-    fn record_draw(&mut self, panel: Rect, damage: Rect, now: Instant) {
+    fn record_draw(&mut self, panel: Rect, damage: Rect, now: Instant, covered: Vec<Rect>, prompt_menu: bool) -> bool {
         // The host presents this bitmap synchronously before dispatching the next input.
         // Retain intact controls across partial redraws. New controls must be covered by damage.
         if !self.presented_in(panel) {
@@ -187,18 +189,36 @@ impl View {
             self.card_painted.clear();
             self.presented = covers(damage, panel).then_some(panel);
         }
-        if !self.is_presented() { return; }
-        self.card_painted.retain(|hit, (r, _)| self.hit_rects.contains(&(*hit, *r)));
+        self.covered = covered;
+        if !self.is_presented() { return true; }
+        let transcript_menu = self.menu.is_some() || prompt_menu;
+        let visible = |r| !self.covered.iter().any(|overlay| meets(*overlay, r));
+        self.card_painted.retain(|hit, (r, _)| !transcript_menu && visible(*r)
+            && self.hit_rects.contains(&(*hit, *r)));
+        // A press belongs to the same continuous drawing of the control. Do this before
+        // registering new controls, including the same card scrolled back into view.
+        self.pressed = self.pressed.filter(|hit| self.rect(*hit).is_some_and(visible)
+            && (!card_action(*hit) || self.card_painted.contains_key(hit)));
+        let mut repaint = false;
         for &(hit, r) in &self.hit_rects {
-            if card_action(hit) && covers(damage, r) {
-                self.card_painted.entry(hit).or_insert((r, now));
+            if !transcript_menu && card_action(hit) && visible(r) && !self.card_painted.contains_key(&hit) {
+                if covers(damage, r) { self.card_painted.insert(hit, (r, now)); }
+                else { repaint = true; }
             }
         }
+        repaint
+    }
+
+    fn pointer_covered(&self, event: &Event, pointer: (f32, f32)) -> bool {
+        popup::event_point(event, pointer).is_some_and(|(x, y)| self.covered.iter().any(|rect| rect.contains(x, y)))
+    }
+
+    fn control_visible(&self, hit: Hit) -> bool {
+        self.is_presented() && self.rect(hit).is_some_and(|r| !self.covered.iter().any(|overlay| meets(*overlay, r)))
     }
 
     fn action_ready(&self, hit: Hit, now: Instant, guard_time: Duration) -> bool {
-        self.is_presented() && self.rect(hit).is_some()
-            && (!card_action(hit) || self.card_painted.get(&hit)
+        self.control_visible(hit) && (!card_action(hit) || self.card_painted.get(&hit)
                 .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= guard_time))
     }
 
@@ -245,6 +265,13 @@ impl View {
 
     fn ring(&self, p: &mut Painter, pal: &Palette, hit: Hit, r: Rect) {
         if self.focus == Some(hit) { focus::draw_ring(p, pal, r, 6.0); }
+    }
+}
+
+fn assistant_escape(focus: Option<Fid>, event: &Event) -> Option<bool> {
+    match event {
+        Event::Key(key) if focus == Some(Fid::Assistant) && key.name == Some(KeyName::Escape) => Some(key.repeat),
+        _ => None,
     }
 }
 
@@ -575,7 +602,7 @@ impl Shell {
         cx.timer_at(TICK, cx.now() + Duration::from_millis(100));
     }
 
-    pub(in crate::ui::window) fn draw_ai(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame, damage: Rect) {
+    pub(in crate::ui::window) fn draw_ai(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         let panel = f.assistant;
         if panel.w <= 0.0 { return; }
         let row = self.reader.guard.current();
@@ -680,18 +707,30 @@ impl Shell {
         }
         let (w, h) = cx.size();
         ai.prompt.draw_menu(paint.p, &pal, Rect::new(0.0, 0.0, w, h));
-        paint.view.record_draw(f.assistant, damage, paint.now);
-        if !paint.view.presented_in(f.assistant) {
-            cx.request_redraw(f.assistant);
-        } else if std::mem::take(&mut paint.view.focus_after_draw) {
-            self.ai_focus_pane(cx);
-        }
     }
+
+    /// Record the controls after the shell has painted every layer above the assistant.
+    pub(in crate::ui::window) fn finish_ai_frame(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame, damage: Rect, covered: Vec<Rect>) {
+        let was_ready = self.ai_presented_in(f);
+        let repaint = self.ai.view.record_draw(f.assistant, damage, cx.now(), covered, self.ai.prompt.menu_open());
+        if repaint { cx.request_redraw(f.assistant); }
+        if !self.ai_presented_in(f) { return; }
+        if std::mem::take(&mut self.ai.view.focus_after_draw) {
+            self.ai_focus_pane(cx);
+        } else if !was_ready {
+            // The shell declares the stops before drawing the content. Register a restored
+            // assistant now, before the next F6 can use that earlier order.
+            self.declare_focus(f);
+        }
+        self.sync_ime(cx);
+    }
+
+    pub(in crate::ui::window) fn ai_cancel_press(&mut self) { self.ai.view.pressed = None; }
 
     pub(in crate::ui::window) fn ai_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
         if !self.ai.view.is_presented() { return None; }
         let v = &self.ai.view;
-        if v.menu.is_some() || self.ai.prompt.menu_open() { return None; }
+        if v.menu.is_some() || self.ai.prompt.menu_open() || v.covered.iter().any(|r| r.contains(x, y)) { return None; }
         if let Some(hit) = v.hit(x, y) {
             let text = match hit {
                 Hit::Close => "Close", Hit::Settings => "Settings", Hit::Reset => "New chat",
@@ -1084,6 +1123,28 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn ai_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if cx.hidden() || self.modal_open() || self.menu.is_some() || self.cal_modal() { return false; }
+        // Escape does not hit-test. An assistant that still owns the keyboard keeps its
+        // Escape rules while a resize is waiting for its new geometry to be painted.
+        if let Some(repeat) = assistant_escape(self.focus.focused(), event) {
+            if self.ai_menu_event(cx, event) { return true; }
+            if !self.ai.view.handles_escape(&self.ai.prompt) {
+                if let Some(area) = self.ai.view.input {
+                    self.ai.prompt.on_event(cx, area, true, event);
+                }
+                self.ai_redraw(cx);
+            } else if !repeat {
+                if self.ai.view.escape(self.ai.log.pending.is_some()) {
+                    self.ai_hide(cx);
+                    cx.request_redraw_all();
+                } else {
+                    crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
+                    cx.set_ime_focus(None);
+                    self.ai_redraw(cx);
+                }
+            }
+            return true;
+        }
         if let Event::Key(k) = event {
             if matches!(k.name, Some(KeyName::Char('y' | 'Y'))) && k.mods.ctrl && k.mods.shift && !k.mods.alt {
                 if !k.repeat { self.ai_toggle(cx); }
@@ -1091,8 +1152,11 @@ impl Shell {
             }
         }
         let f = self.frame(cx);
-        if cx.hidden() || self.modal_open() || self.menu.is_some() || self.cal_modal()
-            || self.side.dragging() || self.list.dragging() { return false; }
+        if self.side.dragging() || self.list.dragging() { return false; }
+        if self.ai.view.pointer_covered(event, self.pointer) {
+            if matches!(event, Event::Press { .. } | Event::Release { .. }) { self.ai_cancel_press(); }
+            return false;
+        }
         if !self.ai_presented_in(&f) {
             if self.ai.view.grip.is_some() && matches!(event,
                 Event::Release { button: Button::Left, .. } | Event::PressLost { button: Button::Left }) {
@@ -1109,20 +1173,6 @@ impl Shell {
             return has_keyboard;
         }
         if self.ai_menu_event(cx, event) { return true; }
-        if has_keyboard && self.ai.view.handles_escape(&self.ai.prompt)
-            && matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)) {
-            if matches!(event, Event::Key(k) if !k.repeat) {
-                if self.ai.view.escape(self.ai.log.pending.is_some()) {
-                    self.ai_hide(cx);
-                    cx.request_redraw_all();
-                } else {
-                    crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
-                    cx.set_ime_focus(None);
-                    self.ai_redraw(cx);
-                }
-            }
-            return true;
-        }
         if self.ai.view.input.is_none() {
             return (has_keyboard && matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_)))
                 || matches!(event, Event::Press { x, y, .. } | Event::Release { x, y, .. } if f.assistant.contains(*x, *y));
@@ -1293,7 +1343,7 @@ mod tests {
         let mut view = View { focus: Some(Hit::Prompt), ..View::default() };
         view.add(confirm, rect, true);
         view.press_hit(Some(confirm), 1, now, guard);
-        view.record_draw(panel, panel, now + Duration::from_millis(10));
+        view.record_draw(panel, panel, now + Duration::from_millis(10), vec![], false);
         assert_eq!(view.focus, Some(Hit::Prompt));
         assert!(view.pressed.is_none());
         view.press_hit(Some(confirm), 1, now + guard, guard);
@@ -1326,7 +1376,7 @@ mod tests {
             sh.ai.event(approval);
             let reply = reply.unwrap();
             sh.ai.view.add(approve, button, true);
-            sh.ai.view.record_draw(panel, panel, now);
+            sh.ai.view.record_draw(panel, panel, now, vec![], false);
             sh.ai.view.press_hit(Some(approve), 1, now + guard, guard);
             assert_eq!(sh.ai.view.pressed, Some(approve));
             assert_eq!(sh.ai.view.focus, Some(approve));
@@ -1352,12 +1402,80 @@ mod tests {
             assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
 
             sh.ai.view.add(approve, button, true);
-            sh.ai.view.record_draw(panel, panel, now + guard * 2);
+            sh.ai.view.record_draw(panel, panel, now + guard * 2, vec![], false);
             sh.ai.view.focus = Some(approve);
             let space = activation_key(KeyName::Space);
             assert_eq!(sh.ai.view.keyboard_action(&space, now + guard * 2, guard), None);
             assert_eq!(sh.ai.view.keyboard_action(&space, now + guard * 3, guard), Some(approve));
         }
+    }
+
+    #[test]
+    fn foreground_overlays_disarm_the_covered_card_and_only_it() {
+        let now = Instant::now();
+        let guard = Duration::from_millis(500);
+        let panel = Rect::new(0.0, 0.0, 300.0, 500.0);
+        let button = Rect::new(20.0, 250.0, 90.0, 26.0);
+        let separate = Rect::new(150.0, 250.0, 90.0, 26.0);
+        let approve = Hit::Approve(0);
+        let draft = Hit::Draft(1, 0, DraftAction::Reply);
+        let overlay = Rect::new(100.0, 248.0, 12.0, 30.0);
+        let mut view = View::default();
+        view.add(approve, button, true);
+        view.add(draft, separate, true);
+        view.record_draw(panel, panel, now, vec![], false);
+        view.press_hit(Some(approve), 1, now + guard, guard);
+        assert_eq!(view.pressed, Some(approve));
+        view.record_draw(panel, overlay, now + guard, vec![overlay], false);
+        assert!(view.pressed.is_none());
+        assert!(view.action_ready(draft, now + guard, guard));
+        // Even a click outside the overlay cannot activate a partly covered control.
+        assert!(!view.action_ready(approve, now + guard, guard));
+        assert_eq!(view.keyboard_action(&activation_key(KeyName::Enter), now + guard, guard), None);
+        assert!(view.record_draw(panel, overlay, now + guard * 2, vec![], false));
+        assert!(!view.action_ready(approve, now + guard * 2, guard));
+        assert!(!view.record_draw(panel, panel, now + guard * 2, vec![], false));
+        assert!(view.action_ready(approve, now + guard * 3, guard));
+    }
+
+    #[test]
+    fn releasing_after_scrolling_an_approval_out_and_back_needs_a_new_press() {
+        let now = Instant::now();
+        let guard = Duration::from_millis(500);
+        let panel = Rect::new(0.0, 0.0, 300.0, 500.0);
+        let button = Rect::new(20.0, 250.0, 90.0, 26.0);
+        let approve = Hit::Approve(0);
+        let mut view = View::default();
+        view.add(approve, button, true);
+        view.record_draw(panel, panel, now, vec![], false);
+        view.press_hit(Some(approve), 1, now + guard, guard);
+        assert_eq!(view.pressed, Some(approve));
+        view.hit_rects.clear();
+        view.record_draw(panel, panel, now + guard * 2, vec![], false);
+        view.add(approve, button, true);
+        view.record_draw(panel, panel, now + guard * 3, vec![], false);
+        assert!(view.action_ready(approve, now + guard * 4, guard));
+        assert_eq!(view.release_hit(28.0, 258.0, now + guard * 4, guard), None);
+        view.press_hit(Some(approve), 1, now + guard * 4, guard);
+        assert_eq!(view.release_hit(28.0, 258.0, now + guard * 4, guard), Some(approve));
+    }
+
+    #[test]
+    fn escape_belongs_to_the_focused_assistant_with_stale_geometry() {
+        let mut sh = Shell::new(true);
+        sh.focus.focus(Fid::Assistant);
+        let mut view = View::default();
+        let panel = Rect::new(420.0, 0.0, 280.0, 500.0);
+        view.record_draw(panel, panel, Instant::now(), vec![], false);
+        assert!(!view.presented_in(Rect::new(420.0, 0.0, 285.0, 500.0)));
+        let escape = Event::Key(activation_key(KeyName::Escape));
+        assert_eq!(assistant_escape(sh.focus.focused(), &escape), Some(false));
+        view.focus = Some(Hit::Approve(0));
+        assert!(!view.escape(true));
+        assert_eq!(view.focus, Some(Hit::Transcript));
+        assert!(!view.escape(true));
+        sh.focus.focus(Fid::Reader);
+        assert_eq!(assistant_escape(sh.focus.focused(), &escape), None);
     }
 
     #[test]
@@ -1368,17 +1486,17 @@ mod tests {
         let rect = Rect::new(20.0, 250.0, 60.0, 30.0);
         let mut view = View::default();
         let hit = Hit::Draft(0, 0, DraftAction::Reply);
-        view.record_draw(panel, panel, now);
+        view.record_draw(panel, panel, now, vec![], false);
         view.add(hit, rect, true);
-        view.record_draw(panel, Rect::new(0.0, 0.0, 300.0, 80.0), now);
+        view.record_draw(panel, Rect::new(0.0, 0.0, 300.0, 80.0), now, vec![], false);
         assert!(!view.action_ready(hit, now + guard, guard));
-        view.record_draw(panel, rect, now + guard);
+        view.record_draw(panel, rect, now + guard, vec![], false);
         assert!(!view.action_ready(hit, now + guard, guard));
         assert!(view.action_ready(hit, now + guard * 2, guard));
         view.hit_rects.clear();
-        view.record_draw(panel, panel, now + guard * 2);
+        view.record_draw(panel, panel, now + guard * 2, vec![], false);
         view.add(hit, rect, true);
-        view.record_draw(panel, panel, now + guard * 3);
+        view.record_draw(panel, panel, now + guard * 3, vec![], false);
         assert!(!view.action_ready(hit, now + guard * 3, guard));
     }
 
@@ -1446,6 +1564,13 @@ mod tests {
         assert!(!view.request_close(Some(2)));
         assert!(!view.request_close(Some(2)));
         view.add(Hit::ConfirmClose, rect, true);
+        assert!(!view.request_close(Some(2)));
+        view.add(Hit::ConfirmClose, rect, true);
+        let panel = Rect::new(0.0, 0.0, 200.0, 400.0);
+        view.record_draw(panel, panel, Instant::now(), vec![rect], false);
+        assert!(!view.request_close(Some(2)));
+        view.add(Hit::ConfirmClose, rect, true);
+        view.record_draw(panel, panel, Instant::now(), vec![], false);
         assert!(view.request_close(Some(2)));
         assert!(!view.request_close(Some(3)));
         assert!(!view.request_close(Some(3)));

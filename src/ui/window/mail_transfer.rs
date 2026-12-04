@@ -76,8 +76,8 @@ impl Shell {
         Rect::new(card.right() - 78.0, card.y + 11.0, 66.0, 30.0)
     }
 
-    pub(super) fn draw_transfer(&self, cx: &Cx<'_, Msg>, p: &mut Painter) {
-        let Some(job) = &self.fm.transfer else { return };
+    pub(super) fn draw_transfer(&self, cx: &Cx<'_, Msg>, p: &mut Painter) -> Option<Rect> {
+        let job = self.fm.transfer.as_ref()?;
         let pal = self.col.pal;
         let card = self.transfer_card(cx);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
@@ -99,6 +99,7 @@ impl Shell {
         if self.focus.ring_visible(Fid::TransferCancel) { focus::draw_ring(p, &pal, cancel, 6.0); }
         let bar = Rect::new(card.x + 12.0, card.bottom() - 15.0, (card.w - 24.0).max(0.0), 4.0);
         mdshared_ui::slider::draw_progress(p, &pal, bar, fraction.unwrap_or(0.0));
+        Some(card)
     }
 
     pub(super) fn transfer_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {

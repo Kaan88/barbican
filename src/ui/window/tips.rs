@@ -332,9 +332,11 @@ impl Shell {
     }
 
     /// Draws the tip that shows, over the content (before the dialogs, menus and popups).
-    pub(super) fn draw_tip(&self, p: &mut Painter, w: f32, h: f32) {
-        let Some(o) = self.tips.model.shown() else { return };
-        tip::tip(p, &o.key, &o.text, o.anchor, w, h).draw(p, &self.col.pal);
+    pub(super) fn draw_tip(&self, p: &mut Painter, w: f32, h: f32) -> Option<Rect> {
+        let tip = self.tips.model.shown()?;
+        let tip = tip::tip(p, &tip.key, &tip.text, tip.anchor, w, h);
+        tip.draw(p, &self.col.pal);
+        Some(tip.rect())
     }
 }
 
