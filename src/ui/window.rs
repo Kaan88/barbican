@@ -1793,7 +1793,13 @@ impl Shell {
                 if let (Some(b), Some(m)) = (self.rx.demo_body.as_ref(), m.as_mut()) {
                     for k in ["subject", "from", "to", "htmlBody", "textBody", "bodyValues", "attachments"] { m[k] = b[k].clone(); }
                 }
-                let thread = if crate::msgload::threading(&settings::snapshot()) { self.listed_thread(id) } else { vec![] };
+                let threading = crate::msgload::threading(&settings::snapshot());
+                let thread = if let Some((latest, earlier)) = self.rx.demo_thread.split_last() {
+                    let mut latest = latest.clone();
+                    latest["id"] = json!(id);
+                    m = Some(latest.clone());
+                    if threading { earlier.iter().cloned().chain(std::iter::once(latest)).collect() } else { vec![] }
+                } else if threading { self.listed_thread(id) } else { vec![] };
                 let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
                 // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
                 let lat = preload::demo_latency();
@@ -3739,8 +3745,9 @@ impl Shell {
             self.avatar(p, av, &a.name);
             let tx = av.right() + 10.0;
             let tw = s.head.right() - 28.0 - tx;
-            p.text(Face::Semibold, m.text, tx, s.head.cy() - 9.0, &a.name, pal.text, tw);
-            p.text(Face::Ui, m.text_small, tx, s.head.cy() + 8.0, &a.email, pal.muted, tw);
+            // The account name and address share a 1.25 line height (kit.css .acct-head).
+            p.text(Face::Semibold, m.text, tx, s.head.cy() - m.text_small * 0.625, &a.name, pal.text, tw);
+            p.text(Face::Ui, m.text_small, tx, s.head.cy() + m.text * 0.625, &a.email, pal.muted, tw);
             p.icon(glyph::DOWN, 12.0, s.head.right() - 14.0, s.head.cy(), pal.muted);
         }
         self.draw_compose(p, s.compose, false);
@@ -3790,7 +3797,7 @@ impl Shell {
             let text_x = icon_cx + 18.0;
             match &row.id {
                 Key::Section(sec) => {
-                    p.text(Face::Semibold, m.text_small, b.x + 30.0, b.cy() - 1.0, sec.label(), pal.muted, b.right() - x - 34.0);
+                    p.text(Face::Semibold, m.text_secondary, b.x + 30.0, b.cy() - 1.0, sec.label(), pal.muted, b.right() - x - 34.0);
                 }
                 // a level with no tag of its own: the name over the tags under it, no dot
                 Key::TagGroup(_) => {

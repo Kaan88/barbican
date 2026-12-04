@@ -1060,7 +1060,7 @@ impl Page {
                     if b.bottom() < area.y || b.y > area.bottom() { continue; }
                     if self.hover == Some(Hit::SideHead(i)) { p.rbox(b, 6.0, pal.hover); }
                     p.icon(if folded { icons::CHEV_RIGHT } else { icons::DOWN }, 12.0, b.x + 16.0, b.cy(), pal.muted);
-                    p.text(Face::Semibold, 12.0, b.x + 30.0, b.cy(), &title, pal.muted, b.w - 70.0);
+                    p.text(Face::Semibold, m.text_secondary, b.x + 30.0, b.cy(), &title, pal.muted, b.w - 70.0);
                     self.hits.push((Hit::SideHead(i), b));
                     if plus {
                         let pb = Rect::new(b.right() - 30.0, b.cy() - 12.0, 24.0, 24.0);
@@ -1128,7 +1128,7 @@ impl Page {
         for e in self.ents.clone() {
             match e {
                 Ent::Letter(l) => {
-                    if y + HEAD_H >= area.y && y <= area.bottom() { p.text(Face::Semibold, 12.0, area.x + 16.0, y + HEAD_H / 2.0, &l, pal.muted, 40.0); }
+                    if y + HEAD_H >= area.y && y <= area.bottom() { p.text(Face::Semibold, m.text_label, area.x + 16.0, y + HEAD_H / 2.0, &l, pal.muted, 40.0); }
                     y += HEAD_H;
                 }
                 Ent::Row(i) => {
@@ -1287,18 +1287,20 @@ impl Page {
             mlist::draw_tile(p, cols, av, &d.name, &initials_of(&d.name));
         }
         let tx = av.right() + 18.0;
-        p.text(Face::Semibold, 24.0, tx, y + 18.0, &d.name, pal.text, x + w - tx);
-        if !d.subtitle.is_empty() { p.text(Face::Ui, text, tx, y + 42.0, &d.subtitle, pal.muted, x + w - tx); }
+        let scale = m.text_scale.max(1.0);
+        p.text(Face::Semibold, 24.0 * m.text_scale, tx, y + 18.0 * scale, &d.name, pal.text, x + w - tx);
+        if !d.subtitle.is_empty() { p.text(Face::Ui, text, tx, y + 42.0 * scale, &d.subtitle, pal.muted, x + w - tx); }
+        let chip_h = 22.0 * scale;
         let mut cx_ = tx;
         for (c, group) in &d.chips {
             let cw = p.measure(Face::Ui, small, c) + if *group { 30.0 } else { 18.0 };
             if cx_ + cw > x + w { break; }
-            let cr = Rect::new(cx_, y + 56.0, cw, 22.0);
-            if *group { p.rbox(cr, 11.0, pal.on); p.icon(icons::PEOPLE, 12.0, cr.x + 12.0, cr.cy(), pal.muted); } else { p.frame(cr, 11.0, pal.page, pal.line); }
+            let cr = Rect::new(cx_, y + 56.0 * scale, cw, chip_h);
+            if *group { p.rbox(cr, chip_h / 2.0, pal.on); p.icon(icons::PEOPLE, 12.0, cr.x + 12.0, cr.cy(), pal.muted); } else { p.frame(cr, chip_h / 2.0, pal.page, pal.line); }
             p.text(Face::Ui, small, cr.x + if *group { 22.0 } else { 9.0 }, cr.cy(), c, pal.text, cw);
             cx_ = cr.right() + 6.0;
         }
-        y = av.bottom() + 16.0;
+        y += av.h.max(78.0 * scale) + 16.0;
         let mut actions = Vec::new();
         if !d.emails.is_empty() { actions.push((Hit::Email, icons::MAIL, "Email", button::Kind::Primary)); }
         actions.extend([

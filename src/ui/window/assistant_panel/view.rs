@@ -386,6 +386,7 @@ struct Paint<'a, 'p> {
     view: &'a mut View,
     pointer: (f32, f32),
     size: f32,
+    small: f32,
     busy: bool,
     high_contrast: bool,
     now: Instant,
@@ -427,7 +428,7 @@ impl Paint<'_, '_> {
         let pal = self.pal;
         let fill = if r.contains(self.pointer.0, self.pointer.1) { pal.hover } else { pal.field };
         self.p.frame(r, 6.0, fill, pal.line);
-        self.label(Rect::new(r.x + 7.0, r.y + 3.0, r.w - 22.0, r.h), label, Face::Ui, self.size - 1.0, pal.text);
+        self.label(Rect::new(r.x + 7.0, r.y, r.w - 22.0, r.h), label, Face::Ui, self.small, pal.text);
         self.p.icon(CHEVRON, 11.0, r.right() - 9.0, r.cy(), pal.muted);
         self.view.ring(self.p, &pal, hit, r);
     }
@@ -463,7 +464,7 @@ impl Paint<'_, '_> {
             let subject = if subject.trim().is_empty() { "(no subject)" } else { subject };
             let full = format!("Now about: {}", context::one_line(subject));
             let r = Rect::new(panel.x + 12.0, head.bottom() + 5.0, panel.w - 24.0, 18.0);
-            self.label(r, &full, Face::Ui, self.size - 1.0, pal.muted);
+            self.label(r, &full, Face::Ui, self.small, pal.muted);
             (full, r)
         });
         head.bottom() + if subject.is_some() { 24.0 } else { 0.0 }
@@ -511,13 +512,14 @@ impl Paint<'_, '_> {
             edit_focus && crate::ui::caret::on(edit_focus, area.rect));
         prompt.draw_bars(self.p, &pal, area, area.rect.contains(self.pointer.0, self.pointer.1));
         let button_y = frame.bottom() - 32.0;
-        let actions = Rect::new(frame.x + 4.0, button_y, 93.0, 28.0);
+        let actions_w = (self.p.measure(Face::Ui, self.small, "Actions") + 40.0).max(93.0).min(frame.w - 40.0);
+        let actions = Rect::new(frame.x + 4.0, button_y, actions_w, 28.0);
         self.view.add(Hit::Actions, actions, true);
         if actions.contains(self.pointer.0, self.pointer.1) || self.view.menu.is_some() && self.view.focus == Some(Hit::Actions) {
             self.p.frame(actions, 6.0, pal.hover, pal.hover);
         }
         self.p.icon(SPARKLE, 15.0, actions.x + 11.0, actions.cy(), pal.accent);
-        self.label(Rect::new(actions.x + 22.0, actions.y + 5.0, 54.0, 18.0), "Actions", Face::Ui, self.size - 1.0, pal.text);
+        self.label(Rect::new(actions.x + 22.0, actions.y, actions.w - 40.0, actions.h), "Actions", Face::Ui, self.small, pal.text);
         self.p.icon(CHEVRON, 10.0, actions.right() - 10.0, actions.cy(), pal.muted);
         self.view.ring(self.p, &pal, Hit::Actions, actions);
         let action = if self.busy { (Hit::Stop, STOP) } else { (Hit::Send, SEND) };
@@ -680,6 +682,7 @@ impl Shell {
         let pointer = self.content_pointer();
         let busy = self.ai.run.is_some();
         let size = self.m.text;
+        let small = self.m.text_small;
         let provider = self.ai.provider();
         let ai = &mut self.ai;
         let passage = ai.selection.as_ref().filter(|p| Some(p.reader_row.as_str()) == row);
@@ -698,7 +701,7 @@ impl Shell {
         p.fill(Rect::new(panel.x, panel.y, 1.0, panel.h), cut);
         let panel = Rect::new(panel.x + 1.0, panel.y, panel.w - 1.0, panel.h);
         let clip = p.clip(panel);
-        let mut paint = Paint { p, pal, view, pointer, size, busy, high_contrast: hc, now: cx.now() };
+        let mut paint = Paint { p, pal, view, pointer, size, small, busy, high_contrast: hc, now: cx.now() };
         let mut log_top = paint.header(panel, provider.as_ref(), ai.providers.len() > 1, &ai.settings.effort, subject.as_deref());
         if log.pending.is_some() && paint.view.close_confirmation == log.pending {
             log_top = paint.close_question(panel, log_top);

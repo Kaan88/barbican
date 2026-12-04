@@ -21,6 +21,7 @@ listening, so it never drives or quits another app), on a fresh profile per scre
 the real profile. It starts with SW_SHOWNOACTIVATE and is a background window; a watcher logs
 any moment it owns the foreground window, with the command then running ("came to the front"
 in the report). Chrome and the app are tied to a job object, so a killed run leaves neither behind. Each screen gets a fresh process: `resize 1280 800`, `theme`, then `steps`.
+Use `--private-desktop` to start and verify both headless Chrome and mdmail on unswitched private Windows desktops.
 
 ## Probe files
 

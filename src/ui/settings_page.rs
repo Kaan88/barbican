@@ -73,7 +73,6 @@ fn action_help(r: &SettingRow) -> String {
     }
 }
 /// The page title's size (tokens.css --text-display).
-const TITLE_PX: f32 = 28.0;
 
 fn assistant_feedback_ink(pal: &Palette, ok: Option<bool>) -> mdshared_ui::gfx::Rgb {
     match ok {
@@ -1385,10 +1384,15 @@ impl Page {
         }
         let pad = PAGE_PAD.min(page.w * 0.06).round();
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
-        p.text(Face::Semibold, TITLE_PX * m.text_scale, page.x + pad - 3.0, page.y + 35.0, &self.title, pal.text, (page.w - 2.0 * pad).max(0.0));
+        let title_extra = ((m.text_display - Metrics::DEFAULT.text_display) * 1.15).max(0.0);
+        let subtitle_extra = ((m.text - Metrics::DEFAULT.text) * 1.38).max(0.0);
+        let width = (page.w - 2.0 * pad).max(0.0);
+        p.text(Face::Semibold, m.text_display, page.x + pad - 3.0, page.y + 35.0 + title_extra / 2.0, &self.title, pal.text, width);
         let sub = if self.accounts_only { "Saved sign-ins on this device." } else { subtitle(self.tab_id()) };
-        if !sub.is_empty() { p.text(Face::Ui, 13.0, page.x + pad - 3.0, page.y + 64.0, sub, pal.muted, (page.w - 2.0 * pad).max(0.0)); }
-        let body_top = page.y + if sub.is_empty() { TITLE_H } else { TITLE_H + 28.0 };
+        if !sub.is_empty() {
+            p.text(Face::Ui, m.text, page.x + pad - 3.0, page.y + 64.0 + title_extra + subtitle_extra / 2.0, sub, pal.muted, width);
+        }
+        let body_top = page.y + TITLE_H + title_extra + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra };
         // the find box has the keyboard: no caret in the page (two carets otherwise)
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
