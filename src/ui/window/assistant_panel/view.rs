@@ -769,7 +769,7 @@ impl Shell {
         paint.p.restore(clip);
         if let Some(anchor) = paint.view.rect(Hit::Settings) {
             if let Some(settings) = paint.view.settings_popover.as_mut() {
-                settings.draw(paint.p, &pal, panel, anchor, provider.as_ref(), &ai.settings.effort,
+                settings.draw(paint.p, &pal, f.assistant, anchor, provider.as_ref(), &ai.settings.effort,
                     self.pointer, self.focus.focused());
             }
         }

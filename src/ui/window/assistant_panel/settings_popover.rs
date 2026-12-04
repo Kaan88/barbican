@@ -31,30 +31,44 @@ impl SettingsPopover {
         self.pressed = None;
     }
 
+    fn stops(provider: Option<&config::Provider>) -> impl Iterator<Item = Setting> + Clone {
+        [provider.map(|_| Setting::Provider),
+         provider.filter(|p| view::effort_applies(p)).map(|_| Setting::Effort),
+         Some(Setting::FullSettings)].into_iter().flatten()
+    }
+
+    fn place(&mut self, panel: Rect, anchor: Rect, provider: Option<&config::Provider>) -> Rect {
+        let stops = Self::stops(provider);
+        let height = 26.0 + stops.clone().count() as f32 * ROW;
+        let flyout = self.pop.flyout_mut();
+        flyout.set_anchor(anchor);
+        flyout.set_content_size(((panel.w - 2.0 * (PADDING + 8.0)).clamp(0.0, WIDTH), height));
+        let card = flyout.place_in(panel.inset(4.0));
+        let w = (card.w - 2.0 * PADDING).max(0.0);
+        self.rows.clear();
+        for (i, setting) in stops.enumerate() {
+            let rect = Rect::new(card.x + PADDING, card.y + PADDING + 26.0 + i as f32 * ROW, w, 28.0);
+            self.rows.push((setting, rect));
+        }
+        card
+    }
+
     pub(super) fn draw(&mut self, p: &mut Painter, pal: &Palette, panel: Rect, anchor: Rect,
         provider: Option<&config::Provider>, effort: &str, pointer: (f32, f32), focused: Option<Fid>)
     {
         if !self.pop.is_open() { return; }
         let effort_label = view::EFFORT.iter().find(|(id, _)| *id == effort).map_or("Auto", |(_, label)| *label);
-        let mut controls = Vec::new();
-        if let Some(provider) = provider {
-            controls.push((Setting::Provider, format!("Service: {}", view::provider_label(provider))));
-            if view::effort_applies(provider) { controls.push((Setting::Effort, format!("Effort: {effort_label}"))); }
-        }
-        controls.push((Setting::FullSettings, "Open AI settings".into()));
-        let flyout = self.pop.flyout_mut();
-        flyout.set_anchor(anchor);
-        flyout.set_content_size(((panel.w - 2.0 * (PADDING + 8.0)).clamp(0.0, WIDTH), 26.0 + controls.len() as f32 * ROW));
-        let card = flyout.place_in(panel.inset(4.0));
+        let card = self.place(panel, anchor, provider);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
         p.frame(card, 8.0, pal.popup, pal.popup_line);
-        let x = card.x + PADDING;
-        let w = (card.w - 2.0 * PADDING).max(0.0);
-        p.text(Face::Semibold, 14.0, x, card.y + PADDING + 7.0, "Assistant settings", pal.text, w);
-        self.rows.clear();
-        for (i, (setting, label)) in controls.into_iter().enumerate() {
-            let r = Rect::new(x, card.y + PADDING + 26.0 + i as f32 * ROW, w, 28.0);
-            self.rows.push((setting, r));
+        p.text(Face::Semibold, 14.0, card.x + PADDING, card.y + PADDING + 7.0, "Assistant settings",
+            pal.text, (card.w - 2.0 * PADDING).max(0.0));
+        for &(setting, r) in &self.rows {
+            let label = match setting {
+                Setting::Provider => format!("Service: {}", provider.map_or("", view::provider_label)),
+                Setting::Effort => format!("Effort: {effort_label}"),
+                Setting::FullSettings => "Open AI settings".into(),
+            };
             let full = setting == Setting::FullSettings;
             button::draw(p, pal, r, &label, if full { button::Kind::Primary } else { button::Kind::Secondary },
                 button::Look { hovered: r.contains(pointer.0, pointer.1), pressed: self.pressed == Some(setting),
@@ -76,13 +90,7 @@ impl Shell {
 
     pub(in crate::ui::window) fn ai_settings_stops(&self) -> Vec<Setting> {
         if !self.ai_settings_popover_open() { return Vec::new(); }
-        let mut stops = Vec::with_capacity(3);
-        if let Some(provider) = self.ai.provider() {
-            stops.push(Setting::Provider);
-            if view::effort_applies(&provider) { stops.push(Setting::Effort); }
-        }
-        stops.push(Setting::FullSettings);
-        stops
+        SettingsPopover::stops(self.ai.provider().as_ref()).collect()
     }
 
     pub(super) fn ai_open_settings_popover(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -91,9 +99,13 @@ impl Shell {
         self.ai.view.menu = None;
         self.ai.view.focus = Some(Hit::Settings);
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
-        self.ai.view.settings_popover = Some(SettingsPopover::new(anchor));
+        let frame = self.frame(cx);
+        let mut settings = SettingsPopover::new(anchor);
+        // Tab or Enter can arrive before the repaint requested by opening the popup.
+        settings.place(frame.assistant, anchor, self.ai.provider().as_ref());
+        self.ai.view.settings_popover = Some(settings);
         flyout::open_scope_returning(&mut self.focus, Fid::AssistantSettingsCard, Fid::Assistant, None);
-        self.declare_focus(&self.frame(cx));
+        self.declare_focus(&frame);
         self.popup_opened(cx);
     }
 
@@ -119,8 +131,12 @@ impl Shell {
             self.ai_open_full_settings(cx);
             return;
         }
-        let Some(r) = self.ai.view.settings_popover.as_ref().and_then(|s| s.rows.iter()
-            .find(|(control, _)| *control == setting).map(|(_, rect)| *rect)) else { return };
+        let Some(anchor) = self.ai.view.rect(Hit::Settings) else { return };
+        let panel = self.frame(cx).assistant;
+        let provider = self.ai.provider();
+        let Some(settings) = self.ai.view.settings_popover.as_mut() else { return };
+        settings.place(panel, anchor, provider.as_ref());
+        let Some(&(_, r)) = settings.rows.iter().find(|(control, _)| *control == setting) else { return };
         let hit = if setting == Setting::Provider { Hit::Provider } else { Hit::Effort };
         self.ai_open_menu_at(cx, hit, r);
         self.ai.view.focus = Some(Hit::Settings);
