@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Interrupted calendar splits have separate review notices with the series and cutoff date. Finish split requires the recorded successor to match, and subdaily rules cannot be split. Whitespace-only edits preserve full contact addresses.
+
 - Interrupted calendar splits wait for Finish split or Keep original. A split requires simple recurrence rules and a fresh check of the selected occurrence. Late task-note failures offer Retry, street edits preserve the rest of the address, and device-only settings changes stay out of the sync queue.
 
 - Calendar confirms a split’s successor before truncating the original and recovers interrupted splits. Event edits preserve other calendar links and unchanged splits keep recurring exclusions and extra dates. Turning Tasks off submits focused notes and keeps failed edits available. Contact saves guard concurrent changes, vCards round-trip all address fields, and settings import and sync preserve unrelated changes.

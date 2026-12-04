@@ -137,9 +137,10 @@ pub enum Act {
     New(NaiveDateTime, NaiveDateTime, bool),
     /// Open the editor for an occurrence (its id).
     Edit(String),
-    PreviewSplit,
-    ConfirmSplit(Option<crate::cal_editor::FinishSplit>),
-    KeepOriginalSplit,
+    PreviewSplit(String),
+    ConfirmSplit(String, Option<crate::cal_editor::FinishSplit>),
+    KeepOriginalSplit(String),
+    OpenSplitSeries(String),
     /// An occurrence was picked (its id; empty: nothing): the details follow it.
     Select(String),
     Save(Box<SaveReq>),
@@ -209,7 +210,7 @@ enum Hit {
     Cal(usize), Sec(u8), TaskList(usize),
     Event(String), Slot(NaiveDateTime), Cell(NaiveDate), More1(NaiveDate), DayHead(NaiveDate),
     Row(String), TaskBox(String), TaskRow(String), TaskAdd, TaskClose,
-    DetailsEdit, DetailsMore, PreviewSplit, KeepOriginalSplit, Rsvp(usize), RsvpNote,
+    DetailsEdit, DetailsMore, PreviewSplit(String), KeepOriginalSplit(String), OpenSplitSeries(String), Rsvp(usize), RsvpNote,
     ScopeOpt(i32), ScopeCancel, ConfirmYes, ConfirmNo,
     Menu(usize),
     /// A day's marker of the events above (true) or below the shown hours; the gutter's switch
@@ -232,7 +233,7 @@ enum Ask {
     SaveScope,
     /// Unsubscribe from a webcal calendar (its id): sure?
     Unsubscribe(String),
-    FinishSplit { summary: String, plan: Option<crate::cal_editor::FinishSplit> },
+    FinishSplit { uid: String, summary: String, plan: Option<crate::cal_editor::FinishSplit> },
 }
 
 #[derive(Clone, Debug)]
@@ -345,7 +346,7 @@ pub struct Page {
     /// Shown instead of the content: loading, a failed load, nothing to show.
     pub note: Option<String>,
     pub recurrence_limited: bool,
-    pub split_review: bool,
+    pub(super) split_review: Vec<crate::cal_editor::SplitNotice>,
     pub split_masters: std::collections::HashMap<String, serde_json::Value>,
     following_refusal: Option<&'static str>,
     /// The calendars are on their way (no note): the page keeps its frame, and shows its
@@ -573,7 +574,7 @@ impl Page {
         task_field.set_escape_clears(true);
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
-            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, recurrence_limited: false, split_review: false, split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
+            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, recurrence_limited: false, split_review: vec![], split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
@@ -974,14 +975,17 @@ impl Page {
         self.tip_for(h, *r)
     }
 
-    pub fn split_review_button(&self, finish: bool) -> Option<Rect> {
-        let hit = if finish { Hit::PreviewSplit } else { Hit::KeepOriginalSplit };
-        self.hits.iter().find_map(|(kind, rect)| (*kind == hit).then_some(*rect))
+    pub fn split_review_button(&self, action: &str, uid: &str) -> Option<Rect> {
+        self.hits.iter().find_map(|(hit, rect)| match (action, hit) {
+            ("finish", Hit::PreviewSplit(key)) | ("keep", Hit::KeepOriginalSplit(key)) | ("open", Hit::OpenSplitSeries(key))
+                if uid.is_empty() || key == uid => Some(*rect),
+            _ => None,
+        })
     }
 
-    pub(super) fn confirm_split(&mut self, summary: String, plan: Option<crate::cal_editor::FinishSplit>) {
+    pub(super) fn confirm_split(&mut self, uid: String, summary: String, plan: Option<crate::cal_editor::FinishSplit>) {
         self.confirm_focus = super::confirm::Choice::Cancel;
-        self.ask = Some(Ask::FinishSplit { summary, plan });
+        self.ask = Some(Ask::FinishSplit { uid, summary, plan });
     }
 
     /// Every icon-only button on screen with its tip, in reading order: the keyboard's stops of
@@ -997,8 +1001,9 @@ impl Page {
         use crate::ui::tips::{self as tip, Cmd};
         if self.editor.is_some() || self.ask.is_some() || self.menu.is_some() || self.ctx.is_some() { return None; }
         let text = match h {
-            Hit::PreviewSplit => "Finish split".into(),
-            Hit::KeepOriginalSplit => "Keep original".into(),
+            Hit::PreviewSplit(_) => "Finish split".into(),
+            Hit::KeepOriginalSplit(_) => "Keep original".into(),
+            Hit::OpenSplitSeries(_) => "Open series".into(),
             Hit::Prev => tip::keyed(match self.view { View::Day => "Previous day", View::Month => "Previous month", _ => "Previous week" }, Cmd::CalPrev),
             Hit::Next => tip::keyed(match self.view { View::Day => "Next day", View::Month => "Next month", _ => "Next week" }, Cmd::CalNext),
             Hit::Today => tip::keyed("Go to today", Cmd::CalToday),
@@ -1393,10 +1398,11 @@ impl Page {
             Hit::DetailsEdit => match self.details.as_ref().map(|d| d.id.clone()) { Some(id) => Act::Edit(id), None => Act::None },
             Hit::DetailsMore => match self.sel.clone() { Some(id) => self.ask_delete(id), None => Act::None },
             Hit::ScopeOpt(n) => self.answer_scope(n),
-            Hit::PreviewSplit => Act::PreviewSplit,
-            Hit::KeepOriginalSplit => Act::KeepOriginalSplit,
+            Hit::PreviewSplit(uid) => Act::PreviewSplit(uid),
+            Hit::KeepOriginalSplit(uid) => Act::KeepOriginalSplit(uid),
+            Hit::OpenSplitSeries(uid) => Act::OpenSplitSeries(uid),
             Hit::ScopeCancel | Hit::ConfirmNo => { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } Act::Redraw }
-            Hit::ConfirmYes => match self.ask.take() { Some(Ask::Delete(id)) => Act::Delete(id, 2), Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id), Some(Ask::FinishSplit { plan, .. }) => Act::ConfirmSplit(plan), _ => Act::Redraw },
+            Hit::ConfirmYes => match self.ask.take() { Some(Ask::Delete(id)) => Act::Delete(id, 2), Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id), Some(Ask::FinishSplit { uid, plan, .. }) => Act::ConfirmSplit(uid, plan), _ => Act::Redraw },
             _ => Act::Redraw,
         }
     }
@@ -1707,7 +1713,7 @@ impl Page {
                     Some(Key::Answer(Choice::Action)) => match self.ask.take() {
                         Some(Ask::Delete(id)) => Act::Delete(id, 2),
                         Some(Ask::Unsubscribe(id)) => Act::Unsubscribe(id),
-                        Some(Ask::FinishSplit { plan, .. }) => Act::ConfirmSplit(plan),
+                        Some(Ask::FinishSplit { uid, plan, .. }) => Act::ConfirmSplit(uid, plan),
                         _ => Act::Redraw,
                     },
                     None => Act::None,
@@ -1791,9 +1797,12 @@ impl Page {
 
     // ---------------- drawing ----------------
 
+    fn split_notice_height(&self) -> f32 {
+        if self.content.w < 800.0 { 64.0 } else { 40.0 }
+    }
+
     fn split_review_height(&self) -> f32 {
-        if !self.split_review { return 0.0; }
-        if self.content.w < 570.0 { 64.0 } else { 40.0 }
+        self.split_notice_height() * self.split_review.len() as f32
     }
 
     fn recurrence_notice_height(&self) -> f32 {
@@ -1813,22 +1822,25 @@ impl Page {
         self.content = r;
         self.draw_head(p, pal, r, m);
         let mut body = Rect::new(r.x, r.y + HEAD_H, r.w, (r.h - HEAD_H).max(0.0));
-        if self.split_review {
-            let h = self.split_review_height().min(body.h);
+        let h = self.split_notice_height();
+        for split in &self.split_review {
+            if body.h < h { break; }
             let notice = Rect::new(body.x, body.y, body.w, h);
-            let stacked = h > 40.0;
             p.fill(notice, mix(pal.warn, pal.page, 0.9));
             let mut right = notice.right() - 12.0;
-            for (label, hit) in [("Finish split", Hit::PreviewSplit), ("Keep original", Hit::KeepOriginalSplit)] {
+            for (label, hit) in [("Finish split", Hit::PreviewSplit(split.uid.clone())),
+                ("Keep original", Hit::KeepOriginalSplit(split.uid.clone())), ("Open series", Hit::OpenSplitSeries(split.uid.clone()))] {
+                if matches!(hit, Hit::PreviewSplit(_)) && !split.can_finish { continue; }
                 let width = overlay::dialog_button_w(p, label);
                 let button = Rect::new(right - width, notice.bottom() - 33.0, width, 26.0);
                 overlay::draw_dialog_button(p, pal, button, label, false, self.hover.as_ref() == Some(&hit), self.pressed.as_ref() == Some(&hit));
                 self.hits.push((hit, button));
                 right = button.x - 8.0;
             }
-            let text_width = if stacked { notice.w - 24.0 } else { right - notice.x - 12.0 };
-            p.text(Face::Ui, m.text_small, notice.x + 12.0, notice.y + 18.0,
-                crate::cal_editor::SPLIT_REVIEW_NOTICE, pal.text, text_width.max(0.0));
+            let text_width = if h > 40.0 { notice.w - 24.0 } else { right - notice.x - 12.0 };
+            let text = format!("Interrupted split for “{}” on {}", split.title, split.cutoff);
+            p.text(Face::Ui, m.text_small, notice.x + 12.0, notice.y + 18.0, &text, pal.text, text_width.max(0.0));
+            p.fill(Rect::new(notice.x, notice.bottom() - 1.0, notice.w, 1.0), pal.line);
             body.y += h;
             body.h -= h;
         }
@@ -2982,7 +2994,9 @@ impl Page {
             "calendars": self.cals.iter().map(|c| serde_json::json!({"id": c.id, "name": c.name, "shown": c.shown, "writable": c.writable})).collect::<Vec<_>>(),
             "tasks": self.tasks.len(), "tasks_enabled": self.tasks_enabled, "task_focus": self.task_focus,
             "ask": self.ask.is_some(), "following_refusal": self.following_refusal.filter(|_| self.ask.is_some()),
-            "split_review": self.split_review, "split_preview": match &self.ask { Some(Ask::FinishSplit { summary, .. }) => Some(summary), _ => None }, "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
+            "split_review": !self.split_review.is_empty(), "split_notices": self.split_review.iter()
+                .map(|split| serde_json::json!({"title":split.title, "cutoff":split.cutoff, "can_finish":split.can_finish})).collect::<Vec<_>>(),
+            "split_preview": match &self.ask { Some(Ask::FinishSplit { summary, .. }) => Some(summary), _ => None }, "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
             "hours": [self.grid_hours().0, self.grid_hours().1], "all_hours": self.all_hours, "days": self.grid_days().iter().map(|d| d.to_string()).collect::<Vec<_>>(),
             "tinted": self.tinted, "month_style": self.month_style, "free_scroll": self.free_scroll, "hover_delay": self.hover_delay, "peek": self.peek,
             "scroll": self.scroll,
@@ -3107,6 +3121,18 @@ mod tests {
     fn page() -> Page {
         let today = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
         Page::new(today, today.and_hms_opt(11, 42, 0).unwrap())
+    }
+
+    #[test]
+    fn split_review_buttons_act_on_their_own_journal() {
+        let mut page = page();
+        let first = Rect::new(100.0, 100.0, 100.0, 26.0);
+        let second = Rect::new(100.0, 140.0, 100.0, 26.0);
+        page.hits = vec![(Hit::KeepOriginalSplit("first".into()), first), (Hit::KeepOriginalSplit("second".into()), second)];
+        page.press(second.cx(), second.cy(), 1);
+        assert!(matches!(page.release(second.cx(), second.cy()), Act::KeepOriginalSplit(uid) if uid == "second"));
+        page.press(first.cx(), first.cy(), 1);
+        assert!(matches!(page.release(first.cx(), first.cy()), Act::KeepOriginalSplit(uid) if uid == "first"));
     }
 
     #[test]

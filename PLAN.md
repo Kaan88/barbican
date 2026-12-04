@@ -2594,3 +2594,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Street edits patch the street component and keep addresses with other components. Late task-note failures restore the last acknowledged baseline on the matching login and expose Retry. Device-only preferences stay out of the settings sync queue.
 - Merged origin/main at `1f16055`. Windows passed 2,314 unit and two integration tests, with 44 ignored in the full run. The release built with zero warnings. A fake client interrupted two Alice splits, and both recovery choices passed against local Stalwart. Cleanup restored Alice and Bob’s original calendar and event IDs.
 - All 23 probes passed across ten light and dark background captures. Composites are under `../review/img/v34-datasafe/round3/`.
+
+### Third Astra recheck
+
+- Full-only contact addresses survive trimmed-equivalent or empty street edits. A replacement street can replace the original formatted value.
+- This and following supports simple daily, weekly, monthly and yearly rules. Plain byDay is limited to frequencies where expansion honors it.
+- Each interrupted split has a notice with the original title and cutoff date. Finish split checks the recorded successor before previewing the change. Keep original and Open series target the selected journal.
+- Origin/main remained at `1f16055`. Windows passed 2,317 unit and two integration tests, with 44 ignored in the full run. The release built with zero warnings.
+- All eight probes passed across four light and dark background captures. The calendar click-through opened and cleared the second journal, then finished the first. Composites are under `../review/img/v34-datasafe/round4/`.

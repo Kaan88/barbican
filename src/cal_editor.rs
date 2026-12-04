@@ -768,7 +768,7 @@ fn same_successor_schedule(actual: &Value, planned: &Value) -> bool {
     let a = split_schedule(actual);
     let b = split_schedule(planned);
     (actual["showWithoutTime"] == true) == (planned["showWithoutTime"] == true)
-        && ["start", "timeZone", "recurrenceOverrides"].iter().all(|&key| a[key] == b[key])
+        && ["start", "timeZone", "recurrenceOverrides", "calendarIds"].iter().all(|&key| a[key] == b[key])
         && rules(recurrence::rules(actual)) == rules(recurrence::rules(planned))
         && exclusions(actual) == exclusions(planned)
 }
@@ -815,18 +815,33 @@ fn truncate_split(c: &Client, pending: &Value, state: &str) -> Result<(), String
         split_patch(pending)?.clone(), pending["send"] == true, Some(state))
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct SplitNotice {
+    pub id: String,
+    pub uid: String,
+    pub title: String,
+    pub cutoff: String,
+    pub can_finish: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct SplitRecovery {
-    pub review: Vec<String>,
+    pub review: Vec<SplitNotice>,
     pub error: Option<String>,
 }
 
-/// Discovery reads only the journal. Server writes require one of the review actions.
-pub(crate) fn pending_splits(c: &Client) -> SplitRecovery {
-    pending_splits_at(&split_journals(c), &c.account_for(calendar::CAL))
+fn split_title(event: &Value) -> String {
+    event["title"].as_str().filter(|title| !title.trim().is_empty()).unwrap_or("Untitled event")
+        .chars().filter(|ch| !ch.is_control()).take(55).collect()
 }
 
-fn pending_splits_at(dir: &std::path::Path, primary: &str) -> SplitRecovery {
+/// Discovery reads journals and their events. Server writes require a review action.
+pub(crate) fn pending_splits(c: &Client) -> SplitRecovery {
+    pending_splits_at(c, &split_journals(c))
+}
+
+fn pending_splits_at(c: &Client, dir: &std::path::Path) -> SplitRecovery {
+    let primary = c.account_for(calendar::CAL);
     let mut result = SplitRecovery::default();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -840,9 +855,28 @@ fn pending_splits_at(dir: &std::path::Path, primary: &str) -> SplitRecovery {
     for entry in entries {
         match entry {
             Ok(entry) if entry.path().extension().is_some_and(|ext| ext == "json") => match read_split(&entry.path()) {
-                Ok(Some(pending)) => match (pending["account"].as_str(), pending["id"].as_str()) {
-                    (Some(account), Some(id)) => result.review.push(calendar::ns(primary, account, id)),
-                    _ => result.error = Some("The pending calendar split has no original event ID.".into()),
+                Ok(Some(pending)) => {
+                    let (Some(account), Some(id), Some(uid)) = (pending["account"].as_str(),
+                        pending["id"].as_str(), pending["next"]["uid"].as_str()) else {
+                        result.error = Some("The pending calendar split has no event ID.".into());
+                        continue;
+                    };
+                    let snapshot = read_split_events(c, &pending);
+                    let (original, can_finish) = match &snapshot {
+                        Ok(snapshot) => (snapshot.original.as_ref(), snapshot.successor.as_ref()
+                            .is_some_and(|event| successor_matches(&pending, event))),
+                        Err(error) => {
+                            result.error = Some(error.clone());
+                            (None, false)
+                        }
+                    };
+                    let title = match original {
+                        Some(event) => split_title(event),
+                        None => split_title(if pending["title"].is_string() { &pending } else { &pending["next"] }),
+                    };
+                    let cutoff = pending["rid"].as_str().and_then(parse_local)
+                        .map(|at| at.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "Unknown date".into());
+                    result.review.push(SplitNotice { id: calendar::ns(&primary, account, id), uid: uid.into(), title, cutoff, can_finish });
                 },
                 Err(error) => result.error = Some(error),
                 Ok(None) => {}
@@ -851,7 +885,7 @@ fn pending_splits_at(dir: &std::path::Path, primary: &str) -> SplitRecovery {
             _ => {}
         }
     }
-    result.review.sort();
+    result.review.sort_by(|a, b| (&a.cutoff, &a.id).cmp(&(&b.cutoff, &b.id)));
     result
 }
 
@@ -880,6 +914,22 @@ fn read_split_events(c: &Client, pending: &Value) -> Result<SplitSnapshot, Strin
     Ok(SplitSnapshot { original, successor, state })
 }
 
+fn successor_matches(pending: &Value, successor: &Value) -> bool {
+    // A confirmed snapshot includes the server's defaults. With a lost create reply,
+    // require an exact match to the payload apart from the server-managed fields.
+    if let Some(confirmed) = pending.get("confirmed") { return confirmed == successor; }
+    let mut comparable = successor.clone();
+    if let Some(event) = comparable.as_object_mut() {
+        for property in ["id", "created", "updated", "blobId"] { event.remove(property); }
+    }
+    comparable == pending["next"]
+}
+
+fn read_review(path: &std::path::Path, uid: Option<&str>) -> Result<Value, String> {
+    read_split(path)?.filter(|pending| uid.is_none_or(|uid| pending["next"]["uid"] == uid))
+        .ok_or_else(|| "This split is no longer pending.".into())
+}
+
 /// The explicit confirmation carries the server state read before it was shown.
 #[derive(Clone, Debug)]
 pub(crate) struct FinishSplit {
@@ -890,16 +940,19 @@ pub(crate) struct FinishSplit {
     pub summary: String,
 }
 
-pub(crate) fn review_finish_split(c: &Client, original_id: &str) -> Result<FinishSplit, String> {
-    review_finish_at(c, &split_journal(c, original_id))
+pub(crate) fn review_finish_split(c: &Client, notice: &SplitNotice) -> Result<FinishSplit, String> {
+    review_finish_at(c, &split_journal(c, &notice.id), Some(&notice.uid))
 }
 
-fn review_finish_at(c: &Client, path: &std::path::Path) -> Result<FinishSplit, String> {
+fn review_finish_at(c: &Client, path: &std::path::Path, uid: Option<&str>) -> Result<FinishSplit, String> {
     let _lock = lock_splits();
-    let pending = read_split(path)?.ok_or("This split is no longer pending.")?;
+    let pending = read_review(path, uid)?;
     let snapshot = read_split_events(c, &pending)?;
     let original = snapshot.original.ok_or("The original series no longer exists.")?;
     let successor = snapshot.successor.ok_or("The new series no longer exists. Choose Keep original to clear the review.")?;
+    if !successor_matches(&pending, &successor) {
+        return Err("The new series was changed elsewhere. Choose Keep original to clear the review.".into());
+    }
 
     let mut after = pending["before"].clone();
     calendar::apply_event_patch(&mut after, split_patch(&pending)?);
@@ -907,15 +960,11 @@ fn review_finish_at(c: &Client, path: &std::path::Path) -> Result<FinishSplit, S
     let truncate = if current == split_schedule(&after) { false }
         else if current == pending["before"] { true }
         else { return Err("The original series changed elsewhere. Its end was left unchanged.".into()); };
-    let title = |event: &Value| {
-        let title = event["title"].as_str().filter(|text| !text.is_empty()).unwrap_or("Untitled event");
-        title.chars().filter(|ch| !ch.is_control()).take(55).collect::<String>()
-    };
     let date = pending["rid"].as_str().and_then(parse_local)
         .map(|at| at.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
-    let effect = if truncate { format!("End “{}” before {date}.", title(&original)) }
-        else { format!("“{}” already ends before {date}.", title(&original)) };
-    let summary = format!("{effect}\nKeep the new series “{}”.", title(&successor));
+    let effect = if truncate { format!("End “{}” before {date}.", split_title(&original)) }
+        else { format!("“{}” already ends before {date}.", split_title(&original)) };
+    let summary = format!("{effect}\nKeep the new series “{}”.", split_title(&successor));
     Ok(FinishSplit { path: path.into(), pending, state: snapshot.state, truncate, summary })
 }
 
@@ -935,25 +984,17 @@ pub(crate) fn confirm_finish_split(c: &Client, review: FinishSplit) -> Result<()
     clear_split(&review.path)
 }
 
-pub(crate) fn keep_original_split(c: &Client, original_id: &str) -> Result<String, String> {
-    keep_original_at(c, &split_journal(c, original_id))
+pub(crate) fn keep_original_split(c: &Client, notice: &SplitNotice) -> Result<String, String> {
+    keep_original_at(c, &split_journal(c, &notice.id), Some(&notice.uid))
 }
 
-fn keep_original_at(c: &Client, path: &std::path::Path) -> Result<String, String> {
+fn keep_original_at(c: &Client, path: &std::path::Path, uid: Option<&str>) -> Result<String, String> {
     let _lock = lock_splits();
-    let pending = read_split(path)?.ok_or("This split is no longer pending.")?;
+    let pending = read_review(path, uid)?;
     let snapshot = read_split_events(c, &pending)?;
     let mut message = "Split review cleared. The original series was left as it is.";
     if let Some(successor) = snapshot.successor {
-        // A snapshot at the acknowledged create's state is authoritative. Older journals or
-        // lost create responses can only delete an exact match to the recorded create payload.
-        let mut comparable = successor.clone();
-        if let Some(event) = comparable.as_object_mut() {
-            for property in ["id", "created", "updated", "blobId"] { event.remove(property); }
-        }
-        let matches = if let Some(confirmed) = pending.get("confirmed") { confirmed == &successor }
-            else { comparable == pending["next"] };
-        if !matches {
+        if !successor_matches(&pending, &successor) {
             message = "The new series was changed elsewhere. Both series were left as they are.";
         } else if snapshot.original.as_ref().is_some_and(|original| split_schedule(original) == pending["before"]) {
             let id = successor["id"].as_str().ok_or("The server did not return the successor ID.")?;
@@ -976,7 +1017,7 @@ fn split_plan(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, 
     let (mut next, dropped) = following_series(master, rid, data, me);
     if let Some(ci) = next.get("calendarIds").cloned() { next.insert("calendarIds".into(), calendar::server_calendar_ids(&ci)); }
     let (account, id) = server_ref(c, master["id"].as_str().unwrap_or(""));
-    json!({"account": account, "id": id, "rid": rid, "before": split_schedule(master),
+    json!({"account": account, "id": id, "rid": rid, "title": master["title"], "before": split_schedule(master),
         "truncate": truncate_patch(master, rid), "next": next, "send": send, "dropped": dropped})
 }
 
@@ -986,12 +1027,16 @@ const SPLIT_COMPLEX: &str = "This and following supports only simple repeat rule
 
 fn simple_split_rule(rule: &Value) -> bool {
     let Some(fields) = rule.as_object() else { return false };
-    matches!(rule["frequency"].as_str(), Some("minutely" | "hourly" | "daily" | "weekly" | "monthly" | "yearly"))
+    let frequency = rule["frequency"].as_str();
+    matches!(frequency, Some("daily" | "weekly" | "monthly" | "yearly"))
         && fields.keys().all(|key| matches!(key.as_str(), "@type" | "frequency" | "interval" | "byDay" | "count" | "until"))
-        && fields.get("byDay").is_none_or(|days| days.as_array().is_some_and(|days| days.iter().all(|day| {
-            day.as_object().is_some_and(|day| day.keys().all(|key| matches!(key.as_str(), "@type" | "day")))
-                && day["day"].as_str().and_then(recurrence::weekday_of).is_some()
-        })))
+        && fields.get("byDay").is_none_or(|days| days.as_array().is_some_and(|days| {
+            // Yearly expansion bounds a plain byDay to DTSTART's month.
+            (frequency != Some("yearly") || days.is_empty()) && days.iter().all(|day| {
+                day.as_object().is_some_and(|day| day.keys().all(|key| matches!(key.as_str(), "@type" | "day")))
+                    && day["day"].as_str().and_then(recurrence::weekday_of).is_some()
+            })
+        }))
 }
 
 pub(crate) fn split_date_refusal(master: &Value, rid: &str) -> Option<&'static str> {
@@ -1044,7 +1089,7 @@ fn split_alignment_refusal(master: &Value, rid: &str, next: &str, zone: Option<&
         let rule = Rule::parse(raw);
         if rule.interval > 1 || start.time() != next_at.time() { return true; }
         match rule.freq.as_str() {
-            "daily" | "hourly" | "minutely" => false,
+            "daily" => false,
             "weekly" => rule.by_day.is_empty() && start.weekday() != next_at.weekday(),
             "monthly" => rule.by_day.is_empty() && start.day() != next_at.day(),
             "yearly" => start.month() != next_at.month() || (rule.by_day.is_empty() && start.day() != next_at.day()),
@@ -1234,9 +1279,12 @@ mod tests {
         let data = json!({"start":rid,"title":"Following"});
         let pending = split_plan(&client, &master, rid, data.as_object().unwrap(), false, &[]);
         assert!(save_split(&client, &path, pending, "0").is_err());
-        assert_eq!(pending_splits_at(&dir, "alice").review, ["original"]);
+        let notices = pending_splits_at(&client, &dir).review;
+        assert_eq!(notices.len(), 1);
+        assert_eq!((&*notices[0].id, &*notices[0].title, &*notices[0].cutoff), ("original", "Original", "2040-02-14"));
+        assert!(notices[0].can_finish);
         assert_eq!(server.lock().unwrap().0, master);
-        let review = review_finish_at(&client, &path).unwrap();
+        let review = review_finish_at(&client, &path, Some(&notices[0].uid)).unwrap();
         assert!(review.summary.contains("End “Original” before 2040-02-14 09:00"));
         assert!(review.summary.contains("Keep the new series “Following”"));
         assert_eq!(server.lock().unwrap().0, master);
@@ -1255,13 +1303,20 @@ mod tests {
         let rid = "2040-02-14T09:00:00";
         let planner = Client::fake("https://example.test", "alice", &[calendar::CAL], |_| panic!("only planning"));
         let data = json!({"start":rid,"title":"Following"});
-        for case in ["unchanged", "edited title", "deleted", "already truncated"] {
+        for case in ["unchanged", "edited title", "edited rule", "edited exclusions", "edited overrides", "edited calendars", "deleted", "already truncated"] {
             let mut pending = split_plan(&planner, &original, rid, data.as_object().unwrap(), false, &[]);
             let mut successor = pending["next"].clone();
             successor["id"] = json!("next");
             pending["confirmed"] = successor.clone();
             let mut master = original.clone();
-            if case == "edited title" { successor["title"] = json!("Edited elsewhere"); }
+            match case {
+                "edited title" => successor["title"] = json!("Edited elsewhere"),
+                "edited rule" => successor["recurrenceRule"]["interval"] = json!(2),
+                "edited exclusions" => successor["excludedRecurrenceRules"] = json!([{"frequency":"weekly"}]),
+                "edited overrides" => successor["recurrenceOverrides"] = json!({"2040-02-21T09:00:00":{"excluded":true}}),
+                "edited calendars" => successor["calendarIds"]["shared"] = json!(true),
+                _ => {}
+            }
             if matches!(case, "deleted" | "already truncated") {
                 calendar::apply_event_patch(&mut master, pending["truncate"].as_object().unwrap());
             }
@@ -1285,16 +1340,36 @@ mod tests {
                 };
                 Ok(vec![json!([call[0], payload, call[2]])])
             });
-            let path = std::env::temp_dir().join(format!("mdmail-split-{}.json", calendar::new_uid()));
+            let dir = std::env::temp_dir().join(format!("mdmail-split-{}", calendar::new_uid()));
+            let path = dir.join("split.json");
             write_split(&path, &pending).unwrap();
-            if case == "deleted" {
-                assert!(review_finish_at(&client, &path).unwrap_err().contains("new series no longer exists"));
-                assert_eq!(read_split(&path).unwrap(), Some(pending));
+            let notices = pending_splits_at(&client, &dir).review;
+            let notice = &notices[0];
+            assert_eq!(notice.can_finish, matches!(case, "unchanged" | "already truncated"), "{case}");
+            if !notice.can_finish {
+                let expected = if case == "deleted" { "new series no longer exists" } else { "new series was changed elsewhere" };
+                assert!(review_finish_at(&client, &path, Some(&notice.uid)).unwrap_err().contains(expected));
             }
-            let message = keep_original_at(&client, &path).unwrap();
-            if case == "edited title" { assert!(message.contains("new series was changed elsewhere")); }
+            assert!(keep_original_at(&client, &path, Some("a-stale-journal-uid")).is_err());
+            assert_eq!(read_split(&path).unwrap(), Some(pending));
+            let message = keep_original_at(&client, &path, Some(&notice.uid)).unwrap();
+            if case.starts_with("edited") { assert!(message.contains("new series was changed elsewhere")); }
             assert!(!path.exists());
             assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), usize::from(case == "unchanged"));
+            std::fs::remove_dir(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn subdaily_rules_cannot_split() {
+        for frequency in ["hourly", "minutely", "secondly"] {
+            let master = json!({"start":"2040-02-07T09:00:00", "recurrenceRule":{"frequency":frequency}});
+            assert_eq!(split_date_refusal(&master, "2040-02-07T10:00:00"), Some(SPLIT_COMPLEX));
+        }
+        for frequency in ["daily", "weekly", "monthly", "yearly"] {
+            assert!(simple_split_rule(&json!({"frequency":frequency,"interval":2,"count":6})));
+            let by_day = json!({"frequency":frequency,"byDay":[{"day":"tu"}]});
+            assert_eq!(simple_split_rule(&by_day), frequency != "yearly");
         }
     }
 
@@ -1420,7 +1495,7 @@ mod tests {
                 if result != Err("simulated interruption before truncation".into()) {
                     return Err(format!("Expected the fake client to interrupt a confirmed create: {result:?}"));
                 }
-                if !pending_splits_at(&dir, &account).review.iter().any(|id| id == original) || read(original)? != master {
+                if !pending_splits_at(&alice, &dir).review.iter().any(|notice| notice.id == original && notice.can_finish) || read(original)? != master {
                     return Err("The original changed before the recovery choice.".into());
                 }
                 let journal = read_split(path)?.ok_or("The interrupted split lost its journal.")?;
@@ -1428,7 +1503,7 @@ mod tests {
             };
 
             let next = interrupt(&original, &path)?;
-            let plan = review_finish_at(&alice, &path)?;
+            let plan = review_finish_at(&alice, &path, None)?;
             if !plan.summary.contains("before 2040-02-14 09:00") || read(&original)? != master {
                 return Err("The confirmation did not describe the original end without changing it.".into());
             }
@@ -1444,7 +1519,7 @@ mod tests {
             let keep = create(&alice, &account, keep_event, false)?;
             let intact = read(&keep)?;
             let removed = interrupt(&keep, &keep_path)?;
-            let message = keep_original_at(&alice, &keep_path)?;
+            let message = keep_original_at(&alice, &keep_path, None)?;
             if !message.contains("new series was removed") || read(&keep)? != intact
                 || !crate::cal_extra::lookup_uids(&alice, &account, &[removed["uid"].as_str().unwrap()])?.is_empty() {
                 return Err("Keep original did not retain the original and remove its unchanged successor.".into());

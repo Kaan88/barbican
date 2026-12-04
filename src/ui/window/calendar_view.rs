@@ -32,7 +32,7 @@ pub(super) struct CalUi {
     pub(super) loading: bool,
     no_calendar: bool,
     error: Option<String>,
-    split_review: Vec<String>,
+    split_review: Vec<cal_editor::SplitNotice>,
     split_review_busy: bool,
     /// A reload was asked for while one ran.
     pub(super) again: bool,
@@ -471,7 +471,7 @@ impl Shell {
     /// The page takes the held calendars and events: the sidebar's list and the occurrences.
     pub(super) fn cal_split_recovery(&mut self, result: cal_editor::SplitRecovery) {
         self.cal.split_review = result.review;
-        if let Some(page) = self.cal.page.as_mut() { page.split_review = !self.cal.split_review.is_empty(); }
+        if let Some(page) = self.cal.page.as_mut() { page.split_review.clone_from(&self.cal.split_review); }
         if let Some(error) = result.error { self.status = error; }
     }
 
@@ -489,7 +489,7 @@ impl Shell {
         let mock = demo::mockups();
         let Some(page) = self.cal.page.as_mut() else { return };
         page.note = note;
-        page.split_review = !self.cal.split_review.is_empty();
+        page.split_review.clone_from(&self.cal.split_review);
         page.loading = loading;
         let pending = page.apply_prefs(&prefs, mock);
         page.fmt = crate::cal_fmt::DateFmt::new(crate::cal_fmt::Region::of(&crate::settings::date_locale()), prefs.h12);
@@ -719,9 +719,18 @@ impl Shell {
             }
             Act::New(s, e, all_day) => if let Err(t) = self.cal_open_new(s, e, all_day) { self.status = t; },
             Act::Edit(id) => if let Err(t) = self.cal_open_editor(&id) { self.status = t; },
-            Act::PreviewSplit => self.cal_preview_split(),
-            Act::ConfirmSplit(plan) => self.cal_resolve_split(plan.map_or(SplitDecision::DemoFinish, SplitDecision::Finish)),
-            Act::KeepOriginalSplit => self.cal_resolve_split(SplitDecision::Keep),
+            Act::PreviewSplit(uid) => self.cal_preview_split(uid),
+            Act::ConfirmSplit(uid, plan) => self.cal_resolve_split(&uid, plan.map_or(SplitDecision::DemoFinish, SplitDecision::Finish)),
+            Act::KeepOriginalSplit(uid) => self.cal_resolve_split(&uid, SplitDecision::Keep),
+            Act::OpenSplitSeries(uid) => {
+                if let Some(split) = self.cal.split_review.iter().find(|split| split.uid == uid).cloned() {
+                    let date = self.cal_event(&split.id).and_then(|(event, _)| {
+                        let start = event["start"].as_str()?.split_once('T')?.0;
+                        Some(start.to_string())
+                    });
+                    self.open_global_event(&split.id, date.as_deref().unwrap_or(&split.cutoff));
+                }
+            }
             Act::Select(id) => {
                 let d = if id.is_empty() { None } else { self.cal_details(&id) };
                 if let Some(p) = self.cal.page.as_mut() { p.details = d; }
@@ -778,41 +787,47 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn cal_preview_split(&mut self) {
-        let Some(id) = self.cal.split_review.first().cloned().filter(|_| !self.cal.split_review_busy) else { return };
+    fn cal_preview_split(&mut self, uid: String) {
+        let Some(notice) = self.cal.split_review.iter().find(|split| split.uid == uid
+            && split.can_finish && !self.cal.split_review_busy).cloned() else { return };
         if let Some(client) = self.cal_live() {
             self.cal.split_review_busy = true;
             std::thread::spawn(move || {
-                let result = cal_editor::review_finish_split(&client, &id);
+                let result = cal_editor::review_finish_split(&client, &notice);
+                let refresh = result.is_err().then(|| cal_editor::pending_splits(&client));
                 post::hop(move |shell, cx| {
                     if !shell.is_live(&client) { return; }
                     shell.cal.split_review_busy = false;
                     match result {
                         Ok(plan) if shell.cal_on() && !shell.cal_modal() => {
-                            if let Some(page) = shell.cal.page.as_mut() { page.confirm_split(plan.summary.clone(), Some(plan)); }
+                            if let Some(page) = shell.cal.page.as_mut() { page.confirm_split(uid, plan.summary.clone(), Some(plan)); }
                         }
                         Ok(_) => {}
-                        Err(error) => shell.status = error,
+                        Err(error) => {
+                            if let Some(refresh) = refresh { shell.cal_split_recovery(refresh); }
+                            shell.status = error;
+                        }
                     }
                     cx.request_redraw_all();
                 });
             });
         } else if let Session::Demo { .. } = self.session {
             if let Some(page) = self.cal.page.as_mut() {
-                page.confirm_split("End “Standup” before 2026-11-25 09:00.\nKeep the new Standup series.".into(), None);
+                page.confirm_split(uid, format!("End “{}” before {} 09:00.\nKeep the new series.", notice.title, notice.cutoff), None);
             }
         }
     }
 
-    fn cal_resolve_split(&mut self, decision: SplitDecision) {
-        let Some(id) = self.cal.split_review.first().cloned().filter(|_| !self.cal.split_review_busy) else { return };
+    fn cal_resolve_split(&mut self, uid: &str, decision: SplitDecision) {
+        let Some(notice) = self.cal.split_review.iter().find(|split| split.uid == uid
+            && !self.cal.split_review_busy).cloned() else { return };
         if let Some(client) = self.cal_live() {
             if matches!(decision, SplitDecision::DemoFinish) { return; }
             self.cal.split_review_busy = true;
             std::thread::spawn(move || {
                 let result = match decision {
                     SplitDecision::Finish(plan) => cal_editor::confirm_finish_split(&client, plan).map(|_| "Split finished.".into()),
-                    SplitDecision::Keep => cal_editor::keep_original_split(&client, &id),
+                    SplitDecision::Keep => cal_editor::keep_original_split(&client, &notice),
                     SplitDecision::DemoFinish => unreachable!(),
                 };
                 let recovery = cal_editor::pending_splits(&client);
@@ -826,9 +841,13 @@ impl Shell {
                 });
             });
         } else if let Session::Demo { .. } = self.session {
-            self.cal.split_review.remove(0);
-            if let Some(page) = self.cal.page.as_mut() { page.split_review = !self.cal.split_review.is_empty(); }
-            self.status = if matches!(decision, SplitDecision::Keep) { "Original series kept." } else { "Split finished." }.into();
+            self.cal.split_review.retain(|split| split.uid != uid);
+            if let Some(page) = self.cal.page.as_mut() { page.split_review.clone_from(&self.cal.split_review); }
+            self.status = match decision {
+                SplitDecision::Keep if !notice.can_finish => "The new series was changed elsewhere. Both series were left as they are.",
+                SplitDecision::Keep => "Original series kept.",
+                _ => "Split finished.",
+            }.into();
         }
     }
 
@@ -1697,18 +1716,33 @@ impl Shell {
                     "duration":"PT1M", "recurrenceRule":{"frequency":"minutely"}, "calendarIds":{"c-personal":true}}));
                 Act::Range
             }
-            "demo" if arg == "split-review" => {
+            "demo" if matches!(arg, "split-review" | "split-reviews") => {
                 if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
                 let Some(series) = self.cal.events.iter_mut().find(|event| event["id"] == "s-standup") else {
                     return "error no demo series".into();
                 };
                 series["recurrenceOverrides"] = json!({"2026-11-25T09:00:00":{}});
-                self.cal_split_recovery(cal_editor::SplitRecovery { review: vec!["s-standup".into()], error: None });
+                let mut review = vec![cal_editor::SplitNotice {
+                    id: "s-standup".into(), uid: "standup-review".into(), title: "Standup".into(),
+                    cutoff: "2026-11-25".into(), can_finish: true,
+                }];
+                if arg == "split-reviews" {
+                    let other = json!({"id":"split-other","title":"Project sync","start":"2026-12-01T09:00:00",
+                        "duration":"PT1H","recurrenceRule":{"frequency":"weekly"},"calendarIds":series["calendarIds"]});
+                    self.cal.events.retain(|event| event["id"] != "split-other");
+                    self.cal.events.push(other);
+                    review.push(cal_editor::SplitNotice {
+                        id: "split-other".into(), uid: "other-review".into(), title: "Project sync".into(),
+                        cutoff: "2026-12-08".into(), can_finish: false,
+                    });
+                }
+                self.cal_split_recovery(cal_editor::SplitRecovery { review, error: None });
                 Act::Range
             }
-            "split-action" if demo::mockups() && matches!(arg, "finish" | "keep") => {
+            "split-action" if demo::mockups() => {
+                let (action, uid) = arg.split_once(' ').unwrap_or((arg, ""));
                 let page = self.cal.page.as_mut().unwrap();
-                let Some(button) = page.split_review_button(arg == "finish") else { return "error no review button".into(); };
+                let Some(button) = page.split_review_button(action, uid) else { return "error no review button".into(); };
                 page.press(button.cx(), button.cy(), 1);
                 page.release(button.cx(), button.cy())
             }

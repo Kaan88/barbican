@@ -272,16 +272,11 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
     let full_only = !old.a.trim().is_empty() && before[1..].iter().all(|v| v.is_empty())
         && address.get("street").and_then(Value::as_str).is_none_or(str::is_empty)
         && !parts.iter().any(|p| p["kind"] == "name")
-        && ["full", "fullAddress"].iter().any(|k| address.get(*k).and_then(Value::as_str) == Some(old.a.as_str()));
-    if full_only && old.a != field.a {
-        for key in ["full", "fullAddress"] {
-            if address.get(key).and_then(Value::as_str) == Some(old.a.as_str()) { address.remove(key); }
-        }
-    }
+        && ["full", "fullAddress"].iter().any(|k| address.get(*k).and_then(Value::as_str).map(str::trim) == Some(old.a.trim()));
     let mut structured = false;
     for ((key, old), value) in ["street", "locality", "region", "postcode", "country"].into_iter().zip(before).zip(values) {
         let value = value.trim();
-        if value == old.trim() { continue; }
+        if value == old.trim() || (full_only && key == "street" && value.is_empty()) { continue; }
         let kind = if key == "street" { "name" } else { key };
         let kinds = std::slice::from_ref(&kind);
         if address.get(key).and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
@@ -297,7 +292,16 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
         set_component(&mut parts, kinds, kind, "AddressComponent", value);
     }
     if structured {
-        if full_only && old.a == field.a { parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a})); }
+        if full_only {
+            let street = field.a.trim();
+            if street.is_empty() || street == old.a.trim() {
+                parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a}));
+            } else {
+                for key in ["full", "fullAddress"] {
+                    if address.get(key).and_then(Value::as_str).map(str::trim) == Some(old.a.trim()) { address.remove(key); }
+                }
+            }
+        }
         address.insert("components".into(), json!(parts));
     }
 }
@@ -1308,6 +1312,21 @@ mod tests {
         let edited = build_card(Some(&original), &form, &fields).unwrap();
         let (street, city, ..) = crate::vcard::address_parts(&edited["addresses"]["home"]);
         assert_eq!((street.as_str(), city.as_str()), ("12 Example St, Apt 4", "Paris"));
+    }
+
+    #[test]
+    fn a_full_only_address_survives_whitespace_or_an_empty_street() {
+        let original = json!({"addresses":{"home":{"full":"  12 Example St  "}}});
+        let (form, mut fields) = editor_of(Some(&original));
+        for (street, expected) in [
+            ("12 Example St", original["addresses"]["home"].clone()),
+            (" ", original["addresses"]["home"].clone()),
+            ("  14 Example St  ", json!({"components":[{"@type":"AddressComponent","kind":"name","value":"14 Example St"}]})),
+        ] {
+            fields.iter_mut().find(|f| f.section == "address").unwrap().a = street.into();
+            let edited = build_card(Some(&original), &form, &fields).unwrap();
+            assert_eq!(edited["addresses"]["home"], expected, "{street:?}");
+        }
     }
 
     #[test]
