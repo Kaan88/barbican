@@ -167,8 +167,10 @@ pub enum Act {
     SetColor(String, Option<String>),
     /// More > Import…: pick a .ics file (the window reads it and opens the import dialog).
     ImportPick,
+    ImportUrl(String),
     /// The import dialog's Import: the ticked events (indexes) into calendar `target`.
     ImportRun { target: String, keep_alerts: bool, picked: Vec<usize> },
+    CheckImportResults,
     /// The subscription dialog's Subscribe or Save (`id` empty: a new subscription).
     SubscribeRun { id: String, url: String, name: String, color: String, interval: i64 },
     /// A subscribed calendar's menu (its calendar id): read the feed now, edit, unsubscribe.
@@ -290,7 +292,7 @@ struct Drag {
 struct MenuState { anchor: Rect, items: Vec<(String, MenuAct)> }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum MenuAct { Refresh, GoToday, Import, Subscribe }
+enum MenuAct { Refresh, GoToday, Import, ImportUrl, Subscribe }
 
 pub struct Page {
     pub view: View,
@@ -310,6 +312,7 @@ pub struct Page {
     pub task_counts: Vec<i32>,
     /// Shown instead of the content: loading, a failed load, nothing to show.
     pub note: Option<String>,
+    pub recurrence_limited: bool,
     /// The calendars are on their way (no note): the page keeps its frame, and shows its
     /// skeleton once `skel` (the pulse's phase) says it is due.
     pub loading: bool,
@@ -343,6 +346,7 @@ pub struct Page {
     sections_open: [bool; 4],
     pub task_field: FramedField,
     pub task_focus: bool,
+    pub tasks_enabled: bool,
     /// The title row's search: only the events (and tasks) that match are shown.
     pub query: String,
     /// The task whose panel is open in the Tasks view.
@@ -532,10 +536,10 @@ impl Page {
         task_field.set_escape_clears(true);
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
-            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
+            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, recurrence_limited: false, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
-            task_field, task_focus: false, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
+            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
@@ -568,10 +572,24 @@ impl Page {
         }
         self.hover_delay = cp.hover_delay;
         if self.hover_delay < 0 { self.unpeek(); }
-        // Calendar opens in: a new page, or the setting changed since (S-keyless-049)
-        if cp.view_mode != self.view_pref {
+        if self.tasks_enabled && !cp.tasks {
+            self.task_focus = false;
+            self.task_sel = None;
+            self.task_panel = None;
+            self.task_list = None;
+            self.task_in = textin::input("mdmail.field.cal-task");
+            self.tasks.clear();
+            self.task_counts.clear();
+            self.task_lists.clear();
+            self.hover = None;
+            self.pressed = None;
+        }
+        self.tasks_enabled = cp.tasks;
+        // Apply the opening view when it changes, or return there when its Tasks alternative closes.
+        if cp.view_mode != self.view_pref || (!cp.tasks && self.view == View::Tasks) {
             self.view_pref = cp.view_mode.clone();
-            if let Some(v) = View::parse(&cp.view_mode) { self.set_view(v); }
+            let saved = View::parse(&cp.view_mode).filter(|v| *v != View::Tasks).unwrap_or(View::Month);
+            self.set_view(saved);
         }
     }
 
@@ -672,7 +690,7 @@ impl Page {
     }
 
     pub fn set_view(&mut self, v: View) {
-        if self.view == v { return; }
+        if self.view == v || (v == View::Tasks && !self.tasks_enabled) { return; }
         self.view = v;
         self.sel = None;
         self.details = None;
@@ -680,12 +698,21 @@ impl Page {
         self.resize = None;
         self.ask = None;
         self.ctx = None;
+        self.menu = None;
         self.rsvp_focus = false;
         self.free_start = None;
         self.wheel_acc = 0.0;
         self.agenda_days = crate::calendar::AGENDA_DAYS;
         self.unpeek();
         self.scroll_reset();
+    }
+
+    pub fn begin_task(&mut self) -> Act {
+        if !self.tasks_enabled { return Act::None; }
+        self.set_view(View::Tasks);
+        let pending = self.select_task(None);
+        self.task_focus = true;
+        pending
     }
 
     /// How far the grid or list is scrolled (a scroll cancels a running blend).
@@ -835,7 +862,14 @@ impl Page {
     /// Whether the list of task `id` takes changes.
     fn task_writable(&self, id: &str) -> bool { self.tasks.iter().find(|t| t.id == id).is_none_or(|t| self.writable(&t.form.list)) }
 
-    pub fn writable(&self, cal: &str) -> bool { self.cals.iter().find(|c| c.id == cal).is_none_or(|c| c.writable) }
+    pub fn writable(&self, cal: &str) -> bool { self.cals.iter().any(|c| c.id == cal && c.writable) }
+
+    pub fn close_event_editor(&mut self, base: &str) -> bool {
+        if self.editor.as_ref().and_then(Editor::event_id) != Some(base) { return false; }
+        self.editor = None;
+        self.ask = None;
+        true
+    }
 
     /// Whether a dialog (the editor or a question) has the keyboard and the pointer.
     pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() }
@@ -1244,6 +1278,7 @@ impl Page {
                     Some(MenuAct::Refresh) => Act::Refresh,
                     Some(MenuAct::GoToday) => self.nav("today"),
                     Some(MenuAct::Import) => Act::ImportPick,
+                    Some(MenuAct::ImportUrl) => self.open_import_url(),
                     Some(MenuAct::Subscribe) => self.open_subscribe(),
                     None => Act::Redraw,
                 }
@@ -1431,13 +1466,15 @@ impl Page {
 
     // ---------------- keys ----------------
 
-    /// More > Subscribe to a calendar…: the subscription dialog, empty.
-    /// The head's More menu: Bulwark's toolbar More menu, Import and Subscribe then Refresh (Import
-    /// and Subscribe not over Tasks).
+    /// The head's More menu. Import and Subscribe are available in the event views.
     pub fn open_more(&mut self) -> Act {
         let anchor = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r).unwrap_or_default();
         let mut items = vec![];
-        if self.view != View::Tasks { items.push(("Import\u{2026}".to_string(), MenuAct::Import)); items.push(("Subscribe to a calendar\u{2026}".to_string(), MenuAct::Subscribe)); }
+        if self.view != View::Tasks {
+            items.push(("Import\u{2026}".into(), MenuAct::Import));
+            items.push(("Import from URL\u{2026}".into(), MenuAct::ImportUrl));
+            items.push(("Subscribe to a calendar\u{2026}".into(), MenuAct::Subscribe));
+        }
         items.push(("Refresh".into(), MenuAct::Refresh));
         items.push(("Go to today".into(), MenuAct::GoToday));
         self.menu = Some(MenuState { anchor, items });
@@ -1451,6 +1488,36 @@ impl Page {
         self.menu = None;
         self.dlg = Some(super::cal_dialogs::Dlg::new(super::cal_dialogs::Dialog::Subscribe(super::cal_dialogs::SubDlg::new("", "", "", None, 60))));
         Act::Redraw
+    }
+
+    pub fn open_import_url(&mut self) -> Act {
+        use super::cal_dialogs::{Dialog, Dlg, UrlDlg};
+        self.menu_close();
+        self.dlg = Some(Dlg::new(Dialog::Url(UrlDlg::new())));
+        Act::Redraw
+    }
+
+    pub fn show_import(&mut self, review: super::cal_dialogs::ImportDlg) {
+        self.dlg = Some(super::cal_dialogs::Dlg::new(super::cal_dialogs::Dialog::Import(review)));
+    }
+
+    pub fn finish_url_import(&mut self, request: &std::sync::Arc<crate::cal_extra::FeedRead>, result: Result<super::cal_dialogs::ImportDlg, String>) -> bool {
+        use super::cal_dialogs::Dialog;
+        let Some(dlg) = self.dlg.as_mut() else { return false };
+        if !matches!(&dlg.d, Dialog::Url(d) if d.request.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, request))) {
+            return false;
+        }
+        match result {
+            Ok(review) => self.show_import(review),
+            Err(e) => dlg.failed(e),
+        }
+        true
+    }
+
+    pub fn leave_task_field(&mut self) -> Act {
+        let Some(panel) = self.task_panel.as_mut() else { return Act::None };
+        let act = panel.blur();
+        self.panel_act(act)
     }
 
     pub fn new_event(&self) -> Act {
@@ -1478,10 +1545,12 @@ impl Page {
             DAct::Redraw => Act::Redraw,
             DAct::Unused => Act::None,
             DAct::Close => { self.dlg = None; Act::Redraw }
+            DAct::FetchUrl(url) => Act::ImportUrl(url),
             DAct::Import { target, keep_alerts, picked } => {
                 if let Some(super::cal_dialogs::Dialog::Import(d)) = self.dlg.as_mut().map(|g| &mut g.d) { d.busy = true; d.error = None; }
                 Act::ImportRun { target, keep_alerts, picked }
             }
+            DAct::CheckImportResults => Act::CheckImportResults,
             DAct::Subscribe { id, url, name, color, interval } => {
                 if let Some(super::cal_dialogs::Dialog::Subscribe(s)) = self.dlg.as_mut().map(|g| &mut g.d) { s.busy = true; s.error = None; }
                 Act::SubscribeRun { id, url, name, color, interval }
@@ -1564,7 +1633,7 @@ impl Page {
                 'w' => { self.set_view(View::Week); Act::Range }
                 'm' => { self.set_view(View::Month); Act::Range }
                 'a' => { self.set_view(View::Agenda); Act::Range }
-                'l' => { self.set_view(View::Tasks); Act::Range }
+                'l' if self.tasks_enabled => { self.set_view(View::Tasks); Act::Range }
                 'c' => self.new_event(),
                 _ => Act::Unused,
             },
@@ -1580,6 +1649,10 @@ impl Page {
 
     // ---------------- drawing ----------------
 
+    fn recurrence_notice_height(&self) -> f32 {
+        if self.recurrence_limited && self.view != View::Tasks { 30.0 } else { 0.0 }
+    }
+
     /// Draws the sidebar in `side` and the page in `r` (the content area). `win`: the whole
     /// window, for the dialogs.
     pub fn draw(&mut self, p: &mut Painter, cols: &super::metrics::Colours, side: Rect, r: Rect, win: Rect, m: &Metrics, focused: bool) {
@@ -1592,7 +1665,7 @@ impl Page {
         p.fill(r, pal.page);
         self.content = r;
         self.draw_head(p, pal, r, m);
-        let body = Rect::new(r.x, r.y + HEAD_H, r.w, (r.h - HEAD_H).max(0.0));
+        let mut body = Rect::new(r.x, r.y + HEAD_H, r.w, (r.h - HEAD_H).max(0.0));
         if self.loading {
             let clip = p.clip(body);
             self.draw_loading(p, pal, body);
@@ -1601,6 +1674,15 @@ impl Page {
             p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), &n, pal.muted);
         } else {
             let clip = p.clip(body);
+            let notice_h = self.recurrence_notice_height().min(body.h);
+            if notice_h > 0.0 {
+                let notice = Rect::new(body.x, body.y, body.w, notice_h);
+                p.fill(notice, mix(pal.warn, pal.page, 0.9));
+                p.text(Face::Ui, m.text_small, notice.x + 16.0, notice.cy(),
+                    "Some repeat occurrences were omitted. Try a shorter date range.", pal.text, (notice.w - 32.0).max(0.0));
+                body.y += notice.h;
+                body.h = (body.h - notice.h).max(0.0);
+            }
             match self.view {
                 View::Day | View::Week => self.draw_grid(p, cols, body, m, focused),
                 View::Month => self.draw_month(p, pal, body, m),
@@ -1681,10 +1763,11 @@ impl Page {
         // stays in every view (Tasks is its fifth segment)
         let more = Rect::new(head.right() - 12.0 - 32.0, cy - 16.0, 32.0, 32.0);
         self.icon_btn(p, pal, more, icons::MORE, Hit::More, self.menu.is_some());
-        let sw = segments::bar_width(p, &SEGMENTS);
+        let labels = if self.tasks_enabled { &SEGMENTS[..] } else { &SEGMENTS[..View::Tasks as usize] };
+        let sw = segments::bar_width(p, labels);
         let seg = Rect::new(more.x - 8.0 - sw, cy - 14.0, sw, 28.0);
         let hov = match self.hover { Some(Hit::Seg(i)) => Some(i), _ => None };
-        let rects = segments::draw_selector(p, pal, seg, &SEGMENTS, Some(self.view as usize), hov);
+        let rects = segments::draw_selector(p, pal, seg, labels, Some(self.view as usize), hov);
         for (i, rr) in rects.into_iter().enumerate() { self.hits.push((Hit::Seg(i), rr)); }
         let room = (seg.x - 16.0 - head.x).max(0.0);
         if self.view == View::Tasks {
@@ -1869,7 +1952,9 @@ impl Page {
             }
         }
         for (gi, (g, title)) in groups.iter().enumerate() {
-            let members: Vec<usize> = (0..self.cals.len()).filter(|&i| self.cals[i].group == *g).collect();
+            let members: Vec<usize> = (0..self.cals.len()).filter(|&i| {
+                self.cals[i].group == *g && (self.tasks_enabled || !self.cals[i].tasks)
+            }).collect();
             if members.is_empty() { continue; }
             let hr = Rect::new(area.x, y, area.w, 32.0);
             let open = self.sections_open[gi];
@@ -2342,7 +2427,10 @@ impl Page {
     }
 
     /// How far the agenda scrolls: its height and a margin past the content under the head.
-    fn agenda_max(&self) -> f32 { (self.agenda_height() + 8.0 - (self.content.h - HEAD_H).max(0.0)).max(0.0) }
+    fn agenda_max(&self) -> f32 {
+        let viewport = (self.content.h - HEAD_H - self.recurrence_notice_height()).max(0.0);
+        (self.agenda_height() + 8.0 - viewport).max(0.0)
+    }
 
     fn draw_agenda(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
         let w = body.w.min(860.0);
@@ -2699,9 +2787,10 @@ impl Page {
         let (from, to) = self.range();
         serde_json::json!({
             "view": self.view.name(), "anchor": self.anchor.to_string(), "title": self.title(), "range": [from.to_string(), to.to_string()],
-            "occurrences": self.occs.len(), "visible": self.visible().len(), "selected": self.sel,
+            "occurrences": self.occs.len(), "recurrence_limited": self.recurrence_limited, "visible": self.visible().len(), "selected": self.sel,
             "calendars": self.cals.iter().map(|c| serde_json::json!({"id": c.id, "name": c.name, "shown": c.shown, "writable": c.writable})).collect::<Vec<_>>(),
-            "tasks": self.tasks.len(), "ask": self.ask.is_some(), "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
+            "tasks": self.tasks.len(), "tasks_enabled": self.tasks_enabled, "task_focus": self.task_focus,
+            "ask": self.ask.is_some(), "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
             "hours": [self.grid_hours().0, self.grid_hours().1], "all_hours": self.all_hours, "days": self.grid_days().iter().map(|d| d.to_string()).collect::<Vec<_>>(),
             "tinted": self.tinted, "month_style": self.month_style, "free_scroll": self.free_scroll, "hover_delay": self.hover_delay, "peek": self.peek,
             "scroll": self.scroll,
@@ -2763,7 +2852,9 @@ impl Fields for Page {
         if let Some(tp) = self.task_panel.as_mut() {
             v.extend(tp.text_slots().into_iter().map(|s| Slot { key: TextKey::Panel(s.key), field: s.field, input: s.input, r: s.r }));
         }
-        v.push(Slot { key: TextKey::Task, field: textin::Field::Framed(&mut self.task_field), input: &mut self.task_in, r: task_r });
+        if self.view == View::Tasks {
+            v.push(Slot { key: TextKey::Task, field: textin::Field::Framed(&mut self.task_field), input: &mut self.task_in, r: task_r });
+        }
         v.push(Slot { key: TextKey::Rsvp, field: textin::Field::Framed(&mut self.rsvp_note), input: &mut self.rsvp_in, r: rsvp_r });
         v
     }
@@ -2778,7 +2869,7 @@ impl Fields for Page {
     }
 
     fn text_menu_open(&self) -> bool {
-        self.task_in.menu_open() || self.rsvp_in.menu_open()
+        (self.view == View::Tasks && self.task_in.menu_open()) || self.rsvp_in.menu_open()
             || self.dlg.as_ref().is_some_and(|g| g.text_menu_open())
             || self.editor.as_ref().is_some_and(|e| e.text_menu_open())
             || self.task_panel.as_ref().is_some_and(|t| t.text_menu_open())
@@ -2931,6 +3022,68 @@ mod tests {
         // the head keeps its switcher in Tasks: d goes back
         assert!(matches!(p.key(&KeyName::Char('d'), Mods::default(), None), Act::Range));
         assert_eq!(p.view, View::Day);
+    }
+
+    #[test]
+    fn turning_off_tasks_removes_the_controls_and_returns_keyboard_focus_to_the_calendar() {
+        let mut p = page();
+        let mut prefs = prefs();
+        prefs.view_mode = "week".into();
+        prefs.tasks = true;
+        p.apply_prefs(&prefs, false);
+        let anchor = p.anchor;
+        p.begin_task();
+        drawn(&mut p);
+        assert_eq!(p.view, View::Tasks);
+        assert!(p.hits.iter().any(|(h, _)| *h == Hit::Seg(4)));
+        assert_eq!(p.text_focus(), Some(TextKey::Task));
+
+        prefs.tasks = false;
+        p.apply_prefs(&prefs, false);
+        drawn(&mut p);
+        assert_eq!(p.view, View::Week);
+        assert_eq!(p.anchor, anchor);
+        assert_eq!(p.text_focus(), None);
+        assert!(!p.wants_text());
+        assert!(p.hits.iter().all(|(h, _)| !matches!(h, Hit::Seg(4) | Hit::TaskAdd | Hit::TaskList(_))));
+        let l = KeyName::Char('l');
+        assert!(matches!(p.key(&l, Mods::default(), None), Act::Unused));
+        p.begin_task();
+        assert_eq!(p.view, View::Week);
+        assert!(matches!(p.key(&KeyName::Char('c'), Mods::default(), None), Act::New(..)));
+
+        prefs.tasks = true;
+        p.apply_prefs(&prefs, false);
+        drawn(&mut p);
+        assert!(p.hits.iter().any(|(h, _)| *h == Hit::Seg(4)));
+        assert!(matches!(p.key(&l, Mods::default(), None), Act::Range));
+        assert_eq!(p.view, View::Tasks);
+        assert_eq!(p.text_focus(), None);
+    }
+
+    #[test]
+    fn a_late_url_parse_result_cannot_reopen_or_replace_a_review() {
+        use crate::cal_extra::{FeedRead, FEED_TIMEOUT};
+        use super::super::cal_dialogs::{Dialog, ImportDlg};
+        use std::sync::Arc;
+        let mut p = page();
+        let make_review = |fmt: &DateFmt| ImportDlg::new("old download", vec![serde_json::json!({"title":"Event from cancelled request"})],
+            vec![("target".into(), "Personal".into(), [1, 2, 3])], fmt);
+        let old = Arc::new(FeedRead::new(FEED_TIMEOUT));
+        p.open_import_url();
+        if let Dialog::Url(d) = &mut p.dlg.as_mut().unwrap().d { d.request = Some(old.clone()); }
+        p.key(&KeyName::Escape, Mods::default(), None);
+        assert!(p.dlg.is_none());
+        assert!(!p.finish_url_import(&old, Ok(make_review(&p.fmt))));
+        assert!(p.dlg.is_none() && p.occs.is_empty());
+        p.open_import_url();
+        let current = Arc::new(FeedRead::new(FEED_TIMEOUT));
+        if let Dialog::Url(d) = &mut p.dlg.as_mut().unwrap().d { d.request = Some(current.clone()); }
+        assert!(!p.finish_url_import(&old, Ok(make_review(&p.fmt))));
+        assert!(matches!(p.dlg.as_ref().unwrap().d, Dialog::Url(_)));
+        assert!(p.finish_url_import(&current, Ok(make_review(&p.fmt))));
+        assert!(matches!(p.dlg.as_ref().unwrap().d, Dialog::Import(_)));
+        assert!(p.occs.is_empty(), "a download only opens review");
     }
 
     #[test]
@@ -3503,6 +3656,23 @@ mod tests {
         q.agenda = agenda_rows(1);
         drawn(&mut q);
         assert_eq!(q.agenda_max(), 0.0);
+    }
+
+    #[test]
+    fn the_recurrence_notice_leaves_the_last_agenda_row_fully_visible_at_the_end() {
+        let mut p = page();
+        p.apply_prefs(&prefs(), false);
+        p.set_view(View::Agenda);
+        p.agenda = agenda_rows(20);
+        drawn(&mut p);
+        let full_height_max = p.agenda_max();
+        p.recurrence_limited = true;
+        drawn(&mut p);
+        assert_eq!(p.agenda_max(), full_height_max + p.recurrence_notice_height());
+        assert!(matches!(p.wheel(0.0, 100_000.0), Act::Redraw));
+        drawn(&mut p);
+        let (_, row) = p.hits.iter().find(|(hit, _)| *hit == Hit::Row("x19".into())).unwrap();
+        assert!(row.bottom() <= p.content.bottom());
     }
 
     #[test]

@@ -7,8 +7,8 @@ edition = "2021"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 # the assistant's streaming requests (src/assistant): async reqwest on a small runtime, so Stop and
-# the idle limit can end a read; already in the tree through reqwest with these features
-tokio = { version = "1", default-features = false, features = ["rt", "time", "net"] }
+# the idle limit can end a read. The feed reader keeps a driver running to close cancelled sockets.
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "time", "net"] }
 # the server's own reason phrase of an HTTP/1 error answer (src/assistant/http.rs); already in the
 # tree through reqwest with this feature
 hyper = { version = "1", default-features = false, features = ["http1"] }

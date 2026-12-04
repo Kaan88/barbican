@@ -1,0 +1,32 @@
+# Calendar import review with 20,000 events, including keyboard and scrollbar navigation.
+mock = "cal-import"
+demo = "mockups"
+theme = "light"
+steps = ["cal open", "cal view week", "cal demo large-import", 'cal dialog ?? "events":20000', "key PageDown", 'cal dialog ?? "first":6', "key PageUp", 'cal dialog ?? "first":0', "key End", 'cal dialog ?? "first":19994', "key Home", 'cal dialog ?? "first":0', "down 869 275", "hover 869 451", "up 869 451", 'cal dialog ?? "first":19994']
+
+[[probe]]
+id = "DLG.card"
+pkg = "DLG"
+kind = "color"
+at = [640, 200]
+token = "--popup"
+tol = 3
+
+[[probe]]
+id = "DLG.primary"
+pkg = "DLG"
+kind = "present"
+rect = [640, 560, 920, 700]
+token = "--accent"
+ctol = 6
+min = 600
+
+# The checked rows use the accent from the import mockup.
+[[probe]]
+id = "IMP.ticks"
+pkg = "IMP"
+kind = "present"
+rect = [380, 250, 480, 520]
+token = "--accent"
+ctol = 6
+min = 600

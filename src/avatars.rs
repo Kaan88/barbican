@@ -125,6 +125,10 @@ impl ContactPhoto {
             .or(media["blobId"].as_str()).unwrap_or(""));
         Self { key: format!("contact:{:x}", hash.finalize()), media: Arc::new(media.clone()) }
     }
+
+    pub(crate) fn bytes(&self, client: Option<&crate::jmap::Client>) -> Option<Vec<u8>> {
+        crate::contacts_x::photo_media_bytes(client, &self.media)
+    }
 }
 
 enum Source {
@@ -275,7 +279,8 @@ pub fn get(sender: &Sender, access: &Arc<Access>, contacts_loading: bool,
         };
         // A secondary login's rows don't borrow photos from the active login's book.
         let own_book = source.is_none() || active.zip(owner.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
-        let contact = (own_book && !sender.failed_dmarc).then(|| crate::contacts::sender_photo(&sender.email)).flatten();
+        let contact = (own_book && !sender.failed_dmarc)
+            .then(|| sender_contact_photo(owner.as_deref(), source.and_then(|(_, a, _)| a), &sender.email)).flatten();
         let contact_missing = contact.as_ref().is_none_or(|p| {
             let key = scoped(&scope, &p.key);
             SLOTS.with(|s| matches!(s.borrow().get(&key), Some(Slot::Answer(None, end)) if *end > Instant::now()))
@@ -290,6 +295,15 @@ pub fn get(sender: &Sender, access: &Arc<Access>, contacts_loading: bool,
         let photo = || contact.map(|p| (p, crate::contacts::client()));
         get_with(sender, auth.as_ref(), access, contacts_loading, photo, enqueue, &scope)
     }).flatten()
+}
+
+pub(crate) fn sender_contact_photo(owner: Option<&crate::jmap::Client>, shared: Option<&str>, email: &str) -> Option<ContactPhoto> {
+    let account = match owner {
+        Some(c) => c.current_granted_account(crate::contacts::CAP, shared)?,
+        None if shared.is_none() => String::new(),
+        None => return None,
+    };
+    crate::contacts::sender_photo(&account, email)
 }
 
 /// Runs `f`, turning a panic into None (the avatar code must never end the app).
@@ -693,7 +707,7 @@ fn fetch(job: &Job) -> Answer {
     if let Some(hit) = cached(&path, key, max, SystemTime::now()) { return hit; }
     if !current() { return retry; }
     let got = match &job.source {
-        Source::Contact(photo, client) => crate::contacts_x::photo_media_bytes(client.as_deref(), &photo.media)
+        Source::Contact(photo, client) => photo.bytes(client.as_deref())
             .ok_or(Miss::Transient).and_then(|bytes| contact_png(&bytes)).map(|bytes| (Meta::default(), bytes)),
         Source::Web { demo, .. } => download(key, *demo, &current),
         Source::Trace { .. } => return retry,
@@ -908,6 +922,43 @@ mod tests {
         }, "");
         assert!(got.is_none());
         assert_eq!(*started.borrow(), vec![photo.key]);
+    }
+
+    #[test]
+    fn contacts_with_the_same_sender_address_keep_photos_in_their_source_accounts() {
+        crate::contacts::set_client(None);
+        let card = |account: &str, name: &str, blob: &str| json!({
+            "_acc":account,"id":account,"name":{"full":name},
+            "emails":{"e":{"address":"sender@example.test"}},
+            "media":{"m":{"kind":"photo","blobId":blob}}
+        });
+        crate::contacts::install(vec![], vec![card("primary","Zed","primary-photo"), card("shared","Ada","shared-photo")]);
+        let primary = crate::contacts::sender_photo("primary", "sender@example.test").unwrap();
+        let shared = crate::contacts::sender_photo("shared", "SENDER@example.test").unwrap();
+        assert_eq!(primary.media["blobId"], "primary-photo");
+        assert_eq!(shared.media["blobId"], "shared-photo");
+        assert!(crate::contacts::sender_photo("other", "sender@example.test").is_none());
+    }
+
+    #[test]
+    fn personal_sender_photos_use_primary_contacts_even_when_mail_has_a_different_id() {
+        use crate::contacts;
+        contacts::set_client(None);
+        let mut c = crate::jmap::Client::fake("https://mail.example.test", "mail", &[contacts::CAP], |_| panic!("local lookup"));
+        c.session["primaryAccounts"][contacts::CAP] = json!("contacts");
+        c.set_live_session(json!({"primaryAccounts":{(contacts::CAP):"contacts"},"accounts":{
+            "contacts":{"accountCapabilities":{(contacts::CAP):{}}}, "shared":{"accountCapabilities":{(contacts::CAP):{}}}
+        }}));
+        contacts::install(vec![], ["mail", "contacts", "shared"].into_iter().map(|id| json!({
+            "id":id, "_acc":id, "emails":{"e":{"address":"sender@example.test"}},
+            "media":{"m":{"kind":"photo","blobId":id}}
+        })).collect());
+        let photo = |source| sender_contact_photo(Some(&c), source, "sender@example.test").unwrap().media["blobId"].clone();
+        assert_eq!(photo(None), "contacts");
+        assert_eq!(photo(Some("shared")), "shared");
+        c.set_live_session(json!({"accounts":{"contacts":{"accountCapabilities":{}}, "shared":{"accountCapabilities":{}}}}));
+        assert!(sender_contact_photo(Some(&c), None, "sender@example.test").is_none());
+        assert!(sender_contact_photo(Some(&c), Some("shared"), "sender@example.test").is_none());
     }
 
     #[test]

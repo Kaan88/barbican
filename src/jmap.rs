@@ -255,6 +255,16 @@ fn basic_credentials(header: &str) -> Option<(String, String)> {
     Some((u, p))
 }
 
+/// Account-level grants, with the primary mapping for servers that omit accountCapabilities.
+pub fn account_supports(session: &Value, cap: &str, account: &str) -> bool {
+    if account.is_empty() { return false; }
+    if let Some(accounts) = session["accounts"].as_object() {
+        let Some(record) = accounts.get(account) else { return false };
+        if let Some(caps) = record["accountCapabilities"].as_object() { return caps.contains_key(cap); }
+    }
+    session["primaryAccounts"][cap] == account
+}
+
 impl Client {
     /// Password (or app password) sign-in. `totp` is appended Stalwart-style as `password$code`.
     pub fn connect(server: &str, user: &str, pass: &str, totp: &str) -> R<Client> {
@@ -570,7 +580,9 @@ impl Client {
 
     /// Like [`request`] but fails on the first method error.
     pub fn call(&self, calls: Value) -> R<Vec<Value>> {
+        let expected = calls.as_array().is_some_and(|a| !a.is_empty());
         let out = self.request(calls)?;
+        if expected && out.is_empty() { return Err("The server returned no method responses.".into()); }
         for r in &out {
             if r[0] == "error" {
                 return Err(method_error(&r[1]));
@@ -582,6 +594,14 @@ impl Client {
     /// The primary account for a capability (RFC 8620 §2 primaryAccounts), else the mail account.
     pub fn account_for(&self, cap: &str) -> String {
         self.session["primaryAccounts"][cap].as_str().map(String::from).unwrap_or_else(|| self.account.clone())
+    }
+
+    pub fn current_granted_account(&self, cap: &str, source: Option<&str>) -> Option<String> {
+        if self.is_rejected() { return None; }
+        let session = self.live.read().unwrap_or_else(|e| e.into_inner());
+        let account = source.or_else(|| session["primaryAccounts"][cap].as_str())
+            .unwrap_or_else(|| self.session["primaryAccounts"][cap].as_str().unwrap_or(&self.account));
+        account_supports(&session, cap, account).then(|| account.to_owned())
     }
 
     /// A capability's account-level object (RFC 8620 §2 accountCapabilities), falling back to the
@@ -665,8 +685,9 @@ impl Client {
             a["calculateTotal"] = json!(true);
             if a.get("limit").is_none() { a["limit"] = json!(5000); }
             let r = self.call(json!([[method, a, "q"]]))?;
-            let page = r[0][1]["ids"].as_array().cloned().unwrap_or_default();
-            let total = r[0][1]["total"].as_u64().map(|t| t as usize);
+            let response = r.first().filter(|r| r[0] == method).ok_or("The server did not return a query result.")?;
+            let page = response[1]["ids"].as_array().cloned().ok_or("The server did not return query IDs.")?;
+            let total = response[1]["total"].as_u64().map(|t| t as usize);
             if page.is_empty() { break; }
             ids.extend(page);
             if total.is_none_or(|t| ids.len() >= t) || ids.len() > 1_000_000 { break; }

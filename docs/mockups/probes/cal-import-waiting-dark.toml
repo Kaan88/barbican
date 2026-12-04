@@ -1,0 +1,22 @@
+# Calendar import review with automatic UID checks after the grace period.
+mock = "cal-import"
+demo = "mockups"
+theme = "dark"
+steps = ["cal open", "cal view week", "cal demo waiting-import", 'cal dialog ?? "waiting":2', "click 428 266", 'cal dialog ?? "picked":1', "cal dialog cancel", "cal demo checked-import", "sleep 0.4", 'cal dialog ?? "waiting":0', 'cal dialog ?? "picked":3']
+
+[[probe]]
+id = "DLG.card"
+pkg = "DLG"
+kind = "color"
+at = [640, 200]
+token = "--popup"
+tol = 3
+
+[[probe]]
+id = "DLG.primary"
+pkg = "DLG"
+kind = "present"
+rect = [640, 560, 920, 700]
+token = "--accent"
+ctol = 6
+min = 600

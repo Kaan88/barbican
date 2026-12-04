@@ -108,9 +108,9 @@ impl Shell {
     }
 
     /// The rail's Files.
-    pub(super) fn open_files(&mut self) {
+    pub(super) fn open_files(&mut self, cx: &mut Cx<'_, Msg>) {
         self.leave_settings();
-        self.view = RailItem::Files;
+        self.set_view(cx, RailItem::Files);
         self.search.clear();
         if self.files.page.is_none() { self.files.page = Some(Page::new(false)); }
         if let Some(p) = self.files.page.as_mut() { p.query.clear(); }
@@ -118,8 +118,8 @@ impl Shell {
         self.focus.focus(Fid::Files);
     }
 
-    pub(super) fn open_global_file(&mut self, id: String, place: String) {
-        self.open_files();
+    pub(super) fn open_global_file(&mut self, cx: &mut Cx<'_, Msg>, id: String, place: String) {
+        self.open_files(cx);
         self.files.search_file = Some((id, place));
         self.select_global_file();
     }
@@ -1221,7 +1221,7 @@ impl Shell {
         }
         if sub == "open" || (self.view != RailItem::Files && self.files.picker.is_none()) {
             if sub != "open" { return "error the Files view is not open (files open)".into(); }
-            self.open_files();
+            self.open_files(cx);
             cx.request_redraw_all();
         }
         let picker = self.files.picker.is_some() && self.view == RailItem::Mail;

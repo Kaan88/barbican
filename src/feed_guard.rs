@@ -1,4 +1,4 @@
-//! Which addresses a calendar feed (a webcal subscription) may be fetched from.
+//! Which addresses a calendar may be fetched from, for an import or a webcal subscription.
 //!
 //! A feed address is typed by the user (or synced from elsewhere), so it must not become a way
 //! to reach this computer or its network: `http://localhost:8080/`, `http://192.168.1.1/`, the
@@ -157,8 +157,8 @@ impl Refusal {
         match self {
             Refusal::BadUrl => "This isn't a calendar address.".into(),
             Refusal::NotHttp => "A calendar address must start with webcal://, https:// or http://.".into(),
-            Refusal::Local(h) => format!("{h} is this computer or a computer on a local network. mdmail only subscribes to calendars on the internet."),
-            Refusal::ResolvesLocal(h) => format!("{h} points to this computer or a local network. mdmail only subscribes to calendars on the internet."),
+            Refusal::Local(h) => format!("{h} is this computer or a computer on a local network. Use a public calendar address."),
+            Refusal::ResolvesLocal(h) => format!("{h} points to this computer or a local network. Use a public calendar address."),
             Refusal::Unresolved(h) => format!("Could not find the calendar's server ({h})."),
             Refusal::BadRedirect => "The calendar address redirected to an address mdmail cannot use.".into(),
             Refusal::TooManyRedirects => format!("The calendar address redirected more than {MAX_REDIRECTS} times."),
