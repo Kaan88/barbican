@@ -91,6 +91,10 @@ pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
 /// reason other than the server turning the sign-in down.
 const RETRY_SECONDS: [u64; 4] = [2, 5, 15, 30];
 
+pub fn retry_delay(attempt: usize) -> Option<Duration> {
+    RETRY_SECONDS.get(attempt).copied().map(Duration::from_secs)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum RestoreOutcome {
     /// Not the server's verdict (no network yet, a timeout, a 5xx): wait, then try again.
@@ -124,8 +128,8 @@ pub fn turned_down(who: &str, err: &str) -> String {
 /// (0 after the first failure).
 pub fn restore_outcome(err: &str, attempt: usize, user: &str, server: &str) -> RestoreOutcome {
     if auth_rejected(err) { return RestoreOutcome::ShowForm(turned_down(&who(user, server), err)); }
-    match RETRY_SECONDS.get(attempt) {
-        Some(s) => RestoreOutcome::Retry(Duration::from_secs(*s)),
+    match retry_delay(attempt) {
+        Some(delay) => RestoreOutcome::Retry(delay),
         None => {
             let host = server_host(server);
             let host = if host.is_empty() { "the server".to_string() } else { host };

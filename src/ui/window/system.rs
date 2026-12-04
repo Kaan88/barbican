@@ -27,6 +27,7 @@ pub(super) enum Launch {
     Link(String),
     Notification(notify::Activation),
     OpenMail(notify::MailRef),
+    Tray(u32),
 }
 
 impl Shell {
@@ -266,6 +267,7 @@ impl Shell {
                 }
                 Some(Launch::Notification(activation)) => self.toast_activated(cx, activation),
                 Some(Launch::OpenMail(reference)) => self.open_from_toast(cx, reference),
+                Some(Launch::Tray(id)) => self.run_tray_command(cx, id),
                 None => return,
             }
         }
@@ -299,7 +301,7 @@ impl Shell {
     fn tray_events(&mut self, cx: &mut Cx<'_, Msg>) {
         for e in self.desk.events() {
             match e {
-                mdshared_ui::tray::Event::Clicked => self.show_main(cx),
+                mdshared_ui::tray::Event::Clicked => self.tray_command(cx, desk::OPEN),
                 mdshared_ui::tray::Event::Chosen(id) => self.tray_command(cx, id),
                 mdshared_ui::tray::Event::MiddleClicked => {}
             }
@@ -309,11 +311,18 @@ impl Shell {
     }
 
     pub(super) fn tray_command(&mut self, cx: &mut Cx<'_, Msg>, id: u32) {
+        if self.account_transition_active() || self.ov.adding {
+            self.launches.push_back(Launch::Tray(id));
+        } else {
+            self.run_tray_command(cx, id);
+        }
+    }
+
+    fn run_tray_command(&mut self, cx: &mut Cx<'_, Msg>, id: u32) {
         match id {
             desk::OPEN => self.show_main(cx),
             desk::NEW => {
                 self.show_main(cx);
-                self.set_view(cx, RailItem::Mail);
                 if self.has_folders() { self.compose_new(cx, "", "", "", "", ""); }
             }
             desk::CHECK => self.check_mail(cx),
@@ -761,11 +770,10 @@ impl Shell {
             let pulled = notices::pull(&c, &job);
             let names = notices::lookup_share_names(&c, pulled.shares());
             post::hop(move |sh, cx| {
-                let again = notices::finish_pull(&job.owner);
+                let current = match &sh.session { Session::Live { client, .. } => Some(client.as_ref()), _ => None };
+                let again = job.finish_for(current);
                 if !sh.is_live(&c) {
-                    if again && matches!(&sh.session, Session::Live { client, .. } if client.account_scope() == job.owner) {
-                        sh.pull_notices();
-                    }
+                    if again { sh.pull_notices(); }
                     return;
                 }
                 {
@@ -851,8 +859,7 @@ impl Shell {
                 "status": self.status,
                 "log": self.desk.log,
             }).to_string(),
-            ("tray", "click") => { self.show_main(cx); "ok".into() }
-            ("tray", "open") => { self.tray_command(cx, desk::OPEN); "ok".into() }
+            ("tray", "click" | "open") => { self.tray_command(cx, desk::OPEN); "ok".into() }
             ("tray", "new") => { self.tray_command(cx, desk::NEW); "ok".into() }
             ("tray", "check") => { self.tray_command(cx, desk::CHECK); "ok".into() }
             ("window", "close") => { self.close_window(cx); "ok".into() }

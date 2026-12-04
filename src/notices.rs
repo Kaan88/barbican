@@ -577,7 +577,15 @@ impl PullState {
     }
 }
 
-pub struct PullJob { pub owner: String, now: i64, cursors: [Cursor; 2] }
+pub struct PullJob { owner: String, now: i64, cursors: [Cursor; 2] }
+
+impl PullJob {
+    /// Release the old worker's slot, even after switching away. A queued read belongs to
+    /// the same account scope, including when that login now has a replacement client.
+    pub fn finish_for(&self, current: Option<&Client>) -> bool {
+        finish_pull(&self.owner) && current.is_some_and(|client| client.state_key() == self.owner)
+    }
+}
 
 pub struct Pulled { batches: [Option<Batch>; 2] }
 
@@ -611,7 +619,7 @@ fn begin_pull_at(c: &std::sync::Arc<Client>, now: i64) -> Option<PullJob> {
     Some(PullJob { owner, now, cursors: state.cursors.clone() })
 }
 
-pub fn finish_pull(owner: &str) -> bool {
+fn finish_pull(owner: &str) -> bool {
     FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).end(owner)
 }
 
@@ -1159,13 +1167,16 @@ mod session_tests {
         let other = std::sync::Arc::new(Client::fake("https://pull-switch.example.test", "B", &[], |_| panic!("no network")));
         let first = begin_pull(&active).unwrap();
         let second = begin_pull(&other).unwrap();
-        // A returns before its old worker. The callback must finish A before guarding the result.
-        assert!(begin_pull(&active).is_none());
-        assert!(finish_pull(&first.owner));
-        assert!(begin_pull(&active).is_some());
+        let replacement = std::sync::Arc::new(Client::fake("https://pull-switch.example.test", "A", &[], |_| panic!("no network")));
+        assert!(!std::sync::Arc::ptr_eq(&active, &replacement));
+        assert_ne!(replacement.account_scope(), replacement.state_key());
+        // A returns before its old worker. The queued read must run on the new client for A.
+        assert!(begin_pull(&replacement).is_none());
+        assert!(first.finish_for(Some(&replacement)));
+        let rescheduled = begin_pull(&replacement).expect("A's queued refresh");
         assert!(begin_pull(&other).is_none(), "finishing A left B's slot alone");
-        assert!(finish_pull(&second.owner));
-        assert!(!finish_pull(&first.owner));
+        assert!(!second.finish_for(Some(&replacement)), "B's refresh does not run under A");
+        assert!(!rescheduled.finish_for(Some(&replacement)));
     }
 
     #[test]

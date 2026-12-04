@@ -908,7 +908,10 @@ impl Shell {
                         sh.sign_in_needed(cx, "A saved account needs attention.".into());
                         sh.manage_accounts(cx);
                     }
-                    app::Startup::Unreadable(msg) => sh.sign_in_needed(cx, msg),
+                    app::Startup::Unreadable(msg) => {
+                        sh.sign_in_needed(cx, msg);
+                        sh.signin.retry = true;
+                    }
                     app::Startup::Form => {
                         let note = crate::fresh_start::take_notice(&crate::config_dir()).unwrap_or_default();
                         sh.sign_in_needed(cx, note);
@@ -979,12 +982,8 @@ impl Shell {
     /// "Try again" on the form after a restore that could not reach the server: the saved
     /// sign-in as the store has it now.
     fn retry_restore(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(v) = app::retry_value() else {
-            self.signin.retry = false;
-            self.signin.status = "Nothing saved to try again; sign in.".into();
-            return;
-        };
-        self.resume_account(cx, v);
+        if let Some(v) = app::retry_value() { self.resume_account(cx, v); }
+        else { self.start_real(cx); }
     }
 
     fn resume_account(&mut self, cx: &mut Cx<'_, Msg>, value: Value) {
@@ -3106,6 +3105,7 @@ impl Shell {
                 self.cancel_account_transition(cx);
                 return Some("ok".into());
             }
+            if cmd == "tray" && self.demo { return self.desk_command(cx, cmd, rest); }
             if !matches!(cmd, "shell" | "screenshot") { return Some("Account change in progress.".into()); }
         }
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
@@ -4150,21 +4150,22 @@ fn folder_icon(code: &str) -> &'static str {
 fn restore_worker(v: Value, source: Option<crate::secrets::Source>, gen: u64, label: Option<String>) {
     let Some((result, v)) = app::restore_connect(v, label.is_some(), source, gen) else { return; };
     let result = result.and_then(|client| {
-        mail::fetch_initial_mailboxes(&client).map(|load| (client, load)).map_err(|e| (e, false))
+        mail::fetch_initial_mailboxes(&client).map(|load| (client, load)).map_err(app::RestoreFailure::retry)
     });
     post::hop(move |sh, cx| {
         if !app::is_attempt(gen) { return; }
         let id = crate::oauth::LoginId::from_entry(&v);
-        let fail = |sh: &mut Shell, cx: &mut Cx<'_, Msg>, message: String, rejected: bool| {
+        let fail = |sh: &mut Shell, cx: &mut Cx<'_, Msg>, failure: app::RestoreFailure| {
+            let app::RestoreFailure { message, attention, retry } = failure;
             sh.finish_account_transition();
             if let Some(label) = &label {
                 sh.status = format!("Couldn't open {label}: {message}");
             } else {
-                if !rejected { app::restore_retry_for(v.clone()); }
+                if retry { app::restore_retry_for(v.clone()); }
                 sh.sign_in_needed(cx, message);
-                sh.signin.retry = !rejected && app::retry_value().is_some();
+                sh.signin.retry = retry;
             }
-            if rejected {
+            if attention {
                 if let Some(account) = sh.accounts.iter_mut().find(|account| account.login == id) { account.needs_attention = true; }
                 sh.refresh_account_rows();
             }
@@ -4177,10 +4178,10 @@ fn restore_worker(v: Value, source: Option<crate::secrets::Source>, gen: u64, la
                         sh.commit_account_view(cx, session, load);
                         if let Some(note) = crate::fresh_start::take_notice(&crate::config_dir()) { sh.status = note; }
                     }
-                    Err(message) => fail(sh, cx, message, false),
+                    Err(message) => fail(sh, cx, app::RestoreFailure::retry(message)),
                 }
             }
-            Err((message, rejected)) => fail(sh, cx, message, rejected),
+            Err(failure) => fail(sh, cx, failure),
         }
     });
 }

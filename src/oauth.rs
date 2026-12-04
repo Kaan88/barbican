@@ -515,12 +515,14 @@ pub fn login_label(key: &str) -> String {
         .find(|row| row.key == key).map_or_else(|| key.to_owned(), |row| row.user)
 }
 
-pub fn entry_by_key(key: &str) -> Option<Value> {
+pub fn checked_entry_by_key(key: &str) -> Result<Option<Value>, crate::login_store::Error> {
     let store = login_store();
-    let index = store.read().ok().flatten()?;
-    let row = index.rows.iter().find(|row| row.key == key)?;
-    store.entry(row).ok()
+    let index = store.read()?;
+    index.as_ref().and_then(|index| index.rows.iter().find(|row| row.key == key))
+        .map(|row| store.entry(row)).transpose()
 }
+
+pub fn entry_by_key(key: &str) -> Option<Value> { checked_entry_by_key(key).ok().flatten() }
 
 pub fn save_login(id: &LoginId, entry: &Value) -> Result<LoginId, crate::login_store::Error> {
     let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;

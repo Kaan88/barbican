@@ -42,7 +42,7 @@ fn digest(value: impl AsRef<[u8]>) -> String { format!("{:x}", Sha256::digest(va
 fn draft_fields(o: &Outgoing) -> Value {
     let attachments = o.attachments.iter().map(|a| json!([a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
     let inline = o.inline.iter().map(|(cid, a)| json!([cid, a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
-    json!({
+    let mut fields = json!({
         "from": o.from, "override": o.from_override, "subAddress": o.sub_address,
         "identity": o.identity_id, "to": o.to, "cc": o.cc, "bcc": o.bcc, "subject": o.subject,
         "text": o.text, "html": o.html, "attachments": attachments, "inline": inline,
@@ -50,7 +50,9 @@ fn draft_fields(o: &Outgoing) -> Value {
         "forwarding": o.forwarding, "receipt": o.read_receipt, "priority": o.priority,
         "classification": o.classification.map(|label| label.name()), "keywords": o.keywords,
         "missing": o.missing_attachments, "signature": o.draft_signature
-    })
+    });
+    if !o.missing_files.is_empty() { fields["missingFiles"] = json!(o.missing_files); }
+    fields
 }
 
 pub(crate) fn journal_path(c: &Client, kind: &str, scope: &str) -> PathBuf {

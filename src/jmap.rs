@@ -2167,7 +2167,15 @@ impl Client {
                 }
                 state = Some(read_state);
             }
-            if o.missing_attachments.is_some() { email[format!("header:{MISSING_HEADER}:asText")] = json!("1"); }
+            if !o.missing_files.is_empty() {
+                let files = serde_json::to_vec(&o.missing_files).map_err(e)?;
+                // ASCII chunks can be folded by the server without changing the decoded names.
+                let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(files);
+                let chunks = encoded.as_bytes().chunks(60).map(|part| std::str::from_utf8(part).unwrap()).collect::<Vec<_>>();
+                email[format!("header:{MISSING_HEADER}:asText")] = json!(format!("v1:{}", chunks.join(" ")));
+            } else if o.missing_attachments.is_some() {
+                email[format!("header:{MISSING_HEADER}:asText")] = json!("1");
+            }
             op.original = old_draft.as_ref().map(|(_, version)| version.clone());
             let Some((id, created_state)) = self.create_operation_email(&mut op, email, state.as_deref(), DRAFT_UNKNOWN)? else { continue };
             if o.operation_scope.is_some() { op.record(Phase::Saved(id.clone()))?; }
@@ -2721,6 +2729,9 @@ pub struct Outgoing {
     /// The answered message's attachments could not be copied in (`Composer::missing`): why.
     /// Kept with a saved draft only (`MISSING_HEADER`), never in what is sent.
     pub missing_attachments: Option<String>,
+    /// Names and sizes of unavailable parts in a saved draft. Foreign blob IDs and local
+    /// diagnostics stay local. A sent message never carries this metadata.
+    pub missing_files: Vec<(String, usize)>,
     /// Signature lines in a saved draft, carried only in the draft header.
     pub draft_signature: Option<(usize, usize)>,
 }

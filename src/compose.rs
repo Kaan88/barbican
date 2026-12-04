@@ -60,6 +60,7 @@ pub struct Fields {
     /// of the content (`content_key`), so the draft and the recovered copy are written again
     /// when it comes or goes.
     pub missing_attachments: Option<String>,
+    pub missing_files: Vec<(String, usize)>,
 }
 
 impl Fields {
@@ -945,6 +946,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             replaces_draft: s.draft_id.clone(),
             identity_id: usize::try_from(f.from_index).ok().and_then(|i| s.identity_ids.get(i)).cloned().filter(|x| !x.is_empty()),
             missing_attachments: f.missing_attachments.clone(),
+            missing_files: f.missing_files.clone(),
             draft_signature: rte::html::signature_lines(&rte::doc()),
             hold_seconds: 0,
             send_at: None,
@@ -977,7 +979,7 @@ pub fn cheap_key(f: &Fields) -> u64 {
     (f.from_index, f.plain, f.read_receipt, f.priority, f.classification).hash(&mut h);
     (f.from_custom, &f.from_name, &f.from_email).hash(&mut h);
     ST.with(|s| { let s = s.borrow(); (&s.sub_tag, &s.recovered_sub_address).hash(&mut h); });
-    f.tag_on.hash(&mut h);
+    (&f.tag_on, &f.missing_attachments, &f.missing_files).hash(&mut h);
     ST.with(|s| {
         let s = s.borrow();
         for attachment in &s.attachments { (&attachment.name, &attachment.mime, attachment.size, &attachment.blob_id).hash(&mut h); }
@@ -996,21 +998,32 @@ pub fn content_key(f: &Fields) -> u64 {
     (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
     for attachment in &o.attachments { (&attachment.name, &attachment.mime, attachment.size, &attachment.blob_id).hash(&mut h); }
     for (cid, attachment) in &o.inline { (cid, &attachment.blob_id).hash(&mut h); }
-    (&o.keywords, o.read_receipt, o.priority, o.classification, &o.missing_attachments, o.draft_signature).hash(&mut h);
+    (&o.keywords, o.read_receipt, o.priority, o.classification, &o.missing_attachments, &o.missing_files, o.draft_signature).hash(&mut h);
     h.finish()
 }
 
 /// What a draft opened again says when its answered message's attachments were not copied in.
 pub const MISSING_AGAIN: &str = "the attachments of the message this answers were not copied into this account when it was written";
 
-/// The missing-attachments mark a saved draft keeps (`jmap::MISSING_HEADER`, "1"), as the reason
-/// the composer shows (`MISSING_AGAIN`); None when the draft has none.
+fn missing_header(m: &Value) -> Option<&str> {
+    m[format!("header:{}:asText", crate::jmap::MISSING_HEADER)].as_str()
+        .or_else(|| m["headers"].as_array()?.iter()
+            .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(crate::jmap::MISSING_HEADER)))?["value"].as_str())
+        .map(str::trim).filter(|value| !value.is_empty())
+}
+
+pub fn missing_files(m: &Value) -> Vec<(String, usize)> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let Some(encoded) = missing_header(m).and_then(|header| header.strip_prefix("v1:")) else { return Vec::new(); };
+    let encoded: String = encoded.split_ascii_whitespace().collect();
+    URL_SAFE_NO_PAD.decode(encoded).ok()
+        .and_then(|json| serde_json::from_slice(&json).ok()).unwrap_or_default()
+}
+
+/// The draft's missing-file warning. Older markers carry only a generic warning.
 pub fn missing_mark(m: &Value) -> Option<String> {
-    let direct = m[format!("header:{}:asText", crate::jmap::MISSING_HEADER)].as_str().map(String::from);
-    direct.or_else(|| m["headers"].as_array()?.iter().find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(crate::jmap::MISSING_HEADER)))
-        .and_then(|h| h["value"].as_str()).map(String::from))
-        .filter(|v| !v.trim().is_empty())
-        .map(|_| MISSING_AGAIN.to_string())
+    missing_header(m)?;
+    Some(crate::recovery::attachment_warning(&missing_files(m)).unwrap_or_else(|| MISSING_AGAIN.into()))
 }
 
 /// Upload files to attach (picked or dropped): the attachments made, and the error that stopped

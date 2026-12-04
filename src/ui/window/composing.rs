@@ -439,18 +439,12 @@ impl Shell {
         if self.composer_busy(cx) { return; }
         if let Some(id) = m["id"].as_str() { self.protect_draft(id); }
         let (o, _) = compose::start_draft(m);
-        let local = m["id"].as_str().and_then(|id| crate::recovery::for_draft(&self.rec_account(), account, id));
-        if let Some(entry) = &local { compose::restore_sub_address(entry.sub_address.clone()); }
         self.open_composer(cx, "Draft", "", o, true);
         if let Some(k) = self.composer.as_mut() {
             k.priority = compose::draft_priority(m);
             k.classification = crate::classification::Label::from_draft(m);
-            if let Some(entry) = local {
-                k.recovery = entry.id.clone();
-                k.missing = entry.missing_for_restore();
-            } else {
-                k.missing = compose::missing_mark(m);
-            }
+            k.missing = compose::missing_mark(m);
+            k.missing_files = compose::missing_files(m);
             let f = k.saved_form();
             crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
         }
@@ -1239,7 +1233,12 @@ impl Shell {
                 if let Some(w) = w {
                     if w.dont && !w.kind.key().is_empty() { crate::settings::set_pref(w.kind.key(), serde_json::Value::Bool(false)); }
                     // "Send without the attachments": answered for this composer
-                    if w.kind == composer::WarnKind::Missing { if let Some(k) = self.composer.as_mut() { k.missing = None; } }
+                    if w.kind == composer::WarnKind::Missing {
+                        if let Some(k) = self.composer.as_mut() {
+                            k.missing = None;
+                            k.missing_files.clear();
+                        }
+                    }
                     return self.compose_send(cx, w.at);
                 }
             }
@@ -2117,7 +2116,7 @@ impl Shell {
         let queued = crate::autosave::finish(gen, ok.then_some(key));
         // the server holds what the recovery store keeps: its entry goes now, not at the next tick
         // (a crash in between would offer back a draft that is already in Drafts)
-        if let Some(draft) = r.as_ref().ok().filter(|_| ok) { self.refresh_protected_drafts(); self.recovery_saved(key, draft); }
+        if ok { self.refresh_protected_drafts(); self.recovery_saved(key); }
         if let Some(k) = self.composer.as_mut() {
             if close && k.busy == Some("Saving\u{2026}") { k.busy = None; }
             match &r {

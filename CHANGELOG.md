@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Keep missing attachment names in saved drafts and clear their recovery copies after confirmation. Retry transient keystore reads, scope attachment transfers and notice refreshes to the correct login, and queue tray commands during account switches.
+
 - Keep the current account intact when the next account's folders fail to load. Queue links and notifications across account switches, keep tags and settings edits with their login, and retain recovery attachment details and sender subaddresses.
 
 - Keep account switches cancellable until the new view is ready. Save open draft text before changing accounts, warn before discarding unsent settings, and keep folder mutes on this device.

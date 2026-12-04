@@ -228,6 +228,7 @@ pub struct Composer {
     /// attachments?" until it is answered. Kept on the composer, so it goes with it when it is
     /// parked and resumed and into the recovered draft.
     pub missing: Option<String>,
+    pub missing_files: Vec<(String, usize)>,
     /// Written under the message in the reading pane (Reply, Reply all, Forward) rather than in
     /// the whole content area; "pop out" makes it the full composer. Nothing else differs.
     pub inline: Option<InlineHead>,
@@ -387,6 +388,7 @@ impl Composer {
         body.set_caret(0);
         Composer {
             missing: None,
+            missing_files: Vec::new(),
             inline: None,
             quiet: Vec::new(),
             priority: 0,
@@ -775,11 +777,18 @@ impl Composer {
             tag_on: vec![true; self.recovered_keywords.iter().filter(|tag| tag.starts_with("$label:")).count()],
             classification: self.classification,
             missing_attachments: self.missing.clone(),
+            missing_files: self.missing_files.clone(),
             ..Fields::default()
         }
     }
 
     /// The form with what is typed in the recipient fields counted (what a draft keeps).
+    pub fn attachments_readded(&mut self, added: &[crate::jmap::Attachment]) {
+        if self.missing_files.is_empty() { return; }
+        crate::recovery::note_attachments(&mut self.missing_files, added);
+        self.missing = crate::recovery::attachment_warning(&self.missing_files);
+    }
+
     pub fn saved_form(&self) -> Fields {
         let mut f = self.form();
         for (field, typed) in [&mut f.to, &mut f.cc, &mut f.bcc].into_iter().zip(f.typed.iter_mut()) {

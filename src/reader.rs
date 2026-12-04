@@ -1169,7 +1169,7 @@ pub enum Carry {
 }
 
 /// How a blob of account `from.1` (login `from.0`) reaches account `to.1` (login `to.0`). A
-/// login is its server and user name ([`login_of`]).
+/// login is identified by the bound LoginId.
 pub fn carry_plan(from: (&str, &str), to: (&str, &str)) -> Carry {
     if from.0 != to.0 { Carry::Transfer } else if from.1 != to.1 { Carry::Copy } else { Carry::Same }
 }
@@ -1186,7 +1186,7 @@ pub fn carry_blob(from: &Client, to: &Client, to_acc: &str, a: &Value) -> Result
         return to.upload_to(to_acc, crate::tnef::fetch(from, a)?, mime).map(|u| u.0);
     }
     let blob = a["blobId"].as_str().filter(|b| !b.is_empty()).ok_or("The attachment has no content.")?;
-    match carry_plan((&login_of(from), &from.account), (&login_of(to), to_acc)) {
+    match carry_plan((from.login_key(), &from.account), (to.login_key(), to_acc)) {
         Carry::Same => Ok(blob.to_string()),
         Carry::Copy => {
             let req = blob_copy_request(&from.account, to_acc, blob).ok_or("The attachment could not be copied.")?;
@@ -1522,6 +1522,28 @@ mod tests {
         let shared = login.scoped("G");
         assert_eq!(carry_blob(&shared, &login, "A", &json!({"blobId": "B2"})).unwrap(), "B2a");
         assert!(carry_blob(&c, &c, "A", &json!({"name": "no blob"})).is_err());
+    }
+
+    #[test]
+    fn basic_to_oauth_carries_the_blob_through_both_logins_even_for_the_same_principal() {
+        let server = "https://carry-auth.example.test/work";
+        let mut basic = Client::fake(server, "same", &[], |calls| {
+            assert_eq!(calls[0][0], "blob/download");
+            assert_eq!(calls[0][1], json!({"accountId":"same","blobId":"source-blob"}));
+            Ok(vec![json!(["blob/download", {"text":"fixture bytes"}, "d"])])
+        });
+        let password = basic.login_descriptor(server, "").new();
+        basic.bind_login(password, true);
+        let mut oauth = Client::fake(server, "same", &[], |calls| {
+            assert_eq!(calls[0][0], "blob/upload");
+            assert_eq!(calls[0][1]["accountId"], "same");
+            Ok(vec![json!(["blob/upload", {"blobId":"destination-blob","size":13}, "u"])])
+        });
+        let mut descriptor = oauth.login_descriptor(server, "").new();
+        descriptor.kind = "oauth".into();
+        oauth.bind_login(descriptor, true);
+        assert_eq!(basic.username, oauth.username);
+        assert_eq!(carry_blob(&basic, &oauth, "same", &json!({"blobId":"source-blob"})).unwrap(), "destination-blob");
     }
 
     #[test]

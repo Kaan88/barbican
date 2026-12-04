@@ -2784,3 +2784,9 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - `window.rs` — sender identities, quota, mail list paging and reload, reader hydration, push and PIM catch-up. `contacts_view.rs` — books, cards, activity, photo, and edit jobs. `composing.rs` and `dock.rs` — composer identity, attachment, load, save and send jobs.
 - `calendar_view.rs` — calendar loads, imports, and feeds. `files_view.rs` and `files_preview.rs` — lists, transfers, uploads, attachment jobs, previews and thumbnails. `admin_view.rs`, `settings_view.rs` and `shared_mail_view.rs` — page loads, settings jobs, and shared mailbox refresh.
 - `copy_account.rs`, `folder_menu.rs`, `list_head.rs`, `mail_transfer.rs`, `overlays.rs`, `preload.rs`, `reader_actions.rs`, `reading.rs`, `searching.rs`, `system.rs`, `thread_web.rs` and `undoing.rs` — callbacks keep the view or request that launched them. Once a new login commits, the discarded view's busy flags and request owners have already been cleared.
+
+### Round 10
+
+- Confirmed saves remove the local recovery record. Missing attachment names and sizes are kept in the server draft's private header and are read when reopening it. Old saved recovery records are excluded from recovery. Deleting a saved draft in webmail removes the copy and its attachment metadata together.
+- Startup retries unreadable keystore entries using the existing backoff and the exact saved UUID. Exhaustion opens the sign-in form with Try again. A confirmed missing UUID ends the attempt with an error.
+- Attachment transfer checks the two LoginIds. A notice pull finished by a previous client reschedules its queued refresh when the current client owns the same state key. Tray launches share the external-command queue and open on the account that remains after success or failure.

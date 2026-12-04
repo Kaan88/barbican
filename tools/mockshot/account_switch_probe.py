@@ -62,7 +62,21 @@ def run(exe, out, theme, port, fail=False):
                 assert failed[key] == start[key], (key, start[key], failed[key])
             send("screenshot " + str(out / "failed-switch-app.png"), "ok")
             assert failed["background"] and not failed["focused"]
-            print(f"{theme}: failed Mailbox/get preserved the outgoing view")
+
+            send("contacts open")
+            send("fixture-toast-account 1")
+            assert shell()["switching"] is not None
+            send("tray new", "ok")
+            pending = shell()
+            assert pending["pending_launches"] == 1 and pending["active"] == start["active"], pending
+            assert pending["view"] == "Contacts" and pending["composer"] is None, pending
+            wait_until(lambda: shell()["switching"] is None and shell()["composer"] is not None)
+            resumed = shell()
+            assert resumed["active"] == start["active"] and resumed["pending_launches"] == 0, resumed
+            assert resumed["view"] == "Mail" and resumed["composer"]["title"] == "New message", resumed
+            time.sleep(0.5)
+            send("screenshot " + str(out / "tray-on-failure-app.png"), "ok")
+            print(f"{theme}: failed Mailbox/get preserved the outgoing view, then opened the queued tray draft on the original login")
             return
         body = "The unsaved draft stays with the original account."
         send("composer new")
@@ -121,10 +135,27 @@ def run(exe, out, theme, port, fail=False):
         assert state["composer"]["subject"] == "Queued on commit"
         send("screenshot " + str(out / "queued-mailto-app.png"), "ok")
         assert state["background"] and not state["focused"]
+
+        send("composer discard")
+        if shell()["composer"] is not None:
+            send("fask yes")
+        send("contacts open")
+        send("fixture-toast-account 0")
+        assert shell()["switching"] is not None
+        send("tray new", "ok")
+        pending = shell()
+        assert pending["pending_launches"] == 1 and pending["active"] == 1, pending
+        assert pending["view"] == "Contacts" and pending["composer"] is None, pending
+        wait_until(lambda: shell()["switching"] is None and shell()["composer"] is not None)
+        switched = shell()
+        assert switched["active"] == start["active"] and switched["pending_launches"] == 0, switched
+        assert switched["view"] == "Mail" and switched["composer"]["title"] == "New message", switched
+        time.sleep(0.5)
+        send("screenshot " + str(out / "tray-on-success-app.png"), "ok")
     finally:
         app.close()
         assert not app.foreground, app.foreground
-    print(f"{theme}: recovery draft and admin key protected, Contacts finished, and IPC mailto followed Cancel and commit")
+    print(f"{theme}: recovery draft and admin key protected, Contacts finished, IPC mailto followed Cancel and commit, and the queued tray draft opened on the incoming login")
 
 
 if __name__ == "__main__":

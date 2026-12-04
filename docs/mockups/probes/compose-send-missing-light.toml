@@ -6,7 +6,7 @@
 mock = "compose-send-warnings"
 theme = "light"
 demo = "mockups"
-steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "composer new Ada Fernwood <ada.fernwood@example.com>", "composer set subject Re: Q3 planning: draft agenda for Thursday", "composer set body Hi Ada,\\n\\nHere is the plan you forwarded.", "composer missing plan.pdf: the other account did not answer", "composer send", "sleep 0.5", "composer warn ?? Missing"]
+steps = ["settings open", "settings tab appearance", "settings set showFolderTotalCount off", "settings close", "tray new", 'composer state ?? "open":true', "composer discard", 'composer state ?? "open":false', "composer new Ada Fernwood <ada.fernwood@example.com>", "composer set subject Re: Q3 planning: draft agenda for Thursday", "composer set body Hi Ada,\\n\\nHere is the plan you forwarded.", "composer missing plan.pdf: the other account did not answer", "composer send", "sleep 0.5", "composer warn ?? Missing"]
 
 [[probe]]
 id = "C3x.backdrop-sidebar"

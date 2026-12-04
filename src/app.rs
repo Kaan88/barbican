@@ -152,7 +152,7 @@ pub enum Startup {
 
 pub fn startup() -> Startup {
     if oauth::open_logins().is_err() {
-        return Startup::Unreadable("Saved sign-ins could not be loaded. They will be checked again next time.".into());
+        return Startup::Unreadable("Saved sign-ins could not be loaded. Try again, or sign in.".into());
     }
     match oauth::remembered_status_with_source() {
         (oauth::Remembered::Some(v), source) if restore::can_restore(&v) => Startup::Restore(v, source),
@@ -162,7 +162,7 @@ pub fn startup() -> Startup {
         }
         (oauth::Remembered::Unreadable, source) => {
             restore::log(&restore::line(source.label(), "unknown", false, "unreadable"));
-            Startup::Unreadable("Your saved sign-in could not be read; sign in again.".into())
+            Startup::Unreadable("Your saved sign-in could not be read. Try again, or sign in.".into())
         }
         (oauth::Remembered::Missing, source) => {
             restore::log(&restore::line(source.label(), "none", false, "none"));
@@ -171,66 +171,103 @@ pub fn startup() -> Startup {
     }
 }
 
-/// Connect with a remembered session (blocking; startup and account switching).
-/// `switching`: an account switch from a running session, which a failure must not end.
-/// `source`: at start-up, where the stored entry came from (for the one diagnostic line).
-/// A start-up failure that is not the server turning the sign-in down is retried with backoff
-/// (`restore::restore_outcome`), then reported with "Try again" available ([`retry_value`]); the
-/// stored entry stays until the user signs in again or out. `None`: another sign-in or sign-out
-/// happened meanwhile. `Err((message, rejected))`.
-pub fn restore_connect(v: Value, switching: bool, source: Option<secrets::Source>, gen: u64) -> Option<(Result<jmap::Client, (String, bool)>, Value)> {
-    let server = v["server"].as_str().unwrap_or("").to_string();
-    let user = v["user"].as_str().unwrap_or("").to_string();
-    let kind = v["kind"].as_str().unwrap_or("").to_string();
-    // the stored value the current attempt uses: a retry starts from the store as it is then,
-    // because an attempt that refreshed and failed afterwards has rotated the token
-    let mut v = v;
+pub struct RestoreFailure {
+    pub message: String,
+    pub attention: bool,
+    pub retry: bool,
+}
+
+impl RestoreFailure {
+    pub fn retry(message: String) -> Self { Self { message, attention: false, retry: true } }
+}
+
+enum RestoreIssue {
+    Read,
+    Missing,
+    Attention,
+    Network(String),
+}
+
+fn retry_startup<T>(
+    mut run: impl FnMut() -> Result<T, RestoreIssue>,
+    mut wait: impl FnMut(std::time::Duration) -> bool,
+    user: &str,
+    server: &str,
+) -> Option<Result<T, RestoreFailure>> {
     let mut attempt = 0;
-    let res = loop {
-        if !restore::can_restore(&v) {
-            break Err(("This saved account needs attention. Sign in again from Manage accounts.".into(), true));
-        }
-        if !is_attempt(gen) { return None; }
-        let e = match restore::connect(&v) {
-            Ok(c) => break Ok(c),
-            Err(e) => e,
+    loop {
+        let delay = match run() {
+            Ok(client) => return Some(Ok(client)),
+            Err(RestoreIssue::Read) => match restore::retry_delay(attempt) {
+                Some(delay) => delay,
+                None => return Some(Err(RestoreFailure::retry(
+                    "Could not read the saved sign-in from the keystore. Try again, or sign in.".into(),
+                ))),
+            },
+            Err(RestoreIssue::Missing) => return Some(Err(RestoreFailure {
+                message: "This saved sign-in is no longer on this computer.".into(), attention: false, retry: false,
+            })),
+            Err(RestoreIssue::Attention) => return Some(Err(RestoreFailure {
+                message: "This saved account needs attention. Sign in again from Manage accounts.".into(), attention: true, retry: false,
+            })),
+            Err(RestoreIssue::Network(error)) => match restore::restore_outcome(&error, attempt, user, server) {
+                restore::RestoreOutcome::Retry(delay) => delay,
+                restore::RestoreOutcome::ShowForm(message) => {
+                    let attention = auth_rejected(&error);
+                    return Some(Err(RestoreFailure { message, attention, retry: !attention }));
+                }
+            },
         };
-        if switching {
-            let rejected = auth_rejected(&e);
-            break Err((e, rejected));
+        if !wait(delay) { return None; }
+        attempt += 1;
+    }
+}
+
+/// Connect on a worker. Startup always rereads the same UUID before authenticating, so a
+/// rotated token is never replaced by the stale one captured before backoff. Only cancellation
+/// returns without a result to show.
+pub fn restore_connect(mut v: Value, switching: bool, source: Option<secrets::Source>, gen: u64)
+    -> Option<(Result<jmap::Client, RestoreFailure>, Value)>
+{
+    if !is_attempt(gen) { return None; }
+    let server = v["server"].as_str().unwrap_or("").to_owned();
+    let user = v["user"].as_str().unwrap_or("").to_owned();
+    let kind = v["kind"].as_str().unwrap_or("").to_owned();
+    let login = v["loginId"].as_str().unwrap_or("").to_owned();
+    let res = if switching {
+        if restore::can_restore(&v) {
+            restore::connect(&v).map_err(|message| RestoreFailure { attention: auth_rejected(&message), message, retry: false })
+        } else {
+            Err(RestoreFailure { message: "This saved account needs attention. Sign in again from Manage accounts.".into(), attention: true, retry: false })
         }
-        match restore::restore_outcome(&e, attempt, &user, &server) {
-            restore::RestoreOutcome::Retry(d) => {
-                std::thread::sleep(d);
-                if !is_attempt(gen) { return None; }
-                let Some(latest) = v["loginId"].as_str().and_then(oauth::entry_by_key) else { return None; };
-                v = latest;
-                attempt += 1;
-            }
-            restore::RestoreOutcome::ShowForm(msg) => break Err((msg, auth_rejected(&e))),
-        }
+    } else {
+        retry_startup(|| {
+            v = oauth::checked_entry_by_key(&login).map_err(|_| RestoreIssue::Read)?.ok_or(RestoreIssue::Missing)?;
+            if !restore::can_restore(&v) { return Err(RestoreIssue::Attention); }
+            restore::connect(&v).map_err(RestoreIssue::Network)
+        }, |delay| {
+            std::thread::sleep(delay);
+            is_attempt(gen)
+        }, &user, &server)?
     };
     if let Some(source) = source {
-        let outcome = match &res { Ok(_) => "ok", Err((_, true)) => "rejected", Err(_) => "transient" };
+        let outcome = match &res { Ok(_) => "ok", Err(err) if err.attention => "rejected", Err(_) => "transient" };
         restore::log(&restore::line(source.label(), &kind, user.is_empty(), outcome));
     }
-    // start-up: "Try again" when the server was not asked
-    if let Err((_, false)) = &res { if !switching { *RESTORE_PENDING.lock().unwrap() = Some(v.clone()); } }
-    Some((res.map_err(|(message, rejected)| {
+    Some((res.map_err(|mut failure| {
         let _guard = ATTEMPT_GATE.lock().unwrap();
-        let warning = if is_attempt(gen) { v["loginId"].as_str().and_then(oauth::flush_saved_tokens) } else { None };
-        (warning.map_or(message.clone(), |warning| format!("{message} {warning}")), rejected)
+        if is_attempt(gen) {
+            if let Some(warning) = oauth::flush_saved_tokens(&login) {
+                failure.message = format!("{} {warning}", failure.message);
+            }
+        }
+        failure
     }), v))
 }
 
-/// Retry the failed startup login by its saved UUID, with its latest rotated credentials.
-pub fn retry_value() -> Option<Value> {
-    let pending = RESTORE_PENDING.lock().unwrap();
-    match pending.as_ref() {
-        Some(entry) => entry["loginId"].as_str().and_then(oauth::entry_by_key),
-        None => oauth::remembered().filter(restore::can_restore),
-    }
-}
+/// The failed login to retry. The worker checks its credentials again, even if the store
+/// is still busy when the user presses Retry.
+pub fn retry_value() -> Option<Value> { RESTORE_PENDING.lock().unwrap().clone() }
 
 pub fn restore_retry_for(entry: Value) {
     *RESTORE_PENDING.lock().unwrap() = Some(entry);
@@ -691,6 +728,39 @@ mod tests {
         assert_eq!(initials("--"), "?");
     }
 
+
+    #[test]
+    fn startup_retries_a_transient_keystore_error_during_backoff() {
+        use std::time::Duration;
+        let mut steps = [
+            Err(RestoreIssue::Network("fixture timed out".into())),
+            Err(RestoreIssue::Read),
+            Err(RestoreIssue::Read),
+            Ok("latest credential"),
+        ].into_iter();
+        let mut waited = Vec::new();
+        let outcome = retry_startup(|| steps.next().expect("bounded attempts"), |delay| {
+            waited.push(delay);
+            true
+        }, "mail", "https://mx.example.test");
+        assert!(matches!(outcome, Some(Ok("latest credential"))));
+        assert_eq!(waited, [2, 5, 15].map(Duration::from_secs));
+    }
+
+    #[test]
+    fn an_unreadable_keystore_finishes_startup_with_a_retryable_error() {
+        use std::time::Duration;
+        let mut waited = Vec::new();
+        let result = retry_startup::<()>(|| Err(RestoreIssue::Read), |delay| {
+            waited.push(delay);
+            true
+        }, "mail", "https://mx.example.test");
+        let Some(Err(error)) = result else { panic!("the restore screen needs a result"); };
+        assert!(error.retry && !error.attention);
+        assert!(error.message.contains("keystore"));
+        assert_eq!(waited, [2, 5, 15, 30].map(Duration::from_secs));
+        assert!(retry_startup::<()>(|| Err(RestoreIssue::Read), |_| false, "mail", "https://mx.example.test").is_none());
+    }
 
     #[test]
     fn loading_the_next_accounts_folders_keeps_admin_edits_bound_to_the_visible_login() {

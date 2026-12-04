@@ -272,8 +272,8 @@ impl Shell {
             if let Some(client) = confirmed_send {
                 let _ = client.finish_recovered_send(recovery, crate::recovery::remove_checked);
                 self.status = "Earlier message sent. Your edits were saved as a separate draft.".into();
-            } else if let Some(draft) = s.state.draft_id() {
-                let _ = crate::recovery::saved(recovery, draft);
+            } else {
+                crate::recovery::remove(recovery);
             }
         }
         // newer content than the save carried: the rest goes now; nothing reopens while quitting
@@ -382,13 +382,11 @@ impl Shell {
         let g = parked::resolve_gen(&self.dock.renames, gen);
         let note = |k: &mut Composer| match &err { Some(e) => { k.note = format!("Not attached: {e}"); k.note_error = true; } None => k.note.clear() };
         if self.composer.as_ref().is_some_and(|k| k.gen == g) && crate::autosave::gen() == g {
-            compose::add_attachments(atts);
             if let Some(k) = self.composer.as_mut() {
                 note(k);
-                if let Some(missing) = crate::recovery::missing_after_attachment(&k.recovery, &compose::outgoing(&k.saved_form())) {
-                    k.missing = missing;
-                }
+                k.attachments_readded(&atts);
             }
+            compose::add_attachments(atts);
             return cx.request_redraw_all();
         }
         let Some(id) = self.dock.slots.iter().find(|s| s.comp.gen == g).map(|s| s.id) else { return };
@@ -399,11 +397,10 @@ impl Shell {
         let blobs: Vec<String> = atts.iter().map(|a| a.blob_id.clone()).collect();
         let Some(s) = self.dock.slot(id) else { return };
         s.state.add_attachments(atts.clone());
+        s.comp.attachments_readded(&atts);
         s.out.attachments.extend(atts);
-        if let Some(missing) = crate::recovery::missing_after_attachment(&s.comp.recovery, &s.out) {
-            s.out.missing_attachments = missing.clone();
-            s.comp.missing = missing;
-        }
+        s.out.missing_attachments.clone_from(&s.comp.missing);
+        s.out.missing_files.clone_from(&s.comp.missing_files);
         s.key = parked::rekey(s.key, &blobs);
         note(&mut s.comp);
         // a save on its way carries the old content: its answer sees the new key and saves again
@@ -488,7 +485,7 @@ impl Shell {
 
     fn rec_remove_slot(&mut self, id: u64) {
         self.dock.rec_slots.remove(&id);
-        if let Some(s) = self.dock.slot(id) { if let Some(draft) = s.state.draft_id() { let _ = crate::recovery::saved(&s.comp.recovery, draft); } }
+        if let Some(s) = self.dock.slot(id) { crate::recovery::remove(&s.comp.recovery); }
     }
 
     /// The autosave tick with the open composer's content `key`: while the server lacks it, the
@@ -514,9 +511,9 @@ impl Shell {
 
     /// A save of the open composer landed with content `key`: when that is what the recovery
     /// store holds for it, its entry goes.
-    pub(super) fn recovery_saved(&mut self, key: u64, draft: &str) {
+    pub(super) fn recovery_saved(&mut self, key: u64) {
         if parked::recovery_settled(key, self.dock.rec_key, self.dock.rec_written.is_some()) {
-            if let Some(id) = self.dock.rec_written.take() { let _ = crate::recovery::saved(&id, draft); }
+            if let Some(id) = self.dock.rec_written.take() { crate::recovery::remove(&id); }
             self.dock.rec_key = 0;
         }
     }
@@ -606,7 +603,8 @@ impl Shell {
             comp.from_addr = e.from.clone();
             comp.from_id = out.identity_id.clone().unwrap_or_default();
             // the answered message's attachments were not copied: Send still asks
-            comp.missing = e.missing_for_restore();
+            comp.missing.clone_from(&out.missing_attachments);
+            comp.missing_files.clone_from(&out.missing_files);
             // a list read earlier this session (a composer opened before): its place in it now
             if !compose::from_list().is_empty() { super::composing::keep_chosen_from(&mut comp, 0); }
             // a generation no composer has (only uploads look slots up by it)
