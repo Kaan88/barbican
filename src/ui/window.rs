@@ -2053,13 +2053,12 @@ impl Shell {
             if r.calendar { self.calendar_changed(cx); }
         }
         if r.folders { self.reload_folders_from(false); }
-        let shared_changed = types.contains("SharedMailbox") || types.contains("ShareNotification");
-        if shared_changed { self.shared_refresh(reconnect || types.contains("ShareNotification")); }
+        let shared_changed = types.contains("SharedMailbox");
+        if shared_changed { self.shared_refresh(reconnect); }
         if r.new_mail {
             if let Session::Live { client, .. } = &self.session { app::check_new_mail(client.clone()); }
             self.refresh_other_counts();
         }
-        if r.notices { self.pull_notices(); }
         // the list in step with `Email/queryChanges` (or reloaded), where it is: not reset
         if (r.list && !self.shared_has_open()) ||
             ((shared_changed || types.contains("SharedEmail")) && mail::showing_aggregate_mail())
@@ -4799,7 +4798,6 @@ impl App for Shell {
             Some(Timer::Risky) => { self.risky_close(); cx.request_redraw_all(); }
             Some(Timer::Badge) => self.badge_timer(cx),
             Some(Timer::Reminders) => self.reminder_tick(cx),
-            Some(Timer::Notices) => self.notices_tick(cx),
             Some(Timer::Autosave) => self.autosave_tick(cx),
             Some(Timer::Undo) => self.undo_tick(cx),
             Some(Timer::SendWait) => self.send_wait_tick(cx),

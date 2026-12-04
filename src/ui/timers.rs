@@ -30,8 +30,6 @@ pub enum Timer {
     Autosave,
     /// The reminder runner's next tick (`reminders::Tick::wake_ms`).
     Reminders,
-    /// The notices queue asked again (`notices::next`: "ask again in a second").
-    Notices,
     /// The open message marked read once it has been open for the "Mark as read" delay
     /// (`markAsReadDelay`), if it is still the one open.
     MarkRead,
@@ -71,7 +69,7 @@ pub enum Timer {
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
 impl Timer {
-    pub const ALL: [Timer; 24] = [Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 23] = [Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -84,7 +82,6 @@ impl Timer {
             Timer::ServerWrite => "mdmail.server-write",
             Timer::Autosave => "mdmail.autosave",
             Timer::Reminders => "mdmail.reminders",
-            Timer::Notices => "mdmail.notices",
             Timer::MarkRead => "mdmail.mark-read",
             Timer::ConvMark => "mdmail.conv-mark",
             Timer::Open => "mdmail.open",
@@ -115,7 +112,6 @@ impl Timer {
             Timer::ServerWrite => Duration::from_millis(900),
             Timer::Autosave => crate::autosave::TICK,
             Timer::Reminders => Duration::from_secs(60),
-            Timer::Notices => Duration::from_secs(1),
             // the caller names the delay (the setting); this is the "after 3 seconds" choice
             Timer::MarkRead => Duration::from_secs(3),
             // the caller names the delay (the first mark due)
@@ -144,7 +140,7 @@ impl Timer {
         match self {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
-            Timer::Autosave | Timer::Notices => Policy::Repeat,
+            Timer::Autosave => Policy::Repeat,
             Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult => Policy::Once,
         }
     }
@@ -225,7 +221,6 @@ pub struct Refresh {
     pub calendar: bool,
     pub files: bool,
     pub identities: bool,
-    pub notices: bool,
 }
 
 pub fn refresh_for<'a>(types: impl IntoIterator<Item = &'a str>) -> Refresh {
@@ -239,7 +234,6 @@ pub fn refresh_for<'a>(types: impl IntoIterator<Item = &'a str>) -> Refresh {
             "CalendarEvent" | "Calendar" => r.calendar = true,
             "FileNode" => r.files = true,
             "Identity" => r.identities = true,
-            "ShareNotification" | "CalendarEventNotification" => r.notices = true,
             _ => {}
         }
     }
@@ -322,8 +316,7 @@ mod tests {
         let r = refresh_for(["EmailDelivery"]);
         assert!(r.new_mail && !r.folders);
         let r = refresh_for(["Email", "CalendarEvent", "FileNode", "Identity", "AddressBook"]);
-        assert!(r.folders && r.list && r.new_mail && r.calendar && r.files && r.identities && r.contacts && !r.notices);
+        assert!(r.folders && r.list && r.new_mail && r.calendar && r.files && r.identities && r.contacts);
         assert_eq!(refresh_for(["Unknown"]), Refresh::default());
-        assert!(refresh_for(["ShareNotification"]).notices);
     }
 }
