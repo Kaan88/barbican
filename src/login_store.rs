@@ -618,6 +618,7 @@ impl<'a> Store<'a> {
     }
 
     pub fn activate(&self, previous: &LoginId, observed: &LoginId, startup: bool) -> Result<LoginId, Error> {
+        if !crate::restore::valid_username(&observed.user) { return Err(Error::Read); }
         let (marker, index) = self.committed()?;
         let known = index.rows.iter().find(|row| row.key == previous.key && !row.conflict).ok_or(Error::Removed)?;
         if !known.descriptor_eq(previous) { return Err(Error::Read); }

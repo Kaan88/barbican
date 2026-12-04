@@ -23,7 +23,9 @@ use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay;
-use mdshared_ui::scroll;
+use mdshared_ui::{scroll::{self, BarOutcome, BarPointer, Bars}, viewport::Viewport};
+
+pub(super) const IMPORT_BAR_TIMER: &str = "mdmail.calendar.import-bar";
 use mdshared_ui::theme::Palette;
 use mdshared_ui::textfield::FieldInput;
 use serde_json::Value;
@@ -43,7 +45,7 @@ const SUB_W: f32 = 460.0;
 const INTERVALS: [&str; 5] = ["Every 15 minutes", "Every 30 minutes", "Every hour", "Every 6 hours", "Every day"];
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum DHit { Row(usize), All, Scroll, Target, Keep, Url, Name, Swatch(usize), Interval, Cancel, CheckResults, Ok, Card }
+pub enum DHit { Row(usize), All, Target, Keep, Url, Name, Swatch(usize), Interval, Cancel, CheckResults, Ok, Card }
 
 /// What a dialog asks of the page and the window.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,7 +86,7 @@ pub struct ImportDlg {
     pub error: Option<String>,
     first: usize,
     list: Rect,
-    grab: Option<f32>,
+    bar: BarPointer,
 }
 
 pub struct UrlDlg {
@@ -135,7 +137,7 @@ impl ImportDlg {
         let visible = (0..events.len()).collect();
         ImportDlg { file: file.to_string(), picked: vec![true; events.len()], rows, visible, failures: HashMap::new(), waiting: HashMap::new(), result: None,
             events: Arc::new(events), targets, target: 0, alerts, keep_alerts: true, busy: false, checking: false, error: None,
-            first: 0, list: Rect::default(), grab: None }
+            first: 0, list: Rect::default(), bar: BarPointer::new().timer_name(IMPORT_BAR_TIMER) }
     }
 
     fn count(&self) -> usize { self.picked.iter().filter(|p| **p).count() }
@@ -148,10 +150,13 @@ impl ImportDlg {
         scroll::scrollbar(self.list, self.visible.len() as f32, self.page_rows() as f32, self.first as f32)
     }
 
-    fn drag_thumb(&mut self, y: f32) -> bool {
-        let (Some(grab), Some((track, thumb))) = (self.grab, self.scrollbar()) else { return false };
-        let first = scroll::offset_for_thumb(track, thumb.h, y - grab, self.visible.len() as f32, self.page_rows() as f32).round() as usize;
-        self.scroll_to(first)
+    fn with_bar(&mut self, apply: impl FnOnce(&mut BarPointer, &mut Viewport, Bars) -> BarOutcome) -> BarOutcome {
+        let mut vp = Viewport::new((0.0, self.visible.len() as f64), (0.0, self.page_rows() as f64));
+        vp.offset.1 = self.first as f64;
+        let bars = (self.scrollbar(), None);
+        let out = apply(&mut self.bar, &mut vp, bars);
+        if out.scrolled { self.scroll_to(vp.offset.1.round() as usize); }
+        out
     }
 
     fn scroll_to(&mut self, first: usize) -> bool {
@@ -384,19 +389,33 @@ impl Dlg {
         if let Dialog::Subscribe(s) = &mut self.d { s.focus = k; }
     }
 
-    pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
-        if let Dialog::Import(d) = &mut self.d {
-            if d.grab.is_some() { return d.drag_thumb(y); }
+    pub fn bar_event<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>, event: &mdshared_ui::host::Event) -> bool {
+        use mdshared_ui::host::{Button, Event};
+        let Dialog::Import(d) = &mut self.d else { return false };
+        let out = d.with_bar(|bar, vp, bars| bar.input_event(cx, vp, bars, event));
+        if out.over {
+            if matches!(event, Event::Press { button: Button::Left, .. }) { self.pressed = None; }
+            if self.hover.take().is_some() { cx.request_redraw_all(); }
         }
+        out.taken()
+    }
+
+    pub fn bar_timer<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>) {
+        if let Dialog::Import(d) = &mut self.d {
+            let _ = d.with_bar(|bar, vp, bars| bar.on_timer(cx, vp, bars, IMPORT_BAR_TIMER));
+        }
+    }
+
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         let h = self.hit(x, y);
         let changed = h != self.hover;
         self.hover = h;
         changed
     }
 
-    pub fn cancel_grab(&mut self) -> bool {
+    pub fn cancel_bar(&mut self) -> bool {
         let Dialog::Import(d) = &mut self.d else { return false };
-        if d.grab.take().is_none() { return false; }
+        if !d.bar.cancel() { return false; }
         self.pressed = None;
         self.hover = None;
         true
@@ -405,27 +424,11 @@ impl Dlg {
     pub fn press(&mut self, x: f32, y: f32) -> DAct {
         let h = self.hit(x, y);
         self.pressed = h.clone();
-        if let (Some(DHit::Scroll), Dialog::Import(d)) = (&h, &mut self.d) {
-            if let Some((_, thumb)) = d.scrollbar() {
-                d.grab = Some(if thumb.contains(x, y) { y - thumb.y } else { thumb.h / 2.0 });
-                d.drag_thumb(y);
-                self.hover = Some(DHit::Scroll);
-            }
-        }
         if let (Some(DHit::Url | DHit::Name), Dialog::Subscribe(s)) = (&h, &mut self.d) { s.focus = if h == Some(DHit::Url) { 0 } else { 1 }; }
         DAct::Redraw
     }
 
     pub fn release(&mut self, x: f32, y: f32) -> DAct {
-        if let Dialog::Import(d) = &mut self.d {
-            if d.grab.is_some() {
-                d.drag_thumb(y);
-                d.grab = None;
-                self.pressed = None;
-                self.hover = self.hit(x, y);
-                return DAct::Redraw;
-            }
-        }
         let Some(p) = self.pressed.take() else { return DAct::None };
         if self.hit(x, y).as_ref() != Some(&p) { return DAct::Redraw; }
         let busy = self.busy();
@@ -706,8 +709,7 @@ impl Dlg {
             if !waiting { hits.push((DHit::Row(k), row)); }
         }
         if let Some((track, thumb)) = bar {
-            scroll::draw_scrollbar(p, pal, track, thumb, d.grab.is_some() || self.hover == Some(DHit::Scroll));
-            hits.push((DHit::Scroll, track));
+            scroll::draw_scrollbar(p, pal, track, thumb, d.bar.active().0);
         }
         self.hits.extend(hits);
         let mut y = lr.bottom() + 18.0;
@@ -791,7 +793,8 @@ impl Dlg {
     pub fn state_json(&self) -> Value {
         match &self.d {
             Dialog::Import(d) => serde_json::json!({"kind": "import", "file": d.file, "events": d.rows.len(), "picked": d.count(), "target": d.targets.get(d.target).map(|t| t.1.clone()),
-                "alerts": d.alerts, "keep_alerts": d.keep_alerts, "busy": d.busy || d.checking, "error": d.error, "first": d.first, "waiting": d.waiting.len()}),
+                "alerts": d.alerts, "keep_alerts": d.keep_alerts, "busy": d.busy || d.checking, "error": d.error, "first": d.first, "waiting": d.waiting.len(),
+                "destination_menu": self.drop.as_ref().is_some_and(Drop::is_open)}),
             Dialog::Url(u) => serde_json::json!({"kind": "import-url", "warning": crate::cal_extra::url_warning(u.url.text()), "busy": u.request.is_some(), "error": u.error}),
             Dialog::Subscribe(s) => serde_json::json!({"kind": "subscribe", "id": s.id, "url": s.url.text(), "name": s.name.text(), "color": super::calendar_page::EVENT_COLORS[s.color.min(7)].1,
                 "interval": crate::cal_extra::SUB_INTERVALS[s.interval.min(4)], "warning": crate::cal_extra::url_warning(s.url.text()), "busy": s.busy, "error": s.error}),
@@ -949,20 +952,26 @@ mod tests {
         let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
         let win = Rect::new(0.0, 0.0, 1200.0, 800.0);
         g.draw(&mut painter, &colours.pal, win, &Metrics::DEFAULT, false);
-        let Dialog::Import(state) = &g.d else { unreachable!() };
+        let Dialog::Import(state) = &mut g.d else { unreachable!() };
         let (track, thumb) = state.scrollbar().unwrap();
-        g.press(thumb.cx(), thumb.cy());
-        assert!(g.cancel_grab());
-        g.pointer_move(thumb.cx(), track.bottom());
-        assert_eq!(first(&g), 0, "movement after focus or capture loss does not drag the thumb");
-        g.press(thumb.cx(), thumb.cy());
-        assert!(g.pointer_move(thumb.cx(), track.bottom()));
-        g.release(thumb.cx(), track.bottom());
-        assert_eq!(first(&g), 19_994);
+        let now = Instant::now();
+        assert!(state.with_bar(|bar, vp, bars| bar.press(vp, bars, thumb.cx(), track.bottom() - 1.0, now)).scrolled);
+        assert_eq!(state.first, 6, "a track press pages once");
+        assert!(state.with_bar(|bar, vp, bars| bar.tick(vp, bars, now + scroll::REPEAT_DELAY)).scrolled);
+        assert_eq!(state.first, 12, "a held track repeats the page");
+        state.bar.cancel();
+        state.scroll_to(0);
+        assert!(state.with_bar(|bar, vp, bars| bar.press(vp, bars, thumb.cx(), thumb.cy(), now)).taken());
+        assert!(state.bar.cancel());
+        assert!(!state.with_bar(|bar, vp, bars| bar.pointer_move(vp, bars, thumb.cx(), track.bottom())).scrolled);
+        assert_eq!(state.first, 0, "movement after focus or capture loss does not drag the thumb");
+        assert!(state.with_bar(|bar, vp, bars| bar.press(vp, bars, thumb.cx(), thumb.cy(), now)).taken());
+        assert!(state.with_bar(|bar, vp, bars| bar.pointer_move(vp, bars, thumb.cx(), track.bottom())).scrolled);
+        assert!(state.with_bar(|bar, _, bars| bar.release(bars, thumb.cx(), track.bottom())).taken());
+        assert_eq!(state.first, 19_994);
+        assert!(state.bar.held().is_none());
         g.draw(&mut painter, &colours.pal, win, &Metrics::DEFAULT, false);
         assert!(g.hits.iter().any(|(h, _)| *h == DHit::Row(19_999)));
-        let Dialog::Import(state) = g.d else { unreachable!() };
-        assert!(state.grab.is_none());
     }
 
     /// The subscription dialog's address and name undo and redo as every one-line field does.

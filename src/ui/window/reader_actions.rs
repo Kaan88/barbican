@@ -769,6 +769,7 @@ impl Shell {
                 self.focus.focus(Fid::Reader);
                 let mut d = crate::ui::code_dialog::CodeDialog::new(p, back, card);
                 d.show = show;
+                d.wait_for_frame(cx.next_frame());
                 self.rx.code = Some(d);
                 self.popup_opened(cx);
             }
@@ -805,7 +806,8 @@ impl Shell {
     pub(super) fn code_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(d) = self.rx.code.as_mut() else { return false };
         if matches!(event, Event::Focus(false)) {
-            d.invalidate_frames();
+            d.lose_press();
+            d.invalidate_frames(cx.next_frame());
             cx.request_redraw_all();
             return false;
         }
@@ -820,11 +822,7 @@ impl Shell {
         let automation = native.is_none() && self.background;
         if native.is_none() && !automation { return true; }
         let input = native.unwrap_or_else(|| crate::ui::code_dialog::InputTime::new(cx.now(), None));
-        if !d.fresh(input) {
-            if matches!(event, Event::Release { button: Button::Left, .. }) { d.lose_press(); }
-            if matches!(event, Event::Key(_) | Event::Press { .. }) { cx.request_redraw_all(); }
-            return true;
-        }
+        let previous_focus = d.focus;
         let answer = match event {
             Event::Key(k) => k.name.as_ref().and_then(|name| d.key(name, k.mods, k.repeat, input,
                 automation || crate::ui::code_dialog::native_keyboard(cx.window()))),
@@ -835,6 +833,7 @@ impl Shell {
             Event::Text(_) => None,
             _ => return false,
         };
+        if d.focus != previous_focus { d.wait_for_frame(cx.next_frame()); }
         if let Some(a) = answer { self.code_answer(cx, a); }
         cx.request_redraw_all();
         true

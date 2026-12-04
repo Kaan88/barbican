@@ -63,7 +63,7 @@ fn older_draft_rows(accounts: &[Account], entries: &[crate::recovery::Entry], se
             for a in destinations() {
                 let auth = if a.login.kind == "oauth" { "Single sign-on" } else { "Password" };
                 let detail = format!("{} · {auth}", a.login.server);
-                rows.push(button(format!("recovery.move:{}:{}", draft.id, a.login.user.clone(), detail, "Restore here"));
+                rows.push(button(format!("recovery.move:{}:{}", draft.id, a.login.key), a.login.user.clone(), detail, "Restore here"));
             }
         } else if destinations().next().is_some() {
             rows.push(button(format!("recovery.choose:{}", draft.id), format!("Restore {subject}"), String::new(), "Choose account"));
@@ -752,16 +752,6 @@ impl Shell {
             cx.request_redraw_all();
             return;
         }
-        if key == "ai.suggest.claude" {
-            if let Some(anchor) = page.assistant_trailing("ai.claudeModel") {
-                let items = crate::assistant::config::CLAUDE_MODELS.iter().enumerate().map(|(i, (id, label))| {
-                    Item::new(Pick::AssistantSettingsModel(i), menu::escape_access(label)).hint(*id)
-                }).collect();
-                self.menu = Some(Menu::new(items, anchor.x, anchor.bottom(), false).min_width(220.0).into());
-                cx.request_redraw_all();
-            }
-            return;
-        }
         let Some(check) = ai_setup::Check::of(key) else { return };
         let Some(mut form) = page.ai_form.clone() else { return };
         page.cancel_ai_check();
@@ -780,15 +770,6 @@ impl Shell {
             let models = (ok && check == ai_setup::Check::Models).then_some(form.anthropic_model_list);
             post::hop(move |sh, cx| sh.finish_assistant_check(cx, key, &token, message, Some(ok), models));
         });
-    }
-
-    pub(super) fn choose_claude_settings_model(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
-        let Some(page) = self.settings_page.as_mut() else { return };
-        let Some(row) = page.row_by_key("ai", "ai.claudeModel") else { return };
-        let Some((model, _)) = crate::assistant::config::CLAUDE_MODELS.get(i) else { return };
-        let act = page.apply(row as u32, mdshared_ui::settings::Value::Text((*model).into()));
-        self.settings_act(cx, act);
-        cx.request_redraw_all();
     }
 
     fn finish_assistant_check(
@@ -838,6 +819,7 @@ impl Shell {
         let ours = |x: f32, y: f32| content.contains(x, y) || side.contains(x, y);
         let keyed = self.focus.focused() == Some(Fid::Settings);
         let page = self.settings_page.as_mut().unwrap();
+        if matches!(event, Event::Focus(false)) && page.form.close_combo() { cx.request_redraw_all(); }
         // the multi-line editor's text area: its presses, typing, menus and input method
         if let Some(area) = page.lines_area(self.m.text, cx.scale()) {
             let l = page.lines.as_mut().unwrap();
@@ -955,10 +937,11 @@ impl Shell {
             // keys only while the keyboard is on the page (not on the rail, the tree or the search)
             Event::Key(ref k) if self.focus.focused() == Some(Fid::Settings) => {
                 let Some(name) = k.name.clone() else { return false };
-                // F6 and the window's own shortcuts are not the page's
-                if matches!(name, KeyName::F(_)) { return false; }
+                let combo_key = page.combo_activation_key(&name, k.mods);
+                // Leave the other function keys with the window.
+                if matches!(name, KeyName::F(_)) && !combo_key { return false; }
                 if name == KeyName::Escape && !self.status.is_empty() { self.status.clear(); cx.request_redraw_all(); return true; }
-                if k.repeat && page.repeats_activation(&name) { return true; }
+                if k.repeat && (combo_key || page.repeats_activation(&name)) { return true; }
                 page.key(&name, k.mods, k.text.as_deref())
             }
             Event::Text(ref t) if self.focus.focused() == Some(Fid::Settings) => {
@@ -1049,7 +1032,7 @@ impl Shell {
         }
         let page = self.settings_page.as_mut().unwrap();
         let out = match sub {
-            "open" | "state" => json!({"tab": page.tab_id(), "store": page.store, "tabs": page.tabs.len(), "status": self.status}).to_string(),
+            "open" | "state" => json!({"tab": page.tab_id(), "store": page.store, "tabs": page.tabs.len(), "popup": page.dropdown_open(), "status": self.status}).to_string(),
             "tabs" => page.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>().join(" "),
             // `scroll DY`: the page's rows by DY px (positive goes down), as the wheel over them
             "scroll" => match arg.parse::<f32>() {

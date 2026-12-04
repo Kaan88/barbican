@@ -266,6 +266,11 @@ button.rail-btn { border: 0; padding: 0; background: transparent; }
 .mi.strong { background: var(--accent); color: var(--on-accent); }
 .mi.strong > .lead, .mi.strong .hint { color: var(--on-accent); }
 .mi.off { color: var(--faint); } .mi.off > .lead { color: var(--faint); }
+.editable-combo { position: relative; }
+.editable-combo > .ic { margin-left: auto; }
+.editable-combo:has(> .menu:not([hidden])) { border-color: var(--accent); }
+.editable-combo > .menu { left: -1px; top: calc(100% + 5px); min-width: calc(100% + 2px); }
+.editable-combo > .menu.above { top: auto; bottom: calc(100% + 5px); }
 .mi.danger { color: var(--error-ink); } .mi.danger > .lead { color: var(--error-ink); }
 .msep { height: var(--menu-sep); position: relative; }
 .msep::after { content: ""; position: absolute; left: 0; right: 0; top: calc(var(--menu-sep) / 2); height: 1px; background: var(--popup-line); }

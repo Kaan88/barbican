@@ -431,7 +431,7 @@ const SAVE_TOKEN_ERROR: &str = "Could not save the renewed sign-in. mdmail is us
 struct Rotation {
     previous: String,
     current: String,
-    last_try: Instant,
+    retrying: bool,
 }
 
 static ROTATIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Rotation>>> =
@@ -449,9 +449,7 @@ fn persist_rotation(store: &crate::login_store::Store<'_>, key: &str, rotation: 
 fn flush_rotation(store: &crate::login_store::Store<'_>, key: &str) -> bool {
     let Some(rotation) = ROTATIONS.lock().unwrap().get(key).cloned() else { return true; };
     let ok = persist_rotation(store, key, &rotation).is_ok();
-    let mut pending = ROTATIONS.lock().unwrap();
-    if ok { pending.remove(key); }
-    else if let Some(rotation) = pending.get_mut(key) { rotation.last_try = Instant::now(); }
+    if ok { ROTATIONS.lock().unwrap().remove(key); }
     ok
 }
 
@@ -459,6 +457,7 @@ pub fn flush_saved_tokens(key: &str) -> Option<&'static str> {
     let pending = ROTATIONS.lock().unwrap().contains_key(key);
     if !pending { return None; }
     let saved = RefreshLock::acquire().is_some_and(|_lock| flush_rotation(&login_store(), key));
+    if !saved { retry_pending(key); }
     (!saved).then_some(SAVE_TOKEN_ERROR)
 }
 
@@ -466,14 +465,14 @@ pub fn retry_pending(key: &str) {
     {
         let mut pending = ROTATIONS.lock().unwrap();
         let Some(rotation) = pending.get_mut(key) else { return; };
-        if rotation.last_try.elapsed() < Duration::from_secs(10) { return; }
-        rotation.last_try = Instant::now();
+        if rotation.retrying { return; }
+        rotation.retrying = true;
     }
     let key = key.to_owned();
-    std::thread::spawn(move || {
-        if flush_saved_tokens(&key).is_some() {
-            crate::ui::post::hop(move |sh, cx| sh.oauth_storage_warning(cx, &key, SAVE_TOKEN_ERROR));
-        }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(10));
+        if !ROTATIONS.lock().unwrap().contains_key(&key) { break; }
+        if RefreshLock::acquire().is_some_and(|_lock| flush_rotation(&login_store(), &key)) { break; }
     });
 }
 
@@ -486,6 +485,7 @@ pub fn refresh_for(t: &Tokens, defer_save: bool) -> Result<Tokens, String> {
     let result = refresh_saved(&login_store(), &HttpServer, t, defer_save);
     if matches!(result, Ok((_, false))) {
         let key = t.user.clone();
+        retry_pending(&key);
         crate::ui::post::hop(move |sh, cx| sh.oauth_storage_warning(cx, &key, SAVE_TOKEN_ERROR));
     }
     result.map(|(tokens, _)| tokens)
@@ -512,9 +512,9 @@ fn refresh_saved(store: &crate::login_store::Store<'_>, server: &dyn TokenServer
             Ok(tokens) => {
                 let next = tokens.refresh.as_deref().unwrap_or(&used);
                 if disk != next {
-                    ROTATIONS.lock().unwrap().insert(key.clone(), Rotation {
-                        previous: disk.into(), current: next.into(), last_try: Instant::now(),
-                    });
+                    let mut pending = ROTATIONS.lock().unwrap();
+                    let retrying = pending.get(key).is_some_and(|rotation| rotation.retrying);
+                    pending.insert(key.clone(), Rotation { previous: disk.into(), current: next.into(), retrying });
                 }
                 return Ok((tokens, defer_save || flush_rotation(store, key)));
             }

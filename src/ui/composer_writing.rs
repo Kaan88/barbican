@@ -1,5 +1,6 @@
 use crate::assistant::{config, prompts::{self, ComposeDetails, ComposeDoc, Job}, sse::Cancel};
 use mdshared_ui::{
+    combo::{self, ComboBox, InputOutcome},
     controls::{button, field::{self, FramedField}},
     gfx::{Face, Painter, Rect},
     host::{Button, Cx, Event},
@@ -35,7 +36,7 @@ pub struct Target {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Choice { Service, Tone, Language }
+pub enum Choice { Service, Tone }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
@@ -80,7 +81,10 @@ pub struct Popup {
     tone: usize,
     ask: TextArea,
     custom: Input,
-    language: Input,
+    language: ComboBox,
+    language_input: FieldInput,
+    language_rect: Rect,
+    language_arrow_hovered: bool,
     output: TextArea,
     job: Option<Job>,
     running: Option<Running>,
@@ -118,14 +122,16 @@ impl Popup {
         }
         let service = config::pick_provider(&settings, None).and_then(|p| services.iter().position(|s| s.id == p.id))
             .or_else(|| (!services.is_empty()).then_some(0));
-        let language = Input::new("mdmail.field.ai-language", "Language", prompts::translate_to(&settings));
+        let mut language = ComboBox::new(LANGUAGES.iter().copied()).with_undo().with_check(true).with_placeholder("Language");
+        language.set_text(prompts::translate_to(&settings));
         Self {
             target, settings, services, service, tone: 0,
             ask: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus)
                 .placeholder("What should the email say? e.g. accept, but ask to move it to Friday")
                 .timer_name("mdmail.area.ai-ask"),
             custom: Input::new("mdmail.field.ai-rewrite", "Or say how to change it…", ""),
-            language,
+            language, language_input: crate::ui::textin::input("mdmail.field.ai-language"),
+            language_rect: Rect::default(), language_arrow_hovered: false,
             output: TextArea::new().read_only(true).tab_key(TabKey::MoveFocus).timer_name("mdmail.area.ai-output"),
             job: None, running: None, answer: String::new(), error: String::new(), copied: false, demo,
             focus: if service.is_some() { Control::Ask } else { Control::Settings },
@@ -138,7 +144,7 @@ impl Popup {
     pub fn open_job(&self, entry: Entry) -> Option<Job> {
         match entry {
             Entry::Open => None,
-            Entry::Translate => Some(Job::Translate { lang: self.language.field.text().trim().into() }),
+            Entry::Translate => Some(Job::Translate { lang: self.language.text().trim().into() }),
             Entry::Rewrite(id) => prompts::rewrite(id).map(|how| Job::Rewrite { how: how.into() }),
         }
     }
@@ -147,7 +153,6 @@ impl Popup {
         match choice {
             Choice::Service => self.services.iter().map(|p| p.title.clone().unwrap_or_else(|| format!("{} · {}", p.label, p.model))).collect(),
             Choice::Tone => TONES.iter().map(|(label, _)| (*label).into()).collect(),
-            Choice::Language => LANGUAGES.iter().map(|lang| (*lang).into()).collect(),
         }
     }
 
@@ -155,7 +160,6 @@ impl Popup {
         match choice {
             Choice::Service if index < self.services.len() => self.service = Some(index),
             Choice::Tone if index < TONES.len() => self.tone = index,
-            Choice::Language if index < LANGUAGES.len() => self.language.field.field_mut().set_text(LANGUAGES[index]),
             _ => {}
         }
     }
@@ -167,6 +171,7 @@ impl Popup {
             return;
         }
         if let Some(run) = self.running.take() { run.cancel.cancel(); }
+        self.language.focus_lost();
         self.job = Some(job.clone());
         self.answer.clear();
         self.output.set_text("");
@@ -243,7 +248,7 @@ impl Popup {
             Control::Rewrite(id) => rewrite(prompts::rewrite(id).unwrap_or("")),
             Control::ChangeTone => rewrite(prompts::rewrite(TONES[self.tone].1).unwrap_or("")),
             Control::CustomRewrite if !self.custom.field.text().trim().is_empty() => rewrite(self.custom.field.text().trim()),
-            Control::Translate if !self.language.field.text().trim().is_empty() => Action::Start(Job::Translate { lang: self.language.field.text().trim().into() }),
+            Control::Translate if !self.language.text().trim().is_empty() => Action::Start(Job::Translate { lang: self.language.text().trim().into() }),
             Control::Choose(choice) => self.parts.iter().find(|(id, _, _)| *id == control)
                 .map_or(Action::Stay, |(_, rect, _)| Action::Choose(choice, *rect)),
             Control::Replace if self.can_replace() => Action::Replace,
@@ -278,8 +283,8 @@ impl Popup {
             if !key.repeat {
                 match key.name {
                     Some(KeyName::Escape) if !self.ask.menu_open() && !self.output.menu_open()
-                        && !self.custom.input.menu_open() && !self.language.input.menu_open() => return Action::Close,
-                    Some(KeyName::Tab) => {
+                        && !self.custom.input.menu_open() && !self.language_input.menu_open() && !self.language.is_open() => return Action::Close,
+                    Some(KeyName::Tab) if !self.language_input.menu_open() => {
                         let stops: Vec<_> = self.parts.iter().filter(|(_, _, enabled)| *enabled).map(|(c, _, _)| *c).collect();
                         if !stops.is_empty() {
                             let start = stops.iter().position(|c| *c == self.focus);
@@ -290,12 +295,12 @@ impl Popup {
                                 None => stops[0],
                             };
                         }
+                        if self.focus != Control::Language { self.language.focus_lost(); }
                         return Action::Stay;
                     }
                     Some(KeyName::Enter) if self.service.is_some() => match self.focus {
                         Control::Ask if key.mods.ctrl => return self.act(Control::Write),
                         Control::Custom => return self.act(Control::CustomRewrite),
-                        Control::Language => return self.act(Control::Translate),
                         _ => {}
                     },
                     _ => {}
@@ -303,14 +308,27 @@ impl Popup {
             }
         }
         let context_open = self.ask.menu_open() || self.output.menu_open()
-            || self.custom.input.menu_open() || self.language.input.menu_open();
+            || self.custom.input.menu_open() || self.language_input.menu_open() || self.language.is_open();
         if !context_open && matches!(event, Event::Press { x, y, .. } if !self.bounds.contains(*x, *y)) {
             return Action::Close;
         }
-        for (control, input) in [(Control::Custom, &mut self.custom), (Control::Language, &mut self.language)] {
-            if input.rect.w <= 0.0 { continue; }
-            let out = input.field.on_event(cx, &mut input.input, input.rect, self.focus == control, event);
-            if matches!(out, FieldOutcome::Focus) { self.focus = control; self.keyboard = false; }
+        match *event {
+            Event::PointerMove { x, y } => self.language_arrow_hovered = self.language.arrow_rect(self.language_rect).contains(x, y),
+            Event::PointerLeave => self.language_arrow_hovered = false,
+            _ => {}
+        }
+        if self.language_rect.w > 0.0 {
+            match self.language.on_event(cx, &mut self.language_input, self.language_rect, self.focus == Control::Language, event) {
+                InputOutcome::Focus => { self.focus = Control::Language; self.keyboard = false; return Action::Stay; }
+                InputOutcome::Entered => return self.act(Control::Translate),
+                InputOutcome::Chosen(_) => return Action::Stay,
+                out if out.taken() => return Action::Stay,
+                _ => {}
+            }
+        }
+        if self.custom.rect.w > 0.0 {
+            let out = self.custom.field.on_event(cx, &mut self.custom.input, self.custom.rect, self.focus == Control::Custom, event);
+            if matches!(out, FieldOutcome::Focus) { self.focus = Control::Custom; self.keyboard = false; }
             if out.taken() { return Action::Stay; }
         }
         for (control, rect, text) in [
@@ -344,7 +362,7 @@ impl Popup {
         self.ask.on_timer(cx, area(self.ask_rect, scale), name).taken()
             || self.output.on_timer(cx, area(self.output_rect, scale), name).taken()
             || self.custom.field.on_timer(cx, &mut self.custom.input, self.custom.rect, name).taken()
-            || self.language.field.on_timer(cx, &mut self.language.input, self.language.rect, name).taken()
+            || self.language.on_timer(cx, &mut self.language_input, self.language_rect, name).taken()
     }
 
     fn button(&mut self, p: &mut Painter, pal: &Palette, r: Rect, id: Control, label: &str, kind: button::Kind, enabled: bool) {
@@ -364,7 +382,7 @@ impl Popup {
         self.ask_rect = Rect::default();
         self.output_rect = Rect::default();
         self.custom.rect = Rect::default();
-        self.language.rect = Rect::default();
+        self.language_rect = Rect::default();
         let w = 368.0f32.min(window.w - 16.0);
         let h: f32 = if self.service.is_none() { 151.0 } else if self.job.is_some() { 333.0 } else { 365.0 };
         let x = (anchor.right() - w).clamp(window.x + 8.0, (window.right() - w - 8.0).max(8.0));
@@ -431,22 +449,22 @@ impl Popup {
         p.text(Face::Ui, 13.0, x, y + 276.0, "Tone", pal.muted, 36.0);
         self.button(p, pal, r(39.0, 262.0, 140.0), Control::Choose(Choice::Tone), TONES[self.tone].0, Secondary, true);
         self.button(p, pal, r(w - 100.0, 262.0, 100.0), Control::ChangeTone, "Change tone", Secondary, true);
-        for (id, rect) in [(Control::Custom, r(0.0, 296.0, w - 84.0)), (Control::Language, r(0.0, 330.0, w - 120.0))] {
-            let input = if id == Control::Custom { &mut self.custom } else { &mut self.language };
-            input.rect = rect;
-            let focused = self.focus == id;
-            field::draw(p, pal, rect, &mut input.field, field::Look { focused, ..Default::default() }, super::caret::on(focused, rect));
-            self.parts.push((id, rect, true));
-            if id == Control::Custom {
-                self.button(p, pal, r(w - 77.0, 296.0, 77.0), Control::CustomRewrite, "Rewrite", Secondary, true);
-            }
-        }
-        self.button(p, pal, r(w - 114.0, 330.0, 28.0), Control::Choose(Choice::Language), "", Secondary, true);
-        p.icon(super::icons::DOWN, 12.0, x + w - 100.0, y + 344.0, pal.text);
+        self.custom.rect = r(0.0, 296.0, w - 84.0);
+        let focused = self.focus == Control::Custom;
+        field::draw(p, pal, self.custom.rect, &mut self.custom.field, field::Look { focused, ..Default::default() }, super::caret::on(focused, self.custom.rect));
+        self.parts.push((Control::Custom, self.custom.rect, true));
+        self.button(p, pal, r(w - 77.0, 296.0, 77.0), Control::CustomRewrite, "Rewrite", Secondary, true);
+        self.language_rect = r(0.0, 330.0, w - 86.0);
+        let focused = self.focus == Control::Language;
+        combo::draw_combo(p, pal, self.language_rect, &mut self.language, combo::Look {
+            focused, hovered_arrow: self.language_arrow_hovered, ..Default::default()
+        }, super::caret::on(focused, self.language_rect));
+        self.parts.push((Control::Language, self.language_rect, true));
         self.button(p, pal, r(w - 80.0, 330.0, 80.0), Control::Translate, "Translate", Secondary, true);
         self.ask.draw_menu(p, pal, window);
         self.custom.input.draw_menu(p, pal, window);
-        self.language.input.draw_menu(p, pal, window);
+        combo::draw_combo_menu(p, pal, &mut self.language, window);
+        self.language_input.draw_menu(p, pal, window);
     }
 }
 

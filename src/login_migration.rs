@@ -96,7 +96,7 @@ fn migrate_keys(dir: &Path, rows: &[LoginId], row: &LoginId) -> io::Result<()> {
         }
         let chat = |_: &LoginId, name: &str| crate::chat_file(name).to_lowercase();
         if uniquely_owned(rows, row, &chat(row, user), chat) {
-            migrate_file(&dir.join(crate::chat_file(user)), &dir.join(crate::chat_file(&row.key)))?;
+            migrate_chat(&dir.join(crate::chat_file(user)), &dir.join(crate::chat_file(&row.key)))?;
         }
         let legacy_login = |row: &LoginId, name: &str| crate::assistant::logins::login_key(&row.server, name);
         let old = legacy_login(row, user);
@@ -131,6 +131,18 @@ fn migrate_keys(dir: &Path, rows: &[LoginId], row: &LoginId) -> io::Result<()> {
 fn migrate_file(from: &Path, to: &Path) -> io::Result<()> {
     if !from.exists() || to.exists() { return Ok(()); }
     std::fs::rename(from, to)
+}
+
+fn migrate_chat(from: &Path, to: &Path) -> io::Result<()> {
+    if !from.exists() || from == to { return Ok(()); }
+    if !to.exists() { return std::fs::rename(from, to); }
+    let Some(old) = serde_json::from_str::<Vec<Value>>(&std::fs::read_to_string(from)?).ok() else { return Ok(()); };
+    let Some(mut saved) = serde_json::from_str::<Vec<Value>>(&std::fs::read_to_string(to)?).ok() else { return Ok(()); };
+    if !saved.ends_with(&old) {
+        saved.extend(old);
+        crate::settings::write_text(to, &serde_json::to_string(&saved)?)?;
+    }
+    std::fs::remove_file(from)
 }
 
 /// Account-ID keyed state can only be attributed once a server session supplies its IDs.
@@ -199,9 +211,13 @@ fn principal_and_saved_username_both_contribute_to_migrated_account_data() {
     let notes = crate::assistant::memory::Store::directory(&dir);
     for user in row.names() {
         notes.add(&crate::assistant::logins::login_key(&row.server, user), user).unwrap();
+        let chat = serde_json::json!([{"u":user}]);
+        crate::settings::write_text(&dir.join(crate::chat_file(user)), &chat.to_string()).unwrap();
     }
     migrate_keys(&dir, std::slice::from_ref(&row), &row).unwrap();
     assert_eq!(notes.notes(&row.key).unwrap(), [row.user.clone(), row.aliases[0].clone()]);
+    let chat: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(crate::chat_file(&row.key))).unwrap()).unwrap();
+    assert_eq!(chat, serde_json::json!([{"u":row.user},{"u":row.aliases[0]}]));
     let updated: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(updated["acked"][&row.key], serde_json::json!({"a":10,"b":20}));
     assert_eq!(updated["lastCheck"][&row.key], 20);

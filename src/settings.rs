@@ -1882,9 +1882,11 @@ pub(crate) fn migrate_account_scope(before: &str, after: &str, legacy_preferred:
             let old = crate::folders::appearance_map(s.prefs.get(key), before).cloned();
             if let Some(old) = old {
                 let mut value = crate::folders::with_appearance_map(s.prefs.get(key), before, Value::Null);
-                if crate::folders::appearance_map(Some(&value), after).is_none() {
-                    value = crate::folders::with_appearance_map(Some(&value), after, old);
+                let mut merged = old.as_object().cloned().unwrap_or_default();
+                if let Some(current) = crate::folders::appearance_map(Some(&value), after).and_then(Value::as_object) {
+                    merged.extend(current.clone());
                 }
+                value = crate::folders::with_appearance_map(Some(&value), after, Value::Object(merged));
                 s.prefs.insert(key.into(), value);
                 changed = true;
             }

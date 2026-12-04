@@ -426,16 +426,17 @@ impl Client {
 
     pub fn login_descriptor(&self, server: &str, typed: &str) -> crate::oauth::LoginId {
         let oauth = self.oauth.is_some();
+        let principal = self.session["username"].as_str().unwrap_or("");
         let mut accounts = vec![self.account.clone()];
         accounts.extend(self.session["accounts"].as_object().into_iter().flat_map(|map| map.keys().cloned()));
         accounts.extend(self.session["primaryAccounts"].as_object().into_iter().flat_map(|map| map.values().filter_map(Value::as_str).map(str::to_owned)));
         accounts.sort();
         accounts.dedup();
         crate::oauth::LoginId {
-            key: String::new(), user: self.username.clone(),
+            key: String::new(), user: principal.to_owned(),
             server: crate::login_store::canonical_server(server),
             kind: if oauth { "oauth".into() } else { "password".into() }, accounts,
-            aliases: (!oauth && !typed.is_empty() && typed != self.username).then(|| typed.to_owned()).into_iter().collect(),
+            aliases: (!oauth && !typed.is_empty() && typed != principal).then(|| typed.to_owned()).into_iter().collect(),
             conflict: false, sign_again: false, legacy_source: None, legacy_unbound: false,
         }
     }
@@ -2498,6 +2499,7 @@ impl Client {
 fn an_oauth_login_descriptor_uses_the_jmap_username_instead_of_the_hint() {
     let mut bob = Client::fake("https://mx.example.test", "b1", &[], |_| unreachable!());
     bob.username = "bob".into();
+    bob.session["username"] = json!("bob");
     bob.oauth = Some(Arc::new(std::sync::Mutex::new(crate::oauth::Tokens {
         access: "fixture".into(), refresh: Some("fixture".into()), expires: None,
         token_endpoint: "https://mx.example.test/token".into(), client_id: "fixture".into(), user: String::new(),
@@ -2505,6 +2507,21 @@ fn an_oauth_login_descriptor_uses_the_jmap_username_instead_of_the_hint() {
     let id = bob.login_descriptor("https://mx.example.test/Case", "alice");
     assert_eq!((&*id.user, &*id.kind, &*id.server), ("bob", "oauth", "https://mx.example.test/Case"));
     assert_eq!(id.accounts, ["b1"]);
+}
+
+#[test]
+fn a_password_login_uses_the_reported_principal_and_keeps_the_authentication_alias() {
+    let mut c = Client::fake("https://mx.example.test", "personal", &[], |_| unreachable!());
+    c.session["username"] = json!("Principal");
+    let id = c.login_descriptor(&c.base, "alias@example.test");
+    assert_eq!(id.user, "Principal");
+    assert_eq!(id.aliases, ["alias@example.test"]);
+    c.session["accounts"] = json!({"shared":{}});
+    let granted = c.login_descriptor(&c.base, "alias@example.test");
+    assert!(id.descriptor_eq(&granted));
+    assert_ne!(id.accounts, granted.accounts);
+    c.session["username"] = Value::Null;
+    assert!(c.login_descriptor(&c.base, "alias@example.test").user.is_empty());
 }
 
 /// Body value limit when a message is opened (what the first Email/get asks for).

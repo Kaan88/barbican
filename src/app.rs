@@ -89,6 +89,7 @@ pub fn begin_session_for(st: &Shared, mut c: jmap::Client, server: &str, user: &
     if !is_attempt(gen) { return Err("Sign-in cancelled.".into()); }
     let mut shared = st.lock().unwrap();
     let mut descriptor = c.login_descriptor(server, user);
+    if !restore::valid_username(&descriptor.user) { return Err("The JMAP session did not identify the signed-in principal.".into()); }
     let failed = |_| "The saved sign-in could not be updated. Check Manage accounts and try again.".to_owned();
     let login = if let Some(previous) = restored {
         let id = oauth::LoginId::from_entry(previous);

@@ -1450,6 +1450,15 @@ impl Shell {
             self.cal_act(cx, act);
             return true;
         }
+        // An open dropdown takes its outside press before the import list can page.
+        if !page.has_ask_pub() && page.dlg.as_mut().is_some_and(|d| d.bar_event(cx, event)) {
+            if matches!(event, Event::Press { .. }) {
+                self.focus.focus(Fid::Calendar);
+                self.focus.pointer_used();
+            }
+            if matches!(event, Event::PointerMove { .. }) { cx.set_cursor(Cursor::Default); }
+            return true;
+        }
         // the editor's notes: a text area of the toolkit, given every event first
         let asking = page.has_ask_pub();
         if let Some(ed) = page.editor.as_mut().filter(|e| !asking && !e.overlay_open()) {
