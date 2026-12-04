@@ -12,6 +12,7 @@ mod centre;
 mod assistant_panel;
 mod composing;
 mod dock;
+pub(super) mod file_drop;
 mod contacts_view;
 mod admin_view;
 mod files_view;
@@ -290,6 +291,7 @@ pub struct Shell {
     caret_blink_bg: bool,
     shots: Vec<(PathBuf, Sender<String>)>,
     status: String,
+    file_drop: file_drop::DropUi,
     /// The status line's text as toasts (`window/toasts.rs`).
     toasts: toasts::Toasts,
     /// The tooltip of the control under the pointer or the keyboard (`window/tips.rs`).
@@ -504,6 +506,7 @@ impl Shell {
             caret_blink_bg: false,
             shots: Vec::new(),
             status: String::new(),
+            file_drop: file_drop::DropUi::default(),
             toasts: toasts::Toasts::new(),
             tips: tips::Tips::default(),
             dock: dock::Dock::default(),
@@ -867,6 +870,7 @@ impl Shell {
             focus::draw_ring(p, &pal, cancel, 4.0);
         }
         let (w, h) = cx.size();
+        self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
     }
 
@@ -1002,7 +1006,11 @@ impl Shell {
         self.flush_calendar_task(cx);
         // and the settings view, which shows the account's lines (U8)
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
-        if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
+        if let Some(mut c) = self.composer.take() {
+            c.cancel_body_ime(cx);
+            crate::compose::reset();
+            crate::autosave::reset();
+        }
         // parked drafts are this account's (on its server: a switch waits until they are saved)
         self.dock = dock::Dock::default();
         self.files_reset(cx);
@@ -3072,12 +3080,13 @@ impl Shell {
     /// The input method follows the caret, including geometry changes while focus stays put.
     /// The host ignores duplicate rectangles and reapplies them when the window's scale changes.
     fn sync_ime(&mut self, cx: &mut Cx<'_, Msg>) {
-        let body = self.focus.focused() == Some(Fid::Comp(super::composer::Part::Body))
+        let rich = self.composer.as_ref().is_some_and(|c| c.rich_body_active());
+        let rich_has_input = self.focus.focused() == Some(Fid::Comp(super::composer::Part::Body))
             && cx.focused() && self.view == RailItem::Mail && self.menu.is_none()
             && !self.ai_has_keyboard()
             && self.composer.as_ref().is_some_and(|c| c.writing.is_none() && c.busy.is_none());
-        if !body {
-            if let Some(c) = self.composer.as_mut() { c.cancel_body_ime(cx); }
+        if let Some(c) = self.composer.as_mut() {
+            if rich_has_input { c.flush_body_ime(cx); } else { c.cancel_body_ime(cx); }
         }
         if let Some(popup) = self.composer.as_ref().and_then(|c| c.writing.as_ref()).filter(|_| self.view == RailItem::Mail) {
             self.ime = None;
@@ -3090,18 +3099,23 @@ impl Shell {
             return;
         }
         let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
-        let composer_body = matches!(want, Some(Fid::Comp(super::composer::Part::Body)));
-        if want == self.ime && !composer_body { return; }
+        if matches!(want, Some(Fid::Comp(super::composer::Part::Body))) {
+            if let Some(area) = body_ime_update(self.comp_caret, rich, rich_has_input) {
+                self.ime = want;
+                cx.set_ime_focus(area);
+            }
+            return;
+        }
+        if want == self.ime { return; }
         let caret = match want {
             Some(Fid::Search) => self.frame(cx).search.map(|r| self.search.text_rect(r)),
             Some(Fid::Comp(super::composer::Part::Field(f))) => self.composer.as_ref().and_then(|k| k.rect(super::composer::Part::Field(f)).map(|r| k.fields[f as usize].0.text_rect(r))),
-            Some(Fid::Comp(super::composer::Part::Body)) if body => self.comp_caret,
             Some(Fid::Comp(super::composer::Part::Find)) => self.composer.as_ref().and_then(|k| Some(k.find.as_ref()?.0.text_rect(k.rect(super::composer::Part::Find)?))),
             Some(Fid::Comp(_)) => None,
             Some(Fid::Sign(p @ signin::Part::Field(f))) => self.signin.rect(p).map(|r| self.signin.fields[f as usize].0.text_rect(r)),
             _ => None,
         };
-        if want.is_some() && caret.is_none() && !composer_body { return; }
+        if want.is_some() && caret.is_none() { return; }
         self.ime = want;
         cx.set_ime_focus(caret);
     }
@@ -3112,6 +3126,7 @@ impl Shell {
     fn automation(&mut self, cx: &mut Cx<'_, Msg>, line: &str, reply: &Sender<String>) -> Option<String> {
         let (cmd, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
         let rest = rest.trim();
+        if cmd == "drop-files" && self.demo { return Some(self.file_drop_command(cx, rest)); }
         if self.account_transition_active() {
             if cmd == "switch-cancel" {
                 self.cancel_account_transition(cx);
@@ -3121,6 +3136,13 @@ impl Shell {
             if !matches!(cmd, "shell" | "screenshot") { return Some("Account change in progress.".into()); }
         }
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
+        if cmd == "drop-hover" && self.demo {
+            return Some(match rest {
+                "enter" | "leave" => { self.file_hover(cx, file_drop::DropSource::Host, rest == "enter"); "ok".into() }
+                "state" => format!("hover {}", self.file_drop.hovered()),
+                _ => "usage: drop-hover enter|leave|state".into(),
+            });
+        }
         if super::framerec::recording() { super::framerec::event(&format!("cmd {}", line.trim())); }
         if cmd == "rec" { return Some(super::framerec::command(rest)); }
         if cmd == "fixture-contacts-reload" && self.demo {
@@ -4306,6 +4328,18 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // The recorder must never see paths dragged in from the desktop.
+        match event {
+            Event::FilesDropped(drop) => {
+                self.files_dropped(cx, file_drop::DropSource::Host, drop.at, drop.paths);
+                self.after(cx);
+                return;
+            }
+            Event::FileHovered(_) => { self.file_hover(cx, file_drop::DropSource::Host, true); return; }
+            Event::FileHoverCancelled => { self.file_hover(cx, file_drop::DropSource::Host, false); return; }
+            Event::FileDropped(_) => return,
+            _ => {}
+        }
         if self.editor_write_pending() {
             if matches!(event, Event::Resize { .. } | Event::Scale(_)) { cx.request_redraw_all(); }
             return;
@@ -4720,6 +4754,10 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == file_drop::REFUSAL_TIMER {
+            if self.file_drop.refusal.take().is_some() { cx.request_redraw_all(); }
+            return;
+        }
         if name == super::cal_dialogs::IMPORT_BAR_TIMER {
             if self.cal_on() {
                 if let Some(d) = self.cal.page.as_mut().filter(|p| !p.has_ask_pub()).and_then(|p| p.dlg.as_mut()) { d.bar_timer(cx); }
@@ -4861,6 +4899,18 @@ impl App for Shell {
             if event.state == winit::event::ElementState::Released
                 && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter)) {
             self.files_enter_released();
+        }
+        if let WindowEvent::KeyboardInput { event, is_synthetic: false, .. } = event {
+            if event.state.is_pressed() && cx.focused()
+                && self.view == RailItem::Mail && self.menu.is_none() && !self.modal_open()
+                && !self.ai_has_keyboard()
+                && self.focus.focused() == Some(Fid::Comp(super::composer::Part::Body))
+                && self.composer.as_ref().is_some_and(|c| c.rich_body_active() && c.busy.is_none() && c.writing.is_none())
+            {
+                if let Some(key) = super::composer_rich::insert_shortcut(&event.logical_key, cx.mods(), event.repeat) {
+                    self.event(cx, Event::Key(key));
+                }
+            }
         }
         // the host reduces no move: the window's place is saved after one
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
@@ -5029,6 +5079,10 @@ impl App for Shell {
             Some(at) => cx.timer_at(super::caret::TIMER, at),
             None => { cx.cancel_timer(super::caret::TIMER); }
         }
+        if self.file_drop.hovered() && self.file_drop_refusal().is_none() {
+            p.outline(Rect::new(1.0, 1.0, w - 2.0, h - 2.0), 0.0, pal.accent);
+        }
+        self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
@@ -5078,6 +5132,12 @@ fn list_menu_key_target(focus: Option<Fid>, cursor: Option<usize>) -> ListMenuKe
 
 pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt }
 
+// Outer None keeps the last native area while a plain body temporarily has no drawn caret.
+// The rich body's host composition is explicitly disabled when it loses input.
+fn body_ime_update(caret: Option<Rect>, rich: bool, rich_has_input: bool) -> Option<Option<Rect>> {
+    if rich { Some(caret.filter(|_| rich_has_input)) } else { caret.map(Some) }
+}
+
 fn light_page_hex(col: &Colours) -> String {
     let p = if col.pal.dark { crate::ui::metrics::branded(false).page } else { col.pal.page };
     format!("#{:02x}{:02x}{:02x}", p[0], p[1], p[2])
@@ -5119,6 +5179,17 @@ mod light_page_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_plain_composer_keeps_ime_while_its_menu_or_busy_state_owns_input() {
+        use super::*;
+        let first = Rect::new(10.0, 11.0, 1.0, 16.0);
+        let next = Rect::new(21.0, 23.0, 1.0, 16.0);
+        assert_eq!(body_ime_update(Some(first), false, true), Some(Some(first)));
+        assert_eq!(body_ime_update(Some(next), false, false), Some(Some(next)));
+        assert_eq!(body_ime_update(None, false, false), None);
+        assert_eq!(body_ime_update(Some(next), true, false), Some(None));
+    }
+
     #[test]
     fn cancelling_a_switch_keeps_the_visible_contacts_worker_current() {
         use super::*;

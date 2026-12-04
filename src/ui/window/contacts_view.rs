@@ -469,7 +469,11 @@ impl Shell {
 
     pub(super) fn contacts_import_pick(&mut self) {
         let Some(files) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
-        match contacts_x::read_import(&files) {
+        self.contacts_import_paths(&files);
+    }
+
+    pub(super) fn contacts_import_paths(&mut self, files: &[std::path::PathBuf]) {
+        match contacts_x::read_import(files) {
             Ok(plan) => { if let Some(p) = self.contacts.page.as_mut() { p.open_import(plan); } }
             Err(e) => self.status = e,
         }
@@ -580,6 +584,10 @@ impl Shell {
             "state" => {
                 return format!("filter={:?} rows={} sel={:?} group={:?} editing={} detail={:?} dupes={} note={:?}", page.filter(), page.rows.len(), page.sel, page.group, page.editing(), page.detail_name(), page.dupe_count(), page.note);
             }
+            "import-review" if self.demo => return match &page.mode {
+                cp::Mode::Import(plan) => plan.summary.clone(),
+                _ => "error no contact import review".into(),
+            },
             "side" => return (0..page.side_len()).map(|i| format!("{i}:{}", page.side_label(i))).collect::<Vec<_>>().join("\n"),
             "rows" => return page.rows.iter().enumerate().map(|(i, r)| format!("{i}:{} <{}>", r.name, r.email)).collect::<Vec<_>>().join("\n"),
             "openside" => match n { Some(i) if i < page.side_len() && page.side_is_target(i) => page.open_side_at(i), _ => return "error no such row".into() },

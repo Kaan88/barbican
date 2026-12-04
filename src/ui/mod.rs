@@ -102,6 +102,7 @@ pub fn run(demo: bool) -> std::io::Result<()> {
         .size(SIZE.0, SIZE.1)
         .min_size(MIN_SIZE.0, MIN_SIZE.1)
         .app_id("mdmail")
+        .file_drop_points(true)
         .icon_png(include_bytes!("../../packaging/icons/mdmail-64.png"))
         .dark(shell.dark())
         // the reader's HTML view is a WebView2 child (U5, `webview`)

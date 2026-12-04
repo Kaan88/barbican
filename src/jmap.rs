@@ -372,6 +372,8 @@ fn fake_login_id(base: &str, account: &str) -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
+pub(crate) const DEFAULT_MAX_UPLOAD: usize = 50_000_000;
+
 impl Client {
     /// Password (or app password) sign-in. `totp` is appended Stalwart-style as `password$code`.
     pub fn connect(server: &str, user: &str, pass: &str, totp: &str) -> R<Client> {
@@ -826,7 +828,7 @@ impl Client {
     pub fn max_get(&self) -> usize { self.limit("maxObjectsInGet", 500).max(1) }
     pub fn max_set(&self) -> usize { self.limit("maxObjectsInSet", 500).max(1) }
     pub fn max_calls(&self) -> usize { self.limit("maxCallsInRequest", 16).max(1) }
-    pub fn max_upload(&self) -> usize { self.limit("maxSizeUpload", 50_000_000) }
+    pub fn max_upload(&self) -> usize { self.limit("maxSizeUpload", DEFAULT_MAX_UPLOAD as u64) }
 
     fn url_template(&self, key: &str) -> Option<String> {
         let u = self.live.read().unwrap()[key].as_str()?.to_string();
@@ -1914,14 +1916,17 @@ impl Client {
     /// read whole into memory; Files uploads of any size).
     pub fn upload_file_to(&self, account: &str, path: &std::path::Path, mime: &str) -> R<(String, usize)> {
         use std::io::Seek;
-        let file = std::fs::File::open(path).map_err(|x| x.to_string())?;
-        let len = file.metadata().map_err(|x| x.to_string())?.len();
+        let (file, meta) = crate::local_file::open(path).map_err(|x| x.to_string())?;
+        let len = meta.len();
         if len > self.max_upload() as u64 {
             return Err(format!("The file is larger than the server allows ({} MB).", self.max_upload() / 1_000_000));
         }
         #[cfg(test)]
         if self.fake.is_some() {
-            return self.upload_to(account, std::fs::read(path).map_err(|x| x.to_string())?, mime);
+            use std::io::Read;
+            let mut data = Vec::new();
+            file.take(len.saturating_add(1)).read_to_end(&mut data).map_err(e)?;
+            return self.upload_to(account, data, mime);
         }
         let t = self.url_template("uploadUrl").ok_or("The server has no upload URL.")?;
         let url = t.replace("{accountId}", &pct(account));

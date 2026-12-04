@@ -138,9 +138,16 @@ const FEEDS_BUSY: &str = "The web calendars are being read. Try again in a momen
 
 /// An .ics file's bytes for the import (a worker): 10 MB at most (Bulwark MAX_FILE_SIZE).
 fn import_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    let m = std::fs::metadata(path).map_err(|e| format!("Could not read the file: {e}"))?;
-    if m.len() > 10 * 1024 * 1024 { return Err("This file is too large to import (10 MB at most).".into()); }
-    std::fs::read(path).map_err(|e| format!("Could not read the file: {e}"))
+    use std::io::Read;
+    const LIMIT: u64 = 10 * 1024 * 1024;
+    let too_large = || "This file is too large to import (10 MB at most).".to_string();
+    let failed = |e| format!("Could not read the file: {e}");
+    let (file, meta) = crate::local_file::open(path).map_err(failed)?;
+    if meta.len() > LIMIT { return Err(too_large()); }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(failed)?;
+    if bytes.len() as u64 > LIMIT { return Err(too_large()); }
+    Ok(bytes)
 }
 
 fn parse_import(live: Option<&jmap::Client>, bytes: Vec<u8>) -> Result<Vec<Value>, String> {
@@ -923,7 +930,7 @@ impl Shell {
         self.cal_import_path(files[0].clone());
     }
 
-    fn cal_import_path(&mut self, path: std::path::PathBuf) {
+    pub(super) fn cal_import_path(&mut self, path: std::path::PathBuf) {
         let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // Bulwark MAX_FILE_SIZE (10 MB) and its .ics / .ical / .ifb check
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();

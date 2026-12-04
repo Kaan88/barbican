@@ -2878,7 +2878,28 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 ## v35-rich1
 
 - Pin mdshared-ui, mdshared-app and mdshared-text to toolkit `3166581`. The host keeps default Reveal and picks up #254.
-- `MDMAIL_RICH_COMPOSE=1` opts paragraph drafts into `richtext::block`. `rte::Editor` owns edits and undo. A plain projection supplies find, spelling, Smart Compose and writing help. Quotes, CID images and protected signatures use the existing composer. The default is the existing composer.
+- `MDMAIL_RICH_COMPOSE=1` opts new paragraph drafts into `richtext::block`. `rte::Editor` owns edits and undo. A plain projection supplies find, spelling, Smart Compose and writing help. Quotes, CID images and protected signatures use the existing composer. The default is the existing composer.
 - The new body uses one toolkit geometry for paint, hit tests, selection and IME. Cross-paragraph IME preedit uses a temporary joined layout. Escape leaves the original selection and a commit is one undo step. Both composers send the current candidate rectangle on every frame.
 - Windows hand check for both bodies: Japanese IME and Pinyin conversion, commit and cancellation, selection over a paragraph break, candidate placement after arrows/wheel and a DPI change, and dead keys and Win+. emoji. Flash recording is arranged separately by the owner.
 - Windows passed 2,275 unit tests and both integration tests, with 44 ignored. The release built without warnings. All 72 light and dark probes passed across the opt-in and default composers on unswitched private desktops. Keyboard selection, editing, Undo and Redo, Find, and the outgoing body passed in both modes. Review pairs are in ../review/img/v35-rich1/.
+### Review and merge from df1c8c3
+
+- Keep reopened and recovered drafts in the default composer. The opt-in editor projects its displayed bytes directly to Find, spelling and writing help, including linked Turkish text. Discarding preedit during an edit, body replacement or reload also cancels native composition.
+- Extend double-click and triple-click selections by whole words or paragraphs. Reveal the caret again after row measurement. Keep the default composer's native IME focus while a menu opens or a busy state hides the caret.
+- Support Shift+Insert paste, Ctrl+Insert copy and Shift+Delete cut in the opt-in body. Oversized clipboard text leaves the selection intact and shows a note. The current toolkit omits Insert from reduced key events, so the host's raw key hook supplies the two Insert shortcuts.
+- Windows passed 2,293 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All 92 light and dark probes passed across 16 unswitched private-desktop captures. Reports are in ../review/img/v35-rich1/review-follow-up/.
+
+## v35-explorer — G-102
+
+- Explorer drops use client coordinates to reach the composer, a parked draft chip, or the Files folder under a row or tile. A drop elsewhere in Mail opens a draft when the composer is closed. With no client point, an open composer takes priority. Otherwise the current view supplies the default.
+- Attach and Explorer share the upload and its completion. A dropped image is an attachment. Files keeps its conflict review. Calendar reviews the first .ics in a drop, and Contacts can review several .vcf files together. Folders and non-regular files are refused, and the attachment size is checked before reading.
+- Window enter and leave highlight the window. The toolkit needs logical client coordinates during external drag-over to highlight an individual target. Reader WebView2 drops use the same router.
+- Owner hand check on a throwaway demo profile. Drag a file over the window and leave, then drop over an HTML message, a composer body, an expanded reply and a parked chip. Drop a same-name file into Files and on a folder row and tile, then check the conflict choices. Drop .ics and .vcf files into their views, and check the notes for a folder and an unrelated file.
+- Windows passed 2,276 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All 22 probes passed across 12 light and dark captures on unswitched private desktops. Review pairs and the report are in `../review/img/v35-explorer/`. No live account or native Explorer gesture was used.
+
+### Review follow-up
+
+- Each attachment batch tries all its files. Open and parked drafts report failed filenames with their reasons. A parked upload failure keeps mdmail open during quit, and demo Files reports skipped uploads.
+- Windows checks name-surrogate reparse tags on an attribute handle, then opens ordinary data streams for cloud and deduplication filters. WebView2 drops use the child event point and its origin in the app window, with separate hover state for each native surface.
+- A refused drop shows a note above the blocking UI. Calendar guards menus, drags, the task overlay and its editor. A positionless drop uses an open composer in any view or the current view's own default.
+- Windows passed 2,281 unit tests and both integration tests, with 44 ignored. The release built without warnings. All 24 probes passed across 14 private-desktop captures, including parked-upload quit refusal through window Close. See `../review/img/v35-explorer/review-follow-up/`. The native WebView2 drop and cloud-provider hydration still need hand verification.

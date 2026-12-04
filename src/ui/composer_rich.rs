@@ -133,8 +133,25 @@ fn rgb(hex: &str) -> Option<Rgb> {
 }
 
 enum Drag {
-    Selection,
+    Characters,
+    Units { origin: Range<Pos>, unit: SelectionUnit },
     Thumb { grab: f32 },
+}
+
+#[derive(Clone, Copy)]
+enum SelectionUnit {
+    Word,
+    Paragraph,
+}
+
+impl SelectionUnit {
+    fn range(self, index: usize, row: &RichBlock, at: Caret) -> Range<Pos> {
+        let bytes = match self {
+            Self::Word => row.word_at(at.offset),
+            Self::Paragraph => 0..row.text_len(),
+        };
+        Pos::new(index, bytes.start)..Pos::new(index, bytes.end)
+    }
 }
 
 pub(super) struct RichBody {
@@ -142,6 +159,8 @@ pub(super) struct RichBody {
     projected: Projection,
     layouts: RichLayouts,
     ime: ime::Composer,
+    ime_cancel_pending: bool,
+    oversized_paste: bool,
     affinity: Affinity,
     heights: Vec<Option<f32>>,
     tops: Vec<f32>,
@@ -178,6 +197,8 @@ impl RichBody {
             projected,
             layouts: RichLayouts::new(),
             ime: ime::Composer::new(),
+            ime_cancel_pending: false,
+            oversized_paste: false,
             affinity: Affinity::Downstream,
             tops: Vec::new(),
             geometry: None,
@@ -207,18 +228,35 @@ impl RichBody {
         self.ime.composition().is_some()
     }
 
-    pub(super) fn cancel_ime<M: 'static>(&mut self, cx: &mut Cx<'_, M>) {
+    #[cfg(test)]
+    pub(super) fn begin_test_ime(&mut self) {
+        let preedit = mdshared_ui::textfield::Preedit::new("かな".into(), None);
+        let outcome = self.ime.preedit(preedit, self.ime_site());
+        assert_eq!(self.ime_outcome(outcome), Outcome::Redraw);
+    }
+
+    pub(super) fn discard_ime(&mut self) {
         if self.composing() {
             self.ime.cancel();
             self.layouts.end_composition();
+            self.ime_cancel_pending = true;
+        }
+    }
+
+    pub(super) fn take_ime_cancel(&mut self) -> bool {
+        std::mem::take(&mut self.ime_cancel_pending)
+    }
+
+    fn cancel_ime<M: 'static>(&mut self, cx: &mut Cx<'_, M>) {
+        self.discard_ime();
+        if self.take_ime_cancel() {
             cx.cancel_ime_composition();
             cx.request_redraw_all();
         }
     }
 
     fn changed(&mut self) {
-        self.ime.cancel();
-        self.layouts.end_composition();
+        self.discard_ime();
         let next = Projection::new(&self.editor.doc);
         self.heights.resize(next.starts.len(), None);
         for (i, (height, revision)) in self.heights.iter_mut().zip(&next.revisions).enumerate() {
@@ -245,12 +283,6 @@ impl RichBody {
         self.editor.edit_text(range, &text, kind);
         self.changed();
         true
-    }
-
-    pub(super) fn apply_doc(&mut self, doc: Doc, caret: usize) {
-        self.editor.replace_doc(doc, true);
-        self.changed();
-        self.select(caret..caret);
     }
 
     fn ime_site(&self) -> (u64, Range<usize>) {
@@ -404,6 +436,15 @@ impl RichBody {
         (pos.b, position(pos.o, self.affinity))
     }
 
+    fn reveal_line(&mut self, index: usize, line: Rect, area: Rect) {
+        let top = self.tops[index] + line.y;
+        if top < self.scroll {
+            self.scroll = top;
+        } else if top + line.h > self.scroll + area.h {
+            self.scroll = top + line.h - area.h;
+        }
+    }
+
     fn prepare(&mut self, gfx: &mut Gfx, style: Style) {
         let area = style.area.rect;
         let key = (area.w, style.area.size, style.area.scale);
@@ -423,13 +464,9 @@ impl RichBody {
         }
         self.update_tops(style, composition);
         let line = caret_layout.caret_line_box(caret);
-        let top = self.tops[index] + line.y;
-        if std::mem::take(&mut self.reveal) {
-            if top < self.scroll {
-                self.scroll = top;
-            } else if top + line.h > self.scroll + area.h {
-                self.scroll = top + line.h - area.h;
-            }
+        let reveal = std::mem::take(&mut self.reveal);
+        if reveal {
+            self.reveal_line(index, line, area);
         }
         self.scroll_to(self.scroll, area);
         let first = self.row_at(self.scroll);
@@ -449,6 +486,9 @@ impl RichBody {
             }
         }
         self.update_tops(style, composition);
+        if reveal {
+            self.reveal_line(index, line, area);
+        }
         self.scroll_to(self.scroll, area);
     }
 
@@ -673,30 +713,32 @@ impl RichBody {
                 }
                 edit_outcome(action == MenuAction::Cut && self.replace(range, ""))
             }
-            MenuAction::Paste => edit_outcome(platform::clipboard_text().is_some_and(|text| {
-                text.len() <= mdshared_ui::textarea::MAX_PASTE_BYTES
-                    && self.edit(self.selection(), &text, EditKind::Other, false)
-            })),
+            MenuAction::Paste => platform::clipboard_text().map_or(Outcome::Taken, |text| self.paste_plain(&text)),
         }
+    }
+
+    pub(super) fn take_oversized_paste(&mut self) -> bool {
+        std::mem::take(&mut self.oversized_paste)
+    }
+
+    pub(super) fn paste_plain(&mut self, text: &str) -> Outcome {
+        if text.len() > mdshared_ui::textarea::MAX_PASTE_BYTES {
+            self.oversized_paste = true;
+            return Outcome::Redraw;
+        }
+        edit_outcome(self.edit(self.selection(), text, EditKind::Other, false))
     }
 
     fn key(&mut self, gfx: &mut Gfx, style: Style, key: &KeyPress) -> Outcome {
         use KeyName::*;
         let mods = key.mods;
+        if let Some(action) = editing_shortcut(key) {
+            return self.menu(action);
+        }
         if mods.ctrl && !mods.alt {
             if let Some(Char(ch)) = key.name {
-                let action = match (ch.to_ascii_lowercase(), mods.shift) {
-                    ('z', false) => Some(MenuAction::Undo),
-                    ('z', true) | ('y', false) => Some(MenuAction::Redo),
-                    ('a', false) => Some(MenuAction::SelectAll),
-                    ('x', false) => Some(MenuAction::Cut),
-                    ('c', false) => Some(MenuAction::Copy),
-                    ('v', _) => Some(MenuAction::Paste),
-                    ('f', false) => return Outcome::Find,
-                    _ => None,
-                };
-                if let Some(action) = action {
-                    return self.menu(action);
+                if !mods.shift && ch.eq_ignore_ascii_case(&'f') {
+                    return Outcome::Find;
                 }
             }
         }
@@ -718,6 +760,36 @@ impl RichBody {
                 }),
             _ => Outcome::Unused,
         }
+    }
+
+    fn start_selection(&mut self, index: usize, row: &RichBlock, at: Caret, extend: bool, clicks: u32) {
+        self.move_to(index, at, extend, None);
+        self.drag = match (extend, clicks) {
+            (false, 2..) => {
+                let unit = if clicks == 2 { SelectionUnit::Word } else { SelectionUnit::Paragraph };
+                let origin = unit.range(index, row, at);
+                self.editor.select(origin.start, origin.end);
+                self.affinity = Affinity::Downstream;
+                Some(Drag::Units { origin, unit })
+            }
+            _ => Some(Drag::Characters),
+        };
+    }
+
+    fn extend_selection(&mut self, index: usize, row: &RichBlock, at: Caret) {
+        if let Some(Drag::Units { origin, unit }) = &self.drag {
+            let target = unit.range(index, row, at);
+            let (anchor, focus) = if target.start < origin.start {
+                (origin.end, target.start)
+            } else {
+                (origin.start, origin.end.max(target.end))
+            };
+            self.editor.select(anchor, focus);
+            self.affinity = Affinity::Downstream;
+        } else {
+            self.move_to(index, at, true, None);
+        }
+        self.reveal = false;
     }
 
     pub(super) fn event<M: 'static>(
@@ -777,24 +849,18 @@ impl RichBody {
                     Outcome::Redraw
                 } else {
                     let (index, row, at) = self.hit(gfx, style, x, y);
-                    self.move_to(index, at, mods.shift, None);
-                    if !mods.shift && clicks >= 2 {
-                        let range = if clicks == 2 { row.word_at(at.offset) } else { 0..row.text_len() };
-                        self.editor.select(Pos::new(index, range.start), Pos::new(index, range.end));
-                    }
-                    self.drag = Some(Drag::Selection);
+                    self.start_selection(index, &row, at, mods.shift, clicks);
                     Outcome::Focus
                 }
             }
             Event::PointerMove { x, y } => {
                 self.last_pointer = Some((x, y));
                 match self.drag {
-                    Some(Drag::Selection) => {
+                    Some(Drag::Characters | Drag::Units { .. }) => {
                         let dy = y - y.clamp(view.y, view.bottom());
                         self.scroll_to(self.scroll + dy.clamp(-48.0, 48.0), view);
-                        let (index, _, at) = self.hit(gfx, style, x, y);
-                        self.move_to(index, at, true, None);
-                        self.reveal = false;
+                        let (index, row, at) = self.hit(gfx, style, x, y);
+                        self.extend_selection(index, &row, at);
                         Outcome::Redraw
                     }
                     Some(Drag::Thumb { grab }) => {
@@ -839,6 +905,51 @@ impl RichBody {
     }
 }
 
+fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
+    use KeyName::*;
+    let mods = key.mods;
+    if mods.alt {
+        return None;
+    }
+    match (key.name.as_ref()?, mods.ctrl, mods.shift) {
+        (Delete, false, true) => Some(MenuAction::Cut),
+        (Char(ch), true, shift) => match (ch.to_ascii_lowercase(), shift) {
+            ('z', false) => Some(MenuAction::Undo),
+            ('z', true) | ('y', false) => Some(MenuAction::Redo),
+            ('a', false) => Some(MenuAction::SelectAll),
+            ('x', false) => Some(MenuAction::Cut),
+            ('c', false) => Some(MenuAction::Copy),
+            ('v', _) => Some(MenuAction::Paste),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// This toolkit pin omits Insert from KeyName. Route its two clipboard chords as their
+/// regular equivalents through the same composer keyboard path.
+pub(super) fn insert_shortcut(
+    logical: &winit::keyboard::Key,
+    mods: mdshared_ui::keys::Mods,
+    repeat: bool,
+) -> Option<KeyPress> {
+    use winit::keyboard::{Key, NamedKey};
+    if *logical != Key::Named(NamedKey::Insert) || mods.alt || mods.control {
+        return None;
+    }
+    let name = match (mods.ctrl, mods.shift) {
+        (true, false) => 'c',
+        (false, true) => 'v',
+        _ => return None,
+    };
+    Some(KeyPress {
+        name: Some(KeyName::Char(name)),
+        mods: mdshared_ui::keys::Mods { ctrl: true, ..Default::default() },
+        text: None,
+        repeat,
+    })
+}
+
 fn edit_outcome(changed: bool) -> Outcome {
     if changed { Outcome::Edited } else { Outcome::Taken }
 }
@@ -847,6 +958,89 @@ fn edit_outcome(changed: bool) -> Outcome {
 mod tests {
     use super::*;
     use mdshared_ui::{gfx::Face, textfield::Preedit};
+
+    #[test]
+    fn unit_drag_keeps_the_initial_click_selection_and_extends_in_both_directions() {
+        let mut body = RichBody::new(Doc::from_text("alpha beta gamma\nsecond row"));
+        let mut gfx = Gfx::new();
+        let style = style();
+        let first = body.layout_row(&mut gfx, style, 0).0;
+        let second = body.layout_row(&mut gfx, style, 1).0;
+        let at = Caret::at(8);
+        let caret = first.caret_rect(at);
+        let jitter = first.hit_test(caret.x + 1.0, caret.cy());
+
+        body.start_selection(0, &first, at, false, 2);
+        assert_eq!(&body.text()[body.selection()], "beta");
+        body.extend_selection(0, &first, jitter);
+        assert_eq!(&body.text()[body.selection()], "beta");
+        body.extend_selection(0, &first, Caret::at(12));
+        assert_eq!(&body.text()[body.selection()], "beta gamma");
+        body.extend_selection(0, &first, Caret::at(1));
+        assert_eq!(&body.text()[body.selection()], "alpha beta");
+
+        body.start_selection(0, &first, at, false, 3);
+        body.extend_selection(0, &first, jitter);
+        assert_eq!(&body.text()[body.selection()], "alpha beta gamma");
+        body.extend_selection(1, &second, Caret::at(2));
+        assert_eq!(body.selection(), 0..body.text().len());
+        body.start_selection(1, &second, Caret::at(2), false, 3);
+        body.extend_selection(0, &first, at);
+        assert_eq!(body.selection(), 0..body.text().len());
+    }
+
+    #[test]
+    fn a_programmatic_edit_requests_native_ime_cancel_once() {
+        let mut body = RichBody::new(Doc::from_text("original"));
+        let composing = body.ime.preedit(Preedit::new("かな".into(), None), body.ime_site());
+        body.ime_outcome(composing);
+        assert!(body.composing());
+        assert!(!body.take_ime_cancel());
+        assert!(body.replace(0..8, "replacement"));
+        assert!(!body.composing());
+        assert!(body.take_ime_cancel());
+        assert!(!body.take_ime_cancel());
+        assert_eq!(body.text(), "replacement");
+    }
+
+    #[test]
+    fn measuring_a_paragraph_above_the_caret_reveals_the_corrected_line() {
+        let text = format!("{}\nlast line", "wide words ".repeat(25));
+        let mut body = RichBody::new(Doc::from_text(&text));
+        let mut gfx = Gfx::new();
+        let style = style();
+        let area = style.area.rect;
+        body.geometry = Some((area.w, style.area.size, style.area.scale));
+        body.heights[0] = Some(12.0); // A one-line estimate before the first paragraph wraps.
+        body.select(text.len()..text.len());
+        body.prepare(&mut gfx, style);
+        let (index, at) = body.caret();
+        let line = body.layout_row(&mut gfx, style, index).0.caret_line_box(at);
+        let top = body.tops[index] + line.y - body.scroll;
+        assert!(body.tops[index] > area.h);
+        assert!(top >= 0.0 && top + line.h <= area.h + 0.01, "{top}, {line:?}");
+    }
+
+    #[test]
+    fn insert_and_delete_clipboard_chords_use_the_regular_menu_actions() {
+        use mdshared_ui::keys::Mods;
+        use winit::keyboard::{Key, NamedKey};
+        let insert = Key::Named(NamedKey::Insert);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert_eq!(
+            insert_shortcut(&insert, ctrl, false).as_ref().and_then(editing_shortcut),
+            Some(MenuAction::Copy)
+        );
+        assert_eq!(
+            insert_shortcut(&insert, shift, false).as_ref().and_then(editing_shortcut),
+            Some(MenuAction::Paste)
+        );
+        assert!(insert_shortcut(&insert, Mods::default(), false).is_none());
+        let delete = KeyPress { name: Some(KeyName::Delete), mods: shift, text: None, repeat: false };
+        assert_eq!(editing_shortcut(&delete), Some(MenuAction::Cut));
+        assert_eq!(editing_shortcut(&KeyPress { mods: Mods::default(), ..delete }), None);
+    }
 
     #[test]
     fn projection_round_trips_paragraph_separators_soft_breaks_and_utf8() {
