@@ -2832,6 +2832,14 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Merged `f844c26` and kept My other addresses scoped to the login. The release’s offline suite passed 2,271 unit tests and two integration tests, with 43 ignored.
 - The release built without warnings and passed privacy and parity validation with 53 deferred rows. All 162 probes passed across 20 light and dark captures on the unswitched private desktop, including the All mail Show/Hide regression and My other addresses. Captures are in `../review/img/v34-archive/after-merge-f844c26/`.
 
+## v34-htmlcard
+
+- The six-page conversation pool previously cleared a card's HTML flag when full, excluding that open card from all later allocation passes. Stalwart returned the nested HTML and CID in the single-message and 2-, 4-, and 8-message fixtures. The overflow card in the eight-message conversation displayed the sender's Outlook plain-text signature even after a page freed up.
+- Expanded cards stay eligible while prepared HTML is available. A released WebView can now go to a waiting card, and the reader and cards use text converted from the HTML when a WebView is unavailable. The Reading preference for explicitly selecting plain text still applies.
+- `cargo test live_outlook_html_cards -- --ignored --nocapture` exercises the actual reader-fetch path against loopback. With `MDMAIL_LIVE_OUT` set to an existing directory it exports the four thread sizes for `tools/mockshot/htmlcard_probe.py` to replay on an unswitched private desktop. The pinned toolkit supplies the WebView and capture APIs.
+- Windows passed 2,411 unit tests and both integration tests with 47 ignored. The explicit loopback test passed and removed all 15 fixture messages. The release built with zero warnings. The release passed 12 mockshot probes and replayed all four fixture sizes in both themes, including the fallback and automatic promotion. Review comparisons are in `../review/img/v34-htmlcard/`.
+- Merged `97a5751`. Windows passed 2,271 unit tests and both integration tests with 44 ignored. The Outlook fixture passed against loopback and restored both account inventories. The warning-free release passed all 12 mockshot probes and all eight private-desktop reader and card scenarios. Captures are in `../review/img/v34-htmlcard/merge-97a5751/`.
+
 ## v35-docs — GAPS and ROADMAP after the archive, deterministic nested-quote test
 
 - GAPS.md now lists only what is open for one owner: rich composer with rich paste and the visual signature editor (waits for the toolkit IME part), the AI panel's rich transcript (toolkit K-sel), Explorer drag and drop (G-102), menu and focus adoption (T-003, T-005, T-007), the Windows IME hand check (G-091), the polish font pass and packaging and updater. Archived and deferred groups point at [docs/ARCHIVE.md](docs/ARCHIVE.md); a short "Check" section keeps the few 2026-11-24 notes that were never verified.
