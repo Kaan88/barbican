@@ -914,6 +914,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn listings_refuse_a_delegated_primary_file_account() {
+        let c = Client::fake("https://mail.example.test", "A", &[CAP], |_| panic!("no Files requests"));
+        let mut session = c.session_snapshot();
+        session["accounts"]["A"]["isPersonal"] = json!(false);
+        c.set_live_session(session);
+        let Err(error) = fetch_nodes(&c) else { panic!("delegated Files must stay hidden") };
+        assert_eq!(error, "This login has no personal file storage.");
+    }
+
+    #[test]
     fn live_deltas_update_nodes_of_their_account_with_their_keys() {
         use crate::livesync::Delta;
         let mut nodes = vec![prepare(json!({"id": "n1", "name": "a"}), "P", false), prepare(json!({"id": "n1", "name": "shared a"}), "S", true),

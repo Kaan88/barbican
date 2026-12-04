@@ -63,26 +63,32 @@ fn list_books(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     Ok(Outcome::ok(pretty(&json!(out))))
 }
 
-fn book_choice(ctx: &Ctx, spec: &str) -> Result<(Target, Value), String> {
-    let mut choices = vec![];
+fn book_choice(ctx: &Ctx, spec: Option<&str>) -> Result<(Target, Value), String> {
+    let mut found = None;
     for t in records::targets(ctx, CAP) {
+        if spec.is_some_and(|id| id.contains('/') && records::local_id(&t, id).is_none()) { continue; }
         let mut list = books(&t, ctx)?;
-        list.retain(|b| !read_only(&t, b));
-        // Prefer the configured default within an account, then its other writable books.
-        list.sort_by_key(|b| b["isDefault"] != true);
-        let matches = |b: &Value| records::local_id(&t, spec) == b["id"].as_str()
-            || str_arg(b, "name").eq_ignore_ascii_case(spec);
-        if !spec.is_empty() {
-            if let Some(index) = list.iter().position(matches) {
-                let book = list.swap_remove(index);
-                return Ok((t, book));
+        list.retain(|b| !read_only(&t, b) && b["id"].is_string());
+        let Some(spec) = spec else {
+            if let Some(book) = list.iter().find(|b| b["isDefault"] == true).or(list.first()) {
+                return Ok((t, book.clone()));
             }
-        }
-        if let Some(book) = list.into_iter().next() {
-            choices.push((t, book));
+            continue;
+        };
+        let mut matches = list.into_iter().filter(|b| records::local_id(&t, spec) == b["id"].as_str()
+            || (!spec.contains('/') && str_arg(b, "name").eq_ignore_ascii_case(spec)));
+        if let Some(book) = matches.next() {
+            if found.is_some() || matches.next().is_some() {
+                return Err("More than one address book matches. Use its full id from list_address_books.".into());
+            }
+            found = Some((t, book));
         }
     }
-    choices.into_iter().next().ok_or_else(|| "No address book can take changes.".into())
+    found.ok_or_else(|| if spec.is_some() {
+        "That address book could not be found or is read-only. Use list_address_books to choose a writable book.".into()
+    } else {
+        "No address book can take changes.".into()
+    })
 }
 
 fn belongs(card: &Value, book: &Value) -> bool {
@@ -187,7 +193,9 @@ const SINGLE: [(&str, &str, &str, &str); 3] = [
 
 fn describe_create(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let name = contact_name(str_arg(a, "name"))?;
-    let (t, book) = book_choice(ctx, str_arg(a, "addressBook"))?;
+    let destination = a.get("addressBook").map(|_| read_string(a, "addressBook")).transpose()?.map(str::trim);
+    if destination == Some("") { return Err("Give a destination address book or omit the field.".into()); }
+    let (t, book) = book_choice(ctx, destination)?;
     let mut card = json!({"@type": "Card", "version": "1.0", "uid": crate::contacts_x::new_uid(),
         "name": name, "addressBookIds": {str_arg(&book, "id"): true}});
     for (arg, key, kind, field) in SINGLE.into_iter().chain([
@@ -198,7 +206,8 @@ fn describe_create(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     }
     let email = str_arg(a, "email").trim();
     let suffix = if email.is_empty() { String::new() } else { format!(" <{email}>") };
-    let description = format!("Add contact {}{suffix} to {}", str_arg(a, "name").trim(), str_arg(&book, "name"));
+    let account = super::mail::account_name(&t.client, &t.account);
+    let description = format!("Add contact {}{suffix} to {} on account {account} ({})", str_arg(a, "name").trim(), str_arg(&book, "name"), t.client.username);
     a["_target"] = records::pin(&t);
     a["_book"] = book["name"].clone();
     a["_set"] = json!({"create": {"c": card}});

@@ -14,7 +14,7 @@ Parity rows: `G-061-A`, `G-066-A`, `S-showSharedMailAccounts`, `S-compactSharedM
 
 Limit app and Assistant calendar and contact targets to personal accounts in `src/calendar.rs`, `src/contacts.rs` and `src/assistant/tools/records.rs`. Remove the shared calendar section.
 
-Parity rows: `G-065-B`. Restore with `git revert eaef48d` and reconcile later edits in the affected files.
+Parity rows: `G-065-B`. Restore with `git revert eaef48d` and reconcile later edits in the affected files. Keep `Client::personal_account_for` in `src/jmap.rs` when restoring B by itself. Group C uses it to keep Files on the personal account.
 
 ### C. File sharing
 

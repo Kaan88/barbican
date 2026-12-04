@@ -133,9 +133,11 @@ pub struct MergePlan {
 }
 
 /// How the cards become one; the first stays when none says when it changed.
-pub fn plan(cards: &[Value]) -> Option<MergePlan> {
+pub fn plan(cards: &[Value]) -> Option<MergePlan> { plan_keeping(cards, None) }
+
+pub fn plan_keeping(cards: &[Value], survivor: Option<&str>) -> Option<MergePlan> {
     let mut order: Vec<(usize, &Value)> = cards.iter().enumerate().collect();
-    order.sort_by(|a, b| updated_at(b.1).cmp(&updated_at(a.1)).then(a.0.cmp(&b.0)));
+    order.sort_by_key(|(index, card)| (card["id"].as_str() != survivor, std::cmp::Reverse(updated_at(card)), *index));
     let keep = order.first()?.1.clone();
     let others: Vec<Value> = order[1..].iter().map(|x| x.1.clone()).collect();
     let mut result = keep.clone();

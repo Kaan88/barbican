@@ -94,6 +94,10 @@ fn denied(key: &str) -> bool {
 /// Kept as this device has them once it holds several logins (Bulwark CROSS_ACCOUNT_VIEW_KEYS).
 const CROSS_ACCOUNT: &[&str] = &["enableUnifiedMailbox", "unifiedCrossAccount"];
 
+fn retired_pending(key: &str) -> bool { !denied(key) && crate::settings::retired_key(key) }
+
+fn journal_key(key: &str) -> bool { is_synced(key) || retired_pending(key) }
+
 fn publishable(key: &str, keep_cross: bool) -> bool { !keep_cross || !CROSS_ACCOUNT.contains(&key) }
 /// Maps keyed by Bulwark's account id: a pull takes only the pulling account's entry, a push
 /// carries only it (Bulwark PER_ACCOUNT_MAP_KEYS).
@@ -472,7 +476,7 @@ impl DeviceState {
             common: v["common"].as_object().cloned().unwrap_or_default(),
             pending: v["pending"].as_object().cloned().unwrap_or_default(),
             base_generation: v["baseGeneration"].as_str().map(String::from),
-            dirty: v["dirty"].as_object().map(|d| d.iter().filter(|(k, t)| is_synced(k) && t.is_i64()).map(|(k, t)| (k.clone(), t.clone())).collect()).unwrap_or_default(),
+            dirty: v["dirty"].as_object().map(|d| d.iter().filter(|(k, t)| journal_key(k) && t.is_i64()).map(|(k, t)| (k.clone(), t.clone())).collect()).unwrap_or_default(),
             ..Default::default()
         }
     }
@@ -489,19 +493,30 @@ impl DeviceState {
             return;
         }
         let current = view(prefs, Some(owner));
-        let values: Map<_, _> = self.dirty.keys().map(|key| (key.clone(), current.get(key).cloned().unwrap_or(Value::Null))).collect();
+        let previous = self.pending.get(owner);
+        let values: Map<_, _> = self.dirty.keys().filter_map(|key| {
+            let value = if is_synced(key) {
+                Some(current.get(key).cloned().unwrap_or(Value::Null))
+            } else if retired_pending(key) {
+                match previous {
+                    Some(saved) => saved["values"].get(key).cloned(),
+                    None => Some(prefs.get(key).cloned().unwrap_or(Value::Null)),
+                }
+            } else { None };
+            value.map(|value| (key.clone(), value))
+        }).collect();
         self.pending.insert(owner.into(), json!({"values": values, "dirty": self.dirty, "base": self.base, "common": self.common}));
     }
 
     fn restore_pending(&mut self, prefs: &mut Map<String, Value>, owner: &str, keep_cross: bool) -> bool {
         let Some(saved) = self.pending.get(owner) else { return false };
         let Some(values) = saved["values"].as_object() else { return false };
-        self.dirty = saved["dirty"].as_object().into_iter().flatten().filter(|(k, t)| is_synced(k) && t.is_i64())
+        self.dirty = saved["dirty"].as_object().into_iter().flatten().filter(|(k, t)| t.is_i64() && (is_synced(k) || retired_pending(k) && values.contains_key(*k)))
             .map(|(k, t)| (k.clone(), t.clone())).collect();
         self.base = saved["base"].as_str().map(String::from);
         self.common = saved["common"].as_object().cloned().unwrap_or_default();
         let mut changed = false;
-        for (key, value) in values.iter().filter(|(k, _)| self.dirty.contains_key(*k)) {
+        for (key, value) in values.iter().filter(|(k, _)| is_synced(k) && self.dirty.contains_key(*k)) {
             if keep_cross && CROSS_ACCOUNT.contains(&key.as_str()) { continue; }
             let before = prefs.get(key).cloned();
             if key == crate::calendar::SHARED_COLORS {
@@ -667,6 +682,14 @@ impl DeviceState {
             blob.extend(opaque.clone());
         }
         let mut sent = self.dirty.clone();
+        let pending = self.pending.get(owner);
+        sent.retain(|key, _| {
+            if is_synced(key) { return true; }
+            if !retired_pending(key) { return false; }
+            let Some(value) = pending.and_then(|saved| saved["values"].get(key)) else { return false; };
+            blob.insert(key.clone(), value.clone());
+            true
+        });
         if keep_cross {
             for key in CROSS_ACCOUNT {
                 sent.remove(*key);
@@ -1059,7 +1082,7 @@ pub fn flush_before_removal(login: &str, max: std::time::Duration) -> std::io::R
 fn pending_count(login: &str, state: &DeviceState) -> usize {
     state.pending.iter().filter(|(owner, _)| color_login(owner) == login)
         .filter_map(|(_, pending)| pending["dirty"].as_object())
-        .flat_map(|dirty| dirty.keys()).filter(|key| is_synced(key))
+        .flat_map(|dirty| dirty.keys()).filter(|key| journal_key(key))
         .collect::<std::collections::HashSet<_>>().len()
 }
 
@@ -1308,6 +1331,38 @@ mod tests {
         let exact = "a".repeat(MAX_ENTRY_BYTES - 2);
         assert_eq!(chunk(&exact).len(), 1);
         assert_eq!(chunk(&format!("{exact}\"")).len(), 2);
+    }
+
+    #[test]
+    fn a_retired_dirty_value_is_parked_and_pushed_for_its_original_login() {
+        let journal = json!({"owner":"A","dirty":{"letterSpacing":20,"pushRelayUrl":21},
+            "pending":{"A":{"dirty":{"letterSpacing":20,"pushRelayUrl":21},
+                "values":{"letterSpacing":{"original":"large"},"pushRelayUrl":"local-only"}}}});
+        let mut state = DeviceState::from_json(&journal);
+        let mut prefs = obj(json!({"letterSpacing":"stale-local"}));
+        state.start(&prefs);
+        assert!(state.dirty.contains_key("letterSpacing"));
+        assert!(!state.dirty.contains_key("pushRelayUrl"));
+
+        let switched = state.settle(&mut prefs, "B", "wire", Ok(Remote::Nothing), false);
+        assert!(!switched.push);
+        let other = state.prepare(&mut prefs, "B", "wire", &Remote::Nothing, 30, false).unwrap();
+        assert!(!other.blob.contains_key("letterSpacing"));
+        let remote = Remote::Blob {
+            manifest: Manifest { updated: "2026-12-04T00:00:00Z".into(), updated_ms: 10, gen: "ab".into() },
+            settings: Map::new(),
+            opaque: obj(json!({"letterSpacing":"older-server","wordSpacing":"preserved"})),
+        };
+        assert!(state.settle(&mut prefs, "A", "wire", Ok(remote.clone()), false).push);
+        assert_eq!(prefs["letterSpacing"], "stale-local");
+        let push = state.prepare(&mut prefs, "A", "wire", &remote, 35, false).unwrap();
+        assert_eq!(push.blob["letterSpacing"], json!({"original":"large"}));
+        assert_eq!(push.blob["wordSpacing"], "preserved");
+        assert_eq!(push.sent["letterSpacing"], 20);
+        assert!(!push.blob.contains_key("pushRelayUrl"));
+        state.pushed("A", "wire", &push);
+        assert!(!state.dirty.contains_key("letterSpacing"));
+        assert!(state.pending.get("A").is_none());
     }
 
     #[test]

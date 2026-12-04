@@ -40,7 +40,7 @@ fn books_search_vcard_and_contact_patches_use_jscontact() {
     assert!(call(&c, "get_contact", json!({"id": "l1/a/c1"})).contains("BEGIN:VCARD"));
     assert_eq!(call(&c, "create_contact", json!({"name": "Jane Smith", "email": "jane@example.test",
         "phone": "555-0101", "addressBook": "Work", "title": "Consultant", "note": "Example"})), "Added to Work.");
-    assert_eq!(call(&c, "create_contact", json!({"name": "Second", "addressBook": "Directory"})), "Added to Personal.");
+    assert_eq!(call(&c, "create_contact", json!({"name": "Second"})), "Added to Personal.");
     let writes = s.calls("ContactCard/set");
     assert_eq!(writes[0]["create"]["c"]["addressBookIds"]["work"], true);
     assert_eq!(writes[0]["create"]["c"]["emails"]["v0"]["pref"], 1);
@@ -66,4 +66,22 @@ fn skipped_contact_actions_issue_no_set() {
         assert!(s.calls("ContactCard/set").is_empty());
         assert!(h.asked().iter().all(|c| c.always));
     }
+}
+
+#[test]
+fn explicit_contact_destinations_never_fall_back_and_approvals_name_the_account() {
+    let s = store();
+    let (c, h) = context(&s, Actions::Ask, true);
+    for dest in ["Directory", "Missing", "other/a/work", "l1/unknown/work"] {
+        let check = ToolCall { id: "test".into(), name: "create_contact".into(),
+            args: json!({"name":"Not Created","addressBook":dest}), invalid: false };
+        let Err(message) = run_tool(&check, &c) else { panic!("invalid destination accepted: {dest}") };
+        assert!(message.contains("could not be found or is read-only"), "{message}");
+    }
+    assert!(s.calls("ContactCard/set").is_empty());
+    assert!(h.asked().is_empty());
+    assert_eq!(call(&c, "create_contact", json!({"name":"Ada","addressBook":"l1/a/work"})), "Added to Work.");
+    let approval = h.asked().pop().unwrap();
+    assert!(approval.description.contains("Work on account Ann Example"));
+    assert_eq!(s.calls("ContactCard/set")[0]["create"]["c"]["addressBookIds"], json!({"work":true}));
 }

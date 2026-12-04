@@ -776,6 +776,39 @@ fn text(kind: &str, key: &str, label: &str, desc: &str, value: &str) -> SettingR
     r
 }
 
+/// Settings that an earlier version could store before the archive.
+pub(crate) fn retired_key(key: &str) -> bool {
+    matches!(key,
+        "showSharedMailAccounts" | "compactSharedMailboxes" | "includeGroupInUnified"
+        | "hiddenSharedMailAccounts" | "sharedMailAccountOrder" | "hiddenCompanyCalendars"
+        | "calendarInvitationParsingEnabled" | "externalSenderLabel" | "externalRecipientConfirm"
+        | "phishingReportAddress" | "phishingReportFormat" | "recipientMentionsEnabled"
+        | "mentionAddsRecipientTo" | "vacationBlockCalendar" | "pushRelayUrl"
+        | "lineSpacing" | "letterSpacing" | "wordSpacing" | "paragraphSpacing"
+        | "contrast" | "colorBlindPalette" | "printTheme")
+}
+
+pub(crate) struct ImportSummary {
+    retired: usize,
+    omitted: usize,
+    pub applied: bool,
+}
+
+impl ImportSummary {
+    pub fn message(&self) -> String {
+        let mut summary = if self.applied { "Settings imported.".to_string() } else { String::new() };
+        if self.retired > 0 {
+            if !summary.is_empty() { summary.push(' '); }
+            summary.push_str(&format!("{} retired settings skipped.", self.retired));
+        }
+        if self.omitted > 0 {
+            if !summary.is_empty() { summary.push(' '); }
+            summary.push_str(&format!("{} other settings could not be used.", self.omitted));
+        }
+        summary
+    }
+}
+
 impl Settings {
     /// The prefs as last saved, served from memory (the file is read once per process).
     pub fn load() -> Settings {
@@ -864,7 +897,12 @@ impl Settings {
     /// unknown keys, values of the wrong type and the keys kept with the AI key are left out,
     /// and the rest is merged into the settings (nothing else is cleared). The assistant's file
     /// in a mdmail export (`desktop`) is not imported. Answers how many entries were left out.
+    #[cfg(test)]
     pub fn import(&mut self, v: &Value) -> Result<usize, String> {
+        self.import_backup(v).map(|summary| summary.omitted + summary.retired)
+    }
+
+    pub(crate) fn import_backup(&mut self, v: &Value) -> Result<ImportSummary, String> {
         let not_export = || "This file is not a mdmail or Bulwark settings export.".to_string();
         let obj = if v["app"] == "mdmail" || v["app"] == "barbican" || v["settings"].is_object() {
             v["settings"].as_object().cloned().ok_or_else(not_export)?
@@ -873,7 +911,7 @@ impl Settings {
             drop_plugin_keys(&mut o);
             let kinds = self.known_kinds();
             let known = o.keys().filter(|k| kinds.contains_key(k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) || k.as_str() == crate::tags::KEY).count();
-            if !o.contains_key("explicitSettings") && known == 0 { return Err(not_export()); }
+            if !o.contains_key("explicitSettings") && known == 0 && !o.keys().any(|key| retired_key(key)) { return Err(not_export()); }
             o
         };
         let mut imported = obj;
@@ -882,6 +920,15 @@ impl Settings {
         // Bulwark's own export: a `false` it never recorded as chosen means "not decided" (on),
         // and a `default` tone it never recorded as chosen was the old default before Involved
         if v["app"] != "mdmail" && v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); migrate_inbox_type(&mut imported); }
+        let before = imported.len();
+        imported.retain(|key, _| !retired_key(key));
+        let retired = before - imported.len();
+        if retired > 0 {
+            if let Some(explicit) = imported.get_mut("explicitSettings").and_then(Value::as_array_mut) {
+                explicit.retain(|key| !key.as_str().is_some_and(retired_key));
+                if explicit.is_empty() { imported.remove("explicitSettings"); }
+            }
+        }
         let (mut kept, mut dropped) = self.checked(imported);
         let scope = crate::mail::folder_scope();
         for key in crate::folders::APPEARANCE_KEYS {
@@ -898,7 +945,10 @@ impl Settings {
             if login.is_empty() { dropped += 1; return false; }
             true
         });
-        if kept.is_empty() && tags.is_none() { return Err("No setting in this file could be used.".into()); }
+        if kept.is_empty() && tags.is_none() {
+            return if retired > 0 { Ok(ImportSummary { retired, omitted: dropped, applied: false }) }
+                else { Err("No setting in this file could be used.".into()) };
+        }
         if let Some(tags) = tags { crate::tags::store(&mut self.prefs, &login, tags); }
         for key in [crate::shared_mail::ALL_FOLDERS,
             crate::identities::KEY_PREFERRED, "sharedCalendarColors"] {
@@ -913,7 +963,7 @@ impl Settings {
         self.prefs.extend(kept);
         self.save();
         crate::rte::spell::reload();
-        Ok(dropped)
+        Ok(ImportSummary { retired, omitted: dropped, applied: true })
     }
 
     /// Every settings key with its row's kind (toggle, select, text, textarea, password), from
@@ -1504,6 +1554,19 @@ pub(crate) fn hover_actions_from(value: Option<&Value>) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_backup_with_only_retired_keys_reports_skips_without_applying_settings() {
+        let mut s = Settings::with_prefs(json!({"theme":"dark"}).as_object().unwrap().clone());
+        let retired = json!({"wordSpacing":"wide","calendarInvitationParsingEnabled":false, "explicitSettings":["wordSpacing"]});
+        for backup in [retired.clone(), json!({"app":"mdmail","settings":retired})] {
+            let result = s.import_backup(&backup).unwrap();
+            assert_eq!(result.message(), "2 retired settings skipped.");
+            assert!(!result.applied);
+            assert_eq!(s.prefs, *json!({"theme":"dark"}).as_object().unwrap());
+        }
+        assert!(s.import_backup(&json!({"unrelated":"data"})).is_err());
+    }
+
     #[test]
     fn the_trusted_list_changes_through_the_helper_only_when_it_differs() {
         let mut p = serde_json::Map::new();

@@ -876,35 +876,78 @@ pub fn dupe_ids() -> std::collections::HashSet<String> {
     dupe_groups().into_iter().flatten().filter_map(|c| c["id"].as_str().map(String::from)).collect()
 }
 
-/// What merging a duplicate group sends: the kept card's patch and the groups' new member maps
-/// (`groups`: the loaded group cards), and the cards to destroy. `None`: nothing to merge.
-pub fn merge_plan(cards: &[Value], groups: &[Value]) -> Option<(Map<String, Value>, Vec<Value>)> {
-    let plan = crate::contact_merge::plan(cards).filter(|_| cards.len() > 1)?;
-    let groups: Vec<_> = groups.iter().filter(|g| crate::contacts::source(g) == crate::contacts::source(&plan.keep)).cloned().collect();
-    let moves = crate::contact_merge::group_moves(&groups, &plan.keep, &plan.others);
-    let keep_id = plan.keep["id"].as_str().unwrap_or("").to_string();
+pub const DIFFERENT_GROUPS: &str = "These contacts are in different groups; merge them in webmail.";
+const SAME_GROUP: &str = "These contacts are in the same group; merge them in webmail.";
+
+/// Group cards stay untouched. Every reference must already point to the surviving card.
+pub fn merge_plan(cards: &[Value], groups: &[Value]) -> Result<Option<(Map<String, Value>, Vec<Value>)>, String> {
+    if cards.len() < 2 { return Ok(None); }
+    let referenced: Vec<_> = cards.iter().filter_map(|card| {
+        let memberships: Vec<_> = groups.iter().filter(|group| crate::contacts::is_member(group, card)).collect();
+        (!memberships.is_empty()).then_some((card, memberships))
+    }).collect();
+    if let [(_, first_groups), _, ..] = referenced.as_slice() {
+        let first_id = &first_groups[0]["id"];
+        let same_group = referenced.iter().flat_map(|(_, groups)| groups.iter()).all(|group| group["id"] == *first_id);
+        return Err(if same_group { SAME_GROUP } else { DIFFERENT_GROUPS }.into());
+    }
+    let survivor = referenced.first().and_then(|(card, _)| card["id"].as_str());
+    let Some(plan) = crate::contact_merge::plan_keeping(cards, survivor) else { return Ok(None) };
     let mut update = Map::new();
-    if !plan.patch.is_empty() { update.insert(keep_id, Value::Object(plan.patch.clone())); }
-    for (gid, members) in moves { update.insert(gid, json!({"members": members})); }
-    Some((update, plan.others.iter().map(|o| o["id"].clone()).collect()))
+    if !plan.patch.is_empty() { update.insert(plan.keep["id"].as_str().unwrap_or("").into(), Value::Object(plan.patch)); }
+    Ok(Some((update, plan.others.iter().map(|o| o["id"].clone()).collect())))
 }
 
-/// Merge a duplicate group into the card the merge plan keeps: the kept card patched and the
-/// groups (`groups`: the loaded group cards, `contacts::groups` on the UI thread) moved over first
-/// (a failed update leaves every card in place), then the others destroyed.
-pub fn merge(c: &Client, cards: &[Value], groups: &[Value]) -> Result<(), String> {
-    let Some((update, destroy)) = merge_plan(cards, groups) else { return Ok(()) };
+/// Reread group references and the selected cards with a state guard before changing anything.
+/// A changed account state requires a fresh merge plan, including its group references.
+pub fn merge(c: &Client, cards: &[Value]) -> Result<(), String> {
+    if cards.len() < 2 { return Ok(()); }
     let (acc, _) = crate::contacts::server_ref(c, cards[0]["id"].as_str().ok_or("Missing contact ID.")?);
-    if cards.iter().any(|card| crate::contacts::server_ref(c, card["id"].as_str().unwrap_or("")).0 != acc) {
-        return Err("Contacts from different accounts cannot be merged.".into());
+    let ids: Vec<_> = cards.iter().map(|card| {
+        let id = card["id"].as_str().ok_or("Missing contact ID.")?;
+        let (account, id) = crate::contacts::server_ref(c, id);
+        if account != acc { return Err("Contacts from different accounts cannot be merged."); }
+        Ok(json!(id))
+    }).collect::<Result<_, _>>()?;
+
+    // A null ID list reads the whole collection. A server that cannot return it
+    // must cause the merge to stop before we can destroy any card.
+    let inventory = c.call(json!([["ContactCard/get", {"accountId":acc, "ids":null,
+        "properties":["id","kind","members"]}, "g"]]))?;
+    let snapshot = inventory.first().filter(|r| r[0] == "ContactCard/get" && r[1]["accountId"] == acc)
+        .ok_or("Could not verify contact group references.")?;
+    let state = snapshot[1]["state"].as_str().ok_or("Could not verify contact group references.")?;
+    let entries = snapshot[1]["list"].as_array().ok_or("Could not verify contact group references.")?;
+    let groups: Vec<_> = entries.iter().filter(|card| crate::contacts::is_group(card)).cloned().collect();
+    let fresh = c.get_all("ContactCard/get", &acc, &ids, None)?;
+    let fresh: Vec<_> = ids.iter().map(|id| {
+        fresh.iter().find(|card| card["id"] == *id && !crate::contacts::is_group(card)).cloned().ok_or(CONTACT_CHANGED)
+    }).collect::<Result<_, _>>()?;
+    let Some((update, destroy)) = merge_plan(&fresh, &groups)? else { return Ok(()) };
+
+    // If patching the survivor fails, leave all of the duplicates in place. If
+    // anyone changes the collection between the writes, the destroy is refused.
+    let set = |mut args: Value, failure: &str| -> Result<Value, String> {
+        args["accountId"] = json!(acc);
+        let reply = c.call(json!([["ContactCard/set", args, "m"]]))?;
+        let result = reply.first().filter(|r| r[0] == "ContactCard/set").ok_or_else(|| {
+            reply.first().filter(|r| r[0] == "error").map_or_else(|| "Could not verify the contact merge.".into(), |r| crate::jmap::method_error(&r[1]))
+        })?;
+        if let Some(e) = result[1][failure].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
+        Ok(result[1].clone())
+    };
+    let new_state;
+    let state = if update.is_empty() { state } else {
+        new_state = set(json!({"ifInState":state,"update":update}), "notUpdated")?;
+        if !update.keys().all(|id| new_state["updated"].get(id).is_some()) {
+            return Err("Could not verify the saved contact.".into());
+        }
+        new_state["newState"].as_str().ok_or("Could not verify the saved contact.")?
+    };
+    let result = set(json!({"ifInState":state,"destroy":destroy}), "notDestroyed")?;
+    if !destroy.iter().all(|id| result["destroyed"].as_array().is_some_and(|ids| ids.contains(id))) {
+        return Err("Could not verify removal of the duplicate contacts.".into());
     }
-    let update: Map<String, Value> = update.into_iter().map(|(id, patch)| (crate::contacts::server_ref(c, &id).1, patch)).collect();
-    let destroy: Vec<String> = destroy.iter().filter_map(Value::as_str).map(|id| crate::contacts::server_ref(c, id).1).collect();
-    let r = c.call(json!([["ContactCard/set", {"accountId": acc, "update": update}, "u"]]))?;
-    if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-    if let Some(e) = r[0][1]["notUpdated"].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
-    let d = c.call(json!([["ContactCard/set", {"accountId": acc, "destroy": destroy}, "d"]]))?;
-    if let Some(e) = d[0][1]["notDestroyed"].as_object().and_then(|m| m.values().next()) { return Err(crate::jmap::set_error(e)); }
     Ok(())
 }
 
@@ -1415,6 +1458,63 @@ mod tests {
         form.dept = "Support".into();
         assert_eq!(save_contact(&client, Some(&orig), &form, &fields, &PhotoEdit::Unchanged, None).unwrap_err(), CONTACT_CHANGED);
         assert_eq!(steps.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn merge_preserves_the_referenced_card_and_never_writes_group_cards() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let cards = vec![
+            json!({"id":"new","updated":"2026-12-04T09:00:00Z","name":{"full":"Ada"},"notes":{"n":{"note":"Keep this note"}}}),
+            json!({"id":"linked","uid":"urn:uuid:linked-uid","updated":"2026-12-01T09:00:00Z","name":{"full":"Ada"}}),
+        ];
+        for conflict in [false, true] {
+            let seen = Arc::new(AtomicUsize::new(0));
+            let writes = seen.clone();
+            let rows = cards.clone();
+            let c = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
+                let args = &calls[0][1];
+                let tag = &calls[0][2];
+                let result = match calls[0][0].as_str().unwrap() {
+                    "ContactCard/get" if args["ids"].is_null() => {
+                        let mut references = vec![json!({"id":"g1","kind":"group","members":{"linked-uid":true}})];
+                        if conflict { references.push(json!({"id":"g2","members":{"new":true}})); }
+                        json!(["ContactCard/get", {"accountId":"A","state":"read-groups","list":references},tag])
+                    }
+                    "ContactCard/get" => json!(["ContactCard/get", {"accountId":"A","list":rows},tag]),
+                    "ContactCard/set" => {
+                        assert!(!conflict, "conflicting references must stop before any write");
+                        match writes.fetch_add(1, Ordering::SeqCst) {
+                            0 => {
+                                assert_eq!(args["ifInState"], "read-groups");
+                                assert!(args.get("destroy").is_none());
+                                assert_eq!(args["update"].as_object().unwrap().keys().collect::<Vec<_>>(), ["linked"]);
+                                assert_eq!(args["update"]["linked"]["notes"]["n"]["note"], "Keep this note");
+                                json!(["ContactCard/set", {"newState":"saved","updated":{"linked":null}},tag])
+                            }
+                            1 => {
+                                assert_eq!(args["ifInState"], "saved");
+                                assert_eq!(args["destroy"], json!(["new"]));
+                                assert!(args.get("update").is_none());
+                                json!(["ContactCard/set", {"destroyed":["new"]},tag])
+                            }
+                            _ => panic!("extra write"),
+                        }
+                    }
+                    _ => panic!("unexpected call"),
+                };
+                Ok(vec![result])
+            });
+            let result = merge(&c, &cards);
+            if conflict {
+                assert_eq!(result.unwrap_err(), DIFFERENT_GROUPS);
+                assert_eq!(seen.load(Ordering::SeqCst), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(seen.load(Ordering::SeqCst), 2);
+            }
+        }
+        let same = json!({"id":"group","members":{"new":true,"urn:uuid:linked-uid":true}});
+        assert_eq!(merge_plan(&cards, &[same]).unwrap_err(), SAME_GROUP);
     }
 
     #[test]

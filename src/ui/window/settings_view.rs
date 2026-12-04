@@ -532,11 +532,12 @@ impl Shell {
                 let Some(path) = crate::automation::pick_files().and_then(|v| v.into_iter().next()) else { return };
                 let read = std::fs::read_to_string(&path).map_err(|e| e.to_string())
                     .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| "This file is not a settings export.".to_string()));
-                let mut done = Err(String::new());
-                if let Ok(v) = &read { settings::with_live(|s| done = s.import(v)); }
-                self.status = match read.and(done) {
-                    Ok(0) => { self.settings_reapply(cx); "Settings imported.".into() }
-                    Ok(n) => { self.settings_reapply(cx); format!("Settings imported; {n} entries this app does not use were left out.") }
+                let done = read.and_then(|v| settings::with_live(|s| s.import_backup(&v)));
+                self.status = match done {
+                    Ok(summary) => {
+                        if summary.applied { self.settings_reapply(cx); }
+                        summary.message()
+                    }
                     Err(e) => format!("Not imported: {e}"),
                 };
             }

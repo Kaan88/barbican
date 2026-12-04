@@ -449,16 +449,16 @@ impl Shell {
                 self.contacts_job("Merging\u{2026}");
                 std::thread::spawn(move || {
                     let mut res = Ok(());
-                    for s in &sets { res = contacts_x::merge(&c, s, &[]); if res.is_err() { break; } }
+                    for s in &sets { res = contacts_x::merge(&c, s); if res.is_err() { break; } }
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, format!("Could not merge: {e}")) }
+                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, if e == contacts_x::DIFFERENT_GROUPS { e } else { format!("Could not merge: {e}") }) }
                     });
                 });
             }
             None => {
                 for s in &sets {
-                    if let Some((update, destroy)) = contacts_x::merge_plan(s, &[]) {
+                    if let Ok(Some((update, destroy))) = contacts_x::merge_plan(s, &[]) {
                         demo_set(vec![], update.into_iter().collect(), destroy.iter().filter_map(|d| d.as_str().map(String::from)).collect());
                     }
                 }

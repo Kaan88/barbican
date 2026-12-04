@@ -388,12 +388,19 @@ pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, _m
         let rules: Vec<_> = rule_values.iter().take(recurrence::MAX_RULES).map(Rule::parse).collect();
         let clock_shift = next_start.time() - split.time();
         let mut future = Map::new();
+        if let Some((_, value)) = overrides.iter().find(|(key, _)| parse_local(key) == Some(split)) {
+            future.insert(fmt_local(next_start), value.clone());
+        }
         for (key, value) in overrides {
             let Some(original) = parse_local(key).filter(|date| *date > split) else { continue };
             // Keep the original date, even when the new DTSTART is on a different weekday.
             let candidate = original.date().and_time(original.time().overflowing_add_signed(clock_shift).0);
             if same_schedule || (changed_rule.is_none() && rules.iter().any(|rule| recurrence::has_rule_start(next_start, rule, candidate))) {
-                future.insert(if candidate == original { key.clone() } else { fmt_local(candidate) }, value.clone());
+                let key = if candidate == original { key.clone() } else { fmt_local(candidate) };
+                match future.entry(key) {
+                    serde_json::map::Entry::Occupied(_) => dropped += 1,
+                    serde_json::map::Entry::Vacant(slot) => { slot.insert(value.clone()); }
+                }
             } else { dropped += 1; }
         }
         if !future.is_empty() { n.insert("recurrenceOverrides".into(), Value::Object(future)); }
@@ -1641,6 +1648,7 @@ mod tests {
         let next = Value::Object(next);
         assert_eq!(dropped, 0);
         assert_eq!(next["recurrenceOverrides"], json!({
+            "2026-12-15T10:00:00":{"title":"Split instance"},
             "2026-12-22T10:00:00":{"excluded":true}, "2026-12-29T10:00:00":{"title":"Future override"}
         }));
         let from = parse_local("2026-12-15T00:00:00").unwrap();
@@ -1648,7 +1656,32 @@ mod tests {
         let occurrences = recurrence::occurrences(&next, from, to);
         assert_eq!(occurrences.iter().map(|o| fmt_local(o.start)).collect::<Vec<_>>(), ["2026-12-15T10:00:00", "2026-12-29T10:00:00"]);
         edit["recurrenceRule"]["frequency"] = json!("daily");
-        assert!(!following_series(&master, split, edit.as_object().unwrap(), &[]).0.contains_key("recurrenceOverrides"));
+        let (next, dropped) = following_series(&master, split, edit.as_object().unwrap(), &[]);
+        assert_eq!(next["recurrenceOverrides"], json!({"2026-12-15T10:00:00":{"title":"Split instance"}}));
+        assert_eq!(dropped, 2);
+    }
+
+    #[test]
+    fn weekly_split_keeps_the_extra_guest_on_the_split_occurrence_only() {
+        let split = "2026-12-15T09:00:00";
+        let first = "2026-12-15T10:00:00";
+        let extra = json!({"@type":"Participant","email":"guest@example.test","participationStatus":"accepted"});
+        let override_ = json!({"participants/extra": extra,"description":"Exception notes","duration":"PT2H"});
+        let master = json!({"start":"2026-12-01T09:00:00","duration":"PT1H","recurrenceRule":{"frequency":"weekly"},
+            "participants":{"regular":{"email":"regular@example.test"}},
+            "recurrenceOverrides":{split: override_,"2026-12-22T09:00:00":{"title":"Future exception"}}});
+        let data = json!({"start":first,"recurrenceRule":{"frequency":"weekly"}});
+        let (next, dropped) = following_series(&master, split, data.as_object().unwrap(), &[]);
+        assert_eq!(dropped, 0);
+        assert_eq!(next["recurrenceOverrides"][first], override_);
+        assert_eq!(next["recurrenceOverrides"]["2026-12-22T10:00:00"]["title"], "Future exception");
+        assert_eq!(next["participants"], master["participants"]);
+        assert_eq!(truncate_patch(&master, split)[&format!("recurrenceOverrides/{split}")], Value::Null);
+
+        let data = json!({"start":first,"recurrenceRule":{"frequency":"daily"}});
+        let (next, dropped) = following_series(&master, split, data.as_object().unwrap(), &[]);
+        assert_eq!(dropped, 1);
+        assert_eq!(next["recurrenceOverrides"], json!({first:override_}));
     }
 
     #[test]
