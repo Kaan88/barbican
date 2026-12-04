@@ -25,6 +25,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+const PROFILE_FILES: &[&str] = &["search-history.json", "files.json", crate::reminders::STATE_FILE, "memory.txt", "avatars", crate::notices::FILE];
+
 /// The folders one profile writes account data to.
 #[derive(Clone, Debug)]
 pub struct Roots {
@@ -92,16 +94,14 @@ pub struct Who {
 /// form (`login.txt`), downloaded updates.
 pub fn targets(r: &Roots, who: &Who) -> Vec<PathBuf> {
     let c = &r.config;
-    // always: the account's assistant chat, and what was opened from its mail
+    // The account's assistant chat can be attributed by name. The other paths are shared.
     let mut t = vec![c.join(crate::chat_file(&who.user))];
-    t.push(r.temp.clone()); // attachments and files opened in another program
-    t.push(r.print.clone()); // the last printed message
-    t.push(r.webview.clone()); // cookies, cache and local storage of the mail view
-    t.extend(r.legacy_webview.clone()); // the same, where 0.1.0 kept it
     if let Some(scope) = who.avatar_scope.as_deref().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
         if !who.last { t.push(c.join("avatars").join(scope)); }
     }
     if who.last {
+        t.extend([r.temp.clone(), r.print.clone(), r.webview.clone()]);
+        t.extend(r.legacy_webview.clone());
         // the chats of every account, recent searches, Files favourites and recent files,
         // reminder state, sender pictures and the assistant's memory of the user
         if let Ok(rd) = std::fs::read_dir(c) {
@@ -110,7 +110,7 @@ pub fn targets(r: &Roots, who: &Who) -> Vec<PathBuf> {
                 if n.starts_with("chat") && n.ends_with(".json") { t.push(e.path()); }
             }
         }
-        for f in ["search-history.json", "files.json", crate::reminders::STATE_FILE, "memory.txt", "avatars", crate::notices::FILE] {
+        for f in PROFILE_FILES {
             t.push(c.join(f));
         }
     }
@@ -172,19 +172,29 @@ pub fn wipe_with(r: &Roots, who: &Who, remove: &dyn Fn(&Path) -> io::Result<()>,
     report
 }
 
-/// Sign-out: wipe in the background (retries sleep), never blocking or failing the UI.
-pub fn wipe(who: Who) {
-    std::thread::spawn(move || { wipe_with(&Roots::current(), &who, &remove_any, 5, Duration::from_millis(300)); });
+/// Last-account cleanup can wait for locked files. Recheck under the same lock used to
+/// remember sign-ins before touching any data shared by the profile.
+pub fn wipe_last() {
+    std::thread::spawn(|| crate::oauth::with_empty_inventory(|| {
+        if !crate::unified::active_user().is_empty() { return; }
+        crate::admin::set_key("");
+        crate::settings::forget_trusted_senders();
+        crate::notices::forget();
+        let who = Who { user: String::new(), owner: None, avatar_scope: None, last: true,
+            webview_live: crate::platform::other_of_profile_running() };
+        wipe_with(&Roots::current(), &who, &remove_any, 5, Duration::from_millis(300));
+    }));
 }
 
 /// Removing a saved login while another is in use cannot clear the profile-wide WebView
-/// or attachment cache. Remove only entries attributable to this login.
-pub fn wipe_login(id: &crate::oauth::LoginId, state_key: Option<&str>, name_in_use: bool) {
+/// or attachment cache. Preserve names that cannot be attributed uniquely, and keep unsaved
+/// drafts in recovery until they are saved or discarded in the composer.
+pub fn wipe_login(id: &crate::oauth::LoginId, state_key: Option<&str>, remaining: Option<&[crate::oauth::LoginId]>) {
     let r = Roots::current();
     let user = &id.user;
     let base = crate::jmap::normalize_base(&id.server);
-    if !user.is_empty() && !name_in_use {
-        crate::recovery::forget_account(user);
+    if !user.is_empty() && remaining.is_some_and(|all| all.iter().all(|a|
+        !crate::chat_file(user).eq_ignore_ascii_case(&crate::chat_file(&a.user)))) {
         crate::notices::forget_account(&[user]);
         remove_login_paths(&r, &[r.config.join(crate::chat_file(user))]);
     }
@@ -194,11 +204,12 @@ pub fn wipe_login(id: &crate::oauth::LoginId, state_key: Option<&str>, name_in_u
     crate::assistant::logins::forget_login(&login_key);
     let _ = crate::assistant::memory::Store::profile().forget_account(&login_key);
     let identity = crate::identities::account_key(user, &base);
-    let identity_in_use = crate::oauth::saved_logins().iter().any(|a| crate::identities::account_key(&a.id.user, &a.id.server) == identity);
+    let identity_unique = remaining.is_some_and(|all|
+        all.iter().all(|a| crate::identities::account_key(&a.user, &a.server) != identity));
     let scope = state_key.map(str::to_owned).or_else(|| crate::settings_sync::forget_detached_login(id));
     crate::settings::with_live(|s| {
         let mut changed = false;
-        if !identity_in_use {
+        if identity_unique {
             if let Some(defaults) = s.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(serde_json::Value::as_object_mut) {
                 changed |= defaults.remove(&identity).is_some();
             }
@@ -249,30 +260,6 @@ fn forget_owner(file: &Path, owner: &str) {
         let tmp = file.with_extension("json.tmp");
         if std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, file).is_err() { let _ = std::fs::remove_file(&tmp); }
     }
-}
-
-/// What [`forget_keyring`] found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Forgot {
-    /// No remembered account is left.
-    pub last: bool,
-    /// Nothing of the account is left in the keychain. False: the credential could not be
-    /// removed, and the sign-out must not claim it was.
-    pub cleared: bool,
-}
-
-/// Everything the OS keychain holds for the account: its entry in the account list and, when
-/// it is that account's, the remembered session (both under one acquisition of the refresh
-/// lock, `oauth::forget_account`); with the last account also the Stalwart admin key. All
-/// keychain entries that sign-out deletes go through here.
-/// `names`: how the account is known (the login form's name and the server's); `server`: the
-/// one it signed in to (empty when unknown: then the name alone decides).
-pub fn forget_keyring(names: &[&str], server: &str) -> Forgot {
-    let others = !crate::oauth::without_account(crate::oauth::accounts(), names, server).is_empty();
-    let cleared = crate::oauth::forget_account(names, server);
-    let last = cleared && !others;
-    if last { crate::admin::set_key(""); }
-    Forgot { last, cleared }
 }
 
 // ---------------- what stays locked until the next start ----------------
@@ -339,7 +326,28 @@ pub fn sweep_pending_with(r: &Roots, remove: &dyn Fn(&Path) -> io::Result<()>) -
     report
 }
 
-pub fn sweep_pending() { sweep_pending_with(&Roots::current(), &remove_any); }
+fn shared_pending_path(r: &Roots, path: &Path) -> bool {
+    path.starts_with(&r.webview) || path.starts_with(&r.temp) || path == r.print
+        || r.legacy_webview.as_ref().is_some_and(|p| path.starts_with(p))
+        || (path.parent() == Some(r.config.as_path()) && path.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+            PROFILE_FILES.contains(&name) || (name.starts_with("chat") && name.ends_with(".json"))
+        }))
+}
+
+fn sweep_scoped_pending(r: &Roots) -> Report {
+    sweep_pending_with(r, &|p| {
+        if shared_pending_path(r, p) { return Err(io::ErrorKind::WouldBlock.into()); }
+        remove_any(p)
+    })
+}
+
+pub fn sweep_pending() {
+    let roots = Roots::current();
+    if !roots.pending_file().is_file() { return; }
+    if !crate::oauth::with_empty_inventory(|| { sweep_pending_with(&roots, &remove_any); }) {
+        sweep_scoped_pending(&roots);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -427,6 +435,7 @@ mod tests {
         let t = Tmp::new("last");
         let r = t.roots();
         fill(&r);
+        put(&r.config.join("recovery/drafts.json"), "draft awaiting upload");
         let rep = quick(&r, &who("ann@example.test", true, false));
         assert!(rep.pending.is_empty());
         let c = &r.config;
@@ -444,6 +453,7 @@ mod tests {
         assert!(r.webview.parent().unwrap().join("updates/pending.json").exists(), "downloaded updates are shared and stay");
         assert!(r.temp.parent().unwrap().join("unrelated.txt").exists());
         assert!(!r.config.join("pending-delete.txt").exists());
+        assert_eq!(fs::read_to_string(c.join("recovery/drafts.json")).unwrap(), "draft awaiting upload");
     }
 
     #[test]
@@ -458,9 +468,9 @@ mod tests {
         for kept in ["chat.json", "search-history.json", "files.json", "memory.txt", "avatars/0a1b", "prefs.json", "login.txt"] {
             assert!(c.join(kept).exists(), "{kept} should stay");
         }
-        // the mail view's profile and what was opened from mail are not any account's
-        assert!(!r.webview.exists());
-        assert!(!r.temp.exists());
+        assert!(r.webview.exists());
+        assert!(r.temp.exists());
+        assert!(r.print.exists());
         // calendar.json keeps only the other account's reminder state
         let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(c.join("calendar.json")).unwrap()).unwrap();
         assert!(v["acked"].get("a|ann@example.test").is_none() && v["lastCheck"].get("a|ann@example.test").is_none());
@@ -562,6 +572,21 @@ mod tests {
     }
 
     #[test]
+    fn startup_without_an_empty_verified_inventory_defers_shared_pending_paths() {
+        let t = Tmp::new("scoped-pending");
+        let r = t.roots();
+        fill(&r);
+        let shared = [r.config.join("calendar.json"), r.config.join("chat-bob@example.test.json"), r.webview.clone()];
+        let scoped = r.config.join("avatars").join("0a1b");
+        schedule(&r, &shared);
+        schedule(&r, std::slice::from_ref(&scoped));
+        let report = sweep_scoped_pending(&r);
+        assert_eq!(report.pending, shared);
+        assert_eq!(report.removed, [scoped]);
+        assert!(shared.iter().all(|p| p.exists()));
+    }
+
+    #[test]
     fn the_legacy_profile_is_swept_at_start_too() {
         let t = Tmp::new("legacy");
         let r = t.roots();
@@ -578,39 +603,6 @@ mod tests {
 ", beside.to_string_lossy()));
         sweep_pending_with(&r, &remove_any);
         assert!(beside.exists());
-    }
-
-    #[test]
-    fn the_account_is_found_by_either_name_without_regard_to_case() {
-        let list = vec![
-            serde_json::json!({"user": "Ann@Example.test", "server": "https://mail.example.test"}),
-            serde_json::json!({"user": "bob@example.test", "server": "https://mail.example.test"}),
-        ];
-        // the server reports another form of the name than the one typed
-        let left = crate::oauth::without_account(list.clone(), &["Ann@Example.test", "ann"], "");
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0]["user"], "bob@example.test");
-        let left = crate::oauth::without_account(list.clone(), &["", "ann@example.test"], "");
-        assert_eq!(left.len(), 1);
-        // an empty name matches nothing
-        assert_eq!(crate::oauth::without_account(list, &["", ""], "").len(), 2);
-    }
-
-    #[test]
-    fn the_same_name_on_another_server_stays() {
-        let list = vec![
-            serde_json::json!({"user": "admin@example.test", "server": "https://a.example.test"}),
-            serde_json::json!({"user": "admin@example.test", "server": "https://b.example.test/"}),
-        ];
-        let left = crate::oauth::without_account(list.clone(), &["admin@example.test"], "https://a.example.test");
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0]["server"], "https://b.example.test/");
-        // the server as typed on the login form (no scheme, trailing slash, other case)
-        let left = crate::oauth::without_account(list.clone(), &["admin@example.test"], "B.example.test/");
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0]["server"], "https://a.example.test");
-        // server unknown: the name alone decides
-        assert!(crate::oauth::without_account(list, &["admin@example.test"], "").is_empty());
     }
 
     #[test]

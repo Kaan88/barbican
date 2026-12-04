@@ -406,7 +406,7 @@ impl Shell {
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
             "accounts.add" if matches!(self.session, Session::SignIn(_)) => self.close_offline_accounts(cx),
-            "accounts.add" => { self.leave_settings(); self.add_account(cx); }
+            "accounts.add" => self.add_account(cx),
             k if k.starts_with("accounts.remove.") => {
                 if let Ok(i) = k["accounts.remove.".len()..].parse() { self.remove_account_row(cx, i); }
             }
@@ -581,27 +581,25 @@ impl Shell {
     }
 
     fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) {
-        if self.signing_out || self.switching || self.composer.is_some() || self.switch_blocked(cx) { return; }
+        if !self.prepare_account_change(cx) { return; }
         if matches!(self.session, Session::SignIn(_)) { self.close_offline_accounts(cx); }
-        else { self.leave_settings(); self.add_account(cx); }
-        let user = if crate::restore::address_domain(&account.login.user).is_some() { account.login.user.as_str() } else { "" };
+        else { self.add_account(cx); }
+        let user = if crate::restore::valid_username(&account.login.user) { account.login.user.as_str() } else { "" };
         let server = if crate::restore::check_server(&account.login.server).is_ok() { account.login.server.as_str() } else { "" };
         self.signin = SignIn::new(server, user);
         self.signin.manage_accounts = true;
-        self.signin.status = "Enter the full email address and sign in again.".into();
+        self.signin.status = "Check your email address or username and mail server, then sign in again.".into();
         self.focus.focus(Fid::Sign(signin::Part::Field(if user.is_empty() { signin::Field::Email } else { signin::Field::Password })));
         cx.request_redraw_all();
     }
 
     fn remove_account_row(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
-        if self.signing_out || self.switching { return; }
         let Some(account) = self.accounts.get(i).cloned() else { return; };
         if i == self.active {
-            if self.composer.is_some() || self.switch_blocked(cx) { return; }
-            self.leave_settings();
-            self.sign_out_selected(cx, Some(account.login));
+            self.sign_out(cx);
             return;
         }
+        if !self.prepare_account_change(cx) { return; }
         let live = self.accounts.get(self.active).map(|a| a.login.clone());
         self.signing_out = true;
         std::thread::spawn(move || {

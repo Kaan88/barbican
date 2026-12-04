@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 fn domain_name(domain: &str) -> bool {
-    domain.contains('.') && domain.split('.').all(|label| {
+    domain.split('.').all(|label| {
         !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
             && label.chars().all(|c| c.is_alphanumeric() || c == '-')
     })
@@ -17,7 +17,7 @@ pub fn address_domain(address: &str) -> Option<&str> {
     let (name, domain) = address.split_once('@')?;
     let address_ok = !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains("..")
         && !name.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\\'));
-    (address_ok && domain_name(domain)).then_some(domain)
+    (address_ok && domain.contains('.') && domain_name(domain)).then_some(domain)
 }
 
 /// Validate an explicit server before discovery, connection or persistence.
@@ -26,12 +26,14 @@ pub fn check_server(server: &str) -> Result<(), String> {
     const INSECURE: &str = "Sign in over https: an address starting with http:// is only allowed for localhost.";
     let s = server.trim().to_ascii_lowercase();
     let rest = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(&s);
-    if rest.starts_with('/') || rest.contains("://") || rest.contains("http:") || rest.contains("https:")
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.ends_with(':') || authority.contains('@')
+        || rest.contains("://") || rest.contains("http:") || rest.contains("https:")
         || rest.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#')) {
         return Err(INVALID.into());
     }
     let url = reqwest::Url::parse(&normalize_base(server)).map_err(|_| INVALID.to_string())?;
-    if !url.username().is_empty() || url.password().is_some() || rest.split('/').next().is_some_and(|host| host.contains('@')) {
+    if !url.username().is_empty() || url.password().is_some() {
         return Err(INVALID.into());
     }
     if !crate::jmap::secure_or_loopback(&url) { return Err(INSECURE.into()); }
@@ -41,8 +43,12 @@ pub fn check_server(server: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn valid_username(user: &str) -> bool {
+    !user.trim().is_empty() && !user.chars().any(char::is_control)
+}
+
 pub fn check_login(server: &str, user: &str) -> Result<(), String> {
-    address_domain(user).ok_or_else(|| "Enter your full email address, including the domain.".to_string())?;
+    if !valid_username(user) { return Err("Enter your email address or username.".into()); }
     check_server(server)
 }
 

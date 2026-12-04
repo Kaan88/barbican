@@ -819,10 +819,8 @@ impl Shell {
     /// "Add account": this session is put aside (its account stays signed in) and the form comes
     /// up; Escape goes back to the account that was shown.
     fn add_account(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.switching || self.signing_out {
-            self.status = "Still switching accounts; wait for it to finish.".into();
-            return cx.request_redraw_all();
-        }
+        if !self.prepare_account_change(cx) { return; }
+        self.leave_settings();
         app::add_account(&self.shared, &self.srv);
         self.sign_in_needed(cx, String::new());
         self.ov.adding = true;
@@ -966,17 +964,8 @@ impl Shell {
     /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
     /// just shows the form.
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.sign_out_selected(cx, None);
-    }
-
-    fn sign_out_selected(&mut self, cx: &mut Cx<'_, Msg>, selected: Option<crate::oauth::LoginId>) {
-        if self.switching {
-            self.status = "Still switching accounts; wait for it to finish.".into();
-            return cx.request_redraw_all();
-        }
-        // whatever ends the session ends its composer (nothing of it may go out through another);
-        // signing out on purpose also forgets the account's recovered drafts (`crate::recovery`)
-        if selected.is_none() { crate::recovery::forget_account(&self.compose_login().0); }
+        if !self.prepare_account_change(cx) { return; }
+        self.leave_settings();
         self.drop_composer(cx);
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
@@ -987,11 +976,11 @@ impl Shell {
                 self.status = "Signing out\u{2026}".into();
                 let (user, st, srv) = (user.clone(), self.shared.clone(), self.srv.clone());
                 std::thread::spawn(move || {
-                    let out = app::sign_out(&st, &srv, &user, selected.as_ref());
+                    let out = app::sign_out(&st, &srv, &user);
                     post::hop(move |sh, cx| {
                         sh.signing_out = false;
                         match out {
-                            Some(out) => sh.sign_in_needed(cx, out.status),
+                            Some(status) => sh.sign_in_needed(cx, status),
                             None => sh.status = "The sign-out did not apply: the session changed meanwhile.".into(),
                         }
                         cx.request_redraw_all();
@@ -1027,7 +1016,7 @@ impl Shell {
             let fail = move |e: String| {
                 post::hop(move |sh, cx| { sh.signin.landed_for(id, Err(e)); cx.request_redraw_all(); });
             };
-            let (server, user, (res, remember)) = match a {
+            let (server, user, res) = match a {
                 Attempt::Form { mut server, user, pass, totp, remember, discover } => {
                     if discover {
                         // the host is found WITHOUT the password; only then does it go there
@@ -1045,12 +1034,10 @@ impl Shell {
                 }
                 Attempt::Sso { server, user, remember } => { let r = app::sign_in_sso(&server, &user, "", remember, gen); (server, user, r) }
             };
-            let c = match res {
-                Ok(c) => c,
+            let (c, entry) = match res {
+                Ok(session) => session,
                 Err(e) => return fail(e),
             };
-            let resolved_user = if user.is_empty() { &c.username } else { &user };
-            if let Err(e) = crate::restore::check_login(&server, resolved_user) { return fail(e); }
             // not remembered yet: only a sign-in the form still wants is saved (see the hop)
             let Some(session) = app::begin_session(&st, c, &server, &user, None, crate::oauth::Origin::SignIn, gen) else {
                 return fail("Signed out meanwhile.".into());
@@ -1066,7 +1053,7 @@ impl Shell {
                     return;
                 }
                 let (st, c, user, server) = (sh.shared.clone(), session.client.clone(), session.user.clone(), server);
-                std::thread::spawn(move || app::confirm_sign_in(&st, &c, &user, &server, remember, gen));
+                std::thread::spawn(move || app::confirm_sign_in(&st, &c, &user, &server, entry, gen));
                 sh.signin.landed_for(id, Ok(()));
                 sh.session_up(cx, session, load, accounts);
                 sh.focus.focus(Fid::List);
@@ -2394,17 +2381,10 @@ impl Shell {
                 return cx.request_redraw_all();
             }
         };
-        // a message being written belongs to this account: it is finished or closed first
-        let leaves = matches!(a, Acct::Switch(i) if i != self.active) || a == Acct::SignOut;
-        if leaves && self.composer.is_some() {
-            self.status = "Send or close the message you are writing first.".into();
-            return cx.request_redraw_all();
-        }
-        // parked drafts the server lacks: failed ones are saved again, and the switch waits
-        if leaves && self.switch_blocked(cx) { return; }
         match a {
             Acct::Switch(i) if self.accounts.get(i).is_some_and(|a| a.needs_attention) => self.manage_accounts(cx),
             Acct::Switch(i) if i == self.active => {}
+            Acct::Switch(_) if !self.prepare_account_change(cx) => {}
             Acct::Switch(i) => match self.session {
                 Session::Demo { .. } => {
                     if let Some(account) = self.accounts.get(i).and_then(|a| demo::accounts().iter().position(|d| d.email == a.email)) {
@@ -4009,7 +3989,14 @@ fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate
         Ok(c) => c,
         Err((msg, rejected)) => {
             let retry = !rejected && app::retry_value().is_some();
-            post::hop(move |sh, cx| { sh.sign_in_needed(cx, msg); sh.signin.retry = retry; });
+            let id = crate::oauth::LoginId::from_entry(&v);
+            post::hop(move |sh, cx| {
+                sh.sign_in_needed(cx, msg);
+                sh.signin.retry = retry;
+                if rejected {
+                    if let Some(account) = sh.accounts.iter_mut().find(|a| a.login == id) { account.needs_attention = true; }
+                }
+            });
             return;
         }
     };

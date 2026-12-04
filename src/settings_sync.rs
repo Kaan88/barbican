@@ -840,7 +840,11 @@ pub fn leave(last: bool) {
     if pending.is_none() && !last { return; }
     counted(move || {
         if let Some(p) = pending { push_as(&p, false); }
-        if let Some(a) = a.filter(|_| last) { forget(&a.owner); }
+        if let Some(a) = a.filter(|_| last) {
+            crate::oauth::with_empty_inventory(|| {
+                if crate::unified::active_user().is_empty() { forget(&a.owner); }
+            });
+        }
     });
 }
 

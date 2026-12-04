@@ -499,8 +499,9 @@ fn merge_account(mut all: Vec<Value>, v: &Value, origin: &Origin, session: Optio
 
 /// [`remember`] against one secret store; the caller holds the [`RefreshLock`].
 fn remember_in(b: &dyn crate::secrets::Backend, profile: &str, v: &Value, origin: &Origin) {
+    let Ok(accounts) = checked_accounts(b, profile) else { return; };
     let session = remembered_in(b, profile);
-    let (all, v) = merge_account(accounts_in(b, profile), v, origin, session.as_ref(), &[]);
+    let (all, v) = merge_account(accounts, v, origin, session.as_ref(), &[]);
     put_in(b, profile, "session", &v.to_string());
     // keep every signed-in account for the account switcher
     if v["user"].as_str().is_some_and(|u| !u.is_empty()) { put_in(b, profile, "accounts", &Value::Array(all).to_string()); }
@@ -510,7 +511,7 @@ fn remember_in(b: &dyn crate::secrets::Backend, profile: &str, v: &Value, origin
 /// read-modify-write runs under the refresh lock, so it cannot overwrite a token another
 /// instance rotated and stored in between.
 pub fn remember(v: &Value, origin: Origin) {
-    let _lock = RefreshLock::acquire();
+    let Some(_lock) = RefreshLock::acquire() else { return; };
     remember_in(crate::secrets::store(), crate::profile::current(), v, &origin);
 }
 
@@ -550,7 +551,7 @@ fn repair_account_in(b: &dyn crate::secrets::Backend, profile: &str, v: &Value) 
 
 /// [`repair_account_in`] on the real store, under the refresh lock (read and write in one go).
 pub fn repair_account(v: &Value) -> bool {
-    let _lock = RefreshLock::acquire();
+    let Some(_lock) = RefreshLock::acquire() else { return false; };
     repair_account_in(crate::secrets::store(), crate::profile::current(), v)
 }
 
@@ -609,30 +610,87 @@ pub fn saved_entry(id: &LoginId) -> Option<Value> {
     accounts().into_iter().chain(remembered()).find(|v| &LoginId::from_entry(v) == id)
 }
 
-/// Remove the selected login and only its startup copy. A failed write leaves the other
-/// sign-ins intact and lets the caller report the error and offer a retry.
-pub fn forget_login(id: &LoginId) -> bool {
-    let Some(_lock) = RefreshLock::acquire() else { return false; };
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoginRemoval {
+    Complete(Vec<LoginId>),
+    InventoryUnavailable,
+    Retry,
+}
+
+/// Remove the selected login and only its startup copy. Only an inventory read and updated
+/// under the same lock can authorize cleanup of profile-wide account data.
+pub fn forget_login(id: &LoginId) -> LoginRemoval {
+    let Some(_lock) = RefreshLock::acquire() else { return LoginRemoval::InventoryUnavailable; };
     forget_login_in(crate::secrets::store(), crate::profile::current(), id)
 }
 
-fn forget_login_in(b: &dyn crate::secrets::Backend, profile: &str, id: &LoginId) -> bool {
-    forget_where(b, profile, |v| {
+fn checked_accounts(b: &dyn crate::secrets::Backend, profile: &str) -> Result<Vec<Value>, crate::secrets::ReadError> {
+    match crate::secrets::load_checked(b, profile, "accounts")? {
+        Some(text) => serde_json::from_str(&text).map_err(|_| crate::secrets::ReadError),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn checked_session(b: &dyn crate::secrets::Backend, profile: &str) -> Result<Option<Value>, crate::secrets::ReadError> {
+    let Some(text) = crate::secrets::load_checked(b, profile, "session")? else { return Ok(None); };
+    let entry = serde_json::from_str::<Value>(&text).map_err(|_| crate::secrets::ReadError)?;
+    if entry.is_object() { Ok(Some(entry)) } else { Err(crate::secrets::ReadError) }
+}
+
+/// A delayed shared-data wipe must check the store again when it actually runs.
+pub fn with_empty_inventory(action: impl FnOnce()) -> bool {
+    let Some(_lock) = RefreshLock::acquire() else { return false; };
+    let (b, profile) = (crate::secrets::store(), crate::profile::current());
+    if !checked_accounts(b, profile).is_ok_and(|a| a.is_empty()) || checked_session(b, profile) != Ok(None) {
+        return false;
+    }
+    action();
+    true
+}
+
+fn forget_login_in(b: &dyn crate::secrets::Backend, profile: &str, id: &LoginId) -> LoginRemoval {
+    use LoginRemoval::*;
+    let matches = |v: &Value| {
         let stored = LoginId::from_entry(v);
         id.matches(&stored.user, &stored.server)
-    })
+    };
+    let accounts = checked_accounts(b, profile);
+    let session = checked_session(b, profile);
+    let mut remaining = Vec::new();
+    let verified = accounts.is_ok() && session.is_ok();
+    if let Ok(mut list) = accounts {
+        let before = list.len();
+        list.retain(|v| !matches(v));
+        if list.len() != before {
+            if list.is_empty() {
+                crate::secrets::forget(b, profile, "accounts");
+            } else if !put_in(b, profile, "accounts", &json!(list).to_string()) {
+                return Retry;
+            }
+            match checked_accounts(b, profile) {
+                Ok(ref actual) if actual == &list => {}
+                Ok(_) => return Retry,
+                Err(_) => return InventoryUnavailable,
+            }
+        }
+        remaining.extend(list.iter().map(LoginId::from_entry));
+    }
+    if let Ok(Some(v)) = session {
+        if matches(&v) {
+            crate::secrets::forget(b, profile, "session");
+            match checked_session(b, profile) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Retry,
+                Err(_) => return InventoryUnavailable,
+            }
+        } else {
+            remaining.push(LoginId::from_entry(&v));
+        }
+    }
+    if verified { Complete(remaining) } else { InventoryUnavailable }
 }
 
-/// The list without the account that signed in as any of `names` on `server` (names compared
-/// without regard to case: the name typed on the login form and the name the server reports
-/// can differ; servers compared as the addresses they resolve to). The same name on another
-/// server is another account and stays. An empty `server` matches every server.
-pub fn without_account(all: Vec<Value>, names: &[&str], server: &str) -> Vec<Value> {
-    all.into_iter().filter(|a| !is_account(a, names, server)).collect()
-}
-
-/// Whether a stored entry is the account that signed in as any of `names` on `server`
-/// (see [`without_account`]).
+/// Whether a stored entry is the account that signed in as any of `names` on `server`.
 fn is_account(a: &Value, names: &[&str], server: &str) -> bool {
     let s = a["server"].as_str().unwrap_or("");
     let same_server = server.is_empty() || s.is_empty()
@@ -648,40 +706,6 @@ fn accounts_in(b: &dyn crate::secrets::Backend, profile: &str) -> Vec<Value> {
 
 fn remembered_in(b: &dyn crate::secrets::Backend, profile: &str) -> Option<Value> {
     crate::secrets::load(b, profile, "session").and_then(|s| serde_json::from_str(&s).ok())
-}
-
-/// Sign-out of an account, against one secret store: its entry leaves the switcher's list
-/// (`accounts`), and the remembered session (`session`) goes with it when it is that account's;
-/// the session of another remembered account stays. The caller holds the [`RefreshLock`], so
-/// a refresh cannot write the session back in between (see `store_rotated`).
-/// Returns whether nothing of the account is left in the store.
-fn forget_account_in(b: &dyn crate::secrets::Backend, profile: &str, names: &[&str], server: &str) -> bool {
-    forget_where(b, profile, |v| is_account(v, names, server))
-}
-
-fn forget_where(b: &dyn crate::secrets::Backend, profile: &str, matches: impl Fn(&Value) -> bool) -> bool {
-    let all = accounts_in(b, profile);
-    if all.iter().any(&matches) {
-        let rest: Vec<_> = all.into_iter().filter(|v| !matches(v)).collect();
-        if rest.is_empty() {
-            crate::secrets::forget(b, profile, "accounts");
-        } else if !put_in(b, profile, "accounts", &Value::Array(rest).to_string()) {
-            return false;
-        }
-    }
-    if remembered_in(b, profile).is_some_and(|s| matches(&s)) {
-        crate::secrets::forget(b, profile, "session");
-    }
-    !accounts_in(b, profile).iter().any(&matches)
-        && !remembered_in(b, profile).is_some_and(|s| matches(&s))
-}
-
-/// Sign-out of an account: see [`forget_account_in`]; one lock acquisition covers the list and
-/// the session (the lock is not reentrant). False when something of the account is still in
-/// the keychain.
-pub fn forget_account(names: &[&str], server: &str) -> bool {
-    let _lock = RefreshLock::acquire();
-    forget_account_in(crate::secrets::store(), crate::profile::current(), names, server)
 }
 
 // ---- what the removed app lock left in the store ----
@@ -805,13 +829,13 @@ mod tests {
         assert!(before[..4].iter().all(|a| !a.needs_attention));
         assert_eq!(before[4].id.user, "mail");
         assert!(before[4].needs_attention);
-        assert!(forget_login_in(&b, "fixture", &id));
+        assert!(matches!(forget_login_in(&b, "fixture", &id), LoginRemoval::Complete(_)));
         assert_eq!(accounts_in(&b, "fixture"), &rows[..4]);
 
         // The same bad entry can also be the startup credential, even if absent from the list.
         assert!(crate::secrets::save(&b, "fixture", "session", &broken.to_string()));
         assert!(saved_logins_in(&b, "fixture")[0].needs_attention);
-        assert!(forget_login_in(&b, "fixture", &id));
+        assert!(matches!(forget_login_in(&b, "fixture", &id), LoginRemoval::Complete(_)));
         assert!(remembered_in(&b, "fixture").is_none());
         assert_eq!(accounts_in(&b, "fixture"), &rows[..4]);
     }
@@ -823,7 +847,7 @@ mod tests {
         let healthy = json!({"kind":"password", "user":"ada@example.net", "server":"https://mail.example.net", "pass":"other"});
         assert!(crate::secrets::save(&b, "fixture", "accounts", &json!([healthy, broken]).to_string()));
         assert!(crate::secrets::save(&b, "fixture", "session", &healthy.to_string()));
-        assert!(forget_login_in(&b, "fixture", &LoginId::from_entry(&broken)));
+        assert!(matches!(forget_login_in(&b, "fixture", &LoginId::from_entry(&broken)), LoginRemoval::Complete(_)));
         assert_eq!(accounts_in(&b, "fixture"), vec![healthy.clone()]);
         assert_eq!(remembered_in(&b, "fixture"), Some(healthy));
     }
@@ -982,14 +1006,17 @@ mod tests {
         assert!(crate::secrets::save(b, "p", "session", &session.to_string()));
     }
 
-    const ANN: &[&str] = &["ann@example.test"];
+    const ANN: &str = "ann@example.test";
     const SERVER: &str = "https://mail.example.test";
+    fn remove(b: &Fake, user: &str, server: &str) -> LoginRemoval {
+        forget_login_in(b, "p", &LoginId { user: user.into(), server: server.into() })
+    }
 
     #[test]
     fn signing_out_takes_the_session_of_that_account_and_keeps_the_others() {
         let b = Fake::default();
         signed_in(&b, "ann@example.test");
-        assert!(forget_account_in(&b, "p", ANN, SERVER));
+        assert!(matches!(remove(&b, ANN, SERVER), LoginRemoval::Complete(_)));
         assert!(remembered_in(&b, "p").is_none(), "ann's session is gone");
         let left = accounts_in(&b, "p");
         assert_eq!(left.len(), 1);
@@ -997,22 +1024,22 @@ mod tests {
         // the session of another remembered account stays when it is not the one signing out
         let b = Fake::default();
         signed_in(&b, "bob@example.test");
-        assert!(forget_account_in(&b, "p", ANN, SERVER));
+        assert!(matches!(remove(&b, ANN, SERVER), LoginRemoval::Complete(_)));
         assert_eq!(remembered_in(&b, "p").unwrap()["user"], "bob@example.test");
         assert_eq!(accounts_in(&b, "p").len(), 1);
         // the last account takes both entries
-        assert!(forget_account_in(&b, "p", &["bob@example.test"], SERVER));
+        assert_eq!(remove(&b, "bob@example.test", SERVER), LoginRemoval::Complete(vec![]));
         assert!(remembered_in(&b, "p").is_none() && accounts_in(&b, "p").is_empty());
         assert!(b.new.borrow().is_empty());
     }
 
     #[test]
     fn a_rotation_after_sign_out_cannot_bring_the_account_back() {
-        // forget_account_in runs under the refresh lock, as store_rotated does: whichever comes
+        // Removal runs under the refresh lock, as store_rotated does: whichever comes
         // second finds nothing to restore
         let b = Fake::default();
         signed_in(&b, "ann@example.test");
-        assert!(forget_account_in(&b, "p", ANN, SERVER));
+        assert!(matches!(remove(&b, ANN, SERVER), LoginRemoval::Complete(_)));
         let mut all = accounts_in(&b, "p");
         assert!(!rotate_in(&mut all, "ann@example.test", "https://e.example.test/t", "r1", "r9"));
         assert!(remembered_in(&b, "p").is_none());
@@ -1023,10 +1050,40 @@ mod tests {
     fn a_list_that_cannot_be_shortened_keeps_other_accounts() {
         let b = Fake::default();
         signed_in(&b, "ann@example.test");
+        let before = b.new.borrow().clone();
         b.fail_writes.set(true);
-        assert!(!forget_account_in(&b, "p", ANN, SERVER));
-        assert_eq!(accounts_in(&b, "p").len(), 2);
-        assert_eq!(remembered_in(&b, "p").unwrap()["user"], ANN[0]);
+        assert_eq!(remove(&b, ANN, SERVER), LoginRemoval::Retry);
+        assert_eq!(*b.new.borrow(), before);
+        b.fail_writes.set(false);
+        assert!(matches!(remove(&b, ANN, SERVER), LoginRemoval::Complete(_)));
+        assert_eq!(accounts_in(&b, "p")[0]["user"], "bob@example.test");
+    }
+
+    #[test]
+    fn an_unreadable_or_corrupt_list_cannot_authorize_last_account_cleanup() {
+        for read_failure in [true, false] {
+            let b = Fake::default();
+            signed_in(&b, ANN);
+            if read_failure { b.unreadable.set(Some("accounts")); }
+            else { assert!(crate::secrets::save(&b, "p", "accounts", "{")); }
+            let original = crate::secrets::load(&b, "p", "accounts");
+            assert_eq!(remove(&b, ANN, SERVER), LoginRemoval::InventoryUnavailable);
+            assert_eq!(crate::secrets::load(&b, "p", "accounts"), original);
+            assert!(remembered_in(&b, "p").is_none(), "the positively identified startup login can still be removed");
+        }
+    }
+
+    #[test]
+    fn malformed_entry_removal_leaves_an_unreadable_startup_credential_alone() {
+        let b = Fake::default();
+        let bad = json!({"kind": "password", "user": "mail"});
+        let good = json!({"kind": "password", "user": "mail", "server": SERVER, "pass": "fixture"});
+        assert!(crate::secrets::save(&b, "p", "accounts", &json!([bad, good]).to_string()));
+        assert!(crate::secrets::save(&b, "p", "session", &good.to_string()));
+        b.unreadable.set(Some("session"));
+        assert_eq!(remove(&b, "mail", ""), LoginRemoval::InventoryUnavailable);
+        assert_eq!(accounts_in(&b, "p"), vec![good.clone()]);
+        assert_eq!(remembered_in(&b, "p"), Some(good));
     }
 
     #[test]
@@ -1034,7 +1091,7 @@ mod tests {
         let b = Fake::default();
         signed_in(&b, "ann@example.test");
         // signing out ann of a different server leaves this ann's entries alone
-        assert!(forget_account_in(&b, "p", ANN, "https://other.example.test"));
+        assert!(matches!(remove(&b, ANN, "https://other.example.test"), LoginRemoval::Complete(_)));
         assert_eq!(accounts_in(&b, "p").len(), 2);
         assert_eq!(remembered_in(&b, "p").unwrap()["user"], "ann@example.test");
     }

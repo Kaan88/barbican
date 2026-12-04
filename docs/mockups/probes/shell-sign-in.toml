@@ -1,5 +1,6 @@
 # B6 sign-in (F/shell-sign-in): card 400 x 530.
 mock = "shell-sign-in"
+demo = "mockups"
 theme = "dark"
 steps = ["signin found example.com", "sleep 0.8"]
 

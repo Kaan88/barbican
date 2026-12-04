@@ -6,7 +6,7 @@
 //! (docs/UI-TOOLKIT-EVAL.md, U2-U4) calls these and draws the result. The session generation
 //! (`SESSION_GEN`) makes work started for one session drop its result once another sign-in or a
 //! sign-out has happened.
-use crate::{admin, ai, bodycache, folders, gsearch, jmap, livesync, mail, notices, notify, oauth, platform, reminders, restore, secrets, security, server_settings, settings, settings_sync, signout, trustbook, unified, Shared};
+use crate::{admin, ai, bodycache, folders, gsearch, jmap, livesync, mail, notices, notify, oauth, reminders, restore, secrets, security, server_settings, settings, settings_sync, signout, trustbook, unified, Shared};
 use jmap::auth_rejected;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,25 +50,23 @@ pub fn initials(s: &str) -> String {
 /// A sign-in from the form (blocking: run it off the UI thread). Returns the connection and what
 /// to remember of it; a 2FA code is single-use, so only the password itself can be remembered, and
 /// a saved sign-in whose password was cleared gets back one that worked on its own.
-pub fn sign_in_form(server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> (Result<jmap::Client, String>, Option<Value>) {
-    if let Err(e) = restore::check_login(server, user) { return (Err(e), None); }
-    let res = jmap::Client::connect(server, user, pass, totp);
-    let rem = match security::form_sign_in_entry(&oauth::accounts(), server, user, pass, totp, remember) {
-        security::FormEntry::Remember(v) => Some(v),
-        security::FormEntry::Repair(v) => { if res.is_ok() { oauth::repair_account(&v); } None }
-        security::FormEntry::Nothing => None,
-    };
-    (res, rem)
+pub fn sign_in_form(server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> Result<(jmap::Client, security::FormEntry), String> {
+    restore::check_login(server, user)?;
+    let client = jmap::Client::connect(server, user, pass, totp)?;
+    let entry = security::form_sign_in_entry(&oauth::accounts(), server, user, pass, totp, remember);
+    Ok((client, entry))
 }
 
 /// Single sign-on in the browser (blocking). `client_id` empty: mdmail's own.
-pub fn sign_in_sso(server: &str, user: &str, client_id: &str, remember: bool, gen: u64) -> (Result<jmap::Client, String>, Option<Value>) {
-    let checked = if user.is_empty() { restore::check_server(server) } else { restore::check_login(server, user) };
-    if let Err(e) = checked { return (Err(e), None); }
+pub fn sign_in_sso(server: &str, user: &str, client_id: &str, remember: bool, gen: u64) -> Result<(jmap::Client, security::FormEntry), String> {
+    if user.is_empty() { restore::check_server(server)?; } else { restore::check_login(server, user)?; }
     let client = if client_id.trim().is_empty() { "mdmail" } else { client_id.trim() };
     let base = jmap::normalize_base(server);
-    let res = oauth::sign_in(&base, user, client, gen).and_then(|t| jmap::Client::connect_oauth(&base, t));
-    (res, remember.then(|| json!({"kind": "oauth"})))
+    let client = oauth::sign_in(&base, user, client, gen).and_then(|t| jmap::Client::connect_oauth(&base, t))?;
+    let resolved_user = if user.is_empty() { &client.username } else { user };
+    restore::check_login(server, resolved_user)?;
+    let entry = if remember { security::FormEntry::Remember(json!({"kind": "oauth"})) } else { security::FormEntry::Nothing };
+    Ok((client, entry))
 }
 
 /// `origin`: a new sign-in, or a session restored from the store (see `oauth::Origin`).
@@ -268,95 +266,88 @@ pub fn stop_session_services() {
 
 /// The UI took the sign-in of `gen` as its own: only now is it remembered (blocking: the secret
 /// store; a worker). A sign-in the user cancelled meanwhile is never saved.
-pub fn confirm_sign_in(st: &Shared, c: &Arc<jmap::Client>, user: &str, server: &str, remember: Option<Value>, gen: u64) {
-    let Some(remember) = remember else { return; };
+pub fn confirm_sign_in(st: &Shared, c: &Arc<jmap::Client>, user: &str, server: &str, entry: security::FormEntry, gen: u64) {
     let held = st.lock().unwrap_or_else(|e| e.into_inner());
     if !held.as_ref().is_some_and(|active| Arc::ptr_eq(active, c)) || !is_current(gen) { return; }
-    remember_session(c, remember, server, user, oauth::Origin::SignIn);
+    match entry {
+        security::FormEntry::Remember(v) => remember_session(c, v, server, user, oauth::Origin::SignIn),
+        security::FormEntry::Repair(v) => { oauth::repair_account(&v); }
+        security::FormEntry::Nothing => {}
+    }
 }
 
 /// Forget a secondary or disconnected login using local data alone.
 pub fn remove_saved_login(id: &oauth::LoginId, active: Option<&oauth::LoginId>) -> Result<(), String> {
-    if !oauth::forget_login(id) {
-        return Err("Could not remove the saved sign-in. Try Remove again.".into());
+    let result = oauth::forget_login(id);
+    if result == oauth::LoginRemoval::Retry {
+        return Err(removal_issue(&result).unwrap().into());
     }
     let client = unified::forget_login(id);
     let state = client.as_ref().map(|c| {
         crate::writeq::global().forget(&crate::writeq::key(c));
         c.state_key()
     });
-    let remaining = oauth::saved_logins();
-    let shares_name = |other: &oauth::LoginId| crate::chat_file(&id.user).eq_ignore_ascii_case(&crate::chat_file(&other.user));
-    let name_in_use = active.is_some_and(shares_name) || remaining.iter().any(|a| shares_name(&a.id));
-    signout::wipe_login(id, state.as_deref(), name_in_use);
-    if remaining.is_empty() && active.is_none() {
-        admin::set_key("");
-        settings::forget_trusted_senders();
-        crate::notices::forget();
-        signout::wipe(signout::Who { user: id.user.clone(), owner: None, avatar_scope: None, last: true,
-            webview_live: platform::other_of_profile_running() });
-    }
-    Ok(())
+    let remaining = remaining_logins(&result, active);
+    signout::wipe_login(id, state.as_deref(), remaining.as_deref());
+    if remaining.as_ref().is_some_and(Vec::is_empty) { signout::wipe_last(); }
+    removal_issue(&result).map_or(Ok(()), |e| Err(e.into()))
 }
 
-/// A sign-out that applied: the line the form shows, and whether it was the last account.
-pub struct SignedOut {
-    pub status: String,
-    pub last: bool,
+fn removal_issue(result: &oauth::LoginRemoval) -> Option<&'static str> {
+    match result {
+        oauth::LoginRemoval::Complete(_) => None,
+        oauth::LoginRemoval::InventoryUnavailable => Some("Could not verify all saved sign-ins. Shared data was kept. Try Remove again in Manage accounts."),
+        oauth::LoginRemoval::Retry => Some("Could not remove the saved sign-in. Try Remove again in Manage accounts."),
+    }
+}
+
+fn remaining_logins(result: &oauth::LoginRemoval, active: Option<&oauth::LoginId>) -> Option<Vec<oauth::LoginId>> {
+    let oauth::LoginRemoval::Complete(remaining) = result else { return None; };
+    let mut all = remaining.clone();
+    all.extend(active.cloned());
+    all.extend(unified::connected().into_iter().map(|(user, c)| oauth::LoginId { user, server: c.base.clone() }));
+    Some(all)
 }
 
 /// Sign out of the session in use (`account`: the name shown for it). Wipes what the account left
 /// on this computer, forgets its saved sign-in (unless the account security page keeps it) and
 /// revokes its tokens. `None`: the sign-out does not apply (the security page ended another
 /// account's session meanwhile).
-pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str, selected: Option<&oauth::LoginId>) -> Option<SignedOut> {
+pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str) -> Option<String> {
     // the check and the take under one lock: a switch that finishes on its worker thread
     // cannot put another account in between
-    let taken = {
+    let client = {
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
         let mut only = SIGN_OUT_ONLY.lock().unwrap_or_else(|e| e.into_inner());
         if !security::sign_out_applies(g.as_ref().map(|c| c.state_key()).as_deref(), only.as_deref()) { return None; }
-        if selected.is_some_and(|id| !g.as_ref().is_some_and(|c| id.matches(account, &c.base))) { return None; }
+        let client = g.take()?;
         *only = None;
         // under the session's lock: a sign-in finishing now sees the new generation and drops
         SESSION_GEN.fetch_add(1, Ordering::SeqCst);
         admin::bind_session(None);
-        g.take()
+        client
     };
     server_settings::reset(srv);
     // nothing of this account's out-of-office page stays to be shown or written elsewhere
     server_settings::set_account(srv, "");
     *RESTORE_PENDING.lock().unwrap() = None;
-    let (mut owner, mut server, mut revoke) = (None, String::new(), None);
-    let state_key = taken.as_ref().map(|c| c.state_key());
-    let avatar_scope = taken.as_ref().map(|c| crate::avatars::account_scope(&c.state_key()));
-    if let Some(c) = taken {
-        // its mail writes still waiting are not sent (the account's data goes below)
-        crate::writeq::global().forget(&crate::writeq::key(&c));
-        server = c.base.clone();
-        owner = Some(reminders::owner_key(&c.base, &c.username));
-        revoke = c.tokens().map(|t| (c.base.clone(), t));
-    }
+    crate::writeq::global().forget(&crate::writeq::key(&client));
     // the account list is keyed by the name typed on the login form
     let login = std::mem::take(&mut *LOGIN_USER.lock().unwrap());
+    let id = oauth::LoginId { user: if login.is_empty() { account.into() } else { login }, server: client.base.clone() };
     let keep = KEEP_SAVED_SIGN_IN.load(Ordering::SeqCst);
-    let forgot = if keep {
-        signout::Forgot { last: false, cleared: true }
-    } else if let Some(id) = selected {
-        let cleared = oauth::forget_login(id);
-        let last = cleared && oauth::saved_logins().is_empty();
-        if last { admin::set_key(""); }
-        signout::Forgot { last, cleared }
-    } else {
-        signout::forget_keyring(&[login.as_str(), account], &server)
-    };
-    let last = forgot.last;
+    let removal = (!keep).then(|| oauth::forget_login(&id));
+    unified::forget_login(&id);
+    let remaining = removal.as_ref().and_then(|out| remaining_logins(out, None));
+    let last = remaining.as_ref().is_some_and(Vec::is_empty);
+    unified::clear();
     // the reminder runners would write their state again after the wipe
     reminders::stop();
     // settings changed in the last seconds go to this account (not the next one); after the
     // last account, its synced settings go back to defaults (Bulwark flushSync, forgetSyncedSettings)
     settings_sync::leave(last);
-    if let Some((base, t)) = revoke {
+    if let Some(t) = client.tokens().filter(|_| removal.as_ref().is_none_or(|out| matches!(out, oauth::LoginRemoval::Complete(_)))) {
+        let base = client.base.clone();
         std::thread::spawn(move || {
             settings_sync::wait_flushes(std::time::Duration::from_secs(8));
             oauth::revoke(&base, &t);
@@ -367,35 +358,17 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str, selec
     bodycache::with(|b| b.clear());
     crate::listcache::with(|l| l.clear());
     crate::smart_compose::forget_session();
-    unified::clear();
-    if last { settings::forget_trusted_senders(); }
     // what was read from the account's address book; the book itself stays on the server
     trustbook::clear();
     livesync::forget_all();
-    // the notification centre goes with the last account (Bulwark onFullSignOut), before the wipe
-    // removes its file
-    if let Some(id) = selected {
-        if forgot.cleared {
-            let shares_name = oauth::saved_logins().iter().any(|a| {
-                crate::chat_file(&id.user).eq_ignore_ascii_case(&crate::chat_file(&a.id.user))
-            });
-            signout::wipe_login(id, state_key.as_deref(), shares_name);
-            if last {
-                crate::notices::forget();
-                signout::wipe(signout::Who { user: account.to_string(), owner, avatar_scope, last, webview_live: platform::other_of_profile_running() });
-            }
-        }
-    } else {
-        if last { crate::notices::forget(); } else { crate::notices::forget_account(&[login.as_str(), account]); }
-        signout::wipe(signout::Who { user: account.to_string(), owner, avatar_scope, last, webview_live: platform::other_of_profile_running() });
+    if removal.as_ref().is_some_and(|out| *out != oauth::LoginRemoval::Retry) {
+        signout::wipe_login(&id, Some(&client.state_key()), remaining.as_deref());
     }
+    if last { signout::wipe_last(); }
     // the list's own state goes too: a page still loading must not append rows of this account
     mail::forget_list();
     // a credential that stayed in the keychain is not "signed out"
-    let status = if forgot.cleared { "Signed out.".to_string() } else {
-        "Signed out here, but the saved sign-in could not be removed. Try Remove again in Manage accounts.".into()
-    };
-    Some(SignedOut { status, last })
+    Some(removal.as_ref().and_then(removal_issue).unwrap_or("Signed out.").into())
 }
 
 /// The account security page ended the session of account `key` (its `state_key`; a password
@@ -407,11 +380,11 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, account: &str, selec
 pub fn session_ended(st: &Shared, srv: &server_settings::Shared, account: &str, key: String, msg: &str) -> Option<String> {
     *SIGN_OUT_ONLY.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
     KEEP_SAVED_SIGN_IN.store(true, Ordering::SeqCst);
-    let out = sign_out(st, srv, account, None);
+    let out = sign_out(st, srv, account);
     KEEP_SAVED_SIGN_IN.store(false, Ordering::SeqCst);
     // still set: the sign-out did not apply
     SIGN_OUT_ONLY.lock().unwrap_or_else(|e| e.into_inner()).take();
-    out.map(|o| security::append_status(&o.status, msg))
+    out.map(|status| security::append_status(&status, msg))
 }
 
 // ---------------- push and notifications ----------------
@@ -642,6 +615,41 @@ pub fn load_settings_page(st: &Shared, srv: &server_settings::Shared, tab: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_login_only_yields_credentials_after_authentication_and_jmap_discovery() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let complete = r#"{"apiUrl":"/api","primaryAccounts":{"urn:ietf:params:jmap:mail":"a1"},"username":"mail"}"#;
+        for (status, body, expected_error) in [
+            ("401 Unauthorized", "{}", Some("Wrong username, password or 2FA code")),
+            ("200 OK", r#"{"apiUrl":"/api","username":"mail"}"#, Some("Account has no mail capability")),
+            ("200 OK", r#"{"apiUrl":"","primaryAccounts":{"urn:ietf:params:jmap:mail":"a1"}}"#, Some("The server's API address is not valid.")),
+            ("200 OK", complete, None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut request = BufReader::new(&stream).lines().map(|l| l.unwrap());
+                assert!(request.next().unwrap().starts_with("GET /.well-known/jmap "));
+                assert!(request.take_while(|l| !l.is_empty()).any(|l| l.eq_ignore_ascii_case("authorization: Basic bWFpbDpmaXh0dXJl")));
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let result = sign_in_form(&base, "mail", "fixture", "", true);
+            server.join().unwrap();
+            match (result, expected_error) {
+                (Err(actual), Some(expected)) => assert_eq!(actual, expected),
+                (Ok((client, security::FormEntry::Remember(v))), None) => {
+                    assert_eq!(client.username, "mail");
+                    assert!(restore::can_restore(&v));
+                }
+                _ => panic!("unexpected JMAP sign-in result"),
+            }
+        }
+    }
 
     #[test]
     fn do_not_disturb_and_the_setting_keep_new_mail_quiet() {

@@ -229,18 +229,10 @@ fn remove_at(p: &Path, id: &str) {
     write_at(p, &all.into_iter().filter(|x| x.id != id).collect::<Vec<_>>());
 }
 
-fn forget_at(p: &Path, account: &str) {
-    let all = read_at(p);
-    if !all.iter().any(|x| x.account == account) { return; }
-    write_at(p, &all.into_iter().filter(|x| x.account != account).collect::<Vec<_>>());
-}
-
 /// Writes (or replaces) entry `e`.
 pub fn put(e: Entry) { put_at(&path(), e) }
 /// The server holds draft `id` now, or it is gone on purpose: its entry goes.
 pub fn remove(id: &str) { if !id.is_empty() { remove_at(&path(), id) } }
-/// An explicit sign-out: the account's entries go.
-pub fn forget_account(account: &str) { forget_at(&path(), account) }
 /// What is left for `account`, oldest first, less the drafts this window holds (`live` ids).
 pub fn left_for(account: &str, live: &[String]) -> Vec<Entry> {
     let mut v: Vec<Entry> = read_at(&path()).into_iter().filter(|e| e.account == account && !live.contains(&e.id)).collect();
@@ -337,16 +329,6 @@ mod tests {
         remove_at(&p, "two");
         assert!(read_at(&p).is_empty());
         assert!(!p.exists(), "nothing left: no file");
-    }
-
-    #[test]
-    fn a_sign_out_forgets_only_that_account() {
-        let p = tmp("forget");
-        put_at(&p, sample("one", "a@x"));
-        put_at(&p, sample("two", "b@y"));
-        forget_at(&p, "a@x");
-        let all = read_at(&p);
-        assert_eq!(all.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["two"]);
     }
 
     #[test]

@@ -50,7 +50,7 @@ impl std::fmt::Debug for Attempt {
     }
 }
 
-use crate::restore::{address_domain, check_server as check_secure};
+use crate::restore::{address_domain, check_server as check_secure, valid_username};
 
 pub struct SignIn {
     pub fields: [(FramedField, FieldInput); 4],
@@ -134,10 +134,10 @@ impl SignIn {
     pub fn submit(&mut self) -> Result<Attempt, String> {
         if self.busy { return Err("A sign-in is already running.".into()); }
         let user = self.text(Field::Email).trim().to_string();
-        if address_domain(&user).is_none() { return self.fail("Enter your full email address, including the domain."); }
+        if !valid_username(&user) { return self.fail("Enter your email address or username."); }
         let typed = !self.text(Field::Server).trim().is_empty();
         let Some(server) = server_for(self.text(Field::Server), &user) else {
-            return self.fail("Enter your server's address: it could not be found from your email.");
+            return self.fail("Enter your mail server or use a full email address to find it.");
         };
         if let Err(e) = check_secure(&server) { return self.fail(&e); }
         let pass = self.text(Field::Password).to_string();
@@ -154,8 +154,8 @@ impl SignIn {
     pub fn sso(&mut self) -> Result<Attempt, String> {
         if self.busy { return Err("A sign-in is already running.".into()); }
         let user = self.text(Field::Email).trim().to_string();
-        if !user.is_empty() && address_domain(&user).is_none() {
-            return self.fail("Enter your full email address, including the domain.");
+        if !user.is_empty() && !valid_username(&user) {
+            return self.fail("Enter your email address or username.");
         }
         let Some(server) = server_for(self.text(Field::Server), &user) else {
             return self.fail("Enter your server address first.");
@@ -229,6 +229,8 @@ impl SignIn {
             (Some(s), true) => (format!("Will try {s} (no password sent yet)"), true),
             (Some(s), false) if self.resolved.as_deref() == Some(typed) => (format!("Found {s} from your email domain"), true),
             (Some(_), false) => ("Server: as typed below".to_string(), true),
+            (None, _) if valid_username(self.text(Field::Email)) && !self.text(Field::Email).contains('@') =>
+                ("Enter the mail server for this username.".to_string(), false),
             (None, _) => ("The server is found from your email domain.".to_string(), false),
         }
     }
@@ -293,7 +295,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     }
     let fh = 28.0;
     let focused = |part: Part| look.focus == Some(part);
-    let labels = [(Field::Email, "Email"), (Field::Server, "Server"), (Field::Password, "Password"), (Field::Code, "Code from your authenticator app")];
+    let labels = [(Field::Email, "Email or username"), (Field::Server, "Server"), (Field::Password, "Password"), (Field::Code, "Code from your authenticator app")];
     let shown = f.shown();
     for (fld, label) in labels {
         if !shown.contains(&fld) { continue; }
@@ -538,15 +540,21 @@ mod tests {
     }
 
     #[test]
-    fn a_manual_server_does_not_make_an_incomplete_email_valid() {
+    fn a_principal_without_a_domain_needs_an_explicit_server() {
+        let mut form = SignIn::new("stalwart", "mail");
+        form.set_text(Field::Password, "fixture");
+        assert!(matches!(form.submit(), Ok(Attempt::Form { user, server, discover: false, .. })
+            if user == "mail" && server == "stalwart"));
+        let mut sso = SignIn::new("stalwart", "mail");
+        assert!(matches!(sso.sso(), Ok(Attempt::Sso { user, .. }) if user == "mail"));
         for address in ["mail", "mail@", "@example.test", "a@b@example.test", "a@example..test", "a b@example.test"] {
-            let mut f = SignIn::new("mail.example.test", address);
+            let mut f = SignIn::new("", address);
             f.set_text(Field::Password, "fixture");
             assert!(f.submit().is_err(), "{address}");
             assert!(f.sso().is_err(), "{address}");
             assert!(!f.busy);
         }
-        for server in ["mail", "https://", "https:///mail.example.test", "https://u@mail.example.test"] {
+        for server in ["https://", "https:///mail.example.test", "https://u@mail.example.test", "mail.example.test:"] {
             let mut f = SignIn::new(server, "mail@example.test");
             f.set_text(Field::Password, "fixture");
             assert!(f.submit().is_err(), "{server}");

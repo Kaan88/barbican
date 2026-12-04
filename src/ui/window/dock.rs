@@ -190,14 +190,20 @@ impl Shell {
                     });
                 });
             }
-            Session::Demo { .. } => {
+            Session::Demo { .. } if !self.demo_out.hold_park_save => {
                 self.demo_out.drafts += 1;
                 let d = format!("demo-draft-{}", self.demo_out.drafts);
                 self.park_saved(cx, id, Ok((d, key)));
             }
-            Session::Restoring | Session::SignIn(_) => {}
+            Session::Demo { .. } | Session::Restoring | Session::SignIn(_) => {}
         }
         cx.request_redraw_all();
+    }
+
+    pub(super) fn resume_demo_park_saves(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.demo_out.hold_park_save = false;
+        let pending: Vec<_> = self.dock.slots.iter().filter(|s| matches!(s.save, Save::Saving)).map(|s| s.id).collect();
+        for id in pending { self.park_save(cx, id); }
     }
 
     /// A save of parked draft `id` landed: `Ok((draft id, content key saved))`.
@@ -346,6 +352,19 @@ impl Shell {
     }
 
     // ---------------- account switch, sign-out ----------------
+
+    /// Every route that can leave or remove an account must let its drafts finish saving first.
+    pub(super) fn prepare_account_change(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if self.switching || self.signing_out {
+            self.status = "Still changing accounts. Wait for it to finish.".into();
+        } else if self.composer.is_some() {
+            self.status = "Send or close the message you are writing first.".into();
+        } else {
+            return !self.switch_blocked(cx);
+        }
+        cx.request_redraw_all();
+        false
+    }
 
     /// An account switch or sign-out while parked drafts are not on the server: failed ones are
     /// saved again, and it waits. True when it must wait (the status says why).

@@ -4,6 +4,6 @@
     {"kind": "password", "user": "r.ashgrove@example.org", "server": "https://demo.example.invalid", "pass": "fixture"},
     {"kind": "password", "user": "support@example.org", "server": "https://demo.example.invalid", "pass": "fixture"},
     {"kind": "password", "user": "ada@example.net", "server": "https://mail.example.net", "pass": "fixture"},
-    {"kind": "password", "user": "mail", "server": "https://mail.example.net", "pass": "fixture"}
+    {"kind": "password", "user": "mail", "server": "https://mail.example.net", "pass": ""}
   ]
 }

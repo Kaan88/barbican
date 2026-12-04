@@ -290,9 +290,11 @@ impl Client {
         if s.is_null() {
             return Err(format!("Server returned {status}"));
         }
-        s["apiUrl"].as_str().ok_or("No apiUrl in session")?;
+        let api = s["apiUrl"].as_str().ok_or("No apiUrl in session")?;
+        api_url_ok(base, &absolute(base, api))?;
         let account = s["primaryAccounts"]["urn:ietf:params:jmap:mail"]
             .as_str()
+            .filter(|id| !id.is_empty())
             .ok_or("Account has no mail capability")?
             .to_string();
         let username = s["username"].as_str().unwrap_or(user).to_string();

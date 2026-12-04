@@ -106,6 +106,7 @@ pub(super) fn learn_style(s: &Sent) {
 pub struct DemoOut {
     pub sent: Vec<String>,
     pub drafts: u32,
+    pub(super) hold_park_save: bool,
     templates: Vec<serde_json::Value>,
     /// Replies the demo sent into a conversation (as the server's Sent copies), and the
     /// messages deleted from a conversation card.
@@ -2185,6 +2186,11 @@ impl Shell {
             }
             // park the open composer (a chip at the foot of the mail view), resume chip `n` (0 first)
             "park" => if self.park(cx) { format!("ok parked {}", self.dock.slots.len()) } else { format!("not parked: {}", self.status) },
+            "hold-park-save" if self.demo && crate::automation::enabled() => match arg {
+                "on" => { self.demo_out.hold_park_save = true; "ok".into() }
+                "off" => { self.resume_demo_park_saves(cx); "ok".into() }
+                _ => "usage: composer hold-park-save on|off".into(),
+            },
             "resume" => {
                 let n = arg.parse::<usize>().unwrap_or(0);
                 let Some(id) = self.dock.slots.get(n).map(|s| s.id) else { return format!("no chip {n}") };

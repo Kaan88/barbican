@@ -7,7 +7,9 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Manage accounts lists every saved login and can remove a broken entry without connecting to its server. Both sign-in methods validate the address and server before remembering a login.
+- Sign in with a Stalwart username and an explicit server, or use a full email address for discovery. mdmail remembers a login after authentication and JMAP session loading succeed. Sign-out waits for draft saves and requires a verified account list before deleting shared data.
+
+- Manage accounts lists every saved login and can remove a broken entry without connecting to its server.
 
 - The Assistant drawer keeps its place in the full-width reader as other actions move into More. Both Assistant buttons stay selected when space is tight, and pending approvals wait until the window is wide enough.
 
