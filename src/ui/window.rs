@@ -2329,6 +2329,8 @@ impl Shell {
         // would flip on every repeat) or an access letter
         if held_menu_key(&name, k.repeat) { return; }
         let Some(m) = self.menu.as_mut() else { return };
+        // A window menu owns the chord, but only plain letters select by access key.
+        if k.mods.ctrl && matches!(name, KeyName::Char(_)) && m.deepest_mut().filter_field_mut().is_none() { return; }
         match m.key_typed(&name, k.mods, k.text.as_deref(), k.repeat) {
             winmenu::KeyOut::Chose(a, true) => self.menu_keep(cx, a),
             winmenu::KeyOut::Chose(a, false) => self.menu_chose(cx, a),
@@ -2371,6 +2373,9 @@ impl Shell {
         // (any other key, a menu, a press, the focus moving all drop it)
         self.go_live = self.go_armed.take();
         if self.menu.is_some() { return self.menu_key(cx, &k); }
+        // A resize can defer the assistant's hit-testing while it still has keyboard focus.
+        // Only the window's focus navigation may fall through from the assistant.
+        if self.focus.is_focused(Fid::Assistant) && !matches!(k.name, Some(KeyName::Tab | KeyName::F(6))) { return; }
         // Shift+F10 on the message body: its own menu (`window/body_ctx.rs`)
         if self.body_menu_key(cx, &k) { return; }
         // Shift+F10 (or the Menu key) on the list: the cursor row's menu, as a right click there
@@ -3944,6 +3949,7 @@ impl App for Shell {
             (popup_owns_pointer && matches!(event, Event::Release { .. })) {
             self.ai_cancel_press();
         }
+        let assistant_key = matches!(event, Event::Key(_)) && self.focus.is_focused(Fid::Assistant);
         let escape = matches!(event, Event::Key(ref k) if k.name == Some(KeyName::Escape));
         if let Event::Key(k) = &event {
             if escape && self.menu.is_some() {
@@ -3951,7 +3957,7 @@ impl App for Shell {
                 self.after(cx);
                 return;
             }
-            if self.reader_can_go_back() && reader_back_chord(k) && !self.non_reader_modal() {
+            if !assistant_key && self.reader_can_go_back() && reader_back_chord(k) && !self.non_reader_modal() {
                 if !k.repeat { self.back_to_list(cx); }
                 self.after(cx);
                 return;
@@ -3962,8 +3968,6 @@ impl App for Shell {
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
         if self.files_overlay_event(cx, &event) { self.after(cx); return; }
-        // Ctrl+K, Ctrl+1..4 and the like, before any field has the key
-        if let Event::Key(k) = &event { if self.chord_key(cx, k) { self.after(cx); return; } }
         // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
         if self.page_tools_key(cx, &event) { self.after(cx); return; }
         // the palette and the shortcuts sheet are modal: every event is theirs
@@ -4012,7 +4016,7 @@ impl App for Shell {
             return;
         }
         // The search field's edit menu sits over its suggestions.
-        if escape && self.search_input.menu_open() && self.search_event(cx, &event) {
+        if matches!(event, Event::Key(_)) && self.search_input.menu_open() && self.search_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -4020,6 +4024,19 @@ impl App for Shell {
         if self.menu.is_none() && !self.modal_open() && self.sx_event(cx, &event) {
             self.after(cx);
             return;
+        }
+        // The window's popups have had first refusal. Assistant keys stay with the panel
+        // even if its geometry is stale. Other chords still precede ordinary fields.
+        if let Event::Key(k) = &event {
+            let taken = if self.menu.is_some() {
+                self.menu_key(cx, k);
+                true
+            } else if assistant_key {
+                self.ai_event(cx, &event)
+            } else {
+                self.chord_key(cx, k)
+            };
+            if taken { self.after(cx); return; }
         }
         // a dialog up (the window's or the composer's) has the keyboard: the title row's search does not
         if self.menu.is_none() && !self.modal_open() && self.search_event(cx, &event) {
@@ -4061,7 +4078,7 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        if !popup_owns_pointer && self.ai_event(cx, &event) { self.after(cx); return; }
+        if !assistant_key && !popup_owns_pointer && self.ai_event(cx, &event) { self.after(cx); return; }
         let (w, h) = cx.size();
         let f = self.frame(cx);
         let body = layout::body(w, h, &self.m);
