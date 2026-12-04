@@ -12,6 +12,7 @@
 .ai-sections .field { width: 236px; justify-content: space-between; }
 .ai-sections.show-model-combo::after { content: ""; display: block; height: 390px; }
 .ai-sections input { accent-color: var(--accent); }
+.ai-page .ctl { display: flex; gap: 8px; align-items: center; }
 .ai-save { position: absolute; inset: auto 0 0; height: 52px; padding: 9px 28px; border-top: 1px solid var(--line); background: var(--page); }
 .ai-save .btn { width: 72px; height: 32px; justify-content: center; }
 </style>
@@ -30,9 +31,8 @@
       <p class="muted small">OpenAI, Ollama, LM Studio, OpenRouter or any service that speaks the Chat Completions API.</p>
       <div class="set-card">
         <div class="set-row"><span class="lbl"><span>API address</span><span class="help">Include /v1. For Ollama use http://localhost:11434/v1. Leave blank to disable.</span></span><span class="field muted">https://api.openai.com/v1</span></div>
-        <div class="set-row"><span class="lbl"><span>API key</span><span class="help">Stored in the system keystore. Ollama needs no key.</span></span><span class="field muted">sk-… <span class="acc">Show</span></span></div>
+        <div class="set-row"><span class="lbl"><span>API key</span><span class="help">Stored in the system keystore. Ollama needs no key.</span></span><span class="ctl"><span class="field muted">sk-… <span class="acc">Show</span></span><span class="btn std sm">Test connection</span></span></div>
         <div class="set-row"><span class="lbl"><span>Model</span><span class="help">For example, gpt-4o-mini or qwen2.5:7b on Ollama.</span></span><span class="field muted">gpt-4o-mini</span></div>
-        <div class="set-row"><span class="lbl">OpenAI-compatible connection</span><span class="btn std sm">Test connection</span></div>
       </div>
     </section>
     <section>
@@ -40,9 +40,8 @@
       <p class="muted small">Connect to the Messages API or a compatible gateway.</p>
       <div class="set-card">
         <div class="set-row"><span class="lbl">API address</span><span class="field">https://api.anthropic.com/v1</span></div>
-        <div class="set-row"><span class="lbl">API key</span><span class="field muted">sk-ant-… <span class="acc">Show</span></span></div>
+        <div class="set-row"><span class="lbl">API key</span><span class="ctl"><span class="field muted">sk-ant-… <span class="acc">Show</span></span><span class="btn std sm">Test connection</span></span></div>
         <div class="set-row"><span class="lbl">Model</span><span class="field">claude-haiku-5-5</span></div>
-        <div class="set-row"><span class="lbl">Anthropic connection</span><span class="btn std sm">Test connection</span></div>
       </div>
     </section>
     <section>
@@ -82,7 +81,7 @@
 <script>
 document.documentElement.dataset.theme = location.hash.includes("dark") ? "dark" : "light";
 const sections = document.querySelector(".ai-sections");
-if (location.search.includes("models")) sections.scrollTop = 475;
+if (location.search.includes("models")) sections.scrollTop = 397;
 if (location.search.includes("model-combo")) {
   const field = document.querySelector("#claude-model");
   sections.classList.add("show-model-combo");

@@ -9,6 +9,7 @@
 use mdshared_ui::controls::field::{self, FramedField, Look};
 use mdshared_ui::gfx::{mix, Painter, Rect, Rgb};
 use mdshared_ui::theme::Palette;
+use mdshared_ui::textfield::FieldColors;
 
 /// How far the halo reaches outside the edge, logical px.
 pub const HALO: f32 = 3.0;
@@ -43,12 +44,32 @@ pub fn rest_edge(pal: &Palette, high_contrast: bool) -> Rgb {
     if high_contrast { pal.line } else { mdshared_ui::tokens::legible(mix(pal.line, pal.text, 0.3), pal.field, 3.0) }
 }
 
+/// The toolkit frame, with the system Highlight pair inside a selected text field.
+pub fn draw_framed(p: &mut Painter, pal: &Palette, r: Rect, ff: &mut FramedField, look: Look, caret_on: bool) {
+    draw_on(p, pal, pal, r, ff, look, caret_on);
+}
+
+pub(super) fn draw_on(p: &mut Painter, chrome: &Palette, pal: &Palette, r: Rect, ff: &mut FramedField, look: Look, caret_on: bool) {
+    field::draw(p, chrome, r, ff, look, caret_on);
+    if !look.focused || look.disabled || !selection_shown(ff) { return; }
+    let Some(pair) = super::selection::highlight(pal, look.high_contrast) else { return };
+    let area = ff.text_rect(r);
+    let face = ff.face();
+    // Clear the field’s text band so the old selection and glyphs are not drawn twice.
+    let h = (field::TEXT * 1.25).min(area.h);
+    let clip = p.clip(Rect::new(area.x, area.cy() - h / 2.0, area.w, h));
+    p.fill(area, chrome.field);
+    let colors = FieldColors { text: chrome.text, placeholder: chrome.muted, selection: chrome.selection, caret: chrome.text };
+    ff.field_mut().draw_highlighted(p, area, face, field::TEXT, &colors, Some(pair), "", true, caret_on);
+    p.restore(clip);
+}
+
 /// A field drawn inside a box of ours: the toolkit's field with no focus bar (its accent is its
 /// fill) and its edge painted over in the fill.
 pub fn draw_bare(p: &mut Painter, pal: &Palette, r: Rect, ff: &mut FramedField, look: Look, caret_on: bool) {
     let mut quiet = *pal;
     quiet.accent = pal.field;
-    field::draw(p, &quiet, r, ff, look, caret_on);
+    draw_on(p, &quiet, pal, r, ff, look, caret_on);
     if ff.error().is_none() {
         // the edge's antialiased corners would stay as grey marks: the outer ring and the
         // corner squares go to the fill too (the box around it is that fill)
@@ -65,14 +86,14 @@ pub fn draw_bare(p: &mut Painter, pal: &Palette, r: Rect, ff: &mut FramedField, 
 pub fn draw(p: &mut Painter, pal: &Palette, r: Rect, ff: &mut FramedField, look: Look, ring: bool, caret_on: bool) {
     let focused = look.focused && !look.disabled;
     if !focused || ff.error().is_some() {
-        field::draw(p, pal, r, ff, look, caret_on);
+        draw_framed(p, pal, r, ff, look, caret_on);
         return;
     }
     let strong = strong(ring, look.high_contrast);
     before(p, pal, r, field::RADIUS, strong);
     let mut quiet = *pal;
     quiet.accent = pal.field;
-    field::draw(p, &quiet, r, ff, look, caret_on);
+    draw_on(p, &quiet, pal, r, ff, look, caret_on);
     edge(p, pal, r, field::RADIUS, strong);
 }
 

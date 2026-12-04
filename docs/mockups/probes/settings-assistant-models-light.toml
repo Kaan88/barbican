@@ -1,7 +1,7 @@
 mock = "settings-assistant"
 theme = "light"
 demo = "mockups"
-steps = ["settings tab ai", "sleep 0.5", "settings scroll 570", "settings rows ?? ai.show-model.claude:default", "sleep 0.5"]
+steps = ["settings tab ai", "sleep 0.5", "settings scroll 492", "settings rows ?? ai.show-model.claude:default", "sleep 0.5"]
 
 [[probe]]
 id = "M15.model-checks"

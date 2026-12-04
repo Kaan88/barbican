@@ -3,7 +3,7 @@ use super::*;
 use super::winmenu::WinMenu;
 use super::mail_transfer::{progress_for, JobKind};
 use super::reading::Cmd;
-use mdshared_ui::submenu::MarkedNode;
+use mdshared_ui::submenu::{ChildrenWanted, MarkedNode};
 use crate::{copymsg, unified};
 use std::sync::atomic::Ordering;
 
@@ -52,34 +52,34 @@ impl Shell {
     pub(super) fn load_copy_children(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some((generation, wanted)) = self.menu.as_mut().and_then(WinMenu::take_wanted) else { return };
         for request in wanted {
-            let Pick::Do(Cmd::CopyFolders(place)) = request.id else { continue };
-            let path = request.path;
+            let Pick::Do(Cmd::CopyFolders(place)) = &request.id else { continue };
+            let place = place.clone();
             if self.demo {
                 let result = demo::accounts().iter().position(|a| a.id == place.account)
                     .map(|i| copymsg::folder_choices(&demo::mailboxes(i))).ok_or("Account unavailable".into());
-                self.copy_folder_choices(cx, &generation, &path, place, result);
+                self.copy_folder_choices(cx, &generation, &request, place, result);
             } else if let Some(client) = unified::cached(&place.login) {
                 let generation = generation.clone();
                 std::thread::spawn(move || {
                     let result = unified::mailboxes_of(&client, &place.account).map(|boxes| copymsg::folder_choices(&boxes));
-                    post::hop(move |sh, cx| sh.copy_folder_choices(cx, &generation, &path, place, result));
+                    post::hop(move |sh, cx| sh.copy_folder_choices(cx, &generation, &request, place, result));
                 });
             } else {
-                self.copy_folder_choices(cx, &generation, &path, place, Err("Account unavailable".into()));
+                self.copy_folder_choices(cx, &generation, &request, place, Err("Account unavailable".into()));
             }
         }
     }
 
-    fn copy_folder_choices(&mut self, cx: &mut Cx<'_, Msg>, generation: &Arc<()>, path: &[usize], place: copymsg::Place, result: Result<copymsg::Choices, String>) {
+    fn copy_folder_choices(&mut self, cx: &mut Cx<'_, Msg>, generation: &Arc<()>, request: &ChildrenWanted<Pick>, place: copymsg::Place, result: Result<copymsg::Choices, String>) {
         let Some(WinMenu::Tree(cascade, current)) = self.menu.as_mut() else { return };
         if !Arc::ptr_eq(current, generation) { return; }
         let changed = match result {
-            Ok(choices) => cascade.set_children(path, choices.into_iter().map(|(mailbox, name, depth)| {
+            Ok(choices) => cascade.set_children_for(&request.path, &request.id, choices.into_iter().map(|(mailbox, name, depth)| {
                 let dest = copymsg::Dest { place: place.clone(), mailbox };
                 let label = format!("{}{name}", "\u{2002}".repeat(depth));
                 MarkedNode::new(Item::new(Pick::Do(Cmd::CopyTo(dest)), menu::escape_access(&label)).icon(icons::FOLDER))
             })),
-            Err(_) => cascade.set_failed(path, "Could not load folders"),
+            Err(_) => cascade.set_failed_for(&request.path, &request.id, "Could not load folders"),
         };
         if changed { cx.request_redraw_all(); }
     }

@@ -767,7 +767,7 @@ impl Shell {
         p.frame(fr, m.radius, pal.field, pal.line);
         p.icon(icons::SEARCH, 14.0, fr.x + 14.0, fr.cy(), pal.muted);
         let ta = Rect::new(fr.x + 28.0, fr.y, fr.w - 36.0, fr.h);
-        s.filter.draw(p, ta, Face::Ui, m.text, &FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text }, "Find a shortcut", true, crate::ui::caret::on(true, fr));
+        s.filter.draw_highlighted(p, ta, Face::Ui, m.text, &FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text }, crate::ui::selection::highlight(&pal, false), "Find a shortcut", true, crate::ui::caret::on(true, fr));
         s.filter_hit = FieldHit { area: ta, face: Face::Ui, size: m.text, scale: 1.0 };
         s.hits.push((SheetHit::Field, fr));
         // tabs after the title; on a narrow card they get a row of their own under it

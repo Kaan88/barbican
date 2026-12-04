@@ -93,7 +93,7 @@ impl Shell {
         p.frame(g.field, 6.0, pal.field, pal.accent);
         let caret = crate::ui::caret::on(cx.focused(), g.field);
         let colors = FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text };
-        t.field.draw(p, area.text().area, Face::Ui, m.text, &colors, "Work/Clients", true, caret);
+        t.field.draw_highlighted(p, area.text().area, Face::Ui, m.text, &colors, crate::ui::selection::highlight(&pal, false), "Work/Clients", true, caret);
         let (note, ink) = if t.error.is_empty() {
             ("A slash nests the tag: Work/Clients sits under Work.", pal.muted)
         } else { (t.error.as_str(), pal.danger) };

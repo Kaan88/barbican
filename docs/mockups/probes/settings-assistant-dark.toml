@@ -1,7 +1,12 @@
 mock = "settings-assistant"
 theme = "dark"
 demo = "mockups"
-steps = ["settings tab ai", "sleep 0.7", "settings rows ?? ai.test.openai"]
+steps = [
+    "settings tab ai", "sleep 0.7", "settings rows ?? password ai.openaiKey",
+    "settings press ai.openaiKey", "key Ctrl+Shift+U", "settings ai-key-shown ai.openaiKey ?? true",
+    "key Ctrl+Shift+U", "settings ai-key-shown ai.openaiKey ?? false",
+    "settings press ai.test.openai ?? Assistant setup is unavailable in this session.",
+]
 
 [[probe]]
 id = "M15.page"

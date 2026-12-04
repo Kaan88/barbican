@@ -55,6 +55,14 @@ impl Check {
     }
 }
 
+pub fn key_test(key: &str) -> Option<&'static str> {
+    match key {
+        "ai.openaiKey" => Some("ai.test.openai"),
+        "ai.anthropicKey" => Some("ai.test.anthropic"),
+        _ => None,
+    }
+}
+
 pub fn for_file() -> Settings {
     Settings::load_from(&config::read_file().unwrap_or_default(), &|_| None)
 }
@@ -111,12 +119,12 @@ fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str) -> SettingRow
     SettingRow { kind: kind.into(), key: key.into(), label: label.into(), desc: desc.into(), text: text.into(), ..Default::default() }
 }
 
-pub fn rows(s: &Settings, revealed: &[bool; 2]) -> Vec<SettingRow> {
+pub fn rows(s: &Settings) -> Vec<SettingRow> {
     let section = |label, desc| row("section", "", label, desc, "");
     let text = |key, label, desc, value| row("text", key, label, desc, value);
     let lines = |key, label, desc, value| row("textarea", key, label, desc, value);
     let action = |key, label, desc, btn| row("button", key, label, desc, btn);
-    let password = |key, desc, value, show| row(if show { "text" } else { "password" }, key, "API key", desc, value);
+    let password = |key, desc, value| row("password", key, "API key", desc, value);
     let toggle = |key, label, desc, on| SettingRow { on, ..row("toggle", key, label, desc, "") };
     let choice = |key, label, desc, options: &[&str], index: usize| SettingRow {
         options: options.iter().map(|o| (*o).into()).collect(), index: index as i32,
@@ -145,14 +153,12 @@ pub fn rows(s: &Settings, revealed: &[bool; 2]) -> Vec<SettingRow> {
     let mut rows = vec![
         section("OpenAI-compatible service", "OpenAI, Ollama, LM Studio, OpenRouter or any service that speaks the Chat Completions API."),
         text("ai.openaiBaseUrl", "API address", "Include /v1. For Ollama use http://localhost:11434/v1. Leave blank to disable.", &s.openai_base_url),
-        password("ai.openaiKey", &key_note(Kind::OpenAi, &format!("{store} Ollama needs no key.")), if s.key_needs_reentry(Kind::OpenAi) { "" } else { &s.openai_key }, revealed[0]),
+        password("ai.openaiKey", &key_note(Kind::OpenAi, &format!("{store} Ollama needs no key.")), if s.key_needs_reentry(Kind::OpenAi) { "" } else { &s.openai_key }),
         text("ai.openaiModel", "Model", "For example, gpt-4o-mini or qwen2.5:7b on Ollama.", &s.openai_model),
-        action("ai.test.openai", "OpenAI-compatible connection", "", "Test connection"),
         section("Anthropic", "Connect to the Messages API or a compatible gateway."),
         text("ai.anthropicBaseUrl", "API address", "https://api.anthropic.com/v1", &s.anthropic_base_url),
-        password("ai.anthropicKey", &key_note(Kind::Anthropic, &store), if s.key_needs_reentry(Kind::Anthropic) { "" } else { &s.anthropic_key }, revealed[1]),
+        password("ai.anthropicKey", &key_note(Kind::Anthropic, &store), if s.key_needs_reentry(Kind::Anthropic) { "" } else { &s.anthropic_key }),
         text("ai.anthropicModel", "Model", "For example, claude-haiku-5-5 or claude-sonnet-5-5.", &s.anthropic_model),
-        action("ai.test.anthropic", "Anthropic connection", "", "Test connection"),
         section("Anthropic models in the panel’s menu", note),
         action(MODELS, "Anthropic model list", "", "Get the list from Anthropic"),
     ];
@@ -195,7 +201,7 @@ mod tests {
     fn settings_explain_that_an_originless_key_needs_reentry() {
         let settings = Settings::load_from(&serde_json::json!({"assistant": {"openaiBaseUrl": "https://example.test/v1"}}),
             &|name| (name == "ai-openai-key").then(|| "synthetic-old-key".into()));
-        let row = rows(&settings, &[true, false]).into_iter().find(|row| row.key == "ai.openaiKey").unwrap();
+        let row = rows(&settings).into_iter().find(|row| row.key == "ai.openaiKey").unwrap();
         assert!(row.desc.contains("Re-enter") && row.desc.contains("no verified address"));
         assert!(row.text.is_empty());
     }

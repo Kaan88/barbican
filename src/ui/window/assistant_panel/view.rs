@@ -516,7 +516,7 @@ impl Paint<'_, '_> {
         self.view.add(Hit::Prompt, area.rect, true);
         self.view.input = Some(area);
         prompt.set_placeholder(if passage.is_some() { "Ask about the highlighted passage…" } else if about { "Ask about this message…" } else { "Ask anything or search your mail…" });
-        self.view.caret = prompt.draw(self.p, area, &AreaColors::from_palette(&pal), edit_focus,
+        self.view.caret = prompt.draw_highlighted(self.p, area, &AreaColors::from_palette(&pal), crate::ui::selection::highlight(&pal, hc), edit_focus,
             edit_focus && crate::ui::caret::on(edit_focus, area.rect));
         prompt.draw_bars(self.p, &pal, area, area.rect.contains(self.pointer.0, self.pointer.1));
         let button_y = frame.bottom() - 32.0;

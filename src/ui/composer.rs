@@ -2198,7 +2198,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
         // underline are invisible (the rows have no box)
         let dr = Rect::new(r.x, ly - 2.0, r.w, line_h + 5.0);
-        field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
+        super::fieldstyle::draw_on(p, &bare, pal, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
         if !fl.focused || fl.disabled {
             p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
         }
@@ -2288,7 +2288,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let clip = p.clip(Rect::new(x, y, w, body_h));
     let caret_on = super::caret::on(look.caret_on && focused, inner);
     let (caret, candidate, rich_line, bars) = if let Some(rich) = &mut c.rich_body {
-        let frame = rich.draw(p, body_area, pal, focused, caret_on, hot(Part::Body), c.body.matches());
+        let frame = rich.draw(p, body_area, pal, look.high_contrast, focused, caret_on, hot(Part::Body), c.body.matches());
         if !rich.composing() {
             c.spelling.draw_mapped(p, body_area, Some((c.body.caret().0, frame.caret)), pal.danger, |_, issues| {
                 let indices = super::composer_spell::visible_issues(issues, frame.visible());
@@ -2297,7 +2297,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         (Some(frame.caret), frame.candidate, Some(frame.line), (None, None))
     } else {
-        let caret = c.body.draw(p, body_area, &colors, focused, caret_on);
+        let caret = c.body.draw_highlighted(p, body_area, &colors, super::selection::highlight(pal, look.high_contrast), focused, caret_on);
         let bars = c.body.bars(p.gfx, body_area);
         c.spelling.draw(p, &mut c.body, body_area, caret, pal.danger);
         let candidate = caret.and_then(|r| mdshared_ui::richtext::ime::candidate_area(r, inner));

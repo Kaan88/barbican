@@ -2701,7 +2701,7 @@ impl Page {
         let panel = self.task_sel.as_ref().and_then(|id| self.tasks.iter().find(|t| &t.id == id)).cloned();
         let w = body.w - if panel.is_some() { TASKS_DETAILS_W } else { 0.0 };
         let fr = Rect::new(body.x + 16.0, body.y, (w - 32.0).max(0.0), 36.0);
-        field::draw(p, pal, fr, &mut self.task_field, field::Look { focused: self.task_focus, ..Default::default() }, crate::ui::caret::on(self.task_focus && focused, fr));
+        crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.task_field, field::Look { focused: self.task_focus, ..Default::default() }, crate::ui::caret::on(self.task_focus && focused, fr));
         self.hits.push((Hit::TaskAdd, fr));
         let list = Rect::new(body.x, fr.bottom() + 8.0, w, (body.bottom() - fr.bottom() - 8.0).max(0.0));
         let tone_of = |t: &TaskItem| if t.done { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
@@ -2838,7 +2838,7 @@ impl Page {
         y += 30.0 + 10.0;
         let fr = Rect::new(r.x + 16.0, y, r.w - 32.0, 32.0);
         let focused = self.rsvp_focus;
-        field::draw(p, pal, fr, &mut self.rsvp_note, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused && keyed, fr));
+        crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.rsvp_note, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused && keyed, fr));
         self.hits.push((Hit::RsvpNote, fr));
         y + 32.0 + 16.0
     }

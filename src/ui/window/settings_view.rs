@@ -818,19 +818,9 @@ impl Shell {
             page.ai_feedback.insert(key.into(), (form.redact(&status), Some(ok)));
             if ok { cx.timer_at(ASSISTANT_SAVED_TIMER, cx.now() + Duration::from_secs(6)); }
             else { cx.cancel_timer(ASSISTANT_SAVED_TIMER); }
-            page.ai_revealed = [false; 2];
+            page.hide_ai_keys();
             page.load();
             self.refresh_assistant_rail();
-            cx.request_redraw_all();
-            return;
-        }
-        if let Some(service) = key.strip_prefix("ai.reveal.") {
-            let i = usize::from(service == "anthropic");
-            page.ai_revealed[i] = !page.ai_revealed[i];
-            // Drop the field’s undo history when switching between masked and visible modes.
-            page.form.set_undo(false);
-            page.load();
-            page.form.set_undo(true);
             cx.request_redraw_all();
             return;
         }
@@ -841,7 +831,7 @@ impl Shell {
         let cancel = crate::assistant::sse::Cancel::new().with_timeout(ai_setup::TEST_TIMEOUT);
         let token = Arc::new(());
         page.ai_check = Some((key.clone(), cancel.clone(), token.clone()));
-        page.ai_feedback.insert(key.clone(), (form.redact(check.starting()), None));
+        page.set_ai_feedback(key.clone(), check.starting(), None);
         page.load();
         cx.request_redraw_all();
         std::thread::spawn(move || {
@@ -865,13 +855,13 @@ impl Shell {
         if let (Some(form), Some(models)) = (&mut page.ai_form, models) {
             form.anthropic_model_list = models;
             if let Err(e) = form.save_model_menu() {
-                page.ai_feedback.insert(key, (form.redact(&e), Some(false)));
+                page.set_ai_feedback(key, &e, Some(false));
                 if page.tab_id() == "ai" { page.load(); }
                 cx.request_redraw_all();
                 return;
             }
         }
-        page.ai_feedback.insert(key, (message, ok));
+        page.set_ai_feedback(key, &message, ok);
         if page.tab_id() == "ai" { page.load(); }
         cx.request_redraw_all();
     }
@@ -1034,13 +1024,13 @@ impl Shell {
                 let combo_key = page.combo_activation_key(&name, k.mods);
                 // Leave the other function keys with the window.
                 if matches!(name, KeyName::F(_)) && !combo_key { return false; }
-                if escape_clears_status(&name, &self.status, page.dropdown_open()) { self.status.clear(); cx.request_redraw_all(); return true; }
+                if !k.repeat && escape_clears_status(&name, &self.status, page.dropdown_open()) { self.status.clear(); cx.request_redraw_all(); return true; }
                 if k.repeat && (combo_key || page.repeats_activation(&name)) { return true; }
-                page.key(&name, k.mods, k.text.as_deref())
+                page.key_with_repeat(&name, k.mods, k.text.as_deref(), k.repeat)
             }
             Event::Text(ref t) if self.focus.focused() == Some(Fid::Settings) => {
                 let Some(c) = t.chars().next() else { return true };
-                page.key(&KeyName::Char(c), Mods::default(), Some(t))
+                page.key_with_repeat(&KeyName::Char(c), Mods::default(), Some(t), false)
             }
             _ => return false,
         };
@@ -1146,6 +1136,7 @@ impl Shell {
                     "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
                     _ => r.text.clone(),
                 }, r.label)).collect::<Vec<_>>().join(" | "),
+            "ai-key-shown" if page.tab_id() == "ai" => page.row_by_key("ai", arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
             "popup" => if page.dropdown_open() { "open".into() } else { "closed".into() },
             // set N on|off|<choice index>|<text>: as the form would report it
             "set" => {
@@ -1154,7 +1145,7 @@ impl Shell {
                 let idx = n.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == n));
                 let Some(r) = idx.and_then(|i| page.rows.get(i)).cloned() else { return "error no such row".into() };
                 let value = match (r.kind.as_str(), v) {
-                    ("toggle" | "rule", "on") => mdshared_ui::settings::Value::Bool(true),
+                    ("toggle" | "rule" | "model", "on") => mdshared_ui::settings::Value::Bool(true),
                     ("toggle" | "rule", "off") => mdshared_ui::settings::Value::Bool(false),
                     ("select", i) => match i.parse() { Ok(i) => mdshared_ui::settings::Value::Choice(i), Err(_) => return "error a choice index".into() },
                     ("text" | "password", t) => mdshared_ui::settings::Value::Text(t.to_string()),
@@ -1167,7 +1158,8 @@ impl Shell {
             // presses the row's control where it is drawn (after a frame); folder controls
             // also accept their key so a probe does not depend on the account's folder order
             "press" => {
-                let Some(i) = arg.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
+                let test_key = page.rows.iter().position(|r| ai_setup::key_test(&r.key) == Some(arg));
+                let Some(i) = test_key.or_else(|| arg.parse::<usize>().ok()).or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
                     return "usage: settings press N|KEY".into();
                 };
                 // an address row: its Edit button
@@ -1177,7 +1169,8 @@ impl Shell {
                     return format!("ok {}", self.status);
                 }
                 let fi = page.rows.iter().take(i).filter(|r| crate::ui::settings_page::form_row(0, r).is_some()).count();
-                let r = page.form.control_rect(fi);
+                let r = if test_key.is_some() { page.form.slot_rect(fi, mdshared_ui::settings::Slot::Button) } else { page.form.control_rect(fi) };
+                if r.w <= 0.0 || r.h <= 0.0 { return "error control is not drawn".into(); }
                 let a = page.press(r.cx(), r.cy(), Mods::default(), 1);
                 let b = page.release(r.cx(), r.cy());
                 self.settings_act(cx, a);

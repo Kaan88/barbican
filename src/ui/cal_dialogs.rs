@@ -650,7 +650,7 @@ impl Dlg {
         let ur = Rect::new(x, card.y + 74.0, w, ROW);
         let Dialog::Url(u) = &mut self.d else { return };
         let busy = u.request.is_some();
-        field::draw(p, pal, ur, &mut u.url, field::Look { focused: !busy, ..Default::default() }, crate::ui::caret::on(focused && !busy, ur));
+        crate::ui::fieldstyle::draw_framed(p, pal, ur, &mut u.url, field::Look { focused: !busy, ..Default::default() }, crate::ui::caret::on(focused && !busy, ur));
         if !warning.is_empty() { Self::address_warning(p, pal, x, ur.bottom(), w, warning, m); }
         if let Some(e) = &u.error { Self::error_line(p, pal, x, ur.bottom() + warn_h + 16.0, w, e, m); }
         let ready = u.ready();
@@ -752,7 +752,7 @@ impl Dlg {
         let Dialog::Subscribe(s) = &mut self.d else { return };
         let busy = s.busy;
         let on = focused && s.focus == 0 && !busy;
-        field::draw(p, pal, ur, &mut s.url, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, ur));
+        crate::ui::fieldstyle::draw_framed(p, pal, ur, &mut s.url, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, ur));
         y += ROW;
         if !warn.is_empty() {
             Self::address_warning(p, pal, x, y, w, warn, m);
@@ -763,7 +763,7 @@ impl Dlg {
         y += 12.0;
         let nr = Rect::new(x, y, w, ROW);
         let on = focused && s.focus == 1 && !busy;
-        field::draw(p, pal, nr, &mut s.name, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, nr));
+        crate::ui::fieldstyle::draw_framed(p, pal, nr, &mut s.name, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, nr));
         let (color, interval, error, ready) = (s.color, s.interval, s.error.clone(), s.ready());
         self.hits.push((DHit::Url, ur));
         self.hits.push((DHit::Name, nr));

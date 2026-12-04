@@ -1579,7 +1579,7 @@ impl Shell {
         p.fill(Rect::new(g.field.x + 4.0, g.field.bottom() - 2.0, g.field.w - 8.0, 2.0), pal.accent);
         p.icon(icons::SEARCH, 14.0, g.field.x + 16.0, g.field.cy(), pal.muted);
         let colors = mdshared_ui::textfield::FieldColors { text: pal.text, placeholder: pal.faint, selection: pal.selection, caret: pal.text };
-        pk.filter.draw(p, area.text().area, Face::Ui, m.text, &colors, "Find a folder", true, crate::ui::caret::on(true, g.field));
+        pk.filter.draw_highlighted(p, area.text().area, Face::Ui, m.text, &colors, crate::ui::selection::highlight(&pal, false), "Find a folder", true, crate::ui::caret::on(true, g.field));
         let clip = p.clip(g.list);
         let sel = pk.chosen().and(pk.outline.selected_index());
         for (i, r) in &g.rows {

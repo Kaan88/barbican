@@ -1145,7 +1145,7 @@ impl Page {
                     p.text(Face::Ui, m.text_small, fx, fy + 8.0, l, pal.muted, ww);
                     let fr = Rect::new(fx, fy + 24.0, ww, 28.0);
                     let on = *focus == i && focused;
-                    field::draw(p, pal, fr, f, field::Look { focused: on, ..Default::default() }, on);
+                    crate::ui::fieldstyle::draw_framed(p, pal, fr, f, field::Look { focused: on, ..Default::default() }, on);
                     hits.push((Hit::Field(i), fr));
                 }
                 y += rows * FIELD_PITCH + 4.0;
@@ -1161,7 +1161,7 @@ impl Page {
                 let mon = *focus == fields.len() && focused;
                 p.frame(mr, 6.0, pal.field, if mon { pal.accent } else { pal.line });
                 let area = Rect::new(mr.x + 8.0, mr.y + 4.0, mr.w - 12.0, mr.h - 8.0);
-                message.draw(p, Area::new(area, Face::Ui, 13.0, p.scale), &AreaColors::from_palette(pal), mon, true);
+                message.draw_highlighted(p, Area::new(area, Face::Ui, 13.0, p.scale), &AreaColors::from_palette(pal), crate::ui::selection::highlight(pal, false), mon, true);
                 message.draw_bars(p, pal, Area::new(area, Face::Ui, 13.0, p.scale), false);
                 hits.push((Hit::Message, mr));
                 hits.extend(foot_buttons(p, pal, foot, "Run", true, hover));

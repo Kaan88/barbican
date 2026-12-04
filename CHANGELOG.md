@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Keep shown AI keys protected, put connection tests on their key rows, and use system high-contrast selection colors in the reader and editors.
+
 - Use toolkit-owned overflow menus for address actions in Settings, retaining the delete confirmation.
 
 - Smooth Settings category hover over frosted chrome and fix logical Home and End in mixed-direction rich drafts.
