@@ -289,9 +289,25 @@ fn is_rejection(e: &str) -> bool {
 /// (per profile). The system releases it when the holder dies, so it never goes stale. After
 /// 15 s without it `acquire` gives up and the refresh goes ahead without it (adopting the
 /// stored token below still covers a rotation by someone else).
-struct RefreshLock(std::fs::File);
+pub(crate) struct RefreshLock(std::fs::File);
 impl RefreshLock {
-    fn acquire() -> Option<RefreshLock> { RefreshLock::acquire_within(Duration::from_secs(15)) }
+    pub(crate) fn acquire() -> Option<RefreshLock> { RefreshLock::acquire_within(Duration::from_secs(15)) }
+
+    pub(crate) fn save_login(&self, id: &LoginId, entry: &Value) -> Result<LoginId, crate::login_store::Error> {
+        let row = login_store().save(id, entry)?;
+        ROTATIONS.lock().unwrap().remove(&row.key);
+        Ok(row)
+    }
+
+    pub(crate) fn activate_login(&self, previous: &LoginId, observed: &LoginId, startup: bool) -> Result<LoginId, crate::login_store::Error> {
+        login_store().activate(previous, observed, startup)
+    }
+
+    pub(crate) fn flush_saved_tokens(&self, key: &str) -> Option<&'static str> {
+        let saved = flush_rotation(&login_store(), key);
+        if !saved { retry_pending(key); }
+        (!saved).then_some(SAVE_TOKEN_ERROR)
+    }
     /// The lock, waiting at most `wait` for another mdmail holding it.
     fn acquire_within(wait: Duration) -> Option<RefreshLock> {
         let dir = crate::config_dir();
@@ -445,14 +461,22 @@ fn refresh_saved(store: &crate::login_store::Store<'_>, server: &dyn TokenServer
 
 
 /// Best-effort token revocation on sign-out (RFC 7009).
-pub fn revoke(base: &str, t: &Tokens) {
-    let Ok(m) = discover(base, "") else { return };
-    let Some(ep) = m.revocation else { return };
+pub fn revoke(base: &str, account: &str, t: &Tokens) {
+    let Ok(m) = discover(base, account) else { return };
+    let Some(ep) = revocation_endpoint(&m, t) else { return };
     for (tok, hint) in [(t.refresh.as_deref(), "refresh_token"), (Some(t.access.as_str()), "access_token")] {
-        if let Some(tok) = tok {
-            let _ = http().post(&ep).form(&[("token", tok), ("token_type_hint", hint), ("client_id", &t.client_id)]).send();
+        if let Some(tok) = tok.filter(|tok| !tok.is_empty()) {
+            let _ = http().post(ep.as_str()).form(&[("token", tok), ("token_type_hint", hint), ("client_id", &t.client_id)]).send();
         }
     }
+}
+
+fn revocation_endpoint(m: &Meta, t: &Tokens) -> Option<Url> {
+    let bound = Url::parse(&t.token_endpoint).ok()?;
+    let declared = Url::parse(&m.token).ok()?;
+    let endpoint = Url::parse(m.revocation.as_deref()?).ok()?;
+    (bound == declared && bound.origin() == endpoint.origin() && crate::jmap::secure_or_loopback(&endpoint)
+        && endpoint.username().is_empty() && endpoint.password().is_none()).then_some(endpoint)
 }
 
 // ---- remembered sessions (secrets.rs: Credential Manager / Secret Service, one set per profile) ----
@@ -461,6 +485,43 @@ pub use crate::login_store::LoginId;
 
 fn login_store() -> crate::login_store::Store<'static> {
     crate::login_store::Store::new(crate::secrets::store(), crate::profile::current(), &crate::config_dir())
+}
+
+const OLD_SIGNINS: [&str; 2] = ["accounts", "session"];
+
+pub fn has_old_signins() -> bool {
+    let backend: &dyn crate::secrets::Backend = crate::secrets::store();
+    crate::fresh_start::completed(&crate::config_dir()) && OLD_SIGNINS.into_iter().any(|name| {
+        backend.read_checked(&crate::secrets::target(crate::profile::current(), name)).is_ok_and(|entry| entry.is_some())
+    })
+}
+
+fn remove_old_signins_with(backend: &dyn crate::secrets::Backend, profile: &str) -> bool {
+    let mut complete = true;
+    for name in OLD_SIGNINS {
+        let target = crate::secrets::target(profile, name);
+        backend.remove(&target);
+        complete &= backend.read_checked(&target).is_ok_and(|entry| entry.is_none());
+    }
+    complete
+}
+
+#[test]
+fn old_sign_in_removal_only_erases_the_two_profile_targets() {
+    use crate::secrets::{target, testkit::Fake, Backend};
+    let backend = Fake::default();
+    let expected = [target("fixture", "accounts"), target("fixture", "session")];
+    let kept = [target("fixture", "profile-for-v6/accounts-v6/login/fixture"), target("fixture", "admin"), target("other", "session")];
+    for key in expected.iter().chain(&kept) { assert!(backend.write(key, "fixture")); }
+    assert!(remove_old_signins_with(&backend, "fixture"));
+    assert!(expected.iter().all(|key| backend.read(key).is_none()));
+    assert!(kept.iter().all(|key| backend.read(key).is_some()));
+}
+
+pub fn remove_old_signins() -> bool {
+    if !crate::fresh_start::completed(&crate::config_dir()) { return false; }
+    let Some(_lock) = RefreshLock::acquire() else { return false; };
+    remove_old_signins_with(crate::secrets::store(), crate::profile::current())
 }
 
 pub fn open_logins() -> Result<(), crate::login_store::Error> {
@@ -525,15 +586,11 @@ pub fn checked_entry_by_key(key: &str) -> Result<Option<Value>, crate::login_sto
 pub fn entry_by_key(key: &str) -> Option<Value> { checked_entry_by_key(key).ok().flatten() }
 
 pub fn save_login(id: &LoginId, entry: &Value) -> Result<LoginId, crate::login_store::Error> {
-    let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
-    let row = login_store().save(id, entry)?;
-    ROTATIONS.lock().unwrap().remove(&row.key);
-    Ok(row)
+    RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?.save_login(id, entry)
 }
 
 pub fn activate_login(previous: &LoginId, observed: &LoginId, startup: bool) -> Result<LoginId, crate::login_store::Error> {
-    let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
-    login_store().activate(previous, observed, startup)
+    RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?.activate_login(previous, observed, startup)
 }
 
 pub fn change_saved_password(key: &str, previous: &str, password: &str) -> bool {
@@ -576,6 +633,50 @@ pub enum LoginRemoval {
 pub fn forget_login(id: &LoginId) -> LoginRemoval {
     let Some(_lock) = RefreshLock::acquire() else { return LoginRemoval::InventoryUnavailable; };
     forget_with(&login_store(), id)
+}
+
+pub fn forget_login_with_tokens(id: &LoginId) -> (LoginRemoval, Option<Tokens>) {
+    let Some(_lock) = RefreshLock::acquire() else { return (LoginRemoval::InventoryUnavailable, None); };
+    forget_with_tokens(&login_store(), id)
+}
+
+fn forget_with_tokens(store: &crate::login_store::Store<'_>, id: &LoginId) -> (LoginRemoval, Option<Tokens>) {
+    let tokens = if id.kind == "oauth" {
+        store.entry(id).ok().and_then(|entry| {
+            let refresh = entry["refresh"].as_str().filter(|value| !value.is_empty())?.to_owned();
+            let rotation = ROTATIONS.lock().unwrap().get(&id.key).filter(|r| r.previous == refresh).map(|r| r.current.clone());
+            Some(Tokens { access: String::new(), refresh: Some(rotation.unwrap_or(refresh)), expires: None,
+                token_endpoint: entry["endpoint"].as_str()?.into(), client_id: entry["client"].as_str()?.into(), user: id.key.clone() })
+        })
+    } else { None };
+    let removal = forget_with(store, id);
+    let tokens = matches!(removal, LoginRemoval::Complete(_)).then_some(tokens).flatten();
+    (removal, tokens)
+}
+
+#[test]
+fn disconnected_oauth_tokens_are_returned_for_revocation_only_after_erasure() {
+    use crate::secrets::testkit::Fake;
+    let backend = Fake::default();
+    let root = std::env::temp_dir().join(crate::login_store::new_id());
+    let store = crate::login_store::Store::new(&backend, "fixture", &root);
+    let id = LoginId::from_entry(&json!({"user":"alice@example.test","server":"https://mail.example.test","kind":"oauth","accountIds":["fixture-account"]}));
+    let row = store.save(&id, &json!({"refresh":"fixture-token","endpoint":"https://id.example.test/token","client":"fixture"})).unwrap();
+    let mut stale = row.clone();
+    stale.user = "another@example.test".into();
+    let (result, tokens) = forget_with_tokens(&store, &stale);
+    assert_eq!(result, LoginRemoval::Changed);
+    assert!(tokens.is_none());
+    let (result, tokens) = forget_with_tokens(&store, &row);
+    assert_eq!(result, LoginRemoval::Complete(vec![]));
+    assert!(store.entry(&row).unwrap()["refresh"].is_null());
+    let tokens = tokens.unwrap();
+    assert_eq!(tokens.refresh.as_deref(), Some("fixture-token"));
+    let meta = |endpoint: &str| Meta { authorization: String::new(), token: tokens.token_endpoint.clone(),
+        registration: None, revocation: Some(endpoint.into()), scope: String::new(), external: true };
+    assert!(revocation_endpoint(&meta("https://id.example.test/revoke"), &tokens).is_some());
+    assert!(revocation_endpoint(&meta("https://other.example.test/revoke"), &tokens).is_none());
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn forget_with(store: &crate::login_store::Store<'_>, id: &LoginId) -> LoginRemoval {

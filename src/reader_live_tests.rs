@@ -53,6 +53,65 @@ fn fixture_snapshot(c: &Client) -> [BTreeSet<String>; 7] {
 
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_contact_merge_preserves_paged_group_references() {
+    use crate::{contacts, contacts_x};
+    struct CardCleanup<'a> { client: &'a Client, account: &'a str, ids: Vec<Value> }
+    impl Drop for CardCleanup<'_> {
+        fn drop(&mut self) {
+            if !self.ids.is_empty() {
+                let _ = self.client.call(json!([["ContactCard/set",
+                    {"accountId": self.account, "destroy": self.ids}, "cleanup"]]));
+            }
+        }
+    }
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let account = alice.account_for(contacts::CAP);
+    let snapshot = |client: &Client| {
+        let mut before = fixture_snapshot(client);
+        let ids = client.query_all("ContactCard/query", &client.account_for(contacts::CAP), json!({})).unwrap();
+        before[3] = ids.into_iter().map(|id| id.as_str().unwrap().to_owned()).collect();
+        before
+    };
+    let before = [snapshot(&alice), snapshot(&bob)];
+    {
+        let book = contacts::default_book_in(&contacts::fetch(&alice).unwrap().unwrap().books).unwrap();
+        let tag = contacts_x::new_uid();
+        let linked_uid = contacts_x::new_uid();
+        let card = |uid: &str| json!({"@type":"Card","version":"1.0","uid":uid,
+            "addressBookIds":{book.as_str():true},"name":{"@type":"Name","full":format!("Merge fixture {tag}")}});
+        let linked = card(&linked_uid);
+        let mut duplicate = card(&contacts_x::new_uid());
+        duplicate["notes"] = json!({"fixture":{"@type":"Note","note":"Carry this note forward"}});
+        let mut group = card(&tag);
+        group["kind"] = json!("group");
+        group["members"] = json!({linked_uid:true});
+        let reply = alice.call(json!([["ContactCard/set", {"accountId":account,
+            "create":{"linked":linked,"duplicate":duplicate,"group":group}}, "c"]])).unwrap();
+        let created = &reply[0][1]["created"];
+        let cleanup = CardCleanup { client: &alice, account: &account, ids:
+            ["linked","duplicate","group"].iter().filter_map(|key| created[*key]["id"].as_str().map(|id| json!(id))).collect() };
+        assert_eq!(cleanup.ids.len(), 3, "fixture create: {}", reply[0][1]["notCreated"]);
+        let [linked, duplicate, group] = cleanup.ids.as_slice() else { unreachable!() };
+        let read_group = || alice.get_all("ContactCard/get", &account, &[group.clone()], None).unwrap().remove(0);
+        let original_group = read_group();
+        let duplicates = alice.get_all("ContactCard/get", &account, &[duplicate.clone(), linked.clone()], None).unwrap();
+
+        let mut session = alice.session_snapshot();
+        session["capabilities"]["urn:ietf:params:jmap:core"]["maxObjectsInGet"] = json!(1);
+        alice.set_live_session(session);
+        contacts_x::merge(&alice, &duplicates).unwrap();
+        let survivor = alice.get_all("ContactCard/get", &account, &[linked.clone(), duplicate.clone()], None).unwrap();
+        assert_eq!(survivor.len(), 1);
+        assert_eq!(survivor[0]["id"], *linked);
+        assert!(survivor[0]["notes"].to_string().contains("Carry this note forward"));
+        assert_eq!(read_group(), original_group);
+    }
+    assert_eq!([snapshot(&alice), snapshot(&bob)], before, "both accounts returned to their initial fixture IDs");
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_contact_structured_fields_and_split_photo() {
     use crate::{avatars, contacts, contacts_x};
     struct Cards<'a>(Vec<(&'a Client, String)>);

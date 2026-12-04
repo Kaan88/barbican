@@ -185,11 +185,11 @@ pub struct Store<'a> {
 
 impl<'a> Store<'a> {
     pub fn new(backend: &'a dyn Backend, profile: &'a str, dir: &Path) -> Self {
-        Self { backend, profile, file: dir.join("accounts-data-v6").join("login-index.json"), namespace: Some(profile_namespace(profile, dir)) }
+        Self { backend, profile, file: dir.join("accounts-data-v6").join("login-index.json"), namespace: profile_namespace(profile, dir).ok() }
     }
 
     fn name(&self, suffix: &str) -> String {
-        secrets::target(self.profile, &format!("profile-{}/accounts-v6/{suffix}", self.namespace.as_deref().unwrap()))
+        secrets::target(self.profile, &format!("profile-{}/accounts-v6/{suffix}", self.namespace.as_deref().unwrap_or_default()))
     }
 
     fn target(&self, key: &str) -> String { self.name(&format!("login/{key}")) }
@@ -204,6 +204,7 @@ impl<'a> Store<'a> {
     }
 
     fn raw(&self, target: &str) -> Result<Option<String>, Error> {
+        if self.namespace.is_none() { return Err(Error::Read); }
         self.backend.read_checked(target).map_err(|_| Error::Read)
     }
 
@@ -667,7 +668,39 @@ impl<'a> Store<'a> {
     }
 }
 
-pub fn profile_namespace(profile: &str, dir: &Path) -> String {
+/// Pin the existing namespace on upgrade so the profile can subsequently move with its keys.
+pub fn profile_namespace(profile: &str, dir: &Path) -> std::io::Result<String> {
+    let file = dir.join("credential-profile-id");
+    let read = || match std::fs::read_to_string(&file) {
+        Ok(id) if id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) => Ok(Some(id)),
+        Ok(_) => Err(std::io::Error::other("Invalid credential profile id")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    if let Some(id) = read()? { return Ok(id); }
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("credential-profile-id.lock"))?;
+    lock.lock()?;
+    if let Some(id) = read()? { return Ok(id); }
+    let legacy = legacy_namespace(profile, dir);
+    let data = dir.join(crate::fresh_start::DATA_DIR);
+    // Only the old namespace for this path can be adopted. A copied index pointing elsewhere
+    // is not proof of a move, and an empty folder at the old path gets its own fresh id.
+    let index_matches = std::fs::read_to_string(data.join("login-index.json")).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .is_some_and(|index| index["version"] == 4 && index["namespace"] == legacy);
+    let rebuild = !data.join("login-index.json").exists() && std::fs::read_to_string(data.join("login.txt")).ok()
+        .is_some_and(|text| text.lines().nth(2).is_some_and(valid_id));
+    let id = if index_matches || rebuild { legacy } else {
+        let mut bytes = [0u8; 32];
+        getrandom::getrandom(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    crate::settings::write_text(&file, &id)?;
+    Ok(id)
+}
+
+fn legacy_namespace(profile: &str, dir: &Path) -> String {
     use sha2::Digest;
     let absolute = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     let path = absolute.to_string_lossy();
@@ -697,6 +730,28 @@ mod tests {
 
     fn oauth(refresh: &str) -> Value {
         json!({"refresh":refresh,"endpoint":"https://mx.example.test/token","client":"fixture"})
+    }
+
+    #[test]
+    fn upgrading_then_moving_the_profile_preserves_the_v6_vault() {
+        let tmp = Temp::new();
+        let backend = Fake::default();
+        let old = tmp.0.join("original");
+        let moved = tmp.0.join("moved");
+        let profile = "fixture";
+        let legacy = Store { backend: &backend, profile, file: old.join("accounts-data-v6/login-index.json"),
+            namespace: Some(legacy_namespace(profile, &old)) };
+        let row = legacy.save(&account("alice@example.test", "https://mx.example.test", "oauth"), &oauth("fixture-refresh")).unwrap();
+        let pinned = Store::new(&backend, profile, &old);
+        assert_eq!(pinned.namespace, legacy.namespace);
+        assert_eq!(pinned.entry(&row).unwrap()["refresh"], "fixture-refresh");
+        std::fs::rename(&old, &moved).unwrap();
+        let reopened = Store::new(&backend, profile, &moved);
+        assert_eq!(reopened.open().unwrap().startup.as_deref(), Some(row.key.as_str()));
+        assert_eq!(reopened.entry(&row).unwrap()["refresh"], "fixture-refresh");
+        let fresh = Store::new(&backend, profile, &old);
+        assert_ne!(fresh.namespace, reopened.namespace);
+        assert!(fresh.open().unwrap().rows.is_empty());
     }
 
     #[test]

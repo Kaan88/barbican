@@ -11,6 +11,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Reconcile interrupted sends and draft saves, keep refused send copies available for editing, and preserve mail moved by another client when undoing Delete or Archive. Recover interrupted calendar splits with server-defaulted event fields.
 
+- Check unfamiliar mail servers before signing in, keep saved sign-ins when moving an upgraded profile, and remove legacy saved sign-ins from Manage accounts.
+
 - Keep AI writing help streaming when the window loses focus. Show a skeleton while an HTML conversation card opens, preserve distinct link targets in fallback text, and keep delayed WebView events with their original card.
 
 - Use message ownership when creating tags, show full nested paths in flat lists, and clarify tag deletion.
