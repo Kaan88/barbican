@@ -82,13 +82,48 @@ pub fn forget(b: &dyn Backend, profile: &str, name: &str) {
 // A unit-test process keeps its secrets in memory: it never writes to (or leaves anything in)
 // the real Credential Manager / Secret Service.
 #[cfg(not(test))]
-pub(crate) fn store() -> &'static Os { &Os }
+pub(crate) fn store() -> &'static dyn Backend {
+    if crate::ui::demo::enabled() { &demo::Demo } else { &Os }
+}
 #[cfg(test)]
 pub(crate) fn store() -> &'static mem::Mem { &mem::Mem }
 
 pub fn get(name: &str) -> Option<String> { load(store(), profile::current(), name) }
 pub fn set(name: &str, value: &str) -> bool { save(store(), profile::current(), name, value) }
 pub fn delete(name: &str) { forget(store(), profile::current(), name) }
+
+#[cfg(not(test))]
+mod demo {
+    use super::Backend;
+    use serde_json::Value;
+    use std::{collections::HashMap, sync::{Mutex, OnceLock}};
+
+    fn entries() -> &'static Mutex<HashMap<String, String>> {
+        static ENTRIES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        ENTRIES.get_or_init(|| {
+            let mut entries = HashMap::new();
+            // The optional fixture has the same JSON values as the two secret store entries.
+            let path = crate::config_dir().join("demo-logins.json");
+            if let Ok(fixture) = std::fs::read_to_string(path) {
+                if let Ok(Value::Object(values)) = serde_json::from_str(&fixture) {
+                    for (name, value) in values {
+                        entries.insert(super::target(crate::profile::current(), &name), value.to_string());
+                    }
+                }
+            }
+            Mutex::new(entries)
+        })
+    }
+
+    pub(super) struct Demo;
+    impl Backend for Demo {
+        fn read(&self, t: &str) -> Option<String> { entries().lock().unwrap().get(t).cloned() }
+        fn write(&self, t: &str, v: &str) -> bool { entries().lock().unwrap().insert(t.into(), v.into()); true }
+        fn remove(&self, t: &str) { entries().lock().unwrap().remove(t); }
+        fn read_legacy(&self, _: &str) -> Option<String> { None }
+        fn remove_legacy(&self, _: &str) {}
+    }
+}
 
 #[cfg(test)]
 mod mem {

@@ -61,6 +61,13 @@ impl Store {
 
     pub(crate) fn has_legacy(&self) -> bool { self.0.join(LEGACY).is_file() }
 
+    pub(crate) fn forget_account(&self, account: &str) -> io::Result<()> {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.read()?;
+        if all.remove(account).is_some() { crate::settings::write_file(&self.0.join(FILE), &all)?; }
+        Ok(())
+    }
+
     pub(crate) fn delete_legacy(&self) -> io::Result<()> { fs::remove_file(self.0.join(LEGACY)) }
 }
 

@@ -562,8 +562,65 @@ pub fn update_account(v: &Value) {
 
 /// All remembered accounts (most recently used first).
 pub fn accounts() -> Vec<Value> {
-    crate::secrets::get("accounts").and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_array().cloned()).unwrap_or_default()
+    accounts_in(crate::secrets::store(), crate::profile::current())
+}
+
+/// Saved-login identity, suitable for keeping in the UI without its secret. Missing fields
+/// are part of the identity: a missing server must never match an account on another server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginId {
+    pub user: String,
+    pub server: String,
+}
+
+impl LoginId {
+    pub fn from_entry(v: &Value) -> Self {
+        Self { user: v["user"].as_str().unwrap_or("").into(), server: v["server"].as_str().unwrap_or("").into() }
+    }
+
+    pub fn matches(&self, user: &str, server: &str) -> bool {
+        self.user.eq_ignore_ascii_case(user)
+            && (self.server == server || (!self.server.is_empty() && !server.is_empty()
+                && crate::jmap::normalize_base(&self.server).eq_ignore_ascii_case(&crate::jmap::normalize_base(server))))
+    }
+}
+
+#[derive(Clone)]
+pub struct SavedLogin {
+    pub id: LoginId,
+    pub needs_attention: bool,
+}
+
+fn saved_logins_in(b: &dyn crate::secrets::Backend, profile: &str) -> Vec<SavedLogin> {
+    let mut entries = accounts_in(b, profile);
+    // A legacy installation, or a failed accounts write, can have only the startup session.
+    if let Some(v) = remembered_in(b, profile) {
+        let id = LoginId::from_entry(&v);
+        if !entries.iter().any(|a| LoginId::from_entry(a) == id) { entries.insert(0, v); }
+    }
+    entries.iter().map(|v| SavedLogin { id: LoginId::from_entry(v), needs_attention: !crate::restore::can_restore(v) }).collect()
+}
+
+pub fn saved_logins() -> Vec<SavedLogin> {
+    saved_logins_in(crate::secrets::store(), crate::profile::current())
+}
+
+pub fn saved_entry(id: &LoginId) -> Option<Value> {
+    accounts().into_iter().chain(remembered()).find(|v| &LoginId::from_entry(v) == id)
+}
+
+/// Remove the selected login and only its startup copy. A failed write leaves the other
+/// sign-ins intact and lets the caller report the error and offer a retry.
+pub fn forget_login(id: &LoginId) -> bool {
+    let Some(_lock) = RefreshLock::acquire() else { return false; };
+    forget_login_in(crate::secrets::store(), crate::profile::current(), id)
+}
+
+fn forget_login_in(b: &dyn crate::secrets::Backend, profile: &str, id: &LoginId) -> bool {
+    forget_where(b, profile, |v| {
+        let stored = LoginId::from_entry(v);
+        id.matches(&stored.user, &stored.server)
+    })
 }
 
 /// The list without the account that signed in as any of `names` on `server` (names compared
@@ -597,27 +654,26 @@ fn remembered_in(b: &dyn crate::secrets::Backend, profile: &str) -> Option<Value
 /// (`accounts`), and the remembered session (`session`) goes with it when it is that account's;
 /// the session of another remembered account stays. The caller holds the [`RefreshLock`], so
 /// a refresh cannot write the session back in between (see `store_rotated`).
-/// When the shortened list cannot be written, the whole list entry is deleted instead: the
-/// other accounts then sign in again, but the account that signed out does not stay.
 /// Returns whether nothing of the account is left in the store.
 fn forget_account_in(b: &dyn crate::secrets::Backend, profile: &str, names: &[&str], server: &str) -> bool {
+    forget_where(b, profile, |v| is_account(v, names, server))
+}
+
+fn forget_where(b: &dyn crate::secrets::Backend, profile: &str, matches: impl Fn(&Value) -> bool) -> bool {
     let all = accounts_in(b, profile);
-    let rest = without_account(all.clone(), names, server);
-    if rest.len() != all.len() {
+    if all.iter().any(&matches) {
+        let rest: Vec<_> = all.into_iter().filter(|v| !matches(v)).collect();
         if rest.is_empty() {
             crate::secrets::forget(b, profile, "accounts");
-        } else {
-            let text = Value::Array(rest).to_string();
-            // a busy keyring is tried once more
-            let saved = crate::secrets::save(b, profile, "accounts", &text) || crate::secrets::save(b, profile, "accounts", &text);
-            if !saved { crate::secrets::forget(b, profile, "accounts"); }
+        } else if !put_in(b, profile, "accounts", &Value::Array(rest).to_string()) {
+            return false;
         }
     }
-    if remembered_in(b, profile).is_some_and(|s| is_account(&s, names, server)) {
+    if remembered_in(b, profile).is_some_and(|s| matches(&s)) {
         crate::secrets::forget(b, profile, "session");
     }
-    !accounts_in(b, profile).iter().any(|a| is_account(a, names, server))
-        && !remembered_in(b, profile).is_some_and(|s| is_account(&s, names, server))
+    !accounts_in(b, profile).iter().any(&matches)
+        && !remembered_in(b, profile).is_some_and(|s| matches(&s))
 }
 
 /// Sign-out of an account: see [`forget_account_in`]; one lock acquisition covers the list and
@@ -735,6 +791,42 @@ pub fn remembered() -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_saved_login_can_be_listed_and_removed_without_a_session() {
+        let b = crate::secrets::testkit::Fake::default();
+        let fixture: Value = serde_json::from_str(include_str!("../docs/mockups/fixtures/settings-accounts.json")).unwrap();
+        let rows = fixture["accounts"].as_array().unwrap();
+        let broken = rows.last().unwrap();
+        let id = LoginId::from_entry(broken);
+        assert!(crate::secrets::save(&b, "fixture", "accounts", &fixture["accounts"].to_string()));
+        let before = saved_logins_in(&b, "fixture");
+        assert_eq!(before.len(), 5);
+        assert!(before[..4].iter().all(|a| !a.needs_attention));
+        assert_eq!(before[4].id.user, "mail");
+        assert!(before[4].needs_attention);
+        assert!(forget_login_in(&b, "fixture", &id));
+        assert_eq!(accounts_in(&b, "fixture"), &rows[..4]);
+
+        // The same bad entry can also be the startup credential, even if absent from the list.
+        assert!(crate::secrets::save(&b, "fixture", "session", &broken.to_string()));
+        assert!(saved_logins_in(&b, "fixture")[0].needs_attention);
+        assert!(forget_login_in(&b, "fixture", &id));
+        assert!(remembered_in(&b, "fixture").is_none());
+        assert_eq!(accounts_in(&b, "fixture"), &rows[..4]);
+    }
+
+    #[test]
+    fn removing_a_missing_server_never_removes_the_same_name_on_a_known_server() {
+        let b = crate::secrets::testkit::Fake::default();
+        let broken = json!({"kind":"password", "user":"ada@example.net", "pass":"fixture"});
+        let healthy = json!({"kind":"password", "user":"ada@example.net", "server":"https://mail.example.net", "pass":"other"});
+        assert!(crate::secrets::save(&b, "fixture", "accounts", &json!([healthy, broken]).to_string()));
+        assert!(crate::secrets::save(&b, "fixture", "session", &healthy.to_string()));
+        assert!(forget_login_in(&b, "fixture", &LoginId::from_entry(&broken)));
+        assert_eq!(accounts_in(&b, "fixture"), vec![healthy.clone()]);
+        assert_eq!(remembered_in(&b, "fixture"), Some(healthy));
+    }
 
     fn tried(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
 
@@ -928,14 +1020,13 @@ mod tests {
     }
 
     #[test]
-    fn a_list_that_cannot_be_shortened_is_deleted_rather_than_kept() {
+    fn a_list_that_cannot_be_shortened_keeps_other_accounts() {
         let b = Fake::default();
         signed_in(&b, "ann@example.test");
         b.fail_writes.set(true);
-        // the shortened list cannot be written: the whole entry goes, ann does not stay
-        assert!(forget_account_in(&b, "p", ANN, SERVER));
-        assert!(accounts_in(&b, "p").is_empty());
-        assert!(remembered_in(&b, "p").is_none());
+        assert!(!forget_account_in(&b, "p", ANN, SERVER));
+        assert_eq!(accounts_in(&b, "p").len(), 2);
+        assert_eq!(remembered_in(&b, "p").unwrap()["user"], ANN[0]);
     }
 
     #[test]

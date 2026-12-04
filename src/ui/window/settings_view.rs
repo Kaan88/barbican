@@ -18,7 +18,67 @@ const LIST_KEYS: [&str; 12] = [
     "showAccountDot",
 ];
 
+fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate::ui_types::SettingRow> {
+    use crate::ui_types::SettingRow;
+    let mut rows = vec![SettingRow { kind: "section".into(), label: "Accounts".into(), ..Default::default() }];
+    let button = |key: String, label: String, desc: String, text: &str| SettingRow {
+        kind: "button".into(), key, label, desc, text: text.into(), ..Default::default()
+    };
+    for (i, a) in accounts.iter().enumerate() {
+        let server = crate::identities::url_hostname(&a.login.server);
+        let status = if a.needs_attention { "Needs attention" } else if i == active { "Current account" } else { "Saved sign-in" };
+        let mut parts = vec![status];
+        if !a.email.is_empty() && a.email != a.name { parts.push(&a.email); }
+        if !server.is_empty() { parts.push(&server); }
+        let detail = parts.join(" · ");
+        rows.push(button(format!("accounts.remove.{i}"), a.name.clone(), detail,
+            if i == active && !a.needs_attention { "Sign out" } else { "Remove" }));
+        if a.needs_attention || offline {
+            rows.push(button(format!("accounts.repair.{i}"), format!("Sign-in for {}", a.name), String::new(), "Sign in again"));
+        }
+    }
+    rows.push(button("accounts.add".into(), if offline { "Sign in to mdmail" } else { "Add another account" }.into(),
+        String::new(), if offline { "Sign in" } else { "Add account" }));
+    rows
+}
+
+#[test]
+fn account_settings_offer_actions_for_every_switcher_entry() {
+    let fixture: Value = serde_json::from_str(include_str!("../../../docs/mockups/fixtures/settings-accounts.json")).unwrap();
+    let accounts: Vec<_> = fixture["accounts"].as_array().unwrap().iter().map(|v| {
+        Account::from_saved(crate::oauth::SavedLogin {
+            id: crate::oauth::LoginId::from_entry(v), needs_attention: !crate::restore::can_restore(v),
+        })
+    }).collect();
+    let rows = account_rows(&accounts, 0, false);
+    for (i, a) in accounts.iter().enumerate() {
+        let row = rows.iter().find(|row| row.key == format!("accounts.remove.{i}")).unwrap();
+        assert_eq!(row.label, a.name);
+        assert_eq!(row.text, if i == 0 { "Sign out" } else { "Remove" });
+    }
+    assert!(rows.iter().any(|r| r.label == "mail" && r.desc.contains("Needs attention")));
+    assert!(rows.iter().any(|r| r.key == "accounts.repair.4" && r.text == "Sign in again"));
+}
+
 impl Shell {
+    pub(super) fn manage_accounts(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.open_settings(cx);
+        if let Some(page) = self.settings_page.as_mut() {
+            page.find.field_mut().set_text("");
+            page.search("");
+            page.open_id("account");
+        }
+        self.settings_server_load();
+    }
+
+    pub(super) fn refresh_account_rows(&mut self) {
+        if let Some(page) = self.settings_page.as_mut() {
+            page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
+            page.reset_form();
+            page.load();
+        }
+    }
+
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
     pub(super) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
         // A later chat uses the settings the user is about to edit, even if a
@@ -44,6 +104,14 @@ impl Shell {
             None => Page::new(store, account),
         };
         let mut page = page;
+        page.accounts_only = matches!(self.session, Session::SignIn(_));
+        if page.accounts_only {
+            page.tabs.retain(|tab| tab.id == "account");
+            page.search("");
+            page.open_id("account");
+        }
+        page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
+        page.load();
         if let Session::Live { client, .. } = &self.session {
             // the pages are this account's: another one's out-of-office data and identities go
             crate::server_settings::set_account(&self.srv, &client.state_key());
@@ -336,6 +404,16 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            "accounts.add" if matches!(self.session, Session::SignIn(_)) => self.close_offline_accounts(cx),
+            "accounts.add" => { self.leave_settings(); self.add_account(cx); }
+            k if k.starts_with("accounts.remove.") => {
+                if let Ok(i) = k["accounts.remove.".len()..].parse() { self.remove_account_row(cx, i); }
+            }
+            k if k.starts_with("accounts.repair.") => {
+                if let Some(a) = k["accounts.repair.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)).cloned() {
+                    self.repair_account_row(cx, &a);
+                }
+            }
             k if k.starts_with("ai.") => self.assistant_settings_button(cx, k),
             k if k.starts_with("memory.delete") => {
                 if let Some(page) = self.settings_page.as_mut() {
@@ -364,7 +442,6 @@ impl Shell {
                 if let Some(job) = job { self.settings_server_job(job, None); }
             }
             k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
-            "signout" => { self.leave_settings(); self.sign_out(cx); }
             "a11y.reset" => {
                 // Settings::set saves the prefs and returns before the assistant's config
                 settings::with_live(|s| s.set(key, Value::Null, &mut crate::ai::Config::default()));
@@ -493,6 +570,57 @@ impl Shell {
                 self.status = format!("{label}: not built yet (U8).");
             }
         }
+    }
+
+    pub(super) fn close_offline_accounts(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.settings_page = None;
+        self.set_view(cx, RailItem::Mail);
+        self.focus.focus(Fid::Sign(signin::Part::Field(signin::Field::Email)));
+        cx.request_redraw_all();
+    }
+
+    fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) {
+        if self.signing_out || self.switching || self.composer.is_some() || self.switch_blocked(cx) { return; }
+        if matches!(self.session, Session::SignIn(_)) { self.close_offline_accounts(cx); }
+        else { self.leave_settings(); self.add_account(cx); }
+        let user = if crate::restore::address_domain(&account.login.user).is_some() { account.login.user.as_str() } else { "" };
+        let server = if crate::restore::check_server(&account.login.server).is_ok() { account.login.server.as_str() } else { "" };
+        self.signin = SignIn::new(server, user);
+        self.signin.manage_accounts = true;
+        self.signin.status = "Enter the full email address and sign in again.".into();
+        self.focus.focus(Fid::Sign(signin::Part::Field(if user.is_empty() { signin::Field::Email } else { signin::Field::Password })));
+        cx.request_redraw_all();
+    }
+
+    fn remove_account_row(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        if self.signing_out || self.switching { return; }
+        let Some(account) = self.accounts.get(i).cloned() else { return; };
+        if i == self.active {
+            if self.composer.is_some() || self.switch_blocked(cx) { return; }
+            self.leave_settings();
+            self.sign_out_selected(cx, Some(account.login));
+            return;
+        }
+        let live = self.accounts.get(self.active).map(|a| a.login.clone());
+        self.signing_out = true;
+        std::thread::spawn(move || {
+            let result = app::remove_saved_login(&account.login, live.as_ref());
+            post::hop(move |sh, cx| {
+                sh.signing_out = false;
+                sh.status = match result {
+                    Ok(()) => {
+                        let active = sh.accounts.get(sh.active).map(|a| a.login.clone());
+                        sh.accounts.retain(|a| a.login != account.login);
+                        sh.active = active.and_then(|id| sh.accounts.iter().position(|a| a.login == id)).unwrap_or(usize::MAX);
+                        sh.signin.manage_accounts = !sh.accounts.is_empty();
+                        sh.refresh_account_rows();
+                        "Account removed from this device.".into()
+                    }
+                    Err(e) => e,
+                };
+                cx.request_redraw_all();
+            });
+        });
     }
 
     fn assistant_settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {

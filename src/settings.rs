@@ -1128,7 +1128,6 @@ impl Settings {
                 out.push(text("value", "", "JMAP server", "", &acc.server));
                 out.push(text("value", "", "Authentication", "", &acc.auth));
                 out.push(toggle("hideAccountSwitcher", "Hide account switcher", "Hide the account choices in the profile menu.", self.bool("hideAccountSwitcher", false)));
-                out.push(text("button", "signout", "Sign out", "Signs this computer out and forgets the remembered session.", "Sign out"));
                 out.push(row("section", "", "Sub-addressing", "Use a tag to make variations of an address. Your mail server determines which delimiter it accepts."));
                 out.push(text("text", "subAddressDelimiter", "Sub-address delimiter", "One punctuation character, usually +, as in name+shopping@example.com.", &self.str("subAddressDelimiter", "+")));
             }
@@ -1815,6 +1814,26 @@ pub fn with_live(f: impl FnOnce(&mut Settings)) {
     match live {
         Some(s) => f(&mut s.lock().unwrap_or_else(|e| e.into_inner())),
         None => f(&mut Settings::load()),
+    }
+}
+
+impl Settings {
+    pub(crate) fn forget_account_scope(&mut self, scope: &str) -> bool {
+        let mut changed = false;
+        for key in crate::folders::APPEARANCE_KEYS {
+            if crate::folders::appearance_map(self.prefs.get(key), scope).is_some() {
+                let value = crate::folders::with_appearance_map(self.prefs.get(key), scope, Value::Null);
+                self.prefs.insert(key.into(), value);
+                changed = true;
+            }
+        }
+        if let Some(pins) = self.prefs.get_mut(crate::folders::KEY_PINNED).and_then(Value::as_array_mut) {
+            let prefix = crate::folders::pin_key(scope, "");
+            let before = pins.len();
+            pins.retain(|p| !p.as_str().is_some_and(|p| p.starts_with(&prefix)));
+            changed |= pins.len() != before;
+        }
+        changed
     }
 }
 

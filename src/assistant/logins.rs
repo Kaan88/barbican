@@ -111,6 +111,14 @@ pub fn assistant_login_id(key: &str) -> String {
     id
 }
 
+pub fn forget_login(key: &str) {
+    let cell = cache();
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = read();
+    if map.remove(key).is_some() { let _ = crate::settings::write_file(&path(), &map); }
+    if let Some(cached) = guard.as_mut() { cached.remove(key); }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: the file of this thread's own map, so tests in parallel never share one.

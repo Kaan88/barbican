@@ -174,7 +174,7 @@ pub fn client(user: &str) -> Option<Arc<Client>> {
     if with_rejections(|r| r.is_rejected(user)) { return None; }
     // a login that just failed is not retried on every refresh (each try waits for the timeout)
     if FAILED.lock().unwrap().as_ref().and_then(|f| f.get(user)).is_some_and(|t| t.elapsed() < RETRY_AFTER) { return None; }
-    let v = crate::oauth::accounts().into_iter().find(|a| a["user"].as_str() == Some(user))?;
+    let v = crate::oauth::accounts().into_iter().find(|a| a["user"].as_str() == Some(user) && crate::restore::can_restore(a))?;
     let c = match connect(&v) {
         Ok(c) => Arc::new(c),
         Err(e) => {
@@ -187,8 +187,19 @@ pub fn client(user: &str) -> Option<Arc<Client>> {
         }
     };
     if let Some(f) = FAILED.lock().unwrap().as_mut() { f.remove(user); }
-    POOL.lock().unwrap().get_or_insert_with(HashMap::new).entry(user.to_string()).or_insert(c.clone());
-    Some(c)
+    let mut pool = POOL.lock().unwrap();
+    // A Remove action may have finished while this connection was in flight.
+    crate::oauth::saved_entry(&crate::oauth::LoginId::from_entry(&v))?;
+    Some(pool.get_or_insert_with(HashMap::new).entry(user.to_string()).or_insert(c).clone())
+}
+
+pub fn forget_login(id: &crate::oauth::LoginId) -> Option<Arc<Client>> {
+    let mut pool = POOL.lock().unwrap();
+    let pool = pool.as_mut()?;
+    let user = pool.iter().find(|(user, c)| id.matches(user, &c.base)).map(|(user, _)| user.clone())?;
+    if let Some(watches) = WATCHING.lock().unwrap().as_mut() { watches.remove(&user); }
+    if let Some(counts) = OTHER_UNREAD.lock().unwrap().as_mut() { counts.remove(&user); }
+    pool.remove(&user)
 }
 
 /// Client for a remembered user only if already connected (never blocks).
@@ -207,6 +218,7 @@ pub fn connected() -> Vec<(String, Arc<Client>)> {
 /// whose sign-in was rejected keeps its notice ("needs to sign in again") for the caller.
 pub fn warm_up(on_change: Option<Notify>) {
     for v in crate::oauth::accounts() {
+        if !crate::restore::can_restore(&v) { continue; }
         let Some(user) = v["user"].as_str().map(String::from) else { continue };
         let on_change = on_change.clone();
         std::thread::spawn(move || {

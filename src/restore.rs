@@ -6,6 +6,59 @@ use crate::oauth::Remembered;
 use serde_json::Value;
 use std::time::Duration;
 
+fn domain_name(domain: &str) -> bool {
+    domain.contains('.') && domain.split('.').all(|label| {
+        !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
+            && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+    })
+}
+
+pub fn address_domain(address: &str) -> Option<&str> {
+    let (name, domain) = address.split_once('@')?;
+    let address_ok = !name.is_empty() && !name.starts_with('.') && !name.ends_with('.') && !name.contains("..")
+        && !name.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\\'));
+    (address_ok && domain_name(domain)).then_some(domain)
+}
+
+/// Validate an explicit server before discovery, connection or persistence.
+pub fn check_server(server: &str) -> Result<(), String> {
+    const INVALID: &str = "Enter a valid mail server address.";
+    const INSECURE: &str = "Sign in over https: an address starting with http:// is only allowed for localhost.";
+    let s = server.trim().to_ascii_lowercase();
+    let rest = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(&s);
+    if rest.starts_with('/') || rest.contains("://") || rest.contains("http:") || rest.contains("https:")
+        || rest.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#')) {
+        return Err(INVALID.into());
+    }
+    let url = reqwest::Url::parse(&normalize_base(server)).map_err(|_| INVALID.to_string())?;
+    if !url.username().is_empty() || url.password().is_some() || rest.split('/').next().is_some_and(|host| host.contains('@')) {
+        return Err(INVALID.into());
+    }
+    if !crate::jmap::secure_or_loopback(&url) { return Err(INSECURE.into()); }
+    let host = url.host_str().unwrap_or("");
+    if host != "localhost" && host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err()
+        && !domain_name(host.trim_end_matches('.')) { return Err(INVALID.into()); }
+    Ok(())
+}
+
+pub fn check_login(server: &str, user: &str) -> Result<(), String> {
+    address_domain(user).ok_or_else(|| "Enter your full email address, including the domain.".to_string())?;
+    check_server(server)
+}
+
+pub fn can_restore(v: &Value) -> bool {
+    let user = v["user"].as_str().unwrap_or("");
+    let server = v["server"].as_str().unwrap_or("");
+    if check_login(server, user).is_err() { return false; }
+    let nonempty = |k: &str| v[k].as_str().is_some_and(|s| !s.is_empty());
+    match v["kind"].as_str() {
+        Some("password") => nonempty("pass"),
+        Some("oauth") => nonempty("refresh") && nonempty("client") && v["endpoint"].as_str()
+            .and_then(|s| reqwest::Url::parse(s).ok()).is_some_and(|u| crate::jmap::secure_or_loopback(&u)),
+        _ => false,
+    }
+}
+
 /// One attempt to open a remembered session. The caller owns retry and session lifetime.
 pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
     let server = v["server"].as_str().unwrap_or("");

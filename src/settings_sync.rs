@@ -844,6 +844,22 @@ pub fn leave(last: bool) {
     });
 }
 
+pub fn forget_detached_login(id: &crate::oauth::LoginId) -> Option<String> {
+    with_state(|st| {
+        let key = st.owner.clone()?;
+        let mut parts = key.split('\n');
+        let server = parts.next().unwrap_or("");
+        let user = parts.next().unwrap_or("");
+        if !id.matches(user, server) || st.active.as_deref() == Some(&key) { return None; }
+        st.owner = None;
+        st.base = None;
+        st.dirty.clear();
+        st.blocked = true;
+        persist(st);
+        Some(key)
+    })
+}
+
 fn forget(owner: &str) {
     if frozen() { return; }
     let mut done = false;

@@ -27,7 +27,7 @@ impl Field {
 
 /// The other things on the form that take a press or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Part { Field(Field), ShowPassword, Remember, SignIn, Sso, CodeLink, Cancel, Retry, ServerEdit }
+pub enum Part { Field(Field), ShowPassword, Remember, SignIn, Sso, CodeLink, Cancel, Retry, ServerEdit, Manage }
 
 /// What a press of Sign in (or single sign-on) asks the transport for.
 #[derive(Clone, PartialEq, Eq)]
@@ -50,17 +50,7 @@ impl std::fmt::Debug for Attempt {
     }
 }
 
-/// Sign-in goes over https; plain http only to this computer (a test server).
-pub fn check_secure(server: &str) -> Result<(), String> {
-    const NO: &str = "Sign in over https: an address starting with http:// is only allowed for localhost.";
-    let s = server.trim().to_ascii_lowercase();
-    let rest = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(&s);
-    // a scheme anywhere but in front (`http:host`, `http:/host`, `ftp://host`) is not an address
-    if rest.contains("://") || rest.contains("http:") || rest.contains("https:") { return Err(NO.into()); }
-    // what the connection will use: the same text the client normalizes, parsed
-    let url = reqwest::Url::parse(&crate::jmap::normalize_base(server)).map_err(|_| "That server address is not valid.".to_string())?;
-    if crate::jmap::secure_or_loopback(&url) { Ok(()) } else { Err(NO.into()) }
-}
+use crate::restore::{address_domain, check_server as check_secure};
 
 pub struct SignIn {
     pub fields: [(FramedField, FieldInput); 4],
@@ -79,6 +69,8 @@ pub struct SignIn {
     pub edit_server: bool,
     /// The saved sign-in could not be tried for lack of a network: "Try again" is offered.
     pub retry: bool,
+    /// There are local saved sign-ins the user can manage without a connection.
+    pub manage_accounts: bool,
     /// The line under the title: what went wrong, or "Continue in your browser…".
     pub status: String,
     pub error: bool,
@@ -94,8 +86,7 @@ impl Default for SignIn {
 pub fn server_for(server: &str, email: &str) -> Option<String> {
     let s = server.trim();
     if !s.is_empty() { return Some(s.to_string()); }
-    let domain = email.trim().rsplit_once('@').map(|(_, d)| d.trim())
-        .filter(|d| d.contains('.') && !d.contains(|c: char| c.is_whitespace() || matches!(c, ':' | '/' | '\\' | '@' | '?' | '#')))?;
+    let domain = address_domain(email.trim())?;
     Some(domain.to_ascii_lowercase())
 }
 
@@ -110,7 +101,7 @@ impl SignIn {
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, resolved: None, edit_server: false, retry: false, status: String::new(), error: false, parts: Vec::new() }
+        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, resolved: None, edit_server: false, retry: false, manage_accounts: false, status: String::new(), error: false, parts: Vec::new() }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }
@@ -143,7 +134,7 @@ impl SignIn {
     pub fn submit(&mut self) -> Result<Attempt, String> {
         if self.busy { return Err("A sign-in is already running.".into()); }
         let user = self.text(Field::Email).trim().to_string();
-        if user.is_empty() { return self.fail("Enter your email address."); }
+        if address_domain(&user).is_none() { return self.fail("Enter your full email address, including the domain."); }
         let typed = !self.text(Field::Server).trim().is_empty();
         let Some(server) = server_for(self.text(Field::Server), &user) else {
             return self.fail("Enter your server's address: it could not be found from your email.");
@@ -163,6 +154,9 @@ impl SignIn {
     pub fn sso(&mut self) -> Result<Attempt, String> {
         if self.busy { return Err("A sign-in is already running.".into()); }
         let user = self.text(Field::Email).trim().to_string();
+        if !user.is_empty() && address_domain(&user).is_none() {
+            return self.fail("Enter your full email address, including the domain.");
+        }
         let Some(server) = server_for(self.text(Field::Server), &user) else {
             return self.fail("Enter your server address first.");
         };
@@ -270,7 +264,9 @@ pub struct Look<'a> {
 pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut SignIn, look: &Look<'_>) {
     use mdshared_ui::controls::{button, field};
     p.fill(area, pal.title);
-    let c = card(area, f.show_code, f.server_field());
+    let area = if f.manage_accounts { Rect::new(area.x, area.y, area.w, area.h - 24.0) } else { area };
+    let mut c = card(area, f.show_code, f.server_field());
+    if f.manage_accounts { c.h += 24.0; }
     crate::ui::elevation::mid(p, c, 8.0, pal.dark);
     p.frame(c, 8.0, pal.popup, pal.popup_line);
     let x = c.x + 32.0;
@@ -390,6 +386,15 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     p.text_center(Face::Ui, m.text_small, lr, link, if look.hover == Some(Part::CodeLink) { pal.text } else { pal.accent });
     if focused(Part::CodeLink) && look.ring { mdshared_ui::focus::draw_ring(p, pal, lr, 4.0); }
     f.parts.push((Part::CodeLink, lr));
+    if f.manage_accounts {
+        let label = "Manage accounts";
+        let w = p.measure(Face::Ui, m.text_small, label) + 8.0;
+        let r = Rect::new(c.cx() - w / 2.0, y + 24.0, w, 20.0);
+        let ink = if f.busy { pal.faint } else if look.hover == Some(Part::Manage) { pal.text } else { pal.accent };
+        p.text_center(Face::Ui, m.text_small, r, label, ink);
+        if focused(Part::Manage) && look.ring { mdshared_ui::focus::draw_ring(p, pal, r, 4.0); }
+        f.parts.push((Part::Manage, r));
+    }
     if let Some(hint) = look.demo_hint {
         p.text_center(Face::Ui, m.text_small, Rect::new(c.x, c.bottom() + 10.0, c.w, 18.0), hint, pal.faint);
     }
@@ -530,6 +535,23 @@ mod tests {
         f.set_text(Field::Password, "x");
         assert!(f.submit().is_err() && f.error && !f.busy);
         assert!(f.sso().is_err() && !f.busy);
+    }
+
+    #[test]
+    fn a_manual_server_does_not_make_an_incomplete_email_valid() {
+        for address in ["mail", "mail@", "@example.test", "a@b@example.test", "a@example..test", "a b@example.test"] {
+            let mut f = SignIn::new("mail.example.test", address);
+            f.set_text(Field::Password, "fixture");
+            assert!(f.submit().is_err(), "{address}");
+            assert!(f.sso().is_err(), "{address}");
+            assert!(!f.busy);
+        }
+        for server in ["mail", "https://", "https:///mail.example.test", "https://u@mail.example.test"] {
+            let mut f = SignIn::new(server, "mail@example.test");
+            f.set_text(Field::Password, "fixture");
+            assert!(f.submit().is_err(), "{server}");
+            assert!(f.sso().is_err(), "{server}");
+        }
     }
 
     #[test]

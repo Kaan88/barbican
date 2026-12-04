@@ -1,7 +1,9 @@
 # v24-s: the settings page inline (rounded cards, headings above them); the page colour beside the column.
 mock = "settings-accounts"
 theme = "dark"
-steps = ["settings open", "settings tab account", "sleep 0.8", "settings rows ?? Sub-addressing"]
+demo = "mockups"
+login_fixture = "settings-accounts.json"
+steps = ["menu rail", "sleep 0.3", "menu-pick Manage accounts", "sleep 0.8", "settings rows ?? Sign out Robin Ashgrove", "settings rows ?? Remove Robin (work)", "settings rows ?? Remove Support desk", "settings rows ?? Remove ada@example.net", "settings rows ?? Remove mail", "settings rows ?? Sign in again Sign-in for mail"]
 
 [[probe]]
 id = "S.page-fill"
@@ -58,3 +60,30 @@ token = "--line"
 ctol = 4
 expect = 1131
 tol = 1
+
+[[probe]]
+id = "S.needs-attention-label"
+pkg = "S"
+kind = "present"
+rect = [327, 404, 434, 418]
+token = "--muted"
+ctol = 18
+min = 18
+
+[[probe]]
+id = "S.remove-button-label"
+pkg = "S"
+kind = "present"
+rect = [1050, 391, 1109, 414]
+token = "--text"
+ctol = 18
+min = 18
+
+[[probe]]
+id = "S.sign-in-again-button-label"
+pkg = "S"
+kind = "present"
+rect = [1025, 436, 1110, 462]
+token = "--text"
+ctol = 18
+min = 16

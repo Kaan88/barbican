@@ -177,6 +177,59 @@ pub fn wipe(who: Who) {
     std::thread::spawn(move || { wipe_with(&Roots::current(), &who, &remove_any, 5, Duration::from_millis(300)); });
 }
 
+/// Removing a saved login while another is in use cannot clear the profile-wide WebView
+/// or attachment cache. Remove only entries attributable to this login.
+pub fn wipe_login(id: &crate::oauth::LoginId, state_key: Option<&str>, name_in_use: bool) {
+    let r = Roots::current();
+    let user = &id.user;
+    let base = crate::jmap::normalize_base(&id.server);
+    if !user.is_empty() && !name_in_use {
+        crate::recovery::forget_account(user);
+        crate::notices::forget_account(&[user]);
+        remove_login_paths(&r, &[r.config.join(crate::chat_file(user))]);
+    }
+    let owner = crate::reminders::owner_key(&base, user);
+    forget_owner(&r.config.join(crate::reminders::STATE_FILE), &owner);
+    let login_key = crate::assistant::logins::login_key(&id.server, user);
+    crate::assistant::logins::forget_login(&login_key);
+    let _ = crate::assistant::memory::Store::profile().forget_account(&login_key);
+    let identity = crate::identities::account_key(user, &base);
+    let identity_in_use = crate::oauth::saved_logins().iter().any(|a| crate::identities::account_key(&a.id.user, &a.id.server) == identity);
+    let scope = state_key.map(str::to_owned).or_else(|| crate::settings_sync::forget_detached_login(id));
+    crate::settings::with_live(|s| {
+        let mut changed = false;
+        if !identity_in_use {
+            if let Some(defaults) = s.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(serde_json::Value::as_object_mut) {
+                changed |= defaults.remove(&identity).is_some();
+            }
+        }
+        if let Some(key) = scope.as_deref() { changed |= s.forget_account_scope(key); }
+        if changed { s.save(); }
+    });
+    if let Some(key) = scope.as_deref() {
+        let path = r.config.join("avatars").join(crate::avatars::account_scope(key));
+        remove_login_paths(&r, &[path, crate::retention::file_for(key)]);
+        for (role, _, _) in crate::retention::ROLES {
+            let _ = crate::retention::set_consent(Some(key), role, None);
+        }
+    }
+    let file = r.config.join("login.txt");
+    if std::fs::read_to_string(&file).is_ok_and(|text| {
+        let mut lines = text.lines();
+        let server = lines.next().unwrap_or("");
+        let user = lines.next().unwrap_or("");
+        id.matches(user, server)
+    }) {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+fn remove_login_paths(r: &Roots, paths: &[PathBuf]) {
+    schedule(r, paths);
+    let done: Vec<_> = paths.iter().filter(|p| remove_any(p).is_ok()).cloned().collect();
+    unschedule(r, &done);
+}
+
 /// Drop one account's entries from the reminder state (other accounts keep theirs).
 fn forget_owner(file: &Path, owner: &str) {
     // the reminder runners and the webcal refreshes write the same file: one writer at a time
@@ -215,12 +268,9 @@ pub struct Forgot {
 /// `names`: how the account is known (the login form's name and the server's); `server`: the
 /// one it signed in to (empty when unknown: then the name alone decides).
 pub fn forget_keyring(names: &[&str], server: &str) -> Forgot {
-    // Whether other accounts stay is decided from the list as it was, not from the store after the
-    // sign-out: when the shortened list cannot be written the whole entry is deleted, and the
-    // other accounts' local data (chats, avatars, the admin key) must not be wiped for that.
     let others = !crate::oauth::without_account(crate::oauth::accounts(), names, server).is_empty();
     let cleared = crate::oauth::forget_account(names, server);
-    let last = !others;
+    let last = cleared && !others;
     if last { crate::admin::set_key(""); }
     Forgot { last, cleared }
 }
