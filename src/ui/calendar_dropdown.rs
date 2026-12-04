@@ -220,4 +220,15 @@ mod tests {
         assert!(finished(false, false, true, &release, &InputOutcome::Redraw));
         assert!(!finished(false, false, true, &release, &InputOutcome::Unused));
     }
+
+    #[test]
+    fn tab_order_wraps_in_both_directions_and_handles_a_missing_stop() {
+        let stops = [Stop::Field(1), Stop::Dropdown(2), Stop::Field(3)];
+        assert!(matches!(next_stop(&stops, Stop::Field(1), false), Stop::Dropdown(2)));
+        assert!(matches!(next_stop(&stops, Stop::Dropdown(2), false), Stop::Field(3)));
+        assert!(matches!(next_stop(&stops, Stop::Field(3), false), Stop::Field(1)));
+        assert!(matches!(next_stop(&stops, Stop::Field(1), true), Stop::Field(3)));
+        assert!(matches!(next_stop(&stops, Stop::Field(9), true), Stop::Field(3)));
+        assert!(matches!(next_stop(&stops, Stop::Field(9), false), Stop::Field(1)));
+    }
 }

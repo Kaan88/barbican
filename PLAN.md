@@ -5,6 +5,23 @@ The long plan is `ROADMAP.md`. The UI milestones are U0-U12 in `docs/UI-TOOLKIT-
 in flight, what has been decided, and what is still open. Keep it current. A chat history is not the
 record.
 
+## v35 menu and focus lane (partial)
+
+- Address overflow items and keyboard routing now belong to `RowControls::more_items_full`; the
+  app maps the chosen index to the existing server action and preserves two-step deletion.
+- The pinned Cascade has no filter row or custom content host for the Move picker. Toolkit ask:
+  support a focusable editable search row or host-supplied submenu content, with layout, pointer,
+  keyboard and dismissal routing, so typing, arrows, Enter and Escape remain available.
+- Calendar dropdowns already share `calendar_dropdown::Drop`; the pinned toolkit has no equivalent
+  host focus policy. Palette uses the shaped pointer and query edit-menu routes. The TextArea draws
+  its own menu, but the composer's extended menu combines spelling, rich-body edit actions and AI
+  writing. Toolkit ask: allow extending the hosted TextArea cascade with application items and
+  submenus while retaining its action routing and rich-editor state.
+- Tests: the new dropdown traversal and address keyboard-action tests pass; full Rust suite passed
+  2,350 unit tests and two integration tests, with 47 ignored. Release build: zero warnings. Eight
+  private-desktop light/dark screens passed 32 probes; both address overflow captures were also
+  inspected. The probes do not exercise address actions against a live account.
+
 ## How work is run
 
 - Rules: never `cargo check`; one cargo command at a time; never launch the GUI or touch a real

@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Use toolkit-owned overflow menus for address actions in Settings, retaining the delete confirmation.
+
 - Smooth Settings category hover over frosted chrome and fix logical Home and End in mixed-direction rich drafts.
 
 - Let users park drafts after an unconfirmed send and require confirmation before sending another copy. Retry interrupted draft creation with the original Message-ID and server state.

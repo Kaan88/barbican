@@ -389,30 +389,12 @@ impl Shell {
             Act::Close => { self.leave_settings(); self.view = RailItem::Mail; }
             Act::Say(s) => self.status = s,
             Act::Button(key) => self.settings_button(cx, &key),
-            Act::IdentMenu { key, anchor, flags } => self.open_ident_menu(cx, &key, anchor, &flags),
+            Act::IdentAction { key, asks } => {
+                self.settings_button(cx, &key);
+                if asks { self.status = "Open the menu and choose Delete again to delete this address.".into(); }
+            }
         }
         self.settings_server_load();
-        cx.request_redraw_all();
-    }
-
-    /// An address's overflow menu (Account > Your addresses): Set as primary (not on the primary,
-    /// which has no menu) and Delete, which the server may refuse for an address it keeps.
-    fn open_ident_menu(&mut self, cx: &mut Cx<'_, Msg>, key: &str, anchor: Rect, flags: &[String]) {
-        use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_SET_PRIMARY};
-        let Some(id) = key.strip_prefix("server.ident.edit:") else { return };
-        let has = |f: &str| flags.iter().any(|x| x == f);
-        let mut items: Vec<MarkedItem<Pick>> = vec![];
-        if has(IDENT_SET_PRIMARY) {
-            items.push(Item::new(Pick::Ident(format!("server.ident.primary:{id}"), false), "Set as primary").icon(icons::STAR).into());
-        }
-        let armed = has(IDENT_ARMED);
-        let delete = Item::new(Pick::Ident(format!("server.ident.delete:{id}"), !armed), if armed { "Click again to delete" } else { "Delete" })
-            .icon(icons::DELETE).enabled(has(IDENT_DELETE));
-        items.push(delete.danger());
-        let mut m = Menu::new_marked(items, anchor.right(), anchor.bottom(), true).min_width(190.0);
-        if anchor.w > 0.0 { m = m.around(anchor); }
-        m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(m.into());
         cx.request_redraw_all();
     }
 

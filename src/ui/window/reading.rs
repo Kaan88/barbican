@@ -29,10 +29,6 @@ pub enum Pick {
     FileSelection(crate::ui::files_page::Tool, Arc<crate::ui::files_page::MenuSelection>),
     /// An entry of a Contacts menu (an index into the page's menu).
     Contact(u32),
-    /// An address's overflow menu on the Account page: the settings button it presses
-    /// (`server.ident.primary:ID`, `server.ident.delete:ID`), and whether it is a first press of
-    /// Delete (which only asks to be chosen again).
-    Ident(String, bool),
     /// An entry of the notification centre's menu.
     Centre(super::centre::CAct),
     /// An entry of a sidebar menu (a folder, a tag).
