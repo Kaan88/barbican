@@ -2856,3 +2856,21 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Windows passed 2,271 unit tests and both integration tests, with 43 ignored. The release build emitted zero warnings. All 256 probes across 30 review screens and 42 probes across 12 adjacent reader and responsive screens passed in light and dark, with no focus changes.
 - Merged `3c9477c9`. Form, Menu, Table and dialog control scaling are deferred under S-fontSize. Selectable-text line height is the active toolkit request. The merged release built without warnings, and Windows passed 2,271 unit tests and both integration tests, with 44 ignored.
 - The merged build passed all 298 probes across 42 light and dark screens on unswitched private desktops. The review pairs and reports are in `../review/img/v35-fontpass/merge-3c9477c/`.
+
+## v35-pin6
+
+- Pin `mdshared-ui`, `mdshared-app` and the picture crate `mdshared-text` to toolkit main `562bbfb`.
+- The composer’s AI writing help uses the toolkit popover and returns keyboard focus to the AI button on dismissal. An open language list, edit menu or IME composition handles its own Escape first. An outside press dismisses the card without acting on the control underneath.
+- The Assistant transcript uses the toolkit Feed for variable-height rows and follows streaming at the bottom. A growing row with keyboard focus keeps its position, and incoming approval cards still scroll their controls into view.
+- Keep Reveal and the app’s reader and conversation priming. Windows Graphics Capture returned `0x80070057` on the unswitched private desktop, including when the recorder thread was attached there. Two earlier guarded recordings were stopped when the demo window briefly entered the foreground. There is no valid 44-trial comparison for #239. Ask 7 (#254) is for the next pin.
+- Toolkit audit. Existing Parley text now visibly leans when it needs synthetic italic (#238), with the same layout advances. #225 shares the mixed-checkbox mark and toggle rule with the new table header check. #256 documents the Windows BitBlt limitation without changing the result or the Copy verification. The rich editor pieces, point-aware file drop, and new drawing options are available for their own lanes.
+- On Windows, 2,271 unit tests and both integration tests passed, with 43 ignored. Light and dark review captures are in `../review/img/v35-pin6/`.
+
+### Merge at 3c9477c
+
+- The Assistant gear opens a toolkit Popover for the current AI service and, where available, effort. It links to Settings → AI for provider setup. Escape closes a nested list before dismissing the popover, and dismissal restores keyboard focus to the gear.
+- Retain the toolkit pin at `562bbfb` and the default Reveal behavior. The flash recorder was not run in this round. Private-desktop captures are in `../review/img/v35-pin6/merge-3c9477c/`.
+
+### Merge at 42f4be7
+
+- Keep the Assistant provider box, context label and Actions font metrics from the font pass alongside the settings Popover and transcript Feed. Both lane probe sets run on private desktops. Review captures are in `../review/img/v35-pin6/merge-42f4be7/`.

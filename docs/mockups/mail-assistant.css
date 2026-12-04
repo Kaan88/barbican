@@ -78,3 +78,19 @@
 .assistant-links pre { max-height: 140px; }
 .assistant-card.transfer { background: var(--page); border-color: var(--line); color: var(--muted); font-size: 12px; }
 .assistant-card.transfer .btn { margin-top: 4px; height: 23px; }
+
+.assistant-settings-popover:not([hidden]) {
+  position: absolute; z-index: 1; left: 7px; right: 8px; top: 39px;
+  display: grid; gap: 5px; padding: 13px 12px 18px;
+  background: var(--popup); border: 1px solid var(--popup-line); border-radius: 8px;
+  box-shadow: 0 4px 12px #0004;
+}
+.assistant-settings-popover h2 { font-size: 14px; margin: 0 0 3px; }
+.assistant-settings-popover button {
+  position: relative; height: 28px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--field); color: var(--text); font: inherit;
+}
+.assistant-settings-popover button span { position: absolute; right: 8px; }
+.assistant-settings-popover .open-ai-settings {
+  border-color: var(--accent); background: var(--accent); color: var(--on-accent);
+}

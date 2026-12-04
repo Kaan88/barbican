@@ -110,6 +110,10 @@ pub enum Fid {
     Sign(signin::Part),
     /// A part of the composer.
     Comp(super::composer::Part),
+    WritingCard,
+    Writing(super::composer_writing::Control),
+    AssistantSettingsCard,
+    AssistantSetting(assistant_panel::AssistantSetting),
     /// The Files view, or the composer's Files picker over it.
     Files,
     /// The Calendar screen.
@@ -3069,6 +3073,11 @@ impl Shell {
     /// field has a rect (a form that was not drawn yet has none): until then it stays unsent and
     /// the next event or frame sends it.
     fn sync_ime(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(popup) = self.composer.as_ref().and_then(|c| c.writing.as_ref()).filter(|_| self.view == RailItem::Mail) {
+            self.ime = None;
+            cx.set_ime_focus(if cx.focused() { popup.ime_rect() } else { None });
+            return;
+        }
         if self.ai_has_keyboard() {
             self.ime = None;
             cx.set_ime_focus(if cx.focused() { self.ai_caret() } else { None });
@@ -3469,6 +3478,10 @@ impl Shell {
     }
 
     fn declare_focus(&mut self, frame: &Frame) {
+        if self.focus.scope() == Some(Fid::WritingCard)
+            && (self.view != RailItem::Mail || !self.composer.as_ref().is_some_and(|c| c.writing.is_some())) {
+            self.close_writing_scope();
+        }
         let folded = self.folded();
         let has_folders = self.has_folders();
         let (list, reader) = (self.list_shown(), self.reader_shown());
@@ -3506,6 +3519,10 @@ impl Shell {
         let assistant_rail = self.assistant_rail_on();
         let assistant_drawer = self.reader_drawer_on();
         let assistant = self.ai_panel_visible(frame);
+        if self.focus.scope() == Some(Fid::AssistantSettingsCard) && (!assistant || !self.ai_settings_popover_open()) {
+            self.ai_close_settings_popover();
+        }
+        let assistant_settings = self.ai_settings_stops();
         let reader_tools: Vec<_> = [Tool::Back, Tool::More].into_iter().filter(|&t| reader
             && match t { Tool::Back => self.reading, _ => self.reader.is_ready() }
             && self.reader.tool_in_view(t, self.reader_tool_pane(frame)).is_some()).collect();
@@ -3541,7 +3558,10 @@ impl Shell {
             if assistant_drawer { f.add_in_group(Fid::GReader, Fid::AssistantDrawer); }
             f.add_in_group(Fid::GReader, Fid::Reader);
         }
-        if assistant { f.add_in_group(Fid::GAssistant, Fid::Assistant); }
+        if assistant {
+            f.add_in_group(Fid::GAssistant, Fid::Assistant);
+            for setting in assistant_settings { f.add_in(Fid::AssistantSettingsCard, Fid::AssistantSetting(setting)); }
+        }
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
@@ -3554,7 +3574,14 @@ impl Shell {
         if contacts_on && !folded { f.add_in_group(Fid::GSide, Fid::ContactsSide); }
         if cal_on { f.add_in_group(Fid::GReader, Fid::Calendar); }
         if self.fm.transfer.as_ref().is_some_and(|job| job.cancellable()) { f.add_in_group(Fid::GReader, Fid::TransferCancel); }
+        let writing = self.composer.as_ref().and_then(|c| c.writing.as_ref()).filter(|_| self.view == RailItem::Mail);
+        if let Some(popup) = writing {
+            let mut stops = popup.stops().peekable();
+            if stops.peek().is_none() { f.add_in(Fid::WritingCard, Fid::Writing(popup.focus())); }
+            for stop in stops { f.add_in(Fid::WritingCard, Fid::Writing(stop)); }
+        }
         f.end_frame();
+        if let Some(popup) = writing { f.focus(Fid::Writing(popup.focus())); }
     }
 
     /// Where the focus ring of `id` goes.
@@ -4363,7 +4390,7 @@ impl App for Shell {
                 return;
             }
         }
-        if self.writing_event(cx, &event) { self.after(cx); return; }
+        if self.writing_event(cx, &event) || self.ai_settings_popover_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
@@ -4904,7 +4931,7 @@ impl App for Shell {
                     }
                 }
                 self.restore_page_tool();
-                self.declare_focus(&f);
+                if self.focus.scope() != Some(Fid::WritingCard) { self.declare_focus(&f); }
                 self.motion_content(cx, p);
                 self.settings_motion_content(cx, p);
                 if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
@@ -4954,6 +4981,7 @@ impl App for Shell {
         // the tag ticks as the messages have them now (a reopened Tag submenu included)
         self.sync_tag_rows();
         self.draw_writing(p, &pal, Rect::new(0.0, 0.0, w, h));
+        if self.focus.scope() == Some(Fid::WritingCard) { self.declare_focus(&f); self.sync_ime(cx); }
         if let Some(m) = self.menu.as_mut() {
             // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
             // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)

@@ -7,6 +7,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Open quick AI service and effort settings from the Assistant gear, with a link to the full AI settings page.
+
+- Update the UI toolkit. AI writing help returns focus to its button when dismissed, and the Assistant transcript follows streaming while keeping the focused row in place when it grows.
+
 - Align typography and spacing with the approved desktop mockups. Give reader subjects a second line in narrow panes and improve larger text in the composer, contacts, files and confirmation dialogs.
 
 - Keep the nested-quote guard deterministic: the composer interop test now bounds parsing steps and output size instead of elapsed time, so a loaded machine cannot fail it.
