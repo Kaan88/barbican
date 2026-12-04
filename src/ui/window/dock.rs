@@ -214,10 +214,10 @@ impl Shell {
                                     sh.park_save(cx, id);
                                     return;
                                 }
-                                sh.rec_remove_slot(id);
-                                if let Some(scope) = o.operation_scope.filter(|scope| crate::recovery::remove_checked(scope).is_ok()) {
-                                    writing.acknowledge_mail_operation("send", &scope);
+                                if let Some(scope) = o.operation_scope.as_deref() {
+                                    let _ = writing.finish_recovered_send(scope, crate::recovery::remove_checked);
                                 }
+                                sh.dock.rec_slots.remove(&id);
                                 sh.dock.slots.retain(|s| s.id != id);
                                 sh.refresh_protected_drafts();
                                 sh.status = "The server confirmed that the recovered message was sent.".into();
@@ -226,14 +226,8 @@ impl Shell {
                                 sh.quit_when_done(cx);
                                 cx.request_redraw_all();
                             }
-                            Ok(Some(draft)) => {
-                                if sent {
-                                    if let Some(scope) = o.operation_scope.as_deref() { writing.acknowledge_mail_operation("send", scope); }
-                                    sh.status = "Earlier message sent. Your edits were saved as a separate draft.".into();
-                                }
-                                sh.park_saved(cx, id, Ok((draft, key)));
-                            }
-                            Err(error) => sh.park_saved(cx, id, Err(error)),
+                            Ok(Some(draft)) => sh.park_saved(cx, id, Ok((draft, key)), sent.then_some(writing.as_ref())),
+                            Err(error) => sh.park_saved(cx, id, Err(error), None),
                         }
                     });
                 });
@@ -241,7 +235,7 @@ impl Shell {
             Session::Demo { .. } => {
                 self.demo_out.drafts += 1;
                 let d = format!("demo-draft-{}", self.demo_out.drafts);
-                self.park_saved(cx, id, Ok((d, key)));
+                self.park_saved(cx, id, Ok((d, key)), None);
             }
             Session::Restoring | Session::SignIn(_) => {}
         }
@@ -249,7 +243,7 @@ impl Shell {
     }
 
     /// A save of parked draft `id` landed: `Ok((draft id, content key saved))`.
-    fn park_saved(&mut self, cx: &mut Cx<'_, Msg>, id: u64, r: Result<(String, u64), String>) {
+    fn park_saved(&mut self, cx: &mut Cx<'_, Msg>, id: u64, r: Result<(String, u64), String>, confirmed_send: Option<&jmap::Client>) {
         if r.is_err() { compose::note_save_failed(); }
         let quitting = self.comp.quitting;
         let Some(s) = self.dock.slot(id) else { return };
@@ -265,7 +259,15 @@ impl Shell {
         let (save, then) = parked::on_saved(res, s.key, s.then);
         s.save = save;
         s.then = then;
-        if s.save == Save::Saved { let r = s.comp.recovery.clone(); crate::recovery::remove(&r); }
+        if s.save == Save::Saved {
+            let recovery = &s.comp.recovery;
+            if let Some(client) = confirmed_send {
+                let _ = client.finish_recovered_send(recovery, crate::recovery::remove_checked);
+                self.status = "Earlier message sent. Your edits were saved as a separate draft.".into();
+            } else {
+                crate::recovery::remove(recovery);
+            }
+        }
         // newer content than the save carried: the rest goes now; nothing reopens while quitting
         match parked::next_after_save(&s.save, s.then, quitting) {
             parked::Next::Resave => self.park_save(cx, id),
@@ -292,7 +294,7 @@ impl Shell {
         let Some(id) = self.dock.slots.iter().find(|s| s.save == Save::Waiting(gen)).map(|s| s.id) else { return false };
         // a failed autosave: the slot saves its whole content itself
         let res = match r { Ok(d) => Ok((d.clone(), key)), Err(_) => { if let Some(s) = self.dock.slot(id) { s.save = Save::Unsaved; } self.park_save(cx, id); return true; } };
-        self.park_saved(cx, id, res);
+        self.park_saved(cx, id, res, None);
         true
     }
 
@@ -427,7 +429,7 @@ impl Shell {
             return;
         };
         if s.comp.recovery.is_empty() { s.comp.recovery = crate::recovery::new_id(); }
-        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out).with_from_id(&s.comp.from_id);
+        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out);
         if crate::recovery::put(e).is_ok() { self.dock.rec_slots.remove(&id); }
         else { self.dock.rec_slots.insert(id); }
     }
@@ -461,8 +463,7 @@ impl Shell {
         if k.busy == Some("Sending\u{2026}") { return; }
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
         let o = compose::outgoing(f);
-        let id = compose::identity_id_at(k.from_index);
-        let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o).with_from_id(&id);
+        let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o);
         k.recovery_failed = crate::recovery::put(entry).is_err();
         if !k.recovery_failed {
             self.dock.rec_written = Some(k.recovery.clone());

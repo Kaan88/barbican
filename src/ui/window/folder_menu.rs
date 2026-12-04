@@ -677,7 +677,10 @@ impl Shell {
         if let Ask::Retention { account, role, folder, days, revision, .. } = a {
             return self.retention_answer(cx, account, role, folder, days, revision, yes);
         }
-        if !yes { return cx.request_redraw_all(); }
+        if !yes {
+            if matches!(a, Ask::SendWithoutRecovery { .. }) { self.cancel_send_without_recovery(); }
+            return cx.request_redraw_all();
+        }
         match a {
             Ask::Empty { folder, ids } => {
                 let name = self.tree.label(&Key::Folder(folder.clone()));

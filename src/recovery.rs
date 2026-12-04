@@ -31,6 +31,9 @@ pub struct Entry {
     /// The identity's server id (two identities may share one address).
     pub from_id: String,
     pub from_override: Option<(String, String)>,
+    pub sub_address: Option<String>,
+    pub read_receipt: bool,
+    pub keywords: Vec<String>,
     pub to: String,
     pub cc: String,
     pub bcc: String,
@@ -61,7 +64,8 @@ impl Entry {
     pub fn from_outgoing(id: &str, account: &str, title: &str, of: &str, from_index: usize, o: &Outgoing) -> Entry {
         Entry {
             id: id.into(), account: account.into(), title: title.into(), of: of.into(),
-            from: o.from.clone(), from_index, from_id: String::new(), from_override: o.from_override.clone(),
+            from: o.from.clone(), from_index, from_id: o.identity_id.clone().unwrap_or_default(), from_override: o.from_override.clone(),
+            sub_address: o.sub_address.clone(), read_receipt: o.read_receipt, keywords: o.keywords.clone(),
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
             html: o.html.clone(),
             draft_signature: o.draft_signature,
@@ -75,9 +79,6 @@ impl Entry {
             missing: o.missing_attachments.clone(),
         }
     }
-
-    /// The same entry naming identity `id`.
-    pub fn with_from_id(mut self, id: &str) -> Entry { self.from_id = id.to_string(); self }
 
     pub fn attachments(&self) -> Vec<Attachment> {
         self.attachments.iter().map(|(b, n, m, s)| Attachment { blob_id: b.clone(), name: n.clone(), mime: m.clone(), size: *s }).collect()
@@ -145,7 +146,8 @@ impl Entry {
             subject: self.subject.clone(), text: crate::rte::strip_image_markers(&self.text).into_owned(), attachments: self.attachments(),
             in_reply_to: self.in_reply_to.clone(), references: self.references.clone(), answering: self.answering.clone(),
             forwarding: self.forwarding, replaces_draft: self.draft_id.clone().filter(|_| complete), priority: self.priority, classification: self.classification,
-            from_override: self.from_override.clone(),
+            from_override: self.from_override.clone(), sub_address: self.sub_address.clone(),
+            read_receipt: self.read_receipt, keywords: self.keywords.clone(),
             identity_id: (!self.from_id.is_empty()).then(|| self.from_id.clone()),
             missing_attachments: self.missing.clone(),
             draft_signature: crate::rte::html::signature_lines(&doc),
@@ -158,6 +160,7 @@ impl Entry {
             "id": self.id, "account": self.account, "title": self.title, "of": self.of,
             "from": self.from, "fromIndex": self.from_index, "fromId": self.from_id,
             "fromOverride": self.from_override.as_ref().map(|(n, e)| json!([n, e])),
+            "subAddress": self.sub_address, "readReceipt": self.read_receipt, "keywords": self.keywords,
             "to": self.to, "cc": self.cc, "bcc": self.bcc, "subject": self.subject, "text": self.text,
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
@@ -177,6 +180,8 @@ impl Entry {
             from_index: v["fromIndex"].as_u64().unwrap_or(0) as usize,
             from_id: s("fromId"),
             from_override: v["fromOverride"].as_array().and_then(|a| Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))),
+            sub_address: v["subAddress"].as_str().map(String::from),
+            read_receipt: v["readReceipt"].as_bool().unwrap_or(false), keywords: list("keywords"),
             to: s("to"), cc: s("cc"), bcc: s("bcc"), subject: s("subject"), text: s("text"),
             in_reply_to: list("inReplyTo"), references: list("references"),
             answering: v["answering"].as_str().map(String::from), forwarding: v["forwarding"].as_bool().unwrap_or(false),
@@ -284,7 +289,8 @@ mod tests {
             replaces_draft: Some("d7".into()), priority: 1, from_override: Some(("Robin".into(), "r@x.org".into())),
             ..Default::default()
         };
-        Entry::from_outgoing(id, account, "Reply", "e1", 2, &o).with_from_id("ident-b")
+        let o = Outgoing { identity_id: Some("ident-b".into()), ..o };
+        Entry::from_outgoing(id, account, "Reply", "e1", 2, &o)
     }
 
     #[test]

@@ -39,20 +39,30 @@ pub(crate) struct Operation {
 
 fn digest(value: impl AsRef<[u8]>) -> String { format!("{:x}", Sha256::digest(value)) }
 
+fn draft_fields(o: &Outgoing) -> Value {
+    let attachments = o.attachments.iter().map(|a| json!([a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
+    let inline = o.inline.iter().map(|(cid, a)| json!([cid, a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
+    json!({
+        "from": o.from, "override": o.from_override, "subAddress": o.sub_address,
+        "identity": o.identity_id, "to": o.to, "cc": o.cc, "bcc": o.bcc, "subject": o.subject,
+        "text": o.text, "html": o.html, "attachments": attachments, "inline": inline,
+        "inReplyTo": o.in_reply_to, "references": o.references, "answering": o.answering,
+        "forwarding": o.forwarding, "receipt": o.read_receipt, "priority": o.priority,
+        "classification": o.classification.map(|label| label.name()), "keywords": o.keywords,
+        "missing": o.missing_attachments, "signature": o.draft_signature
+    })
+}
+
 impl Operation {
     pub fn open(c: &Client, kind: &str, o: &Outgoing, replace: Option<&str>) -> Result<Self, String> {
-        let attachments = o.attachments.iter().map(|a| json!([a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
-        let inline = o.inline.iter().map(|(cid, a)| json!([cid, a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
-        let draft = json!({
-            "from": o.from, "override": o.from_override, "subAddress": o.sub_address,
-            "identity": o.identity_id, "to": o.to, "cc": o.cc, "bcc": o.bcc, "subject": o.subject,
-            "text": o.text, "html": o.html, "attachments": attachments, "inline": inline,
-            "inReplyTo": o.in_reply_to, "references": o.references, "answering": o.answering,
-            "forwarding": o.forwarding, "receipt": o.read_receipt, "priority": o.priority,
-            "classification": o.classification.map(|label| label.name()), "keywords": o.keywords,
-            "missing": o.missing_attachments, "signature": o.draft_signature
-        });
-        let draft_content = digest(draft.to_string());
+        let draft = draft_fields(o);
+        let exact_draft = digest(draft.to_string());
+        // Compare recovered content in the same form as the editor restores it. Keep the
+        // exact message fingerprint for Send retries and for matching older journals.
+        let draft_content = if kind == "send" {
+            let recovered = crate::recovery::Entry::from_outgoing("", "", "", "", 0, o).to_outgoing();
+            digest(draft_fields(&recovered).to_string())
+        } else { exact_draft.clone() };
         let content = digest(json!([draft, o.hold_seconds, o.send_at]).to_string());
         // Older unscoped journals used this digest as their file name.
         let mut legacy = draft;
@@ -84,7 +94,8 @@ impl Operation {
                 op.message_id = data["messageId"].as_str().filter(|s| !s.is_empty()).ok_or(invalid)?.into();
                 let stored = data["content"].as_str().ok_or(invalid)?;
                 op.same_content = stored == op.content || stored == legacy_content;
-                op.same_draft = data["draftContent"].as_str().map_or(op.same_content, |hash| hash == op.draft_content);
+                op.same_draft = data["draftContent"].as_str()
+                    .map_or(op.same_content, |hash| hash == op.draft_content || hash == exact_draft);
                 op.content = stored.to_string();
                 op.draft_content = data["draftContent"].as_str().unwrap_or("").to_string();
                 op.original = data["original"].as_object().map(|object| Value::Object(object.clone()));
@@ -131,4 +142,37 @@ fn object_id(data: &Value) -> Option<&str> { data["emailId"].as_str().filter(|id
 
 impl Drop for Operation {
     fn drop(&mut self) { ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.path); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sent_rich_draft_with_delivery_options_matches_its_disk_recovery() {
+        let client = Client::fake("https://recovered-receipt.example.test", "a", &[], |_| unreachable!());
+        let mut sent = Outgoing {
+            operation_scope: Some("receipt-test".into()),
+            from: "Sender <sender@example.test>".into(), to: "to@example.test".into(),
+            subject: "Recovery options".into(), text: "Bold and plain".into(),
+            html: Some("<div><strong>Bold</strong> and plain</div>".into()),
+            identity_id: Some("identity-id".into()), sub_address: Some("sender+tag@example.test".into()),
+            read_receipt: true, keywords: vec!["$flagged".into()], hold_seconds: 5, ..Default::default()
+        };
+        let path = crate::config_dir().join("recovery-option-test").join("drafts.json");
+        let entry = crate::recovery::Entry::from_outgoing("receipt-test", "a", "Draft", "", 0, &sent);
+        crate::recovery::put_at(&path, entry).unwrap();
+        let entry = crate::recovery::read_at(&path).remove(0);
+        let restored = entry.to_outgoing();
+        assert!(restored.read_receipt);
+        assert_eq!(restored.keywords, sent.keywords);
+        assert_eq!(restored.sub_address, sent.sub_address);
+        assert_eq!(restored.identity_id, sent.identity_id);
+        let mut operation = Operation::open(&client, "send", &sent, None).unwrap();
+        operation.record(Phase::Sent("submission".into())).unwrap();
+        drop(operation);
+        assert!(matches!(client.recovered_send(&restored).unwrap(), RecoveredSend::Sent { same_content: true }));
+        sent.subject.push_str(" edited");
+        assert!(matches!(client.recovered_send(&sent).unwrap(), RecoveredSend::Sent { same_content: false }));
+    }
 }

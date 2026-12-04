@@ -2122,6 +2122,13 @@ impl Client {
         }
     }
 
+    pub(crate) fn finish_recovered_send(&self, scope: &str, remove: impl FnOnce(&str) -> std::io::Result<()>) -> std::io::Result<()> {
+        remove(scope)?;
+        self.acknowledge_mail_operation("send", scope);
+        self.acknowledge_mail_operation("draft", &format!("{scope}-after-send"));
+        Ok(())
+    }
+
     pub(crate) fn acknowledge_mail_operation(&self, kind: &str, scope: &str) {
         let outgoing = Outgoing { operation_scope: Some(scope.into()), ..Default::default() };
         if let Ok(mut op) = Operation::open(self, kind, &outgoing, None) {
@@ -2220,7 +2227,7 @@ impl Client {
                 Some(r) if r[0] == "error" && definite_write_refusal(&r[1]) => Err(method_error(&r[1])),
                 Some(r) if r[0] == "EmailSubmission/set" &&
                     (r[1]["created"]["s"]["id"].is_string() || r[1]["notCreated"].get("s").is_some_and(|error|
-                        definite_write_refusal(error) || rejected_hold_limit(error).is_some() || mail_from_refused(error))) => Ok(Some(r[1].clone())),
+                        definite_write_refusal(error))) => Ok(Some(r[1].clone())),
                 _ => Ok(None),
             }
         };
@@ -2770,7 +2777,9 @@ fn definite_write_refusal(error: &Value) -> bool {
     matches!(error["type"].as_str(), Some("stateMismatch" | "invalidArguments" | "invalidProperties"
         | "unknownMethod" | "accountNotFound" | "accountNotSupportedByMethod" | "accountReadOnly"
         | "forbidden" | "forbiddenToSend" | "invalidEmail" | "tooManyRecipients" | "noRecipients"
-        | "notFound" | "blobNotFound" | "overQuota" | "tooLarge"))
+        | "notFound" | "blobNotFound" | "overQuota" | "tooLarge" | "requestTooLarge" | "unknownCapability"
+        | "invalidRecipients" | "rateLimit" | "forbiddenFrom" | "forbiddenMailFrom"
+        | "tooManyKeywords" | "tooManyMailboxes" | "singleton" | "alreadyExists" | "willDestroy" | "invalidPatch"))
 }
 
 pub fn method_error(err: &Value) -> String {
@@ -3400,7 +3409,20 @@ mod tests {
 
     #[test]
     fn a_definite_refusal_cleans_up_only_the_unchanged_temporary_copy() {
-        let client = Client::fake("https://send-refused.example.test", "a", &[], |calls| {
+        for (kind, message) in [
+            ("forbidden", "permission"),
+            ("invalidRecipients", "recipients are invalid"),
+            ("rateLimit", "Too many messages"),
+            ("forbiddenFrom", "may not send from"),
+            ("tooLarge", "too large"),
+        ] {
+            assert_submission_refusal(kind, message);
+        }
+    }
+
+    fn assert_submission_refusal(kind: &'static str, message: &str) {
+        let requests = std::sync::atomic::AtomicUsize::new(0);
+        let client = Client::fake("https://send-refused.example.test", kind, &[], move |calls| {
             let call = &calls[0];
             let method = call[0].as_str().unwrap();
             let tag = &call[2];
@@ -3408,18 +3430,50 @@ mod tests {
             Ok(vec![match method {
                 "Email/get" => json!([method, {"state": "s2", "list": [{"id": "original", "keywords": {"$draft": true}}]}, tag]),
                 "Email/set" if args["create"].is_object() => json!([method, {"newState": "s2", "created": {"d": {"id": "temporary"}}}, tag]),
-                "EmailSubmission/set" => json!([method, {"notCreated": {"s": {"type": "forbidden"}}}, tag]),
+                "EmailSubmission/set" if requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 =>
+                    json!([method, {"notCreated": {"s": {"type": kind}}}, tag]),
+                "EmailSubmission/set" => json!([method, {"created": {"s": {"id": "submitted"}}}, tag]),
                 "Email/set" => {
                     assert_eq!(args["ifInState"], "s2");
-                    assert_eq!(args["destroy"], json!(["temporary"]));
-                    json!([method, {"destroyed": ["temporary"]}, tag])
+                    let destroyed = if requests.load(std::sync::atomic::Ordering::Relaxed) == 1 { "temporary" } else { "original" };
+                    assert_eq!(args["destroy"], json!([destroyed]));
+                    json!([method, {"destroyed": [destroyed]}, tag])
                 }
                 _ => composition_reply(method, tag).unwrap(),
             }])
         });
         let outgoing = Outgoing { to: "bob@example.test".into(), replaces_draft: Some("original".into()),
             subject: "Explicitly refused".into(), ..Default::default() };
-        assert!(client.send_message(&outgoing).unwrap_err().contains("permission"));
+        assert!(client.send_message(&outgoing).unwrap_err().contains(message));
+        assert_eq!(client.send_message(&outgoing).unwrap(), None);
+    }
+
+    #[test]
+    fn a_failed_recovery_removal_keeps_the_send_and_separate_draft_journals_for_retry() {
+        let created = std::sync::atomic::AtomicBool::new(false);
+        let client = Client::fake("https://recovered-cleanup.example.test", "a", &[], move |calls| {
+            let (method, tag) = (calls[0][0].as_str().unwrap(), &calls[0][2]);
+            Ok(vec![match method {
+                "Email/set" => {
+                    assert!(!created.swap(true, std::sync::atomic::Ordering::Relaxed));
+                    json!([method, {"created": {"d": {"id": "separate"}}}, tag])
+                }
+                "Email/get" => json!([method, {"state": "saved", "list": [
+                    {"id": "separate", "keywords": {"$draft": true}}]}, tag]),
+                _ => composition_reply(method, tag).unwrap(),
+            }])
+        });
+        let sent = Outgoing { operation_scope: Some("cleanup-test".into()), text: "Earlier".into(), ..Default::default() };
+        let edited = Outgoing { text: "Edited".into(), ..sent.clone() };
+        let mut operation = Operation::open(&client, "send", &sent, None).unwrap();
+        operation.record(Phase::Sent("submitted".into())).unwrap();
+        drop(operation);
+        assert_eq!(client.save_recovered_edit(&edited, &Default::default()).unwrap(), "separate");
+        assert!(client.finish_recovered_send("cleanup-test", |_| Err(std::io::Error::other("file locked"))).is_err());
+        assert!(matches!(client.recovered_send(&edited).unwrap(), RecoveredSend::Sent { same_content: false }));
+        assert_eq!(client.save_recovered_edit(&edited, &Default::default()).unwrap(), "separate");
+        client.finish_recovered_send("cleanup-test", |id| { assert_eq!(id, "cleanup-test"); Ok(()) }).unwrap();
+        assert!(matches!(client.recovered_send(&edited).unwrap(), RecoveredSend::None));
     }
 
     #[test]

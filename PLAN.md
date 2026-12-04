@@ -2549,3 +2549,9 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Recovered edits get a separate draft when the earlier send is confirmed. Undo Send retry belongs to its submission. Restored draft IDs, attachments and subsequent writes stay in the submission account.
 - Retention reads the server’s folder roles before every destroy batch. A failed pre-send recovery write leaves the composer editable and requires a fresh write or explicit Send anyway.
 - The Retry toast stays available through other notifications. After the oldest pending restore succeeds, Retry advances to the next submission.
+
+
+### Astra round-three recheck
+
+- Explicit submission refusals show the server error and free Send for a new attempt. Send anyway uses the approved message and schedule without repeating the warnings.
+- Recovery preserves the read-receipt flag, tags and sender options. Its fingerprint follows the restored content, and a failed recovery cleanup keeps the journal and reuses the separate draft on retry.

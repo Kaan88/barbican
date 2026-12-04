@@ -147,6 +147,7 @@ pub struct CompState {
     pub undo_link: Option<Rect>,
     undo_retry: HashMap<u64, Sent>,
     send_check: Option<PendingSend>,
+    recovery_send: Option<(jmap::Outgoing, u64)>,
     /// Counts sends: each send's own token (`Composer::sending`).
     pub send_seq: u64,
     /// Why the sending identities could not be read (the From row says it).
@@ -1606,16 +1607,26 @@ impl Shell {
 
     /// Send now (`at` None) or at `at` (Unix ms, schedule send).
     pub(super) fn compose_send(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>) {
-        self.compose_send_inner(cx, at, false);
+        self.comp.recovery_send = None;
+        self.compose_send_inner(cx, at, None);
     }
 
     pub(super) fn send_without_recovery(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, key: u64, at: Option<i64>) {
+        let Some((outgoing, delay)) = self.comp.recovery_send.take() else { return };
         let Some(k) = self.composer.as_mut().filter(|k| k.gen == gen) else { return };
         k.sync_body();
-        if compose::content_key(&k.saved_form()) == key { self.compose_send_inner(cx, at, true); }
+        if compose::content_key(&k.saved_form()) == key {
+            self.compose_send_inner(cx, at, Some((outgoing, delay)));
+        } else {
+            k.note = "The draft changed. Review it before sending.".into();
+            k.note_error = true;
+            cx.request_redraw_all();
+        }
     }
 
-    fn compose_send_inner(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>, send_anyway: bool) {
+    pub(super) fn cancel_send_without_recovery(&mut self) { self.comp.recovery_send = None; }
+
+    fn compose_send_inner(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>, approved: Option<(jmap::Outgoing, u64)>) {
         if self.composer.as_ref().is_some_and(|k| k.sending.is_some()) { return; }
         // nothing sends past the send warnings dialog but its own Send anyway (which closes it first)
         if self.composer.as_ref().is_some_and(composer::modal_open) {
@@ -1663,8 +1674,15 @@ impl Shell {
         k.sync_body();
         k.sugg = None;
         let mut f = k.form();
-        let check = compose::check_send(&mut f, &crate::settings::Settings::load(), at, &k.note);
-        k.show_form(&f);
+        let send_anyway = approved.is_some();
+        let check = match approved {
+            Some((outgoing, delay)) => SendCheck::Go(outgoing, delay),
+            None => {
+                let check = compose::check_send(&mut f, &crate::settings::Settings::load(), at, &k.note);
+                k.show_form(&f);
+                check
+            }
+        };
         match check {
             SendCheck::Queued => { k.busy = Some("Sending\u{2026}"); }
             SendCheck::Stop(why) => {
@@ -1685,8 +1703,7 @@ impl Shell {
             SendCheck::Go(mut o, delay) => {
                 if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
                 o.operation_scope = Some(k.recovery.clone());
-                let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &recovery_account, &k.title, &k.of, k.from_index, &o)
-                    .with_from_id(&k.from_id);
+                let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &recovery_account, &k.title, &k.of, k.from_index, &o);
                 let write = if self.demo_out.fail_send_recovery {
                     Err(std::io::Error::other("Recovery write refused by the demo"))
                 } else if matches!(self.session, Session::Live { .. }) { crate::recovery::put(entry) }
@@ -1696,6 +1713,7 @@ impl Shell {
                     k.busy = None;
                     let gen = k.gen;
                     let key = compose::content_key(&k.saved_form());
+                    self.comp.recovery_send = Some((o, delay));
                     self.ask_open(super::folder_menu::Ask::SendWithoutRecovery { gen, key, at });
                     if self.comp.quitting { self.quit_refused(cx, crate::recovery::WRITE_FAILED); }
                     return cx.request_redraw_all();
@@ -1923,6 +1941,7 @@ impl Shell {
     pub(super) fn clear_send_restore(&mut self) {
         for (key, _) in std::mem::take(&mut self.comp.undo_retry) { self.hide_send_restore_retry(key); }
         self.comp.send_check = None;
+        self.comp.recovery_send = None;
     }
 
     /// The send was taken back: the server put the message back in Drafts as `draft` (its id).
@@ -1991,7 +2010,9 @@ impl Shell {
         k.sync_body();
         let f = k.saved_form();
         let key = crate::autosave::current_key(compose::cheap_key(&f), || compose::content_key(&f));
-        let due = crate::autosave::tick_due(key, k.sending.is_some() || k.busy == Some("Sending\u{2026}")) && compose::worth_autosaving(&f);
+        let sending = k.sending.is_some() || k.busy == Some("Sending\u{2026}")
+            || matches!(self.fm.ask, Some(super::folder_menu::Ask::SendWithoutRecovery { .. }));
+        let due = crate::autosave::tick_due(key, sending) && compose::worth_autosaving(&f);
         // while the server lacks it, the text is kept on this machine too (`crate::recovery`)
         let was_failed = k.recovery_failed;
         self.recovery_tick(key, &f);
