@@ -616,7 +616,11 @@ pub fn with_login_inventory(action: impl FnOnce(&[LoginId])) {
 }
 
 pub fn login_keys() -> Vec<String> {
-    login_store().read().ok().flatten().into_iter().flat_map(|i| i.rows).map(|r| r.key).collect()
+    descriptors().into_iter().map(|r| r.key).collect()
+}
+
+pub fn descriptors() -> Vec<LoginId> {
+    login_store().read().ok().flatten().map(|index| index.rows).unwrap_or_default()
 }
 
 pub fn login_label(key: &str) -> String {

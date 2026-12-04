@@ -386,8 +386,8 @@ impl Client {
         }
     }
 
-    pub fn bind_login(&mut self, id: crate::oauth::LoginId) {
-        self.set_token_user(&id.key);
+    pub fn bind_login(&mut self, id: crate::oauth::LoginId, remembered: bool) {
+        self.set_token_user(if remembered { &id.key } else { "" });
         self.login = Some(id);
     }
 

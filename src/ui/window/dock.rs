@@ -387,7 +387,12 @@ impl Shell {
     // ---------------- draft recovery ----------------
 
     /// The login the recovery store files drafts under.
-    fn rec_account(&self) -> String { self.shared.lock().unwrap().as_ref().and_then(|c| c.login.as_ref()).map_or_else(|| self.compose_login().0, |id| id.key.clone()) }
+    fn rec_account(&self) -> String {
+        match &self.session {
+            Session::Live { client, .. } => client.login_key().to_owned(),
+            _ => self.compose_login().0,
+        }
+    }
 
     /// Writes parked draft `id` to the recovery store.
     fn rec_put_slot(&mut self, id: u64) {

@@ -783,14 +783,21 @@ impl Shell {
             let (v, source) = match app::startup() {
                 app::Startup::Restore(v, source) => (v, source),
                 app::Startup::NeedsAttention => {
-                    post::hop(|sh, cx| {
+                    post::hop(move |sh, cx| {
+                        if !app::is_attempt(gen) { return; }
                         sh.sign_in_needed(cx, "A saved account needs attention.".into());
                         sh.manage_accounts(cx);
                     });
                     return;
                 }
-                app::Startup::Unreadable(msg) => { post::hop(move |sh, cx| sh.sign_in_needed(cx, msg)); return; }
-                app::Startup::Form => { post::hop(|sh, cx| sh.sign_in_needed(cx, String::new())); return; }
+                app::Startup::Unreadable(msg) => {
+                    post::hop(move |sh, cx| { if app::is_attempt(gen) { sh.sign_in_needed(cx, msg); } });
+                    return;
+                }
+                app::Startup::Form => {
+                    post::hop(move |sh, cx| { if app::is_attempt(gen) { sh.sign_in_needed(cx, String::new()); } });
+                    return;
+                }
             };
             restore_worker(&st, v, Some(source), gen);
         });
@@ -1019,7 +1026,9 @@ impl Shell {
         let id = self.signin.attempt;
         std::thread::spawn(move || {
             let fail = move |e: String| {
-                post::hop(move |sh, cx| { sh.signin.landed_for(id, Err(e)); cx.request_redraw_all(); });
+                post::hop(move |sh, cx| {
+                    if app::is_attempt(gen) && sh.signin.landed_for(id, Err(e)) { cx.request_redraw_all(); }
+                });
             };
             let (server, user, res) = match a {
                 Attempt::Form { mut server, user, pass, totp, remember, discover } => {
@@ -1029,7 +1038,9 @@ impl Shell {
                             Ok(host) => {
                                 if !app::is_attempt(gen) { return fail("Sign-in cancelled.".into()); }
                                 server = host.clone();
-                                post::hop(move |sh, cx| { if sh.signin.resolved_for(id, &host) { cx.request_redraw_all(); } });
+                                post::hop(move |sh, cx| {
+                                    if app::is_attempt(gen) && sh.signin.resolved_for(id, &host) { cx.request_redraw_all(); }
+                                });
                             }
                             Err(e) => return fail(e),
                         }
@@ -3193,7 +3204,7 @@ impl Shell {
             "composer": self.composer.as_ref().map(|k| json!({"title": k.title, "subject": k.text(super::composer::Fld::Subject), "inline": k.inline.is_some(), "fromIndex": k.from_index, "from": crate::compose::from_list().get(k.from_index).cloned(), "fromChosen": k.from_chosen, "fromNote": k.from_note, "attachments": crate::compose::attachment_rows().len(), "note": k.note, "autosave": crate::autosave::describe(crate::compose::content_key(&k.saved_form())), "gen": k.gen, "autosave_gen": crate::autosave::gen(), "recovery": k.recovery})),
             "recovery_written": self.dock_rec_debug(),
             "recovered": self.dock.recovered.len(),
-            "accounts": self.accounts.iter().map(|a| json!({"name": a.name, "email": a.email, "unread": a.unread, "needs_attention": a.needs_attention})).collect::<Vec<_>>(),
+            "accounts": self.accounts.iter().map(|a| json!({"name": a.name, "email": a.email, "loginId": a.login.key, "unread": a.unread, "needs_attention": a.needs_attention})).collect::<Vec<_>>(),
             "active": self.active,
             "folder": self.tree.selected_folder(),
             "rows": self.tree.outline.visible().len(),
@@ -3570,8 +3581,8 @@ impl Shell {
             self.draw_folder_drop(p, &row.id, b, row.depth);
             if lit > 0.0 {
                 mdshared_ui::dnd::draw_lit(p, &pal, b, lit);
-                // its accent mark fades over the frosted pane without a step at the end (`fx::fade_fill`)
-                super::fx::fade_fill(p, Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0), |_| {});
+                // The drop mark has no label and can blend directly over frosted chrome.
+                p.rbox_a_over_chrome(Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0));
             }
             let x = b.x + row.depth as f32 * m.indent;
             // the top-level system folders (Inbox, Starred, Drafts...) have no chevron gutter, as

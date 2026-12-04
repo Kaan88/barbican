@@ -94,7 +94,7 @@ pub fn connect(v: &Value) -> Result<Client, String> {
         if id.kind == "oauth" && !id.accounts.is_empty() && id.user != client.username {
             return Err("The saved OAuth sign-in returned a different account.".into());
         }
-        client.bind_login(id);
+        client.bind_login(id, true);
     }
     Ok(client)
 }

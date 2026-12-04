@@ -196,6 +196,14 @@ pub fn wipe_login(id: &crate::oauth::LoginId, remaining: Option<&[crate::oauth::
     remove_login_paths(&roots, &[roots.config.join(crate::chat_file(&id.key))]);
     forget_owner(&roots.config.join(crate::reminders::STATE_FILE), &id.key);
     let _ = crate::assistant::memory::Store::profile().forget_account(&id.key);
+    crate::settings::with_live(|settings| {
+        if let Some(colors) = settings.prefs.get_mut("sharedCalendarColors").and_then(serde_json::Value::as_object_mut) {
+            let prefix = format!("{}|", id.key);
+            let before = colors.len();
+            colors.retain(|key, _| !key.starts_with(&prefix));
+            if colors.len() != before { settings.save(); }
+        }
+    });
     for account in &id.accounts {
         let cache = crate::avatars::account_scope(&format!("{}\n{account}", id.key));
         remove_login_paths(&roots, &[roots.config.join("avatars").join(cache)]);

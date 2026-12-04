@@ -1840,7 +1840,7 @@ impl Settings {
     }
 }
 
-pub(crate) fn migrate_account_scope(before: &str, after: &str, user: &str, server: &str) {
+pub(crate) fn migrate_account_scope(before: &str, after: &str, legacy_preferred: Option<&str>) {
     with_live(|s| {
         let mut changed = false;
         for key in crate::folders::APPEARANCE_KEYS {
@@ -1863,12 +1863,12 @@ pub(crate) fn migrate_account_scope(before: &str, after: &str, user: &str, serve
                 }
             }
         }
-        if let Some(map) = s.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(Value::as_object_mut) {
-            let key = crate::identities::account_key(user, server);
-            // A legacy user key has no account ID. Copy it into the verified scope and keep the
-            // old value available to migrate a second session with a different mail account.
-            if let Some(value) = map.get(&key).cloned() {
-                if !map.contains_key(after) { map.insert(after.into(), value); changed = true; }
+        if let Some(key) = legacy_preferred {
+            if let Some(map) = s.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(Value::as_object_mut) {
+                if let Some(value) = map.remove(key) {
+                    map.entry(after).or_insert(value);
+                    changed = true;
+                }
             }
         }
         if changed { s.save(); }

@@ -405,7 +405,7 @@ impl Shell {
     pub(super) fn draft_is_ours(&self, id: &str) -> bool {
         match crate::unified::parse_row(id) {
             None => true,
-            Some((user, acct, _)) => acct.is_none() && user == self.compose_login().0,
+            Some((user, acct, _)) => acct.is_none() && self.is_current_login(user),
         }
     }
 
@@ -2108,6 +2108,13 @@ impl Shell {
     /// Whose thumbnails these are (a result for another login is not shown).
     fn login_key(&self) -> String {
         match &self.session { Session::Live { client, .. } => client.login_key().to_owned(), Session::Demo { account } => format!("demo:{account}"), _ => String::new() }
+    }
+
+    pub(super) fn is_current_login(&self, key: &str) -> bool {
+        match &self.session {
+            Session::Live { client, .. } => client.login_key() == key,
+            _ => self.compose_login().0 == key,
+        }
     }
 
     // ---------------- screenshots ----------------

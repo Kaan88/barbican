@@ -89,6 +89,7 @@ pub fn begin_session(st: &Shared, mut c: jmap::Client, server: &str, user: &str,
     if !is_attempt(gen) { return Err("Sign-in cancelled.".into()); }
     let mut shared = st.lock().unwrap();
     let descriptor = c.login_descriptor(server, user);
+    let may_refresh_saved = restored.is_some() || !matches!(&entry, security::FormEntry::Nothing);
     let failed = |_| "The saved sign-in could not be updated. Try signing in again.".to_owned();
     let login = if let Some(previous) = restored {
         let id = oauth::LoginId::from_entry(previous);
@@ -129,7 +130,7 @@ pub fn begin_session(st: &Shared, mut c: jmap::Client, server: &str, user: &str,
     };
     let notice = (login.kind == "oauth" && !user.is_empty() && user != login.user)
         .then(|| format!("The browser signed in as {}.", login.user));
-    c.bind_login(login.clone());
+    c.bind_login(login.clone(), may_refresh_saved && oauth::entry_by_key(&login.key).is_some());
     crate::login_migration::bind_session(&c);
     let c = Arc::new(c);
     *RESTORE_PENDING.lock().unwrap() = None;

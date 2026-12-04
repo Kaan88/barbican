@@ -37,7 +37,7 @@ impl LoginId {
     }
 
     pub fn same_account(&self, other: &Self, account: &str) -> bool {
-        origin(&self.server).is_some_and(|server| origin(&other.server).as_deref() == Some(server.as_str()))
+        self.server == other.server && origin(&self.server).is_some()
             && other.accounts.iter().any(|a| a == account)
     }
 
@@ -83,7 +83,7 @@ pub fn canonical_server(server: &str) -> String {
 }
 
 pub fn account_scope(server: &str, account: &str) -> String {
-    format!("account:{}\n{}", origin(server).unwrap_or_else(|| server.to_owned()), account)
+    format!("account:{}\n{}", canonical_server(server), account)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -430,5 +430,20 @@ mod tests {
         assert!(!store.update(&old.key, |_| panic!("removed credential must not be changed")).unwrap());
         assert!(store.secret(&old.key).unwrap().is_none());
         assert_eq!(store.entry(&new).unwrap()["refresh"], "new login");
+    }
+
+    #[test]
+    fn repaired_password_is_read_back_under_the_same_id() {
+        let b = Fake::default();
+        let tmp = Temp::new();
+        let store = Store::new(&b, "fixture", &tmp.0);
+        let descriptor = account("mail", "https://mx.example.test", "password");
+        let row = store.save(&descriptor, &json!({"pass":""})).unwrap();
+        assert!(!crate::restore::can_restore(&store.entry(&row).unwrap()));
+        let saved = store.save(&descriptor, &json!({"pass":"repaired"})).unwrap();
+        let reopened = store.read().unwrap().unwrap().rows.remove(0);
+        assert_eq!(saved.key, row.key);
+        assert_eq!(reopened.key, saved.key);
+        assert!(crate::restore::can_restore(&store.entry(&reopened).unwrap()));
     }
 }

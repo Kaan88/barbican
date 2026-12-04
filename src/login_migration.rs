@@ -46,6 +46,15 @@ pub fn migrate_logins(dir: &Path, rows: &[LoginId]) -> io::Result<()> {
                 }
                 changed
             })?;
+            crate::settings::with_live(|settings| {
+                if let Some(colors) = settings.prefs.get_mut("sharedCalendarColors").and_then(Value::as_object_mut) {
+                    let prefix = format!("{}|", row.user);
+                    let keys: Vec<_> = colors.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+                    let mut changed = false;
+                    for key in keys { changed |= move_key(colors, &key, &format!("{}|{}", row.key, &key[prefix.len()..])); }
+                    if changed { settings.save(); }
+                }
+            });
         }
         if uniquely_owned(rows, row, |r| crate::chat_file(&r.user).to_lowercase()) {
             migrate_file(&dir.join(crate::chat_file(&row.user)), &dir.join(crate::chat_file(&row.key)))?;
@@ -88,11 +97,17 @@ fn migrate_file(from: &Path, to: &Path) -> io::Result<()> {
 pub fn bind_session(c: &crate::jmap::Client) {
     let Some(id) = &c.login else { return; };
     let dir = crate::config_dir();
+    let rows = crate::oauth::descriptors();
     for account in &id.accounts {
         let next = login_store::account_scope(&id.server, account);
         for user in [&c.username, &id.user] {
             let before = format!("{}\n{}\n{}", c.base, user, account);
-            crate::settings::migrate_account_scope(&before, &next, user, &id.server);
+            let preferred = crate::identities::account_key(user, &id.server);
+            let can_move_preferred = account == &c.account && rows.iter()
+                .filter(|other| crate::identities::account_key(&other.user, &other.server) == preferred)
+                .all(|other| other.key == id.key || id.same_account(other, account));
+            crate::settings::migrate_account_scope(&before, &next,
+                can_move_preferred.then_some(preferred.as_str()));
             crate::settings_sync::migrate_owner(&before, &next);
             let _ = crate::retention::migrate_scope(&before, &next);
             let cache = dir.join("avatars");
