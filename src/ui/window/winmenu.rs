@@ -344,7 +344,7 @@ mod tests {
         }
         assert!(matches!(m.key(&KeyName::Escape), KeyOut::Taken));
         assert_eq!(m.depth_open(), 1);
-        assert!(matches!(m.key(&KeyName::Escape), KeyOut::Close));
+        assert!(matches!(m.key_typed(&KeyName::Escape, Mods::default(), None, true), KeyOut::Close));
         // Tab closes it, as the window's plain menus
         assert!(matches!(m.key(&KeyName::Tab), KeyOut::Close));
     }

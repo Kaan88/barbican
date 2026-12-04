@@ -17,7 +17,7 @@ steps = [
   "key Ctrl+Shift+Y", "up 900 500", "assistant state ?? \"open\":false",
   "key Ctrl+Shift+Y", "sleep 0.2", "assistant state ?? \"width\":340.0",
   "down 940 500", "hover 900 500", "up 900 500", "assistant state ?? \"width\":380.0",
-  "hover 1100 650", "click 953 774", "assistant state ?? \"menu\":true",
+  "hover 1100 650", "sleep 0.35", "click 953 774", "assistant state ?? \"menu\":true",
   "key Escape", "assistant state ?? \"menu\":false",
   "click 1100 734", "type Summarize the project update.", "key Shift+Enter",
   "assistant state ?? \"input_lines\":2", "assistant state ?? \"rows\":0",

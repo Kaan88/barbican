@@ -345,3 +345,63 @@ fn pane_shortcut_refocuses_before_it_closes() {
     assert_eq!(panel_shortcut(true, false), Shortcut::Focus);
     assert_eq!(panel_shortcut(true, true), Shortcut::Close);
 }
+
+
+#[test]
+fn width_hiding_preserves_the_run_and_all_approval_replies() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.run = Some(Run::new(None, None));
+    let card = || approval_event("Send the update", tools::Approve {
+        name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+    });
+    let (event, reply) = card();
+    panel.event(event);
+    assert!(panel.sync_width(layout::ASSISTANT_MIN - 1.0));
+    assert!(panel.open && panel.width_hidden && panel.accepts_approval());
+    let (queued, queued_reply) = card();
+    panel.event(queued);
+    assert_eq!(panel.log.pending, Some(0));
+    assert!(panel.sync_width(layout::ASSISTANT_MIN + 16.0));
+    assert!(panel.view.reveal_pending && panel.open && !panel.width_hidden);
+    assert!(panel.sync_width(layout::ASSISTANT_MIN - 1.0));
+    panel.preview_changed(); // a different message preview can appear as the split returns
+    assert!(panel.sync_width(layout::ASSISTANT_MIN + 16.0));
+    let run = panel.run.as_ref().unwrap();
+    assert!(!run.cancel.is_cancelled() && !run.approval_scope.is_cancelled());
+    assert_eq!(panel.log.pending, Some(0));
+    assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(queued_reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn hidden_panel_needs_spare_width_to_reappear() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    let minimum = layout::ASSISTANT_MIN;
+    assert!(!panel.sync_width(minimum));
+    assert!(!panel.width_hidden);
+    assert!(panel.sync_width(minimum - 1.0));
+    assert!(!panel.sync_width(minimum));
+    assert!(!panel.sync_width(minimum + 15.0));
+    assert!(panel.width_hidden);
+    assert!(panel.sync_width(minimum + 16.0));
+    assert!(!panel.sync_width(minimum));
+    assert!(!panel.width_hidden);
+}
+
+#[test]
+fn width_hiding_releases_assistant_focus_without_touching_search_ime() {
+    let mut sh = Shell::new(true);
+    sh.session = Session::Demo { account: 0 };
+    sh.ai.open = true;
+    sh.focus.focus(Fid::Search);
+    sh.ime = Some(Fid::Search);
+    assert!(sh.ai.sync_width(layout::ASSISTANT_MIN - 1.0));
+    assert!(!sh.ai_release_focus(), "the assistant must not clear the window IME");
+    assert_eq!(sh.ime, Some(Fid::Search));
+    assert!(sh.focus.is_focused(Fid::Search));
+
+    sh.focus.focus(Fid::Assistant);
+    assert!(sh.ai_release_focus(), "the old assistant caret must be cleared");
+}

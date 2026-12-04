@@ -51,7 +51,7 @@ const PAD: f32 = 16.0;
 
 /// A toolbar button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool { Upload, New, NewFolder, NewFile, Download, Zip, Rename, Move, Delete, Trash, Restore, Refresh, Attach, Cancel, Open, Star, More, Sort, SortName, SortModified, SortSize }
+pub enum Tool { Upload, New, NewFolder, NewFile, Download, Zip, Rename, Move, Delete, Trash, Restore, Refresh, Attach, Cancel, Open, Star, More, ToolbarMore, SelectionMore, Sort, SortName, SortModified, SortSize }
 
 impl Tool {
     pub fn label(self) -> &'static str {
@@ -72,7 +72,7 @@ impl Tool {
             Tool::Cancel => "Cancel",
             Tool::Open => "Open",
             Tool::Star => "Star",
-            Tool::More => "More",
+            Tool::More | Tool::ToolbarMore | Tool::SelectionMore => "More",
             Tool::Sort => "Sort",
             Tool::SortName => "Sort by name",
             Tool::SortModified => "Sort by modified",
@@ -117,6 +117,14 @@ pub enum Act {
     Say(String),
     /// A menu of tools under a rect (the details' More, the sort button, a right click).
     Menu(Rect, Vec<MenuEntry>),
+    SelectionMenu(Rect, Vec<MenuEntry>, MenuSelection),
+}
+
+/// The selection whose overflow actions were drawn, pinned through the lifetime of the menu.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuSelection {
+    cwd: String,
+    ids: Vec<String>,
 }
 
 /// One row of a menu the page asks the window for.
@@ -211,6 +219,8 @@ pub struct Page {
     table: Table,
     sort: (SortKey, Dir),
     more_rect: Option<Rect>,
+    toolbar_more: Option<(Rect, Vec<MenuEntry>)>,
+    selection_more: Option<(Rect, Vec<MenuEntry>, MenuSelection)>,
     sort_rect: Option<Rect>,
     /// The tiles per row of the grid as last drawn.
     cols: usize,
@@ -241,7 +251,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None, moving: None,
-            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
+            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -379,11 +389,22 @@ impl Page {
         v
     }
 
+    pub fn matches_menu_selection(&self, selection: &MenuSelection) -> bool {
+        self.cwd == selection.cwd && selection.ids.len() > 1
+            && self.selected_keys.len() == selection.ids.len()
+            && selection.ids.iter().all(|id| self.selected_keys.contains(id) && files::node(id).is_some())
+    }
+
+    pub fn selection_tool(&mut self, tool: Tool, selection: &MenuSelection) -> Act {
+        if !self.matches_menu_selection(selection) { return Act::None; }
+        self.tool(tool)
+    }
+
     /// Runs a toolbar button.
     pub fn tool(&mut self, t: Tool) -> Act {
         let keys = self.selection();
         let sel = self.selected().map(|r| (r.id.clone(), r.name.clone(), r.folder));
-        if self.busy.is_some() && !matches!(t, Tool::Cancel | Tool::Trash | Tool::Refresh) {
+        if self.busy.is_some() && !matches!(t, Tool::Cancel | Tool::Trash | Tool::Refresh | Tool::ToolbarMore | Tool::SelectionMore) {
             return Act::Say("Wait for the running job to finish.".into());
         }
         match (t, sel) {
@@ -397,6 +418,12 @@ impl Page {
             (Tool::Open, Some((k, _, true))) if !self.in_trash() => { self.open(&k); Act::Redraw }
             (Tool::Open, Some((k, _, false))) if !self.in_trash() => Act::Open(k),
             (Tool::Star, Some((k, _, _))) if !self.in_trash() => { files::toggle_star(&k); self.refresh(); Act::Redraw }
+            (Tool::ToolbarMore, _) => self.toolbar_more.clone().map_or(Act::None, |(r, items)| Act::Menu(r, items)),
+            (Tool::SelectionMore, _) => match self.selection_more.as_ref() {
+                Some((r, items, selection)) if self.matches_menu_selection(selection) =>
+                    Act::SelectionMenu(*r, items.clone(), selection.clone()),
+                _ => Act::None,
+            },
             (Tool::More, _) => match self.more_rect { Some(r) => Act::Menu(r, self.row_menu()), None => Act::None },
             (Tool::Sort, _) => match self.sort_rect { Some(r) => Act::Menu(r, self.sort_menu()), None => Act::None },
             (Tool::SortName, _) => { self.set_sort(SortKey::Name); Act::Redraw }
@@ -561,7 +588,7 @@ impl Page {
             Hit::Tool(Tool::Refresh) => tip::keyed("Refresh", Cmd::FileRefresh),
             Hit::Tool(Tool::Rename) if icon_only => tip::keyed("Rename", Cmd::FileRename),
             Hit::Tool(Tool::Delete) if icon_only => tip::keyed("Delete", Cmd::FileDelete),
-            Hit::Tool(Tool::More) => "More actions".into(),
+            Hit::Tool(Tool::More | Tool::ToolbarMore | Tool::SelectionMore) => "More actions".into(),
             Hit::Tool(t) if icon_only => t.label().to_string(),
             Hit::View(true) => "Grid view".into(),
             Hit::View(false) => "List view".into(),
@@ -1004,6 +1031,8 @@ impl Page {
         let (text, small) = (m.text, m.text_small);
         self.hits.clear();
         self.more_rect = None;
+        self.toolbar_more = None;
+        self.selection_more = None;
         self.sort_rect = None;
         self.new_rect = None;
         self.draw_side(p, pal, side, m);
@@ -1067,15 +1096,27 @@ impl Page {
             let label = format!("{} selected", self.selected_keys.len());
             p.text(Face::Ui, small, foot.x + 8.0, foot.cy(), &label, pal.text, 100.0);
             let mut x = foot.x + 110.0;
-            for t in [Tool::Zip, Tool::Move, Tool::Delete] {
-                if self.in_trash() && t != Tool::Delete { continue; }
-                let w = button::width(p, t.label(), button::Kind::Subtle);
-                let rect = Rect::new(x, foot.y, w, foot.h);
-                if rect.right() > foot.right() { break; }
+            let tools: &[Tool] = if self.in_trash() { &[Tool::Delete] } else { &[Tool::Zip, Tool::Move, Tool::Delete] };
+            let widths = tools.iter().map(|t| button::width(p, t.label(), button::Kind::Subtle) + 4.0).collect::<Vec<_>>();
+            let shown = super::layout::toolbar_prefix(foot.right() - x, &widths, 32.0, false);
+            for (&t, w) in tools[..shown].iter().zip(widths) {
+                let rect = Rect::new(x, foot.y, w - 4.0, foot.h);
                 let h = Hit::Tool(t);
                 button::draw(p, pal, rect, t.label(), button::Kind::Subtle, button::Look { hovered: self.hover == Some(h), ..Default::default() });
                 self.hits.push((h, rect));
-                x += w + 4.0;
+                x += w;
+            }
+            if shown < tools.len() {
+                let rect = Rect::new(x, foot.y, 32.0, foot.h);
+                let items = tools[shown..].iter().map(|&t| MenuEntry {
+                    danger: t == Tool::Delete,
+                    ..MenuEntry::new(t, if t == Tool::Delete && self.in_trash() { "Delete for good" } else { t.label() })
+                }).collect();
+                let selection = MenuSelection { cwd: self.cwd.clone(), ids: self.selection() };
+                self.selection_more = Some((rect, items, selection));
+                let hit = Hit::Tool(Tool::SelectionMore);
+                button::draw_with_icon(p, pal, rect, Some(icons::MORE), "", button::Kind::Subtle, button::Look { hovered: self.hover == Some(hit), ..Default::default() });
+                self.hits.push((hit, rect));
             }
         }
         if det_w > 0.0 {
@@ -1126,17 +1167,32 @@ impl Page {
         let sep = Rect::new(x - 9.0, cy - 18.0, 9.0, 36.0);
         x = sep.x - 6.0;
         let lbl_w = |p: &mut Painter, t: &str, chev: bool| 10.0 + 16.0 + 6.0 + p.measure(Face::Ui, button::TEXT, t) + if chev { 4.0 + 12.0 } else { 0.0 } + 10.0;
-        let up_w = lbl_w(p, "Upload", false);
-        let upload = Rect::new(x - up_w, cy - sq / 2.0, up_w, sq);
-        x = upload.x - 6.0;
-        let new_w = lbl_w(p, "New", true);
-        let new = Rect::new(x - new_w, cy - sq / 2.0, new_w, sq);
         let can_make = !self.in_trash() && !self.in_list();
         let look = |s: &Page, h: Hit| button::Look { hovered: s.hover == Some(h), pressed: s.pressed == Some(h), ..Default::default() };
-        // the breadcrumb
+        let widths = [lbl_w(p, "New", true) + 6.0, lbl_w(p, "Upload", false) + 6.0];
+        let shown = if can_make {
+            super::layout::toolbar_prefix(x - head.x - 88.0, &widths, sq + 6.0, false)
+        } else { 0 };
+        let mut more = None;
+        if can_make && shown < widths.len() {
+            let br = Rect::new(x - sq, cy - sq / 2.0, sq, sq);
+            let mut items = Vec::new();
+            if shown == 0 {
+                items.extend([MenuEntry::new(Tool::NewFolder, "New folder"), MenuEntry::new(Tool::NewFile, "New text file")]);
+            }
+            items.push(MenuEntry::new(Tool::Upload, "Upload"));
+            self.toolbar_more = Some((br, items));
+            more = Some(br);
+            x -= sq + 6.0;
+        }
+        let mut actions = Vec::new();
+        for (i, t) in [Tool::New, Tool::Upload].into_iter().take(shown).enumerate().rev() {
+            x -= widths[i];
+            actions.push((t, Rect::new(x + 6.0, cy - sq / 2.0, widths[i] - 6.0, sq)));
+        }
         let mut cx = head.x + 16.0;
+        let limit = if can_make { x - 2.0 } else { sort.x - 8.0 };
         let last = self.crumbs.len().saturating_sub(1);
-        let limit = if can_make { new.x - 8.0 } else { sort.x - 8.0 };
         for (i, (_, name)) in self.crumbs.iter().enumerate() {
             let face = if i == last { Face::Semibold } else { Face::Ui };
             let w = p.measure(face, m.text_title, name).min((limit - cx - 12.0).max(0.0));
@@ -1153,18 +1209,22 @@ impl Page {
             }
             if cx > limit { break; }
         }
-        // New (a new folder) and Upload
-        if can_make {
-            self.new_rect = Some(new);
-            let h = Hit::Tool(Tool::New);
-            button::draw_with_icon(p, pal, new, Some(icons::PLUS), "New", button::Kind::Subtle, look(self, h));
-            p.icon(icons::DOWN, 12.0, new.right() - 10.0 - 6.0, cy, pal.muted);
-            self.hits.push((h, new));
-            let h = Hit::Tool(Tool::Upload);
-            button::draw_with_icon(p, pal, upload, Some(icons::UPLOAD), "Upload", button::Kind::Subtle, look(self, h));
-            self.hits.push((h, upload));
-            p.fill(Rect::new(sep.x + 4.0, sep.y + 8.0, 1.0, sep.h - 16.0), pal.line);
+        for (t, rect) in actions.into_iter().rev() {
+            let h = Hit::Tool(t);
+            let (icon, label) = if t == Tool::New { (icons::PLUS, "New") } else { (icons::UPLOAD, "Upload") };
+            button::draw_with_icon(p, pal, rect, Some(icon), label, button::Kind::Subtle, look(self, h));
+            if t == Tool::New {
+                self.new_rect = Some(rect);
+                p.icon(icons::DOWN, 12.0, rect.right() - 16.0, cy, pal.muted);
+            }
+            self.hits.push((h, rect));
         }
+        if let Some(br) = more {
+            let hit = Hit::Tool(Tool::ToolbarMore);
+            button::draw_with_icon(p, pal, br, Some(icons::MORE), "", button::Kind::Subtle, look(self, hit));
+            self.hits.push((hit, br));
+        }
+        if can_make { p.fill(Rect::new(sep.x + 4.0, sep.y + 8.0, 1.0, sep.h - 16.0), pal.line); }
         // Sort
         let h = Hit::Tool(Tool::Sort);
         self.sort_rect = Some(sort);
@@ -1673,6 +1733,44 @@ mod tests {
             json!({"id": "f2", "parentId": null, "name": "notes.txt", "@type": "File", "blobId": "b2", "size": 10, "mediaType": "text/plain"}),
         ];
         files::install(nodes, "A");
+    }
+
+    #[test]
+    fn narrow_file_toolbar_places_creation_and_upload_in_more() {
+        load();
+        let mut page = Page::new(false);
+        page.refresh();
+        let mut bmp = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let main = Rect::new(240.0, 40.0, 280.0, 440.0);
+        page.draw_calhead(&mut painter, &mdshared_ui::theme::LIGHT, main, &Metrics::DEFAULT);
+        let Act::Menu(anchor, items) = page.tool(Tool::ToolbarMore) else { panic!("More is missing"); };
+        assert!(anchor.x >= main.x && anchor.right() <= main.right());
+        assert_eq!(items.into_iter().map(|i| i.tool).collect::<Vec<_>>(), [Tool::NewFolder, Tool::NewFile, Tool::Upload]);
+        let mut menu = mdshared_ui::menu::Menu::new(
+            vec![mdshared_ui::menu::Item::new(Tool::NewFolder, "New folder"), mdshared_ui::menu::Item::new(Tool::Upload, "Upload")],
+            anchor.x, anchor.bottom(), false,
+        );
+        menu.step(true);
+        assert_eq!(menu.activate().map(|(tool, _)| tool), Some(Tool::NewFolder));
+    }
+
+    #[test]
+    fn selection_more_cannot_act_on_the_remaining_files_after_live_removal() {
+        load();
+        let mut page = Page::new(false);
+        page.refresh();
+        page.select_all();
+        let selection = MenuSelection { cwd: page.cwd.clone(), ids: page.selection() };
+        assert!(page.matches_menu_selection(&selection));
+        assert_eq!(page.selection_tool(Tool::Delete, &selection), Act::DeleteMany(selection.ids.clone()));
+        // Apply a removal to the store first, even before the page has repainted or refreshed.
+        files::install(vec![json!({"id":"f2","parentId":null,"name":"notes.txt","@type":"File"})], "A");
+        assert_eq!(page.selection_tool(Tool::Delete, &selection), Act::None);
+        page.refresh();
+        assert!(!page.matches_menu_selection(&selection));
+        assert_eq!(page.selection_tool(Tool::Delete, &selection), Act::None);
     }
 
     #[test]

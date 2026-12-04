@@ -121,6 +121,12 @@ impl SearchUi {
     pub fn rect(&self) -> Option<Rect> {
         self.panel.as_ref().map(|p| p.rect).or_else(|| self.geo.as_ref().map(|g| g.rect))
     }
+    /// The painted filter controls can extend past the flyout on a very short window.
+    pub fn cover(&self) -> Option<Rect> {
+        self.panel.as_ref().map(|panel| panel.geo.iter().fold(panel.rect, |area, (_, part)| union(area, *part)))
+            .or_else(|| self.geo.as_ref().map(|geo| geo.rect))
+    }
+
     pub fn panel_menu_open(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| p.from_in.menu_open() || p.words_in.menu_open())
     }

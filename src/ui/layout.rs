@@ -93,6 +93,77 @@ fn assistant_width_round_trips_and_window_constraints_do_not_change_the_preferen
     assert_eq!(large.0.right(), large.2.x);
 }
 
+/// Widths are measured in logical pixels, like the rest of the shell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Responsive {
+    pub fold: bool,
+    pub single: bool,
+}
+
+impl Responsive {
+    const SIDEBAR: f32 = 900.0;
+    const SINGLE: f32 = 760.0;
+    const RELEASE_MARGIN: f32 = 16.0;
+
+    pub fn at(width: f32) -> Self {
+        Self { fold: width <= Self::SIDEBAR, single: width < Self::SINGLE }
+    }
+
+    /// Keep the compact layout until there is room beyond the entry threshold.
+    pub fn resized(self, width: f32) -> Self {
+        let enter = Self::at(width);
+        Self {
+            fold: enter.fold || (self.fold && width < Self::SIDEBAR + Self::RELEASE_MARGIN),
+            single: enter.single || (self.single && width < Self::SINGLE + Self::RELEASE_MARGIN),
+        }
+    }
+
+    pub fn list_only(self, pane_off: bool) -> bool { self.single || pane_off }
+}
+
+/// Defer responsive decisions until the scale and physical resize have both had time to arrive.
+pub(super) fn defer_dpi_resize(timers: &mut super::timers::Timers, scale_changed: bool, now: std::time::Instant) -> bool {
+    use super::timers::Timer;
+    let defer = scale_changed || timers.is_armed(Timer::DpiLayout);
+    if defer { timers.arm(Timer::DpiLayout, now); }
+    defer
+}
+
+/// Read the native client area after placement. The host caches its size until the first resize
+/// event, which can arrive after the initial draw.
+pub(super) fn client_size(window: &winit::window::Window, fallback: (f32, f32)) -> (f32, f32) {
+    let size = window.inner_size();
+    if size.width == 0 || size.height == 0 { return fallback; }
+    logical_client_size(size.width, size.height, window.scale_factor())
+}
+
+fn logical_client_size(w: u32, h: u32, scale: f64) -> (f32, f32) {
+    ((f64::from(w) / scale) as f32, (f64::from(h) / scale) as f32)
+}
+
+/// A temporary sidebar presentation can use the saved open width or the strip without changing
+/// either the width or the user's collapse flag.
+pub(super) fn sidebar_frame(
+    area: Rect, m: &Metrics, side: &Splitter, folded: bool,
+) -> (Rect, Rect, Rect) {
+    if folded == (side.collapsed() == Some(Side::A)) {
+        return side.rects(area, Axis::Horizontal);
+    }
+    let width = if folded { m.strip_w + SPLIT }
+        else { match side.hold() { Hold::A(w) => w, _ => m.sidebar_w + SPLIT } };
+    let presented = Splitter::new(Hold::A(width))
+        .min(if folded { width } else { m.sidebar_min }, m.list_min);
+    presented.rects(area, Axis::Horizontal)
+}
+
+/// Fit a priority-ordered prefix of a toolbar, reserving its More button when needed.
+/// Each requested width includes its adjacent gap.
+pub(super) fn toolbar_prefix(width: f32, widths: &[f32], more_width: f32, always_more: bool) -> usize {
+    if !always_more && widths.iter().sum::<f32>() <= width { return widths.len(); }
+    let mut room = width - more_width;
+    widths.iter().take_while(|&&w| { room -= w; room >= 0.0 }).count()
+}
+
 /// The content's top border: the panes under the title row start this far below it.
 pub const CONTENT_TOP: f32 = 1.0;
 
@@ -138,16 +209,16 @@ pub fn body(w: f32, h: f32, m: &Metrics) -> Rect {
     Rect::new(m.rail_w, m.title_h, (w - m.rail_w).max(0.0), (h - m.title_h).max(0.0))
 }
 
-pub fn frame(w: f32, h: f32, m: &Metrics, side: &Splitter, list: &Splitter) -> Frame {
+pub(super) fn frame(w: f32, h: f32, m: &Metrics, side: &Splitter, list: &Splitter, auto_fold: Option<bool>) -> Frame {
     let body = body(w, h, m);
-    let (side_r, side_grip, content) = side.rects(body, Axis::Horizontal);
+    let (side_r, side_grip, content) = sidebar_frame(body, m, side, auto_fold.unwrap_or(side.collapsed() == Some(Side::A)));
     // the mockups' .content has a 1 px border at its top (and its left, the split line): the
     // panes start one row under the title row's foot
     let content = Rect::new(content.x, content.y + CONTENT_TOP, content.w, (content.h - CONTENT_TOP).max(0.0));
     let (list_r, list_grip, reader) = list.rects(content, Axis::Horizontal);
     Frame {
         title: Rect::new(0.0, 0.0, w, m.title_h),
-        search: search_rect(w, m, search_anchor(m, side, content.x)),
+        search: search_rect(w, m, if auto_fold == Some(true) { content.x - SPLIT } else { search_anchor(m, side, content.x) }),
         rail: Rect::new(0.0, m.title_h, m.rail_w, (h - m.title_h).max(0.0)),
         side: side_r,
         side_grip,
@@ -325,9 +396,67 @@ mod tests {
     const M: Metrics = Metrics::DEFAULT;
 
     #[test]
+    fn responsive_breakpoints_keep_manual_list_focus() {
+        assert_eq!(Responsive::at(901.0), Responsive::default());
+        assert_eq!(Responsive::at(900.0), Responsive { fold: true, single: false });
+        assert!(!Responsive::at(760.0).single);
+        assert!(Responsive::at(759.0).list_only(false));
+        assert!(Responsive::at(1280.0).list_only(true));
+    }
+
+    #[test]
+    fn compact_modes_survive_small_resizes_around_their_entry_thresholds() {
+        let mut layout = Responsive::at(1280.0);
+        for width in [900.0, 901.0, 899.0, 915.0] {
+            layout = layout.resized(width);
+            assert!(layout.fold);
+        }
+        layout = layout.resized(916.0);
+        assert!(!layout.resized(901.0).fold);
+        for width in [759.0, 760.0, 759.0, 775.0] {
+            layout = layout.resized(width);
+            assert!(layout.single);
+        }
+        assert!(!layout.resized(776.0).resized(760.0).single);
+    }
+
+    #[test]
+    fn restored_client_pixels_choose_the_first_layout_at_native_scale() {
+        let size = logical_client_size(780, 780, 1.5);
+        assert_eq!(size, (520.0, 520.0));
+        assert_eq!(Responsive::at(size.0), Responsive { fold: true, single: true });
+    }
+
+    #[test]
+    fn folding_and_constraining_the_frame_leave_saved_widths_and_fold_unchanged() {
+        let (mut side, mut list) = splitters(&M);
+        list.set_position(455.0, 1100.0);
+        for user_fold in [false, true] {
+            side.apply_setting(if user_fold { "a:260;a" } else { "a:260" });
+            let saved = (side.to_setting(), list.to_setting());
+            let before = frame(1280.0, 800.0, &M, &side, &list, None);
+            let narrow = frame(520.0, 480.0, &M, &side, &list, Some(true));
+            assert_eq!(narrow.side.w, M.strip_w + SPLIT);
+            let open = frame(700.0, 480.0, &M, &side, &list, Some(false));
+            assert_eq!(open.side.w, 260.0);
+            assert_eq!((side.to_setting(), list.to_setting()), saved);
+            assert_eq!(frame(1280.0, 800.0, &M, &side, &list, None), before);
+        }
+    }
+
+    #[test]
+    fn more_is_reserved_only_when_required_and_hidden_items_keep_their_priority() {
+        let widths = [44.0, 30.0, 18.0];
+        assert_eq!(toolbar_prefix(92.0, &widths, 28.0, false), 3);
+        assert_eq!(toolbar_prefix(91.0, &widths, 28.0, false), 1);
+        assert_eq!(toolbar_prefix(92.0, &widths, 28.0, true), 1);
+        assert_eq!(toolbar_prefix(35.0, &widths, 28.0, true), 0);
+    }
+
+    #[test]
     fn the_parts_tile_the_window() {
         let (side, list) = splitters(&M);
-        let f = frame(1280.0, 800.0, &M, &side, &list);
+        let f = frame(1280.0, 800.0, &M, &side, &list, None);
         assert_eq!(f.rail.w, M.rail_w);
         assert_eq!(f.side.x, M.rail_w);
         // each pane's rect ends with the 1 px split line (the mockups' .split)
@@ -345,7 +474,7 @@ mod tests {
     fn folded_the_sidebar_is_the_strip() {
         let (mut side, list) = splitters(&M);
         side.toggle_collapse(Side::A);
-        let f = frame(1280.0, 800.0, &M, &side, &list);
+        let f = frame(1280.0, 800.0, &M, &side, &list, None);
         assert_eq!(f.side.w, M.strip_w + SPLIT);
         assert_eq!(f.list.x, M.rail_w + M.strip_w + SPLIT);
         // the saved line keeps the open width and the fold
@@ -360,7 +489,7 @@ mod tests {
     fn the_search_field_leaves_the_row_draggable() {
         for w in [700.0, 900.0, 1280.0, 2560.0] {
             let (side, list) = splitters(&M);
-            let f = frame(w, 800.0, &M, &side, &list);
+            let f = frame(w, 800.0, &M, &side, &list, None);
             let Some(s) = f.search else { continue };
             assert!(caption(w, 2).x - s.right() >= chrome::DRAG_MIN, "{w}");
             assert!(s.w <= M.search_w && s.w >= M.search_min);
@@ -440,4 +569,27 @@ mod tests {
         assert!(!p.with_extension("json.tmp").exists(), "nothing left beside it");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn dpi_resize_feeds_hysteresis_only_the_settled_logical_width() {
+    use super::timers::{Timer, Timers};
+    use std::time::{Duration, Instant};
+
+    let mut timers = Timers::new();
+    let now = Instant::now();
+    let mut layout = Responsive::at(768.0);
+    let old_pixels = logical_client_size(768, 600, 1.5).0;
+    assert!(layout.resized(old_pixels).single);
+    if !defer_dpi_resize(&mut timers, true, now) { layout = layout.resized(old_pixels); }
+    assert!(!layout.single);
+
+    let resize = now + Duration::from_millis(20);
+    let settled = logical_client_size(1152, 900, 1.5).0;
+    assert!(defer_dpi_resize(&mut timers, false, resize));
+    let due = timers.deadline(Timer::DpiLayout).unwrap();
+    assert!(due > now + Timer::DpiLayout.delay());
+    assert_eq!(timers.fired(Timer::DpiLayout.name(), due), Some(Timer::DpiLayout));
+    assert!(!layout.resized(settled).single);
+    assert!(!defer_dpi_resize(&mut timers, false, due));
 }

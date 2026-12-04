@@ -205,13 +205,22 @@ impl Shell {
                 let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
                 let all = if mail::has_more() { "Select all loaded" } else { "Select all" };
                 let mut items = Vec::new();
-                // the results' head has no Refresh button (the mockup): it is here
-                if self.searching.is_some() { items.push(Item::new(Pick::Do(reading::Cmd::Refresh), "Refresh").icon(icons::RELOAD)); }
+                for part in &self.head_hidden {
+                    match part {
+                        HeadPart::Tab(t) => {
+                            let mut item = Item::new(Pick::Do(reading::Cmd::ListTab(*t)), t.label());
+                            if *t == self.tab { item = item.icon(icons::CHECK); }
+                            items.push(item);
+                        }
+                        HeadPart::Refresh => items.push(Item::new(Pick::Do(reading::Cmd::Refresh), "Refresh").icon(icons::RELOAD)),
+                        _ => {}
+                    }
+                }
                 items.extend(vec![
                     Item::new(Pick::Do(reading::Cmd::SelectAll), all).icon(icons::CHECK).hint("Ctrl+A"),
                     Item::new(Pick::Do(reading::Cmd::MarkAllRead), "Mark all as read").icon(icons::UNREAD).enabled(self.mark_all_read_allowed()),
                 ]);
-                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
+                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items, true);
                 self.head_menu = Some(part);
             }
             HeadPart::SelMore => {
@@ -221,10 +230,10 @@ impl Shell {
                     Item::new(Pick::Do(cmd.clone()), a.label()).icon(a.icon()).enabled(self.selection_action_allowed(&cmd, &ids))
                 }).collect();
                 // as the list's own menu: only once a report address is set (Settings > Security)
-                if self.demo || crate::phish::setup_cached().is_some() {
+                if self.selection_has_phish() {
                     items.push(Item::new(Pick::Do(reading::Cmd::Phish), "Report phishing…").icon(icons::SHIELD));
                 }
-                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items);
+                self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items, true);
                 self.head_menu = Some(part);
             }
             HeadPart::Check => {
@@ -295,6 +304,7 @@ impl Shell {
     /// Draws the head (or the selection bar) in `head` and records its parts.
     pub(super) fn draw_list_head(&mut self, p: &mut Painter, head: Rect) {
         self.head_geo.clear();
+        self.head_hidden.clear();
         if self.menu.is_none() { self.head_menu = None; }
         if self.selection_bar() { return self.draw_selection_bar(p, head); }
         let pal = self.col.pal;
@@ -305,21 +315,32 @@ impl Shell {
             None => self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default(),
         };
         let more = Rect::new(head.right() - PAD_R - BTN, (head.cy() - BTN / 2.0).round(), BTN, BTN);
-        let refresh = Rect::new(more.x - GAP - BTN, more.y, BTN, BTN);
-        let tabs: Vec<(Tab, f32)> = if self.tabs_shown() {
-            Tab::ALL.iter().map(|t| (*t, p.measure(Face::Semibold, m.text_small, t.label()) + 2.0 * SWITCH_PAD)).collect()
+        let tabs = if self.tabs_shown() {
+            let mut order = vec![self.tab];
+            order.extend(Tab::ALL.into_iter().filter(|t| *t != self.tab));
+            order
         } else { Vec::new() };
-        let tabs_w: f32 = tabs.iter().map(|(_, w)| w + GAP).sum();
-        let room = (refresh.x - GAP - head.x - PAD_L - 8.0 - GAP - tabs_w).max(0.0);
+        let mut actions: Vec<(HeadPart, f32)> = tabs.into_iter().map(|t| (
+            HeadPart::Tab(t), p.measure(Face::Semibold, m.text_small, t.label()) + 2.0 * SWITCH_PAD,
+        )).collect();
+        actions.push((HeadPart::Refresh, BTN));
+        let name_min = p.measure(Face::Semibold, m.text_title, &name).min(64.0);
+        let room = more.x - GAP - head.x - PAD_L - 8.0 - GAP;
+        let widths = actions.iter().map(|(_, w)| w + GAP).collect::<Vec<_>>();
+        let shown = layout::toolbar_prefix(room - name_min, &widths, 0.0, false);
+        self.head_hidden.extend(actions[shown..].iter().map(|(p, _)| *p));
+        let tabs_w: f32 = widths[..shown].iter().sum();
+        let room = (room - tabs_w).max(0.0);
         let name_w = p.measure(Face::Semibold, m.text_title, &name).min(room);
         let nr = Rect::new(head.x + PAD_L, head.y, name_w, head.h);
         p.text(Face::Semibold, m.text_title, nr.x, nr.cy(), &name, pal.text, name_w + 1.0);
         self.head_geo.push((HeadPart::Name, nr));
         let mut x = nr.right() + 8.0 + GAP;
         let y = (head.cy() - SWITCH_H / 2.0).round();
-        for (t, w) in tabs {
-            let r = Rect::new(x, y, w, SWITCH_H);
+        for t in Tab::ALL {
             let part = HeadPart::Tab(t);
+            let Some((_, w)) = actions[..shown].iter().copied().find(|(p, _)| *p == part) else { continue };
+            let r = Rect::new(x, y, w, SWITCH_H);
             self.part_fill(p, r, part);
             let lit = t == self.tab;
             p.text(Face::Semibold, m.text_small, r.x + SWITCH_PAD, r.cy(), t.label(), if lit { pal.text } else { pal.muted }, w);
@@ -332,13 +353,17 @@ impl Shell {
             x += w + GAP;
         }
         // (a list on its way shows its skeleton, not words)
-        self.icon_button(p, refresh, HeadPart::Refresh, icons::RELOAD);
+        if !self.head_hidden.contains(&HeadPart::Refresh) {
+            let refresh = Rect::new(more.x - GAP - BTN, more.y, BTN, BTN);
+            self.icon_button(p, refresh, HeadPart::Refresh, icons::RELOAD);
+        }
         self.icon_button(p, more, HeadPart::More, icons::MORE);
     }
 
     /// The head of a search's results (mockup `mail-search-filters`): "Results", how many were
     /// found and where, and the Filters button.
     fn draw_results_head(&mut self, p: &mut Painter, head: Rect) {
+        self.head_hidden.push(HeadPart::Refresh);
         let (pal, m) = (self.col.pal, self.m);
         let tw = p.measure(Face::Semibold, m.text_title, "Results");
         let nr = Rect::new(head.x + PAD_L, head.y, tw, head.h);
@@ -355,6 +380,10 @@ impl Shell {
         let look = button::Look { hovered: self.hover == Some(t), pressed: self.pressed == Some(t), open: self.sx.panel.is_some() || !self.result_chips().is_empty(), ..Default::default() };
         button::draw_with_icon(p, &pal, r, Some(icons::FILTER), "Filters", button::Kind::Subtle, look);
         self.head_geo.push((HeadPart::Filters, r));
+    }
+
+    fn selection_has_phish(&self) -> bool {
+        self.demo || crate::phish::setup_cached().is_some()
     }
 
     fn draw_selection_bar(&mut self, p: &mut Painter, head: Rect) {
@@ -380,8 +409,7 @@ impl Shell {
         let by = (head.cy() - BTN / 2.0).round();
         // the buttons that fit; the rest go into a "..." menu at the end
         let room = clear.x - SEL_GAP - x;
-        let slots = ((room / (BTN + SEL_GAP)).floor().max(0.0)) as usize;
-        let shown = slots.saturating_sub(1).min(SelAct::ALL.len());
+        let (shown, show_more) = selection_tools(room, self.selection_has_phish());
         self.sel_hidden = SelAct::ALL[shown..].to_vec();
         let ids = self.targets(true);
         let has_shared = ids.iter().any(|id| crate::shared_mail::is_shared(id));
@@ -396,8 +424,9 @@ impl Shell {
             }
             x += BTN + SEL_GAP;
         }
-        if slots >= 1 {
-            self.icon_button(p, Rect::new(x, by, BTN, BTN), HeadPart::SelMore, icons::MORE);
+        if show_more {
+            let more_x = x.min(clear.x - SEL_GAP - BTN);
+            self.icon_button(p, Rect::new(more_x, by, BTN, BTN), HeadPart::SelMore, icons::MORE);
         }
         self.part_fill(p, clear, HeadPart::Clear);
         p.text_center(Face::Ui, m.text, clear, "Clear", pal.text);
@@ -425,4 +454,20 @@ impl Shell {
 
 fn marked_note(n: usize) -> String {
     match n { 0 => "Nothing to mark as read.".into(), 1 => "Marked 1 as read.".into(), n => format!("Marked {} as read.", fmt_count(n)) }
+}
+
+fn selection_tools(room: f32, menu_only: bool) -> (usize, bool) {
+    let slot = BTN + SEL_GAP;
+    let shown = layout::toolbar_prefix(room, &[slot; SelAct::ALL.len()], slot, menu_only);
+    (shown, menu_only || shown < SelAct::ALL.len())
+}
+
+#[cfg(test)]
+#[test]
+fn selection_keeps_more_for_report_phishing_when_all_the_buttons_fit() {
+    let slot = BTN + SEL_GAP;
+    let wide = slot * (SelAct::ALL.len() + 1) as f32;
+    assert_eq!(selection_tools(wide, true), (6, true));
+    assert_eq!(selection_tools(wide - slot, true), (5, true));
+    assert_eq!(selection_tools(wide, false), (6, false));
 }

@@ -27,8 +27,9 @@ var cur=null,nxt=null,kept=null,seq=0,arrows=false,going=[],conv=false,atY=0;
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
 function kd(e){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
-if(t&&(t.isContentEditable||n==='INPUT'||n==='TEXTAREA'||n==='SELECT'))return;
-var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,fw=false;
+var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,back=k==='ArrowLeft'&&a&&!c&&!e.shiftKey&&!arrows;
+if(!back&&t&&(t.isContentEditable||n==='INPUT'||n==='TEXTAREA'||n==='SELECT'))return;
+var fw=back;
 if(e.repeat&&(k==='Delete'||k==='Enter'||k===' ')){e.preventDefault();return}
 if(c&&!a){fw=['k','e','f','m'].indexOf(k.toLowerCase())>=0||e.shiftKey&&k.toLowerCase()==='y'}
 else if(!a){fw=k.length===1&&k!==' '||k==='Escape'||k==='Delete'||k==='F5'||k==='F9'||arrows&&(k==='ArrowLeft'||k==='ArrowRight')}

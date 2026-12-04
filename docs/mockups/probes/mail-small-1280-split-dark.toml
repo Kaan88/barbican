@@ -1,0 +1,33 @@
+mock = "mail-3pane"
+theme = "dark"
+demo = "mockups"
+size = [1280, 800]
+steps = [
+  "head off", "sleep 0.4", "shell ?? \"folded\":false", "shell ?? \"listOnly\":false", "open 0",
+  "sleep 0.8", "shell ?? \"reader\":\"ready\"", "ctx", "sleep 0.2", "menu-pick Tag", "sleep 0.2",
+  "key Escape", "shell ?? \"menu\":true", "key-repeat Escape", "shell ?? \"menu\":false", "click 307 228",
+  "shell ?? \"selected\":[\"a0-inbox-m1\"]", "shell ?? \"reader_id\":\"a0-inbox-m0\"", "palette",
+  "type Archive", "shell ?? \"overlay\":\"palette\"", "resize 700 800", "sleep 0.4",
+  "shell ?? \"overlay\":\"\"", "shell ?? \"selected\":[\"a0-inbox-m1\"]", "select 0",
+  "reader ?? \"flagged\":true", "key s", "resize 1280 800", "sleep 0.4",
+  "shell ?? \"reader_id\":\"a0-inbox-m0\"", "reader ?? \"flagged\":false", "ctx", "shell ?? \"menu\":true",
+  "resize 700 800", "sleep 0.4", "shell ?? \"menu\":false", "resize 1280 800", "sleep 0.4",
+]
+
+[[probe]]
+id = "small.content"
+kind = "color"
+at = [1266, 90]
+token = "--page"
+tol = 4
+
+[[probe]]
+id = "small.compose"
+kind = "edge"
+axis = "y"
+line = 110
+from = 40
+to = 80
+token = "--accent"
+expect = 46
+tol = 2
