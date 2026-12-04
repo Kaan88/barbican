@@ -4,10 +4,11 @@ demo = "mockups"
 steps = [
   "admin open", "resize 720 480", "sleep 0.5", "shell ?? \"size\":[720.0,480.0]",
   "shell ?? \"view\":\"Admin\"", "click 26 324",
-  "shell ?? \"view\":\"Mail\"", "assistant state ?? \"open\":true",
-  "key Ctrl+Shift+Y", "resize 1280 800", "admin off", "sleep 0.5",
+  "shell ?? \"view\":\"Mail\"", "assistant state ?? \"requested\":true",
+  "resize 1280 800", "admin off", "sleep 0.5", "assistant open", "key Ctrl+Shift+Y",
+  "assistant state ?? \"open\":false",
   "key Ctrl+2", "shell ?? \"view\":\"Calendar\"", "click 26 644",
-  "shell ?? \"view\":\"Mail\"", "assistant state ?? \"open\":true",
+  "shell ?? \"view\":\"Mail\"", "sleep 0.3", "assistant state ?? \"open\":true",
   "open 0", "sleep 0.5", "assistant send Summarize the project update.",
   "sleep 0.3", "assistant state ?? \"rows\":3",
   "hover 600 20"

@@ -3,7 +3,7 @@ theme = "light"
 demo = "mockups"
 steps = [
   "assistant state ?? \"open\":false",
-  "click 26 644", "assistant state ?? \"open\":true", "assistant state ?? \"focused\":true",
+  "click 26 644", "sleep 0.3", "assistant state ?? \"open\":true", "assistant state ?? \"focused\":true",
   "key F6", "assistant state ?? \"focused\":false",
   "click 26 644", "assistant state ?? \"open\":true", "assistant state ?? \"focused\":true",
   "sleep 0.3", "click 26 644", "assistant state ?? \"open\":false",
@@ -22,7 +22,7 @@ steps = [
   "key Ctrl+Shift+Y", "assistant state ?? \"open\":false",
   "composer close", "composer state ?? \"open\":false",
   "key Ctrl+2", "shell ?? \"view\":\"Calendar\"", "click 26 644",
-  "shell ?? \"view\":\"Mail\"", "assistant state ?? \"open\":true",
+  "shell ?? \"view\":\"Mail\"", "sleep 0.3", "assistant state ?? \"open\":true",
   "open 0", "sleep 0.5", "click 1207 107",
   "assistant send Summarize the project update.", "sleep 0.3", "assistant state ?? \"rows\":3",
   "hover 600 20"

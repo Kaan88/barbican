@@ -185,6 +185,10 @@ impl Shell {
         self.toasts.hits = placed;
     }
 
+    pub(super) fn toast_rects(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.toasts.hits.iter().map(|(_, toast)| toast.rect)
+    }
+
     /// What of a toast is at `x, y`: the Undo link of the sending toast, or a toast's close button.
     pub(super) fn toast_at(&self, x: f32, y: f32) -> Option<Target> {
         let undo_key = if self.undo_offered() { self.toasts.key } else { None };
@@ -239,7 +243,7 @@ impl Shell {
                 || self.toasts.undo_key(seq).is_some_and(|key| self.toasts.stack.current().any(|(k, _)| k == key)))
     }
 
-    pub(super) fn preview_toast_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+    pub(super) fn toast_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let toast_target = |t| matches!(t, Target::Undo | Target::UndoMail(_) | Target::ToastClose(_));
         let pressed = self.pressed.filter(|&t| toast_target(t));
         match *event {

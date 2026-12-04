@@ -302,7 +302,9 @@ impl Shell {
         match a {
             Act::None | Act::Unused => return,
             Act::Redraw => {}
-            Act::Menu(anchor, entries) => return self.files_menu(cx, anchor, entries),
+            Act::Menu(anchor, entries) => return self.files_menu(cx, anchor, entries, None),
+            Act::SelectionMenu(anchor, entries, selection) =>
+                return self.files_menu(cx, anchor, entries, Some(Arc::new(selection))),
             Act::Say(s) => self.status = s,
             Act::Refresh => { self.status.clear(); self.files_load(true); }
             Act::Upload => self.files_upload(cx),
@@ -906,7 +908,7 @@ impl Shell {
         if self.view != RailItem::Files || self.signed_out() { return false; }
         if matches!(event, Event::PointerMove { .. } | Event::PointerLeave) { self.files.retired_undo = None; }
         if !self.popups().any() {
-            if self.files_has_preview() && self.preview_toast_event(cx, event) { return true; }
+            if self.files_has_preview() && self.toast_event(cx, event) { return true; }
             if self.files_status_event(cx, event) { return true; }
             if self.files_preview_event(cx, event) { return true; }
         } else {
@@ -1103,10 +1105,16 @@ impl Shell {
     }
 
     /// A menu of the page's tools (the details' More, the sort button, a right click).
-    fn files_menu(&mut self, cx: &mut Cx<'_, Msg>, anchor: Rect, entries: Vec<files_page::MenuEntry>) {
+    fn files_menu(&mut self, cx: &mut Cx<'_, Msg>, anchor: Rect, entries: Vec<files_page::MenuEntry>,
+        selection: Option<Arc<files_page::MenuSelection>>,
+    ) {
         if entries.is_empty() { return; }
         let items: Vec<MarkedItem<Pick>> = entries.into_iter().map(|e| {
-            let mut it = Item::new(Pick::File(e.tool), e.label).checked(e.checked);
+            let id = match &selection {
+                Some(selection) => Pick::FileSelection(e.tool, selection.clone()),
+                None => Pick::File(e.tool),
+            };
+            let mut it = Item::new(id, e.label).checked(e.checked);
             if e.sep { it = it.sep(); }
             if e.danger { it.danger() } else { it.into() }
         }).collect();
@@ -1114,6 +1122,27 @@ impl Shell {
         if anchor.w > 0.0 { m = m.around(anchor); }
         m.set_high_contrast(cx.high_contrast());
         self.menu = Some(m.into());
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn dismiss_stale_files_menu(&mut self, cx: &mut Cx<'_, Msg>) {
+        let pinned = self.menu.as_ref().and_then(|m| m.root().items.iter().find_map(|item| match &item.id {
+            Pick::FileSelection(_, selection) => Some(selection.as_ref()),
+            _ => None,
+        }));
+        if pinned.is_some_and(|selection| self.view != RailItem::Files
+            || !self.files.page.as_ref().is_some_and(|page| page.matches_menu_selection(selection)))
+        {
+            self.menu = None;
+            cx.request_redraw_all();
+        }
+    }
+
+    pub(super) fn files_selection_tool(&mut self, cx: &mut Cx<'_, Msg>, tool: files_page::Tool, selection: &files_page::MenuSelection) {
+        if self.view != RailItem::Files { return; }
+        let Some(page) = self.files.page.as_mut() else { return };
+        let act = page.selection_tool(tool, selection);
+        self.files_act(cx, act);
         cx.request_redraw_all();
     }
 

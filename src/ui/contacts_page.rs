@@ -76,6 +76,8 @@ pub enum MenuCmd {
     SortLast, GroupLetter,
     Import, ExportShown, ExportOne(String),
     EditContact(String), DeleteContact(String),
+    Write(Vec<String>),
+    Favourite { id: String, on: bool },
     /// A contact joins or leaves a group.
     InGroup { contact: String, group: String, on: bool },
     DeleteGroup(String), RenameGroup(String),
@@ -237,6 +239,8 @@ pub struct Page {
     /// The side row the keyboard is on (an index into `side`).
     pub side_at: usize,
     menu_cmds: Vec<MenuCmd>,
+    list_sort_hidden: bool,
+    detail_hidden: Vec<Hit>,
     /// A search box's rect, for the window's text routing.
     search_rect: Rect,
     name_rect: Rect,
@@ -254,7 +258,7 @@ impl Page {
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, activity: None, activity_cache: vec![], activity_event_focus: None, reveal_activity_focus: false, favs: Default::default(), dupes: vec![], folded: Default::default(),
             saved_reads: Default::default(), hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
-            side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![],
+            side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![], list_sort_hidden: false, detail_hidden: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
         }
     }
@@ -549,6 +553,8 @@ impl Page {
             MenuCmd::ExportOne(id) => Act::Export(Some(id)),
             MenuCmd::EditContact(id) => { self.select(&id); self.start_edit(); Act::Redraw }
             MenuCmd::DeleteContact(id) => Act::Delete(id),
+            MenuCmd::Write(addresses) => Act::Write(addresses),
+            MenuCmd::Favourite { id, on } => Act::Favourite { id, on },
             MenuCmd::InGroup { contact, group, on } => Act::Member { group, contact, on },
             MenuCmd::DeleteGroup(id) => Act::DeleteGroup(id),
             MenuCmd::RenameGroup(id) => { self.begin_name(NameFor::Rename(id)); Act::Redraw }
@@ -579,7 +585,19 @@ impl Page {
 
     fn more_menu(&self, anchor: Rect) -> Act {
         let Some(d) = &self.detail else { return Act::None };
-        self.contact_menu(anchor, &d.id)
+        let Act::Menu(_, mut items) = self.contact_menu(anchor, &d.id) else { return Act::None };
+        let mut overflow = Vec::new();
+        for hit in &self.detail_hidden {
+            match hit {
+                Hit::Email => overflow.push(mi("Email", MenuCmd::Write(d.emails.clone()))),
+                Hit::Edit => overflow.push(items.remove(0)),
+                Hit::Star => overflow.push(mi(if d.fav { "Remove from favourites" } else { "Add to favourites" },
+                    MenuCmd::Favourite { id: d.id.clone(), on: !d.fav })),
+                _ => {}
+            }
+        }
+        overflow.extend(items);
+        Act::Menu(anchor, overflow)
     }
 
     /// The target of a right-click menu (none: the menu is gone); true when it changed.
@@ -609,24 +627,32 @@ impl Page {
     }
 
     fn list_more_menu(&self, anchor: Rect) -> Act {
-        let mut imp = mi("Import vCard\u{2026}", MenuCmd::Import);
-        imp.sep = false;
-        Act::Menu(anchor, vec![imp, mi("Export the list as vCard", MenuCmd::ExportShown)])
+        let mut items = if self.list_sort_hidden { self.sort_items() } else { Vec::new() };
+        let mut import = mi("Import vCard…", MenuCmd::Import);
+        import.sep = !items.is_empty();
+        items.extend([import, mi("Export the list as vCard", MenuCmd::ExportShown)]);
+        Act::Menu(anchor, items)
     }
 
-    fn sort_menu(&self, anchor: Rect) -> Act {
+    fn sort_items(&self) -> Vec<MenuItem> {
         let mut a = mi("Sort by last name", MenuCmd::SortLast);
         a.checked = crate::settings::bool_pref("sortContactsByLastName", false);
         let mut b = mi("Group by letter", MenuCmd::GroupLetter);
         b.checked = crate::settings::bool_pref("groupContactsByLetter", true);
-        Act::Menu(anchor, vec![a, b])
+        vec![a, b]
     }
 
     fn group_more_menu(&self, anchor: Rect) -> Act {
         let Some(g) = &self.gdata else { return Act::None };
         let mut del = mi("Delete group", MenuCmd::DeleteGroup(g.id.clone()));
         del.danger = true;
-        Act::Menu(anchor, vec![mi("Rename group", MenuCmd::RenameGroup(g.id.clone())), del])
+        let mut items = Vec::new();
+        if self.detail_hidden.contains(&Hit::GroupEmail) {
+            let addresses = g.members.iter().filter(|m| !m.2.is_empty()).map(|m| m.2.clone()).collect();
+            items.push(mi("Email the group", MenuCmd::Write(addresses)));
+        }
+        items.extend([mi("Rename group", MenuCmd::RenameGroup(g.id.clone())), del]);
+        Act::Menu(anchor, items)
     }
 
     // ---------------- pointer ----------------
@@ -707,7 +733,7 @@ impl Page {
             Hit::SideRow(i) | Hit::SideHead(i) => { self.side_at = i; self.open_side(i) }
             Hit::SidePlus(_) => { self.begin_name(NameFor::NewGroup); Act::Redraw }
             Hit::SearchClear => { self.search.field_mut().clear(); contacts::search(""); self.refresh(); Act::Reload }
-            Hit::SortBtn => self.sort_menu(rect),
+            Hit::SortBtn => Act::Menu(rect, self.sort_items()),
             Hit::MoreBtn => self.list_more_menu(rect),
             Hit::Email => Act::Write(self.detail.as_ref().map(|d| d.emails.clone()).unwrap_or_default()),
             Hit::Edit => { self.start_edit(); Act::Redraw }
@@ -988,6 +1014,7 @@ impl Page {
     pub fn draw(&mut self, p: &mut Painter, cols: &Colours, side: Rect, r: Rect, m: &Metrics, focused_main: bool, focused_side: bool) {
         let pal = cols.pal;
         self.hits.clear();
+        self.detail_hidden.clear();
         self.draw_side(p, &pal, side, m, focused_side);
         p.fill(r, pal.page);
         let list = Rect::new(r.x, r.y, LIST_W.min(r.w * 0.45), r.h);
@@ -1084,12 +1111,15 @@ impl Page {
         let head = Rect::new(r.x, r.y, r.w, PANE_HEAD);
         let more = Rect::new(head.right() - 8.0 - 28.0, head.cy() - 14.0, 28.0, 28.0);
         let sort = Rect::new(more.x - 4.0 - 28.0, more.y, 28.0, 28.0);
-        let sr = Rect::new(head.x + 8.0, head.cy() - 16.0, (sort.x - 8.0 - head.x - 8.0).max(60.0), 32.0);
+        self.list_sort_hidden = sort.x - head.x < 76.0;
+        let end = if self.list_sort_hidden { more.x } else { sort.x };
+        let sr = Rect::new(head.x + 8.0, head.cy() - 16.0, (end - head.x - 16.0).max(0.0), 32.0);
         self.search_rect = sr;
         let on = focused && self.kb == Kb::Search;
         field::draw(p, &pal, sr, &mut self.search, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, sr));
         self.hits.push((Hit::Search, sr));
         for (rect, icon, h) in [(sort, icons::SORT, Hit::SortBtn), (more, icons::MORE, Hit::MoreBtn)] {
+            if h == Hit::SortBtn && self.list_sort_hidden { continue; }
             button::draw_with_icon(p, &pal, rect, Some(icon), "", button::Kind::Subtle, self.look(h));
             self.hits.push((h, rect));
         }
@@ -1144,7 +1174,7 @@ impl Page {
         let (text, small) = (m.text, m.text_small);
         p.fill(r, pal.page);
         let clip = p.clip(r);
-        let w = (r.w - 2.0 * PAD).clamp(200.0, 760.0);
+        let w = (r.w - 2.0 * PAD).clamp(0.0, 760.0);
         let x = r.x + PAD;
         let mut y = r.y + 24.0 - self.detail_scroll;
         // the import's summary, the delete question, the name being typed
@@ -1237,6 +1267,28 @@ impl Page {
         }
     }
 
+    fn detail_toolbar(&mut self, p: &mut Painter, pal: &Palette, r: Rect,
+        actions: &[(Hit, &str, &str, button::Kind)], more: Hit, favourite: bool,
+    ) {
+        let widths: Vec<_> = actions.iter().map(|(_, _, label, kind)| {
+            if label.is_empty() { 32.0 } else { button::width_with_icon(p, label, *kind) + 8.0 }
+        }).collect();
+        let shown = layout::toolbar_prefix(r.w, &widths, 28.0, true);
+        self.detail_hidden.extend(actions[shown..].iter().map(|a| a.0));
+        let mut x = r.x;
+        for ((hit, icon, label, kind), width) in actions[..shown].iter().copied().zip(widths) {
+            let br = Rect::new(x, r.y, width - if hit == Hit::Star { 4.0 } else { 8.0 }, r.h);
+            if hit == Hit::Star && favourite { p.rbox(br, 6.0, pal.on); }
+            button::draw_with_icon(p, pal, br, Some(icon), label, kind, self.look(hit));
+            if hit == Hit::Star && favourite { p.icon(icon, 14.0, br.cx(), br.cy(), pal.accent); }
+            self.hits.push((hit, br));
+            x += width;
+        }
+        let br = Rect::new(x, r.y, 28.0, r.h);
+        button::draw_with_icon(p, pal, br, Some(icons::MORE), "", button::Kind::Subtle, self.look(more));
+        self.hits.push((more, br));
+    }
+
     fn draw_contact(&mut self, p: &mut Painter, cols: &Colours, d: &Detail, x: f32, mut y: f32, w: f32, m: &Metrics) -> f32 {
         let pal = cols.pal;
         let (text, small) = (m.text, m.text_small);
@@ -1259,27 +1311,13 @@ impl Page {
             cx_ = cr.right() + 6.0;
         }
         y = av.bottom() + 16.0;
-        // Email, Edit, more
-        let mut bx = x;
-        if !d.emails.is_empty() {
-            let bw = button::width_with_icon(p, "Email", button::Kind::Primary);
-            let br = Rect::new(bx, y, bw, 28.0);
-            button::draw_with_icon(p, &pal, br, Some(icons::MAIL), "Email", button::Kind::Primary, self.look(Hit::Email));
-            self.hits.push((Hit::Email, br));
-            bx = br.right() + 8.0;
-        }
-        let ew = button::width_with_icon(p, "Edit", button::Kind::Secondary);
-        let er = Rect::new(bx, y, ew, 28.0);
-        button::draw_with_icon(p, &pal, er, Some(icons::EDIT), "Edit", button::Kind::Secondary, self.look(Hit::Edit));
-        self.hits.push((Hit::Edit, er));
-        let sr = Rect::new(er.right() + 8.0, y, 28.0, 28.0);
-        if d.fav { p.rbox(sr, 6.0, pal.on); }
-        button::draw_with_icon(p, &pal, sr, Some(icons::STAR), "", button::Kind::Subtle, self.look(Hit::Star));
-        if d.fav { p.icon(icons::STAR, 14.0, sr.cx(), sr.cy(), pal.accent); }
-        self.hits.push((Hit::Star, sr));
-        let mr = Rect::new(sr.right() + 4.0, y, 28.0, 28.0);
-        button::draw_with_icon(p, &pal, mr, Some(icons::MORE), "", button::Kind::Subtle, self.look(Hit::More));
-        self.hits.push((Hit::More, mr));
+        let mut actions = Vec::new();
+        if !d.emails.is_empty() { actions.push((Hit::Email, icons::MAIL, "Email", button::Kind::Primary)); }
+        actions.extend([
+            (Hit::Edit, icons::EDIT, "Edit", button::Kind::Secondary),
+            (Hit::Star, icons::STAR, "", button::Kind::Subtle),
+        ]);
+        self.detail_toolbar(p, &pal, Rect::new(x, y, w, 28.0), &actions, Hit::More, d.fav);
         y += 28.0 + 16.0;
         // the cards, two columns when there is room
         let two = w >= 520.0;
@@ -1418,22 +1456,12 @@ impl Page {
         p.text(Face::Semibold, 24.0, av.right() + 16.0, y + 18.0, &g.name, pal.text, x + w - av.right() - 16.0);
         p.text(Face::Ui, text, av.right() + 16.0, y + 42.0, &sub, pal.muted, x + w - av.right() - 16.0);
         y = av.bottom() + 16.0;
-        let mut bx = x;
-        let has_mail = g.members.iter().any(|m| !m.2.is_empty());
-        if has_mail {
-            let bw = button::width_with_icon(p, "Email the group", button::Kind::Primary);
-            let br = Rect::new(bx, y, bw, 28.0);
-            button::draw_with_icon(p, &pal, br, Some(icons::MAIL), "Email the group", button::Kind::Primary, self.look(Hit::GroupEmail));
-            self.hits.push((Hit::GroupEmail, br));
-            bx = br.right() + 8.0;
+        let mut actions = Vec::new();
+        if g.members.iter().any(|m| !m.2.is_empty()) {
+            actions.push((Hit::GroupEmail, icons::MAIL, "Email the group", button::Kind::Primary));
         }
-        let rw = button::width_with_icon(p, "Rename", button::Kind::Secondary);
-        let rr = Rect::new(bx, y, rw, 28.0);
-        button::draw_with_icon(p, &pal, rr, Some(icons::EDIT), "Rename", button::Kind::Secondary, self.look(Hit::GroupRename));
-        self.hits.push((Hit::GroupRename, rr));
-        let mr = Rect::new(rr.right() + 8.0, y, 28.0, 28.0);
-        button::draw_with_icon(p, &pal, mr, Some(icons::MORE), "", button::Kind::Subtle, self.look(Hit::GroupMore));
-        self.hits.push((Hit::GroupMore, mr));
+        actions.push((Hit::GroupRename, icons::EDIT, "Rename", button::Kind::Secondary));
+        self.detail_toolbar(p, &pal, Rect::new(x, y, w, 28.0), &actions, Hit::GroupMore, false);
         y += 28.0 + 14.0;
         // the add box, its suggestions under it
         let fr = Rect::new(x, y, w, 32.0);
@@ -1569,6 +1597,26 @@ mod tests {
         );
         contacts::set_filter("");
         contacts::search("");
+    }
+
+    #[test]
+    fn narrow_contact_detail_moves_edit_and_favourite_to_more_in_order() {
+        load();
+        let mut page = Page::new();
+        page.refresh();
+        let mut bmp = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let r = Rect::new(366.0, 40.0, 154.0, 440.0);
+        page.draw_detail(&mut painter, &Colours::new(false), r, &Metrics::DEFAULT, true);
+        let more = page.hits.iter().find(|(h, _)| *h == Hit::More).unwrap().1;
+        let Act::Menu(_, items) = page.more_menu(more) else { panic!("More is missing"); };
+        let menus = items.iter().map(|i| &i.cmd).collect::<Vec<_>>();
+        let edit = menus.iter().position(|i| matches!(i, MenuCmd::EditContact(_))).unwrap();
+        let favourite = menus.iter().position(|i| matches!(i, MenuCmd::Favourite { .. })).unwrap();
+        let export = menus.iter().position(|i| matches!(i, MenuCmd::ExportOne(_))).unwrap();
+        assert!(edit < favourite && favourite < export);
+        assert!(more.right() <= r.right());
     }
 
     #[test]

@@ -399,7 +399,7 @@ pub enum Shown {
 }
 
 /// The toolbar's buttons, in order. Only Back (the pane off), Newer and Older work in U4b.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool { Back, Reply, ReplyAll, Forward, Archive, Delete, Spam, Move, Tag, Unread, Star, Newer, Older, More }
 
 impl Tool {
@@ -456,6 +456,7 @@ impl ToolbarAt {
 #[derive(Clone, Debug, Default)]
 struct Geo {
     tools: Vec<(Tool, Rect)>,
+    hidden_tools: &'static [Tool],
     /// The other parts, on screen.
     parts: Vec<(Part, Rect)>,
     /// The HTML view's slot, on screen (clipped to the view).
@@ -764,10 +765,13 @@ impl Reader {
     /// The pane's content area (below the toolbar) on screen.
     pub fn view_rect(&self) -> Rect { self.geo.view }
 
+    pub(super) fn hidden_tools(&self) -> &[Tool] { self.geo.hidden_tools }
+
     pub fn tool_rect(&self, t: Tool) -> Option<Rect> { self.geo.tools.iter().find(|(x, _)| *x == t).map(|(_, r)| *r) }
 
-    pub(super) fn hidden_tools(&self) -> impl Iterator<Item = Tool> + '_ {
-        TOOLS.into_iter().filter(|&t| t != Tool::More && self.tool_rect(Tool::More).is_some() && self.tool_rect(t).is_none())
+    pub(super) fn tool_in_view(&self, t: Tool, pane: Rect) -> Option<Rect> {
+        self.tool_rect(t).filter(|r| r.x >= pane.x && r.y >= pane.y
+            && r.right() <= pane.right() && r.bottom() <= pane.bottom())
     }
 
     pub fn view(&self) -> Rect { self.geo.view }
@@ -1005,70 +1009,83 @@ pub struct Look {
 /// The page's own side margin (main.rs page: messageSpacing auto/always).
 const WEB_MARGIN: f32 = 16.0;
 
-const TOOLS: [Tool; 13] = [Tool::Reply, Tool::ReplyAll, Tool::Forward, Tool::Archive, Tool::Delete, Tool::Spam, Tool::Move, Tool::Tag, Tool::Unread, Tool::Star, Tool::Newer, Tool::Older, Tool::More];
-const TOOL_SIZE: f32 = 32.0;
+const LEFT_TOOLS: [Tool; 10] = [Tool::Reply, Tool::ReplyAll, Tool::Forward, Tool::Archive, Tool::Delete, Tool::Spam, Tool::Move, Tool::Tag, Tool::Unread, Tool::Star];
+const PRIORITY: [Tool; 12] = [Tool::Reply, Tool::ReplyAll, Tool::Forward, Tool::Archive, Tool::Delete, Tool::Move, Tool::Newer, Tool::Older, Tool::Tag, Tool::Unread, Tool::Star, Tool::Spam];
+
+// The mockups' two labels (Reply and Move), then the most used.
+const LABEL_ORDER: [Tool; 10] = [Tool::Reply, Tool::Move, Tool::Archive, Tool::Delete, Tool::Forward, Tool::ReplyAll, Tool::Tag, Tool::Spam, Tool::Unread, Tool::Star];
+const TOOL_BTN: f32 = 32.0;
 const TOOL_GAP: f32 = 2.0;
-const TOOL_INSET: f32 = 8.0;
+const TOOL_PAD: f32 = 8.0;
 
 pub(super) fn assistant_drawer_rect(bar: Rect) -> Rect {
-    Rect::new(bar.right() - TOOL_INSET - TOOL_SIZE, bar.cy() - TOOL_SIZE / 2.0, TOOL_SIZE, TOOL_SIZE)
+    Rect::new(bar.right() - TOOL_PAD - TOOL_BTN, bar.cy() - TOOL_BTN / 2.0, TOOL_BTN, TOOL_BTN)
 }
 
-/// Which buttons get their label first when "Show toolbar labels" is on and not all fit: the
-/// mockups' two (Reply, Move), then the most used.
-const LABEL_ORDER: [Tool; 10] = [Tool::Reply, Tool::Move, Tool::Archive, Tool::Delete, Tool::Forward, Tool::ReplyAll, Tool::Tag, Tool::Spam, Tool::Unread, Tool::Star];
+fn reserve_assistant_drawer(bar: Rect) -> Rect {
+    Rect::new(bar.x, bar.y, (bar.w - TOOL_BTN - TOOL_GAP).max(0.0), bar.h)
+}
 
-/// Lays the toolbar out in `bar`: the buttons from the left, Newer, Older and More at the right.
-/// With `labels` (Settings > Appearance > Show toolbar labels) every button of the left group
-/// gets its label while there is room, in [`LABEL_ORDER`]; the second value is those buttons.
-fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool) -> (Vec<(Tool, Rect)>, Vec<Tool>) {
-    let mut out = Vec::new();
-    let btn = TOOL_SIZE;
+fn tool_cost(t: Tool) -> f32 {
+    TOOL_BTN + TOOL_GAP + match t {
+        Tool::Archive => 11.0,
+        Tool::Move => 23.0, // group gap and chevron
+        _ => 0.0,
+    }
+}
+
+fn toolbar_split(width: f32, back_width: f32) -> (&'static [Tool], &'static [Tool]) {
+    let shown = super::layout::toolbar_prefix(
+        width - 2.0 * TOOL_PAD - 4.0 - back_width,
+        &PRIORITY.map(tool_cost),
+        tool_cost(Tool::More),
+        true,
+    );
+    PRIORITY.split_at(shown)
+}
+
+struct Toolbar {
+    buttons: Vec<(Tool, Rect)>,
+    labelled: Vec<Tool>,
+    hidden: &'static [Tool],
+}
+
+fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool) -> Toolbar {
+    let btn = TOOL_BTN;
     let y = bar.cy() - btn / 2.0;
-    // the kit's `.cmdbar`: 8 px padding, 2 px between buttons, a 13 px gap with a rule between the groups;
-    // a button with a label is 1 + 10 + icon 16 + 6 + the label + 10 + 1 (a menu one has a 12 px chevron and a 6 px gap more)
     let width = |p: &mut Painter, t: Tool, labelled: bool| match t.shown_label(labelled) {
         Some(l) => 44.0 + p.measure(Face::Ui, m.text, l) + if t == Tool::Move { 18.0 } else { 0.0 },
         None if t == Tool::Move => btn + 12.0,
         None => btn,
     };
-    let tools: Vec<Tool> = back.then_some(Tool::Back).into_iter().chain(TOOLS.iter().copied().take(10)).collect();
-    // the right group's left edge, and the room the left group has without labels
-    let back_w = if back { width(p, Tool::Back, false) + TOOL_GAP } else { 0.0 };
-    let right = [Tool::More, Tool::Older, Tool::Newer];
-    let n_right = right.iter().enumerate().take_while(|(i, _)| {
-        *i == 0 || bar.w >= 2.0 * TOOL_INSET + back_w + (*i + 1) as f32 * (btn + TOOL_GAP)
-    }).count();
-    let rx_end = bar.right() - TOOL_INSET - n_right as f32 * (btn + TOOL_GAP);
-    let mut plain = bar.x + 8.0;
-    for &t in &tools {
-        if matches!(t, Tool::Reply | Tool::Archive | Tool::Move) && plain > bar.x + 8.0 { plain += 11.0; }
-        plain += width(p, t, false) + 2.0;
-    }
-    let mut room = rx_end - 4.0 - (plain - 2.0);
-    let mut labelled: Vec<Tool> = vec![];
+    let back_width = if back { width(p, Tool::Back, true) + TOOL_GAP + 11.0 } else { 0.0 };
+    let (shown, hidden) = toolbar_split(bar.w, back_width);
+    let mut room = bar.w - 2.0 * TOOL_PAD - 4.0 - back_width
+        - tool_cost(Tool::More) - shown.iter().map(|&t| tool_cost(t)).sum::<f32>();
+    let mut labelled = Vec::new();
     if labels {
-        for t in LABEL_ORDER {
+        for t in LABEL_ORDER.into_iter().filter(|t| shown.contains(t)) {
             let more = width(p, t, true) - width(p, t, false);
             if more <= room { room -= more; labelled.push(t); }
         }
     }
-    let mut x = bar.x + 8.0;
-    for t in tools {
+    let mut buttons = Vec::new();
+    let mut x = bar.x + TOOL_PAD;
+    for t in back.then_some(Tool::Back).into_iter().chain(LEFT_TOOLS.into_iter().filter(|t| shown.contains(t))) {
         let w = width(p, t, labelled.contains(&t));
-        if matches!(t, Tool::Reply | Tool::Archive | Tool::Move) && x > bar.x + 8.0 { x += 11.0; }
-        out.push((t, Rect::new(x, y, w, btn)));
-        x += w + 2.0;
+        if matches!(t, Tool::Reply | Tool::Archive | Tool::Move) && x > bar.x + TOOL_PAD { x += 11.0; }
+        buttons.push((t, Rect::new(x, y, w, btn)));
+        x += w + TOOL_GAP;
     }
-    let mut rx = bar.right() - 8.0;
-    for &t in &right[..n_right] {
-        rx -= btn;
-        out.push((t, Rect::new(rx, y, btn, btn)));
-        rx -= 2.0;
+    let mut rx = bar.right() - TOOL_PAD;
+    for t in [Tool::More, Tool::Older, Tool::Newer] {
+        if t == Tool::More || shown.contains(&t) {
+            rx -= btn;
+            buttons.push((t, Rect::new(rx, y, btn, btn)));
+            rx -= TOOL_GAP;
+        }
     }
-    // what does not fit before the right group is left out (a narrow pane)
-    out.retain(|(t, r)| matches!(t, Tool::Newer | Tool::Older | Tool::More) || r.right() <= rx - 4.0);
-    (out, labelled)
+    Toolbar { buttons, labelled, hidden }
 }
 
 /// Reply all's two halves (the action, the menu of reply kinds).
@@ -1337,10 +1354,11 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut R
         p.fill(bar, cols.pal.page);
         if top_tools {
             let tools_bar = if look.assistant_bar.is_some() {
-                Rect::new(bar.x, bar.y, (bar.w - TOOL_SIZE - TOOL_GAP).max(0.0), bar.h)
+                reserve_assistant_drawer(bar)
             } else { bar };
-            let (tools, labelled) = toolbar(p, m, tools_bar, look.back, look.labels);
-            rd.geo.tools = tools;
+            let Toolbar { buttons, labelled, hidden } = toolbar(p, m, tools_bar, look.back, look.labels);
+            rd.geo.tools = buttons;
+            rd.geo.hidden_tools = hidden;
             draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
         }
         p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), cols.pal.line);
@@ -1549,10 +1567,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if conv && !count.is_empty() { p.text(Face::Ui, 13.0, cx0 + if head.tags.is_empty() { 0.0 } else { 2.0 }, subject_y + 14.0, &count, pal.muted, w - cx0 - pad); }
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
-        let (tools, labelled) = toolbar(p, m, bar, look.back, look.labels);
-        draw_tools(p, cols, m, &tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
-        // on screen for the hits
-        rd.geo.tools = tools.into_iter().filter_map(|(t, r)| clip_to_view(to_screen(r), view).map(|r| (t, r))).collect();
+        let Toolbar { buttons, labelled, hidden } = toolbar(p, m, bar, look.back, look.labels);
+        draw_tools(p, cols, m, &buttons, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
+        rd.geo.tools = buttons.into_iter().filter_map(|(t, r)| clip_to_view(to_screen(r), view).map(|r| (t, r))).collect();
+        rd.geo.hidden_tools = hidden;
     }
     let geo_c = CardGeo { w, pad, bx, bw, view, focused: look.focused, senders: sender_look };
     rd.brand_tip = None;
@@ -1790,8 +1808,8 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
     let date_w = p.measure(Face::Ui, m.text_small, &head.date);
     let chip_w = if g.senders.external(&head.from_addresses) { super::senders::chip_width(p) } else { 0.0 };
     let room = date_right - tx;
-    let date_below = chip_w > 0.0 && room - date_w - 12.0 < chip_w + 20.0 && room >= chip_w + 20.0;
-    let tw = if date_below { room } else { (room - date_w - 12.0).max(40.0) };
+    let date_below = room - date_w - 12.0 < (chip_w + 20.0).max(55.0);
+    let tw = if date_below { room } else { (room - date_w - 12.0).max(1.0) };
     let chip_reserve = if chip_w > 0.0 && tw >= chip_w + 20.0 { chip_w + 8.0 } else { 0.0 };
     let brand_reserve = if brand_tip.is_some() && tw >= chip_reserve + 42.0 { 20.0 } else { 0.0 };
     let name_w = (tw - chip_reserve - brand_reserve).max(1.0);
@@ -2162,6 +2180,16 @@ fn settle_scroll(rd: &mut Reader, view_h: f32, content_h: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reader_overflow_preserves_reply_and_orders_the_remaining_actions() {
+        use super::*;
+        let (shown, hidden) = toolbar_split(320.0, 0.0);
+        assert_eq!(shown.first(), Some(&Tool::Reply));
+        assert_eq!(hidden, &PRIORITY[shown.len()..]);
+        assert_eq!(shown.len() + hidden.len(), PRIORITY.len());
+        assert!(toolbar_split(620.0, 0.0).1.is_empty());
+        assert!(toolbar_split(320.0, 90.0).1.len() > hidden.len());
+    }
     use super::*;
 
     #[test]
@@ -2187,6 +2215,30 @@ mod tests {
             Some(Rect::new(600.0, 85.0, 20.0, 120.0)));
     }
     use serde_json::json;
+
+    #[test]
+    fn the_compact_toolbar_reserves_the_rightmost_slot_for_the_drawer() {
+        let bar = Rect::new(104.0, 40.0, 416.0, 46.0);
+        let tools = reserve_assistant_drawer(bar);
+        let drawer = assistant_drawer_rect(bar);
+        let more = Rect::new(tools.right() - TOOL_PAD - TOOL_BTN, drawer.y, TOOL_BTN, TOOL_BTN);
+        assert_eq!(drawer.right(), bar.right() - TOOL_PAD);
+        assert_eq!(more.right() + TOOL_GAP, drawer.x);
+        let (_, hidden_before) = toolbar_split(bar.w, 76.0);
+        let (_, hidden_after) = toolbar_split(tools.w, 76.0);
+        assert!(hidden_after.len() > hidden_before.len());
+        assert!(hidden_after.contains(&Tool::Spam));
+    }
+
+    #[test]
+    fn a_toolbar_scrolled_out_of_its_pane_is_not_keyboard_visible() {
+        let mut reader = Reader::new();
+        let pane = Rect::new(300.0, 40.0, 400.0, 450.0);
+        for (y, visible) in [(39.0, false), (40.0, true), (180.0, true), (480.0, false)] {
+            reader.geo.tools = vec![(Tool::More, Rect::new(655.0, y, 32.0, 32.0))];
+            assert_eq!(reader.tool_in_view(Tool::More, pane).is_some(), visible);
+        }
+    }
 
     #[test]
     fn the_same_message_landing_twice_keeps_its_page() {

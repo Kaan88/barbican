@@ -5,8 +5,8 @@ steps = [
   "state empty",
   "assistant state ?? \"drawer\":true",
   "click 1256 63",
-  "assistant state ?? \"open\":true",
   "sleep 0.3",
+  "assistant state ?? \"open\":true",
   "click 1256 63",
   "assistant state ?? \"open\":false",
   "hover 600 20"

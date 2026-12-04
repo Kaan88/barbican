@@ -1,0 +1,41 @@
+mock = "shell-sidebar-folded"
+theme = "light"
+demo = "mockups"
+size = [520, 520]
+compact = "list"
+steps = [
+  "head off", "sleep 0.4", "shell ?? \"folded\":true", "shell ?? \"listOnly\":true", "select 0", "key x",
+  "key Down", "key x", "shell ?? \"selected\":[\"a0-inbox-m0\",\"a0-inbox-m1\"]", "key Ctrl+R",
+  "shell ?? \"composer\":null", "key Ctrl+Shift+R", "shell ?? \"composer\":null", "key Ctrl+Shift+G",
+  "shell ?? \"composer\":null", "fold off", "sleep 0.2", "key Shift+Tab", "key Shift+Tab",
+  "shell ?? \"focus\":\"ListHead(SelMore)\"", "key Enter", "menu-pick Move to",
+  "reader ?? \"picker\":{\"ids\":[\"a0-inbox-m0\",\"a0-inbox-m1\"]", "key Escape",
+  "reader ?? \"picker\":null", "key Enter", "menu-pick Tag", "menu-pick Urgent",
+  "reader ?? \"last\":\"tag:urgent a0-inbox-m0,a0-inbox-m202,a0-inbox-m201,a0-inbox-m200,a0-inbox-m1,a0-inbox-m211,a0-inbox-m210 ok\"",
+  "key Escape", "key Escape", "fold on", "shell ?? \"folded\":true",
+]
+
+[[probe]]
+id = "small.content"
+kind = "color"
+at = [506, 90]
+token = "--page"
+tol = 4
+
+[[probe]]
+id = "small.compose"
+kind = "color"
+at = [70, 60]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "small.folded-edge"
+kind = "edge"
+axis = "x"
+line = 300
+from = 98
+to = 110
+token = "--line"
+expect = 104
+tol = 1

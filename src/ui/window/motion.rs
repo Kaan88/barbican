@@ -243,7 +243,7 @@ impl Shell {
         let pops = self.popups();
         Keys {
             view: self.view,
-            layout: (self.folded(), self.pane_off, self.reading, self.composer.is_some()),
+            layout: (self.folded(), self.list_only(), self.reading, self.composer.is_some()),
             cal_view: (self.view == RailItem::Calendar).then(|| self.cal.page.as_ref().map(|c| c.view as u8)).flatten(),
             admin_page: (self.view == RailItem::Admin).then(|| self.admin.page.as_ref().map(|p| p.motion_key())).flatten(),
             list,
@@ -563,8 +563,9 @@ impl Shell {
 
     /// The end of the frame, popups and toasts drawn: the popup blend, and what keeps the skeleton
     /// breathing.
-    pub(super) fn motion_end(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
-        if let Some(r) = self.fx.popup.finish(cx.anim(), p) { cx.animating(r); }
+    pub(super) fn motion_end(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) -> Option<Rect> {
+        let popup = self.fx.popup.finish(cx.anim(), p);
+        if let Some(r) = popup { cx.animating(r); }
         if self.fx.list_skel.is_some() || !self.fx.gaps.is_empty() || self.fx.checks_moving || self.fx.slide_at.is_some() { cx.animating(self.list_body(f)); }
         if self.fx.reader_skel.is_some() { cx.animating(f.reader); }
         if self.fx.page_skel.is_some() {
@@ -573,6 +574,7 @@ impl Shell {
             cx.animating(if picker { crate::ui::fx::union(f.title, f.content) } else { f.content });
         }
         if self.fx.tab_ul.is_some() { cx.animating(Rect::new(f.list.x, f.list.y, f.list.w, self.m.pane_head)); }
+        popup
     }
 }
 

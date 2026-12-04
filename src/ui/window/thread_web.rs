@@ -896,6 +896,7 @@ impl Shell {
 
     /// What card page `tag` said.
     pub(crate) fn card_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, ev: WebEvent) {
+        if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..)) {
             let owner = self.rx.cards.webs.iter().find(|w| w.tag == tag).and_then(|w| w.owner.as_ref());

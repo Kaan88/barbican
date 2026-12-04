@@ -1,0 +1,44 @@
+mock = "shell-sidebar-folded"
+theme = "light"
+demo = "mockups"
+size = [700, 520]
+compact = "list"
+steps = [
+  "head off", "sleep 0.4", "shell ?? \"folded\":true", "shell ?? \"listOnly\":true", "resize 1280 600",
+  "sleep 0.3", "assistant send Send an email", "sleep 1.0", "assistant state ?? \"approval\":true",
+  "key Shift+Tab", "key Shift+Tab", "resize 684 520", "sleep 0.4", "assistant state ?? \"open\":false",
+  "assistant state ?? \"focused\":false", "key Enter", "key Space", "click 960 345",
+  "assistant state ?? \"approval\":true", "assistant state ?? \"busy\":true", "select 0",
+  "resize 701 520", "sleep 0.4", "key F6", "assistant state ?? \"focused\":true",
+  "assistant state ?? \"approval\":true", "resize 710 520", "sleep 0.4", "filters", "sleep 0.4",
+  "click 510 321", "key Space", "assistant state ?? \"approval\":true",
+  "key Escape", "act-row archive a0-inbox-m2", "sleep 0.5", "undo list ?? \"stack\":1",
+  "click 466 475", "undo list ?? \"stack\":0", "assistant state ?? \"approval\":true",
+  "resize 684 520", "sleep 0.3",
+  "resize 700 520", "sleep 0.3", "assistant state ?? \"open\":false",
+]
+
+[[probe]]
+id = "small.content"
+kind = "color"
+at = [686, 90]
+token = "--page"
+tol = 4
+
+[[probe]]
+id = "small.compose"
+kind = "color"
+at = [70, 60]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "small.folded-edge"
+kind = "edge"
+axis = "x"
+line = 300
+from = 98
+to = 110
+token = "--line"
+expect = 104
+tol = 1

@@ -19,10 +19,11 @@ pub(super) struct Tips {
     pub after_key: bool,
     /// Which of the page's icon buttons the page-tools stop is on (`Fid::PageTools`).
     pub tool_at: usize,
+    pub restore_tool: Option<String>,
 }
 
 impl Default for Tips {
-    fn default() -> Tips { Tips { model: Tooltip::new().with_delay(tip::DELAY), focus_key: None, after_key: false, tool_at: 0 } }
+    fn default() -> Tips { Tips { model: Tooltip::new().with_delay(tip::DELAY), focus_key: None, after_key: false, tool_at: 0, restore_tool: None } }
 }
 
 fn over(key: String, text: String, anchor: Rect) -> Option<Over<String>> {
@@ -76,6 +77,7 @@ impl Shell {
             Fid::Fold => (if self.folded() { "Show the folders" } else { "Hide the folders" }).to_string(),
             Fid::Comp(p) => self.comp_tip(p)?,
             Fid::ListHead(p) => self.head_tip(p)?,
+            Fid::ReaderTool(t) => t.label().into(),
             Fid::PageTools => self.page_tool()?.1,
             _ => return None,
         })
@@ -112,6 +114,17 @@ impl Shell {
         (n > 0).then(|| v[self.tips.tool_at.min(n - 1)].clone())
     }
 
+    pub(super) fn restore_page_tool(&mut self) {
+        let Some(key) = self.tips.restore_tool.take() else { return };
+        if !self.focus.is_focused(Fid::PageTools) { return; }
+        let tools = self.page_tools();
+        if let Some(at) = tools.iter().position(|t| t.0 == key)
+            .or_else(|| tools.iter().position(|t| t.1 == "More actions"))
+        {
+            self.tips.tool_at = at;
+        }
+    }
+
     /// A key while the page-tools stop has the keyboard: the arrows, Home and End move between
     /// the buttons, Enter or Space presses the one it is on (as a click would). True when taken.
     pub(super) fn page_tools_key(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
@@ -137,7 +150,7 @@ impl Shell {
                 if self.page_popup() {
                     let page = match self.view { RailItem::Calendar => Fid::Calendar, RailItem::Contacts => Fid::Contacts, _ => Fid::Files };
                     self.focus.focus(page);
-                } else if !self.modal_open() && self.menu.is_none() { self.focus.focus(Fid::PageTools); }
+                } else if !self.modal_open() { self.focus.focus(Fid::PageTools); }
                 self.focus.key_used();
             }
             _ => return false,
@@ -321,9 +334,11 @@ impl Shell {
     }
 
     /// Draws the tip that shows, over the content (before the dialogs, menus and popups).
-    pub(super) fn draw_tip(&self, p: &mut Painter, w: f32, h: f32) {
-        let Some(o) = self.tips.model.shown() else { return };
-        tip::tip(p, &o.key, &o.text, o.anchor, w, h).draw(p, &self.col.pal);
+    pub(super) fn draw_tip(&self, p: &mut Painter, w: f32, h: f32) -> Option<Rect> {
+        let tip = self.tips.model.shown()?;
+        let tip = tip::tip(p, &tip.key, &tip.text, tip.anchor, w, h);
+        tip.draw(p, &self.col.pal);
+        Some(tip.rect())
     }
 }
 

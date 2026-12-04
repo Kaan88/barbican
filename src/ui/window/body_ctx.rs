@@ -299,7 +299,7 @@ impl Shell {
     pub(super) fn body_menu_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         // a held key repeats: the menu opens once (consist's key-repeat rule)
         let shift_f10 = super::is_shift_f10(k) && !k.repeat;
-        if !shift_f10 || self.focus.focused() != Some(Fid::Reader) || self.modal_open() { return false; }
+        if !shift_f10 || !self.reader_shown() || self.focus.focused() != Some(Fid::Reader) || self.modal_open() { return false; }
         // the key came from a card's page: that page's menu
         if let Some(id) = self.body.key_card.clone() {
             let page = BodyPage::Card(id);

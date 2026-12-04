@@ -167,6 +167,7 @@ pub fn page_key(spec: &str) -> Option<WebEvent> {
         "F5" => KeyName::F(5),
         "F9" => KeyName::F(9),
         // a conversation's page passes its scroll keys on (the reader scrolls it)
+        "ArrowLeft" if flags.contains('a') => KeyName::Left,
         "ArrowUp" => KeyName::Up,
         "ArrowDown" => KeyName::Down,
         "PageUp" => KeyName::PageUp,
@@ -200,6 +201,7 @@ pub fn accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(KeyName
     let mods = Mods { ctrl, shift, alt, ..Mods::default() };
     let name = match vk {
         0x1B => KeyName::Escape,
+        0x25 if alt && !ctrl && !shift => KeyName::Left,
         0x70..=0x7B => KeyName::F((vk - 0x6F) as u8),
         0x2E if ctrl || shift || alt => KeyName::Delete,
         0x41..=0x5A | 0x30..=0x39 if ctrl && !alt => {
@@ -225,6 +227,7 @@ pub fn file_accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool, app_undo: boo
             _ => {}
         }
     }
+    if alt && vk == 0x25 { return None; }
     accel_key(vk, ctrl, shift, alt)
 }
 
@@ -1120,6 +1123,8 @@ mod tests {
         assert_eq!(accel_key(0x75, false, false, false), Some((KeyName::F(6), Mods::default())));
         assert_eq!(accel_key(0x75, false, true, false), Some((KeyName::F(6), Mods { shift: true, ..Mods::default() })));
         assert_eq!(accel_key(0x1B, false, false, false), Some((KeyName::Escape, Mods::default())));
+        assert_eq!(accel_key(0x25, false, false, true), Some((KeyName::Left, Mods { alt: true, ..Mods::default() })));
+        assert!(file_accel_key(0x25, false, false, true, false).is_none());
         assert_eq!(accel_key(0x52, true, true, false), Some((KeyName::Char('r'), Mods { ctrl: true, shift: true, ..Mods::default() })));
         for editing in [0x43, 0x41, 0x58, 0x56, 0x5A, 0x59] { assert_eq!(accel_key(editing, true, false, false), None); }
         assert_eq!(accel_key(0x52, false, false, false), None, "a plain letter is the page's (it posts the shortcut itself)");

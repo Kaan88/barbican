@@ -5,6 +5,7 @@ steps = [
   "open 0",
   "sleep 0.5",
   "click 1256 63",
+  "sleep 0.3",
   "assistant state ?? \"open\":true",
   "assistant send Summarize the project update.",
   "sleep 0.4",

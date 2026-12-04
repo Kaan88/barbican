@@ -1,0 +1,99 @@
+mock = "shell-sidebar-folded"
+theme = "light"
+demo = "mockups"
+size = [520, 520]
+compact = "reader"
+steps = [
+  "head off", "sleep 0.4", "shell ?? \"folded\":true", "shell ?? \"listOnly\":true",
+  "select 0", "key Enter", "sleep 0.8", "shell ?? \"reading\":true",
+  "assistant state ?? \"drawer\":true", "assistant state ?? \"controls_active\":false",
+  "key Shift+Tab", "shell ?? \"focus\":\"AssistantDrawer\"",
+  "key Shift+Tab", "shell ?? \"focus\":\"ReaderTool(More)\"", "key Enter",
+  "shell ?? \"menu\":true", "reader ?? Report spam", "key Escape", "shell ?? \"menu\":false",
+  "key Escape", "shell ?? \"reading\":false", "shell ?? \"focus\":\"List\"",
+  "key Enter", "sleep 0.3", "key Shift+Tab", "key j", "sleep 0.3",
+  "shell ?? \"reader_subject\":\"Re: Venue for the team offsite\"",
+  "key Shift+Tab", "key k", "sleep 0.3",
+  "shell ?? \"reader_subject\":\"Q3 planning: draft agenda for Thursday\"",
+  "tool move", "reader ?? \"picker\":{", "key Alt+Left", "reader ?? \"picker\":null",
+  "shell ?? \"reading\":false", "key Enter", "sleep 0.6", "click 145 62",
+  "shell ?? \"reading\":false", "key Enter", "shell ?? \"reading\":true", "sleep 0.5",
+  "click 496 63", "assistant state ?? \"requested\":true", "assistant state ?? \"open\":false",
+  "assistant state ?? \"controls_active\":true", "shell ?? Widen the window to show the assistant.",
+  "resize 1280 800", "sleep 0.6", "assistant state ?? \"open\":true",
+  "assistant send Send an email about the project review.", "sleep 0.3", "assistant state ?? \"approval\":true",
+  "resize 520 520", "sleep 0.5", "key Enter", "shell ?? \"reading\":true",
+  "assistant state ?? \"open\":false", "assistant state ?? \"approval\":true",
+  "click 496 63", "assistant state ?? \"approval\":true", "assistant state ?? \"close_confirmation\":false",
+  "click 26 364", "assistant state ?? \"requested\":true", "assistant state ?? \"open\":false",
+  "assistant state ?? \"controls_active\":true", "assistant state ?? \"approval\":true",
+  "assistant state ?? \"close_confirmation\":false", "shell ?? Widen the window to show the assistant.",
+  "resize 1280 800", "sleep 0.5", "assistant state ?? \"open\":true", "assistant state ?? \"approval\":true",
+  "resize 520 520", "sleep 0.5", "open 0", "shell ?? \"reading\":true",
+  "hover 2 39", "sleep 0.8"
+]
+
+[[probe]]
+id = "small.content"
+kind = "color"
+at = [506, 90]
+token = "--page"
+tol = 4
+
+[[probe]]
+id = "small.compose"
+kind = "color"
+at = [70, 60]
+token = "--accent"
+tol = 4
+
+[[probe]]
+id = "small.folded-edge"
+kind = "edge"
+axis = "x"
+line = 300
+from = 98
+to = 110
+token = "--line"
+expect = 104
+tol = 1
+
+[[probe]]
+id = "small.back-ink"
+kind = "present"
+rect = [113, 49, 184, 72]
+token = "--text"
+ctol = 10
+min = 6
+
+[[probe]]
+id = "small.reader-more"
+kind = "present"
+rect = [454, 58, 470, 67]
+token = "--text"
+ctol = 20
+min = 4
+on_mock = { ctol = 120 }
+
+[[probe]]
+id = "small.reader-drawer"
+kind = "present"
+rect = [488, 55, 505, 71]
+token = "--text"
+ctol = 20
+min = 8
+on_mock = { ctol = 120 }
+
+[[probe]]
+id = "small.reader-drawer-requested"
+kind = "color"
+at = [484, 63]
+token = "--on"
+tol = 4
+
+[[probe]]
+id = "small.assistant-rail-requested"
+kind = "color"
+at = [10, 364]
+token = "--on"
+tol = 4
