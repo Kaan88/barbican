@@ -1,7 +1,35 @@
 mock = "compose-writing"
 theme = "light"
 demo = "mockups"
-steps = ["composer new Ada Fernwood <ada@example.com>", "composer set subject Updated plan", "composer set body Thanks for the plan. Could we meet Friday?", "composer ai", "sleep 0.6"]
+steps = [
+  "composer new Ada Fernwood <ada@example.com>",
+  "composer set subject Updated plan",
+  "composer set body Thanks for the plan. Could we meet Friday?",
+  "composer ai",
+  "sleep 0.2",
+  "composer state ?? \"focus\":\"Some(Writing(Ask))\"",
+  "key Tab",
+  "composer state ?? \"focus\":\"Some(Writing(Write))\"",
+  "key Shift+Tab",
+  "composer state ?? \"focus\":\"Some(Writing(Ask))\"",
+  "click 1123 429",
+  "key Escape",
+  "composer state ?? \"writing\":true",
+  "key Escape",
+  "composer state ?? \"focus\":\"Some(Comp(Ai))\"",
+  "composer state ?? \"writing\":false",
+  "key-repeat Escape",
+  "composer state ?? \"open\":true",
+  "composer ai",
+  "composer ai",
+  "sleep 0.2",
+  "click 26 105",
+  "composer state ?? \"focus\":\"Some(Comp(Ai))\"",
+  "composer state ?? \"writing\":false",
+  "shell ?? \"view\":\"Mail\"",
+  "composer ai",
+  "sleep 0.6",
+]
 
 [[probe]]
 id = "M14.popup"

@@ -35,11 +35,11 @@ pub struct Target {
     pub details: ComposeDetails,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Choice { Service, Tone }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Control {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Control {
     Ask, Custom, Language, Result, Settings, Write, Rewrite(&'static str), ChangeTone,
     Translate, Choose(Choice), CustomRewrite, Replace, Copy, Again, Stop, Back, Close,
 }
@@ -100,7 +100,6 @@ pub struct Popup {
     parts: Vec<(Control, Rect, bool)>,
     ask_rect: Rect,
     output_rect: Rect,
-    bounds: Rect,
     blink_from: Instant,
 }
 
@@ -137,7 +136,7 @@ impl Popup {
             job: None, running: None, answer: String::new(), error: String::new(), copied: false, demo,
             focus: if service.is_some() { Control::Ask } else { Control::Settings },
             keyboard: true, hover: None, pressed: None, parts: vec![],
-            ask_rect: Rect::default(), output_rect: Rect::default(), bounds: Rect::default(),
+            ask_rect: Rect::default(), output_rect: Rect::default(),
             blink_from: Instant::now(),
         }
     }
@@ -283,27 +282,47 @@ impl Popup {
         }
     }
 
+    pub fn focus(&self) -> Control { self.focus }
+
+    pub fn focus_control(&mut self, control: Control) {
+        if self.focus == Control::Language && control != Control::Language { self.language.focus_lost(); }
+        self.focus = control;
+        self.keyboard = true;
+    }
+
+    pub fn stops(&self) -> impl Iterator<Item = Control> + '_ {
+        self.parts.iter().filter(|(_, _, enabled)| *enabled).map(|(control, _, _)| *control)
+    }
+
+    pub fn edit_menu_open(&self) -> bool {
+        self.ask.menu_open() || self.output.menu_open() || self.custom.input.menu_open() || self.language_input.menu_open()
+    }
+
+    pub fn inner_open(&self) -> bool {
+        self.edit_menu_open() || self.language.is_open() || self.ask.preedit().is_some()
+            || self.custom.field.field().preedit().is_some() || self.language.field().preedit().is_some()
+    }
+
+    pub fn ime_rect(&self) -> Option<Rect> {
+        let rect = match self.focus {
+            Control::Ask => self.ask_rect,
+            Control::Custom => self.custom.field.text_rect(self.custom.rect),
+            Control::Language => self.language.text_rect(self.language_rect),
+            _ => return None,
+        };
+        (rect.w > 0.0 && rect.h > 0.0).then_some(rect)
+    }
+
+    pub fn content_size(&self, window: Rect) -> (f32, f32) {
+        let height = if self.service.is_none() { 151.0 } else if self.job.is_some() { 333.0 } else { 365.0 };
+        (342.0f32.min((window.w - 42.0).max(0.0)), height - 26.0)
+    }
+
     pub fn event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event) -> Action {
         if let Event::Key(key) = event {
             self.keyboard = true;
             if !key.repeat {
                 match key.name {
-                    Some(KeyName::Escape) if !self.ask.menu_open() && !self.output.menu_open()
-                        && !self.custom.input.menu_open() && !self.language_input.menu_open() && !self.language.is_open() => return Action::Close,
-                    Some(KeyName::Tab) if !self.language_input.menu_open() => {
-                        let stops: Vec<_> = self.parts.iter().filter(|(_, _, enabled)| *enabled).map(|(c, _, _)| *c).collect();
-                        if !stops.is_empty() {
-                            let start = stops.iter().position(|c| *c == self.focus);
-                            self.focus = match start {
-                                Some(i) if key.mods.shift => stops[(i + stops.len() - 1) % stops.len()],
-                                Some(i) => stops[(i + 1) % stops.len()],
-                                None if key.mods.shift => *stops.last().unwrap(),
-                                None => stops[0],
-                            };
-                        }
-                        if self.focus != Control::Language { self.language.focus_lost(); }
-                        return Action::Stay;
-                    }
                     Some(KeyName::Enter) if self.service.is_some() => match self.focus {
                         Control::Ask if key.mods.ctrl => return self.act(Control::Write),
                         Control::Custom => return self.act(Control::CustomRewrite),
@@ -313,14 +332,10 @@ impl Popup {
                 }
             }
         }
-        let context_open = self.ask.menu_open() || self.output.menu_open()
-            || self.custom.input.menu_open() || self.language_input.menu_open() || self.language.is_open();
-        if !context_open && matches!(event, Event::Press { x, y, .. } if !self.bounds.contains(*x, *y)) {
-            return Action::Close;
-        }
         match *event {
             Event::PointerMove { x, y } => self.language_arrow_hovered = self.language.arrow_rect(self.language_rect).contains(x, y),
             Event::PointerLeave => self.language_arrow_hovered = false,
+            Event::PressLost { .. } => self.pressed = None,
             _ => {}
         }
         if self.language_rect.w > 0.0 {
@@ -382,22 +397,16 @@ impl Popup {
         self.parts.push((id, r, enabled));
     }
 
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, window: Rect, anchor: Rect) {
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, window: Rect, card: Rect) {
         use button::Kind::{Primary, Secondary, Subtle};
         self.parts.clear();
         self.ask_rect = Rect::default();
         self.output_rect = Rect::default();
         self.custom.rect = Rect::default();
         self.language_rect = Rect::default();
-        let w = 368.0f32.min(window.w - 16.0);
-        let h: f32 = if self.service.is_none() { 151.0 } else if self.job.is_some() { 333.0 } else { 365.0 };
-        let x = (anchor.right() - w).clamp(window.x + 8.0, (window.right() - w - 8.0).max(8.0));
-        let y = (anchor.bottom() + 5.0).min(window.bottom() - h - 8.0).max(8.0);
-        let card = Rect::new(x, y, w, h);
-        self.bounds = card;
+        let (x, y, w, h) = (card.x + 13.0, card.y, card.w - 26.0, card.h);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
         p.frame(card, 8.0, pal.popup, pal.popup_line);
-        let (x, w) = (x + 13.0, w - 26.0);
         let r = |dx, dy, w| Rect::new(x + dx, y + dy, w, 28.0);
         let heading = |p: &mut Painter, text, yy| p.text(Face::Semibold, 13.0, x, y + yy, text, pal.text, w);
         p.text(Face::Semibold, 15.0, x, y + 24.0, "AI writing help", pal.text, w);

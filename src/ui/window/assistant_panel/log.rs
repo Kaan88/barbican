@@ -2,7 +2,7 @@
 use super::*;
 use crate::assistant::redact::Redactor;
 
-pub(super) const GAP: f32 = 12.0;
+use mdshared_ui::feed::Feed;
 
 pub(super) type ReplyTarget = tools::mail::DraftTarget;
 
@@ -94,21 +94,27 @@ impl Row {
 pub(super) struct Entry {
     pub row: Row,
     pub page: Option<super::render::Page>,
-    pub top: f32,
 }
 
-#[derive(Default)]
 pub(super) struct Log {
     pub id: Arc<()>,
     redactor: Redactor,
     pub rows: Vec<Entry>,
     pub streaming: Option<usize>,
     pub pending: Option<usize>,
-    pub scroll: f32,
-    pub max_scroll: f32,
+    pub feed: Feed,
     pub dirty: Option<usize>,
-    pub end: f32,
     pub undo_mail: std::collections::HashMap<usize, Arc<AppMail>>,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            id: Arc::new(()), redactor: Redactor::default(), rows: Vec::new(),
+            streaming: None, pending: None, dirty: None, undo_mail: Default::default(),
+            feed: Feed::new(0.0).with_gap(12.0).with_padding(12.0, 12.0).with_stick_slop(120.0),
+        }
+    }
 }
 
 impl Log {
@@ -127,7 +133,8 @@ impl Log {
     pub fn push(&mut self, mut row: Row) -> usize {
         row.redact(&self.redactor);
         let index = self.rows.len();
-        self.rows.push(Entry { row, page: None, top: 0.0 });
+        self.rows.push(Entry { row, page: None });
+        self.feed.push(0.0);
         self.changed(index);
         index
     }
@@ -188,6 +195,7 @@ impl Log {
         let Some(i) = self.streaming.take() else { return; };
         if matches!(&self.rows[i].row, Row::Answer { text, .. } if text.trim().is_empty()) {
             self.rows.pop();
+            self.feed.pop();
         }
         self.mark_dirty(i);
     }
@@ -257,25 +265,15 @@ impl Log {
         self.changed(i);
     }
 
-    pub fn resize_view(&mut self, content: f32, view: f32) {
-        let stick = self.max_scroll - self.scroll <= 120.0;
-        let max = (content - view).max(0.0);
-        if max == self.max_scroll { return; }
-        self.max_scroll = max;
-        self.scroll = if stick { max } else { self.scroll.min(max) };
-    }
-
-    pub fn reveal_pending(&mut self, view: f32) {
-        let Some(entry) = self.pending.and_then(|i| self.rows.get(i)) else { return; };
-        let Some(page) = &entry.page else { return; };
-        let bottom = entry.top + page.height;
-        if entry.top < self.scroll || bottom > self.scroll + view {
-            self.scroll = (bottom + 4.0 - view).clamp(0.0, self.max_scroll);
+    pub fn reveal_pending(&mut self) {
+        let Some(i) = self.pending else { return };
+        let top = self.feed.top(i);
+        let bottom = top + f64::from(self.feed.height(i));
+        let view = f64::from(self.feed.view());
+        if top < self.feed.scroll() || bottom > self.feed.scroll() + view {
+            // Keep the approval controls at the foot of a preview within view.
+            self.feed.scroll_to(bottom + 4.0 - view);
         }
-    }
-
-    pub fn scroll_by(&mut self, dy: f32) {
-        self.scroll = (self.scroll + dy).clamp(0.0, self.max_scroll);
     }
 
     pub fn copy_answer(&self, i: usize) -> Option<String> {
@@ -292,18 +290,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sticks_at_120_and_preserves_an_older_position() {
+    fn the_feed_follows_streaming_and_holds_a_focused_row_in_place() {
         let mut log = Log::default();
-        log.resize_view(700.0, 300.0);
-        assert_eq!(log.scroll, 400.0);
-        log.scroll_by(-120.0);
-        log.resize_view(700.0, 300.0);
-        assert_eq!(log.scroll, 280.0);
-        log.resize_view(800.0, 300.0);
-        assert_eq!(log.scroll, 500.0);
-        log.scroll_by(-121.0);
-        log.resize_view(1000.0, 300.0);
-        assert_eq!(log.scroll, 379.0);
+        log.feed.set_view(300.0);
+        for _ in 0..3 { log.push(Row::User { text: "Fixture".into(), passage: String::new() }); }
+        for i in 0..3 { log.feed.set_height(i, 200.0); }
+        log.event(AnswerEvent::Text("Streaming".into()), None);
+        log.feed.set_height(3, 60.0);
+        assert_eq!(log.feed.scroll(), log.feed.max_scroll());
+        let y = log.feed.top(3) - log.feed.scroll();
+        log.feed.set_focus_item(Some(3));
+        log.feed.set_height(3, 260.0);
+        assert_eq!(log.feed.top(3) - log.feed.scroll(), y);
+        assert!(!log.feed.is_stuck());
     }
 
     #[test]
@@ -313,13 +312,13 @@ mod tests {
         });
         let mut log = Log::default();
         log.event(event, None);
-        let mut page = super::super::render::Page::new();
-        page.height = 130.0;
-        log.rows[0].page = Some(page);
-        log.rows[0].top = 550.0;
-        log.max_scroll = 800.0;
-        log.reveal_pending(300.0);
-        assert_eq!(log.scroll, 384.0);
+        log.feed.set_view(300.0);
+        log.feed.set_height(0, 350.0);
+        let next = log.push(Row::User { text: "Later".into(), passage: String::new() });
+        log.feed.set_height(next, 600.0);
+        assert!(log.feed.scroll() > log.feed.top(0));
+        log.reveal_pending();
+        assert_eq!(log.feed.scroll(), log.feed.top(0) + 54.0);
         assert_eq!(log.pending, Some(0));
         assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
     }

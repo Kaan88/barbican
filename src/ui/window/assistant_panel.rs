@@ -25,6 +25,17 @@ enum Hit {
     Copy(usize), Link(view::Piece, usize, usize), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose,
 }
 
+impl Hit {
+    fn feed_row(self) -> Option<usize> {
+        match self {
+            Self::Skip(i) | Self::Approve(i) | Self::Step(i) | Self::Found(i, _) | Self::Draft(i, ..)
+            | Self::Copy(i) | Self::Navigate(i) | Self::HtmlLinks(i) | Self::Undo(i) | Self::DismissUndo(i) => Some(i),
+            Self::Link(piece, ..) => Some(piece.row()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum NavigationScope { Current, Navigating, Superseded }
 

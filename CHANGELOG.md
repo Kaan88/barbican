@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Update the UI toolkit. AI writing help returns focus to its button when dismissed, and the Assistant transcript follows streaming while keeping the focused row in place when it grows.
+
 - Preserve existing group references when merging contacts and keep the split occurrence’s changes when editing this and following events. Verify the Assistant’s chosen address book and account before approval. Refresh All mail settings immediately and retain pending changes from older settings versions.
 
 - Add My other addresses under Account & addresses. Reply all leaves those addresses out, and replies to mail you sent from one go to the original recipients.

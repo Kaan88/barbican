@@ -30,6 +30,10 @@ pub(super) enum Choice { Prompt(MenuItem), Provider(String), Effort(&'static str
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
 pub(super) struct Piece(usize, usize, usize);
 
+impl Piece {
+    pub(super) fn row(self) -> usize { self.0 }
+}
+
 #[derive(Clone, Copy)]
 struct TextSelection {
     anchor: (Piece, usize),
@@ -681,6 +685,7 @@ impl Shell {
         let busy = self.ai.run.is_some();
         let size = self.m.text;
         let provider = self.ai.provider();
+        let has_keyboard = self.focus.is_focused(Fid::Assistant);
         let ai = &mut self.ai;
         let passage = ai.selection.as_ref().filter(|p| Some(p.reader_row.as_str()) == row);
         let selection = passage.map(|p| ai.log.safe_text(&p.text));
@@ -707,6 +712,11 @@ impl Shell {
             cx.focused() || self.background);
         let body = Rect::new(panel.x, log_top, panel.w, (log_bottom - log_top).max(0.0));
         paint.view.body = body;
+        let focus_item = paint.view.focus.filter(|_| has_keyboard).and_then(Hit::feed_row);
+        log.feed.set_focus_item(focus_item);
+        log.feed.set_view(body.h);
+        let typing = busy && log.pending.is_none() && !log.rows.is_empty();
+        log.feed.set_tail(if typing { 20.0 } else { 0.0 });
         let log_clip = paint.p.clip(body);
         if log.rows.is_empty() {
             paint.empty(body, subject.is_some(), provider.is_some(), ai.settings.lookups);
@@ -719,10 +729,6 @@ impl Shell {
                 log.dirty = Some(0);
             }
             if let Some(first) = log.dirty.take() {
-                let mut y = first.checked_sub(1).map_or(12.0, |i| {
-                    let previous = &log.rows[i];
-                    previous.top + previous.page.as_ref().map_or(0.0, |p| p.height) + log::GAP
-                });
                 for (i, entry) in log.rows.iter_mut().enumerate().skip(first) {
                     let failure = paint.view.draft_failure.as_ref().filter(|(row, ..)| *row == i)
                         .map(|(_, n, action, message)| (*n, *action, message.as_str()));
@@ -733,28 +739,22 @@ impl Shell {
                     } else {
                         entry.page.get_or_insert_with(|| render::row(paint.p, pal, i, &entry.row, width, size, hc, failure))
                     };
-                    entry.top = y;
-                    y += page.height + log::GAP;
+                    log.feed.set_height(i, page.height);
                 }
-                log.end = y;
             }
-            let typing = busy && log.pending.is_none();
-            let extent = log.end + if typing { 20.0 } else { 0.0 };
-            log.resize_view(extent, body.h);
-            if std::mem::take(&mut paint.view.reveal_pending) { log.reveal_pending(body.h); }
-            let first = log.rows.partition_point(|entry| entry.top + entry.page.as_ref().map_or(0.0, |p| p.height) < log.scroll);
-            for (i, entry) in log.rows.iter().enumerate().skip(first) {
-                let y = body.y + entry.top - log.scroll;
-                if y >= body.bottom() { break; }
+            if std::mem::take(&mut paint.view.reveal_pending) { log.reveal_pending(); }
+            for i in log.feed.visible() {
+                let entry = &log.rows[i];
+                let y = log.feed.rect(body, i).y;
                 let failed = matches!(&entry.row, Row::Step { result, .. } if result.is_error);
                 if let Some(page) = &entry.page {
                     paint.items(&page.items, i, 0, (body.x + 12.0, y), body, failed, false);
                 }
             }
             if typing && (paint.view.typing_visible || self.background || !cx.anim().animates()) {
-                paint.p.text(Face::Semibold, size + 2.0, body.x + 12.0, body.y + log.end - log.scroll + 5.0, "…", pal.muted, 40.0);
+                paint.p.text(Face::Semibold, size + 2.0, body.x + 12.0, log.feed.tail_rect(body).y + 5.0, "…", pal.muted, 40.0);
             }
-            paint.scrollbar(body, extent, log.scroll, false, ScrollId::Log);
+            paint.scrollbar(body, log.feed.content() as f32, log.feed.scroll() as f32, false, ScrollId::Log);
 
         }
         paint.p.restore(log_clip);
@@ -1130,7 +1130,7 @@ impl Shell {
     }
 
     fn ai_scroll_to(&mut self, id: ScrollId, offset: f32) {
-        if id == ScrollId::Log { self.ai.log.scroll = offset; }
+        if id == ScrollId::Log { self.ai.log.feed.scroll_to(f64::from(offset)); }
         else { self.ai.view.offsets.insert(id, offset); }
     }
 
@@ -1235,7 +1235,7 @@ impl Shell {
             KeyName::End => f32::INFINITY, KeyName::Home => f32::NEG_INFINITY,
             _ => return false,
         };
-        self.ai.log.scroll_by(delta);
+        self.ai.log.feed.scroll_by(f64::from(delta));
         true
     }
 
@@ -1417,7 +1417,7 @@ impl Shell {
                     self.ai_scroll_to(bar.id, offset);
                     used = offset != before || bar.horizontal;
                 }
-                if !used && self.ai.view.body.contains(pointer.0, pointer.1) { self.ai.log.scroll_by(-dy); }
+                if !used && self.ai.view.body.contains(pointer.0, pointer.1) { self.ai.log.feed.scroll_by(f64::from(-dy)); }
             }
             Event::Text(_) | Event::Preedit(_) if has_keyboard => {}
             // The rail toggles on release and uses the panel's current keyboard focus.

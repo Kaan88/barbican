@@ -2831,3 +2831,12 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The archive review follow-up protects contact-group references during duplicate merges, retains the split occurrence’s exception when editing a recurring event, and verifies the Assistant’s destination before asking for approval. All mail refreshes the current settings tab. Older backups can skip retired keys, and a pending retired setting remains in its original login’s sync journal until acknowledged.
 - Merged `f844c26` and kept My other addresses scoped to the login. The release’s offline suite passed 2,271 unit tests and two integration tests, with 43 ignored.
 - The release built without warnings and passed privacy and parity validation with 53 deferred rows. All 162 probes passed across 20 light and dark captures on the unswitched private desktop, including the All mail Show/Hide regression and My other addresses. Captures are in `../review/img/v34-archive/after-merge-f844c26/`.
+
+## v35-pin6
+
+- Pin `mdshared-ui`, `mdshared-app` and the picture crate `mdshared-text` to toolkit main `562bbfb`.
+- The composer’s AI writing help uses the toolkit popover and returns keyboard focus to the AI button on dismissal. An open language list, edit menu or IME composition handles its own Escape first. An outside press dismisses the card without acting on the control underneath.
+- The Assistant transcript uses the toolkit Feed for variable-height rows and follows streaming at the bottom. A growing row with keyboard focus keeps its position, and incoming approval cards still scroll their controls into view.
+- Keep Reveal and the app’s reader and conversation priming. Windows Graphics Capture returned `0x80070057` on the unswitched private desktop, including when the recorder thread was attached there. Two earlier guarded recordings were stopped when the demo window briefly entered the foreground. There is no valid 44-trial comparison for #239. Ask 7 (#254) is for the next pin.
+- Toolkit audit. Existing Parley text now visibly leans when it needs synthetic italic (#238), with the same layout advances. #225 shares the mixed-checkbox mark and toggle rule with the new table header check. #256 documents the Windows BitBlt limitation without changing the result or the Copy verification. The rich editor pieces, point-aware file drop, and new drawing options are available for their own lanes.
+- On Windows, 2,271 unit tests and both integration tests passed, with 43 ignored. Light and dark review captures are in `../review/img/v35-pin6/`.

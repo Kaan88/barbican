@@ -32,6 +32,7 @@ use mdshared_ui::textarea::Outcome as AreaOutcome;
 use crate::ui::actions;
 use crate::ui::composer_dialog::{Action as DialogAction, Dialog};
 use crate::ui::composer_writing as writing;
+use mdshared_ui::{flyout::{self, Flyout, popover::{Dismiss, Outcome as PopOutcome, Popover}}, submenu::RootAlign};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -150,6 +151,7 @@ struct PendingSend {
 /// The composer's window state that outlives one composer.
 #[derive(Default)]
 pub struct CompState {
+    writing_pop: Option<Popover>,
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
     pub rcpt: Option<Rc<Sources>>,
     /// The identities were asked for with this reply; kept until they arrive (a send before
@@ -1303,8 +1305,14 @@ impl Shell {
         if settings.hidden { return; }
         let mut popup = writing::Popup::new(c.writing_target(), settings, fixture);
         if let Some(job) = popup.open_job(entry) { popup.start(job); }
+        let (w, h) = cx.size();
+        let size = popup.content_size(Rect::new(0.0, 0.0, w, h));
+        let anchor = c.parts_rect(CPart::Ai);
+        self.comp.writing_pop = Some(Popover::new(Flyout::new(anchor, size).align(RootAlign::Right).gap(5.0).padding(13.0)));
+        if self.focus.scope() != Some(Fid::WritingCard) {
+            flyout::open_scope_returning(&mut self.focus, Fid::WritingCard, Fid::Comp(CPart::Ai), Some(Fid::Writing(popup.focus())));
+        }
         c.writing = Some(popup);
-        self.focus.focus(Fid::Comp(CPart::Ai));
         self.tick_writing(cx);
     }
 
@@ -1315,11 +1323,47 @@ impl Shell {
         }
     }
 
+    pub(super) fn close_writing_scope(&mut self) {
+        if let Some(pop) = self.comp.writing_pop.as_mut() { pop.close(); }
+        flyout::close_scope(&mut self.focus, Fid::WritingCard);
+    }
+
+    fn dismiss_writing(&mut self) {
+        self.close_writing_scope();
+        if let Some(c) = self.composer.as_mut() { c.suspend_writing(); }
+    }
+
     pub(super) fn writing_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(pop) = self.comp.writing_pop.as_mut() else { return false };
+        let popup = self.composer.as_mut().and_then(|c| c.writing.as_mut());
+        let inner_open = popup.as_ref().is_some_and(|popup| popup.inner_open() || self.menu.is_some());
+        match pop.on_event(cx, event, inner_open) {
+            PopOutcome::Closed { why, pass_on, .. } => {
+                self.dismiss_writing();
+                self.menu = None;
+                self.tick_writing(cx);
+                return !pass_on && !matches!(why, Dismiss::FocusLost | Dismiss::ChildFocus);
+            }
+            PopOutcome::Swallowed => return true,
+            _ => {}
+        }
         if self.menu.is_some() || self.view != RailItem::Mail { return false; }
-        let Some(c) = self.composer.as_mut() else { return false };
-        let Some(popup) = c.writing.as_mut() else { return false };
-        if matches!(event, Event::Focus(false) | Event::PressLost { .. } | Event::PointerLeave) {
+        let Some(popup) = popup else { return false };
+        if let Event::Key(k) = event {
+            if k.name == Some(KeyName::F(6)) {
+                self.dismiss_writing();
+                return false;
+            }
+            self.focus.key_used();
+            if k.name == Some(KeyName::Tab) && !popup.edit_menu_open() {
+                if !k.repeat && self.focus.tab(k.mods.shift) {
+                    if let Some(Fid::Writing(control)) = self.focus.focused() { popup.focus_control(control); }
+                }
+                cx.request_redraw_all();
+                return true;
+            }
+        } else if matches!(event, Event::Press { .. }) { self.focus.pointer_used(); }
+        if matches!(event, Event::PressLost { .. } | Event::PointerLeave) {
             popup.event(cx, event);
             cx.request_redraw_all();
             return false;
@@ -1330,12 +1374,9 @@ impl Shell {
         }
         match popup.event(cx, event) {
             writing::Action::Stay => {}
-            writing::Action::Close => {
-                c.suspend_writing();
-                self.focus.focus(Fid::Comp(CPart::Body));
-            }
+            writing::Action::Close => self.dismiss_writing(),
             writing::Action::Settings => {
-                c.suspend_writing();
+                self.dismiss_writing();
                 if self.park(cx) {
                     self.open_settings(cx);
                     if let Some(page) = self.settings_page.as_mut() { page.open_id("ai"); }
@@ -1343,8 +1384,10 @@ impl Shell {
             }
             writing::Action::Start(job) => popup.start(job),
             writing::Action::Replace => {
+                let c = self.composer.as_mut().unwrap();
                 let mut popup = c.writing.take().unwrap();
                 if popup.can_replace() && c.apply_writing(&popup.target, popup.result()) {
+                    self.close_writing_scope();
                     self.focus.focus(Fid::Comp(CPart::Body));
                 } else {
                     popup.replace_failed();
@@ -1365,6 +1408,7 @@ impl Shell {
     pub(super) fn tick_writing(&mut self, cx: &mut Cx<'_, Msg>) {
         if let Some(popup) = self.composer.as_mut().and_then(|c| c.writing.as_mut()) {
             popup.tick();
+            self.focus.focus(Fid::Writing(popup.focus()));
             if popup.running() { cx.timer_at(writing::TIMER, writing::tick_after(cx.now())); }
             else { cx.cancel_timer(writing::TIMER); }
         } else { cx.cancel_timer(writing::TIMER); }
@@ -1375,7 +1419,13 @@ impl Shell {
         if self.view != RailItem::Mail { return; }
         if let Some(c) = self.composer.as_mut() {
             let anchor = c.parts_rect(CPart::Ai);
-            if let Some(popup) = c.writing.as_mut() { popup.draw(p, pal, window, anchor); }
+            if let (Some(popup), Some(pop)) = (c.writing.as_mut(), self.comp.writing_pop.as_mut()) {
+                let flyout = pop.flyout_mut();
+                flyout.set_anchor(anchor);
+                flyout.set_content_size(popup.content_size(window));
+                let card = flyout.place_in(window.inset(4.0));
+                popup.draw(p, pal, window, card);
+            }
         }
     }
 
