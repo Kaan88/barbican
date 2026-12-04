@@ -161,7 +161,6 @@ impl Panel {
 
     fn hide(&mut self) {
         self.stop();
-        self.log.close_uncertain_undos();
         self.open = false;
         self.width_hidden = false;
         self.view.hide();
@@ -194,7 +193,6 @@ impl Panel {
 
     fn suspend(&mut self) {
         self.context_changed();
-        self.log.close_uncertain_undos();
         self.open = false;
         self.width_hidden = false;
         self.view.hide();
@@ -225,7 +223,7 @@ impl Panel {
         self.run = None;
         self.conversation = None;
         self.reply = None;
-        self.log = Log::default();
+        self.log.keep_undo_history();
         self.log.set_redactor(self.settings.provider_redactor());
         self.prompt.set_text("");
         self.view.clear_log();
@@ -234,10 +232,8 @@ impl Panel {
 
     fn record_transfer(&mut self, log_id: &Arc<()>, change: tools::mail::MailChange, mail: Arc<AppMail>) -> bool {
         if !Arc::ptr_eq(&self.log.id, log_id) { return false; }
-        let closed = !self.open && change.has_uncertain_undo();
         let row = self.log.push(Row::MailTransfer { change, undo_status: UndoStatus::Ready });
-        if closed { self.log.dismiss_undo(row); }
-        else { self.log.undo_mail.insert(row, mail); }
+        self.log.undo_mail.insert(row, mail);
         true
     }
 
@@ -755,7 +751,7 @@ impl Shell {
             else { row_identity(&source, &self.ai_sources()).map(|(id, _)| id) };
         self.ai.set_passage(Passage {
             reader_row: reader, source_row: source, subject, message: message.map(Arc::new),
-            text: text.chars().take(context::MAX_PASSAGE).collect(),
+            text: ai::redact::safe_prefix(&self.ai.log.safe_text(text), context::MAX_PASSAGE).to_owned(),
             identity,
         });
         self.ai_focus_pane(cx);
@@ -985,12 +981,13 @@ The project review is on Thursday.".into()),
             "copy the reviewed messages." => (
                 "Copy 14 messages to Shared Projects/Archive", "copy_messages",
                 Some("Destination login: robin@example.test (fixture)\nDestination account: Shared Projects (team)\nDestination folder: /Archive (archive)\n\n"
-                    .to_owned() + &(1..=14).map(|n| format!("review{n}  Full subject {n}")).collect::<Vec<_>>().join("\n")),
+                    .to_owned() + &(1..=14).map(|n| format!("review{n}  Full subject {n}")).collect::<Vec<_>>().join("\n")
+                    + "\n\nUndo moves the copy to Trash in the destination account."),
                 "Copy messages",
             ),
             "delete the reviewed folder." => (
-                "Move the 2 reviewed messages to Trash, then delete the folder Projects, including “Q3 report”, if empty. New mail will keep the folder from being deleted.",
-                "delete_folder", Some("Reviewed folders\n/Projects\n/Projects/Q3 report\n\nUndo restores messages to their original folders if they still exist, or to Inbox.\n\nReviewed message IDs\nreview1\nreview2".into()), "Delete folder",
+                "Remove 2 reviewed messages from Projects, including “Q3 report”. Move only messages with no other folders to Trash, then delete the folder if empty. New mail will keep the folder from being deleted.",
+                "delete_folder", Some("Reviewed folders\n/Projects\n/Projects/Q3 report\n\nUndo restores the original folder memberships and recreates deleted folders as needed.\n\nReviewed message IDs\nreview1\nreview2".into()), "Delete folder",
             ),
             _ => ("Create an enabled masked address on Robin", "create_masked_address",
                 Some("Website: shop.example\nDescription: Shopping updates".into()), "Create address"),

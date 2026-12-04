@@ -72,7 +72,7 @@ impl Conversation {
         // Commit sentContext alongside the user history; a canceled context read
         // cannot prevent a later turn from sending the actual message.
         let mut sent = self.sent.clone();
-        let turn = context::build_user_turn(&mut sent, &super::prompts::now_line(), open, selection, text,
+        let turn = context::build_user_turn(&mut sent, &super::prompts::now_line(), open, &redactor.outgoing_text(selection), text,
             |message| tools::load_open_message(ctx, message)).map_err(|e| {
                 if ctx.signal.is_cancelled() { ProviderError::aborted() } else { ProviderError::new(e) }
             })?;

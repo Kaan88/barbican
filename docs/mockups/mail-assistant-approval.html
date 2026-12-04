@@ -55,13 +55,15 @@ https://meet.example.test/project</pre>
 </div></div>
 <script>
 if (location.search.includes("send-links")) document.querySelector(".assistant-links").open = true;
-if (location.search.includes("transfer-undo")) {
+if (location.search.includes("transfer-undo") || location.search.includes("undo-history")) {
   const prompt = (text) => '<div class="assistant-user">' + text + '</div>';
   const card = (text, control) => '<div class="assistant-card transfer"><div>' + text + '</div>' + control + '</div>';
-  document.querySelector(".assistant-log").innerHTML = prompt("Move messages to projects.") +
+  const uncertain = card("Folder removal for 2 reviewed messages. Some of these may not have moved.", '<button class="btn subtle">Undo</button> <button class="btn subtle">Dismiss</button>');
+  document.querySelector(".assistant-log").innerHTML = location.search.includes("undo-history") ?
+    '<div style="font-size:11px">Undo from previous chats</div>' + uncertain : prompt("Move messages to projects.") +
     card("Moved 2 messages to Alex Morgan/Projects", '<div style="margin-top:4px">Undone</div>') +
     prompt("Show the unconfirmed Trash move.") +
-    card("Trash move for 2 reviewed messages. Some of these may not have moved.", '<button class="btn subtle">Undo</button> <button class="btn subtle">Dismiss</button>');
+    uncertain;
   document.querySelector(".assistant-submit").title = "Send";
   document.querySelector(".assistant-submit").innerHTML = '<svg viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg>';
 }
@@ -73,14 +75,15 @@ const review = {
       "Destination login: robin@example.test (fixture)",
       "Destination account: Shared Projects (team)",
       "Destination folder: /Archive (archive)", "",
-      ...Array.from({length: 14}, (_, i) => "review" + (i + 1) + "  Full subject " + (i + 1))
+      ...Array.from({length: 14}, (_, i) => "review" + (i + 1) + "  Full subject " + (i + 1)), "",
+      "Undo moves the copy to Trash in the destination account."
     ].join("\n"),
     button: "Copy messages"
   },
   "review-folder": {
     prompt: "Delete the reviewed folder.",
-    description: "Move the 2 reviewed messages to Trash, then delete the folder Projects, including “Q3 report”, if empty. New mail will keep the folder from being deleted.",
-    details: "Reviewed folders\n/Projects\n/Projects/Q3 report\n\nUndo restores messages to their original folders if they still exist, or to Inbox.\n\nReviewed message IDs\nreview1\nreview2",
+    description: "Remove 2 reviewed messages from Projects, including “Q3 report”. Move only messages with no other folders to Trash, then delete the folder if empty. New mail will keep the folder from being deleted.",
+    details: "Reviewed folders\n/Projects\n/Projects/Q3 report\n\nUndo restores the original folder memberships and recreates deleted folders as needed.\n\nReviewed message IDs\nreview1\nreview2",
     button: "Delete folder"
   },
   "review-masked": {

@@ -379,8 +379,8 @@ fn transcript(history: &[Entry], redactor: &super::redact::Redactor) -> String {
                 let name = r.name.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
                 let mut content = serde_json::Value::String(r.content.clone());
                 redactor.outgoing_body(&mut content);
-                let text: String = content.as_str().unwrap_or("").chars().take(4000).collect();
-                format!("<tool_result name=\"{name}\">\n{}\n</tool_result>", safe(&text))
+                let text = super::redact::safe_prefix(content.as_str().unwrap_or(""), 4000);
+                format!("<tool_result name=\"{name}\">\n{}\n</tool_result>", safe(text))
             })),
         }
     }

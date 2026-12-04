@@ -2,6 +2,7 @@
 use std::ops::Range;
 
 const MIN_PREFIX: usize = 16;
+const MASKS: [&str; 4] = ["[redacted key]", "•••", "***", "███"];
 
 use serde_json::Value;
 
@@ -84,9 +85,16 @@ impl Redactor {
     }
 
     fn redact(&self, text: &str, prefixes: bool, preferred_mask: &str) -> String {
-        let mut hits = self.hits(text, prefixes);
+        self.replace_hits(text, self.hits(text, prefixes), prefixes, preferred_mask)
+    }
+
+    fn mask<'a>(&self, preferred: &'a str) -> &'a str {
+        [preferred, "•••", "***", "███", ""].into_iter().find(|mask| !self.contains_key(mask)).unwrap()
+    }
+
+    fn replace_hits(&self, text: &str, mut hits: Vec<Range<usize>>, prefixes: bool, preferred_mask: &str) -> String {
         if hits.is_empty() { return text.into(); }
-        let mask = [preferred_mask, "•••", "***", "███", ""].into_iter().find(|mask| !self.contains_key(mask)).unwrap();
+        let mask = self.mask(preferred_mask);
         hits.sort_unstable_by_key(|r| r.start);
         let (mut out, mut end) = (String::new(), 0);
         for hit in hits {
@@ -109,6 +117,29 @@ impl Redactor {
 
     pub(super) fn outgoing(&self, text: &str) -> String {
         self.redact(text, false, "[redacted key]")
+    }
+
+    /// Redact the matching source span even when an HTML entity encodes part of a key.
+    pub(super) fn html_source(&self, source: &str) -> String {
+        if !self.has_keys() { return source.into(); }
+        let (decoded, spans) = html_entities(source);
+        let mut hits = self.hits(source, false);
+        let source_offset = |offset, end| {
+            let n = spans.partition_point(|(decoded, _)| decoded.end <= offset);
+            if let Some((decoded, raw)) = spans.get(n).filter(|(decoded, _)| decoded.start <= offset) {
+                if end && decoded.start < offset { raw.end } else { raw.start }
+            } else if n > 0 {
+                let (decoded, raw) = &spans[n - 1];
+                raw.end + (offset - decoded.end)
+            } else { offset }
+        };
+        hits.extend(self.hits(&decoded, false).into_iter().map(|hit| source_offset(hit.start, false)..source_offset(hit.end, true)));
+        let clean = self.replace_hits(source, hits, false, MASKS[0]);
+        // Rendering can also join text across markup. Withhold the part if source
+        // replacement cannot represent that match.
+        if self.contains_key(&html_entities(&clean).0) || self.contains_key(&mail_parser::decoders::html::html_to_text(&clean)) {
+            self.mask(MASKS[0]).into()
+        } else { clean }
     }
 
     pub(super) const PROTOCOL_ERROR: &str =
@@ -287,6 +318,50 @@ impl Redactor {
         }
         self.text(text)
     }
+}
+
+/// Return a UTF-8 byte position that leaves every complete redaction marker intact.
+pub(super) fn marker_boundary(text: &str, cut: usize) -> usize {
+    let mut cut = text.floor_char_boundary(cut.min(text.len()));
+    for marker in MASKS {
+        let start = text.floor_char_boundary(cut.saturating_sub(marker.len()));
+        let end = text.ceil_char_boundary((cut + marker.len()).min(text.len()));
+        if let Some((at, _)) = text[start..end].match_indices(marker)
+            .find(|(at, _)| start + at < cut && start + at + marker.len() > cut) {
+            cut = start + at;
+        }
+    }
+    cut
+}
+
+pub(crate) fn safe_prefix(text: &str, max: usize) -> &str {
+    let cut = text.char_indices().nth(max).map_or(text.len(), |(at, _)| at);
+    &text[..marker_boundary(text, cut)]
+}
+
+fn html_entities(source: &str) -> (String, Vec<(Range<usize>, Range<usize>)>) {
+    static ENTITY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let entity = ENTITY.get_or_init(|| regex::Regex::new(r"&(?:#[xX][0-9a-fA-F]+;?|#[0-9]+;?|[a-zA-Z][a-zA-Z0-9]{0,31};)").unwrap());
+    let mut decoded = String::with_capacity(source.len());
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for raw in entity.find_iter(source) {
+        decoded.push_str(&source[at..raw.start()]);
+        let start = decoded.len();
+        let value = raw.as_str();
+        if let Some(digits) = value.strip_prefix("&#") {
+            let (number, radix) = digits.strip_prefix(['x', 'X']).map_or((digits, 10), |hex| (hex, 16));
+            let number = number.trim_end_matches(';').trim_start_matches('0');
+            decoded.push(u32::from_str_radix(number, radix).ok().and_then(char::from_u32).filter(|ch| *ch != '\0').unwrap_or('\u{fffd}'));
+        } else {
+            let text = mail_parser::decoders::html::html_to_text(value);
+            decoded.push_str(if text.is_empty() { value } else { &text });
+        }
+        spans.push((start..decoded.len(), raw.range()));
+        at = raw.end();
+    }
+    decoded.push_str(&source[at..]);
+    (decoded, spans)
 }
 
 fn embedded_data(text: &str) -> Option<Value> {

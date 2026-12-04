@@ -182,7 +182,8 @@ impl Popup {
             self.error = reason.into();
             return;
         }
-        let Some(prompt) = prompts::build_prompt(&self.target.doc, &self.target.details, &self.settings.instructions, &job) else {
+        let redactor = self.settings.provider_redactor();
+        let Some(prompt) = prompts::build_prompt_redacted(&self.target.doc, &self.target.details, &self.settings.instructions, &job, &redactor) else {
             self.error = prompts::NOTHING_TO_WORK_ON.into();
             return;
         };
@@ -198,7 +199,6 @@ impl Popup {
         self.running = Some(Running { cancel: cancel.clone(), stream: stream.clone() });
         self.blink_from = Instant::now();
         let started = std::thread::Builder::new().name("mdmail-writing".into()).spawn(move || {
-            let redactor = settings.provider_redactor();
             let result = config::complete(&settings, &provider, prompts::COMPOSE_SYSTEM, &prompt, &cancel, &mut |chunk| {
                 let mut stream = stream.lock().unwrap_or_else(|e| e.into_inner());
                 stream.accumulated.push_str(chunk);

@@ -2924,3 +2924,21 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The sign-in and restore workers load credentials, wait for the refresh lock, commit the vault and read the inventory before posting the account view. Cancellation stays responsive up to the point where the worker claims the commit. Settings inventory checks also run on workers.
 - Windows passed 2,288 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All eight probes passed across four light and dark private-desktop captures without taking focus. The off-domain fixture stayed on the form after the first press. Review images are under `../review/img/v35-signinfix/`.
 - Merged origin/main at `cee42bc` and kept both documentation entries. The merged Windows run passed 2,305 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All eight private-desktop sign-in probes passed across four light and dark captures. Review images are under `../review/img/v35-signinfix/merge-cee42bc/`.
+
+## v35-aifix — Assistant read-only review follow-up
+
+- Read and inspect attachment text with the same charset decoder. Oversized, unreadable, and unsupported archive or document attachments require the composer. Tool output decodes encoded headers and redacts HTML source before publication and clipping.
+- Folder deletion keeps memberships outside the reviewed tree and moves messages without another folder to Trash. Undo restores the original memberships and recreates deleted source folders as needed. Undo of a cross-account copy moves the copy to the destination account’s Trash.
+- Undo cards and their reviewed memberships survive a closed panel or a new chat. A state mismatch only discards unconfirmed entries for its own batch. Tool preparation ignores model parameters beginning with an underscore.
+- The lane starts at `df1c8c3`. The full Windows suite passed 2,289 unit tests and two integration tests, with 44 ignored. The release built with zero warnings.
+- All 46 probes passed across 14 light and dark captures. Both Chrome and mdmail launched on unswitched private desktops, and mdmail never took the foreground. The report and composites are under `../review/img/v35-aifix/verified/`.
+
+### Merge of cee42bc7
+
+- Kept the upstream reader and nested-tag notes alongside the Assistant safety notes in PLAN and the changelog. The composer merge keeps redaction and the writing popover's focus-loss behavior.
+- Post-merge Windows verification passed 2,306 unit tests and two integration tests, with 44 ignored. The release built with zero warnings.
+- All 12 writing help, Assistant settings and Undo history probes passed across six light and dark captures on unswitched private desktops. The report and composites are under `../review/img/v35-aifix/merge-cee42bc7/`.
+
+### Merge of ab3ed96f
+
+- Kept the sign-in review and saved-account lifecycle notes alongside the Assistant safety work and the previous merge record.
