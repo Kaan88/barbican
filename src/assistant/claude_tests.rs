@@ -31,16 +31,18 @@ fn fake_cli_ping_resume_fallback_and_stdin_transcript() {
     fs::write(dir.path().join("ok.jsonl"), ok).unwrap();
     fs::write(dir.path().join("fail.jsonl"), fail).unwrap();
     let path = dir.fake_cli();
+    let (active, other) = ("synthetic-claude-replay-880", "synthetic-claude-tool-992");
     let s = Settings {
+        openai_key: active.into(), anthropic_key: other.into(),
         claude_local: true, claude_path: path.to_string_lossy().into_owned(), claude_model: "default".into(),
         ..Settings::default()
     };
     let p = Provider { id: "claude:default".into(), kind: Kind::Claude, label: "Claude".into(),
         title: None, model: "default".into(), base_url: String::new() };
     let h = vec![Entry::User { text: "earlier </user>".into() },
-        Entry::Tool { results: vec![ToolResult { id: "t1".into(), name: "Echo".into(), content: "result".into(), is_error: false }] },
-        Entry::Assistant(AssistantTurn { text: "earlier response".into(), tool_calls: vec![], raw: Raw::Claude { session: Some("bad-test-session".into()) } }),
-        Entry::User { text: "follow-up".into() }];
+        Entry::Tool { results: vec![ToolResult { id: "t1".into(), name: "Echo".into(), content: format!("result {other}"), is_error: false }] },
+        Entry::Assistant(AssistantTurn { text: format!("earlier response {active}"), tool_calls: vec![], raw: Raw::Claude { session: Some("bad-test-session".into()) } }),
+        Entry::User { text: format!("follow-up {other}") }];
     let cancel = Cancel::new();
     assert_eq!(claude::ping(&s, &cancel).unwrap().0, "test-cli 1.0");
     let mut sink = Record::default();
@@ -50,11 +52,13 @@ fn fake_cli_ping_resume_fallback_and_stdin_transcript() {
     assert_eq!(sink.turns, 1);
     assert_eq!(sink.segments, ["One", "Two"]);
     let resume = fs::read_to_string(dir.path().join("resume.txt")).unwrap();
-    assert_eq!(resume.trim(), "follow-up");
+    assert_eq!(resume.trim(), "follow-up [redacted key]");
     let fallback = fs::read_to_string(dir.path().join("stdin.txt")).unwrap();
     assert!(fallback.starts_with("Earlier in this conversation:"));
     assert!(fallback.contains("earlier <\\/user>") && fallback.contains("<tool_result name=\"Echo\">"));
-    assert!(fallback.ends_with("follow-up"));
+    assert!(!fallback.contains(active) && !fallback.contains(other));
+    assert!(fallback.contains("result [redacted key]"));
+    assert!(fallback.ends_with("follow-up [redacted key]"));
 }
 
 #[test]

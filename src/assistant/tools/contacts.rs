@@ -1,6 +1,6 @@
 //! Address books and JSContact cards, including group cards for mailing lists (5.8).
 use super::mail::{check_set, str_arg, Target};
-use super::{json as pretty, obj, records, str_, str_list, Ctx, Outcome, Risk, RiskOf, Tool};
+use super::{json as pretty, obj, records, str_, str_list, Ctx, Outcome, Risk, Tool};
 use serde_json::{json, Map, Value};
 
 const CAP: &str = "urn:ietf:params:jmap:contacts";
@@ -11,11 +11,11 @@ pub(super) fn tools() -> Vec<Tool> {
     let p = || str_("");
     let id = || str_("Contact id returned by search_contacts.");
     let read = |name, description, parameters, run| Tool {
-        name, description, parameters, risk: RiskOf::Fixed(Risk::Read), describe: None,
+        name, description, parameters, risk: Risk::Read, describe: None,
         details: None, confirm_label: None, run: Some(run), timeout_ms: None,
     };
     let change = |name, description, parameters, describe, run| Tool {
-        risk: RiskOf::Fixed(Risk::Change), describe: Some(describe),
+        risk: Risk::Change, describe: Some(describe),
         ..read(name, description, parameters, run)
     };
     vec![
@@ -37,7 +37,7 @@ pub(super) fn tools() -> Vec<Tool> {
                 "organization": p(), "title": p(), "note": p()}), &["id"]), describe_update, update)
         },
         Tool {
-            risk: RiskOf::Fixed(Risk::Confirm), describe: Some(describe_delete),
+            risk: Risk::Confirm, describe: Some(describe_delete),
             confirm_label: Some(|_| Some("Delete contact".into())),
             ..read("delete_contact", "Delete a contact. The user is always asked first.", obj(json!({"id": id()}), &["id"]), delete)
         },

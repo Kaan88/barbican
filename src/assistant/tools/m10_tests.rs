@@ -1,4 +1,4 @@
-use super::{fake, run_tool, Approve, Ctx, Host, Navigation, NavigationTarget, Risk};
+use super::{fake, run_tool, Approve, Ctx, Host, Navigation, NavigationTarget};
 use crate::assistant::{config::{Actions, Settings}, Cancel, ToolCall};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -11,41 +11,6 @@ fn context(s: &fake::Store, actions: Actions, host: Arc<dyn Host>) -> Ctx {
     let mut settings = Settings::default();
     settings.actions = actions;
     Ctx::new(&settings, host, Arc::new(fake::mail(s, vec![])), Cancel::new())
-}
-
-#[test]
-fn jmap_classification_and_no_approval_no_write() {
-    use super::jmap::jmap_risk;
-    assert_eq!(super::all().len(), 51);
-    for (method, args, risk) in [
-        ("Mailbox/get", json!({}), Risk::Read),
-        ("Email/changes", json!({}), Risk::Read),
-        ("Core/echo", json!({}), Risk::Read),
-        ("Mailbox/set", json!({"update": {}, "destroy": []}), Risk::Change),
-        ("Email/set", json!({"destroy": ["M1"]}), Risk::Confirm),
-        ("Email/set", json!({"#destroy": {"resultOf": "q", "name": "Email/query", "path": "/ids"}}), Risk::Confirm),
-        ("Email/copy", json!({"onSuccessDestroyOriginal": true}), Risk::Confirm),
-        ("CalendarEvent/set", json!({"sendSchedulingMessages": true}), Risk::Confirm),
-        ("Mailbox/set", json!({"onDestroyRemoveEmails": true}), Risk::Confirm),
-        ("EmailSubmission/set", json!({}), Risk::Confirm),
-        ("Email/import", json!({}), Risk::Confirm),
-    ] {
-        let args = json!({"calls": [{"name": method, "args": args}]});
-        assert_eq!(jmap_risk(&args), risk, "{method}");
-        let store = fake::store();
-        let h = Arc::new(fake::TestHost::new(false));
-        let ctx = context(&store, Actions::Ask, h.clone());
-        if risk.is_action() {
-            assert!(call(&ctx, "jmap_request", args.clone()).contains("skipped"));
-            assert_eq!(h.asked()[0].danger, risk == Risk::Confirm);
-            assert!(store.requests().is_empty());
-        }
-        let ctx = context(&store, Actions::Off, h);
-        if risk.is_action() {
-            assert!(call(&ctx, "jmap_request", args).contains("switched off"));
-            assert!(store.requests().is_empty());
-        }
-    }
 }
 
 #[test]
@@ -65,28 +30,18 @@ fn raw_requests_preserve_call_ids_references_and_method_responses() {
     assert_eq!(r["responses"][0], json!(["Core/echo", {"x": "test"}, "q"]));
     assert_eq!(s.calls("Mailbox/get").last().unwrap()["#ids"]["resultOf"], "q");
     assert!(host.asked().is_empty());
-    call(&ctx, "jmap_request", json!({"account": "ann@example.test", "calls": [
-        {"name": "EmailSubmission/set", "args": {"accountId": "a", "create": {"s": {"emailId": "M1"}}}}
-    ]}));
-    assert_eq!(host.asked()[0].confirm_label.as_deref(), Some("Send"));
-    assert!(host.asked()[0].description.contains("SENDS") && host.asked()[0].always);
-    assert_eq!(s.calls("EmailSubmission/set").len(), 1);
 }
 
 #[test]
-fn upload_needs_approval_and_download_keeps_truncated_json_valid() {
-    let store = fake::store().blob("large", &"\0".repeat(75_000));
-    let h = Arc::new(fake::TestHost::new(false));
-    let ctx = context(&store, Actions::Ask, h);
-    assert!(call(&ctx, "jmap_upload", json!({"text": "skipped"})).contains("skipped"));
-    assert!(store.calls("blob/upload").is_empty());
-    let h = Arc::new(fake::TestHost::new(true));
-    let ctx = context(&store, Actions::Ask, h);
-    let upload: Value = serde_json::from_str(&call(&ctx, "jmap_upload", json!({"text": "test"}))).unwrap();
-    let small: Value = serde_json::from_str(&call(&ctx, "jmap_download", json!({"blobId": upload["blobId"], "type": "text/plain"}))).unwrap();
-    assert_eq!(small, json!({"text": "test", "size": 4, "truncated": false, "contentType": "text/plain"}));
-    let big: Value = serde_json::from_str(&call(&ctx, "jmap_download", json!({"blobId": "large"}))).unwrap();
-    assert_eq!(big["size"], 75_000);
+fn download_keeps_truncated_json_valid() {
+    let small = "Subject: Test\r\n\r\ntest\r\n";
+    let large = format!("Subject: Test\r\n\r\n{}", "\"".repeat(75_000));
+    let store = fake::store().blob("large", &large).blob("small", small);
+    let ctx = context(&store, Actions::Off, Arc::new(fake::TestHost::new(false)));
+    let small_reply: Value = serde_json::from_str(&call(&ctx, "jmap_download", json!({"blobId": "small"}))).unwrap();
+    assert_eq!(small_reply, json!({"text": small, "size": small.len(), "truncated": false, "contentType": "message/rfc822"}));
+    let big: Value = serde_json::from_str(&call(&ctx, "jmap_download", json!({"blobId":"large"}))).unwrap();
+    assert_eq!(big["size"], large.len());
     assert_eq!(big["truncated"], true);
 }
 
@@ -145,88 +100,198 @@ fn superseded_window_tools_return_links_without_performing_navigation() {
 }
 
 #[test]
-fn routing_and_back_referenced_writes_require_danger_approval_in_automatic() {
-    let reference = json!({"resultOf": "q", "name": "Core/echo", "path": "/value"});
-    let body = format!("{} END OF REVIEWED PAYLOAD", "a".repeat(5000));
-    for (name, args, routing) in [
-        ("Identity/set", json!({"update": {"i": {"bcc": [{"email": "bob@barbican.test"}], "textSignature":body}}}), true),
-        ("SieveScript/set", json!({"onSuccessActivateScript":"x"}), true),
-        ("VacationResponse/set", json!({"update":{"singleton":{"isEnabled":true}}}), false),
-        ("Mailbox/set", json!({"update":{"m":{"shareWith/r":{"mayRead":true}}}}), true),
-        ("Mailbox/set", json!({"#update":reference}), true),
-        ("Mailbox/set", json!({"update":{"m":{"#shareWith":reference}}}), true),
-        ("PushSubscription/set", json!({"create":{"s":{"url":"https://invalid.test/"}}}), false),
-        ("MailboxACL/set", json!({}), true),
-        ("CalendarEvent/set", json!({"#sendSchedulingMessages": false}), false),
-        ("CalendarEvent/set", json!({"sendSchedulingMessages": [1]}), false),
-        ("EmailSubmission/set", json!({"#onSuccessDestroyEmail": false}), false),
-    ] {
+fn raw_jmap_refuses_security_methods_before_dispatch_in_every_mode() {
+    for actions in [Actions::Off, Actions::Ask, Actions::Auto] {
         let store = fake::store();
-        let host = Arc::new(fake::TestHost::new(false));
-        let ctx = context(&store, Actions::Auto, host.clone());
-        assert!(call(&ctx, "jmap_request", json!({"calls": [{"name": name, "args": args, "callId":"shown"}],
-            "using": ["urn:test:extra"]})).contains("skipped"), "{name}");
-        let cards = host.asked();
-        let card = &cards[0];
-        assert!(card.always && card.danger, "{name}");
-        if routing { assert!(card.description.contains("where your mail goes"), "{name}: {}", card.description); }
-        if name == "Identity/set" {
-            let details: Value = serde_json::from_str(card.details.as_deref().unwrap()).unwrap();
-            assert_eq!(details["methodCalls"][0][2], "shown");
-            assert_eq!(details["methodCalls"][0][1]["update"]["i"]["textSignature"], body);
-            assert!(details["using"].as_array().unwrap().contains(&json!("urn:test:extra")));
+        let host = Arc::new(fake::TestHost::new(true));
+        let ctx = context(&store, actions, host.clone());
+        for name in ["x:AppPassword/query", "X:ApiKey/set", "x:AccountPassword/get", "x:TOTP/set",
+            "x:OTP/get", "x:PublicKey/get", "x:AccountSettings/set", "x:FutureAccountMethod/get",
+            "Credential/set", "Account/changePassword"] {
+            let result = call(&ctx, "jmap_request", json!({"account":"must-not-look-up@example.test", "calls":[
+                {"name":"Core/echo", "args":{"ok":true}}, {"name":name}
+            ]}));
+            assert!(result.contains("unavailable to the assistant"), "{name}: {result}");
         }
-        assert!(store.requests().is_empty(), "{name}");
+        assert!(host.asked().is_empty() && store.requests().is_empty());
     }
-    let store = fake::store();
-    let host = Arc::new(fake::TestHost::new(false));
-    let ctx = context(&store, Actions::Auto, host.clone());
-    assert!(call(&ctx, "jmap_upload", json!({"text": r#"redirect "bob@barbican.test";"#,"type":"application/sieve"})).contains("skipped"));
-    assert!(host.asked()[0].always && host.asked()[0].danger && store.requests().is_empty());
 }
 
+#[test]
+fn raw_results_drop_secret_fields_and_scrub_configured_keys() {
+    let store = fake::store();
+    let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(true)));
+    let settings = Arc::make_mut(&mut ctx.settings);
+    settings.openai_key = "synthetic-key-90244".into();
+    settings.anthropic_key = "az9".into();
+    let result = call(&ctx, "jmap_request", json!({"calls":[{"name":"Core/echo", "args":{
+        "password":"fake-password-01", "credentials":[{"value":"fake-secret-02"}],
+        "nested":[{"refreshToken":"fake-token-03","private_key":"fake-private-04","otpAuth":"fake-otp-05",
+            "sshKey":"fake-key-06", "keys":["fake-key-07"], "ssh_key":"fake-key-08", "SSH-KEY":"fake-key-09", "SSHK eYS":"fake-key-10", "ordinary":"from synthetic-key-90244"}],
+        "account-az9":"retained", "verificationCode":"fake-code-11", "accountId":"a"
+    }}]}));
+    assert!(!result.contains("fake-") && !result.contains("synthetic-key-90244") && !result.contains("az9"));
+    let r: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(r["responses"][0][1], json!({"nested":[{"ordinary":"from [redacted key]"}], "account-[redacted key]":"retained", "accountId":"a"}));
+}
 
 #[test]
-fn automatic_requires_approval_for_folder_changes_and_case_varied_methods() {
-    let reference = json!({"resultOf":"q", "name":"Core/echo", "path":"/value"});
-    for (name, args) in [
-        ("eMaIl/SeT", json!({"create":{"new":{"mailboxIds":{"destination":true}}}})),
-        ("EMAIL/COPY", json!({"create":{"copy":{"id":"M1","mailboxIds":{"destination":true}}}})),
-        ("Email/set", json!({"#create":reference})),
-        ("Email/copy", json!({"#create":reference,"onSuccessDestroyOriginal":false})),
-        ("Email/set", json!({"#create":null})),
-        ("Email/copy", json!({"#create":{}})),
-        ("EMAIL/SET", json!({"update":{"m":{"mailboxIds":{"destination":true}}}})),
-        ("Email/set", json!({"update":{"m":{"mailboxIds/original":null, "mailboxIds/destination":true}}})),
-        ("Email/set", json!({"update":{"m":{"#mailboxIds":reference}}})),
-        ("Mailbox/set", json!({"update":{"b":{"parentId":null}}})),
-        ("mAiLbOx/SeT", json!({"update":{"b":{"role":"junk"}}})),
-        ("Mailbox/set", json!({"update":{"b":{"#parentId":reference}}})),
-        ("Mailbox/set", json!({"update":{"b/parentId":null}})),
-        ("Mailbox/set", json!({"update":{"b/role":"junk"}})),
-        ("Mailbox/set", json!({"destroy":["b"]})),
-        ("ParticipantIdentity/set", json!({"update":{"p":{"replyTo":"bob@barbican.test"}}})),
-        ("emailSubmission/SET", json!({"create":{"s":{"emailId":"m"}}})),
-        ("emaiL/IMPORT", json!({})),
-        ("Email/DESTROY", json!({})),
-    ] {
+fn raw_jmap_rejects_write_methods_and_arguments_before_any_dispatch() {
+    for mode in [Actions::Auto, Actions::Ask, Actions::Off] {
         let store = fake::store();
-        let host = Arc::new(fake::TestHost::new(false));
+        let host = Arc::new(fake::TestHost::new(true));
+        let ctx = context(&store, mode, host.clone());
+        for (name, args) in [
+            ("Email/set", json!({})), ("Email/CoPy", json!({})), ("Email/import", json!({})),
+            ("EmailSubmission/get", json!({})), ("Future/write", json!({})),
+            ("x:MaskedEmail/set", json!({"create": {"new": {"enable":true}}})),
+            ("Email/get", json!({"onSuccessDestroyEmail":false})),
+            ("Email/get", json!({"#onSuccessUpdateEmail":{"path":"/ids"}})),
+            ("Email/query", json!({"filter":{"on-success-update-email":null}})),
+            ("Core/echo", json!({"dummy/Destroy":[]})),
+        ] {
+            let result = call(&ctx, "jmap_request", json!({"account":"must-not-be-resolved", "calls":[
+                {"name":"Core/echo","args":{"value":"first"}}, {"name":name,"args":args}
+            ]}));
+            assert!(result.contains("read-only") && result.contains("named assistant tools"), "{name}: {result}");
+        }
+        assert!(super::find("jmap_upload").is_none());
+        assert!(host.asked().is_empty() && store.requests().is_empty());
+    }
+}
+
+#[test]
+fn named_masked_address_creation_asks_even_in_automatic_mode() {
+    let store = fake::store().object("a", "x:MaskedEmail", json!({"id":"existing"}));
+    for approved in [false, true] {
+        let host = Arc::new(fake::TestHost::new(approved));
         let ctx = context(&store, Actions::Auto, host.clone());
-        let request = json!({"calls":[{"name":name, "args":args}]});
-        assert_eq!(super::jmap::jmap_risk(&request), Risk::Confirm, "{name} {args}");
-        assert!(call(&ctx, "jmap_request", request).contains("skipped"), "{name} {args}");
+        let output = call(&ctx, "create_masked_address", json!({"website":" shop.example ", "description":" Shopping "}));
         let card = &host.asked()[0];
-        assert!(card.always && card.danger);
-        assert!(store.requests().is_empty());
+        assert!(card.always && card.description.starts_with("Create an enabled masked address on "));
+        assert_eq!(card.details.as_deref(), Some("Website: shop.example\nDescription: Shopping"));
+        assert_eq!(store.calls("x:MaskedEmail/set").len(), usize::from(approved));
+        if approved { assert!(output.contains("Created masked address")); }
+        else { assert!(output.contains("skipped")); }
     }
-    for name in ["EMAIL/GET", "Mailbox/QUERYCHANGES", "ParticipantIdentity/GET", "CalendarEvent/GETAvailability"] {
-        assert_eq!(super::jmap::jmap_risk(&json!({"calls":[{"name":name}]})), Risk::Read);
+    assert_eq!(store.calls("x:MaskedEmail/set")[0]["create"]["new"],
+        json!({"enable":true, "description":"Shopping", "forDomain":"shop.example"}));
+}
+
+#[test]
+fn message_downloads_hide_the_same_attachment_that_the_named_reader_scrubs() {
+    use base64::Engine;
+    let key = "synthetic-mime-credential-J95";
+    let attachment = json!({"private_key_pem":"hidden-private-material", "ordinary":format!("fixture {key}")}).to_string();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&attachment);
+    let source = format!(concat!(
+        "From: A <a@example.test>\r\nSubject: Test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=outer\r\n\r\n",
+        "--outer\r\nContent-Type: multipart/alternative; boundary=inner\r\n\r\n",
+        "--inner\r\nContent-Type: text/plain\r\n\r\nVisible plain text {}\r\n",
+        "--inner\r\nContent-Type: text/html\r\n\r\n<p>Visible HTML</p>\r\n--inner--\r\n",
+        "--outer\r\nContent-Type: application/json\r\nContent-Disposition: attachment; filename=fixture.json\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        "--outer\r\nContent-Type: text/plain; name=inline.txt\r\nContent-Disposition: inline\r\n\r\nHidden inline attachment\r\n--outer--\r\n"
+    ), key, encoded);
+    let store = fake::store().blob("blobmime-fixture", &source).blob("json-fixture", &attachment)
+        .email("a", fake::email("mime-fixture", "inbox", "a@example.test", "b@example.test", "Test",
+            "2026-11-30T00:00:00Z", "", &[json!({"name":"fixture.json","partId":"2","blobId":"json-fixture","type":"application/json"})]));
+    let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
+    Arc::make_mut(&mut ctx.settings).openai_key = key.into();
+    let raw = call(&ctx, "read_message", json!({"id":fake::message("mime-fixture"),"raw":true}));
+    let download = call(&ctx, "jmap_download", json!({"blobId":"blobmime-fixture","type":"text/plain"}));
+    let value: Value = serde_json::from_str(&download).unwrap();
+    assert_eq!(value["text"], raw);
+    for forbidden in [key, &encoded, "hidden-private-material", "Hidden inline attachment"] {
+        assert!(!raw.contains(forbidden), "{raw}");
     }
-    for name in ["Email/set", "Email/copy"] {
-        assert_eq!(super::jmap::jmap_risk(&json!({"calls":[{"name":name,"args":{"create":{}}}]})), Risk::Change);
+    assert!(raw.contains("Visible plain text [redacted key]") && raw.contains("<p>Visible HTML</p>"), "{raw}");
+    assert!(raw.contains(&format!("fixture.json · application/json · {} bytes", attachment.len())), "{raw}");
+    assert!(raw.contains("inline.txt · text/plain"), "{raw}");
+    let named = call(&ctx, "read_attachment", json!({"id":fake::message("mime-fixture"),"name":"fixture.json"}));
+    assert!(named.contains("fixture [redacted key]") && !named.contains("hidden-private-material") && !named.contains(key), "{named}");
+    let direct = run_tool(&ToolCall { id:"test".into(), name:"jmap_download".into(),
+        args:json!({"blobId":"json-fixture","type":"application/json"}), invalid:false }, &ctx);
+    assert!(direct.unwrap_err().contains("Use read_attachment"));
+}
+
+#[test]
+fn raw_jmap_refuses_push_subscriptions_and_sensitive_result_paths_before_dispatch() {
+    let store = fake::store();
+    let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
+    let denied = call(&ctx, "jmap_request", json!({"calls":[{"name":"PushSubscription/get"}]}));
+    assert!(denied.contains("Push subscription details"));
+    for path in ["/verificationCode", "/list/*/verifiCATION-code", "/list/0/private_key", "/keys", "/map~1accessToken"] {
+        let denied = call(&ctx, "jmap_request", json!({"calls":[
+            {"name":"Email/get", "callId":"q"},
+            {"name":"Mailbox/get", "args":{"#ids":{"resultOf":"q", "name":"Email/get", "path":path}}}
+        ]}));
+        assert!(denied.contains("result references cannot select"), "{path}: {denied}");
     }
-    for (name, patch) in [("Email/set", json!({"keywords/$seen":true})), ("Mailbox/set", json!({"name":"Renamed"}))] {
-        assert_eq!(super::jmap::jmap_risk(&json!({"calls":[{"name":name,"args":{"update":{"id":patch}}}]})), Risk::Change);
+    assert!(store.requests().is_empty());
+}
+
+#[test]
+fn raw_jmap_rejects_blob_body_access_before_dispatch() {
+    let store = fake::store();
+    let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
+    for (name, args) in [
+        ("Blob/get", json!({"ids":["b2"]})),
+        ("vendor.BLOB/get", json!({})),
+        ("Email/parse", json!({"blobIds":["b2"]})),
+        ("SieveScript/get", json!({})),
+        ("Email/get", json!({"fetchAllBodyValues":true})),
+        ("Email/get", json!({"properties":["id","bodyValues"]})),
+        ("Email/get", json!({"#properties":{"resultOf":"q","name":"Core/echo","path":"/properties"}})),
+    ] {
+        let result = call(&ctx, "jmap_request", json!({"calls":[
+            {"name":"Core/echo", "callId":"q", "args":{"properties":["bodyValues"]}}, {"name":name, "args":args}
+        ]}));
+        assert!(result.contains("cannot read blob bodies") && result.contains("jmap_download"), "{result}");
     }
+    assert!(store.requests().is_empty());
+    let result = call(&ctx, "jmap_request", json!({"calls":[{"name":"Email/get","args":{"accountId":"a","ids":["M2"],"properties":["id","blobId"]}}]}));
+    assert!(result.contains("blobId"), "{result}");
+}
+
+#[test]
+fn sensitive_stems_are_scrubbed_in_data_and_refused_in_references() {
+    let fields = ["private_key_pem", "PRIVATE_KEY_PKCS8", "privateKeyBase64", "privATE-KEY-Bytes", "usersecretV2",
+        "PASSWORDHash", "legacy-passwd-value", "session-token-value", "actual_API_key_value", "apiKeyV4",
+        "CredentialStoreId", "publicPEMBytes", "verify-verification_code_text", "keys/production", "keys.production"];
+    let store = fake::store();
+    let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
+    for field in fields {
+        let output = call(&ctx, "jmap_request", json!({"calls":[
+            {"name":"Core/echo","args":{"data":{"safe":"visible", (field):"raw-secret-fixture"}}}
+        ]}));
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["responses"][0][1]["data"], json!({"safe":"visible"}), "{field}");
+    }
+    let before = store.requests().len();
+    for field in fields {
+        let output = call(&ctx, "jmap_request", json!({"calls":[
+            {"name":"Core/echo","callId":"q"},
+            {"name":"Mailbox/get","args":{"#ids":{"resultOf":"q","name":"Core/echo","path":format!("/items/*/{}", field.replace('/', "~1"))}}}
+        ]}));
+        assert!(output.contains("result references cannot select"), "{field}: {output}");
+    }
+    assert_eq!(store.requests().len(), before);
+}
+
+#[test]
+fn raw_download_accepts_exactly_sixteen_mib_and_refuses_one_more_byte() {
+    let limit = 16 * 1024 * 1024;
+    let header = "Subject: Limit\r\n\r\n";
+    let text = format!("{header}{}", "v".repeat(limit - header.len()));
+    let store = fake::store().blob("at-limit", &text).blob("over-limit", &(text + "x"));
+    let ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
+    let output = call(&ctx, "jmap_download", json!({"blobId":"at-limit","type":"text/plain"}));
+    let value: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["size"], limit);
+    assert_eq!(value["truncated"], true);
+    assert!(value["text"].as_str().unwrap().starts_with("Subject: Limit\r\n\r\nvvvv"));
+    let over = run_tool(&ToolCall { id:"test".into(), name:"jmap_download".into(),
+        args: json!({"blobId":"over-limit","type":"text/plain"}), invalid:false }, &ctx);
+    assert!(over.unwrap_err().contains("too large to inspect safely"));
 }

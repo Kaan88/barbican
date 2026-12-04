@@ -1463,7 +1463,7 @@ impl Shell {
     }
 
     fn close_reader_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
-        if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode); }
+        if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode, None); }
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
         self.reader.many_unread = self.sel_unread();
@@ -1554,15 +1554,15 @@ impl Shell {
         self.open_message_in(cx, id, may_mark_read, may_send_receipt, OpenMode::Activate);
     }
 
-    fn reader_context_changed(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+    fn reader_context_changed(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode, next_row: Option<&str>) {
         match mode {
             OpenMode::Activate => self.ai_context_changed(cx),
-            OpenMode::LayoutPreview => self.ai_preview_changed(),
+            OpenMode::LayoutPreview => self.ai_preview_changed(next_row),
         }
     }
 
     fn open_message_in(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool, mode: OpenMode) {
-        if self.reader.guard.current() != Some(id) { self.reader_context_changed(cx, mode); }
+        if self.reader.guard.current() != Some(id) { self.reader_context_changed(cx, mode, Some(id)); }
         // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
@@ -3972,10 +3972,32 @@ fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate
     post::hop(move |sh, cx| sh.session_up(cx, session, load, names));
 }
 
+impl Shell {
+    fn demo_approval_automation(&self) -> bool {
+        self.background && matches!(self.session, Session::Demo { .. })
+    }
+
+    fn approval_input_time(&self, now: std::time::Instant, native: Option<super::code_dialog::InputTime>) -> Option<super::code_dialog::InputTime> {
+        native.or_else(|| self.demo_approval_automation().then(|| super::code_dialog::InputTime::new(now, None)))
+    }
+
+    fn hardware_input() -> bool {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::{GetCurrentInputMessageSource, INPUT_MESSAGE_SOURCE, IMO_HARDWARE};
+            let mut source = INPUT_MESSAGE_SOURCE::default();
+            (unsafe { GetCurrentInputMessageSource(&mut source) }).is_ok() && source.originId == IMO_HARDWARE
+        }
+        #[cfg(not(windows))]
+        true
+    }
+}
+
 impl App for Shell {
     type Message = Msg;
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &mdshared_ui::host::Presented) {
+        self.ai_frame_presented(cx, report);
         let Some(dialog) = self.rx.code.as_mut() else { return };
         let pointer = if self.background { Some(self.pointer) }
             else { super::code_dialog::native_pointer(cx.window(), cx.scale()) };
@@ -4045,6 +4067,8 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        let native = self.ai.native_input.take();
+        self.ai.input = self.approval_input_time(cx.now(), native);
         if let Event::Action(action) = &event {
             use mdshared_ui::a11y::{self, accesskit::Action};
             let control = if action.target_node == a11y::id("reader.assistant") && self.reader_drawer_on() {
@@ -4556,6 +4580,7 @@ impl App for Shell {
         match m {
             Msg::Automation(line, reply) => {
                 if !crate::automation::enabled() { return; }
+                self.ai.native_input = None;
                 if let Some(d) = self.rx.code.as_mut() { d.native_input = None; }
                 if let Some(answer) = self.automation(cx, &line, &reply) { let _ = reply.send(answer); }
             }
@@ -4567,13 +4592,14 @@ impl App for Shell {
     }
 
     fn raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
-        if let Some(d) = self.rx.code.as_mut() {
-            // Stamp the original OS event before host focus reconciliation can dispatch other events.
-            use winit::event::WindowEvent;
-            d.native_input = matches!(event, WindowEvent::KeyboardInput { is_synthetic: false, .. }
-                | WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. })
-                .then(|| crate::ui::code_dialog::InputTime::native(cx.now()));
-        }
+        // Stamp the original OS event before host focus reconciliation can dispatch other events.
+        use winit::event::WindowEvent;
+        let input = matches!(event, WindowEvent::KeyboardInput { is_synthetic: false, .. }
+            | WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. })
+            .then(|| super::code_dialog::InputTime::native(cx.now()));
+        // Window events injected through the OS must not bypass the live approval gate.
+        self.ai.native_input = input.filter(|_| self.demo_approval_automation() || Self::hardware_input());
+        if let Some(d) = self.rx.code.as_mut() { d.native_input = input; }
         if matches!(event, winit::event::WindowEvent::KeyboardInput { event, .. }
             if event.state == winit::event::ElementState::Released
                 && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter)) {
@@ -4581,6 +4607,7 @@ impl App for Shell {
         }
         // the host reduces no move: the window's place is saved after one
         if matches!(event, winit::event::WindowEvent::Moved(_)) {
+            self.ai_window_moved(cx);
             self.timers.arm(Timer::SaveLayout, cx.now());
             self.after(cx);
         }
@@ -4730,7 +4757,7 @@ impl App for Shell {
                 ].into_iter().flatten().chain(self.toast_rects())
                     .filter(|r| r.w > 0.0 && r.h > 0.0 && meets(*r, f.assistant)).collect()
             };
-            self.finish_ai_frame(cx, &f, damage, covered);
+            self.finish_ai_frame(cx, p, &f, damage, covered);
         }
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }

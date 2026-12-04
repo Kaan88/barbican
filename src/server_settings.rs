@@ -314,7 +314,9 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
             } else {
                 out.push(row("text", "server.masked.newsite", "Website (optional)", "The site you will give the address to.", &k.masked_new_site, false));
                 out.push(row("text", "server.masked.newdesc", "Description (optional)", "", &k.masked_new_desc, false));
-                out.push(row("button", "server.masked.create", "", "", "Create masked address", false));
+                let confirm = k.confirm_delete == "masked:create";
+                out.push(row("button", "server.masked.create", "", if confirm { "Mail sent to this new address will be delivered to your account." } else { "" },
+                    if confirm { "Confirm masked address creation" } else { "Create masked address" }, false));
             }
         }
     }
@@ -1204,8 +1206,14 @@ pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&
     }
     match key {
         "server.masked.desc" => { k.masked_desc = value.as_str().unwrap_or("").into(); }
-        "server.masked.newdesc" => { k.masked_new_desc = value.as_str().unwrap_or("").into(); }
-        "server.masked.newsite" => { k.masked_new_site = value.as_str().unwrap_or("").into(); }
+        "server.masked.newdesc" | "server.masked.newsite" => {
+            let text = value.as_str().unwrap_or("");
+            let field = if key.ends_with("newdesc") { &mut k.masked_new_desc } else { &mut k.masked_new_site };
+            if *field != text {
+                *field = text.into();
+                if k.confirm_delete == "masked:create" { k.confirm_delete.clear(); }
+            }
+        }
         _ => {}
     }
     None
@@ -1340,8 +1348,16 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         return Some(noop());
     }
     if key == "server.masked.create" {
-        let (desc, site, no) = { let k = cache.lock().unwrap_or_else(|e| e.into_inner()); (k.masked_new_desc.clone(), k.masked_new_site.clone(), k.masked_no_create) };
-        if no { return Some(None); }
+        let (desc, site) = {
+            let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if k.masked_no_create || k.masked_busy { return Some(None); }
+            if k.confirm_delete != "masked:create" {
+                k.confirm_delete = "masked:create".into();
+                return Some(noop());
+            }
+            k.confirm_delete.clear();
+            (k.masked_new_desc.clone(), k.masked_new_site.clone())
+        };
         return Some(masked_job(cache, "create", move |c| crate::masked::create(c, &desc, &site).map(|_| ())));
     }
     for (prefix, kind) in [("server.masked.savedesc:", "update"), ("server.masked.toggle:", "update"), ("server.masked.delete:", "destroy")] {
@@ -2167,6 +2183,20 @@ mod tests {
         let r = rows("account", &cache_with(q, ids), &crate::settings::Settings::with_prefs(Default::default())).unwrap();
         assert_eq!(r[0].kind.as_str(), "meter");
         assert!(r.iter().any(|x| x.label.as_str() == "Ann" && x.desc.as_str().starts_with("ann@example.test")));
+    }
+
+    #[test]
+    fn masked_settings_create_confirms_the_current_form() {
+        let cache: Shared = Arc::new(Mutex::new(Cache { masked_state: 1, masked_shown: true, ..Cache::default() }));
+        assert!(button("server.masked.create", &cache).is_some());
+        assert!(!cache.lock().unwrap().masked_busy);
+        assert!(keys(&masked_rows(&cache.lock().unwrap())).iter().any(|row| row.ends_with("Confirm masked address creation")));
+        edit("server.masked.newsite", &json!("shop.example"), &cache);
+        assert!(cache.lock().unwrap().confirm_delete.is_empty());
+        assert!(button("server.masked.create", &cache).is_some());
+        assert!(!cache.lock().unwrap().masked_busy);
+        assert!(button("server.masked.create", &cache).is_some());
+        assert!(cache.lock().unwrap().masked_busy);
     }
 
     fn keys(r: &[SettingRow]) -> Vec<String> { r.iter().filter(|x| x.kind.as_str() == "button").map(|x| format!("{}={}", x.key, x.text)).collect() }

@@ -7,6 +7,20 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Keep Assistant Undo available until the server confirms each restore. Inspect text attachments using their declared charset, and show a separate refusal for oversized or unreadable attachments.
+
+- Inspect every Assistant send and draft attachment for configured AI keys, including binary and MIME-encoded attachments. Keep Undo for unconfirmed Trash moves and indicate that some messages may still be in their original folders.
+
+- Refuse Assistant sends and drafts that contain a configured AI key. Recover Undo after a lost Trash-move reply, redact streaming writing previews, and keep clipped approval controls disarmed.
+
+- Redact Assistant transcript content at insertion and provider content before sending. Raw message previews omit attachment payloads. Folder deletion moves reviewed mail to Trash with one Undo, and approval buttons need their own verified screen samples.
+
+- Keep restored messages safe from an earlier Assistant approval and recheck folder paths between deletion batches. Disarm approval buttons when a frame fails to reach the screen. Use one secret scrubber for attachment reads and redact tool activity before it reaches the panel.
+
+- Live Assistant approvals require hardware input and a verified screen. Keep configured keys out of retained conversation turns, scrub JSON attachments before they reach the model, and require a new review when a folder's ancestry changes. Masked-address cards show the website and description separately.
+
+- Raw JMAP is read-only in the assistant. Named actions review the exact messages before folder deletion or cross-account copy, and each confirmed transfer batch offers Undo even after Stop. The assistant redacts provider keys and shows Reply-To and HTML link destinations on send cards.
+
 - Align the Claude Code model and composer language suggestions with their fields, keep formatting aligned with Undo after AI Replace, wait for the Copy code preview to present, and add track paging to calendar import review.
 - Keep Copy code cancellable when presentation cannot be verified, support keyboard shortcuts in the Claude Code model combo, and dismiss the calendar destination menu before scrolling.
 

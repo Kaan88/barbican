@@ -548,8 +548,15 @@ impl Shell {
         });
     }
 
-    /// "New masked address…" in the From menu: one is made on the server and sent from.
+    /// Ask before making a new From address on the server.
     fn new_masked(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.composer.is_some() && !self.comp.masked_making {
+            self.ask_open(super::folder_menu::Ask::MaskedAddress(crate::autosave::gen()));
+            cx.request_redraw_all();
+        }
+    }
+
+    pub(super) fn create_masked(&mut self, cx: &mut Cx<'_, Msg>) {
         let Session::Live { client, .. } = &self.session else {
             if let Some(k) = self.composer.as_mut() { k.note = "Masked addresses need a server that offers them.".into(); k.note_error = true; }
             return cx.request_redraw_all();

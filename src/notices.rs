@@ -14,7 +14,7 @@
 use crate::jmap::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// Bulwark MAX_ENTRIES (stores/notification-center-store.ts:10).
 pub const MAX_ENTRIES: usize = 50;
@@ -420,31 +420,42 @@ impl Queue {
 
 // ---------------- the centre on disk ----------------
 
-static CENTER: Mutex<Option<Center>> = Mutex::new(None);
+#[derive(Default)]
+struct NoticeStore { path: std::path::PathBuf, cache: Mutex<Option<Center>> }
 
-fn path() -> std::path::PathBuf { crate::config_dir().join(FILE) }
-
-/// Run `f` on the centre (read from disk the first time); `save` writes it back (an empty list
-/// removes the file).
-pub fn center<T>(f: impl FnOnce(&mut Center) -> T, save: bool) -> T {
-    let mut g = CENTER.lock().unwrap_or_else(|e| e.into_inner());
-    let c = g.get_or_insert_with(|| std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).map(|v| Center::from_json(&v)).unwrap_or_default());
-    let out = f(c);
-    if save {
-        let _ = save_center(c);
+impl NoticeStore {
+    fn center<T>(&self, f: impl FnOnce(&mut Center) -> T, save: bool) -> T {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let center = cache.get_or_insert_with(|| self.load().unwrap_or_default());
+        let out = f(center);
+        if save { let _ = self.save(center); }
+        out
     }
-    out
+
+    fn load(&self) -> Option<Center> {
+        let data = std::fs::read(&self.path).ok()?;
+        let value = serde_json::from_slice(&data).ok()?;
+        Some(Center::from_json(&value))
+    }
+
+    fn save(&self, center: &Center) -> std::io::Result<()> {
+        if center.entries.is_empty() && center.dismissed.is_empty() && center.pending_acks.is_empty() {
+            return match std::fs::remove_file(&self.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        crate::settings::write_text(&self.path, &center.to_json().to_string())
+    }
 }
 
-fn save_center(c: &Center) -> std::io::Result<()> {
-    if c.entries.is_empty() && c.dismissed.is_empty() && c.pending_acks.is_empty() {
-        return match std::fs::remove_file(path()) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-    }
-    crate::settings::write_text(&path(), &c.to_json().to_string())
+fn notice_store() -> &'static NoticeStore {
+    static STORE: OnceLock<NoticeStore> = OnceLock::new();
+    STORE.get_or_init(|| NoticeStore { path: crate::config_dir().join(FILE), ..NoticeStore::default() })
 }
+
+/// Run the operation on the centre (loaded from disk on first use) and optionally save it.
+pub fn center<T>(f: impl FnOnce(&mut Center) -> T, save: bool) -> T { notice_store().center(f, save) }
 
 /// Add an entry to the centre (warnings and errors, as Bulwark's toasts do).
 /// Without a signed-in session nothing is kept: the list was wiped with the last account.
@@ -474,7 +485,7 @@ pub fn is_calendar_target(t: &str) -> bool { t == "calendar" || t.starts_with("c
 
 /// The last account signed out: the list goes (Bulwark onFullSignOut), the file with the wipe.
 pub fn forget() {
-    *CENTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Center::default());
+    *notice_store().cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(Center::default());
 }
 
 // ---------------- the session's pulls and toast queue ----------------
@@ -575,9 +586,13 @@ pub fn forget_session() {
 }
 
 pub fn begin_pull(c: &std::sync::Arc<Client>) -> Option<PullJob> {
+    let now = c.server_now().map(|t| t.saturating_mul(1_000)).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    begin_pull_at(c, now)
+}
+
+fn begin_pull_at(c: &std::sync::Arc<Client>, now: i64) -> Option<PullJob> {
     let owner = c.state_key();
     if !FLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Flights::default).begin(&owner) { return None; }
-    let now = c.server_now().map(|t| t.saturating_mul(1_000)).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
     let mut pulls = PULLS.lock().unwrap_or_else(|e| e.into_inner());
     let state = pulls.get_or_insert_with(Default::default).entry(owner.clone()).or_default();
     state.begin(c, now);
@@ -623,6 +638,12 @@ fn toast_arrivals(owner: &str, shares: Vec<Value>, events: Vec<Value>, new: &Has
 /// Keep arrivals on disk before allowing a toast or a server acknowledgement. The
 /// state advances only after the history is durable.
 pub fn store_pulled(c: &Client, login: &str, pulled: Pulled, quiet: bool, name_of: impl Fn(&Value) -> Option<String>) -> std::io::Result<()> {
+    store_pulled_in(notice_store(), c, login, pulled, quiet, chrono::Utc::now().timestamp_millis(), name_of)
+}
+
+fn store_pulled_in(store: &NoticeStore, c: &Client, login: &str, pulled: Pulled, quiet: bool, now: i64,
+    name_of: impl Fn(&Value) -> Option<String>) -> std::io::Result<()>
+{
     let owner = c.state_key();
     let mut pulls = PULLS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = pulls.as_mut().and_then(|p| p.get_mut(&owner)) else { return Ok(()) };
@@ -632,7 +653,7 @@ pub fn store_pulled(c: &Client, login: &str, pulled: Pulled, quiet: bool, name_o
     let shares = seen[0].fresh(&owner, shares.unwrap_or_default());
     let events = seen[1].fresh(&owner, events.unwrap_or_default());
     let new = if shares.is_empty() && events.is_empty() { HashSet::new() }
-        else { retain_durable(c, login, &shares, &events, &name_of)? };
+        else { retain_durable(store, c, login, &shares, &events, now, &name_of)? };
     state.seen = seen;
     for (i, cursor) in cursors.into_iter().enumerate() {
         if let Some(cursor) = cursor { state.cursors[i] = cursor; }
@@ -665,17 +686,19 @@ struct PendingAck {
 
 /// Only an individual toast presents the notice itself. Summaries leave their members
 /// on the server until the user opens or dismisses those entries in the bell.
-pub fn shown(mut item: QItem) -> std::io::Result<()> {
+pub fn shown(item: QItem) -> std::io::Result<()> { shown_in(notice_store(), item) }
+
+fn shown_in(store: &NoticeStore, mut item: QItem) -> std::io::Result<()> {
     if !item.detailed { return Ok(()); }
     let Some((kind, id)) = item.members.pop() else { return Ok(()) };
-    center(|c| {
+    store.center(|c| {
         let key = c.visible_to(Some(&item.owner)).find(|entry| server_notice(&entry.id)
             .is_some_and(|(_, _, ty, _, server_id)| ty == kind.ty() && server_id == id))
             .map(|entry| entry.id.clone());
         if let Some(key) = key.filter(|key| !c.pending_acks.contains(key)) {
             let mut next = c.clone();
             next.pending_acks.insert(key);
-            save_center(&next)?;
+            store.save(&next)?;
             *c = next;
         }
         Ok(())
@@ -686,7 +709,11 @@ pub fn shown(mut item: QItem) -> std::io::Result<()> {
 pub enum Interaction { Read, MarkAll, Dismiss, Clear }
 
 pub fn interact(ids: &[String], action: Interaction, save: bool) -> std::io::Result<()> {
-    center(|c| {
+    interact_in(notice_store(), ids, action, save)
+}
+
+fn interact_in(store: &NoticeStore, ids: &[String], action: Interaction, save: bool) -> std::io::Result<()> {
+    store.center(|c| {
         let mut next = c.clone();
         for id in ids {
             if save && matches!(action, Interaction::Read | Interaction::Dismiss)
@@ -699,7 +726,7 @@ pub fn interact(ids: &[String], action: Interaction, save: bool) -> std::io::Res
                 Interaction::Dismiss | Interaction::Clear => next.remove(id),
             }
         }
-        if save { save_center(&next)?; }
+        if save { store.save(&next)?; }
         *c = next;
         Ok(())
     }, false)
@@ -741,7 +768,7 @@ pub fn flush_acknowledgements(c: &std::sync::Arc<Client>) {
             retry |= center(|history| {
                 let mut next = history.clone();
                 for key in confirmed { next.pending_acks.remove(&key); }
-                if save_center(&next).is_err() { return true; }
+                if notice_store().save(&next).is_err() { return true; }
                 *history = next;
                 false
             }, false);
@@ -782,16 +809,16 @@ fn server_notice(id: &str) -> Option<ServerNotice> {
 pub fn notice_login(id: &str) -> Option<String> { server_notice(id).map(|(_, login, _, _, _)| login) }
 
 /// Add exactly one entry per server object and keep existing local read or dismiss state.
-fn retain_durable(c: &Client, login: &str, shares: &[Value], events: &[Value], name_of: &impl Fn(&Value) -> Option<String>)
+fn retain_durable(store: &NoticeStore, c: &Client, login: &str, shares: &[Value], events: &[Value], now: i64,
+    name_of: &impl Fn(&Value) -> Option<String>)
     -> std::io::Result<HashSet<(&'static str, String)>>
 {
     let owner = c.state_key();
     let calendar_account = c.account_for(crate::calendar::CAL);
-    let now = chrono::Utc::now().timestamp_millis();
-    center(|centre| {
+    store.center(|centre| {
         let mut next = centre.clone();
         let added = next.retain_server_notices(&owner, login, &c.account, &calendar_account, shares, events, now, name_of);
-        save_center(&next)?;
+        store.save(&next)?;
         *centre = next;
         Ok(added)
     }, false)
@@ -799,13 +826,14 @@ fn retain_durable(c: &Client, login: &str, shares: &[Value], events: &[Value], n
 
 #[cfg(test)]
 pub fn retain_server_notices(c: &Client, login: &str, shares: &[Value], events: &[Value], name_of: impl Fn(&Value) -> Option<String>) {
-    retain_durable(c, login, shares, events, &name_of).expect("persist test fixture notice");
+    retain_durable(notice_store(), c, login, shares, events, chrono::Utc::now().timestamp_millis(), &name_of)
+        .expect("persist test fixture notice");
 }
 
 #[cfg(test)]
 pub(crate) fn reload_test_notice_history() {
     *ACKS.lock().unwrap() = None;
-    *CENTER.lock().unwrap() = None;
+    *notice_store().cache.lock().unwrap() = None;
 }
 
 #[cfg(test)]
@@ -1116,6 +1144,13 @@ mod tests {
 mod session_tests {
     use super::*;
 
+    fn fresh_store() -> NoticeStore {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        NoticeStore { path: crate::config_dir().join(format!("notice-test-{number}")).join(FILE), ..NoticeStore::default() }
+    }
+
     #[test]
     fn a_switched_away_pull_releases_its_slot_even_if_the_same_login_returns() {
         let active = std::sync::Arc::new(Client::fake("https://pull-switch.example.test", "A", &[], |_| panic!("no network")));
@@ -1212,8 +1247,10 @@ mod session_tests {
         let toast = toasts.pop().unwrap();
         assert_eq!(toast.toast.text, "80 notifications while you were away");
         assert_eq!(toast.members.len(), 80);
-        shown(toast).unwrap();
-        assert!(center(|history| history.pending_acks.iter().all(|key|
+        let store = fresh_store();
+        store.save(&c).unwrap();
+        shown_in(&store, toast).unwrap();
+        assert!(store.center(|history| history.pending_acks.iter().all(|key|
             server_notice(key).is_none_or(|(target, ..)| target != owner)), false));
     }
 
@@ -1238,23 +1275,23 @@ mod session_tests {
     #[test]
     fn fresh_notice_is_saved_while_its_acknowledgement_waits_for_the_toast() {
         let c = std::sync::Arc::new(Client::fake("https://notice-order.example.test", "A", &[], |_| panic!("no network")));
-        c.set_server_now(Some(5));
-        let job = begin_pull(&c).unwrap();
+        let store = fresh_store();
+        let job = begin_pull_at(&c, 5_000).unwrap();
         let note = json!({"id": "pending", "created": "1970-01-01T00:00:06Z", "type": "created", "event": {"title": "Meeting"}});
         let batches = [None, Some(Batch { next: Cursor::default(), notes: vec![note] })];
-        store_pulled(&c, "login", Pulled { batches }, false, |_| None).unwrap();
+        store_pulled_in(&store, &c, "login", Pulled { batches }, false, job.now, |_| None).unwrap();
         finish_pull(&job.owner);
-        center(|centre| {
+        store.center(|centre| {
             let entry = centre.visible_to(Some(&job.owner)).find(|e| server_notice(&e.id).is_some_and(|key| key.0 == job.owner)).unwrap();
-            let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path()).unwrap()).unwrap());
+            let saved = store.load().unwrap();
             assert!(saved.entries.contains(entry));
         }, false);
-        let pending = || center(|history| ack_batch(&c, NoticeKind::Event, &history.pending_acks)
+        let pending = || store.center(|history| ack_batch(&c, NoticeKind::Event, &history.pending_acks)
             .iter().any(|(_, id)| id == "pending"), false);
         assert!(!pending());
         let toast = QUEUE.lock().unwrap().as_mut().unwrap().next(Some(&job.owner), true);
         let Next::Show(toast) = toast else { panic!("no queued notice") };
-        shown(toast).unwrap();
+        shown_in(&store, toast).unwrap();
         assert!(pending());
     }
 
@@ -1263,19 +1300,20 @@ mod session_tests {
         let c = Client::fake("https://notice-bulk-read.example.test", "a", &[], |_| panic!("no network"));
         let owner = c.state_key();
         let notes = [json!({"id": "open"}), json!({"id": "dismiss"})];
-        retain_server_notices(&c, "login", &notes, &[], |_| None);
+        let store = fresh_store();
+        retain_durable(&store, &c, "login", &notes, &[], 5_000, &|_| None).unwrap();
         let ids = ["open", "dismiss"].map(|id| format!("notice:{}", json!([owner, "login", "ShareNotification", "a", id])));
-        interact(&ids, Interaction::MarkAll, true).unwrap();
+        interact_in(&store, &ids, Interaction::MarkAll, true).unwrap();
 
-        let saved = Center::from_json(&serde_json::from_slice(&std::fs::read(path()).unwrap()).unwrap());
-        assert!(ids.iter().all(|id| saved.entries.iter().any(|e| &e.id == id && e.read)));
-        let pending = || center(|history| ack_batch(&c, NoticeKind::Share, &history.pending_acks)
+        let saved = store.load().unwrap();
+        assert!(ids.iter().all(|id| saved.entries.iter().any(|e| &e.id == id && e.read && e.time == 5_000)));
+        let pending = || store.center(|history| ack_batch(&c, NoticeKind::Share, &history.pending_acks)
             .into_iter().map(|(_, id)| id).collect::<HashSet<_>>(), false);
         assert!(pending().is_empty());
 
-        interact(&ids[..1], Interaction::Read, true).unwrap();
+        interact_in(&store, &ids[..1], Interaction::Read, true).unwrap();
         assert_eq!(pending(), HashSet::from(["open".into()]));
-        interact(&ids[1..], Interaction::Dismiss, true).unwrap();
+        interact_in(&store, &ids[1..], Interaction::Dismiss, true).unwrap();
         assert_eq!(pending(), HashSet::from(["open".into(), "dismiss".into()]));
     }
 

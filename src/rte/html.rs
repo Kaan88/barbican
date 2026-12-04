@@ -145,6 +145,37 @@ fn attr<'a>(attrs: &'a [(String, String)], k: &str) -> Option<&'a str> {
     attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
 }
 
+/// Link labels and decoded hrefs from the HTML part that will be sent.
+pub(crate) fn outgoing_links(html: &str) -> Vec<(String, String)> {
+    let mut links = Vec::new();
+    let mut active: Option<(String, String)> = None;
+    for token in tokenize(html) {
+        match token {
+            Tok::Open { name, attrs, .. } if name == "a" => {
+                links.extend(active.take());
+                active = attr(&attrs, "href").map(|href| (String::new(), href.to_owned()));
+            }
+            Tok::Open { name, attrs, .. } if name == "area" => {
+                if let Some(href) = attr(&attrs, "href") {
+                    links.push((attr(&attrs, "alt").unwrap_or("").into(), href.into()));
+                }
+            }
+            Tok::Close(name) if name == "a" => links.extend(active.take()),
+            Tok::Text(text) => {
+                if let Some((label, _)) = &mut active { label.push_str(&text); }
+            }
+            Tok::Open { name, attrs, .. } if name == "img" || name == "br" => {
+                if let Some((label, _)) = &mut active {
+                    label.push_str(attr(&attrs, "alt").unwrap_or(" "));
+                }
+            }
+            _ => {}
+        }
+    }
+    links.extend(active);
+    links
+}
+
 fn style_prop(attrs: &[(String, String)], prop: &str) -> Option<String> {
     let st = attr(attrs, "style")?;
     st.split(';').filter_map(|d| d.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case(prop))
