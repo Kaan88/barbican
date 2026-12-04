@@ -109,22 +109,6 @@ fn every_button_row_has_an_action() {
 
 fn acc() -> Account { Account::default() }
 
-#[test]
-fn external_sender_label_is_opt_in() {
-    let key = crate::trust::SENDER_LABEL_KEY;
-    assert!(!settings::default_bool(key));
-    let cfg = crate::ai::Config::default();
-    for (saved, enabled) in [(None, false), (Some(true), true), (Some(false), false)] {
-        let mut prefs = Map::new();
-        if let Some(saved) = saved { prefs.insert(key.into(), json!(saved)); }
-        let s = Settings::with_prefs(prefs);
-        let rows = s.rows("privacy", &cfg, &acc());
-        let mut matching = rows.iter().filter(|r| r.key == key);
-        assert_eq!(matching.next().expect("External label setting").on, enabled);
-        assert!(matching.next().is_none(), "only one External label setting");
-    }
-}
-
 /// What the Appearance page shows for `key`: the chosen option's label.
 fn shown(s: &Settings, key: &str) -> String {
     let r = s.rows("appearance", &crate::ai::Config::default(), &acc()).into_iter().find(|r| r.key == key).unwrap_or_else(|| panic!("no {key} row"));

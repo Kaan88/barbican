@@ -1036,7 +1036,6 @@ pub fn parsed_header(m: &Value) -> crate::msgload::Header {
     }).collect();
     crate::msgload::Header {
         email: m["from"][0]["email"].as_str().unwrap_or("").to_string(),
-        external: crate::message_external(m),
         from,
         to,
         subject: if subject.is_empty() { "(no subject)".into() } else { subject },

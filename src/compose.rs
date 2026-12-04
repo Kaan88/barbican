@@ -1232,23 +1232,11 @@ fn pre_send_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Int
     None
 }
 
-/// Bulwark external-recipient-confirm.tsx: its own stage after the composer's own checks (ORDER 40),
-/// so another warning confirmed first never hides the list of outside recipients. Off unless the
-/// setting is on (decisions.md D-262). `mine`: the user's own addresses.
-fn external_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Intent, mine: &[String]) -> Option<String> {
-    crate::trust::recipient_warning(prefs.bool(crate::trust::RECIPIENT_CONFIRM_KEY, false), &o.to, &o.cc, &o.bcc, &crate::trust::own_domains(mine), retry_advice(intent))
-}
-
-/// Which check raised the warning the user has just seen.
-/// In the order they run: a confirmed stage also covers the ones before it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Stage { Builtin, External }
-
 thread_local! {
     /// The last pre-send warning, the draft (fingerprint) and the action it was raised for. Pressing Send
-    /// again for the same draft AND the same action acknowledges that stage; any change to either makes the
+    /// again for the same draft AND the same action acknowledges the warning; any change to either makes the
     /// check run again, so a hold from a scheduling attempt never authorises a plain Send (or another time).
-    static HELD: std::cell::Cell<Option<(u64, Intent, Stage)>> = const { std::cell::Cell::new(None) };
+    static HELD: std::cell::Cell<Option<(u64, Intent)>> = const { std::cell::Cell::new(None) };
     /// The draft (fingerprint) "Send this message now?" was asked for: the next Send of it goes on,
     /// whatever the status line says by then (an autosave rewrites it).
     static CONFIRM_ASKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -1269,24 +1257,9 @@ fn draft_fingerprint(o: &Outgoing) -> u64 {
     h.finish()
 }
 
-/// The staged send gate: built-in warnings first, then the outside-recipient list. A stage the user already
-/// confirmed for this exact draft is skipped, later stages still run (a confirmed empty-subject warning
-/// does not skip the outside list).
-fn gate(held: Option<(u64, Intent, Stage)>, fp: u64, intent: Intent, builtin: impl FnOnce() -> Option<String>, external: impl FnOnce() -> Option<String>) -> Result<(), (Stage, String)> {
-    let acked = held.filter(|(f, a, _)| *f == fp && *a == intent).map(|(_, _, s)| s);
-    let pending = |s: Stage| acked.is_none_or(|a| a < s);
-    if pending(Stage::Builtin) {
-        if let Some(w) = builtin() { return Err((Stage::Builtin, w)); }
-    }
-    if pending(Stage::External) {
-        if let Some(w) = external() { return Err((Stage::External, w)); }
-    }
-    Ok(())
-}
-
 /// The user has seen a warning for exactly this draft and this action.
 fn acknowledged(fp: u64, intent: Intent) -> bool {
-    HELD.with(|h| h.get()).is_some_and(|(f, a, _)| f == fp && a == intent)
+    HELD.with(|h| h.get()) == Some((fp, intent))
 }
 
 /// What a press of Send (or a scheduled time) leads to.
@@ -1301,7 +1274,7 @@ pub enum SendCheck {
 }
 
 /// Bulwark's checks before a message goes out, staged: recipients, sendConfirmation, the
-/// composer's warnings, then outside recipients. `at`: the scheduled time (Unix ms) or None to
+/// composer's warnings. `at`: the scheduled time (Unix ms) or None to
 /// send now; `status`: the status line shown now (a second press after "Press Send again to send."
 /// confirms). What is typed in the recipient fields is committed to chips first (`f` changes:
 /// show its fields again).
@@ -1335,11 +1308,11 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
     }
     o.read_receipt = o.read_receipt || prefs.bool("requestReadReceiptDefault", false);
     if let Some(h) = o.html.as_mut() { *h = rte::html::without_marks(h); }
-    let held = HELD.with(|h| h.get());
-    let verdict = gate(held, fp, intent, || pre_send_warning(&o, prefs, intent), || external_warning(&o, prefs, intent, &crate::own_addresses()));
-    if let Err((stage, w)) = verdict {
-        HELD.with(|h| h.set(Some((fp, intent, stage))));
-        return SendCheck::Stop(w);
+    if !warned {
+        if let Some(warning) = pre_send_warning(&o, prefs, intent) {
+            HELD.with(|h| h.set(Some((fp, intent))));
+            return SendCheck::Stop(warning);
+        }
     }
     let delay = prefs.prefs.get("sendDelaySeconds").and_then(|v| v.as_u64()).unwrap_or(5);
     clear_acks();
@@ -1751,38 +1724,6 @@ line two"), "{t:?}");
     }
 
     #[test]
-    fn external_recipients_are_confirmed_through_the_same_gate() {
-        let on = crate::settings::Settings::with_prefs(serde_json::json!({"externalRecipientConfirm": true, "attachmentReminderEnabled": false}).as_object().unwrap().clone());
-        let off = crate::settings::Settings::with_prefs(serde_json::json!({"attachmentReminderEnabled": false}).as_object().unwrap().clone());
-        let mine = vec!["me@example.test".to_string()];
-        let mut o = Outgoing::default();
-        o.to = "ann@example.test, Bob <bob@other.test>".into();
-        o.subject = "Hi".into();
-        o.text = "Hello".into();
-        assert!(external_warning(&o, &off, Intent::Send, &mine).is_none(), "off by default");
-        let sending = external_warning(&o, &on, Intent::Send, &mine).unwrap();
-        assert!(sending.contains("bob@other.test (To)") && !sending.contains("ann@example.test") && sending.contains("Press Send again"), "{sending}");
-        let scheduled = external_warning(&o, &on, Intent::Schedule(5), &mine).unwrap();
-        assert!(!scheduled.contains("Press Send") && scheduled.contains("Schedule send again"), "{scheduled}");
-        // an empty subject plus an outside recipient: the subject warning first, then the list
-        o.subject = String::new();
-        let fp = draft_fingerprint(&o);
-        let run = |held: Option<(u64, Intent, Stage)>| gate(held, fp, Intent::Send,
-            || pre_send_warning(&o, &off, Intent::Send), || external_warning(&o, &on, Intent::Send, &mine));
-        assert_eq!(run(None).unwrap_err().0, Stage::Builtin);
-        let e = run(Some((fp, Intent::Send, Stage::Builtin))).unwrap_err();
-        assert_eq!(e.0, Stage::External, "confirming the empty subject must not skip the outside list");
-        assert!(e.1.contains("bob@other.test"), "{}", e.1);
-        assert_eq!(run(Some((fp, Intent::Send, Stage::External))), Ok(()));
-        // with the empty subject allowed, the list is the first and only stop
-        assert_eq!(gate(None, fp, Intent::Send, || None, || external_warning(&o, &on, Intent::Send, &mine)).unwrap_err().0, Stage::External);
-        // a different recipient list is a different draft: asked again
-        let mut o2 = Outgoing::default();
-        o2.to = "carol@third.test".into();
-        assert_ne!(draft_fingerprint(&o2), fp);
-    }
-
-    #[test]
     fn delivered_to_headers() {
         let m = json!({"headers": [
             {"name": "X-Original-To", "value": " a@b.c"},
@@ -2004,39 +1945,22 @@ mod gate_tests {
         assert!(!set_draft_id("d2", gen + 1));
         assert_eq!(take_draft_id().as_deref(), Some("d1"));
     }
-    fn w(s: &str) -> Option<String> { Some(s.to_string()) }
-
-    #[test]
-    fn builtin_warning_does_not_skip_the_outside_list() {
-        // first Send: the built-in warning
-        assert_eq!(gate(None, 1, Intent::Send, || w("empty subject"), || panic!("the outside list runs after the built-in stage")), Err((Stage::Builtin, "empty subject".into())));
-        // second Send on the same draft: built-in confirmed, the outside list still runs and holds
-        assert_eq!(gate(Some((1, Intent::Send, Stage::Builtin)), 1, Intent::Send, || w("empty subject"), || w("outside")), Err((Stage::External, "outside".into())));
-        // third Send: both confirmed
-        assert_eq!(gate(Some((1, Intent::Send, Stage::External)), 1, Intent::Send, || w("empty subject"), || w("outside")), Ok(()));
-    }
-
     #[test]
     fn editing_the_draft_after_a_hold_runs_every_check_again() {
-        assert_eq!(gate(Some((1, Intent::Send, Stage::External)), 2, Intent::Send, || None, || w("outside")), Err((Stage::External, "outside".into())));
-        assert_eq!(gate(Some((1, Intent::Send, Stage::Builtin)), 2, Intent::Send, || w("empty subject"), || None), Err((Stage::Builtin, "empty subject".into())));
+        HELD.with(|h| h.set(Some((1, Intent::Send))));
+        assert!(acknowledged(1, Intent::Send));
+        assert!(!acknowledged(2, Intent::Send));
+        clear_acks();
     }
 
     #[test]
     fn changing_the_action_after_a_hold_runs_every_check_again() {
         let scheduled = Intent::Schedule(1_000);
-        let held = Some((1u64, scheduled, Stage::External));
-        // a plain Send is a different action: the scheduling hold does not authorise it
-        assert_eq!(gate(held, 1, Intent::Send, || None, || w("outside")), Err((Stage::External, "outside".into())));
-        // another time is a different action too
-        assert_eq!(gate(held, 1, Intent::Schedule(2_000), || None, || w("outside")), Err((Stage::External, "outside".into())));
-        // pressing Schedule again for the same draft and time confirms it
-        assert_eq!(gate(held, 1, scheduled, || None, || w("outside")), Ok(()));
-    }
-
-    #[test]
-    fn clean_draft_passes() {
-        assert_eq!(gate(None, 1, Intent::Send, || None, || None), Ok(()));
+        HELD.with(|h| h.set(Some((1, scheduled))));
+        assert!(!acknowledged(1, Intent::Send));
+        assert!(!acknowledged(1, Intent::Schedule(2_000)));
+        assert!(acknowledged(1, scheduled));
+        clear_acks();
     }
 
     #[test]

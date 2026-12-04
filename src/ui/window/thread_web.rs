@@ -128,7 +128,6 @@ pub(super) fn cards_of(open_id: &str, thread: &[Value]) -> (Vec<Card>, String) {
         Card {
             initials: rp::initials(&t.sender),
             email: m["from"][0]["email"].as_str().unwrap_or("").to_string(),
-            from_addresses: mail::from_addresses(m),
             avatar_sender,
             draft: m["keywords"]["$draft"].as_bool() == Some(true),
             received: m["receivedAt"].as_str().unwrap_or("").to_string(),
@@ -288,7 +287,7 @@ impl Shell {
         if !main && (!self.reader.cards.contains_key(&card.id) || stalled) {
             let head = Head {
                 from: card.sender.clone(), email: card.email.clone(), initials: card.initials.clone(), date: card.date.clone(),
-                from_addresses: card.from_addresses.clone(), avatar_sender: card.avatar_sender.clone(), ..Head::default()
+                avatar_sender: card.avatar_sender.clone(), ..Head::default()
             };
             self.reader.cards.entry(card.id.clone()).or_insert_with(|| CardBody::loading(head));
             self.load_card(cx, &card.id);

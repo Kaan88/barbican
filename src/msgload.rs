@@ -211,8 +211,6 @@ pub fn mark_seen(c: &jmap::Client, id: &str) -> Result<(), String> {
 pub struct Header {
     pub from: String,
     pub email: String,
-    /// "External" chip (Bulwark external-sender-chip.tsx).
-    pub external: bool,
     /// "To  ·  Cc: ..." with the user's own addresses as "me".
     pub to: String,
     pub subject: String,
@@ -254,7 +252,6 @@ pub fn header_of(c: &jmap::Client, id: &str, m: &Value, thread: Option<&[Value]>
         None => (None, vec![]),
     };
     Header {
-        external: message_external(m),
         from,
         email,
         to,

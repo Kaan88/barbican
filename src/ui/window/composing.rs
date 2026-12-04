@@ -1629,8 +1629,7 @@ impl Shell {
             SendCheck::Queued => { k.busy = Some("Sending\u{2026}"); }
             SendCheck::Stop(why) => {
                 k.busy = None;
-                let ext: Vec<String> = crate::trust::external_recipients(&f.to, &f.cc, &f.bcc, &k.own_domains).into_iter().map(|r| r.address).collect();
-                k.warn = composer::SendWarn::classify(&why, at, &ext);
+                k.warn = composer::SendWarn::classify(&why, at);
                 let modal = k.warn.is_some();
                 k.note = why; k.note_error = true;
                 // a quit waiting on this send (queued behind a save) is not going to happen
@@ -2420,7 +2419,7 @@ impl Shell {
                 }
             }
             // a setting the checks before sending read (the demo's settings page does not save):
-            // `composer pref externalRecipientConfirm on`
+            // `composer pref attachmentReminderEnabled on`
             "pref" => {
                 let (key, on) = arg.split_once(' ').unwrap_or((arg, "on"));
                 if !self.demo { return "error pref: demo only".into(); }

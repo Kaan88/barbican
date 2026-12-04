@@ -18,7 +18,6 @@ pub struct Card {
     pub id: String,
     pub sender: String,
     pub email: String,
-    pub from_addresses: Vec<String>,
     pub avatar_sender: crate::avatars::Sender,
     pub initials: String,
     pub date: String,

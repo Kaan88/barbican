@@ -669,11 +669,6 @@ fn filter_in_junk(filter: &Value) -> bool {
     filter["inMailbox"].as_str().is_some_and(|id| mailbox_role(id) == "junk")
 }
 
-pub fn from_addresses(m: &Value) -> Vec<String> {
-    m["from"].as_array().into_iter().flatten()
-        .filter_map(|f| f["email"].as_str().map(String::from)).collect()
-}
-
 pub fn in_junk(m: &Value) -> bool {
     m["keywords"]["$junk"] == true || message_roles(m["id"].as_str().unwrap_or(""), m).iter().any(|role| role == "junk")
 }
@@ -727,7 +722,6 @@ pub struct Mail {
     pub hl: bool,
     pub hl_subject: String,
     pub hl_preview: String,
-    pub from_addresses: Vec<String>,
     pub avatar_sender: crate::avatars::Sender,
 }
 
@@ -859,7 +853,6 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         hl: hl.is_some(),
         hl_subject: hl.as_ref().map(|h| h.0.clone()).unwrap_or_default(),
         hl_preview: hl.map(|h| h.1).unwrap_or_default(),
-        from_addresses: from_addresses(m),
         avatar_sender: avatar_sender(m, ctx.junk),
     }
 }
@@ -3144,7 +3137,6 @@ mod tests {
         assert_eq!(a.hl_preview, b.hl_preview, "{what}: hl-preview");
         assert_eq!(a.tags, b.tags, "{what}: tags");
         assert_eq!(a.files, b.files, "{what}: files");
-        assert_eq!(a.from_addresses, b.from_addresses, "{what}: from addresses");
         assert_eq!(a.avatar_sender, b.avatar_sender, "{what}: avatar sender");
     }
 
@@ -3462,7 +3454,6 @@ mod tests {
         vary!("tags", tags, vec![Color::from_argb_u8(255, 1, 1, 1)]);
         vary!("tag-names", tag_names, vec!["Work".to_string()]);
         vary!("files", files, vec!["x.pdf".to_string()]);
-        vary!("from-addresses", from_addresses, vec!["one@example.test".into()]);
         vary!("avatar-sender", avatar_sender, crate::avatars::Sender { junk: true, ..Default::default() });
         for (name, changed) in variants {
             assert!(!same_row(&base, &changed), "same_row misses {name}");

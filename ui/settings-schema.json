@@ -143,25 +143,6 @@
    "rows": [
     {
      "kind": "section",
-     "label": "Outside your organisation",
-     "desc": "Your own domains are those of your identities."
-    },
-    {
-     "kind": "toggle",
-     "label": "Label external senders",
-     "desc": "Shows \"External\" next to senders outside your own domains in the list and reader.",
-     "key": "externalSenderLabel",
-     "default": false
-    },
-    {
-     "kind": "toggle",
-     "label": "Confirm before sending outside",
-     "desc": "Asks before sending to a recipient outside your own domains, and lists them.",
-     "key": "externalRecipientConfirm",
-     "default": false
-    },
-    {
-     "kind": "section",
      "label": "Sender pictures",
      "desc": ""
     },

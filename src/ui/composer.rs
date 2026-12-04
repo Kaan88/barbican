@@ -1430,7 +1430,7 @@ impl Composer {
 
 /// What a send warning is about: the setting its "Don't warn me" check turns off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WarnKind { Subject, Placeholder, Attachment, External, Confirm, Missing }
+pub enum WarnKind { Subject, Placeholder, Attachment, Confirm, Missing }
 
 impl WarnKind {
     pub fn key(self) -> &'static str {
@@ -1438,7 +1438,6 @@ impl WarnKind {
             WarnKind::Subject => "emptySubjectWarningEnabled",
             WarnKind::Placeholder => "placeholderWarningEnabled",
             WarnKind::Attachment => "attachmentReminderEnabled",
-            WarnKind::External => crate::trust::RECIPIENT_CONFIRM_KEY,
             WarnKind::Confirm => "sendConfirmation",
             // asked each time: no setting turns it off
             WarnKind::Missing => "",
@@ -1449,7 +1448,6 @@ impl WarnKind {
             WarnKind::Subject => "Don't warn me about an empty subject again",
             WarnKind::Placeholder => "Don't warn me about placeholders again",
             WarnKind::Attachment => "Don't warn me about attachments again",
-            WarnKind::External => "Don't warn me about recipients outside my organisation again",
             WarnKind::Confirm => "Don't ask before sending again",
             WarnKind::Missing => "",
         }
@@ -1557,8 +1555,7 @@ impl Composer {
 
 impl SendWarn {
     /// The dialog for `check_send`'s stop text, when it is a warning to confirm (not an error).
-    /// `ext`: the recipients outside the organisation, from the parsed recipient lists.
-    pub fn classify(text: &str, at: Option<i64>, ext: &[String]) -> Option<SendWarn> {
+    pub fn classify(text: &str, at: Option<i64>) -> Option<SendWarn> {
         const ADVICE: [&str; 3] = ["Press Send again to send anyway.", "Choose Schedule send again for the same time to schedule anyway.", "Press Send again to send."];
         let adv = ADVICE.iter().find(|a| text.ends_with(*a))?;
         let body = text[..text.len() - adv.len()].trim().to_string();
@@ -1570,11 +1567,7 @@ impl SendWarn {
             (WarnKind::Placeholder, body.clone(), String::new())
         } else if body.starts_with("You mention an attachment") {
             (WarnKind::Attachment, "Mentions an attachment, but no file is attached.".into(), String::new())
-        } else if body.starts_with("This message goes outside your organisation") {
-            let list = ext.join(", ");
-            let n = ext.len().max(1);
-            let title = if n == 1 { "1 recipient is outside your organisation.".to_string() } else { format!("{n} recipients are outside your organisation.") };
-            (WarnKind::External, title, list)
+
         } else {
             return None;
         };
@@ -1618,13 +1611,11 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let Some(w) = c.warn.clone() else { return };
     // the card has a 1 px border; the body and the footer pad from inside it (kit `.dialog`)
     let inner_w = WARN_W - 2.0 * WARN_PAD - 2.0;
-    let sev = if w.kind == WarnKind::External { Severity::Info } else { Severity::Warning };
-    // the row's own icon, as the mockup has them (the attachment's clip, the outside recipients' globe)
+    // the row's own icon, as the mockup has them (the attachment's clip)
     let bar = (w.kind != WarnKind::Confirm).then(|| {
-        let b = InfoBar::new(sev, w.title.clone(), w.msg.clone()).closable(false);
+        let b = InfoBar::new(Severity::Warning, w.title.clone(), w.msg.clone()).closable(false);
         match w.kind {
             WarnKind::Attachment | WarnKind::Missing => b.icon(icons::CLIP),
-            WarnKind::External => b.icon(mdshared_ui::glyph::GLOBE),
             _ => b,
         }
     });
@@ -3114,16 +3105,13 @@ mod tests {
 
     #[test]
     fn send_warnings_are_told_from_errors() {
-        let w = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None, &[]).unwrap();
+        let w = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None).unwrap();
         assert_eq!((w.kind, w.kind.key()), (WarnKind::Subject, "emptySubjectWarningEnabled"));
         // a display name with a comma does not count twice: the parsed list decides
-        let ext = vec!["ivo@example.com".to_string()];
-        let w = SendWarn::classify("This message goes outside your organisation to Petrak, Ivo <ivo@example.com> (To). Press Send again to send anyway.", Some(5), &ext).unwrap();
-        assert_eq!((w.kind, w.title.as_str(), w.msg.as_str(), w.at), (WarnKind::External, "1 recipient is outside your organisation.", "ivo@example.com", Some(5)));
-        let w = SendWarn::classify("Press Send again to send.", None, &[]).unwrap();
+        let w = SendWarn::classify("Press Send again to send.", None).unwrap();
         assert_eq!(w.kind, WarnKind::Confirm);
-        assert!(SendWarn::classify("Add at least one recipient.", None, &[]).is_none());
-        let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None, &[]).unwrap();
+        assert!(SendWarn::classify("Add at least one recipient.", None).is_none());
+        let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None).unwrap();
         assert_eq!(w.focus, Part::WarnBack, "the default button is the safe one");
         w.step(true);
         assert_eq!(w.focus, Part::WarnSend);
@@ -3186,13 +3174,12 @@ mod tests {
         assert!(c.find.is_none());
     }
 
-    /// A composer whose Send raised the outside-recipient warning, laid out as a frame draws it:
+    /// A composer whose Send raised the empty-subject warning, laid out as a frame draws it:
     /// the form's Send and Close under the dialog, the dialog's three parts over it.
     fn warned() -> Composer {
         crate::rte::set_doc(crate::rte::model::Doc::default());
         let mut c = Composer::new("New message", "", &opening("ivo@example.com", "", "Plans"));
-        let ext = vec!["ivo@example.com".to_string()];
-        c.warn = SendWarn::classify("This message goes outside your organisation to ivo@example.com (To). Press Send again to send anyway.", None, &ext);
+        c.warn = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None);
         c.parts.push((Part::Close, Rect::new(900.0, 60.0, 32.0, 32.0)));
         c.parts.push((Part::Send, Rect::new(300.0, 700.0, 96.0, 32.0)));
         c.parts.push((Part::WarnDont, Rect::new(380.0, 400.0, 300.0, 32.0)));
@@ -3392,13 +3379,6 @@ mod tests {
         assert!(o.html.is_none(), "plainTextMode sends text only, inline too");
         assert!(o.text.contains("Thanks") && o.text.contains("> older"));
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
-        // the checks run on the same form: an outside recipient stops the send with its warning
-        crate::set_own_addresses(vec!["me@example.com".into()]);
-        let mut f = c.form();
-        f.typed[0] = "ivo@elsewhere.test".into();
-        f.from_index = -1;
-        let prefs = crate::settings::Settings::with_prefs(serde_json::json!({"externalRecipientConfirm": true, "attachmentReminderEnabled": false}).as_object().unwrap().clone());
-        assert!(matches!(compose::check_send(&mut f, &prefs, None, ""), compose::SendCheck::Stop(_)));
         // the inline reply has the pop out right after Close in the tab order
         assert_eq!(c.stops()[..2], [Part::Close, Part::PopOut]);
         assert!(!opened_reply(&reply_msg()).stops().contains(&Part::PopOut));
@@ -3564,21 +3544,6 @@ mod tests {
         assert!(!plain.stops().contains(&Part::Quote));
     }
 
-    #[test]
-    fn an_outside_recipient_in_a_reply_still_warns_with_the_quote_folded() {
-        let mut c = opened_reply(&reply_msg());
-        type_body(&mut c, "Thanks");
-        c.sync_body();
-        let mut f = c.form();
-        f.typed[0] = "ivo@elsewhere.test".into();
-        f.from_index = -1;
-        crate::set_own_addresses(vec!["me@example.com".into()]);
-        let prefs = crate::settings::Settings::with_prefs(serde_json::json!({"externalRecipientConfirm": true, "attachmentReminderEnabled": false}).as_object().unwrap().clone());
-        match compose::check_send(&mut f, &prefs, None, "") {
-            compose::SendCheck::Stop(why) => assert!(why.contains("outside your organisation"), "{why}"),
-            _ => panic!("an outside recipient is warned about"),
-        }
-    }
 }
 
 #[cfg(test)]
