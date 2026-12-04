@@ -29,8 +29,6 @@ partial, 53 deferred and 60 wont-do.
    download and install still need an end-to-end run [G-087, G-088], including the Hub quit signal.
    The parity file marks the two rows deferred; the work is still wanted.
 
-In progress in another lane: the nested tags switch [S-nestedTags].
-
 ## Archived and deferred
 
 - **Team and organisation features.** Shared mailboxes, shared calendars and address books, file
