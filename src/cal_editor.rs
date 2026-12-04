@@ -202,6 +202,26 @@ pub fn form_rules(f: &Form) -> Value {
     }
 }
 
+const RULE_KEYS: [&str; 2] = ["recurrenceRules", "recurrenceRule"];
+
+fn rule_key(event: &Value) -> &'static str {
+    if event.get(RULE_KEYS[1]).is_some() && event[RULE_KEYS[0]].as_array().is_none_or(Vec::is_empty) {
+        RULE_KEYS[1]
+    } else {
+        RULE_KEYS[0]
+    }
+}
+
+fn rule_value(key: &str, rules: Value) -> Value {
+    if key == RULE_KEYS[1] && rules.is_array() { rules[0].clone() }
+    else if key == RULE_KEYS[0] && rules.is_object() { json!([rules]) }
+    else { rules }
+}
+
+fn rule_edit<'a>(data: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    data.get(key).or_else(|| RULE_KEYS.iter().find_map(|other| data.get(*other)))
+}
+
 /// The event data a save writes (Bulwark EventModal handleSave): every field the editor shows,
 /// and only the status fields the user changed on an existing event. Returns the data and
 /// whether scheduling messages go out.
@@ -272,10 +292,11 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
     }
     // repeat
     let rules = form_rules(f);
+    let key = event.map_or(RULE_KEYS[0], rule_key);
     if !rules.is_null() {
-        d.insert("recurrenceRules".into(), rules.clone());
-    } else if let Some(e) = event.filter(|e| e["recurrenceRules"].as_array().is_some_and(|a| !a.is_empty())) {
-        d.insert("recurrenceRules".into(), Value::Null);
+        d.insert(key.into(), rule_value(key, rules.clone()));
+    } else if let Some(e) = event.filter(|e| !recurrence::rules(e).is_empty()) {
+        d.insert(key.into(), Value::Null);
         if e["recurrenceOverrides"].is_object() { d.insert("recurrenceOverrides".into(), Value::Null); }
         if e["excludedRecurrenceRules"].is_array() { d.insert("excludedRecurrenceRules".into(), Value::Null); }
     }
@@ -287,7 +308,7 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
         d.extend(reminders::build_alerts_patch(event, &f.rows, &f.kept, &f.reserved_alert_ids));
     }
     // guests: only the organizer invites
-    let rule_changed = event.is_some_and(|e| !recurrence::same_rules(&e["recurrenceRules"], &rules));
+    let rule_changed = event.is_some_and(|e| !recurrence::same_rules(&e[key], &rules));
     let moved = match (event, occ) {
         (Some(e), Some((os, oe))) => {
             let new_dur = duration_secs(&duration).unwrap_or(0);
@@ -358,16 +379,18 @@ pub fn override_patch(master: &Value, rid: &str, value: Value) -> Map<String, Va
 /// before, and the overrides from `rid` on go. Returns the patch and what puts the series back.
 pub fn truncate_patch(master: &Value, rid: &str) -> (Map<String, Value>, Map<String, Value>) {
     let split = parse_local(rid).unwrap_or_default();
-    let until = fmt_local(split - Duration::seconds(1));
-    let rules: Vec<Value> = master["recurrenceRules"].as_array().cloned().unwrap_or_default().into_iter().map(|mut r| {
-        r["until"] = json!(until);
-        if let Some(o) = r.as_object_mut() { o.remove("count"); }
-        r
+    let until = fmt_local(split.checked_sub_signed(Duration::seconds(1)).unwrap_or(split));
+    let key = rule_key(master);
+    let rules: Vec<Value> = recurrence::rules(master).iter().filter_map(|r| {
+        let mut r = r.as_object()?.clone();
+        r.insert("until".into(), json!(until));
+        r.remove("count");
+        Some(Value::Object(r))
     }).collect();
     let mut patch = Map::new();
-    patch.insert("recurrenceRules".into(), Value::Array(rules));
+    patch.insert(key.into(), rule_value(key, Value::Array(rules)));
     let mut restore = Map::new();
-    restore.insert("recurrenceRules".into(), master["recurrenceRules"].clone());
+    restore.insert(key.into(), master[key].clone());
     let mut removed = false;
     if let Some(m) = master["recurrenceOverrides"].as_object() {
         for k in m.keys() {
@@ -389,22 +412,24 @@ pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me
     if master["useDefaultAlerts"] != true && master["alerts"].is_object() { n.insert("alerts".into(), master["alerts"].clone()); }
     if master["participants"].is_object() { n.insert("participants".into(), master["participants"].clone()); }
     if master["organizerCalendarAddress"].is_string() { n.insert("organizerCalendarAddress".into(), master["organizerCalendarAddress"].clone()); }
-    let rule_changed = data.get("recurrenceRules").is_some_and(|r| !recurrence::same_rules(r, &master["recurrenceRules"]));
+    let key = rule_key(master);
+    let changed_rule = rule_edit(data, key).filter(|r| !recurrence::same_rules(r, &master[key]));
     for (k, v) in data {
-        if k == "recurrenceRules" || k == "recurrenceOverrides" || k == "excludedRecurrenceRules" { continue; }
+        if RULE_KEYS.contains(&k.as_str()) || k == "recurrenceOverrides" || k == "excludedRecurrenceRules" { continue; }
         if v.is_null() { n.remove(k); } else { n.insert(k.clone(), v.clone()); }
     }
-    let rules = if rule_changed { data["recurrenceRules"].clone() } else {
+    let rules = if let Some(rule) = changed_rule { rule.clone() } else {
         let start = master["start"].as_str().and_then(parse_local).unwrap_or_default();
         let split = parse_local(rid).unwrap_or_default();
-        Value::Array(master["recurrenceRules"].as_array().cloned().unwrap_or_default().into_iter().map(|mut r| {
+        Value::Array(recurrence::rules(master).iter().cloned().map(|mut r| {
             if let Some(c) = r["count"].as_i64() {
                 r["count"] = json!((c - recurrence::occurrences_before(start, &Rule::parse(&r), split)).max(1));
             }
             r
         }).collect())
     };
-    if !rules.is_null() { n.insert("recurrenceRules".into(), rules); }
+    let rules = rule_value(key, rules);
+    if !rules.is_null() { n.insert(key.into(), rules); }
     if !n.contains_key("start") { n.insert("start".into(), json!(rid)); }
     n.insert("uid".into(), json!(calendar::new_uid()));
     n.insert("@type".into(), json!("Event"));
@@ -422,9 +447,10 @@ pub fn series_update(master: &Value, occ_start: NaiveDateTime, data: &Map<String
         (Some(ns), Some(ms)) if ns != occ_start => { d.insert("start".into(), json!(fmt_local(ms + (ns - occ_start)))); }
         _ => { d.remove("start"); }
     }
-    if d.get("recurrenceRules").is_some_and(|r| recurrence::same_rules(r, &master["recurrenceRules"])) {
-        d.remove("recurrenceRules");
-    }
+    let key = rule_key(master);
+    let change = rule_edit(&d, key).filter(|r| !recurrence::same_rules(r, &master[key])).cloned();
+    for k in RULE_KEYS { d.remove(k); }
+    if let Some(change) = change { d.insert(key.into(), rule_value(key, change)); }
     d
 }
 
@@ -471,7 +497,7 @@ pub fn occurrence_of(e: &Value, rid: Option<&str>) -> (NaiveDateTime, NaiveDateT
 /// The editor's repeat choice for an event's first rule: 0 none, 1 daily, 2 weekly, 3 monthly,
 /// 4 yearly, 5 custom (with the rule).
 pub fn repeat_choice(e: &Value) -> (i32, Option<Rule>) {
-    match e["recurrenceRules"].as_array().and_then(|a| a.first()).map(Rule::parse) {
+    match recurrence::rules(e).first().map(Rule::parse) {
         None => (0, None),
         Some(r) if r.is_simple() => (match r.freq.as_str() { "daily" => 1, "weekly" => 2, "monthly" => 3, _ => 4 }, None),
         Some(r) => (5, Some(r)),
@@ -836,6 +862,34 @@ mod tests {
         let s = series_update(&master, dt("2026-11-04T09:00:00"), &d2);
         assert_eq!(s["start"], "2026-11-02T09:30:00");
         assert!(s.get("recurrenceRules").is_none());
+    }
+
+    #[test]
+    fn jscalendar_2_editor_and_split_preserve_the_singular_rule() {
+        let simple = json!({"recurrenceRule":{"frequency":"weekly"}});
+        assert_eq!(repeat_choice(&simple).0, 2);
+        let master = json!({"id":"e", "title":"Weekly", "start":"2026-12-01T09:00:00", "duration":"PT1H",
+            "recurrenceRule":{"frequency":"weekly", "count":4}});
+        let (repeat, rule) = repeat_choice(&master);
+        assert_eq!(repeat, 5);
+        assert_eq!(rule.as_ref().unwrap().count, Some(4));
+        let split = "2026-12-08T09:00:00";
+        let (truncated, restore) = truncate_patch(&master, split);
+        assert_eq!(truncated["recurrenceRule"]["until"], "2026-12-08T08:59:59");
+        assert_eq!(restore["recurrenceRule"], master["recurrenceRule"]);
+        assert!(truncated.get("recurrenceRules").is_none());
+        let mut edit = form();
+        edit.repeat = repeat;
+        edit.custom = rule;
+        let (data, _) = build_data(&edit, Some(&master), None);
+        assert_eq!(data["recurrenceRule"]["frequency"], "weekly");
+        assert!(data.get("recurrenceRules").is_none());
+        let following = following_series(&master, split, &data, &[]);
+        assert_eq!(following["recurrenceRule"]["count"], 3);
+        assert!(following.get("recurrenceRules").is_none());
+        edit.repeat = 0;
+        let (data, _) = build_data(&edit, Some(&master), None);
+        assert!(data["recurrenceRule"].is_null());
     }
 
     #[test]

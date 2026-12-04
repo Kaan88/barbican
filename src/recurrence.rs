@@ -241,14 +241,15 @@ fn nth_label(n: i64) -> String {
 /// out and parts at their default are the same, by-lists in any order.
 pub fn same_rules(a: &Value, b: &Value) -> bool {
     let norm = |v: &Value| -> Vec<String> {
-        let mut out: Vec<String> = v.as_array().map(|a| a.iter().map(|r| {
+        let rules = if v.is_object() { std::slice::from_ref(v) } else { v.as_array().map(Vec::as_slice).unwrap_or_default() };
+        let mut out: Vec<String> = rules.iter().map(|r| {
             let mut r = Rule::parse(r);
             r.by_day.sort_by_key(|(d, n)| (d.num_days_from_monday(), *n));
             r.by_month_day.sort();
             r.by_month.sort();
             r.by_set_pos.sort();
             format!("{:?}", r)
-        }).collect()).unwrap_or_default();
+        }).collect();
         out.sort();
         out
     };
@@ -304,14 +305,14 @@ fn apply_set_pos(mut v: Vec<NaiveDateTime>, pos: &[i64]) -> Vec<NaiveDateTime> {
 /// Occurrence starts (wall clock of the event's zone) of one rule from `start`, up to `to`
 /// (exclusive). The start itself is always the first occurrence (RFC 5545 §3.8.5.3; COUNT counts it).
 pub fn rule_starts(start: NaiveDateTime, r: &Rule, to: NaiveDateTime, max: usize) -> Vec<NaiveDateTime> {
-    rule_starts_in(start, r, start, to, max)
+    rule_starts_in(start, r, start, to, max).0
 }
 
-fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: NaiveDateTime, max: usize) -> Vec<NaiveDateTime> {
+fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: NaiveDateTime, max: usize) -> (Vec<NaiveDateTime>, bool) {
     let mut out = Vec::new();
-    if start >= to || from >= to || max == 0 { return out; }
+    if start >= to || from >= to || max == 0 { return (out, false); }
     if start >= from { out.push(start); }
-    if r.count == Some(1) { return out; }
+    if r.count == Some(1) { return (out, false); }
     let t = start.time();
     let mut n = 1i64;
     let interval = r.interval.max(1);
@@ -325,8 +326,9 @@ fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: Naive
         "yearly" => years, _ => 0,
     };
     let first = if r.count.is_some() { 0 } else { (elapsed / interval - 1).max(0) };
-    'outer: for period in first..first.saturating_add(20_000) {
-        if out.len() >= max { break; }
+    'outer: for offset in 0..=20_000 {
+        if offset == 20_000 { return (out, true); }
+        let Some(period) = first.checked_add(offset) else { break };
         let Some(step) = period.checked_mul(interval) else { break };
         let cands: Vec<NaiveDateTime> = match r.freq.as_str() {
             "daily" => {
@@ -385,13 +387,16 @@ fn rule_starts_in(start: NaiveDateTime, r: &Rule, from: NaiveDateTime, to: Naive
         };
         for c in cands {
             if c <= start { continue; }
-            if past(c) || r.count.is_some_and(|k| n >= k) || out.len() >= max { break 'outer; }
+            if past(c) || r.count.is_some_and(|k| n >= k) { break 'outer; }
             n += 1;
-            if c >= from { out.push(c); }
+            if c >= from {
+                if out.len() >= max { return (out, true); }
+                out.push(c);
+            }
         }
         if r.count.is_some_and(|k| n >= k) { break; }
     }
-    out
+    (out, false)
 }
 
 /// One occurrence of an event: its start and end on the event's own clock, its recurrence id
@@ -416,24 +421,35 @@ pub fn event_duration(e: &Value) -> Duration {
 /// zone). Excluded overrides are left out, overrides that move an occurrence are applied and
 /// override dates no rule gives are added.
 pub fn occurrences(e: &Value, from: NaiveDateTime, to: NaiveDateTime) -> Vec<Occurrence> {
-    let Some(start) = e["start"].as_str().and_then(parse_local) else { return vec![] };
+    occurrences_with_limit(e, from, to).0
+}
+
+pub(crate) fn occurrences_with_limit(e: &Value, from: NaiveDateTime, to: NaiveDateTime) -> (Vec<Occurrence>, bool) {
+    let Some(start) = e["start"].as_str().and_then(parse_local) else { return (vec![], false) };
     let dur = event_duration(e);
     let rules = rules(e);
     let excluded = e["excludedRecurrenceRules"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut limited = rules.len() + excluded.len() > MAX_RULES;
     let mut overrides = HashMap::new();
     if let Some(raw) = e["recurrenceOverrides"].as_object() {
+        limited |= raw.len() > MAX_OVERRIDES;
         for (key, value) in raw.iter().take(MAX_OVERRIDES) {
             if let Some(date) = parse_local(key) { overrides.entry(date).or_insert(value); }
         }
     }
     let overlap = |s, end| s < to && (end > from || (s == end && s >= from));
     if rules.is_empty() && excluded.is_empty() && overrides.is_empty() {
-        return start.checked_add_signed(dur).filter(|end| overlap(start, *end))
-            .map(|end| Occurrence { start, end, rid: None, patch: None }).into_iter().collect();
+        return (start.checked_add_signed(dur).filter(|end| overlap(start, *end))
+            .map(|end| Occurrence { start, end, rid: None, patch: None }).into_iter().collect(), limited);
     }
     let lower = from.checked_sub_signed(dur).unwrap_or(NaiveDateTime::MIN);
-    let expand = |rule| rule_starts_in(start, &Rule::parse(rule), lower, to, MAX_STARTS_IN_WINDOW);
-    let mut starts: BTreeSet<_> = rules.iter().take(MAX_RULES).flat_map(expand).collect();
+    let mut expand = |rule: &Value| {
+        limited |= SELECTORS.iter().any(|key| rule.get(*key).and_then(Value::as_array).is_some_and(|s| s.len() > MAX_SELECTOR_ENTRIES));
+        let (starts, bounded) = rule_starts_in(start, &Rule::parse(rule), lower, to, MAX_STARTS_IN_WINDOW);
+        limited |= bounded;
+        starts
+    };
+    let mut starts: BTreeSet<_> = rules.iter().take(MAX_RULES).flat_map(&mut expand).collect();
     if rules.is_empty() { starts.insert(start); }
     let excl: HashSet<_> = excluded.iter().take(MAX_RULES.saturating_sub(rules.len())).flat_map(expand).collect();
     starts.retain(|s| !excl.contains(s));
@@ -448,7 +464,7 @@ pub fn occurrences(e: &Value, from: NaiveDateTime, to: NaiveDateTime) -> Vec<Occ
         overlap(s, end).then(|| Occurrence { start: s, end, rid: Some(fmt_local(rid)), patch: patch.cloned() })
     }).collect();
     out.sort_by_key(|o| o.start);
-    out
+    (out, limited)
 }
 
 /// How many occurrences of `rule` from `series_start` come before `split` (Bulwark
@@ -500,6 +516,21 @@ mod tests {
         assert_eq!(leap.len(), 1);
         assert_eq!(leap[0].rid.as_deref(), Some("2040-02-29T00:00:00"));
         assert!(occurrences(&event, dt("2041-02-27T00:00:00"), dt("2041-03-05T00:00:00")).is_empty());
+    }
+
+    #[test]
+    fn minutely_calendar_expansion_reports_a_truncated_window() {
+        let event = json!({"id":"dense", "start":"2026-12-01T00:00:00", "duration":"PT1M",
+            "recurrenceRule":{"frequency":"minutely"}});
+        let start = dt("2026-12-01T00:00:00");
+        let (got, limited) = occurrences_with_limit(&event, start, dt("2026-12-02T00:00:00"));
+        assert_eq!(got.len(), 1440);
+        assert!(!limited);
+        let (got, limited) = occurrences_with_limit(&event, start, dt("2026-12-06T00:00:00"));
+        assert_eq!(got.len(), MAX_STARTS_IN_WINDOW);
+        assert!(limited);
+        let cp = crate::calendar::cal_prefs_of(&crate::settings::Settings::with_prefs(Default::default()));
+        assert!(crate::calendar::expand_with_limit(&[event], &[], &cp, start.date(), dt("2026-12-06T00:00:00").date()).1);
     }
 
     #[test]

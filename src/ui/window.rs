@@ -743,6 +743,7 @@ impl Shell {
     /// The session's composer and held message go with the session (nothing of one account
     /// may be saved or sent through another).
     fn drop_composer(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.flush_calendar_task(cx);
         // and the settings view, which shows the account's lines (U8)
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if self.composer.take().is_some() { crate::compose::reset(); crate::autosave::reset(); }
@@ -2021,6 +2022,18 @@ impl Shell {
 
     // ---------------- actions ----------------
 
+    fn flush_calendar_task(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.cal_on() { return; }
+        if let Some(act) = self.cal.page.as_mut().map(super::calendar_page::Page::leave_task_field) {
+            self.cal_act(cx, act);
+        }
+    }
+
+    fn set_view(&mut self, cx: &mut Cx<'_, Msg>, view: RailItem) {
+        if view != RailItem::Calendar { self.flush_calendar_task(cx); }
+        self.view = view;
+    }
+
     fn activate(&mut self, cx: &mut Cx<'_, Msg>, t: Target) {
         match t {
             Target::Caption(WinButton::Close) => self.close_window(cx),
@@ -2031,12 +2044,12 @@ impl Shell {
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
             Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
-            Target::Rail(RailItem::Settings) => self.enter_settings(cx),
-            Target::Rail(RailItem::Files) => self.open_files(),
+            Target::Rail(RailItem::Settings) => self.open_settings(cx),
+            Target::Rail(RailItem::Files) => self.open_files(cx),
             Target::Rail(RailItem::Calendar) => self.open_calendar(),
-            Target::Rail(RailItem::Contacts) => self.open_contacts(),
-            Target::Rail(RailItem::Admin) => self.open_admin(),
-            Target::Rail(i) if i.is_view() => { self.leave_settings(); self.view = i; self.status.clear(); }
+            Target::Rail(RailItem::Contacts) => self.open_contacts(cx),
+            Target::Rail(RailItem::Admin) => self.open_admin(cx),
+            Target::Rail(i) if i.is_view() => { self.leave_settings(); self.set_view(cx, i); self.status.clear(); }
             Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
             Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.size().1, cx.high_contrast()); }
             Target::Compose => self.compose_new(cx, "", "", "", "", ""),
@@ -4074,7 +4087,6 @@ impl App for Shell {
             Some(Timer::SaveLayout) => self.save_layout(cx),
             Some(Timer::Prefetch) => self.prefetch_hovered(),
             // the preview's wait or its grace ran out; a grace may hand over to another event's wait
-            Some(Timer::CalImport) => self.cal_import_timeout(cx),
             Some(Timer::CalPeek) => {
                 let (changed, arm) = match self.cal.page.as_mut() { Some(p) => (p.peek_fire(), p.take_peek_arm()), None => (false, None) };
                 if let Some(ms) = arm { self.timers.arm_in(Timer::CalPeek, cx.now(), std::time::Duration::from_millis(ms)); }

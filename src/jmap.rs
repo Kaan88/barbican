@@ -66,12 +66,6 @@ struct Gate { n: std::sync::Mutex<usize>, cv: std::sync::Condvar, max: usize }
 
 struct Permit<'a>(&'a Gate);
 
-type Budget<'a> = Option<&'a dyn Fn() -> R<Duration>>;
-
-fn remaining(budget: Budget<'_>, limit: Duration) -> R<Duration> {
-    budget.map_or(Ok(limit), |get| get().map(|left| left.min(limit)))
-}
-
 impl Gate {
     fn new(max: usize) -> Gate { Gate { n: std::sync::Mutex::new(0), cv: std::sync::Condvar::new(), max: max.max(1) } }
     fn enter(&self) -> Permit<'_> {
@@ -79,16 +73,6 @@ impl Gate {
         while *n >= self.max { n = self.cv.wait(n).unwrap(); }
         *n += 1;
         Permit(self)
-    }
-
-    fn enter_while(&self, budget: Budget<'_>) -> R<Permit<'_>> {
-        let Some(budget) = budget else { return Ok(self.enter()) };
-        let mut n = self.n.lock().unwrap();
-        loop {
-            let wait = budget()?.min(Duration::from_millis(20));
-            if *n < self.max { *n += 1; return Ok(Permit(self)); }
-            n = self.cv.wait_timeout(n, wait).unwrap().0;
-        }
     }
 }
 
@@ -497,11 +481,6 @@ impl Client {
     }
 
     fn post_full(&self, using: &Value, calls: &Value, status: &mut Option<u16>) -> R<Value> {
-        self.post_full_while(using, calls, status, None)
-    }
-
-    fn post_full_while(&self, using: &Value, calls: &Value, status: &mut Option<u16>, budget: Budget<'_>) -> R<Value> {
-        let _ = remaining(budget, Duration::MAX)?;
         #[cfg(test)]
         if let Some(f) = &self.fake { let _ = using; return f(calls).map(|r| json!({"methodResponses": r})); }
         let body = serde_json::to_vec(&json!({ "using": using, "methodCalls": calls })).map_err(e)?;
@@ -514,18 +493,14 @@ impl Client {
         api_url_ok(&self.base, &api)?;
         // the header this request goes out with: a password change may swap it while we wait
         let send_with = |auth: String| {
-            let _p = self.requests.enter_while(budget)?;
-            crate::redirect::send_checked(&api, false, |u| {
-                let req = self.http.post(u).header("Authorization", auth.clone())
-                    .header("Content-Type", "application/json").header("Accept", "application/json").body(body.clone());
-                Ok(match budget { Some(_) => req.timeout(remaining(budget, Duration::from_secs(30))?), None => req })
-            })
+            let _p = self.requests.enter();
+            crate::redirect::send(&api, false, |u| self.http.post(u).header("Authorization", auth.clone())
+                .header("Content-Type", "application/json").header("Accept", "application/json").body(body.clone()))
         };
         let sent = self.auth_header();
         let send = || send_with(self.auth_header());
         let mut resp = send_with(sent.clone())?;
         if resp.status() == 401 && self.oauth.is_some() {
-            let _ = remaining(budget, Duration::MAX)?;
             self.renew()?;
             resp = send()?;
         } else if resp.status() == 401 && retry_after_401(&sent, &self.auth_header()) {
@@ -534,7 +509,7 @@ impl Client {
         }
         if matches!(resp.status().as_u16(), 429 | 503) && read_only(calls) {
             let wait = resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2).min(10);
-            std::thread::sleep(remaining(budget, Duration::from_secs(wait))?);
+            std::thread::sleep(std::time::Duration::from_secs(wait));
             resp = send()?;
         }
         if resp.status().as_u16() >= 400 { *status = Some(resp.status().as_u16()); }
@@ -554,7 +529,7 @@ impl Client {
         trace(calls, &v);
         let known = self.live.read().unwrap()["state"].as_str().map(String::from);
         if let (Some(now), Some(known)) = (v["sessionState"].as_str(), known) {
-            if now != known && budget.is_none() { let _ = self.refresh_session_as(false); }
+            if now != known { let _ = self.refresh_session_as(false); }
         }
         if !v["methodResponses"].is_array() { return Err("Bad JMAP response".into()); }
         Ok(v)
@@ -597,17 +572,6 @@ impl Client {
     pub fn call(&self, calls: Value) -> R<Vec<Value>> {
         let expected = calls.as_array().is_some_and(|a| !a.is_empty());
         let out = self.request(calls)?;
-        Self::checked_responses(out, expected)
-    }
-
-    /// One cancellable JMAP method for the calendar import's shared deadline.
-    pub(crate) fn bounded_call(&self, call: Value, budget: &dyn Fn() -> R<Duration>) -> R<Vec<Value>> {
-        let response = self.post_full_while(&json!(self.caps), &json!([call]), &mut None, Some(budget))?;
-        let out = response["methodResponses"].as_array().cloned().ok_or("Bad JMAP response")?;
-        Self::checked_responses(out, true)
-    }
-
-    fn checked_responses(out: Vec<Value>, expected: bool) -> R<Vec<Value>> {
         if expected && out.is_empty() { return Err("The server returned no method responses.".into()); }
         for r in &out {
             if r[0] == "error" {
@@ -703,8 +667,9 @@ impl Client {
             a["calculateTotal"] = json!(true);
             if a.get("limit").is_none() { a["limit"] = json!(5000); }
             let r = self.call(json!([[method, a, "q"]]))?;
-            let page = r[0][1]["ids"].as_array().cloned().unwrap_or_default();
-            let total = r[0][1]["total"].as_u64().map(|t| t as usize);
+            let response = r.first().filter(|r| r[0] == method).ok_or("The server did not return a query result.")?;
+            let page = response[1]["ids"].as_array().cloned().ok_or("The server did not return query IDs.")?;
+            let total = response[1]["total"].as_u64().map(|t| t as usize);
             if page.is_empty() { break; }
             ids.extend(page);
             if total.is_none_or(|t| ids.len() >= t) || ids.len() > 1_000_000 { break; }
@@ -1636,11 +1601,6 @@ impl Client {
 
     /// Upload a blob into a given account.
     pub fn upload_to(&self, account: &str, data: Vec<u8>, mime: &str) -> R<(String, usize)> {
-        self.upload_to_while(account, data, mime, None)
-    }
-
-    pub(crate) fn upload_to_while(&self, account: &str, data: Vec<u8>, mime: &str, budget: Budget<'_>) -> R<(String, usize)> {
-        let _ = remaining(budget, Duration::MAX)?;
         if data.len() > self.max_upload() {
             return Err(format!("The file is larger than the server allows ({} MB).", self.max_upload() / 1_000_000));
         }
@@ -1659,18 +1619,15 @@ impl Client {
         let mime = if mime.is_empty() { "application/octet-stream" } else { mime };
         self.renew_if_due()?;
         // RFC 8620 §6.1 maxConcurrentUpload
-        let _p = self.uploads.enter_while(budget)?;
+        let _p = self.uploads.enter();
         // a request timeout is a total deadline covering the body; scale it with the size
         // (at least 5 min, allowing ~32 KB/s) so slow links can still upload big files
         let limit = std::time::Duration::from_secs(300u64.max(len as u64 / 32_000));
-        let send = |data: Vec<u8>, auth: String| crate::redirect::send_checked(&url, false, |u| {
-            Ok(self.http.post(u).header("Authorization", auth.clone())
-                .header("Content-Type", mime).timeout(remaining(budget, limit)?).body(data.clone()))
-        });
+        let send = |data: Vec<u8>, auth: String| crate::redirect::send(&url, false, |u| self.http.post(u).header("Authorization", auth.clone())
+            .header("Content-Type", mime).timeout(limit).body(data.clone()));
         let sent = self.auth_header();
         let mut resp = send(data.clone(), sent.clone())?;
         if resp.status() == 401 && self.oauth.is_some() {
-            let _ = remaining(budget, Duration::MAX)?;
             self.renew()?;
             resp = send(data, self.auth_header())?;
         } else if resp.status() == 401 && retry_after_401(&sent, &self.auth_header()) {

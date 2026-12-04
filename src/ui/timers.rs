@@ -63,14 +63,13 @@ pub enum Timer {
     /// The pointer rests on a calendar event: its preview shows (Event hover preview's delay,
     /// `calendar_page::Page::peek_fire`).
     CalPeek,
-    CalImport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy { Coalesce, Debounce, Repeat, Once }
 
 impl Timer {
-    pub const ALL: [Timer; 23] = [Timer::CalPeek, Timer::CalImport, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 22] = [Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::Search, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::Notices, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -98,7 +97,6 @@ impl Timer {
             Timer::Prefetch => "mdmail.prefetch",
             Timer::Tip => "mdmail.tip",
             Timer::CalPeek => "mdmail.cal-peek",
-            Timer::CalImport => "mdmail.cal-import",
         }
     }
 
@@ -133,7 +131,6 @@ impl Timer {
             Timer::Tip => crate::ui::tips::DELAY,
             // the caller names the delay (the setting); this is its default
             Timer::CalPeek => Duration::from_millis(500),
-            Timer::CalImport => crate::cal_extra::FEED_TIMEOUT,
         }
     }
 
@@ -142,7 +139,7 @@ impl Timer {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::Search | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave | Timer::Notices => Policy::Repeat,
-            Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImport => Policy::Once,
+            Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek => Policy::Once,
         }
     }
 }

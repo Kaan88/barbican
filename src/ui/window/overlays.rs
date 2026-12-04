@@ -297,7 +297,7 @@ impl Shell {
                 self.open_folder(cx, &id);
             }
             PAct::Contact(id) => {
-                self.open_contacts();
+                self.open_contacts(cx);
                 if let Some(p) = self.contacts.page.as_mut() { p.select(&id); }
             }
             PAct::Hit(hit) => self.open_global_hit(cx, hit),
@@ -333,11 +333,11 @@ impl Shell {
             "mail:read" | "mail:unread" => self.reader_tool(cx, Tool::Unread),
             "mail:star" => self.reader_tool(cx, Tool::Star),
             "mail:spam" => self.reader_tool(cx, Tool::Spam),
-            "ct:new" => { self.open_contacts(); if let Some(p) = self.contacts.page.as_mut() { p.start_new(); } }
-            "ct:group" => { self.open_contacts(); if let Some(p) = self.contacts.page.as_mut() { p.begin_group(); } }
-            "fl:upload" => { self.open_files(); self.files_tool(cx, crate::ui::files_page::Tool::Upload); }
-            "fl:new-folder" => { self.open_files(); self.files_tool(cx, crate::ui::files_page::Tool::NewFolder); }
-            "fl:trash" => { self.open_files(); self.files_tool(cx, crate::ui::files_page::Tool::Trash); }
+            "ct:new" => { self.open_contacts(cx); if let Some(p) = self.contacts.page.as_mut() { p.start_new(); } }
+            "ct:group" => { self.open_contacts(cx); if let Some(p) = self.contacts.page.as_mut() { p.begin_group(); } }
+            "fl:upload" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::Upload); }
+            "fl:new-folder" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::NewFolder); }
+            "fl:trash" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::Trash); }
             "fl:refresh" => self.files_tool(cx, crate::ui::files_page::Tool::Refresh),
             "cal:new" => self.cal_key(cx, KeyName::Char('c')),
             "cal:task" if self.cal_on() => self.cal_act(cx, crate::ui::calendar_page::Act::NewTaskButton),
@@ -491,9 +491,9 @@ impl Shell {
                 if !hit.place.is_empty() { self.open_folder(cx, &hit.place); }
                 if mail::list_loading() { self.desk.open_when_listed = Some(hit.id); } else { self.show_message(cx, &hit.id); }
             }
-            Scope::Contacts => self.open_global_contact(&hit.id),
+            Scope::Contacts => self.open_global_contact(cx, &hit.id),
             Scope::Calendar => self.open_global_event(&hit.id, &hit.place),
-            Scope::Files => self.open_global_file(hit.id, hit.place),
+            Scope::Files => self.open_global_file(cx, hit.id, hit.place),
             Scope::All => {}
         }
     }

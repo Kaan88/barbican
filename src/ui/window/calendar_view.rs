@@ -400,10 +400,10 @@ impl Shell {
         // the user's answers to invitations and the events' own colours (the menu and the views)
         page.rsvp_of = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)?.1))).collect();
         page.ev_colors = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::event_color(e).map(|c| [c.red(), c.green(), c.blue()])?))).collect();
-        if !self.cal.loaded { page.occs.clear(); page.agenda.clear(); page.tasks.clear(); return; }
+        if !self.cal.loaded { page.recurrence_limited = false; page.occs.clear(); page.agenda.clear(); page.tasks.clear(); return; }
         let (from, to) = page.range();
         let people = if cpf.birthdays { cal_extra::people() } else { Default::default() };
-        page.occs = calendar::expand(&self.cal.events, &people[..], &cpf, from, to);
+        (page.occs, page.recurrence_limited) = calendar::expand_with_limit(&self.cal.events, &people[..], &cpf, from, to);
         let vis = page.visible_occs();
         page.agenda = cal_extra::agenda_rows(&vis, from, to, &self.cal.cals, &self.cal.subs, &page.fmt, page.today);
         if page.tasks_enabled {
@@ -550,7 +550,7 @@ impl Shell {
                 if !self.cal_feeds(Some(String::new())) { self.cal_load(true); }
             }
             Act::ImportPick => self.cal_import_pick(),
-            Act::ImportUrl(url) => self.cal_import_url(cx, url),
+            Act::ImportUrl(url) => self.cal_import_url(url),
             Act::ImportRun { target, keep_alerts, picked } => self.cal_import_run(cx, target, keep_alerts, picked),
             // one subscription job at a time: a refresh writing back what an edit or an
             // unsubscribe changed meanwhile would undo it (`cal_extra::merge_refreshed` keeps the
@@ -805,7 +805,7 @@ impl Shell {
         });
     }
 
-    fn cal_import_url(&mut self, cx: &mut Cx<'_, Msg>, url: String) {
+    fn cal_import_url(&mut self, url: String) {
         use crate::ui::cal_dialogs::Dialog;
         let targets = self.cal_import_targets();
         let live = self.cal_live();
@@ -819,7 +819,6 @@ impl Shell {
         d.request = Some(request.clone());
         d.error = None;
         self.status.clear();
-        self.timers.arm_in(Timer::CalImport, cx.now(), cal_extra::FEED_TIMEOUT);
         std::thread::spawn(move || {
             let bytes = match (mock, url.as_str()) {
                 (true, "https://calendar.example.org/team-offsite.ics") => Ok(include_bytes!("../../../docs/mockups/assets/team-offsite.ics").to_vec()),
@@ -828,70 +827,49 @@ impl Shell {
             };
             let res = bytes.and_then(|bytes| {
                 request.checkpoint()?;
-                match &live {
-                    Some(c) => cal_extra::parse_ics_while(c, bytes, Some(&|| request.remaining())),
-                    None => parse_import(None, bytes),
-                }
-            }).and_then(|events| {
-                request.checkpoint()?;
-                prepare_import("the web calendar", events, targets, &fmt)
-            });
+                // Upload and parse have no calendar side effects. Let an in-flight JMAP request
+                // finish even when the URL dialog closes, then check which dialog owns its result.
+                parse_import(live.as_deref(), bytes)
+            }).and_then(|events| prepare_import("the web calendar", events, targets, &fmt));
             post::hop(move |sh, cx| {
                 if live.as_ref().is_some_and(|c| !sh.is_live(c)) { return; }
-                let active = sh.cal.page.as_ref().and_then(|p| p.dlg.as_ref()).is_some_and(|g| {
-                    matches!(&g.d, Dialog::Url(d) if d.request.as_ref().is_some_and(|r| Arc::ptr_eq(r, &request)))
-                });
-                if !active { return; }
-                if let Some(p) = sh.cal.page.as_mut() {
-                    match request.checkpoint().and(res) {
-                        Ok(review) => p.show_import(review),
-                        Err(e) => if let Some(dlg) = p.dlg.as_mut() { dlg.failed(e); },
-                    }
+                if sh.cal.page.as_mut().is_some_and(|p| p.finish_url_import(&request, res)) {
+                    cx.request_redraw_all();
                 }
-                cx.request_redraw_all();
             });
         });
-    }
-
-    pub(super) fn cal_import_timeout(&mut self, cx: &mut Cx<'_, Msg>) {
-        use crate::ui::cal_dialogs::Dialog;
-        if let Some(g) = self.cal.page.as_mut().and_then(|p| p.dlg.as_mut()) {
-            if matches!(&g.d, Dialog::Url(d) if d.request.is_some()) {
-                g.failed(cal_extra::FEED_TIMED_OUT.into());
-                cx.request_redraw_all();
-            }
-        }
     }
 
     /// The import dialog's Import: the ticked events into the calendar, with or without the
     /// file's reminders (`cal_extra::import_events`: a uid already there is skipped or linked).
     fn cal_import_run(&mut self, cx: &mut Cx<'_, Msg>, target: String, keep: bool, picked: Vec<usize>) {
         use crate::ui::cal_dialogs::Dialog;
-        let events = match self.cal.page.as_ref().and_then(|p| p.dlg.as_ref()).map(|g| &g.d) {
-            Some(Dialog::Import(d)) => d.events.clone(),
+        let (events, unconfirmed) = match self.cal.page.as_ref().and_then(|p| p.dlg.as_ref()).map(|g| &g.d) {
+            Some(Dialog::Import(d)) => (d.events.clone(), d.unconfirmed_uids(&picked)),
             _ => return,
         };
         match self.cal_live() {
             Some(c) => {
                 std::thread::spawn(move || {
                     let list = picked.iter().map(|i| events[*i].clone()).collect();
-                    let res = cal_extra::import_events(&c, &target, list, keep);
+                    let res = if unconfirmed.is_empty() { cal_extra::import_events(&c, &target, list, keep) }
+                        else { cal_extra::import_events_retry(&c, &target, list, keep, &unconfirmed) };
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        let active = sh.cal.page.as_ref().and_then(|p| p.dlg.as_ref()).is_some_and(|g| {
-                            matches!(&g.d, Dialog::Import(d) if Arc::ptr_eq(&d.events, &events))
-                        });
-                        if !active { return; }
+                        let Some(Dialog::Import(d)) = sh.cal.page.as_mut().and_then(|p| p.dlg.as_mut()).map(|g| &mut g.d) else { return };
+                        if !Arc::ptr_eq(&d.events, &events) { return; }
                         match res {
-                            Ok(r) if !r.failed.is_empty() => {
-                                if let Some(Dialog::Import(d)) = sh.cal.page.as_mut().and_then(|p| p.dlg.as_mut()).map(|g| &mut g.d) {
-                                    d.retain_failures(&picked, r);
+                            Ok(r) => {
+                                let summary = cal_extra::import_summary(&r);
+                                if d.retain_failures(&picked, r) {
+                                    sh.cal_load(true);
+                                    sh.fetch_reminders(cx, true);
+                                    cx.request_redraw_all();
+                                } else {
+                                    sh.cal_dialog_done(cx, Ok(summary));
                                 }
-                                sh.cal_load(true);
-                                sh.fetch_reminders(cx, true);
-                                cx.request_redraw_all();
                             }
-                            other => sh.cal_dialog_done(cx, other.map(|r| cal_extra::import_summary(&r))),
+                            Err(e) => sh.cal_dialog_done(cx, Err(e)),
                         }
                     });
                 });
@@ -1485,23 +1463,84 @@ impl Shell {
 mod tests {
     use super::*;
 
+    fn fixture_client(name: &str, password: &str) -> jmap::Client {
+        let mut client = jmap::Client::connect("http://127.0.0.1:18090", name, password, "").expect("local fixture signs in");
+        // The listener is bound to 127.0.0.1 and advertises its localhost alias.
+        let api = reqwest::Url::parse(client.session["apiUrl"].as_str().unwrap()).unwrap();
+        assert_eq!(api.scheme(), "http");
+        assert_eq!(api.port(), Some(18090));
+        assert!(matches!(api.host_str(), Some("127.0.0.1" | "localhost")));
+        client.base = api.origin().ascii_serialization();
+        client
+    }
+
+    #[test]
+    #[ignore = "uses the local Stalwart fixture"]
+    fn live_calendar_large_import_and_following() {
+        use std::fmt::Write;
+        let alice = fixture_client("alice@barbican.test", "alice-pw-1234");
+        let bob = fixture_client("bob@barbican.test", "bob-pw-1234");
+        let counts = |c: &jmap::Client| {
+            let calendars = calendar::fetch_all(c).expect("fixture counts");
+            (calendars.cals.len(), calendars.events.len())
+        };
+        let before = (counts(&alice), counts(&bob));
+        let tag = format!("calendar-round3-{}", chrono::Utc::now().timestamp_micros());
+        let mut ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//example.org//Calendar fixture//EN\r\n".to_string();
+        for i in 0..1999 {
+            write!(ics, "BEGIN:VEVENT\r\nUID:{tag}-{i}\r\nSUMMARY:Fixture {i}\r\nDTSTAMP:20261204T000000Z\r\nDTSTART:20400105T090000Z\r\nDURATION:PT1H\r\nEND:VEVENT\r\n").unwrap();
+        }
+        let uid = format!("{tag}-weekly");
+        write!(ics, "BEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:Weekly fixture\r\nDTSTAMP:20261204T000000Z\r\nDTSTART:20400207T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap();
+        let bytes = cal_extra::url_fixture::fetch(cal_extra::url_fixture::calendar(ics.as_bytes())).expect("fetch the large fixture");
+        let list = parse_import(Some(&alice), bytes).expect("parse the 2,000-event file");
+        assert_eq!(list.len(), 2000);
+        let acc = alice.account_for(calendar::CAL);
+        let made = alice.call(json!([["Calendar/set", {"accountId":acc,"create":{"fixture":{"name":tag}}}, "c"]])).expect("create disposable calendar");
+        let target = made[0][1]["created"]["fixture"]["id"].as_str().expect("disposable calendar ID");
+        let fixture_items = |loaded: &calendar::Loaded| loaded.events.iter().filter(|e| e["calendarIds"][target] == true).count();
+        let result = (|| -> Result<_, String> {
+            let imported = cal_extra::import_events(&alice, target, list, true)?;
+            if imported.created != 2000 || !imported.failed.is_empty() { return Err(cal_extra::import_summary(&imported)); }
+            let loaded = calendar::fetch_all(&alice)?;
+            let weekly = loaded.events.iter().find(|e| e["uid"] == uid).ok_or("Missing imported weekly event")?;
+            let weekly_id = weekly["id"].as_str().ok_or("Missing weekly event ID")?;
+            let rid = "2040-02-14T09:00:00";
+            let start = recurrence::parse_local(rid).unwrap();
+            let end = start + chrono::Duration::hours(1);
+            let me = vec!["alice@barbican.test".into()];
+            let mut editor = crate::ui::calendar_editor::Editor::edit(weekly.clone(), format!("{weekly_id}|{rid}"),
+                Some((rid.into(), start, end)), &loaded.cals, me.clone());
+            let repeat = editor.form().repeat;
+            editor.set_title("Weekly fixture following");
+            let (data, _) = cal_editor::build_data(&editor.form(), Some(weekly), Some((start, end)));
+            cal_editor::save_scoped(&alice, weekly, rid, &data, false, 1, Some(start), &me)?;
+            let after_split = calendar::fetch_all(&alice)?;
+            Ok((repeat, fixture_items(&loaded), after_split))
+        })();
+        let cleaned = alice.call(json!([["Calendar/set", {"accountId":acc,"destroy":[target],"onDestroyRemoveEvents":true}, "d"]]));
+        let after = (counts(&alice), counts(&bob));
+        eprintln!("Calendar/event counts (alice, bob): {before:?} before, {after:?} after");
+        assert!(cleaned.expect("cleanup reply")[0][1]["destroyed"].as_array().is_some_and(|ids| ids.contains(&json!(target))));
+        assert_eq!(after, before);
+        let (repeat, imported_count, after_split) = result.expect("import and split through the calendar editor");
+        assert_eq!(repeat, 2, "the live editor reads Weekly");
+        assert_eq!(imported_count, 2000);
+        assert_eq!(fixture_items(&after_split), 2001);
+        let former = after_split.events.iter().find(|e| e["uid"] == uid).unwrap();
+        let next = after_split.events.iter().find(|e| e["calendarIds"][target] == true && e["title"] == "Weekly fixture following").unwrap();
+        assert_eq!(former["recurrenceRule"]["until"], "2040-02-14T08:59:59");
+        assert_eq!(next["recurrenceRule"]["frequency"], "weekly");
+        assert_eq!(next["start"], "2040-02-14T09:00:00");
+        eprintln!("Imported 2,000 events. The editor showed Weekly, and This and following retained both sides of the split.");
+    }
+
     /// Uses the loopback HTTP fixture through the guard, then Stalwart's own parse and import.
     #[test]
     #[ignore = "uses the local Stalwart fixture"]
     fn live_calendar_url_import() {
-        let base = "http://127.0.0.1:18090";
-        let connect = |name, password| {
-            let mut client = jmap::Client::connect(base, name, password, "").expect("local fixture signs in");
-            // The listener is bound to 127.0.0.1, and start.ps1 advertises its localhost alias.
-            let api = reqwest::Url::parse(client.session["apiUrl"].as_str().unwrap()).unwrap();
-            assert_eq!(api.scheme(), "http");
-            assert_eq!(api.port(), Some(18090));
-            assert!(matches!(api.host_str(), Some("127.0.0.1" | "localhost")));
-            client.base = api.origin().ascii_serialization();
-            client
-        };
-        let alice = connect("alice@barbican.test", "alice-pw-1234");
-        let bob = connect("bob@barbican.test", "bob-pw-1234");
+        let alice = fixture_client("alice@barbican.test", "alice-pw-1234");
+        let bob = fixture_client("bob@barbican.test", "bob-pw-1234");
         let counts = |c: &jmap::Client| {
             let calendars = calendar::fetch_all(c).expect("fixture counts");
             (calendars.cals.len(), calendars.events.len())

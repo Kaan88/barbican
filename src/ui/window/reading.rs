@@ -1331,7 +1331,7 @@ impl Shell {
             Cmd::CopyAccount | Cmd::CopyFolders(_) => {}
             Cmd::CopyTo(dest) => self.ask_copy_messages(cx, ids, dest, expand),
             Cmd::ManageTags => {
-                self.open_settings();
+                self.open_settings(cx);
                 if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
             }
             Cmd::Tag => { if let Some(l) = live { let p = self.pointer; self.tag_menu_ids(cx, l, expand, p); } }

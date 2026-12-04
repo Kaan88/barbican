@@ -65,7 +65,7 @@ pub struct ImportDlg {
     /// Each event's title and when, as the list shows them.
     rows: Vec<(String, String)>,
     visible: Vec<usize>,
-    failures: HashMap<usize, String>,
+    failures: HashMap<usize, crate::cal_extra::ImportFailure>,
     result: Option<String>,
     pub picked: Vec<bool>,
     /// The calendars it can go to: id, name, colour.
@@ -139,14 +139,24 @@ impl ImportDlg {
         format!("{action} {n} event{}", if n == 1 { "" } else { "s" })
     }
 
-    pub fn retain_failures(&mut self, submitted: &[usize], outcome: crate::cal_extra::Imported) {
-        self.result = Some(crate::cal_extra::import_summary(&outcome));
-        self.failures = outcome.failed.into_iter().filter_map(|(i, reason)| Some((*submitted.get(i)?, reason))).collect();
+    pub fn retain_failures(&mut self, submitted: &[usize], outcome: crate::cal_extra::Imported) -> bool {
+        let mut summary = crate::cal_extra::import_summary(&outcome);
+        for &i in submitted { self.failures.remove(&i); }
+        let pending = self.failures.len();
+        self.failures.extend(outcome.failed.into_iter().filter_map(|(i, reason)| Some((*submitted.get(i)?, reason))));
+        if pending > 0 { summary += &format!(" {pending} still pending from earlier attempts."); }
+        self.result = Some(summary);
         self.visible.retain(|i| self.failures.contains_key(i));
-        for (i, checked) in self.picked.iter_mut().enumerate() { *checked = self.failures.contains_key(&i); }
+        for (i, checked) in self.picked.iter_mut().enumerate() { *checked &= self.failures.contains_key(&i); }
         self.busy = false;
         self.error = None;
         self.first = 0;
+        !self.failures.is_empty()
+    }
+
+    pub fn unconfirmed_uids(&self, picked: &[usize]) -> Vec<String> {
+        picked.iter().filter(|i| self.failures.get(i).is_some_and(|f| f.unconfirmed))
+            .filter_map(|i| self.events[*i]["uid"].as_str().map(str::to_owned)).collect()
     }
 
     fn toggle_all(&mut self) {
@@ -486,10 +496,11 @@ impl Dlg {
         let label = busy.unwrap_or(ok);
         let sw = overlay::dialog_button_w(p, label);
         let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, 32.0);
-        let cw = overlay::dialog_button_w(p, "Cancel");
+        let close = if matches!(&self.d, Dialog::Import(d) if d.result.is_some()) { "Dismiss remaining" } else { "Cancel" };
+        let cw = overlay::dialog_button_w(p, close);
         let cancel = Rect::new(save.x - 8.0 - cw, by, cw, 32.0);
-        if !self.can_cancel() { overlay::draw_dialog_button_disabled(p, pal, cancel, "Cancel", false); }
-        else { overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(DHit::Cancel), self.pressed == Some(DHit::Cancel)); }
+        if !self.can_cancel() { overlay::draw_dialog_button_disabled(p, pal, cancel, close, false); }
+        else { overlay::draw_dialog_button(p, pal, cancel, close, false, self.hover == Some(DHit::Cancel), self.pressed == Some(DHit::Cancel)); }
         if busy.is_some() || !ok_on { overlay::draw_dialog_button_disabled(p, pal, save, label, true); }
         else { overlay::draw_dialog_button(p, pal, save, label, true, self.hover == Some(DHit::Ok), self.pressed == Some(DHit::Ok)); }
         self.hits.push((DHit::Cancel, cancel));
@@ -574,7 +585,7 @@ impl Dlg {
             p.text(Face::Ui, 13.0, row.x + 40.0, y, title, pal.text, row.w - 60.0 - ww);
             p.text_right(Face::Ui, 12.0, row.right() - 12.0, y, when, pal.muted);
             if let Some(reason) = d.failures.get(&k) {
-                Self::error_line(p, pal, row.x + 40.0, y + 18.0, row.w - 56.0, reason, m);
+                Self::error_line(p, pal, row.x + 40.0, y + 18.0, row.w - 56.0, &reason.message, m);
             }
             hits.push((DHit::Row(k), row));
         }
@@ -746,11 +757,29 @@ mod tests {
     #[test]
     fn partial_results_offer_only_the_refused_events_on_retry() {
         let mut d = import();
-        d.retain_failures(&[0, 1], crate::cal_extra::Imported { created: 1, failed: vec![(1, "Could not link: refused".into())], ..Default::default() });
+        let refused = |i| (i, crate::cal_extra::ImportFailure { message: "Could not link: refused".into(), unconfirmed: false });
+        d.retain_failures(&[0, 1], crate::cal_extra::Imported { created: 1, failed: vec![refused(1)], ..Default::default() });
         assert_eq!(d.visible, [1]);
-        assert_eq!(d.failures[&1], "Could not link: refused");
+        assert_eq!(d.failures[&1].message, "Could not link: refused");
         assert_eq!(d.ok_label(), "Retry 1 event");
         assert_eq!(d.submit(), DAct::Import { target: "c1".into(), keep_alerts: true, picked: vec![1] });
+    }
+
+    #[test]
+    fn selective_retries_keep_unsubmitted_failures_and_close_after_the_last_success() {
+        let mut d = import();
+        let failure = |i, message: &str| (i, crate::cal_extra::ImportFailure { message: message.into(), unconfirmed: false });
+        assert!(d.retain_failures(&[0, 1], crate::cal_extra::Imported { failed: vec![failure(0, "A"), failure(1, "B")], ..Default::default() }));
+        d.picked[1] = false;
+        assert!(d.retain_failures(&[0], crate::cal_extra::Imported { failed: vec![failure(0, "A again")], ..Default::default() }));
+        assert_eq!(d.failures[&0].message, "A again");
+        assert_eq!(d.failures[&1].message, "B");
+        assert!(d.retain_failures(&[0], crate::cal_extra::Imported { created: 1, ..Default::default() }));
+        assert_eq!(d.visible, [1]);
+        assert_eq!(d.submit(), DAct::None, "B remains unchecked until chosen");
+        d.toggle_all();
+        assert_eq!(d.submit(), DAct::Import { target: "c1".into(), keep_alerts: true, picked: vec![1] });
+        assert!(!d.retain_failures(&[1], crate::cal_extra::Imported { created: 1, ..Default::default() }));
     }
 
     /// The subscription dialog's address and name undo and redo as every one-line field does.

@@ -19,18 +19,8 @@ const LIST_KEYS: [&str; 12] = [
 ];
 
 impl Shell {
-    pub(super) fn enter_settings(&mut self, cx: &mut Cx<'_, Msg>) {
-        // The rail is outside the calendar's pointer area. Commit text before leaving it.
-        if self.cal_on() {
-            if let Some(act) = self.cal.page.as_mut().map(crate::ui::calendar_page::Page::leave_task_field) {
-                self.cal_act(cx, act);
-            }
-        }
-        self.open_settings();
-    }
-
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
-    pub(super) fn open_settings(&mut self) {
+    pub(super) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
         // A later chat uses the settings the user is about to edit, even if a
         // navigation tool hid the dialog with a conversation still in memory.
         self.ai.reset();
@@ -82,7 +72,7 @@ impl Shell {
         }
         self.settings_page = Some(page);
         self.settings_server_tab = String::new();
-        self.view = RailItem::Settings;
+        self.set_view(cx, RailItem::Settings);
         self.status.clear();
         self.focus.focus(Fid::Settings);
         // the page is read from the server again before any change to it is taken
@@ -318,7 +308,7 @@ impl Shell {
             self.settings_applied(cx, "disableThreading");
         }
         // the same page, read again (open_settings keeps it)
-        if self.settings_page.is_some() { self.open_settings(); }
+        if self.settings_page.is_some() { self.open_settings(cx); }
     }
 
     pub(super) fn settings_reset(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -435,8 +425,8 @@ impl Shell {
                 crate::trustbook::apply_pending(done, c);
             }
             // Contacts > Import / Export: the vCard file flows of the Contacts view
-            "contacts.import" => { self.open_contacts(); self.contacts_import_pick(); }
-            "contacts.export" => { self.open_contacts(); self.contacts_export(cx, None); }
+            "contacts.import" => { self.open_contacts(cx); self.contacts_import_pick(); }
+            "contacts.export" => { self.open_contacts(cx); self.contacts_export(cx, None); }
             "mailapp.calendar.defaults" => {
                 if self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
                     crate::protocol_links::open_calendar_defaults();
@@ -832,7 +822,7 @@ impl Shell {
         if self.signed_out() { return "error signed out".into(); }
         if sub == "open" || self.settings_page.is_none() || self.view != RailItem::Settings {
             if sub != "open" && sub != "tab" { return "error the settings view is not open (settings open)".into(); }
-            self.enter_settings(cx);
+            self.open_settings(cx);
         }
         let page = self.settings_page.as_mut().unwrap();
         let out = match sub {

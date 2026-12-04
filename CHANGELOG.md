@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Calendar imports accept 20,000 events and keep unresolved rows available for retry. The editor supports Stalwart’s imported repeat rules, and Calendar warns when it omits occurrences. Turning Tasks off also blocks task access through raw assistant JMAP requests.
+
 - Calendar URL imports can be cancelled while reading. Oversized calendars and complex recurrences are refused with an explanation, failed items can be retried, and Tasks off also pauses snoozed task reminders and disables the assistant’s task tools.
 
 - Turning off Calendar Tasks hides task controls and shortcuts. Import an iCalendar URL once through the same event review and calendar picker as a local file.

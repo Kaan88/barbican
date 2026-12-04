@@ -311,6 +311,7 @@ pub struct Page {
     pub task_counts: Vec<i32>,
     /// Shown instead of the content: loading, a failed load, nothing to show.
     pub note: Option<String>,
+    pub recurrence_limited: bool,
     /// The calendars are on their way (no note): the page keeps its frame, and shows its
     /// skeleton once `skel` (the pulse's phase) says it is due.
     pub loading: bool,
@@ -534,7 +535,7 @@ impl Page {
         task_field.set_escape_clears(true);
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
-            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
+            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, recurrence_limited: false, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
@@ -1492,6 +1493,19 @@ impl Page {
         self.dlg = Some(super::cal_dialogs::Dlg::new(super::cal_dialogs::Dialog::Import(review)));
     }
 
+    pub fn finish_url_import(&mut self, request: &std::sync::Arc<crate::cal_extra::FeedRead>, result: Result<super::cal_dialogs::ImportDlg, String>) -> bool {
+        use super::cal_dialogs::Dialog;
+        let Some(dlg) = self.dlg.as_mut() else { return false };
+        if !matches!(&dlg.d, Dialog::Url(d) if d.request.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, request))) {
+            return false;
+        }
+        match result {
+            Ok(review) => self.show_import(review),
+            Err(e) => dlg.failed(e),
+        }
+        true
+    }
+
     pub fn leave_task_field(&mut self) -> Act {
         let Some(panel) = self.task_panel.as_mut() else { return Act::None };
         let act = panel.blur();
@@ -1638,7 +1652,7 @@ impl Page {
         p.fill(r, pal.page);
         self.content = r;
         self.draw_head(p, pal, r, m);
-        let body = Rect::new(r.x, r.y + HEAD_H, r.w, (r.h - HEAD_H).max(0.0));
+        let mut body = Rect::new(r.x, r.y + HEAD_H, r.w, (r.h - HEAD_H).max(0.0));
         if self.loading {
             let clip = p.clip(body);
             self.draw_loading(p, pal, body);
@@ -1647,6 +1661,14 @@ impl Page {
             p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), &n, pal.muted);
         } else {
             let clip = p.clip(body);
+            if self.recurrence_limited && self.view != View::Tasks {
+                let notice = Rect::new(body.x, body.y, body.w, 30.0);
+                p.fill(notice, mix(pal.warn, pal.page, 0.9));
+                p.text(Face::Ui, m.text_small, notice.x + 16.0, notice.cy(),
+                    "Some repeat occurrences were omitted. Try a shorter date range.", pal.text, (notice.w - 32.0).max(0.0));
+                body.y += notice.h;
+                body.h = (body.h - notice.h).max(0.0);
+            }
             match self.view {
                 View::Day | View::Week => self.draw_grid(p, cols, body, m, focused),
                 View::Month => self.draw_month(p, pal, body, m),
@@ -2748,7 +2770,7 @@ impl Page {
         let (from, to) = self.range();
         serde_json::json!({
             "view": self.view.name(), "anchor": self.anchor.to_string(), "title": self.title(), "range": [from.to_string(), to.to_string()],
-            "occurrences": self.occs.len(), "visible": self.visible().len(), "selected": self.sel,
+            "occurrences": self.occs.len(), "recurrence_limited": self.recurrence_limited, "visible": self.visible().len(), "selected": self.sel,
             "calendars": self.cals.iter().map(|c| serde_json::json!({"id": c.id, "name": c.name, "shown": c.shown, "writable": c.writable})).collect::<Vec<_>>(),
             "tasks": self.tasks.len(), "tasks_enabled": self.tasks_enabled, "task_focus": self.task_focus,
             "ask": self.ask.is_some(), "editor": self.editor.is_some(), "editor_form": self.editor.as_ref().map(|e| e.summary()), "note": self.note, "busy": self.busy,
@@ -3020,6 +3042,31 @@ mod tests {
         assert!(matches!(p.key(&l, Mods::default(), None), Act::Range));
         assert_eq!(p.view, View::Tasks);
         assert_eq!(p.text_focus(), None);
+    }
+
+    #[test]
+    fn a_late_url_parse_result_cannot_reopen_or_replace_a_review() {
+        use crate::cal_extra::{FeedRead, FEED_TIMEOUT};
+        use super::super::cal_dialogs::{Dialog, ImportDlg};
+        use std::sync::Arc;
+        let mut p = page();
+        let make_review = |fmt: &DateFmt| ImportDlg::new("old download", vec![serde_json::json!({"title":"Event from cancelled request"})],
+            vec![("target".into(), "Personal".into(), [1, 2, 3])], fmt);
+        let old = Arc::new(FeedRead::new(FEED_TIMEOUT));
+        p.open_import_url();
+        if let Dialog::Url(d) = &mut p.dlg.as_mut().unwrap().d { d.request = Some(old.clone()); }
+        p.key(&KeyName::Escape, Mods::default(), None);
+        assert!(p.dlg.is_none());
+        assert!(!p.finish_url_import(&old, Ok(make_review(&p.fmt))));
+        assert!(p.dlg.is_none() && p.occs.is_empty());
+        p.open_import_url();
+        let current = Arc::new(FeedRead::new(FEED_TIMEOUT));
+        if let Dialog::Url(d) = &mut p.dlg.as_mut().unwrap().d { d.request = Some(current.clone()); }
+        assert!(!p.finish_url_import(&old, Ok(make_review(&p.fmt))));
+        assert!(matches!(p.dlg.as_ref().unwrap().d, Dialog::Url(_)));
+        assert!(p.finish_url_import(&current, Ok(make_review(&p.fmt))));
+        assert!(matches!(p.dlg.as_ref().unwrap().d, Dialog::Import(_)));
+        assert!(p.occs.is_empty(), "a download only opens review");
     }
 
     #[test]
