@@ -83,6 +83,7 @@ fn states_of(c: &Client, p: &crate::jmap::ListPage) -> Option<SyncStates> {
 
 #[derive(Default)]
 struct BoxState {
+    login: String,
     list: Vec<Value>,
     collapsed: HashSet<String>,
     /// JMAP account id of `list` (the key of its notification mutes).
@@ -418,6 +419,10 @@ pub fn senders() -> Vec<(String, String)> {
     })
 }
 
+pub fn view_login() -> String { BOXES.with(|boxes| boxes.borrow().login.clone()) }
+
+pub fn set_view_login(login: &str) { BOXES.with(|boxes| boxes.borrow_mut().login = login.to_owned()); }
+
 /// The active account's folders as loaded (Mailbox/get objects), for the folder drag and drop.
 pub fn mailbox_list() -> Vec<Value> { BOXES.with(|b| b.borrow().list.clone()) }
 
@@ -449,13 +454,22 @@ pub fn mailboxes_since(c: &Client, select_inbox: bool) -> Option<(String, Vec<Va
 
 /// Read the folder tree and the tag counts (blocking: a worker thread).
 pub fn fetch_mailboxes(c: &Client, since: Option<(String, Vec<Value>)>) -> Result<MailboxLoad, String> {
+    let mut load = read_mailboxes(c, since)?;
+    load.counts = tag_counts(c);
+    Ok(load)
+}
+
+/// Required first load. Account-scoped tag counts are optional and queried after binding.
+pub fn fetch_initial_mailboxes(c: &Client) -> Result<MailboxLoad, String> { read_mailboxes(c, None) }
+
+fn read_mailboxes(c: &Client, since: Option<(String, Vec<Value>)>) -> Result<MailboxLoad, String> {
     let base = since.as_ref().map(|(s, _)| (c.state_key(), s.clone()));
     let delta = since.and_then(|(s, have)| c.mailbox_delta(&s, &have).ok().flatten());
     let (list, state, base) = match delta {
         Some((list, state)) => (list, Some(state), base),
         None => { let (l, s) = c.mailboxes_with_state()?; (l, s, None) }
     };
-    Ok(MailboxLoad { list, state, base, counts: tag_counts(c) })
+    Ok(MailboxLoad { list, state, base, counts: HashMap::new() })
 }
 
 /// A folder load arrived (UI thread): installed unless it is stale (a delta merged into a list
@@ -467,7 +481,7 @@ pub fn mailboxes_loaded(c: &Client, load: MailboxLoad) -> Option<Option<String>>
     let stale = base.is_some() && BOXES.with(|b| b.borrow().state != base);
     if stale { return None; }
     if !crate::unified::is_active(c) && !crate::unified::active_user().is_empty() { return None; }
-    BOXES.with(|b| { let mut b = b.borrow_mut(); b.list = list; b.account = c.account.clone(); b.scope = c.account_scope(); b.state = state.map(|s| (c.state_key(), s)); });
+    BOXES.with(|b| { let mut b = b.borrow_mut(); b.list = list; b.login = c.login_key().to_owned(); b.account = c.account.clone(); b.scope = c.account_scope(); b.state = state.map(|s| (c.state_key(), s)); });
     // the copy and move pickers hold this login's folders from before
     crate::ctxmenu::folders_changed(&crate::unified::login_of(c));
     set_tag_counts(counts);
@@ -497,8 +511,8 @@ pub fn patch_mailboxes(f: impl FnOnce(&mut Vec<Value>)) {
 
 // ---------------- tags ----------------
 
-fn tag_counts(c: &Client) -> HashMap<String, usize> {
-    let defs = crate::tags::defs();
+pub fn tag_counts(c: &Client) -> HashMap<String, usize> {
+    let defs = crate::tags::defs_for(c.login_key());
     if defs.is_empty() { return HashMap::new(); }
     let calls: Vec<Value> = defs.iter().enumerate().map(|(i, t)| json!(["Email/query", {
         "accountId": c.account, "filter": {"hasKeyword": format!("$label:{}", t.id)}, "limit": 0, "calculateTotal": true
@@ -527,7 +541,7 @@ pub struct Tag {
     pub chevron: i32,
 }
 
-fn set_tag_counts(counts: HashMap<String, usize>) {
+pub fn set_tag_counts(counts: HashMap<String, usize>) {
     TAG_COUNTS.with(|t| *t.borrow_mut() = counts);
 }
 
@@ -728,7 +742,9 @@ struct RowCtx {
     lp: ListPrefs,
     junk: bool,
     recipients: bool,
-    tdefs: Vec<crate::tags::TagDef>,
+    tdefs: HashMap<String, Vec<crate::tags::TagDef>>,
+    default_tags: Vec<crate::tags::TagDef>,
+    login: String,
     unified: bool,
     mark: &'static str,
 }
@@ -739,10 +755,12 @@ impl RowCtx {
         let junk = filter_in_junk(&st.filter);
         let recipients = crate::thread_rows::filter_mailbox(&st.filter)
             .is_some_and(|id| matches!(mailbox_role(id).as_str(), "sent" | "drafts"));
-        let tdefs = crate::tags::parse(p.prefs.get("emailKeywords"));
+        let tdefs = p.prefs.get(crate::tags::KEY).and_then(Value::as_object).into_iter().flatten()
+            .map(|(login, tags)| (login.clone(), crate::tags::parse(Some(tags)))).collect();
+        let login = view_login();
         let unified = st.filter["unified"] == true;
         let mark = if unified { account_mark(p) } else { "none" };
-        RowCtx { lp, junk, recipients, tdefs, unified, mark }
+        RowCtx { lp, junk, recipients, tdefs, default_tags: crate::tags::defaults(), login, unified, mark }
     }
 }
 
@@ -787,8 +805,10 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
                 (*on == true).then(|| k.strip_prefix("$label:").or_else(|| k.strip_prefix("$color:"))).flatten()
             } else { k.strip_prefix("$label:") }
         }).collect();
-    let tags: Vec<Color> = tag_ids.iter().map(|k| tag_color(&ctx.tdefs, k)).collect();
-    let tag_names: Vec<String> = tag_ids.iter().map(|k| tag_name(&ctx.tdefs, k)).collect();
+    let login = crate::unified::parse_row(&id).map_or(ctx.login.as_str(), |(login, _, _)| login);
+    let defs = ctx.tdefs.get(login).unwrap_or(&ctx.default_tags);
+    let tags: Vec<Color> = tag_ids.iter().map(|k| tag_color(defs, k)).collect();
+    let tag_names: Vec<String> = tag_ids.iter().map(|k| tag_name(defs, k)).collect();
     // the row's tint (below) still follows the first tag when the chips are hidden
     let tint_from = tags.first().copied();
     let (tags, tag_names) = if ctx.lp.tag_chips { (tags, tag_names) } else { (vec![], vec![]) };
@@ -1550,6 +1570,16 @@ pub fn forget_list() {
     ABSENT.with(|a| a.borrow_mut().clear());
     // the cleaned previews are the previous account's mail
     prune_previews(std::iter::empty::<&str>());
+}
+
+/// Clear all UI-thread mail data before publishing a different login.
+pub fn forget_account_view() {
+    forget_list();
+    set_conv_messages(Vec::new());
+    crate::search_ui::clear_snippets();
+    BOXES.with(|boxes| *boxes.borrow_mut() = BoxState::default());
+    TAG_FOLDED.with(|tags| tags.borrow_mut().clear());
+    set_tag_counts(HashMap::new());
 }
 
 /// A first page to load (see [`start_list`]).
@@ -3325,6 +3355,30 @@ mod tests {
 
     /// Sign-out forgets the list's own state and bumps the generation, so a load-more, a sync or a
     /// reload started before it is dropped when it lands (as `clear_list` does).
+    #[test]
+    fn failed_initial_mailbox_load_preserves_the_old_view_until_commit() {
+        use crate::shared_mail::{self, Account};
+        install_mailboxes("account", "A", vec![json!({"id":"same","name":"A only","role":"inbox"})]);
+        set_view_login("login-a");
+        set_conv_messages(vec![json!({"id":"same-email","subject":"A only"})]);
+        shared_mail::install("A".into(), "login-a".into(), vec![Account {
+            id:"group".into(), name:"A group".into(), error:None, boxes:vec![json!({"id":"shared","name":"A shared"})],
+        }]);
+        let b = Client::fake("https://mx.example.test/B", "account", &[], |_| {
+            Ok(vec![json!(["error",{"type":"serverFail","description":"fixture offline"},"0"])])
+        });
+        assert!(fetch_initial_mailboxes(&b).is_err());
+        assert_eq!(view_login(), "login-a");
+        assert_eq!(mailboxes()[0]["name"], "A only");
+        assert_eq!(conv_message("same-email").unwrap()["subject"], "A only");
+        assert!(!shared_mail::rows().is_empty());
+        forget_account_view();
+        shared_mail::clear();
+        assert!(mailboxes().is_empty());
+        assert!(shared_mail::rows().is_empty());
+        assert!(conv_message("same-email").is_none());
+    }
+
     #[test]
     fn sign_out_forgets_the_list_state() {
         let gen = LIST.with(|l| {

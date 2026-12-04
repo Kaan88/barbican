@@ -15,6 +15,7 @@ steps = [
   "settings rows ?? Remove Support desk", "settings rows ?? Remove ada@example.net",
   "settings rows ?? From a removed account Draft from the removed login",
   "settings rows ?? Restore here ada@example.net",
+  'shell ?? "pending_launches":0',
   "settings rows ?? Remove mail", "settings rows ?? Sign in again Sign-in for mail",
   'shell ?? "email":"mail","loginId":"',
 ]

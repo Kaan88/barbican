@@ -30,6 +30,7 @@ struct State {
     reopened: bool,
     /// Bulwark's sub-address tag: From goes out as `user{delimiter}tag@domain` of the identity.
     sub_tag: String,
+    recovered_sub_address: Option<String>,
 }
 
 /// The composer's form fields: what the user edits around the body.
@@ -478,6 +479,19 @@ pub fn from_list() -> Vec<String> {
     list.iter().map(|x| with_tag(x, &tag, &delim)).collect()
 }
 
+/// From as shown on the draft, including the exact subaddress recovered from a local copy.
+pub fn shown_from(index: usize) -> String {
+    let recovered = ST.with(|s| s.borrow().recovered_sub_address.clone());
+    let label = from_list().get(index).cloned().unwrap_or_default();
+    match recovered {
+        Some(address) => match label.rsplit_once('<') {
+            Some((name, _)) => format!("{name}<{address}>"),
+            None => address,
+        },
+        None => label,
+    }
+}
+
 /// "Name <user@x>" with the address sub-addressed by `tag`.
 fn with_tag(entry: &str, tag: &str, delim: &str) -> String {
     if tag.is_empty() { return entry.to_string(); }
@@ -524,7 +538,17 @@ pub fn identity_id_at(i: usize) -> String { ST.with(|s| s.borrow().identity_ids.
 
 /// Set (or with "" remove) the sub-address tag of the message being written.
 pub fn set_sub_tag(tag: &str) {
-    ST.with(|s| s.borrow_mut().sub_tag = tag.to_string());
+    ST.with(|s| {
+        let mut state = s.borrow_mut();
+        state.sub_tag = tag.to_owned();
+        state.recovered_sub_address = None;
+    });
+}
+
+/// The full From address kept with a recovered draft. It does not depend on whether identities
+/// have loaded yet or the delimiter changed since the draft was written.
+pub fn restore_sub_address(address: Option<String>) {
+    ST.with(|s| s.borrow_mut().recovered_sub_address = address);
 }
 
 /// The sub-address tag of the message being written.
@@ -932,11 +956,14 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             from_override: (f.from_custom && f.from_email.contains('@'))
                 .then(|| (f.from_name.trim().to_string(), f.from_email.trim().to_string())),
             // a typed sender replaces the tag (Bulwark: the helper is hidden with the override)
-            sub_address: (!s.sub_tag.is_empty() && !f.from_custom).then(|| {
-                let base = s.identities.get(f.from_index as usize).cloned().unwrap_or_default();
-                let base = base.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').trim().to_string()).unwrap_or(base);
-                crate::identities::generate_sub_address(&base, &s.sub_tag, &crate::identities::delimiter())
-            }).filter(|a| a.contains('@')),
+            sub_address: if f.from_custom { None } else {
+                s.recovered_sub_address.clone().or_else(|| {
+                    if s.sub_tag.is_empty() { return None; }
+                    let base = s.identities.get(f.from_index as usize).cloned().unwrap_or_default();
+                    let base = base.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').trim().to_string()).unwrap_or(base);
+                    Some(crate::identities::generate_sub_address(&base, &s.sub_tag, &crate::identities::delimiter()))
+                }).filter(|a| a.contains('@'))
+            },
         }
     })
 }
@@ -949,7 +976,7 @@ pub fn cheap_key(f: &Fields) -> u64 {
     (&f.to, &f.cc, &f.bcc, &f.subject).hash(&mut h);
     (f.from_index, f.plain, f.read_receipt, f.priority, f.classification).hash(&mut h);
     (f.from_custom, &f.from_name, &f.from_email).hash(&mut h);
-    ST.with(|s| s.borrow().sub_tag.clone()).hash(&mut h);
+    ST.with(|s| { let s = s.borrow(); (&s.sub_tag, &s.recovered_sub_address).hash(&mut h); });
     f.tag_on.hash(&mut h);
     ST.with(|s| {
         let s = s.borrow();
@@ -1528,6 +1555,19 @@ line two"), "{t:?}");
             ("b-2@example.test", Some("BLOB-B"), "b.png"),
             ("a-1@example.test", Some("BLOB-A"), "a.png"),
         ]);
+    }
+
+    #[test]
+    fn editing_a_recovered_draft_keeps_the_saved_sub_address_without_identities() {
+        reset();
+        restore_sub_address(Some("ann+budget@example.test".into()));
+        let mut fields = Fields { subject: "Original".into(), ..Fields::default() };
+        assert_eq!(outgoing(&fields).sub_address.as_deref(), Some("ann+budget@example.test"));
+        fields.subject = "Edited".into();
+        assert_eq!(shown_from(0), "ann+budget@example.test");
+        assert_eq!(outgoing(&fields).sub_address.as_deref(), Some("ann+budget@example.test"));
+        fields.from_custom = true;
+        assert!(outgoing(&fields).sub_address.is_none());
     }
 
     #[test]

@@ -15,6 +15,8 @@ use crate::jmap::{Attachment, Outgoing};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
+type AttachmentRef = (String, String, String, usize);
+
 /// One recovered draft.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
@@ -49,7 +51,10 @@ pub struct Entry {
     pub answering: Option<String>,
     pub forwarding: bool,
     /// (blob id, name, type, size) of the attachments already uploaded.
-    pub attachments: Vec<(String, String, String, usize)>,
+    pub attachments: Vec<AttachmentRef>,
+    /// References from a different login. They remain local and are never uploaded as blobs.
+    unavailable: Vec<AttachmentRef>,
+    saved_copy: bool,
     pub draft_id: Option<String>,
     pub draft_account: Option<String>,
     pub priority: i8,
@@ -77,7 +82,7 @@ impl Entry {
             attachments: o.attachments.iter().map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size)).collect(),
             draft_id: o.replaces_draft.clone(), draft_account: o.mail_account.clone(), priority: o.priority, classification: o.classification,
             at: chrono::Utc::now().timestamp_millis(),
-            missing: o.missing_attachments.clone(),
+            missing: o.missing_attachments.clone(), unavailable: Vec::new(), saved_copy: false,
         }
     }
 
@@ -166,17 +171,25 @@ impl Entry {
         }
     }
 
+    fn unavailable(&self) -> Vec<AttachmentRef> {
+        let mut refs = self.unavailable.clone();
+        if self.reassigned {
+            refs.extend(self.attachments.iter().cloned());
+            refs.extend(self.inline.iter().flatten().map(|(_, blob, name, mime, size)| (blob.clone(), name.clone(), mime.clone(), *size)));
+        }
+        refs
+    }
+
     pub fn missing_for_restore(&self) -> Option<String> {
-        if self.reassigned && (!self.attachments.is_empty() || self.inline.as_ref().is_some_and(|parts| !parts.is_empty())) {
-            let names = self.attachments.iter().map(|(_, name, ..)| name.as_str()).collect::<Vec<_>>().join(", ");
-            Some(if names.is_empty() { "Add inline images again before sending this recovered draft.".into() }
-                else { format!("Add attachments again before sending this recovered draft: {names}.") })
-        } else { self.missing.clone() }
+        let missing = self.unavailable();
+        if missing.is_empty() { return self.missing.clone(); }
+        Some(attachment_warning(&missing))
     }
 
     fn to_json(&self) -> Value {
         json!({
             "id": self.id, "account": self.account, "reassigned": self.reassigned,
+            "unavailable": self.unavailable, "savedCopy": self.saved_copy,
             "title": self.title, "of": self.of,
             "from": self.from, "fromIndex": self.from_index, "fromId": self.from_id,
             "fromOverride": self.from_override.as_ref().map(|(n, e)| json!([n, e])),
@@ -207,6 +220,8 @@ impl Entry {
             in_reply_to: list("inReplyTo"), references: list("references"),
             answering: v["answering"].as_str().map(String::from), forwarding: v["forwarding"].as_bool().unwrap_or(false),
             attachments: attachments.clone().unwrap_or_default(),
+            unavailable: serde_json::from_value(v["unavailable"].clone()).unwrap_or_default(),
+            saved_copy: v["savedCopy"] == true,
             html: v["html"].as_str().map(String::from),
             draft_signature: serde_json::from_value(v["draftSignature"].clone()).ok(),
             inline: (attachments.is_some() && v.get("html").is_some_and(|html| html.is_null() || html.is_string()))
@@ -255,10 +270,89 @@ fn write_at(p: &Path, all: &[Entry]) -> std::io::Result<()> {
     crate::settings::write_file(p, &m)
 }
 
-pub(crate) fn put_at(p: &Path, e: Entry) -> std::io::Result<()> {
+pub(crate) fn put_at(p: &Path, mut e: Entry) -> std::io::Result<()> {
     let mut all = read_checked(p)?;
-    match all.iter_mut().find(|x| x.id == e.id) { Some(x) => *x = e, None => all.push(e) }
+    match all.iter_mut().find(|x| x.id == e.id) {
+        Some(previous) if previous.account != e.account => {
+            return Err(std::io::Error::other("The recovered draft changed accounts."));
+        }
+        Some(previous) => {
+            e.unavailable = previous.unavailable();
+            *previous = e;
+        }
+        None => all.push(e),
+    }
     write_at(p, &all)
+}
+
+fn attachment_warning(missing: &[AttachmentRef]) -> String {
+    if missing.len() == 1 { return format!("Attachment {} needs re-adding", missing[0].1); }
+    format!("Attachments {} need re-adding", missing.iter().map(|entry| entry.1.as_str()).collect::<Vec<_>>().join(", "))
+}
+
+fn still_missing(refs: Vec<AttachmentRef>, ready: impl Iterator<Item = AttachmentRef>) -> Vec<AttachmentRef> {
+    let mut ready: Vec<_> = ready.collect();
+    refs.into_iter().filter(|(_, name, _, size)| {
+        let Some(i) = ready.iter().position(|(blob, candidate, _, bytes)| !blob.is_empty() && candidate == name && bytes == size) else {
+            return true;
+        };
+        ready.swap_remove(i);
+        false
+    }).collect()
+}
+
+fn for_draft_at(path: &Path, login: &str, account: Option<&str>, draft: &str) -> Option<Entry> {
+    read_at(path).into_iter().find(|entry| entry.account == login && entry.saved_copy
+        && entry.draft_account.as_deref() == account && entry.draft_id.as_deref() == Some(draft))
+}
+
+pub fn for_draft(login: &str, account: Option<&str>, draft: &str) -> Option<Entry> {
+    for_draft_at(&path(), login, account, draft)
+}
+
+/// Describe missing files against the current composer while retaining the source references
+/// on disk until the server confirms a save of their replacements.
+pub fn missing_after_attachment(id: &str, outgoing: &Outgoing) -> Option<Option<String>> {
+    let refs = read_at(&path()).into_iter().find(|entry| entry.id == id)?.unavailable();
+    if refs.is_empty() { return None; }
+    let ready = outgoing.attachments.iter().chain(outgoing.inline.iter().map(|(_, a)| a))
+        .map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size));
+    let missing = still_missing(refs, ready);
+    Some((!missing.is_empty()).then(|| attachment_warning(&missing)))
+}
+
+fn saved_at(path: &Path, id: &str, draft: &str) -> std::io::Result<()> {
+    let mut entries = read_checked(path)?;
+    let Some(i) = entries.iter().position(|entry| entry.id == id) else { return Ok(()); };
+    let entry = &mut entries[i];
+    let outgoing = entry.to_outgoing();
+    let ready = outgoing.attachments.into_iter().chain(outgoing.inline.into_iter().map(|(_, a)| a))
+        .map(|a| (a.blob_id, a.name, a.mime, a.size));
+    let missing = still_missing(entry.unavailable(), ready);
+    if missing.is_empty() {
+        entries.remove(i);
+    } else {
+        if entry.reassigned {
+            entry.html = outgoing.html.clone();
+            entry.attachments.clear();
+            entry.inline = Some(Vec::new());
+            entry.answering = None;
+            entry.from_id.clear();
+        }
+        entry.reassigned = false;
+        entry.saved_copy = true;
+        entry.draft_id = Some(draft.to_owned());
+        entry.draft_account = outgoing.mail_account;
+        entry.unavailable = missing;
+    }
+    write_at(path, &entries)
+}
+
+pub fn saved(id: &str, draft: &str) -> std::io::Result<()> {
+    if id.is_empty() { return Ok(()); }
+    let path = path();
+    let _lock = lock_at(&path)?;
+    saved_at(&path, id, draft)
 }
 
 fn remove_at(p: &Path, id: &str) -> std::io::Result<()> {
@@ -338,6 +432,7 @@ fn restore_at(path: &Path, id: &str, login: &str, inventory: &[crate::oauth::Log
     // Preserve the record. Server-specific references are omitted only when preparing the message for a different login.
     draft.account.clone_from(&target.key);
     draft.reassigned = true;
+    draft.saved_copy = false;
     write_at(path, &drafts)?;
     Ok(true)
 }
@@ -367,6 +462,31 @@ mod tests {
         };
         let o = Outgoing { identity_id: Some("ident-b".into()), ..o };
         Entry::from_outgoing(id, account, "Reply", "e1", 2, &o)
+    }
+
+    #[test]
+    fn a_saved_copy_keeps_foreign_attachment_refs_across_restart_until_readded() {
+        let path = tmp("attachment-restart");
+        let login = crate::login_store::new_id();
+        let mut draft = sample("recovery", &login);
+        draft.reassigned = true;
+        draft.attachments = vec![("old-blob".into(), "budget.pdf".into(), "application/pdf".into(), 12)];
+        put_at(&path, draft.clone()).unwrap();
+        saved_at(&path, &draft.id, "first-server-draft").unwrap();
+
+        let reopened = for_draft_at(&path, &login, None, "first-server-draft").unwrap();
+        assert_eq!(reopened.unavailable, draft.attachments);
+        assert_eq!(reopened.missing_for_restore().as_deref(), Some("Attachment budget.pdf needs re-adding"));
+        assert!(reopened.to_outgoing().attachments.is_empty());
+        assert!(for_draft_at(&path, "other-login", None, "first-server-draft").is_none());
+
+        let mut outgoing = reopened.to_outgoing();
+        outgoing.attachments = vec![Attachment { blob_id: "new-blob".into(), name: "budget.pdf".into(), mime: "application/pdf".into(), size: 12 }];
+        outgoing.missing_attachments = None;
+        put_at(&path, Entry::from_outgoing(&draft.id, &login, "Draft", "", 0, &outgoing)).unwrap();
+        assert_eq!(read_at(&path)[0].unavailable, draft.attachments, "upload alone is not a saved draft");
+        saved_at(&path, &draft.id, "second-server-draft").unwrap();
+        assert!(read_at(&path).is_empty());
     }
 
     #[test]

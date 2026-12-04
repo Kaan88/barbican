@@ -98,6 +98,7 @@ pub enum Naming { Folder(String), NewFolder, Tag(String) }
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
+    ask_login: String,
     empty_request: u64,
     /// When the question came up: a careful one takes no input for [`ASK_SETTLE`] after.
     ask_at: Option<std::time::Instant>,
@@ -118,6 +119,17 @@ pub struct FolderUi {
     pub transfer: Option<super::mail_transfer::Job>,
     folder_menu_at: (f32, f32),
     reorder: Drag<String, FolderDrop>,
+}
+
+fn same_folder_login(expected: &str, current: &str) -> bool {
+    !expected.is_empty() && expected == current
+}
+
+#[test]
+fn a_stale_folder_action_cannot_run_on_a_second_login_with_the_same_folder_id() {
+    assert!(same_folder_login("login-a", "login-a"));
+    assert!(!same_folder_login("login-a", "login-b"));
+    assert!(!same_folder_login("", ""));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,7 +155,8 @@ impl Shell {
     }
 
     pub(super) fn tree_menu_key(&mut self, cx: &mut Cx<'_, Msg>, key: Key, at: (f32, f32)) {
-        let f = |c: FCmd| Pick::Folder(c);
+        let login = mail::view_login();
+        let f = |c: FCmd| Pick::Folder(login.clone(), c);
         // rows that open their choices beside them (the Import and Export formats): (row, choices)
         let mut opens: Vec<(usize, Vec<MarkedItem<Pick>>)> = Vec::new();
         let items: Vec<MarkedItem<Pick>> = match &key {
@@ -154,8 +167,8 @@ impl Shell {
                 let Some((_, account, real)) = crate::shared_mail::folder_ref(id) else { return };
                 let mut items = Vec::new();
                 if let Some(box_) = crate::shared_mail::folder(id) {
-                    let can_mark = matches!(&self.session, Session::Live { client, user } if
-                        crate::shared_mail::check_read_filter(client, user, account, &json!({"inMailbox": real})).is_ok())
+                    let can_mark = matches!(&self.session, Session::Live { client } if
+                        crate::shared_mail::check_read_filter(client, client.login_key(), account, &json!({"inMailbox": real})).is_ok())
                         && box_["unreadEmails"].as_i64().unwrap_or(0) > 0;
                     items.push(Item::new(f(FCmd::MarkRead(id.clone(), false)), "Mark all as read").icon(icons::UNREAD).enabled(can_mark).into());
                 }
@@ -197,14 +210,14 @@ impl Shell {
                 // Import and Export open their formats beside them (a cascade); disabled, they open nothing
                 if !trash_or_spam {
                     let can = m["myRights"]["mayAddItems"] != false && self.fm.transfer.is_none();
-                    if can { opens.push((v.len(), super::mail_transfer::transfer_rows(id, false))); }
+                    if can { opens.push((v.len(), super::mail_transfer::transfer_rows(&login, id, false))); }
                     v.push(Item::new(f(FCmd::Import(id.clone())), "Import messages").icon(icons::FOLDER).sep().enabled(can).into());
                 }
                 if let Some(job) = &self.fm.transfer {
                     v.push(Item::new(f(FCmd::CancelTransfer), job.cancel_label()).enabled(job.cancellable()).into());
                 } else {
                     let can = self.fm.transfer.is_none() && m["myRights"]["mayReadItems"] != false && total > 0;
-                    if can { opens.push((v.len(), super::mail_transfer::transfer_rows(id, true))); }
+                    if can { opens.push((v.len(), super::mail_transfer::transfer_rows(&login, id, true))); }
                     v.push(Item::new(f(FCmd::Export(id.clone())), "Export messages").icon(mdshared_ui::glyph::DOWNLOAD).enabled(can).into());
                 }
                 if trash_or_spam {
@@ -255,7 +268,7 @@ impl Shell {
         crate::tags::PALETTE.iter().map(|c| {
             let mut name = c.to_string();
             if let Some(f) = name.get_mut(0..1) { f.make_ascii_uppercase(); }
-            Item::new(Pick::Folder(FCmd::TagColour(id.to_string(), c.to_string())), name).radio(now == *c)
+            Item::new(Pick::Folder(mail::view_login(), FCmd::TagColour(id.to_string(), c.to_string())), name).radio(now == *c)
                 .inline_lead(mdshared_ui::menu::Lead::Dot(crate::tags::dot_rgb(c)), crate::tags::DOT_PX)
         }).collect()
     }
@@ -272,7 +285,11 @@ impl Shell {
     }
 
     /// A sidebar menu's choice.
-    pub(super) fn folder_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: FCmd) {
+    pub(super) fn folder_cmd(&mut self, cx: &mut Cx<'_, Msg>, login: &str, c: FCmd) {
+        if !same_folder_login(login, &mail::view_login()) {
+            self.status = "The account changed. Open the folder menu again.".into();
+            return cx.request_redraw_all();
+        }
         self.rx.last = format!("folder {c:?}");
         match c {
             FCmd::MarkRead(id, tree) => self.folder_mark_read(cx, &id, tree),
@@ -572,6 +589,7 @@ impl Shell {
         self.fm.empty_request += 1;
         self.fm.ask_focus = a.default_choice();
         self.fm.ask = Some(a);
+        self.fm.ask_login = mail::view_login();
         self.fm.ask_at = Some(std::time::Instant::now());
         self.fm.ask_hover = None;
         self.fm.ask_hits.clear();
@@ -686,6 +704,12 @@ impl Shell {
     pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
         // retention: yes is kept; no keeps nothing (nothing is deleted, the note offers it again)
+        if matches!(a, Ask::Delete(_) | Ask::TagDelete(_) | Ask::Empty { .. } | Ask::FolderRole { .. } | Ask::AfterFolderExport { .. })
+            && !same_folder_login(&self.fm.ask_login, &mail::view_login())
+        {
+            self.status = "The account changed. Open the folder menu again.".into();
+            return cx.request_redraw_all();
+        }
         if let Ask::Retention { account, role, folder, days, revision, .. } = a {
             return self.retention_answer(cx, account, role, folder, days, revision, yes);
         }
@@ -854,8 +878,8 @@ impl Shell {
     /// F2 on the tree's selected folder or tag: rename it. True: taken.
     pub(super) fn tree_f2(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         match self.tree.outline.selected().cloned() {
-            Some(Key::Folder(id)) if !crate::shared_mail::is_shared(&id) && mail::mailbox_role(&id).is_empty() && !mail::is_virtual_folder(&id) => { self.folder_cmd(cx, FCmd::Rename(id)); true }
-            Some(Key::Tag(id)) => { self.folder_cmd(cx, FCmd::TagRename(id)); true }
+            Some(Key::Folder(id)) if !crate::shared_mail::is_shared(&id) && mail::mailbox_role(&id).is_empty() && !mail::is_virtual_folder(&id) => { self.folder_cmd(cx, &mail::view_login(), FCmd::Rename(id)); true }
+            Some(Key::Tag(id)) => { self.folder_cmd(cx, &mail::view_login(), FCmd::TagRename(id)); true }
             _ => false,
         }
     }

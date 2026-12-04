@@ -194,6 +194,9 @@ fn color_login(owner: &str) -> &str {
 /// The synced keys `prefs` holds, as they are (what a local change is measured against).
 fn view(prefs: &Map<String, Value>, owner: Option<&str>) -> Map<String, Value> {
     prefs.iter().filter(|(k, _)| is_synced(k)).filter_map(|(k, v)| {
+        if k == crate::tags::KEY {
+            return crate::tags::value_for(Some(v), color_login(owner?)).map(|tags| (k.clone(), tags.clone()));
+        }
         if k == crate::calendar::SHARED_COLORS {
             let colors = crate::calendar::login_colors(Some(v), color_login(owner?));
             return (!colors.as_object()?.is_empty()).then(|| (k.clone(), colors));
@@ -215,6 +218,10 @@ fn blob_for(prefs: &Map<String, Value>, acct: &str, owner: &str) -> Map<String, 
     let mut out = Map::new();
     for k in keys {
         if denied(k) { continue; }
+        if k == crate::tags::KEY {
+            out.insert(k.clone(), crate::tags::value_for(prefs.get(k), color_login(owner)).cloned().unwrap_or(Value::Null));
+            continue;
+        }
         if k == crate::calendar::SHARED_COLORS {
             out.insert(k.clone(), crate::calendar::login_colors(prefs.get(k), color_login(owner)));
             continue;
@@ -248,6 +255,8 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
             let Some(colors) = crate::calendar::checked_colors(v) else { continue; };
             remote_colors = colors;
             (Some(&current_colors), Some(&remote_colors))
+        } else if k == crate::tags::KEY {
+            (crate::tags::value_for(prefs.get(k), color_login(owner)), Some(v).filter(|v| v.is_array()))
         } else if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
             (crate::folders::appearance_map(prefs.get(k), owner), Some(v).filter(|v| v.is_object()))
         } else if PER_ACCOUNT.contains(&k.as_str()) {
@@ -268,6 +277,10 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
             }
         }
         dirty.remove(k);
+        if k == crate::tags::KEY {
+            if crate::tags::store(prefs, color_login(owner), remote_value.clone()) { changed.push(k.clone()); }
+            continue;
+        }
         if k == crate::calendar::SHARED_COLORS {
             if local != remote {
                 prefs.insert(k.clone(), crate::calendar::with_login_colors(prefs.get(k), color_login(owner), remote_value));
@@ -300,7 +313,7 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
 /// per-account maps keep the other logins' entries, which are never pushed elsewhere).
 fn reset_synced(prefs: &mut Map<String, Value>, keep_cross: bool) -> bool {
     let before = prefs.len();
-    prefs.retain(|k, _| !is_synced(k) || k == crate::calendar::SHARED_COLORS || PER_ACCOUNT.contains(&k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str())
+    prefs.retain(|k, _| !is_synced(k) || k == crate::calendar::SHARED_COLORS || k == crate::tags::KEY || PER_ACCOUNT.contains(&k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str())
         || (keep_cross && CROSS_ACCOUNT.contains(&k.as_str())));
     prefs.len() != before
 }
@@ -482,6 +495,8 @@ impl DeviceState {
                 if let Some(colors) = crate::calendar::checked_colors(value) {
                     prefs.insert(key.clone(), crate::calendar::with_login_colors(before.as_ref(), color_login(owner), &colors));
                 }
+            } else if key == crate::tags::KEY {
+                crate::tags::store(prefs, color_login(owner), value.clone());
             } else if crate::folders::APPEARANCE_KEYS.contains(&key.as_str()) {
                 prefs.insert(key.clone(), crate::folders::with_appearance_map(before.as_ref(), owner, value.clone()));
             } else if PER_ACCOUNT.contains(&key.as_str()) {
@@ -513,7 +528,7 @@ impl DeviceState {
 
     /// The values the device starts with (no change is recorded for them).
     pub fn start(&mut self, prefs: &Map<String, Value>) {
-        self.seen = Some(view(prefs, self.owner.as_deref().or(self.active.as_deref())));
+        self.seen = Some(view(prefs, self.active.as_deref().or(self.owner.as_deref())));
         self.disabled = Some(prefs.get(DISABLED_KEY) == Some(&json!(true)));
         if self.owner.as_deref().is_some_and(|owner| !self.pending.contains_key(owner)) { self.remember_pending(prefs); }
     }
@@ -528,6 +543,7 @@ impl DeviceState {
     }
 
     /// A change made now is the owner's: its account is signed in and the settings are its clean copy.
+    #[cfg(test)]
     pub fn tracking(&self) -> bool { self.active.is_some() && self.active == self.owner && !self.blocked }
 
     /// A save of `prefs` at `now_ms`. A changed synced key is the owner's change (to push) only
@@ -543,34 +559,42 @@ impl DeviceState {
         let disabled = prefs.get(DISABLED_KEY) == Some(&json!(true));
         if self.disabled.is_some_and(|d| d != disabled) { out.toggled = Some(disabled); }
         self.disabled = Some(disabled);
-        let now = view(prefs, self.owner.as_deref().or(self.active.as_deref()));
+        let now = view(prefs, self.active.as_deref().or(self.owner.as_deref()));
         let Some(seen) = self.seen.replace(now.clone()) else { return out };
         let changed: std::collections::HashSet<_> = seen.keys().chain(now.keys())
             .filter(|k| publishable(k, keep_cross) && seen.get(*k) != now.get(*k)).cloned().collect();
         if changed.is_empty() { return out; }
-        if self.tracking() {
-            for k in changed {
-                let stamp = self.dirty.get(&k).and_then(Value::as_i64).map_or(now_ms, |last| now_ms.max(last.saturating_add(1)));
-                self.dirty.insert(k, json!(stamp));
-            }
-            self.remember_pending(prefs);
-            out.dirty = true;
-            return out;
-        }
-        match self.active.clone() {
-            Some(a) if self.owner.as_deref() != Some(a.as_str()) => {
-                self.owner = Some(a);
+        if let Some(active) = self.active.clone() {
+            if self.owner.as_deref() != Some(active.as_str()) {
+                self.owner = Some(active.clone());
                 self.reset_base();
                 self.dirty.clear();
+                self.blocked = true;
             }
-            Some(_) => return out, // already blocked for this account
-            // Without an active login, block the displayed copy. Previously recorded
-            // edits stay in their login's pending entry.
-            None if self.blocked => return out,
-            None => {}
+            // A blocked view may still have the previous login's settings displayed.
+            // Record just the keys the current user edited, preserving any already parked values.
+            let prior = self.pending.get(&active).cloned().unwrap_or(Value::Null);
+            let mut values = prior["values"].as_object().cloned().unwrap_or_default();
+            if self.dirty.is_empty() && self.blocked {
+                self.dirty = prior["dirty"].as_object().cloned().unwrap_or_default();
+            }
+            for k in changed {
+                let stamp = self.dirty.get(&k).and_then(Value::as_i64).map_or(now_ms, |last| now_ms.max(last.saturating_add(1)));
+                self.dirty.insert(k.clone(), json!(stamp));
+                values.insert(k.clone(), now.get(&k).cloned().unwrap_or(Value::Null));
+            }
+            if self.blocked {
+                self.pending.insert(active, json!({"values": values, "dirty": self.dirty,
+                    "base": prior["base"], "common": prior["common"]}));
+                out.holder = true;
+            } else {
+                self.remember_pending(prefs);
+                out.dirty = true;
+            }
+        } else if !self.blocked {
+            self.blocked = true;
+            out.holder = true;
         }
-        self.blocked = true;
-        out.holder = true;
         out
     }
 
@@ -934,7 +958,7 @@ pub fn begin(c: std::sync::Arc<Client>) {
         let migrated = with_state(|st| {
             st.activate(Some(&a.owner));
             let migrated = st.migrate_folder_appearance(&mut s.prefs, &a.owner);
-            if migrated { st.start(&s.prefs); }
+            st.start(&s.prefs);
             migrated
         });
         if migrated { s.save(); }
@@ -1511,6 +1535,25 @@ mod tests {
     }
 
     #[test]
+    fn private_tags_follow_each_login_even_when_sync_is_off() {
+        let mut prefs = obj(json!({DISABLED_KEY: true}));
+        let a = json!([{"id":"same","label":"A private"}]);
+        let b = json!([{"id":"same","label":"B private"}]);
+        let mut st = state(Some("A"), None);
+        crate::tags::store(&mut prefs, "A", a.clone());
+        st.activate(Some("B"));
+        st.start(&prefs);
+        assert!(crate::tags::value_for(prefs.get(crate::tags::KEY), "B").is_none());
+        crate::tags::store(&mut prefs, "B", b.clone());
+        assert_eq!(blob_for(&prefs, "wire", "B")[crate::tags::KEY], b);
+        st.activate(Some("A"));
+        st.start(&prefs);
+        assert_eq!(view(&prefs, Some("A"))[crate::tags::KEY], a);
+        merge(&mut prefs, &obj(json!({"emailKeywords": null})), &mut Map::new(), &mut Map::new(), 0, "wire", "B", false);
+        assert_eq!(blob_for(&prefs, "wire", "A")[crate::tags::KEY], a);
+    }
+
+    #[test]
     fn editing_one_folder_after_upgrade_keeps_the_legacy_entries_in_the_push() {
         use crate::folders::{appearance_map, encode_icon, encode_count_mode, with_appearance_map, CountMode, KEY_COUNT_MODES, KEY_ICONS};
         let date = "2026-11-25T10:00:00.000Z";
@@ -1556,11 +1599,13 @@ mod tests {
         st.start(&prefs);
         st.activate(Some("B"));
         st.settle(&mut prefs, "B", "b@x", Err("offline".into()), false);
-        // a change on B's session: not recorded as anyone's to push
+        // B's edit is pending for B even though it cannot push yet.
         prefs.insert("density".into(), json!("compact"));
         let s = st.saved(&prefs, 10);
-        assert!(!s.dirty && st.dirty.is_empty());
-        // back on A: its copy (older than nothing) is taken over defaults, the change is gone
+        assert!(!s.dirty && s.holder);
+        assert_eq!(pending_count("B", &DeviceState::from_json(&st.to_json())), 1);
+        assert_eq!(pending_count("A", &st), 0);
+        // Returning to A never exposes B's edit.
         st.activate(Some("A"));
         let r = st.settle(&mut prefs, "A", "a@x", Ok(blob(json!({"theme": "dark"}), "2026-11-21T00:00:00.000Z")), false);
         assert!(!r.push && !r.blocked);

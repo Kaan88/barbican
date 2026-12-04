@@ -20,7 +20,7 @@ pub const FOLDER_ID: &str = "__unified";
 /// invoke_from_event_loop.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
-/// Connected clients keyed by remembered account user (the `user` of oauth::accounts()).
+/// Connected clients keyed by LoginId.
 static POOL: Mutex<Option<HashMap<String, Arc<Client>>>> = Mutex::new(None);
 /// Remembered user of the active session.
 static ACTIVE: Mutex<String> = Mutex::new(String::new());
@@ -99,8 +99,10 @@ pub fn connect(v: &Value) -> Result<Client, String> {
     Ok(client)
 }
 
-/// Register the active session's client under its remembered user.
-pub fn set_active(user: &str, c: Arc<Client>) {
+/// Register the active session under the LoginId bound to its client.
+pub fn set_active(c: Arc<Client>) {
+    let user = c.login_key().to_owned();
+    let user = user.as_str();
     *ACTIVE.lock().unwrap() = user.to_string();
     // the badge's other accounts change with the active one
     OTHER_AT.lock().unwrap().take();
@@ -119,13 +121,8 @@ pub fn login_rejected(user: &str) -> bool {
     with_rejections(|r| r.is_rejected(user)) || cached_client(user).is_some_and(|c| c.is_rejected())
 }
 
-/// The remembered login (what the account switcher lists and a toast carries) of a connected
-/// client. It can differ from the session's own `username`: Stalwart answers with the principal
-/// name, which need not be the address that was typed to sign in.
-pub fn login_of(c: &Client) -> String {
-    let found = POOL.lock().unwrap().as_ref().and_then(|p| p.iter().find(|(_, x)| std::ptr::eq(x.as_ref(), c)).map(|(k, _)| k.clone()));
-    found.unwrap_or_else(|| c.login_key().to_owned())
-}
+/// The LoginId carried by both primary and JMAP-account-scoped clients.
+pub fn login_of(c: &Client) -> String { c.login_key().to_owned() }
 
 /// How many signed-in sessions other than `c` this run holds (remembered or not).
 pub fn sessions_besides(c: &Client) -> usize {
@@ -405,7 +402,7 @@ pub fn sources() -> Vec<Source> {
 /// is read once. Accounts are identified by server and JMAP id (Stalwart reuses short ids
 /// on every server); a login's own account always wins, then the first login reaching it.
 fn dedupe(srcs: Vec<Source>) -> Vec<Source> {
-    let key = |s: &Source| (s.client.base.trim_end_matches('/').to_lowercase(), s.account.clone());
+    let key = |s: &Source| (s.client.login.as_ref().map(|l| l.server.clone()).unwrap_or_else(|| crate::login_store::canonical_server(&s.client.base)), s.account.clone());
     dedupe_by(srcs, |s| s.shared, key)
 }
 

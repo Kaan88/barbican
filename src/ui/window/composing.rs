@@ -181,7 +181,7 @@ impl Shell {
     /// The login and server the composer's identities are ordered for.
     pub(super) fn compose_login(&self) -> (String, String) {
         match &self.session {
-            Session::Live { client, user } => (user.clone(), client.base.clone()),
+            Session::Live { client } => (client.username.clone(), client.base.clone()),
             _ => (self.accounts.get(self.active).map(|a| a.email.clone()).unwrap_or_default(), String::new()),
         }
     }
@@ -196,7 +196,7 @@ impl Shell {
     }
 
     pub(super) fn draft_open_blocked(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
-        if !self.signing_out { return false; }
+        if !self.account_transition_active() { return false; }
         self.status = "Wait until the account change finishes before opening a draft.".into();
         cx.request_redraw_all();
         true
@@ -218,7 +218,7 @@ impl Shell {
         if self.composer.is_some() { return Err("Close or park the current composer first.".into()); }
         let p = &args["_prepared"];
         let Session::Live { client, .. } = &self.session else { return Err("The sending account is no longer connected.".into()); };
-        if p["account"] != client.account { return Err("Switch to the sending account first.".into()); }
+        if p["login"] != client.login_key() || p["account"] != client.account { return Err("Switch to the sending account first.".into()); }
         let kind = if args["replyTo"].is_object() {
             if args["replyAll"] == true { ComposeKind::ReplyAll } else { ComposeKind::Reply }
         } else if args["forward"].is_object() { ComposeKind::Forward }
@@ -439,11 +439,18 @@ impl Shell {
         if self.composer_busy(cx) { return; }
         if let Some(id) = m["id"].as_str() { self.protect_draft(id); }
         let (o, _) = compose::start_draft(m);
+        let local = m["id"].as_str().and_then(|id| crate::recovery::for_draft(&self.rec_account(), account, id));
+        if let Some(entry) = &local { compose::restore_sub_address(entry.sub_address.clone()); }
         self.open_composer(cx, "Draft", "", o, true);
         if let Some(k) = self.composer.as_mut() {
             k.priority = compose::draft_priority(m);
             k.classification = crate::classification::Label::from_draft(m);
-            k.missing = compose::missing_mark(m);
+            if let Some(entry) = local {
+                k.recovery = entry.id.clone();
+                k.missing = entry.missing_for_restore();
+            } else {
+                k.missing = compose::missing_mark(m);
+            }
             let f = k.saved_form();
             crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
         }
@@ -785,10 +792,10 @@ impl Shell {
     }
 
     /// Closes the composer (nothing saved here: see `compose_close`).
-    fn composer_gone(&mut self, cx: &mut Cx<'_, Msg>) {
-        // sent, discarded, or saved and closed: nothing of it needs recovering
-        if let Some(k) = self.composer.take() {
-            if !k.recovery.is_empty() { self.recovery_done(&k.recovery, compose::draft_account().as_deref()); }
+    fn composer_gone(&mut self, cx: &mut Cx<'_, Msg>, discard_recovery: bool) {
+        let composer = self.composer.take();
+        if let Some(k) = composer.filter(|k| discard_recovery && !k.recovery.is_empty()) {
+            self.recovery_done(&k.recovery, compose::draft_account().as_deref());
         }
         self.refresh_protected_drafts();
         if !self.recovery_slots_pending() { self.timers.cancel(Timer::Autosave); }
@@ -1608,7 +1615,7 @@ impl Shell {
                     k.from_override = Some((String::new(), e));
                     k.from_chosen = true;
                 }
-            } else if let Some(k) = self.composer.as_mut() { k.from_index = i; k.from_chosen = true; k.from_override = None; k.from_addr = compose::from_address(i as i32); k.from_id = compose::identity_id_at(i); k.from_note = None; },
+            } else if let Some(k) = self.composer.as_mut() { compose::restore_sub_address(None); k.from_index = i; k.from_chosen = true; k.from_override = None; k.from_addr = compose::from_address(i as i32); k.from_id = compose::identity_id_at(i); k.from_note = None; },
         }
         // a sign-off suggested for the old sender is made again for the new one
         if self.composer.as_ref().is_some_and(|k| k.ghost.is_some()) { self.ghost_refresh(); }
@@ -1837,7 +1844,7 @@ impl Shell {
         if ours || !late { crate::autosave::finish(gen, None); }
         match r {
             Ok(sub) => {
-                if ours { self.composer_gone(cx); }
+                if ours { self.composer_gone(cx, true); }
                 if late {
                     // the composer was given back: it stays, and says the message went
                     // and no longer saves drafts of a message that went out
@@ -2063,11 +2070,13 @@ impl Shell {
         k.sync_body();
         let f = k.saved_form();
         let key = compose::content_key(&f);
+        self.recovery_tick(key, &f);
         match compose::save_step(close, key) {
             compose::SaveStep::Queued => {}
-            compose::SaveStep::Nothing => self.composer_gone(cx),
-            compose::SaveStep::AlreadySaved => if close { self.composer_gone(cx); self.status = "Draft saved.".into(); },
+            compose::SaveStep::Nothing => self.composer_gone(cx, false),
+            compose::SaveStep::AlreadySaved => if close { self.composer_gone(cx, false); self.status = "Draft saved.".into(); },
             compose::SaveStep::Save => {
+                let Some(k) = self.composer.as_mut() else { return; };
                 let mut o = compose::outgoing(&f);
                 if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
                 o.operation_scope = Some(k.recovery.clone());
@@ -2108,7 +2117,7 @@ impl Shell {
         let queued = crate::autosave::finish(gen, ok.then_some(key));
         // the server holds what the recovery store keeps: its entry goes now, not at the next tick
         // (a crash in between would offer back a draft that is already in Drafts)
-        if ok { self.refresh_protected_drafts(); self.recovery_saved(key); }
+        if let Some(draft) = r.as_ref().ok().filter(|_| ok) { self.refresh_protected_drafts(); self.recovery_saved(key, draft); }
         if let Some(k) = self.composer.as_mut() {
             if close && k.busy == Some("Saving\u{2026}") { k.busy = None; }
             match &r {
@@ -2117,7 +2126,7 @@ impl Shell {
             }
         }
         if close && ok {
-            self.composer_gone(cx);
+            self.composer_gone(cx, false);
             self.status = "Draft saved.".into();
         }
         match queued {
@@ -2161,7 +2170,7 @@ impl Shell {
                 });
             }
         }
-        self.composer_gone(cx);
+        self.composer_gone(cx, true);
         self.quit_when_done(cx);
     }
 

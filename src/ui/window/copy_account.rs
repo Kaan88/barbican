@@ -23,8 +23,8 @@ impl Shell {
 
     fn copy_targets(&self, ids: &[String]) -> Vec<(copymsg::Place, String)> {
         if self.demo {
-            return demo::accounts().into_iter().enumerate().filter(|(i, _)| *i != self.active).map(|(_, a)|
-                (copymsg::Place { login: a.email, account: a.id }, a.name)).collect();
+            return demo::accounts().into_iter().enumerate().filter(|(i, _)| self.demo_login(*i) != mail::view_login()).map(|(i, account)|
+                (copymsg::Place { login: self.demo_login(i), account: account.id }, account.name)).collect();
         }
         let (items, clients) = self.copy_selection(ids);
         let mut targets = Vec::new();

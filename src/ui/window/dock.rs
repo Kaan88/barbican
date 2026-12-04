@@ -272,8 +272,8 @@ impl Shell {
             if let Some(client) = confirmed_send {
                 let _ = client.finish_recovered_send(recovery, crate::recovery::remove_checked);
                 self.status = "Earlier message sent. Your edits were saved as a separate draft.".into();
-            } else {
-                crate::recovery::remove(recovery);
+            } else if let Some(draft) = s.state.draft_id() {
+                let _ = crate::recovery::saved(recovery, draft);
             }
         }
         // newer content than the save carried: the rest goes now; nothing reopens while quitting
@@ -383,7 +383,12 @@ impl Shell {
         let note = |k: &mut Composer| match &err { Some(e) => { k.note = format!("Not attached: {e}"); k.note_error = true; } None => k.note.clear() };
         if self.composer.as_ref().is_some_and(|k| k.gen == g) && crate::autosave::gen() == g {
             compose::add_attachments(atts);
-            if let Some(k) = self.composer.as_mut() { note(k); }
+            if let Some(k) = self.composer.as_mut() {
+                note(k);
+                if let Some(missing) = crate::recovery::missing_after_attachment(&k.recovery, &compose::outgoing(&k.saved_form())) {
+                    k.missing = missing;
+                }
+            }
             return cx.request_redraw_all();
         }
         let Some(id) = self.dock.slots.iter().find(|s| s.comp.gen == g).map(|s| s.id) else { return };
@@ -395,6 +400,10 @@ impl Shell {
         let Some(s) = self.dock.slot(id) else { return };
         s.state.add_attachments(atts.clone());
         s.out.attachments.extend(atts);
+        if let Some(missing) = crate::recovery::missing_after_attachment(&s.comp.recovery, &s.out) {
+            s.out.missing_attachments = missing.clone();
+            s.comp.missing = missing;
+        }
         s.key = parked::rekey(s.key, &blobs);
         note(&mut s.comp);
         // a save on its way carries the old content: its answer sees the new key and saves again
@@ -449,8 +458,7 @@ impl Shell {
     pub(super) fn rec_account(&self) -> String {
         match &self.session {
             Session::Live { client, .. } => client.login.as_ref().map(|row| row.key.clone()).unwrap_or_default(),
-            Session::Demo { account } => self.accounts.get(self.active).filter(|a| crate::login_store::valid_id(&a.login.key))
-                .map_or_else(|| format!("00000000-0000-4000-8000-{account:012x}"), |a| a.login.key.clone()),
+            Session::Demo { account } => self.demo_login(*account),
             _ => String::new(),
         }
     }
@@ -480,7 +488,7 @@ impl Shell {
 
     fn rec_remove_slot(&mut self, id: u64) {
         self.dock.rec_slots.remove(&id);
-        if let Some(s) = self.dock.slot(id) { let r = s.comp.recovery.clone(); crate::recovery::remove(&r); }
+        if let Some(s) = self.dock.slot(id) { if let Some(draft) = s.state.draft_id() { let _ = crate::recovery::saved(&s.comp.recovery, draft); } }
     }
 
     /// The autosave tick with the open composer's content `key`: while the server lacks it, the
@@ -488,7 +496,6 @@ impl Shell {
     pub(super) fn recovery_tick(&mut self, key: u64, f: &compose::Fields) {
         let retry = self.composer.as_ref().is_some_and(|k| k.recovery_failed);
         if crate::autosave::is_saved(key) && !retry {
-            if let Some(r) = self.dock.rec_written.take() { crate::recovery::remove(&r); }
             return;
         }
         if !retry && (crate::autosave::unedited(key) || key == self.dock.rec_key || !compose::worth_keeping(f)) { return; }
@@ -507,9 +514,9 @@ impl Shell {
 
     /// A save of the open composer landed with content `key`: when that is what the recovery
     /// store holds for it, its entry goes.
-    pub(super) fn recovery_saved(&mut self, key: u64) {
+    pub(super) fn recovery_saved(&mut self, key: u64, draft: &str) {
         if parked::recovery_settled(key, self.dock.rec_key, self.dock.rec_written.is_some()) {
-            if let Some(r) = self.dock.rec_written.take() { crate::recovery::remove(&r); }
+            if let Some(id) = self.dock.rec_written.take() { let _ = crate::recovery::saved(&id, draft); }
             self.dock.rec_key = 0;
         }
     }
@@ -582,6 +589,7 @@ impl Shell {
                 forwarding: e.forwarding, attachments: e.attachments(),
                 draft_id: out.replaces_draft.clone(), draft_account: out.mail_account.clone(), quoted_inline,
             });
+            compose::restore_sub_address(e.sub_address.clone());
             crate::rte::set_doc(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
             let mut comp = Composer::new(&e.title, &e.of, &o);

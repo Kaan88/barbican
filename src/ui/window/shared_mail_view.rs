@@ -28,13 +28,13 @@ impl Shell {
     }
 
     pub(super) fn shared_refresh(&mut self, rediscover: bool) {
-        let Session::Live { client, user } = &self.session else { return };
+        let Session::Live { client } = &self.session else { return };
         if self.shared_mail.loading {
             self.shared_mail.again = Some(rediscover || self.shared_mail.again.unwrap_or(false));
             return;
         }
         self.shared_mail.loading = true;
-        let (client, login) = (client.clone(), user.clone());
+        let (client, login) = (client.clone(), client.login_key().to_owned());
         std::thread::spawn(move || {
             let result = shared::fetch(&client, rediscover);
             post::hop(move |sh, cx| {

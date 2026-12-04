@@ -2024,12 +2024,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         hairline(p, pal, x, y - 1.0, w);
     } else {
-        let from = compose::from_list();
         // a sender of its own (a catch-all reply, a draft's From, a masked address) wins
         let label = match &c.from_override {
             Some((n, e)) if n.trim().is_empty() => e.clone(),
             Some((n, e)) => format!("{n} <{e}>"),
-            None => from.get(c.from_index).cloned().unwrap_or_default(),
+            None => compose::shown_from(c.from_index),
         };
         p.text(Face::Ui, m.text, label_x, y + MID, "From", pal.muted, LABEL_W);
         let ow = p.measure(Face::Ui, m.text_small, "Override") + 12.0;
@@ -2410,9 +2409,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     button::draw(p, pal, dbr, "", button::Kind::Subtle, lk(Part::Discard));
     p.icon(icons::DELETE, 16.0, dbr.cx(), dbr.cy(), tool_ink);
     c.parts.push((Part::Discard, dbr));
-    let note = if c.recovery_failed { crate::recovery::WRITE_FAILED } else { &c.note };
+    let note = if c.recovery_failed { crate::recovery::WRITE_FAILED }
+        else if c.note_error { &c.note }
+        else { c.missing.as_deref().unwrap_or(&c.note) };
     if !note.is_empty() && c.warn.is_none() {
-        let ink = if c.note_error || c.recovery_failed { pal.danger } else { pal.muted };
+        let ink = if c.note_error || c.recovery_failed || c.missing.is_some() { pal.danger } else { pal.muted };
         let room = (dbr.x - 8.0 - bx - 8.0).max(0.0);
         let nw = p.measure(Face::Ui, m.text_small, note).min(room);
         p.text(Face::Ui, m.text_small, dbr.x - 8.0 - nw, dbr.cy(), note, ink, room);

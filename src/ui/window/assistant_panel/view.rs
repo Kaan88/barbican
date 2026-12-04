@@ -1079,16 +1079,16 @@ impl Shell {
             (_, Some(target)) => {
                 let id = target.message;
                 let sources = self.ai_sources();
-                let Some((user, client)) = sources.iter().find(|(_, client)| Login::id_for(client) == id.login) else {
+                let Some((login, client)) = sources.iter().find(|(login, _)| *login == id.login) else {
                     return self.ai_draft_error(row, n, action, "The original account is unavailable.".into());
                 };
                 let shared = (client.account != id.account).then_some(id.account.as_str());
-                let source_row = if shared.is_none() && sources.first().is_some_and(|(active, _)| active == user) {
+                let source_row = if shared.is_none() && sources.first().is_some_and(|(active, _)| active == login) {
                     id.id.clone()
                 } else {
-                    crate::unified::row_id(user, shared, &id.id)
+                    crate::unified::row_id(login, shared, &id.id)
                 };
-                let (user, client) = (user.clone(), client.clone());
+                let (login, client) = (login.clone(), client.clone());
                 let generation = app::session_gen();
                 let token = Arc::new(());
                 self.ai.view.draft_load = Some(token.clone());
@@ -1100,7 +1100,7 @@ impl Shell {
                         if !sh.ai.view.draft_load.as_ref().is_some_and(|current| Arc::ptr_eq(current, &token)) { return; }
                         sh.ai.view.draft_load = None;
                         if !sh.ai_input_visible(cx) || !app::is_current(generation) { return; }
-                        let result = if crate::unified::cached_client(&user).is_some_and(|current| Arc::ptr_eq(&client, &current)) {
+                        let result = if crate::unified::cached_client(&login).is_some_and(|current| Arc::ptr_eq(&client, &current)) {
                             message.and_then(|m| sh.assistant_draft_card(cx, &text, Some((&source_row, &m)), kind))
                         } else {
                             Err("The original account is unavailable.".into())
@@ -1627,7 +1627,6 @@ mod tests {
         sh.background = true;
         sh.session = Session::Live {
             client: std::sync::Arc::new(crate::jmap::Client::fake("https://mail.test", "a", &[], |_| unreachable!())),
-            user: "reader@example.test".into(),
         };
         sh.ai.open = true;
         let (approval, reply) = approval_event("Send a message", tools::Approve {

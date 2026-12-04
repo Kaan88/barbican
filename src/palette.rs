@@ -85,7 +85,7 @@ pub struct Ctx {
     pub admin: bool,
     pub dark: bool,
     pub single_keys: bool,
-    pub accounts: Vec<String>,
+    pub accounts: Vec<(String, String)>,
     pub account: String,
 }
 
@@ -174,14 +174,13 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
     a11y.keywords = vec!["contrast".into(), "font".into(), "motion".into(), "focus".into()];
     v.push(a11y);
     let acct = "Account";
-    for a in &x.accounts {
-        if *a == x.account { continue; }
-        let label = crate::oauth::login_label(a);
-        let mut c = cmd(&format!("account:{a}"), acct, I_USER, &format!("Switch to {label}"), "");
-        c.keywords = vec!["Switch account".into(), label];
+    for (login, label) in &x.accounts {
+        if *login == x.account { continue; }
+        let mut c = cmd(&format!("account:{login}"), acct, I_USER, &format!("Switch to {label}"), "");
+        c.keywords = vec!["Switch account".into(), label.clone()];
         v.push(c);
     }
-    v.push(cmd("sign-out", acct, I_SIGNOUT, &if x.account.is_empty() { "Sign out".to_string() } else { format!("Sign out of {}", crate::oauth::login_label(&x.account)) }, ""));
+    v.push(cmd("sign-out", acct, I_SIGNOUT, &x.accounts.iter().find(|(login, _)| *login == x.account).map_or_else(|| "Sign out".into(), |(_, label)| format!("Sign out of {label}")), ""));
     v
 }
 
@@ -355,7 +354,7 @@ mod tests {
 
     fn base() -> Ctx {
         Ctx { calendars: true, contacts: true, files: true, single_keys: true, dark: true, account: "me@x.org".into(),
-              accounts: vec!["me@x.org".into(), "other@y.org".into()], ..Default::default() }
+              accounts: vec![("me@x.org".into(), "me@x.org".into()), ("other@y.org".into(), "other@y.org".into())], ..Default::default() }
     }
 
     #[test]

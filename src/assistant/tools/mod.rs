@@ -1346,7 +1346,7 @@ mod tests {
         let moved = fake::Store::new().account("a", "Moved");
         let mut client = moved.client("a");
         client.base = "https://other.example.test".into();
-        mail.set_logins(vec![mail::Login::with_id(fake::LOGIN, client)]);
+        mail.set_logins(vec![mail::Login::with_id("new-login-uuid", client)]);
         assert!(!mail::Mail::is_live(mail.as_ref(), &before));
     }
 

@@ -1917,7 +1917,7 @@ mod tests {
         let client = Arc::new(jmap::Client::fake("https://mail.example.test", "primary", &[calendar::CAL],
             |_| panic!("preview grant check should be local")));
         client.set_live_session(granted.clone());
-        shell.session = Session::Live { client: client.clone(), user: "alice@example.test".into() };
+        shell.session = Session::Live { client: client.clone() };
         let other = crate::livesync::ActivityPush { calendar: unrelated, ..Default::default() };
         shell.calendar_activity_push(&client, Some(&other));
         assert!(shell.cal_event("shared~event").is_some());

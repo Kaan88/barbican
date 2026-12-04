@@ -23,6 +23,12 @@ fn hwnd_of(window: &winit::window::Window) -> Option<isize> {
 
 fn now_ms() -> i64 { chrono::Utc::now().timestamp_millis() }
 
+pub(super) enum Launch {
+    Link(String),
+    Notification(notify::Activation),
+    OpenMail(notify::MailRef),
+}
+
 impl Shell {
     /// The window can't be activated (`platform::win::no_activate`): a background run only.
     pub(super) fn no_activate(&self, cx: &mut Cx<'_, Msg>) {
@@ -153,7 +159,7 @@ impl Shell {
     /// how the question names it. None signed out.
     pub(super) fn retention_account(&self) -> Option<(String, String)> {
         match &self.session {
-            Session::Live { client, user } => Some((client.account_scope(), user.clone())),
+            Session::Live { client } => Some((client.account_scope(), client.username.clone())),
             Session::Demo { account } => Some((format!("demo\n{account}"), self.accounts.get(*account).map(|a| a.email.clone()).unwrap_or_default())),
             _ => None,
         }
@@ -233,30 +239,36 @@ impl Shell {
 
     // ---------------- mailto: links ----------------
 
-    /// A mailto: link a later launch handed over (`instance`): the window comes forward (a
-    /// test's background window never does, and when Windows keeps the foreground from it its
-    /// taskbar button flashes) and the link's composer opens, or waits for the session.
+    /// Handle the single-instance handoff for mailto and calendar file or feed launches.
     pub(super) fn mailto_arrived(&mut self, cx: &mut Cx<'_, Msg>, url: String) {
-        if crate::mailto::parse(&url).is_some() { self.desk.note(format!("mailto {url}")); }
-        self.show_main(cx);
-        #[cfg(windows)]
-        if !self.background {
-            if let Some(h) = hwnd_of(cx.window()) { crate::platform::win::flash_unless_foreground(h); }
-        }
-        self.mailto = Some(url);
-        self.mailto_pending(cx);
+        self.launches.push_back(Launch::Link(url));
+        self.drain_launches(cx);
     }
 
-    /// Opens the composer for the waiting mailto: link once there is a session (the demo's or
-    /// a live one); signed out, it waits and the status says so.
-    pub(super) fn mailto_pending(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(url) = self.mailto.clone() else { return };
-        if !self.has_folders() {
-            if self.signed_out() { self.status = "Sign in to open the link.".into(); }
-            return cx.request_redraw_all();
+    pub(super) fn drain_launches(&mut self, cx: &mut Cx<'_, Msg>) {
+        while !self.account_transition_active() && !self.ov.adding && self.fm.ask.is_none() {
+            if let Some(Launch::Link(_)) = self.launches.front() {
+                if self.composer.is_some() { return; }
+                if !self.has_folders() {
+                    if self.signed_out() { self.status = "Sign in to open the link.".into(); }
+                    return;
+                }
+            }
+            match self.launches.pop_front() {
+                Some(Launch::Link(url)) => {
+                    self.show_main(cx);
+                    #[cfg(windows)]
+                    if !self.background {
+                        if let Some(h) = hwnd_of(cx.window()) { crate::platform::win::flash_unless_foreground(h); }
+                    }
+                    self.choose_protocol(cx, url);
+                    return;
+                }
+                Some(Launch::Notification(activation)) => self.toast_activated(cx, activation),
+                Some(Launch::OpenMail(reference)) => self.open_from_toast(cx, reference),
+                None => return,
+            }
         }
-        self.mailto = None;
-        self.choose_protocol(cx, url);
     }
 
     pub(super) fn choose_protocol(&mut self, cx: &mut Cx<'_, Msg>, url: String) {
@@ -330,7 +342,10 @@ impl Shell {
     // ---------------- notifications ----------------
 
     pub(super) fn toast_activated(&mut self, cx: &mut Cx<'_, Msg>, a: notify::Activation) {
-        if self.account_transition_active() { return; }
+        if self.account_transition_active() || self.ov.adding {
+            self.launches.push_back(Launch::Notification(a));
+            return;
+        }
         self.desk.note(format!("activated {} {}", a.action, a.context));
         let a11y = crate::a11y::A11y::load();
         match desk::ask_first(desk::toast_do(&a), a11y.confirm_delete, a11y.confirm_archive, &settings::str_pref("deleteAction", "trash")) {
@@ -368,7 +383,7 @@ impl Shell {
                 if let Err(e) = desktop::mail_action(client, &r, button) { self.status = e.into(); return; }
             }
             Session::Demo { account } => {
-                let own = demo::accounts().into_iter().nth(*account).map(|a| a.email);
+                let own = Some(self.demo_login(*account));
                 if r.account.is_some() && r.account != own { self.status = other.into(); return; }
             }
             // signed out: the buttons do nothing
@@ -414,13 +429,14 @@ impl Shell {
     /// A click on a mail notification: the window comes up, the message's account is shown, then
     /// its folder, then the message. Without a message id: that account's Inbox.
     pub(super) fn open_from_toast(&mut self, cx: &mut Cx<'_, Msg>, r: notify::MailRef) {
+        if self.account_transition_active() || self.ov.adding {
+            self.launches.push_back(Launch::OpenMail(r));
+            return;
+        }
         self.show_main(cx);
-        if self.switching || self.signing_out { return; }
         let (current, signed_in): (String, Vec<String>) = match &self.session {
-            Session::Demo { account } => {
-                let all: Vec<String> = demo::accounts().into_iter().map(|a| a.email).collect();
-                (all.get(*account).cloned().unwrap_or_default(), all)
-            }
+            Session::Demo { account } => (self.demo_login(*account),
+                self.accounts.iter().filter(|row| row.demo_index.is_some()).map(|row| row.login.key.clone()).collect()),
             Session::Live { client, .. } => (crate::unified::login_of(client),
                 crate::oauth::login_keys()),
             _ => return,
@@ -428,13 +444,9 @@ impl Shell {
         match notify::plan_account(&r, &current, &signed_in) {
             notify::AccountPlan::Here => self.open_here(cx, r, false),
             notify::AccountPlan::Missing => self.status = "That message belongs to an account that is not signed in.".into(),
-            notify::AccountPlan::Switch(user) => match (&self.session, signed_in.iter().position(|a| *a == user)) {
-                (Session::Demo { .. }, Some(i)) => self.switch_account(cx, i, Some(r)),
-                (Session::Live { .. }, Some(_)) => match self.accounts.iter().position(|a| a.login.key == user) {
-                    Some(i) => self.switch_account(cx, i, Some(r)),
-                    None => self.status = format!("That message belongs to {user}, which is not signed in here."),
-                },
-                _ => self.status = format!("That message belongs to {user}, which is not signed in here."),
+            notify::AccountPlan::Switch(login) => match self.accounts.iter().position(|row| row.login.key == login) {
+                Some(i) => self.switch_account(cx, i, Some(r)),
+                None => self.status = "That message belongs to an account that is not signed in.".into(),
             },
         }
     }
@@ -442,7 +454,7 @@ impl Shell {
     fn view_now(&self, id: &str) -> notify::View {
         let folders: Vec<String> = mail::folder_rows().into_iter().map(|f| f.id).filter(|i| !i.starts_with("__")).collect();
         let account = match &self.session {
-            Session::Demo { account } => demo::accounts().into_iter().nth(*account).map(|a| a.email).unwrap_or_default(),
+            Session::Demo { account } => self.demo_login(*account),
             Session::Live { client, .. } => crate::unified::login_of(client),
             _ => String::new(),
         };
@@ -669,7 +681,7 @@ impl Shell {
     /// account).
     fn reminder_owner(&self) -> Option<String> {
         match &self.session {
-            Session::Demo { account } => demo::accounts().into_iter().nth(*account).map(|a| reminders::owner_key("demo", &a.email)),
+            Session::Demo { account } => Some(self.demo_login(*account)),
             _ => self.reminders.as_ref().map(|r| r.owner.clone()),
         }
     }
@@ -677,7 +689,7 @@ impl Shell {
     /// The login the account's mail entries carry (what sign-out forgets by), not the owner key.
     fn reminder_login(&self) -> String {
         match &self.session {
-            Session::Demo { account } => demo::accounts().into_iter().nth(*account).map(|a| a.email).unwrap_or_default(),
+            Session::Demo { account } => self.demo_login(*account),
             Session::Live { client, .. } => crate::unified::login_of(client),
             _ => String::new(),
         }
@@ -822,9 +834,9 @@ impl Shell {
     /// `new-mail [N] [dnd]` and `reminder` (the demo's).
     pub(super) fn desk_command(&mut self, cx: &mut Cx<'_, Msg>, cmd: &str, rest: &str) -> Option<String> {
         if cmd == "fixture-toast-account" && self.demo && crate::automation::enabled() {
-            let account = rest.parse::<usize>().ok().and_then(|i| demo::accounts().into_iter().nth(i))?;
+            let index = rest.parse::<usize>().ok().filter(|i| *i < demo::accounts().len())?;
             self.toast_activated(cx, notify::Activation {
-                action: "open".into(), context: notify::inbox_context(&account.email),
+                action: "open".into(), context: notify::inbox_context(&self.demo_login(index)),
             });
             return Some(self.status.clone());
         }
@@ -877,7 +889,7 @@ impl Shell {
             .map(|m| notify::NewMail { id: m["id"].as_str().unwrap_or("").into(), mailbox: inbox.clone(), sender: mail::sender(m),
                 subject: m["subject"].as_str().unwrap_or("").into(), preview: m["preview"].as_str().unwrap_or("").into() })
             .collect();
-        let login = demo::accounts().into_iter().nth(account).map(|a| a.email).unwrap_or_default();
+        let login = self.demo_login(account);
         for m in &batch { self.note_centre(&login, notices::Kind::Mail, notices::Level::Info, &m.sender, &m.subject, &notify::mail_context(&m.id, &m.mailbox, &login)); }
         let mut prefs = crate::app::NewMailPrefs::of(&settings::Settings::load());
         prefs.dnd |= dnd;
@@ -926,14 +938,12 @@ mod tests {
 
     #[test]
     fn reminder_target_uses_the_login_so_sign_out_drops_it() {
-        // a live runner's owner key is "<base>|<user>", lowercased: not what sign-out is given
-        let owner = reminders::owner_key("https://Mail.X.test/", "Alice@X.test");
-        let login = "alice@x.test";
-        assert_ne!(reminder_target(&owner), reminder_target(login));
+        let login = "00000000-0000-4000-8000-000000000001";
+        let other = "00000000-0000-4000-8000-000000000002";
         let mut c = notices::Center::default();
         c.add_kind(notices::Kind::Calendar, notices::Level::Info, "Standup", "in 5 min", &reminder_target(login), 1);
-        c.add_kind(notices::Kind::Calendar, notices::Level::Info, "Other", "in 5 min", &reminder_target("bob@x.test"), 2);
-        c.drop_accounts(&[login, "alice@x.test"]);
+        c.add_kind(notices::Kind::Calendar, notices::Level::Info, "Other", "in 5 min", &reminder_target(other), 2);
+        c.drop_accounts(&[login]);
         assert_eq!(c.entries.len(), 1);
         assert_eq!(c.entries[0].title, "Other");
     }

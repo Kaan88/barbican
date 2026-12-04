@@ -264,12 +264,12 @@ mod tests {
     #[test]
     fn a_snooze_stays_with_the_login_that_showed_the_reminder() {
         let d = Due { key: "ev:a:1".into(), event: "ev".into(), alert: "a".into(), fire_ms: 1, start_ms: None, title: "t".into(), calendar: String::new(), task: false };
-        let owner = reminders::owner_key("https://mail.example.org", "ada@example.org");
+        let owner = crate::login_store::new_id();
         let n = reminder_note(&d, &owner, false, false, notify::Tone::default(), 0).unwrap();
         let ToastDo::Reminder { key, owner: from, snooze: Some(mins) } = act("snooze-5", &n.context) else { panic!("{}", n.context) };
         assert_eq!((key.as_str(), from.as_str(), mins), ("ev:a:1", owner.as_str(), 5));
         let mut other = Runner::default();
-        other.owner = reminders::owner_key("https://mail.example.org", "bob@example.org");
+        other.owner = crate::login_store::new_id();
         assert!(!snooze_reminder(Some(&mut other), &from, &key, mins, 0), "another login's runner");
         assert!(!snooze_reminder(None, &from, &key, mins, 0));
         let mut own = Runner::default();

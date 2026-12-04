@@ -165,7 +165,9 @@ pub fn reply_names(from: &str, to: &str, cc: &str) -> String {
 
 /// The tags a message carries, as the list's chips show them.
 pub fn tag_chips(m: &Value) -> Vec<(Rgb, String)> {
-    let defs = crate::tags::defs();
+    let login = m["id"].as_str().and_then(crate::unified::parse_row)
+        .map_or_else(crate::mail::view_login, |(login, _, _)| login.to_owned());
+    let defs = crate::tags::defs_for(&login);
     let Some(kw) = m["keywords"].as_object() else { return Vec::new() };
     let mut out: Vec<(Rgb, String)> = defs.iter().filter(|d| kw.contains_key(&format!("$label:{}", d.id))).map(|d| {
         let c = crate::a11y::color(crate::tags::color_rgb(&d.color));

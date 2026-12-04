@@ -77,7 +77,7 @@ impl Roots {
 pub struct Who {
     /// The account's name as the assistant's chat file knows it.
     pub user: String,
-    /// The reminder runner's key for the account ([`crate::reminders::owner_key`]).
+    /// The reminder runner's LoginId.
     pub owner: Option<String>,
     /// The hash naming this account's avatar cache subdirectory.
     pub avatar_scope: Option<String>,
@@ -192,12 +192,14 @@ pub fn wipe_login(id: &crate::oauth::LoginId) -> bool {
     done &= forget_owner(&roots.config.join(crate::reminders::STATE_FILE), &id.key).is_ok();
     done &= crate::assistant::memory::Store::profile().forget_account(&id.key).is_ok();
     crate::settings::with_live(|settings| {
+        let mut changed = crate::tags::store(&mut settings.prefs, &id.key, serde_json::Value::Null);
         if let Some(colors) = settings.prefs.get_mut("sharedCalendarColors").and_then(serde_json::Value::as_object_mut) {
             let prefix = format!("{}|", id.key);
             let before = colors.len();
             colors.retain(|key, _| !key.starts_with(&prefix));
-            if colors.len() != before { settings.save(); }
+            changed |= colors.len() != before;
         }
+        if changed { settings.save(); }
     });
     for account in &id.accounts {
         let cache = crate::avatars::account_scope(&format!("{}\n{account}", id.key));

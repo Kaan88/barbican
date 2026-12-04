@@ -131,8 +131,8 @@ impl Shell {
             admin: self.admin_on(),
             dark: self.dark(),
             single_keys: settings::bool_pref("singleKeyShortcuts", true),
-            accounts: self.accounts.iter().map(|a| if self.demo { a.email.clone() } else { a.login.key.clone() }).collect(),
-            account: self.accounts.get(self.active).map(|a| if self.demo { a.email.clone() } else { a.login.key.clone() }).unwrap_or_default(),
+            accounts: self.accounts.iter().map(|a| (a.login.key.clone(), a.email.clone())).collect(),
+            account: self.accounts.get(self.active).map(|a| a.login.key.clone()).unwrap_or_default(),
         }
     }
 
@@ -343,8 +343,8 @@ impl Shell {
             if let Some(p) = self.settings_page.as_mut() { p.open_id(tab); }
             return self.settings_server_load();
         }
-        if let Some(email) = id.strip_prefix("account:") {
-            if let Some(i) = self.accounts.iter().position(|a| a.login.key == email || (self.demo && a.email == email)) { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); }
+        if let Some(login) = id.strip_prefix("account:") {
+            if let Some(i) = self.accounts.iter().position(|a| a.login.key == login) { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); }
             return;
         }
         let from_list = self.mail_commands_use_list();

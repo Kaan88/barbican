@@ -493,11 +493,6 @@ pub fn update_state<R>(f: impl FnOnce(&mut Value) -> R) -> Result<R, String> { u
 /// writes nothing (the wipe removed the file; this would bring the account's state back).
 pub fn update_state_while<R>(gen: u64, f: impl FnOnce(&mut Value) -> R) -> Result<R, String> { update_inner(Some(gen), f) }
 
-/// The key the state is kept under for a login (server and user name).
-pub fn owner_key(base: &str, user: &str) -> String {
-    format!("{}|{}", base.trim_end_matches('/').to_lowercase(), user.to_lowercase())
-}
-
 /// The state for reading (an unreadable file reads as empty; nothing is written from it).
 pub fn load_state() -> Value {
     let _g = state_lock();

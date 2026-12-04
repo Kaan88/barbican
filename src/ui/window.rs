@@ -52,7 +52,7 @@ pub(crate) fn restore_conversation_for_test(client: &Arc<jmap::Client>, plan: cr
     }).collect::<Vec<_>>();
     let ids = patches.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
     let (tx, rx) = std::sync::mpsc::channel();
-    reader_actions::queue_restore(crate::writeq::global(), client, &client.username, &ids, patches,
+    reader_actions::queue_restore(crate::writeq::global(), client, client.login_key(), &ids, patches,
         reader_actions::RestoreGuard::Conversation, |_| None, move |r| { let _ = tx.send(r); })?;
     rx.recv_timeout(Duration::from_secs(15)).map_err(|e| e.to_string())?
 }
@@ -190,7 +190,7 @@ enum Session {
     Demo { account: usize },
     /// A remembered session is being restored.
     Restoring,
-    Live { client: Arc<jmap::Client>, user: String },
+    Live { client: Arc<jmap::Client> },
     /// No session: the sign-in placeholder, with the restore's status line.
     SignIn(String),
 }
@@ -203,13 +203,14 @@ struct Account {
     unread: i64,
     login: crate::oauth::LoginId,
     needs_attention: bool,
+    demo_index: Option<usize>,
 }
 
 impl Account {
     fn from_saved(saved: crate::oauth::SavedLogin) -> Self {
         let email = saved.id.user.clone();
         let name = if email.trim().is_empty() { "Unknown account".into() } else { email.clone() };
-        Self { name, email, unread: 0, login: saved.id, needs_attention: saved.needs_attention }
+        Self { name, email, unread: 0, login: saved.id, needs_attention: saved.needs_attention, demo_index: None }
     }
 }
 
@@ -385,7 +386,7 @@ pub struct Shell {
     ov: overlays::Overlays,
     /// A mailto: link (the start's argument, or one a later launch handed over) waiting for a
     /// session to compose in (`system::mailto_arrived`).
-    mailto: Option<String>,
+    launches: std::collections::VecDeque<system::Launch>,
     /// When Trash and Junk retention last looked (`system::retention_check`).
     retention_at: Option<std::time::Instant>,
 }
@@ -553,7 +554,7 @@ impl Shell {
             other_reminders: HashMap::new(),
             rang: HashMap::new(),
             ov: Default::default(),
-            mailto: crate::instance::launch_arg(&std::env::args().skip(1).collect::<Vec<_>>()),
+            launches: crate::instance::launch_arg(&std::env::args().skip(1).collect::<Vec<_>>()).into_iter().map(system::Launch::Link).collect(),
             retention_at: None,
         }
     }
@@ -614,7 +615,7 @@ impl Shell {
         f
     }
 
-    fn signed_out(&self) -> bool { matches!(self.session, Session::SignIn(_)) && self.view != RailItem::Settings }
+    fn signed_out(&self) -> bool { self.ov.adding || (matches!(self.session, Session::SignIn(_)) && self.view != RailItem::Settings) }
 
     /// The list pane's rows, under its head.
     fn list_body(&self, f: &Frame) -> Rect {
@@ -642,10 +643,12 @@ impl Shell {
         self.list_shown() && !self.reader_shown()
     }
 
+    /// The displayed account keeps its workers through a pending switch. Completion can
+    /// settle that account's busy flags until the view is replaced.
     /// The live session's client, when `c` is still it (a worker's answer for a session that
     /// ended or was replaced meanwhile is dropped).
     fn is_live(&self, c: &Arc<jmap::Client>) -> bool {
-        !self.account_transition_active() && matches!(&self.session, Session::Live { client, .. } if Arc::ptr_eq(client, c))
+        matches!(&self.session, Session::Live { client, .. } if Arc::ptr_eq(client, c))
     }
 
     /// The user's own addresses, for "me" in the reader's header.
@@ -757,8 +760,8 @@ impl Shell {
         if demo::mockups() { self.seed_centre(); }
         self.accounts = demo::accounts().into_iter().enumerate()
             .map(|(i, a)| Account {
-                login: crate::oauth::LoginId::from_entry(&json!({"user":a.email,"server":"https://demo.example.invalid","kind":"password"})),
-                name: a.name, email: a.email, unread: demo::inbox_unread(i), needs_attention: false,
+                login: crate::oauth::LoginId::from_entry(&json!({"user":a.email,"server":"https://demo.example.invalid","kind":"password","loginId":format!("00000000-0000-4000-8000-{i:012x}")})),
+                name: a.name, email: a.email, unread: demo::inbox_unread(i), needs_attention: false, demo_index: Some(i),
             }).collect();
         for saved in crate::oauth::saved_logins() {
             if let Some(row) = self.accounts.iter_mut().find(|a| a.login.descriptor_eq(&saved.id)) {
@@ -766,7 +769,16 @@ impl Shell {
             } else { self.accounts.push(Account::from_saved(saved)); }
         }
         self.switch_demo(cx, 0);
-        self.mailto_pending(cx);
+        self.drain_launches(cx);
+    }
+
+    fn demo_login(&self, index: usize) -> String {
+        self.accounts.iter().find(|row| row.demo_index == Some(index))
+            .map_or_else(|| format!("00000000-0000-4000-8000-{index:012x}"), |row| row.login.key.clone())
+    }
+
+    fn demo_switch_error(&self, account: usize) -> bool {
+        self.demo && std::env::var("MDMAIL_DEMO_FAIL_SWITCH_ACCOUNT").ok().and_then(|value| value.parse().ok()) == Some(account)
     }
 
     fn switch_demo(&mut self, cx: &mut Cx<'_, Msg>, account: usize) {
@@ -774,12 +786,14 @@ impl Shell {
         let Some(a) = demo::accounts().into_iter().nth(account) else { return };
         self.drop_composer(cx);
         self.session = Session::Demo { account };
-        self.active = self.accounts.iter().position(|row| row.email == a.email).unwrap_or(usize::MAX);
+        self.active = self.accounts.iter().position(|row| row.demo_index == Some(account)).unwrap_or(usize::MAX);
         crate::set_own_addresses(vec![a.email.clone()]);
-        self.shared_install_demo(&a.email, account);
+        let login = self.rec_account();
+        self.shared_install_demo(&login, account);
         if demo::mockups() { self.contacts_load(false); }
         mail::forget_list();
         mail::install_mailboxes(&a.id, &a.scope, demo::mailboxes(account));
+        mail::set_view_login(&login);
         self.storage = Some(demo::mail_quota(account));
         self.tree.clear();
         self.open = None;
@@ -868,11 +882,15 @@ impl Shell {
         let message = "Account change cancelled.".to_owned();
         if matches!(self.session, Session::Restoring) {
             self.sign_in_needed(cx, message);
+        } else if self.ov.adding {
+            self.add_account_back(cx);
+            self.status = message;
         } else if matches!(self.session, Session::SignIn(_)) {
             self.signin.landed(Err(message));
         } else {
             self.status = message;
         }
+        self.drain_launches(cx);
         cx.request_redraw_all();
     }
 
@@ -881,7 +899,7 @@ impl Shell {
         let Some(gen) = self.begin_account_transition(cx, "Restoring account…".into()) else { return; };
         self.session = Session::Restoring;
         std::thread::spawn(move || match app::startup() {
-            app::Startup::Restore(v, source) => restore_worker(v, Some(source), gen, false),
+            app::Startup::Restore(v, source) => restore_worker(v, Some(source), gen, None),
             startup => { post::hop(move |sh, cx| {
                 if !app::is_attempt(gen) { return; }
                 sh.finish_account_transition();
@@ -909,11 +927,16 @@ impl Shell {
         if self.demo {
             let delay = Duration::from_millis(std::env::var("MDMAIL_DEMO_SWITCH_DELAY_MS")
                 .ok().and_then(|value| value.parse().ok()).unwrap_or(0));
-            let index = demo::accounts().iter().position(|demo| demo.email == account.email);
+            let index = account.demo_index;
             let finish = move |sh: &mut Shell, cx: &mut Cx<'_, Msg>| {
                 if !app::is_attempt(gen) { return; }
                 sh.finish_account_transition();
                 if let Some(index) = index {
+                    if sh.demo_switch_error(index) {
+                        sh.status = format!("Couldn't open {}: Mailbox/get failed (fixture)", account.name);
+                        cx.request_redraw_all();
+                        return;
+                    }
                     sh.switch_demo(cx, index);
                     if let Some(message) = then { sh.open_here(cx, message, true); }
                 }
@@ -929,7 +952,7 @@ impl Shell {
         };
         app::before_switch();
         self.switch_then = then;
-        std::thread::spawn(move || restore_worker(value, None, gen, true));
+        std::thread::spawn(move || restore_worker(value, None, gen, Some(account.name)));
     }
 
     /// "Add account": this session is put aside (its account stays signed in) and the form comes
@@ -937,20 +960,19 @@ impl Shell {
     fn add_account(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.begin_account_transition(cx, "Opening sign-in…".into()).is_none() { return; }
         self.finish_account_transition();
-        app::add_account(&self.shared, &self.srv);
-        self.sign_in_needed(cx, String::new());
+        self.signin = SignIn::default();
+        self.focus.focus(Fid::Sign(signin::Part::Field(signin::Field::Email)));
         self.ov.adding = true;
         self.signin.error = false;
         self.signin.status = "Sign in to another account. Your other accounts stay signed in. Esc goes back.".into();
         cx.request_redraw_all();
     }
 
-    /// Escape on the form after "Add account": the remembered account again.
+    /// Escape brings back the current account's view.
     fn add_account_back(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ov.adding = false;
-        if self.demo { return self.start_demo(cx); }
         self.signin = SignIn::default();
-        self.start_real(cx);
+        self.focus.focus(if self.view == RailItem::Mail { Fid::List } else { Fid::Rail(self.view) });
         cx.request_redraw_all();
     }
 
@@ -969,7 +991,7 @@ impl Shell {
         let label = crate::restore::who(value["user"].as_str().unwrap_or(""), value["server"].as_str().unwrap_or(""));
         let Some(gen) = self.begin_account_transition(cx, format!("Switching to {label}…")) else { return; };
         self.signin.retry = false;
-        std::thread::spawn(move || restore_worker(value, None, gen, false));
+        std::thread::spawn(move || restore_worker(value, None, gen, None));
     }
 
     /// The session's composer and held message go with the session (nothing of one account
@@ -1009,7 +1031,7 @@ impl Shell {
     fn sign_in_needed(&mut self, cx: &mut Cx<'_, Msg>, status: String) {
         self.drop_composer(cx);
         // the list of the session that ended, and every page of it still on its way
-        mail::forget_list();
+        mail::forget_account_view();
         self.timers.cancel(Timer::Push);
         self.push_types.clear();
         self.stop_runners();
@@ -1038,7 +1060,7 @@ impl Shell {
     /// What the account that was shown leaves behind when another takes over.
     fn account_left(&mut self, cx: &mut Cx<'_, Msg>) {
         self.drop_composer(cx);
-        mail::forget_list();
+        mail::forget_account_view();
         self.timers.cancel(Timer::Push);
         self.push_types.clear();
         self.tree.clear();
@@ -1055,13 +1077,21 @@ impl Shell {
         crate::smart_compose::forget_session();
         self.ai.reset();
         self.ai.open = false;
-        self.fm.ask = None;
         self.cancel_folder_drag();
+        self.fm = Default::default();
         mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
+        self.reader_closed();
+        self.dismiss_reader_overlays();
+        self.rx.cards = Default::default();
+        self.rx.open_auto_read.clear();
+        self.rx.carry = None;
         self.reader.clear(0);
         self.reading = false;
         self.searching = None;
+        self.writes_stale = Default::default();
+        self.preload_for.clear();
+        self.head_menu = None;
         self.demo_list = None;
         self.search.field_mut().set_text("");
         self.timers.cancel(Timer::Search);
@@ -1080,6 +1110,9 @@ impl Shell {
         // what runs for the session stops (live sync, settings sync, the admin binding, the
         // other accounts' pool); the account's data on this computer stays
         app::end_session_keep_data();
+        app::cancel_pending();
+        self.finish_account_transition();
+        self.ov.adding = false;
         self.sign_in_needed(cx, "The server turned the saved sign-in down; sign in again.".into());
     }
 
@@ -1088,7 +1121,6 @@ impl Shell {
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.prepare_account_change(cx) { return; }
         self.leave_settings();
-        self.drop_composer(cx);
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
             Session::Live { client, .. } => {
@@ -1135,7 +1167,7 @@ impl Shell {
             };
             let ok = res.is_ok();
             self.signin.landed(res);
-            if ok { self.start_demo(cx); self.focus.focus(Fid::List); }
+            if ok { self.ov.adding = false; self.start_demo(cx); self.focus.focus(Fid::List); }
             cx.request_redraw_all();
             return;
         }
@@ -1177,7 +1209,24 @@ impl Shell {
                 Ok(session) => session,
                 Err(e) => return fail(e),
             };
-            let load = mail::fetch_mailboxes(&c, None);
+            let load = match mail::fetch_initial_mailboxes(&c) {
+                Ok(load) => load,
+                Err(error) => {
+                    post::hop(move |sh, cx| {
+                        if !app::is_attempt(gen) { return; }
+                        sh.finish_account_transition();
+                        let message = format!("Couldn't open {label}: {error}");
+                        if sh.ov.adding {
+                            sh.add_account_back(cx);
+                            sh.status = message;
+                        } else {
+                            sh.signin.landed_for(id, Err(message));
+                        }
+                        cx.request_redraw_all();
+                    });
+                    return;
+                }
+            };
             post::hop(move |sh, cx| {
                 if sh.signin.attempt != id || !app::is_attempt(gen) { return; }
                 match app::begin_session_for(c, &server, &user, entry, None, gen, repair.as_deref()) {
@@ -1196,7 +1245,7 @@ impl Shell {
         });
     }
 
-    fn commit_account_view(&mut self, cx: &mut Cx<'_, Msg>, session: app::Session, load: Result<mail::MailboxLoad, String>) {
+    fn commit_account_view(&mut self, cx: &mut Cx<'_, Msg>, session: app::Session, load: mail::MailboxLoad) {
         let then = self.finish_account_transition();
         self.account_left(cx);
         self.settings_page = None;
@@ -1206,21 +1255,21 @@ impl Shell {
     }
 
     /// A restored session is up (UI thread): its folders, the accounts, live updates.
-    fn session_up(&mut self, cx: &mut Cx<'_, Msg>, s: app::Session, load: Result<mail::MailboxLoad, String>, saved: Vec<crate::oauth::SavedLogin>) {
+    fn session_up(&mut self, cx: &mut Cx<'_, Msg>, s: app::Session, load: mail::MailboxLoad, saved: Vec<crate::oauth::SavedLogin>) {
         self.drop_composer(cx);
         let client = s.client.clone();
         self.accounts = saved.into_iter().map(Account::from_saved).collect();
         self.active = self.accounts.iter().position(|a| a.login.key == s.login.key).unwrap_or_else(|| {
             self.accounts.insert(0, Account {
-                login: s.login.clone(), name: s.login.user.clone(), email: client.username.clone(), unread: 0, needs_attention: false,
+                login: s.login.clone(), name: s.login.user.clone(), email: client.username.clone(), unread: 0, needs_attention: false, demo_index: None,
             });
             0
         });
         self.accounts[self.active].needs_attention = false;
-        self.session = Session::Live { client: client.clone(), user: s.login.user.clone() };
+        self.session = Session::Live { client: client.clone() };
         app::install_session(&self.shared, &s);
         crate::server_settings::reset(&self.srv);
-        crate::unified::set_active(&s.login.key, client.clone());
+        crate::unified::set_active(client.clone());
         crate::settings_sync::begin(client.clone());
         if let Some(notice) = s.notice { self.status = notice; }
         self.pim_full_catch_up.clear();
@@ -1248,16 +1297,21 @@ impl Shell {
         // Trash and Junk retention looks again for this session (`system::retention_check`)
         self.retention_at = None;
         self.retention_check();
-        match load {
-            Ok(load) => {
-                if let Some(inbox) = mail::mailboxes_loaded(&client, load) {
-                    self.folders_changed(cx);
-                    if let Some(id) = inbox { self.open_folder(cx, &id); }
-                    self.prefetch_startup();
-                }
-            }
-            Err(e) => self.status = format!("Could not load the folders: {e}"),
+        if let Some(inbox) = mail::mailboxes_loaded(&client, load) {
+            self.folders_changed(cx);
+            if let Some(id) = inbox { self.open_folder(cx, &id); }
+            self.prefetch_startup();
         }
+        let source = client.clone();
+        std::thread::spawn(move || {
+            let counts = mail::tag_counts(&source);
+            post::hop(move |sh, cx| {
+                if sh.is_live(&source) {
+                    mail::set_tag_counts(counts);
+                    sh.folders_changed(cx);
+                }
+            });
+        });
         let c = client.clone();
         let source = Arc::downgrade(&client);
         app::watch_push(client, move |types, activity| {
@@ -1278,8 +1332,6 @@ impl Shell {
         self.start_runners(cx);
         // drafts the last run left unsaved for this account are offered at the dock
         self.recovery_offer(cx);
-        // a mailto: link that came before the session: its composer now
-        self.mailto_pending(cx);
         cx.request_redraw_all();
     }
 
@@ -2204,7 +2256,7 @@ impl Shell {
         layout::side_parts(side, &self.m, self.show_head, self.storage.is_some())
     }
 
-    fn has_folders(&self) -> bool { matches!(self.session, Session::Demo { .. } | Session::Live { .. }) }
+    fn has_folders(&self) -> bool { !self.ov.adding && matches!(self.session, Session::Demo { .. } | Session::Live { .. }) }
 
     /// Where target `t` is drawn, for a redraw of it alone. None: it reaches further (a tip,
     /// a grip's whole line) and the window is drawn again.
@@ -2519,7 +2571,7 @@ impl Shell {
             Pick::FileSelection(t, selection) => return self.files_selection_tool(cx, t, &selection),
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),
-            Pick::Folder(c) => return self.folder_cmd(cx, c),
+            Pick::Folder(login, c) => return self.folder_cmd(cx, &login, c),
             Pick::Body(c) => return self.body_chose(cx, c),
             Pick::Edit(a) => return self.settings_edit(cx, a),
             Pick::Admin(i) => return self.admin_range(cx, i),
@@ -2964,6 +3016,7 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.drain_launches(cx);
         if self.ai.open && !self.ai_available_view() {
             if self.view != RailItem::Mail && self.composer.is_none() && !self.signed_out() {
                 self.ai_suspend(cx);
@@ -3058,6 +3111,11 @@ impl Shell {
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
         if super::framerec::recording() { super::framerec::event(&format!("cmd {}", line.trim())); }
         if cmd == "rec" { return Some(super::framerec::command(rest)); }
+        if cmd == "fixture-contacts-reload" && self.demo {
+            self.contacts_reset();
+            self.open_contacts(cx);
+            return Some("ok".into());
+        }
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
         if cmd == "files" { return Some(self.files_command(cx, rest)); }
@@ -3317,10 +3375,12 @@ impl Shell {
             "demo": self.demo,
             "background": self.background,
             "focused": cx.focused(),
-            "session": match &self.session {
+            "session": if self.ov.adding { "sign-in" } else { match &self.session {
                 Session::Demo { .. } => "demo", Session::Restoring => "restoring", Session::Live { .. } => "live", Session::SignIn(_) => "sign-in",
-            },
+            } },
             "switching": self.switching.then_some(self.switch_status.as_str()),
+            "pending_launches": self.launches.len(),
+            "contacts_loading": self.contacts.loading,
             "status": match &self.session { Session::SignIn(s) if self.status.is_empty() => s.clone(), _ => self.status.clone() },
             "size": [w, h],
             "scale": cx.scale(),
@@ -4087,17 +4147,20 @@ fn folder_icon(code: &str) -> &'static str {
 }
 
 /// Connect and load folders on the worker. The accepted UI callback binds the new account.
-fn restore_worker(v: Value, source: Option<crate::secrets::Source>, gen: u64, switching: bool) {
-    let Some((result, v)) = app::restore_connect(v, switching, source, gen) else { return; };
-    let result = result.map(|client| { let load = mail::fetch_mailboxes(&client, None); (client, load) });
+fn restore_worker(v: Value, source: Option<crate::secrets::Source>, gen: u64, label: Option<String>) {
+    let Some((result, v)) = app::restore_connect(v, label.is_some(), source, gen) else { return; };
+    let result = result.and_then(|client| {
+        mail::fetch_initial_mailboxes(&client).map(|load| (client, load)).map_err(|e| (e, false))
+    });
     post::hop(move |sh, cx| {
         if !app::is_attempt(gen) { return; }
         let id = crate::oauth::LoginId::from_entry(&v);
         let fail = |sh: &mut Shell, cx: &mut Cx<'_, Msg>, message: String, rejected: bool| {
             sh.finish_account_transition();
-            if switching {
-                sh.status = message;
+            if let Some(label) = &label {
+                sh.status = format!("Couldn't open {label}: {message}");
             } else {
+                if !rejected { app::restore_retry_for(v.clone()); }
                 sh.sign_in_needed(cx, message);
                 sh.signin.retry = !rejected && app::retry_value().is_some();
             }
@@ -5036,6 +5099,27 @@ mod light_page_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancelling_a_switch_keeps_the_visible_contacts_worker_current() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        let a = Arc::new(jmap::Client::fake("https://mx.example.test/A", "same", &[], |_| Ok(Vec::new())));
+        let b = Arc::new(jmap::Client::fake("https://mx.example.test/B", "same", &[], |_| Ok(Vec::new())));
+        sh.session = Session::Live { client: a.clone() };
+        sh.contacts.loading = true;
+        sh.sender_identities_loading = true;
+        sh.switching = true;
+        assert!(sh.is_live(&a), "the contacts and identity completions can settle during the switch");
+        assert!(!sh.is_live(&b));
+        if sh.is_live(&a) {
+            sh.contacts.loading = false;
+            sh.sender_identities_loading = false;
+        }
+        sh.finish_account_transition();
+        assert!(sh.is_live(&a));
+        assert!(!sh.contacts.loading && !sh.sender_identities_loading);
+    }
+
     #[test]
     fn hidden_reader_is_context_but_the_list_owns_mail_commands() {
         use super::*;

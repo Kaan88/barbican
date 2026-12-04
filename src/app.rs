@@ -53,7 +53,7 @@ pub fn initials(s: &str) -> String {
 pub fn sign_in_form(server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> Result<(jmap::Client, security::FormEntry), String> {
     restore::check_login(server, user)?;
     let client = jmap::Client::connect(server, user, pass, totp)?;
-    let entry = security::form_sign_in_entry(&[], server, user, pass, totp, remember);
+    let entry = security::form_sign_in_entry(server, user, pass, totp, remember);
     Ok((client, entry))
 }
 
@@ -97,7 +97,7 @@ pub fn begin_session_for(mut c: jmap::Client, server: &str, user: &str,
         descriptor.key = repair.unwrap_or("").to_owned();
         let mut value = match entry {
             security::FormEntry::Nothing => json!({}),
-            security::FormEntry::Remember(value) | security::FormEntry::Repair(value) => {
+            security::FormEntry::Remember(value) => {
                 let mut value = value;
                 if let Some(tokens) = c.tokens() {
                     value["refresh"] = json!(tokens.refresh);
@@ -197,20 +197,14 @@ pub fn restore_connect(v: Value, switching: bool, source: Option<secrets::Source
         };
         if switching {
             let rejected = auth_rejected(&e);
-            let who = restore::who(&user, &server);
-            // a turned-down message already names the account
-            let msg = if rejected { format!("Could not switch. {}", restore::turned_down(&who, &e)) } else { format!("Could not switch to {who}: {e}") };
-            break Err((msg, rejected));
+            break Err((e, rejected));
         }
         match restore::restore_outcome(&e, attempt, &user, &server) {
             restore::RestoreOutcome::Retry(d) => {
                 std::thread::sleep(d);
                 if !is_attempt(gen) { return None; }
-                if let Some(key) = v["loginId"].as_str() {
-                    if let Some(latest) = oauth::entry_by_key(key) { v = latest; } else { return None; }
-                } else {
-                    v = restore::retry_value(&v, &oauth::remembered_status());
-                }
+                let Some(latest) = v["loginId"].as_str().and_then(oauth::entry_by_key) else { return None; };
+                v = latest;
                 attempt += 1;
             }
             restore::RestoreOutcome::ShowForm(msg) => break Err((msg, auth_rejected(&e))),
@@ -229,26 +223,17 @@ pub fn restore_connect(v: Value, switching: bool, source: Option<secrets::Source
     }), v))
 }
 
-/// "Try again" on the login form: the stored value as it is now (another window may have rotated
-/// it), else the one held; a stored entry that is gone was signed out (perhaps by another window)
-/// and is not brought back from the copy held here.
+/// Retry the failed startup login by its saved UUID, with its latest rotated credentials.
 pub fn retry_value() -> Option<Value> {
-    match oauth::remembered_status() {
-        oauth::Remembered::Some(v) => Some(v),
-        oauth::Remembered::Unreadable => RESTORE_PENDING.lock().unwrap().clone(),
-        oauth::Remembered::Missing => { *RESTORE_PENDING.lock().unwrap() = None; None }
+    let pending = RESTORE_PENDING.lock().unwrap();
+    match pending.as_ref() {
+        Some(entry) => entry["loginId"].as_str().and_then(oauth::entry_by_key),
+        None => oauth::remembered().filter(restore::can_restore),
     }
 }
 
-/// "Add account": the current session is put aside (its account stays signed in) for the form.
-pub fn add_account(st: &Shared, srv: &server_settings::Shared) {
-    server_settings::reset(srv);
-    cancel_pending();
-    SESSION_GEN.fetch_add(1, Ordering::SeqCst);
-    *st.lock().unwrap() = None;
-    // what is still waiting goes to the account being left; the next one's pull waits for it
-    settings_sync::leave();
-    server_settings::set_account(srv, "");
+pub fn restore_retry_for(entry: Value) {
+    *RESTORE_PENDING.lock().unwrap() = Some(entry);
 }
 
 /// Before an account switch: settings changed in the last seconds go to the account being left.

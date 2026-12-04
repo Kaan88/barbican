@@ -18,7 +18,7 @@ fn folders_resolve_and_use_mailbox_patches_and_email_updates() {
     let s = fake::store();
     let h = Arc::new(fake::TestHost::new(true));
     let c = context(&s, Actions::Ask, h.clone());
-    assert_eq!(run(&c, "create_folder", json!({"parent": "Ann Example", "name": "New"})).unwrap().content, "Created /New.");
+    assert_eq!(run(&c, "create_folder", json!({"parent": fake::LOGIN, "name": "New"})).unwrap().content, "Created /New.");
     assert!(s.calls("Mailbox/set")[0]["create"]["n"]["parentId"].is_null());
     assert_eq!(run(&c, "rename_folder", json!({"folder": "/New", "name": "Renamed"})).unwrap().content, "Renamed to /Renamed.");
     assert_eq!(run(&c, "move_folder", json!({"folder": "/Renamed", "destination": "/Inbox"})).unwrap().content, "Moved to /Inbox/Renamed.");

@@ -80,6 +80,9 @@ pub trait Mail: Send + Sync + 'static {
     /// request. A message whose login is not one of these is refused (a login the user signed
     /// out of is not a dead id to be trusted).
     fn logins(&self) -> Vec<Arc<Login>>;
+    fn active_login(&self) -> Result<Arc<Login>, String> {
+        self.logins().into_iter().next().ok_or_else(|| LOGGED_OUT.into())
+    }
     /// Whether this very login (not just one with its id: a new sign-in is a new login) is
     /// still signed in.
     fn is_live(&self, login: &Arc<Login>) -> bool {
@@ -96,6 +99,7 @@ pub trait Mail: Send + Sync + 'static {
     }
     /// The user's tags: key, name, colour.
     fn tags(&self) -> Vec<TagDef>;
+    fn tags_for(&self, _login: &str) -> Vec<TagDef> { self.tags() }
     /// Create a tag; returns its key (its id).
     fn create_tag(&self, name: &str, color: &str) -> Result<String, String>;
 }
@@ -119,7 +123,7 @@ impl MailStore {
     }
 
     /// The logins changed (a sign-in, a new account list): replaces them all. A login listed
-    /// again with the same id, server and user keeps its identity, so a call running on it goes
+    /// again with the same LoginId keeps its identity, so a call running on it goes
     /// on; any other is new, and calls on the one it replaces stop at their next request.
     pub fn set_logins(&self, logins: Vec<Login>) {
         let mut list = self.logins.write().unwrap_or_else(|e| e.into_inner());
@@ -127,7 +131,7 @@ impl MailStore {
             .into_iter()
             .map(|l| {
                 list.iter()
-                    .find(|o| o.id == l.id && o.client.base == l.client.base && o.client.username == l.client.username)
+                    .find(|o| o.id == l.id)
                     .cloned()
                     .unwrap_or_else(|| Arc::new(l))
             })
@@ -560,7 +564,7 @@ pub fn tools() -> Vec<Tool> {
                     "since": str_("ISO date: only on/after."),
                     "before": str_("ISO date: only before."),
                     "folder": str_("Folder name or path, e.g. Inbox or Work/Clients."),
-                    "account": str_("Account name or id."),
+                    "account": str_("Login ID (server from jmap_accounts or login from list_folders)."),
                     "limit": int_("1-100, default 20."),
                 }),
                 &[],
@@ -664,7 +668,8 @@ pub fn tools() -> Vec<Tool> {
             name: "copy_messages",
             description: "Copy messages to another folder. Copying to another account requires approval.",
             parameters: obj(json!({"ids": ids_schema(), "folder": str_("Folder name, path or ID."),
-                "destinationAccount": str_("Optional destination account name, ID or login from list_accounts.")}), &["ids", "folder"]),
+                "destinationLogin": str_("Optional destination Login ID from list_folders."),
+                "destinationAccount": str_("Optional JMAP account ID on the destination login (defaults to the source login if omitted).")}), &["ids", "folder"]),
             risk: Risk::Change,
             describe: Some(|a, ctx| describe_transfer(a, ctx, "Copy")),
             details: Some(|a| a["_copyReview"].as_str().map(str::to_owned)),
@@ -807,9 +812,9 @@ fn search_mail(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let limit = limit_arg(a, 20) as usize;
     let account_spec = str_arg(a, "account");
     let folders = ctx.folders.get(ctx)?;
-    let in_account = |f: &Folder| ctx.mail.logins().iter().any(|l| l.id == f.login && account_matches(l, &f.account, account_spec));
+    let in_account = |f: &Folder| ctx.mail.logins().iter().any(|l| l.id == f.login && account_matches(l, account_spec));
     // a folder narrows the search to the one account it belongs to
-    if !account_spec.is_empty() && !ctx.mail.logins().iter().any(|l| accounts_of(&l.client).iter().any(|id| account_matches(l, id, account_spec))) {
+    if !account_spec.is_empty() && !ctx.mail.logins().iter().any(|l| account_matches(l, account_spec)) {
         return Err(format!("No account called \"{account_spec}\"."));
     }
     let folder = if str_arg(a, "folder").is_empty() {
@@ -822,7 +827,7 @@ fn search_mail(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let mut targets = Vec::new();
     for login in ctx.mail.logins() {
         for account in accounts_of(&login.client) {
-            if !account_matches(&login, &account, account_spec) {
+            if !account_matches(&login, account_spec) {
                 continue;
             }
             if let Some(f) = &folder {
@@ -833,10 +838,19 @@ fn search_mail(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             targets.push(target_of(ctx.mail.as_ref(), &login.id, &account)?);
         }
     }
-    let tags = ctx.mail.tags();
-    let filter = search_filter(a, folder.as_ref(), &folders, &tags)?;
     let mut found = Vec::new();
+    let mut tag_error = None;
+    let mut searched = false;
     for t in &targets {
+        let tags = ctx.mail.tags_for(&t.login);
+        if let Some(tag) = non_empty(a, "tag") {
+            if let Err(error) = tag_keys(&[tag.to_owned()], &tags) {
+                tag_error = Some(error);
+                continue;
+            }
+        }
+        let filter = search_filter(a, folder.as_ref(), &folders, &tags)?;
+        searched = true;
         let r = t.request(ctx, "Email/query", json!({
             "filter": filter,
             "sort": [{"property": "receivedAt", "isAscending": false}],
@@ -847,6 +861,7 @@ fn search_mail(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         let ids = query_ids(&r)?;
         found.extend(summaries_of(ctx, t, ids, &folders, &tags)?);
     }
+    if let Some(error) = tag_error.filter(|_| !searched) { return Err(error); }
     // newest first across accounts, then the limit
     found.sort_by(|a, b| b.date.cmp(&a.date));
     found.truncate(limit);
@@ -858,15 +873,9 @@ fn search_mail(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     Ok(outcome)
 }
 
-pub(super) fn account_matches(login: &Login, account: &str, spec: &str) -> bool {
-    let spec = spec.trim().to_lowercase();
-    if spec.is_empty() {
-        return true;
-    }
-    account.to_lowercase() == spec
-        || account_name(&login.client, account).to_lowercase() == spec
-        || login.client.username.trim().to_lowercase() == spec
-        || login.id == spec
+pub(super) fn account_matches(login: &Login, spec: &str) -> bool {
+    let spec = spec.trim();
+    spec.is_empty() || login.id == spec
 }
 
 /// The `Email/query` filter of search_mail. With no condition at all the search is the last 30
@@ -991,7 +1000,7 @@ fn list_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     if ids.is_empty() {
         return Ok(Outcome::ok(format!("No messages in {}.", folder.path)));
     }
-    let rows = summaries_of(ctx, &t, &ids, &folders, &ctx.mail.tags())?;
+    let rows = summaries_of(ctx, &t, &ids, &folders, &ctx.mail.tags_for(&t.login))?;
     Ok(Outcome::ok(json(&Value::Array(rows.into_iter().map(|r| r.summary).collect()))))
 }
 
@@ -1638,13 +1647,13 @@ fn describe_transfer(a: &mut Value, ctx: &Ctx, verb: &str) -> Result<String, Str
     let [(source, pinned_ids)] = groups.as_slice() else { return Err("Move or copy messages from one account at a time.".into()); };
     let spec = str_arg(a, "folder");
     let want = spec.trim_matches('/').to_lowercase();
-    let account_spec = str_arg(a, "destinationAccount");
-    let logins = ctx.mail.logins();
+    let account_spec = str_arg(a, "destinationAccount").trim();
+    let login_spec = str_arg(a, "destinationLogin").trim();
+    let login_spec = if login_spec.is_empty() && !account_spec.is_empty() { &source.login } else { login_spec };
     let mut matches: Vec<_> = ctx.folders.get(ctx)?.into_iter().filter_map(|f| {
         let same = f.login == source.login && f.account == source.account;
-        if (verb == "Move" && !same) || (!account_spec.is_empty() && !logins.iter().any(|login| {
-            login.id == f.login && account_matches(login, &f.account, account_spec)
-        })) { return None; }
+        if (verb == "Move" && !same) || (!login_spec.is_empty() && f.login != login_spec)
+            || (!account_spec.is_empty() && f.account != account_spec) { return None; }
         Some(((!same, folder_score(&f, spec, &want)?), f))
     }).collect();
     matches.sort_by_key(|(score, _)| *score);
@@ -1771,25 +1780,24 @@ fn mark_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let read = bool_arg(a, "read");
     let flagged = bool_arg(a, "flagged");
     let junk = bool_arg(a, "junk");
-    let tags = ctx.mail.tags();
-    let add = tag_keys(&str_list_arg(a, "addTags"), &tags)?;
-    let remove = tag_keys(&str_list_arg(a, "removeTags"), &tags)?;
-    let mut patch = Map::new();
-    let mut set = |key: &str, on: bool| {
-        patch.insert(crate::jmap::keyword_path(key), if on { json!(true) } else { Value::Null });
-    };
-    for (key, on) in [("$seen", read), ("$flagged", flagged), ("$junk", junk), ("$notjunk", junk.map(|v| !v))] {
-        if let Some(on) = on {
-            set(key, on);
-        }
-    }
-    for (keys, on) in [(&add, true), (&remove, false)] {
-        for key in keys {
-            set(&format!("$label:{key}"), on);
-        }
-    }
     let groups = groups(&ids, ctx)?;
-    if !patch.is_empty() {
+    let add = str_list_arg(a, "addTags");
+    let remove = str_list_arg(a, "removeTags");
+    let patches = groups.iter().map(|(target, _)| {
+        let tags = ctx.mail.tags_for(&target.login);
+        let mut patch = Map::new();
+        let mut set = |key: &str, on: bool| {
+            patch.insert(crate::jmap::keyword_path(key), if on { json!(true) } else { Value::Null });
+        };
+        for (key, on) in [("$seen", read), ("$flagged", flagged), ("$junk", junk), ("$notjunk", junk.map(|v| !v))] {
+            if let Some(on) = on { set(key, on); }
+        }
+        for (names, on) in [(&add, true), (&remove, false)] {
+            for key in tag_keys(names, &tags)? { set(&format!("$label:{key}"), on); }
+        }
+        Ok::<_, String>(patch)
+    }).collect::<Result<Vec<_>, _>>()?;
+    if patches.iter().any(|patch| !patch.is_empty()) {
         check_messages(ctx, &groups)?;
         // §8.4 calls for mdmail's spam flow, which also moves mail. Resolve all destinations
         // before writing anything, including when flags and tags are changed in this same call.
@@ -1798,11 +1806,11 @@ fn mark_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             let role = if is_junk { "junk" } else { "inbox" };
             role_folder(ctx, t, role)?.map(Some).ok_or_else(|| format!("This account has no {role} folder."))
         }).collect::<Result<Vec<_>, String>>()?;
-        let mut destinations = groups.into_iter().zip(destinations);
+        let mut destinations = groups.into_iter().zip(destinations).zip(patches);
         if junk.is_some() {
             let mut labels = Vec::new();
             let mut undo = Vec::new();
-            let result = destinations.try_for_each(|((t, ids), folder)| {
+            let result = destinations.try_for_each(|(((t, ids), folder), patch)| {
                 let folder = folder.ok_or("The junk destination is missing.")?;
                 let label = transfer_label(ctx, &t, &folder)?;
                 let result = transfer_update(ctx, &t, &ids, &folder, false, &patch, ("Moved", &label), &mut undo);
@@ -1811,8 +1819,8 @@ fn mark_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             });
             return transfer_result("Moved", &labels, undo, result);
         }
-        for ((t, ids), _) in destinations {
-            update(ctx, &t, &ids, &Value::Object(patch.clone()))?;
+        for (((t, ids), _), patch) in destinations {
+            update(ctx, &t, &ids, &Value::Object(patch))?;
         }
     }
     Ok(Outcome::ok("Done."))
@@ -2025,7 +2033,7 @@ mod tests {
         set_flag(&f.store, "child", "$seen", true);
         set_flag(&f.store, "child", "$flagged", true);
         let rows = f.json("search_mail", json!({
-            "folder": "Inbox", "account": "Ann Example", "tag": "Work", "unread": false,
+            "folder": "Inbox", "account": "l1", "tag": "Work", "unread": false,
             "flagged": true, "body": "Meeting", "to": "ann@example.test"
         }));
         assert_eq!(rows.as_array().unwrap().len(), 1);
@@ -2036,7 +2044,7 @@ mod tests {
         for keyword in ["$seen", "$flagged", "$label:work"] {
             assert!(conditions.contains(&json!({"hasKeyword": keyword})));
         }
-        let rows = f.json("search_mail", json!({"account": "a"}));
+        let rows = f.json("search_mail", json!({"account": fake::LOGIN}));
         assert!(rows.as_array().unwrap().iter().any(|m| m["id"] == "old"));
     }
 
@@ -2272,7 +2280,7 @@ mod tests {
         assert_eq!(inbox["total"], 3);
         assert_eq!(inbox["unread"], 1);
         // filtered to the account it is in
-        assert_eq!(f.json("list_folders", json!({"account": "Ann Example"})).as_array().unwrap().len(), 5);
+        assert_eq!(f.json("list_folders", json!({"account": "l1"})).as_array().unwrap().len(), 5);
         assert_eq!(f.json("list_folders", json!({"account": "other"})).as_array().unwrap().len(), 0);
 
         let accounts = f.json("list_accounts", json!({}));
@@ -2821,7 +2829,7 @@ mod tests {
         assert_eq!(store.email_of("a", "M1")["mailboxIds"], json!({"inbox": true}), "the other server's M1 is untouched");
         assert_eq!(host.asked()[0].description, "Archive “Other server”");
         // both logins are searched
-        let c = ToolCall { id: "c".into(), name: "search_mail".into(), args: json!({"text": "server", "folder": "Archive", "account": "Other"}), invalid: false };
+        let c = ToolCall { id: "c".into(), name: "search_mail".into(), args: json!({"text": "server", "folder": "Archive", "account": "l2"}), invalid: false };
         let found = run_tool(&c, &ctx).unwrap();
         let rows: Value = serde_json::from_str(&found.content).unwrap();
         assert_eq!(rows[0]["login"], "l2");

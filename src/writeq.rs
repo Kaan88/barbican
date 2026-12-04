@@ -89,7 +89,7 @@ pub struct Queues {
 
 /// The lane key of a client: its server and account.
 pub fn key(c: &crate::jmap::Client) -> String {
-    format!("{}|{}", c.login.as_ref().map_or(c.base.as_str(), |id| id.key.as_str()), c.account)
+    c.account_scope()
 }
 
 pub fn global() -> &'static Queues {

@@ -1339,7 +1339,8 @@ fn live_shared_conversation_rights() {
         Some(&json!(["id", "mailboxIds"]))).unwrap().into_iter()
         .map(|m| (m["id"].as_str().unwrap().to_owned(), m["mailboxIds"].clone())).collect::<HashMap<_, _>>();
     let initial = snapshot();
-    unified::set_active(user, bob.clone());
+    let user = bob.login_key();
+    unified::set_active(bob.clone());
     let refresh_rights = || {
         refresh_loopback(&bob).unwrap();
         shared_mail::install(bob.state_key(), user.into(), shared_mail::fetch(&bob, false).unwrap());
@@ -1518,7 +1519,7 @@ fn live_conversation_round_three() {
     assert_eq!(read(std::slice::from_ref(root))[0]["mailboxIds"], json!({inbox: true, archive: true}));
     eprintln!("PASS Archive in Archive succeeds with both mailbox memberships intact");
 
-    unified::set_active("alice@barbican.test", alice.clone());
+    unified::set_active(alice.clone());
     let deadline = Instant::now() + Duration::from_secs(20);
     let (emails, total, threads) = loop {
         let (rows, total, threads) = unified::fetch(Some(tag.clone()), &HashMap::new(), &HashMap::new(), 50, true, false).unwrap();

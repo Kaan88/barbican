@@ -148,10 +148,11 @@ impl Shell {
         } else {
             ("Import messages", "Choose .eml or .mbox files…", "Keep MBOX folders…", icons::FOLDER)
         };
+        let login = mail::view_login();
         let mut m = Menu::new_marked(vec![
-            Item::new(Pick::Folder(cmd(id.into(), false)), heading).heading(),
-            Item::new(Pick::Folder(cmd(id.into(), false)), first).icon(glyph).into(),
-            Item::new(Pick::Folder(cmd(id.into(), true)), second).icon(glyph).into(),
+            Item::new(Pick::Folder(login.to_owned(), cmd(id.into(), false)), heading).heading(),
+            Item::new(Pick::Folder(login.to_owned(), cmd(id.into(), false)), first).icon(glyph).into(),
+            Item::new(Pick::Folder(login.to_owned(), cmd(id.into(), true)), second).icon(glyph).into(),
         ], at.0, at.1, false).min_width(220.0);
         m.set_high_contrast(cx.high_contrast());
         self.menu = Some(m.into());
@@ -283,7 +284,7 @@ impl Shell {
 
 /// The formats of a folder's Export (EML files, Mailbox) or Import (files, MBOX folders): the
 /// submenu of its row in the folder menu.
-pub(super) fn transfer_rows(id: &str, exporting: bool) -> Vec<MarkedItem<Pick>> {
+pub(super) fn transfer_rows(login: &str, id: &str, exporting: bool) -> Vec<MarkedItem<Pick>> {
     let cmd = if exporting { FCmd::ExportAs } else { FCmd::ImportFiles };
     let (first, second, glyph) = if exporting {
         ("EML files (.zip)…", "Mailbox (.mbox)…", mdshared_ui::glyph::DOWNLOAD)
@@ -291,8 +292,8 @@ pub(super) fn transfer_rows(id: &str, exporting: bool) -> Vec<MarkedItem<Pick>> 
         ("Choose .eml or .mbox files…", "Keep MBOX folders…", icons::FOLDER)
     };
     vec![
-        Item::new(Pick::Folder(cmd(id.into(), false)), first).icon(glyph).into(),
-        Item::new(Pick::Folder(cmd(id.into(), true)), second).icon(glyph).into(),
+        Item::new(Pick::Folder(login.to_owned(), cmd(id.into(), false)), first).icon(glyph).into(),
+        Item::new(Pick::Folder(login.to_owned(), cmd(id.into(), true)), second).icon(glyph).into(),
     ]
 }
 
@@ -303,8 +304,8 @@ mod transfer_rows_tests {
     /// The formats a folder's Export and Import rows open beside them: each picks its own format.
     #[test]
     fn export_and_import_offer_their_two_formats() {
-        let rows = |exporting| -> Vec<Pick> { transfer_rows("f1", exporting).into_iter().map(|m| Menu::new_marked(vec![m], 0.0, 0.0, false).items[0].id.clone()).collect() };
-        assert_eq!(rows(true), vec![Pick::Folder(FCmd::ExportAs("f1".into(), false)), Pick::Folder(FCmd::ExportAs("f1".into(), true))]);
-        assert_eq!(rows(false), vec![Pick::Folder(FCmd::ImportFiles("f1".into(), false)), Pick::Folder(FCmd::ImportFiles("f1".into(), true))]);
+        let rows = |exporting| -> Vec<Pick> { transfer_rows("login", "f1", exporting).into_iter().map(|m| Menu::new_marked(vec![m], 0.0, 0.0, false).items[0].id.clone()).collect() };
+        assert_eq!(rows(true), vec![Pick::Folder("login".into(), FCmd::ExportAs("f1".into(), false)), Pick::Folder("login".into(), FCmd::ExportAs("f1".into(), true))]);
+        assert_eq!(rows(false), vec![Pick::Folder("login".into(), FCmd::ImportFiles("f1".into(), false)), Pick::Folder("login".into(), FCmd::ImportFiles("f1".into(), true))]);
     }
 }

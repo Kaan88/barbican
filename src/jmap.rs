@@ -880,7 +880,9 @@ impl Client {
     /// The whole folder tree and its Mailbox `state` (RFC 8620 §5.1), for a later Mailbox/changes.
     pub fn mailboxes_with_state(&self) -> R<(Vec<Value>, Option<String>)> {
         let r = self.call(json!([["Mailbox/get", {"accountId": self.account, "ids": null, "properties": MAILBOX_PROPERTIES}, "0"]]))?;
-        let mut list = r[0][1]["list"].as_array().cloned().unwrap_or_default();
+        let mut list = r.first().filter(|reply| reply[0] == "Mailbox/get")
+            .and_then(|reply| reply[1]["list"].as_array()).cloned()
+            .ok_or("The server did not return a mailbox list.")?;
         let mut state = r[0][1]["state"].as_str().map(String::from);
         // Stalwart may cut ids:null at maxObjectsInGet: page through Mailbox/query then.
         if list.len() >= self.max_get() {
@@ -1314,8 +1316,7 @@ impl Client {
             });
             if includes { groups.entry(t.to_string()).or_default().push(m); }
         }
-        let login = crate::unified::login_of(self);
-        let me = if login.contains('@') { login.as_str() } else { self.session["username"].as_str().unwrap_or(&self.username) };
+        let me = self.session["username"].as_str().unwrap_or(&self.username);
         for row in rows {
             let key = row["threadId"].as_str().unwrap_or("").to_string();
             let members = groups.remove(&key).unwrap_or_default();

@@ -1,6 +1,7 @@
 """Run the account-switch regressions on the unswitched private desktop."""
 import json
 import os
+import socket
 from pathlib import Path
 import sys
 import time
@@ -8,8 +9,30 @@ import time
 from mockshot import App
 
 
-def run(exe, out, theme, port):
+def handoff(out, app, url):
+    file = out / f"runtime/app/mdmail/profiles/switch-check/instance-{app.port}.json"
+    endpoint = json.loads(file.read_text(encoding="utf-8"))
+    assert endpoint["pid"] == app.p.pid
+    with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=4) as connection:
+        with connection.makefile("rw", encoding="utf-8", newline="\n") as lane:
+            assert lane.readline().strip() == endpoint["greet"]
+            lane.write(f'{endpoint["token"]}\n{url}\n')
+            lane.flush()
+            assert lane.readline().strip() == "ok"
+
+
+def wait_until(test, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if test():
+            return
+        time.sleep(0.1)
+    raise AssertionError("fixture result did not arrive")
+
+
+def run(exe, out, theme, port, fail=False):
     out.mkdir(parents=True, exist_ok=True)
+    os.environ['MDMAIL_DEMO_FAIL_SWITCH_ACCOUNT'] = '1' if fail else ''
     app = App(exe, out, port, "switch-check", "mockups",
               login_fixture="settings-accounts.json", private_desktop=True)
 
@@ -27,6 +50,20 @@ def run(exe, out, theme, port):
     try:
         send("resize 1280 800")
         send("theme " + theme)
+        if fail:
+            wait_until(lambda: shell()["list_loaded"] > 0)
+            start = shell()
+            send("fixture-toast-account 1")
+            assert shell()["switching"] is not None
+            wait_until(lambda: shell()["switching"] is None)
+            failed = shell()
+            assert failed["status"].startswith("Couldn't open Robin (work): Mailbox/get failed"), failed
+            for key in ("active", "folder", "list_loaded", "rows", "view"):
+                assert failed[key] == start[key], (key, start[key], failed[key])
+            send("screenshot " + str(out / "failed-switch-app.png"), "ok")
+            assert failed["background"] and not failed["focused"]
+            print(f"{theme}: failed Mailbox/get preserved the outgoing view")
+            return
         body = "The unsaved draft stays with the original account."
         send("composer new")
         send("composer set body " + body)
@@ -54,21 +91,46 @@ def run(exe, out, theme, port):
         time.sleep(2.4)
         assert shell()["active"] == start["active"]
 
+        send("fixture-contacts-reload")
+        assert shell()["contacts_loading"]
         send("fixture-toast-account 1")
-        deadline = time.monotonic() + 8
-        while shell()["switching"] is not None and time.monotonic() < deadline:
-            time.sleep(0.1)
+        wait_until(lambda: shell()["switching"] and not shell()["contacts_loading"])
+        send("switch-cancel")
+        assert shell()["view"] == "Contacts"
+        assert "rows=0 " not in send("contacts state")
+
+        send("fixture-toast-account 1")
+        handoff(out, app, "mailto:recipient@example.test?subject=Queued%20on%20cancel")
+        wait_until(lambda: shell()["pending_launches"] == 1)
+        assert shell()["composer"] is None
+        send("switch-cancel")
+        wait_until(lambda: shell()["composer"] is not None)
+        assert shell()["active"] == start["active"]
+        assert shell()["composer"]["subject"] == "Queued on cancel"
+        send("composer discard")
+        if shell()["composer"] is not None:
+            send("fask yes")
+
+        send("fixture-toast-account 1")
+        handoff(out, app, "mailto:recipient@example.test?subject=Queued%20on%20commit")
+        wait_until(lambda: shell()["pending_launches"] == 1)
+        assert shell()["composer"] is None
+        wait_until(lambda: shell()["switching"] is None and shell()["composer"] is not None)
         state = shell()
-        assert state["switching"] is None and state["active"] == 1, state
+        assert state["active"] == 1 and state["pending_launches"] == 0, state
+        assert state["composer"]["subject"] == "Queued on commit"
+        send("screenshot " + str(out / "queued-mailto-app.png"), "ok")
         assert state["background"] and not state["focused"]
     finally:
         app.close()
-    assert not app.foreground, app.foreground
-    print(f"{theme}: draft was written before notification switch, admin edit was blocked, Cancel preserved the login, and a new switch committed")
+        assert not app.foreground, app.foreground
+    print(f"{theme}: recovery draft and admin key protected, Contacts finished, and IPC mailto followed Cancel and commit")
 
 
 if __name__ == "__main__":
     exe, output, port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
     os.environ["MDMAIL_DEMO_SWITCH_DELAY_MS"] = "2300"
+    os.environ["MDMAIL_DEMO_LATENCY_MS"] = "600"
     for theme in ("light", "dark"):
         run(exe.resolve(), (output / f"switch-{theme}").resolve(), theme, port)
+        run(exe.resolve(), (output / f"failed-switch-{theme}").resolve(), theme, port, fail=True)

@@ -457,12 +457,6 @@ pub fn revoke(base: &str, t: &Tokens) {
 
 // ---- remembered sessions (secrets.rs: Credential Manager / Secret Service, one set per profile) ----
 
-/// All remembered accounts (most recently used first).
-pub fn accounts() -> Vec<Value> {
-    let store = login_store();
-    store.read().ok().flatten().into_iter().flat_map(|i| i.rows).filter_map(|row| store.entry(&row).ok()).collect()
-}
-
 pub use crate::login_store::LoginId;
 
 fn login_store() -> crate::login_store::Store<'static> {

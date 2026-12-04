@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 pub(super) fn tools() -> Vec<Tool> {
     let p = || str_("");
-    let account = || str_("JMAP account name, email or server key from jmap_accounts. The first login is used if omitted.");
+    let account = || str_("Login key (server field from jmap_accounts). The active login is used if omitted.");
     let read = |name, description, parameters, run| Tool {
         name, description, parameters, risk: Risk::Read, describe: None,
         details: None, confirm_label: None, run: Some(run), timeout_ms: None,
@@ -107,22 +107,10 @@ fn accounts(_: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 }
 
 fn find_login(ctx: &Ctx, spec: &str) -> Result<Arc<Login>, String> {
-    let logins = ctx.mail.logins();
-    if logins.is_empty() { return Err("There is no JMAP account in mdmail.".into()); }
     let spec = spec.trim();
-    if let Some(login) = logins.iter().find(|l| spec.is_empty() || l.id == spec || l.client.username.eq_ignore_ascii_case(spec)
-        || l.client.session["accounts"].as_object().is_some_and(|a| a.iter().any(|(id, x)| {
-            id == spec || str_arg(x, "name").eq_ignore_ascii_case(spec)
-        }))) {
-        return Ok(login.clone());
-    }
-    for login in logins {
-        let t = Target::for_account(login.clone(), &login.client.account);
-        if identities(&t, ctx)?.iter().any(|i| str_arg(i, "email").eq_ignore_ascii_case(spec)) {
-            return Ok(login);
-        }
-    }
-    Err(format!("No JMAP account matches \"{spec}\"."))
+    if spec.is_empty() { return ctx.mail.active_login(); }
+    ctx.mail.logins().into_iter().find(|login| login.id == spec)
+        .ok_or_else(|| format!("No JMAP login matches \"{spec}\". Use the server key from jmap_accounts."))
 }
 
 fn select(a: &Value, ctx: &Ctx) -> Result<Target, String> {
@@ -448,6 +436,20 @@ mod tests {
     use crate::assistant::config::{Actions, Settings};
     use crate::assistant::tools::fake;
     use crate::assistant::Cancel;
+
+    #[test]
+    fn raw_jmap_selects_only_by_login_id_when_two_logins_share_a_principal() {
+        use crate::assistant::tools::mail::MailStore;
+        let server = fake::store();
+        let a = Login::with_id("login-a", server.client("a"));
+        let b = Login::with_id("login-b", server.client("a"));
+        let shared_name = a.client.username.clone();
+        let host = Arc::new(fake::TestHost::new(true));
+        let ctx = Ctx::new(&Settings::default(), host, Arc::new(MailStore::new(vec![a,b], vec![])), Cancel::new());
+        assert!(find_login(&ctx, &shared_name).is_err());
+        assert_eq!(find_login(&ctx, "login-b").unwrap().id, "login-b");
+        assert_eq!(find_login(&ctx, "").unwrap().id, "login-a");
+    }
 
     #[test]
     fn tasks_off_refuses_calendar_batches_before_dispatch_and_leaves_other_raw_methods_available() {
