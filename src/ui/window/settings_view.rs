@@ -27,7 +27,10 @@ fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate
     for (i, a) in accounts.iter().enumerate() {
         let duplicate = accounts.iter().enumerate().any(|(j, other)| j != i && a.name == other.name);
         let server = if duplicate { a.login.server.clone() } else { crate::identities::url_hostname(&a.login.server) };
-        let status = if a.needs_attention { "Needs attention" } else if i == active { "Current account" } else { "Saved sign-in" };
+        let status = if i == active { "Current account" }
+            else if a.login.conflict { "Needs attention — choose which works" }
+            else if a.login.sign_again { "Sign in again" }
+            else if a.needs_attention { "Needs attention" } else { "Saved sign-in" };
         let mut parts = vec![status];
         if !a.email.is_empty() && a.email != a.name { parts.push(&a.email); }
         if !server.is_empty() { parts.push(&server); }
@@ -35,12 +38,33 @@ fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate
         let detail = parts.join(" · ");
         rows.push(button(format!("accounts.remove.{i}"), a.name.clone(), detail,
             if i == active && !a.needs_attention { "Sign out" } else { "Remove" }));
-        if a.needs_attention || offline {
+        if (a.needs_attention || a.login.sign_again || offline) && i != active {
             rows.push(button(format!("accounts.repair.{i}"), format!("Sign-in for {}", a.name), String::new(), "Sign in again"));
         }
     }
     rows.push(button("accounts.add".into(), if offline { "Sign in to mdmail" } else { "Add another account" }.into(),
         String::new(), if offline { "Sign in" } else { "Add account" }));
+    rows
+}
+
+fn older_draft_rows(accounts: &[Account], entries: &[crate::recovery::Entry], selected: Option<&str>) -> Vec<crate::ui_types::SettingRow> {
+    use crate::ui_types::SettingRow;
+    if entries.is_empty() { return Vec::new(); }
+    let mut rows = vec![SettingRow { kind: "section".into(), label: "Recovered drafts from an older version".into(), ..Default::default() }];
+    let button = |key, label, desc, text: &str| SettingRow { kind: "button".into(), key, label, desc,
+        text: text.into(), ..Default::default() };
+    for draft in entries {
+        let subject = if draft.subject.is_empty() { "(No subject)" } else { &draft.subject };
+        rows.push(button(format!("recovery.open:{}", draft.id), subject.into(), draft.source_label(), "Open read-only"));
+        let destinations = || accounts.iter().filter(|a| crate::login_store::valid_id(&a.login.key) && !a.login.conflict);
+        if selected == Some(draft.id.as_str()) {
+            for a in destinations() {
+                rows.push(button(format!("recovery.move:{}:{}", draft.id, a.login.key), a.login.user.clone(), a.login.server.clone(), "Restore here"));
+            }
+        } else if destinations().next().is_some() {
+            rows.push(button(format!("recovery.choose:{}", draft.id), format!("Restore {subject}"), String::new(), "Choose account"));
+        }
+    }
     rows
 }
 
@@ -76,6 +100,7 @@ impl Shell {
     pub(super) fn refresh_account_rows(&mut self) {
         if let Some(page) = self.settings_page.as_mut() {
             page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
+            page.managed_accounts.extend(older_draft_rows(&self.accounts, &crate::recovery::older(), page.recovery_target.as_deref()));
             page.reset_form();
             page.load();
         }
@@ -128,6 +153,7 @@ impl Shell {
             page.open_id("account");
         }
         page.managed_accounts = account_rows(&self.accounts, self.active, page.accounts_only);
+        page.managed_accounts.extend(older_draft_rows(&self.accounts, &crate::recovery::older(), None));
         page.load();
         if let Session::Live { client, .. } = &self.session {
             // the pages are this account's: another one's out-of-office data and identities go
@@ -422,6 +448,38 @@ impl Shell {
     /// A row's button.
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         match key {
+            k if k.starts_with("recovery.open:") => {
+                let Some(draft) = crate::recovery::older().into_iter().find(|e| e.id == k["recovery.open:".len()..]) else { return; };
+                if let Some(page) = self.settings_page.as_mut() {
+                    let desc = draft.source_label();
+                    let subject = if draft.subject.is_empty() { "(No subject)".into() } else { draft.subject };
+                    let body = format!("To: {}\nCc: {}\nBcc: {}\n\n{}", draft.to, draft.cc, draft.bcc, draft.text);
+                    page.preview_recovered(subject, desc, &body);
+                    page.find_focus = false;
+                    cx.request_redraw_all();
+                }
+            }
+            k if k.starts_with("recovery.choose:") => {
+                if let Some(page) = self.settings_page.as_mut() { page.recovery_target = Some(k["recovery.choose:".len()..].into()); }
+                self.refresh_account_rows();
+                cx.request_redraw_all();
+            }
+            k if k.starts_with("recovery.move:") => {
+                if self.draft_open_blocked(cx) { return; }
+                let Some((draft, login)) = k["recovery.move:".len()..].rsplit_once(':') else { return; };
+                let Some(row) = crate::oauth::descriptors().into_iter().find(|a| a.key == login && !a.conflict) else { return; };
+                self.status = match crate::recovery::assign_older(draft, &row) {
+                    Ok(true) => {
+                        self.recovery_offer(cx);
+                        format!("Recovered draft assigned to {}.", row.user)
+                    }
+                    Ok(false) => "This draft is no longer available.".into(),
+                    Err(_) => "Could not restore this draft. The local copy was kept.".into(),
+                };
+                if let Some(page) = self.settings_page.as_mut() { page.recovery_target = None; }
+                self.refresh_account_rows();
+                cx.request_redraw_all();
+            }
             "accounts.add" if matches!(self.session, Session::SignIn(_)) => self.close_offline_accounts(cx),
             "accounts.add" => self.add_account(cx),
             k if k.starts_with("accounts.remove.") => {
@@ -605,6 +663,7 @@ impl Shell {
         let server = if crate::restore::check_server(&account.login.server).is_ok() { account.login.server.as_str() } else { "" };
         self.signin = SignIn::new(server, user);
         self.signin.manage_accounts = true;
+        self.signin.repair_login = Some(account.login.key.clone());
         self.signin.status = "Check your email address or username and mail server, then sign in again.".into();
         self.focus.focus(Fid::Sign(signin::Part::Field(if user.is_empty() { signin::Field::Email } else { signin::Field::Password })));
         cx.request_redraw_all();
@@ -628,7 +687,7 @@ impl Shell {
                         let active = sh.accounts.get(sh.active).map(|a| a.login.clone());
                         sh.accounts.retain(|a| a.login.key != account.login.key);
                         sh.active = active.and_then(|id| sh.accounts.iter().position(|a| a.login.key == id.key)).unwrap_or(usize::MAX);
-                        sh.signin.manage_accounts = !sh.accounts.is_empty();
+                        sh.signin.manage_accounts = !sh.accounts.is_empty() || !crate::recovery::older().is_empty();
                         sh.refresh_account_rows();
                         "Account removed from this device.".into()
                     }

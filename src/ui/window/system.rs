@@ -562,7 +562,7 @@ impl Shell {
         let active = crate::unified::login_of(session);
         // the account list the window holds (read from the keychain when the session came up, not
         // on every fetch); a login the server turned down has no runner until it signs in again
-        let users: Vec<String> = self.accounts.iter().map(|a| a.name.clone()).filter(|u| *u != active && !crate::unified::login_rejected(u)).collect();
+        let users = reminder_logins(self.accounts.iter().map(|a| &a.login), &active, crate::unified::login_rejected);
         self.other_reminders.retain(|u, _| users.contains(u));
         for user in users {
             let session = session.clone();
@@ -629,7 +629,8 @@ impl Shell {
             wake = wake.min(tick.wake_ms);
             let tick = reminders::Tick { show: once(&mut self.rang, r, tick.show), missed: once(&mut self.rang, r, tick.missed), ..tick };
             // another login's reminder says whose it is
-            let named = |v: &[reminders::Due]| v.iter().map(|d| reminders::Due { calendar: other_login_label(&d.calendar, &user), ..d.clone() }).collect::<Vec<_>>();
+            let label = crate::oauth::login_label(&user);
+            let named = |v: &[reminders::Due]| v.iter().map(|d| reminders::Due { calendar: other_login_label(&d.calendar, &label), ..d.clone() }).collect::<Vec<_>>();
             self.deliver_reminders(cx, &named(&tick.show), &named(&tick.missed), now, &owner, &user);
         }
         self.timers.arm_in(Timer::Reminders, cx.now(), Duration::from_millis(wake.max(500) as u64));
@@ -887,6 +888,12 @@ impl Shell {
 fn reminder_target(login: &str) -> String { notices::calendar_target(login) }
 
 /// The calendar line of another signed-in login's reminder: its calendar and the login.
+fn reminder_logins<'a>(rows: impl Iterator<Item = &'a crate::oauth::LoginId>, active: &str,
+                       rejected: impl Fn(&str) -> bool) -> Vec<String> {
+    rows.filter(|row| !row.key.is_empty() && row.key != active && !rejected(&row.key))
+        .map(|row| row.key.clone()).collect()
+}
+
 fn other_login_label(calendar: &str, login: &str) -> String {
     if calendar.is_empty() { login.to_string() } else { format!("{calendar} \u{b7} {login}") }
 }

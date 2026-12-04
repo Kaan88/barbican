@@ -1,15 +1,25 @@
 //! The profile-local login index. Credential mutations are serialized by OAuth's profile lock.
 use crate::secrets::{self, Backend};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LoginId {
+    #[serde(rename = "loginId")]
     pub key: String,
     pub user: String,
     pub server: String,
     pub kind: String,
+    #[serde(default, rename = "accountIds")]
     pub accounts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflict: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_again: bool,
 }
 
 impl LoginId {
@@ -20,7 +30,8 @@ impl LoginId {
         accounts.sort();
         accounts.dedup();
         Self { key: field("loginId"), user: field("user"), server: canonical_server(&field("server")),
-            kind: field("kind"), accounts }
+            kind: field("kind"), accounts, aliases: serde_json::from_value(v["aliases"].clone()).unwrap_or_default(),
+            conflict: v["conflict"] == true, sign_again: v["signAgain"] == true }
     }
 
     pub fn new(mut self) -> Self {
@@ -29,15 +40,16 @@ impl LoginId {
     }
 
     pub fn descriptor_eq(&self, other: &Self) -> bool {
-        self.same_principal(other) && self.accounts == other.accounts
+        self.user == other.user && self.kind == other.kind
+            && origin(&self.server).zip(origin(&other.server)).map_or(self.server == other.server, |(a, b)| a == b)
     }
 
-    fn same_principal(&self, other: &Self) -> bool {
-        self.user == other.user && self.server == other.server && self.kind == other.kind
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.user.as_str()).chain(self.aliases.iter().map(String::as_str))
     }
 
     pub fn same_account(&self, other: &Self, account: &str) -> bool {
-        self.server == other.server && origin(&self.server).is_some()
+        origin(&self.server).zip(origin(&other.server)).is_some_and(|(a, b)| a == b)
             && other.accounts.iter().any(|a| a == account)
     }
 
@@ -46,7 +58,7 @@ impl LoginId {
     }
 
     fn value(&self) -> Value {
-        json!({"loginId":self.key, "user":self.user, "server":self.server, "kind":self.kind, "accountIds":self.accounts})
+        json!(self)
     }
 }
 
@@ -59,7 +71,7 @@ pub fn new_id() -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
         if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() && !b.is_ascii_uppercase() }
     })
@@ -83,7 +95,7 @@ pub fn canonical_server(server: &str) -> String {
 }
 
 pub fn account_scope(server: &str, account: &str) -> String {
-    format!("account:{}\n{}", canonical_server(server), account)
+    format!("account:{}\n{}", origin(server).unwrap_or_else(|| canonical_server(server)), account)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -94,7 +106,52 @@ pub struct Index {
     generation: u64,
     pub startup: Option<String>,
     pub rows: Vec<LoginId>,
-    pending_delete: Vec<String>,
+    pending_delete: Vec<LoginId>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Marker {
+    generation: u64,
+    head: Option<String>,
+    startup: Option<String>,
+    pending: Option<String>,
+    #[serde(default)]
+    applying: bool,
+    // The old head is the end of the committed transaction's backup chain.
+    release: Option<(String, Option<String>)>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Change {
+    Put(LoginId),
+    Remove(LoginId),
+    Clean(String),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    previous: Option<String>,
+    change: Change,
+    undo: Option<bool>,
+}
+
+impl Change {
+    fn apply(&self, index: &mut Index) {
+        match self {
+            Self::Put(row) => {
+                if let Some(existing) = index.rows.iter_mut().find(|r| r.key == row.key) {
+                    *existing = row.clone();
+                } else {
+                    index.rows.insert(0, row.clone());
+                }
+            }
+            Self::Remove(row) => {
+                index.rows.retain(|r| r.key != row.key);
+                index.pending_delete.push(row.clone());
+            }
+            Self::Clean(key) => index.pending_delete.retain(|r| &r.key != key),
+        }
+    }
 }
 
 pub struct Store<'a> {
@@ -110,7 +167,41 @@ impl<'a> Store<'a> {
 
     fn target(key: &str) -> String { format!("mdmail/login/{key}") }
 
-    pub fn read(&self) -> Result<Option<Index>, Error> {
+    fn marker_target(&self) -> String { secrets::target(self.profile, "login-migrated") }
+
+    fn record_target(&self, key: &str) -> String {
+        secrets::target(self.profile, &format!("login-history/{key}"))
+    }
+
+    fn undo_target(&self, key: &str) -> String {
+        secrets::target(self.profile, &format!("login-undo/{key}"))
+    }
+
+    fn raw(&self, target: &str) -> Result<Option<String>, Error> {
+        self.backend.read_checked(target).map_err(|_| Error::Read)
+    }
+
+    fn decode<T: serde::de::DeserializeOwned>(&self, target: &str) -> Result<Option<T>, Error> {
+        self.raw(target)?.map(|s| serde_json::from_str(&s).map_err(|_| Error::Read)).transpose()
+    }
+
+    fn write_raw(&self, target: &str, text: &str) -> Result<(), Error> {
+        if !self.backend.write(target, text) && !self.backend.write(target, text) { return Err(Error::Write); }
+        if self.raw(target)?.as_deref() != Some(text) { return Err(Error::Write); }
+        Ok(())
+    }
+
+    fn write<T: Serialize>(&self, target: &str, data: &T) -> Result<(), Error> {
+        self.write_raw(target, &serde_json::to_string(data).map_err(|_| Error::Write)?)
+    }
+
+    fn erase(&self, target: &str) -> Result<(), Error> {
+        self.backend.remove(target);
+        if self.raw(target)?.is_some() { return Err(Error::Write); }
+        Ok(())
+    }
+
+    fn read_disk(&self) -> Result<Option<Index>, Error> {
         let text = match std::fs::read_to_string(&self.file) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -120,51 +211,67 @@ impl<'a> Store<'a> {
         let rows: Vec<_> = data["logins"].as_array().ok_or(Error::Read)?.iter().map(LoginId::from_entry).collect();
         let mut keys = std::collections::HashSet::new();
         if rows.iter().any(|row| !valid_id(&row.key) || !keys.insert(&row.key)) { return Err(Error::Read); }
-        let pending_delete = serde_json::from_value::<Vec<String>>(data["pendingDelete"].clone()).map_err(|_| Error::Read)?;
-        if pending_delete.iter().any(|key| !valid_id(key) || keys.contains(key)) { return Err(Error::Read); }
+        let pending_delete: Vec<LoginId> = if data["version"] == 4 {
+            serde_json::from_value(data["pendingDelete"].clone()).map_err(|_| Error::Read)?
+        } else {
+            // Round 3's index only recorded IDs. Complete credential removal without guessing a scope.
+            data["pendingDelete"].as_array().ok_or(Error::Read)?.iter().map(|v| {
+                LoginId::from_entry(&json!({"loginId":v}))
+            }).collect()
+        };
+        if pending_delete.iter().any(|row| !valid_id(&row.key) || !keys.insert(&row.key)) { return Err(Error::Read); }
         let startup = serde_json::from_value::<Option<String>>(data["startup"].clone()).map_err(|_| Error::Read)?;
-        if startup.as_ref().is_some_and(|id| !keys.contains(id)) { return Err(Error::Read); }
+        if startup.as_ref().is_some_and(|id| !rows.iter().any(|row| &row.key == id)) { return Err(Error::Read); }
         Ok(Some(Index { generation: data["generation"].as_u64().ok_or(Error::Read)?, startup, rows, pending_delete }))
     }
 
+    pub fn read(&self) -> Result<Option<Index>, Error> {
+        let Some(marker): Option<Marker> = self.decode(&self.marker_target())? else { return Ok(None); };
+        if marker.pending.is_some() || marker.generation == 0 { return Err(Error::Read); }
+        let index = self.read_disk()?.ok_or(Error::Read)?;
+        if index.generation != marker.generation || index.startup != marker.startup { return Err(Error::Read); }
+        Ok(Some(index))
+    }
+
     fn publish(&self, index: &Index) -> Result<(), Error> {
-        let data = json!({"generation":index.generation.checked_add(1).ok_or(Error::Write)?,
-            "startup":index.startup, "logins":index.rows.iter().map(LoginId::value).collect::<Vec<_>>(),
-            "pendingDelete":index.pending_delete});
+        let data = json!({"version":4, "generation":index.generation, "startup":index.startup,
+            "logins":index.rows, "pendingDelete":index.pending_delete});
         crate::settings::write_file(&self.file, data.as_object().unwrap()).map_err(|_| Error::Write)
     }
 
-    fn secret(&self, key: &str) -> Result<Option<Value>, Error> {
-        self.backend.read_checked(&Self::target(key)).map_err(|_| Error::Read)?
-            .map(|s| serde_json::from_str(&s).map_err(|_| Error::Read)).transpose()
-    }
-
-    fn write_secret(&self, key: &str, secret: &Value) -> Result<(), Error> {
-        let target = Self::target(key);
-        let text = secret.to_string();
-        if !self.backend.write(&target, &text) && !self.backend.write(&target, &text) { return Err(Error::Write); }
-        if self.secret(key)?.as_ref() != Some(secret) { return Err(Error::Write); }
-        Ok(())
-    }
-
-    fn payload(v: &Value) -> Value {
+    fn credential(v: &Value) -> Value {
         let mut secret = serde_json::Map::new();
-        for key in ["pass", "refresh", "endpoint", "client"] {
+        for key in ["pass", "refresh", "endpoint", "client", "authUser"] {
             if let Some(value) = v.get(key) { secret.insert(key.into(), value.clone()); }
         }
         Value::Object(secret)
     }
 
+    fn bound(row: &LoginId, credential: &Value) -> Value {
+        json!({"descriptor":{"loginId":row.key, "user":row.user, "server":row.server, "kind":row.kind},
+            "credential":credential})
+    }
+
+    fn verified_secret(&self, row: &LoginId) -> Result<Option<Value>, Error> {
+        let Some(v): Option<Value> = self.decode(&Self::target(&row.key))? else { return Ok(None); };
+        let descriptor = LoginId::from_entry(&v["descriptor"]);
+        if descriptor.key != row.key || !descriptor.descriptor_eq(row) || descriptor.server != row.server
+            || !v["credential"].is_object() { return Err(Error::Read); }
+        Ok(Some(Self::credential(&v["credential"])))
+    }
+
     pub fn entry(&self, row: &LoginId) -> Result<Value, Error> {
         let mut entry = row.value();
-        if let Some(secret) = self.secret(&row.key)? {
-            for (key, value) in Self::payload(&secret).as_object().unwrap() { entry[key] = value.clone(); }
+        if !row.conflict {
+            if let Some(secret) = self.verified_secret(row)? {
+                for (key, value) in secret.as_object().unwrap() { entry[key] = value.clone(); }
+            }
         }
         Ok(entry)
     }
 
     fn legacy(&self, name: &str) -> Result<[Option<Value>; 2], Error> {
-        let new = self.backend.read_checked(&secrets::target(self.profile, name)).map_err(|_| Error::Read)?;
+        let new = self.raw(&secrets::target(self.profile, name))?;
         let old = if crate::profile::is_default(self.profile) {
             self.backend.read_legacy_checked(name).map_err(|_| Error::Read)?
         } else { None };
@@ -172,152 +279,312 @@ impl<'a> Store<'a> {
         Ok([parse(new)?, parse(old)?])
     }
 
-    /// Read both generations successfully before making any change. The published index is the
-    /// migration marker; the original credentials stay untouched.
-    pub fn migrate(&self) -> Result<Index, Error> {
-        if let Some(index) = self.read()? { return Ok(index); }
-        let [current, legacy] = self.legacy("accounts")?;
-        let [session, legacy_session] = self.legacy("session")?;
-        if session.iter().chain(&legacy_session).any(|v| !v.is_object()) { return Err(Error::Read); }
-        let startup = session.as_ref().or(legacy_session.as_ref()).map(LoginId::from_entry);
-        let mut entries = Vec::new();
-        for (session, list) in [(session, current), (legacy_session, legacy)] {
-            entries.extend(session);
-            if let Some(list) = list { entries.extend(list.as_array().ok_or(Error::Read)?.iter().cloned()); }
+    fn record_chain(&self, head: Option<&str>, stop: Option<&str>) -> Result<Vec<(String, Record)>, Error> {
+        let mut next = head.map(str::to_owned);
+        let mut seen = std::collections::HashSet::new();
+        let mut records = Vec::new();
+        while next.as_deref() != stop {
+            let key = next.filter(|key| valid_id(key) && seen.insert(key.clone())).ok_or(Error::Read)?;
+            let record: Record = self.decode(&self.record_target(&key))?.ok_or(Error::Read)?;
+            let id = match &record.change { Change::Put(row) | Change::Remove(row) => &row.key, Change::Clean(id) => id };
+            if !valid_id(id) { return Err(Error::Read); }
+            next = record.previous.clone();
+            records.push((key, record));
         }
-        let mut index = Index::default();
-        let mut staged = Vec::new();
-        for entry in entries {
-            let row = LoginId::from_entry(&entry);
-            if index.rows.iter().any(|old| row.descriptor_eq(old)) { continue; }
-            let row = row.new();
-            if startup.as_ref().is_some_and(|old| old.descriptor_eq(&row)) { index.startup = Some(row.key.clone()); }
-            staged.push((row.key.clone(), Self::payload(&entry)));
-            index.rows.push(row);
-        }
-        self.stage(&staged, &index)?;
-        self.read()?.ok_or(Error::Read)
+        Ok(records)
     }
 
-    /// New keys are unreachable until the index commits. Roll back staged keys on failure.
-    fn stage(&self, staged: &[(String, Value)], index: &Index) -> Result<(), Error> {
-        if staged.is_empty() { return self.publish(index); }
-        self.recover_staging()?;
-        let path = self.file.with_file_name("login-staging.json");
-        let pending = json!({"ids": staged.iter().map(|(key, _)| key).collect::<Vec<_>>()});
-        crate::settings::write_file(&path, pending.as_object().unwrap()).map_err(|_| Error::Write)?;
-        let result = staged.iter().try_for_each(|(key, v)| self.write_secret(key, v))
-            .and_then(|_| self.publish(index));
-        if result.is_ok() {
-            let _ = std::fs::remove_file(path);
-        } else {
-            let _ = self.recover_staging();
-        }
-        result
+    fn rebuild(&self, marker: &Marker) -> Result<Index, Error> {
+        let records = self.record_chain(marker.head.as_deref(), None)?;
+        let mut index = Index { generation: marker.generation, startup: marker.startup.clone(), ..Index::default() };
+        for (_, record) in records.into_iter().rev() { record.change.apply(&mut index); }
+        // A damaged credential stays attached to its original descriptor and needs repair.
+        // The history also carries descriptors for entries that intentionally have no credential.
+        self.publish(&index)?;
+        Ok(index)
     }
 
-    fn recover_staging(&self) -> Result<(), Error> {
-        let path = self.file.with_file_name("login-staging.json");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) => return Err(Error::Read),
-        };
-        let data: Value = serde_json::from_str(&text).map_err(|_| Error::Read)?;
-        let ids: Vec<String> = serde_json::from_value(data["ids"].clone()).map_err(|_| Error::Read)?;
-        if ids.iter().any(|key| !valid_id(key)) { return Err(Error::Read); }
-        let index = self.read()?.unwrap_or_default();
-        for key in ids {
-            if !index.rows.iter().any(|row| row.key == key) { self.delete_secret(&key)?; }
-        }
-        std::fs::remove_file(path).map_err(|_| Error::Write)
-    }
-
-    pub fn recover(&self) {
-        let _ = self.recover_staging();
-        if let Ok(Some(index)) = self.read() {
-            for key in index.pending_delete {
-                let _ = self.finish_delete(&key);
+    fn restore_undo(&self, marker: &Marker) -> Result<(), Error> {
+        for (key, record) in self.record_chain(marker.pending.as_deref(), marker.head.as_deref())? {
+            let (Change::Put(row), Some(had_old)) = (record.change, record.undo) else { continue; };
+            let target = Self::target(&row.key);
+            if had_old {
+                let old = self.raw(&self.undo_target(&key))?.ok_or(Error::Read)?;
+                self.write_raw(&target, &old)?;
+            } else {
+                self.erase(&target)?;
             }
         }
+        Ok(())
+    }
+
+    fn release_undo(&self, marker: &mut Marker) -> Result<(), Error> {
+        let Some((head, stop)) = &marker.release else { return Ok(()); };
+        for (key, record) in self.record_chain(Some(head), stop.as_deref())? {
+            if record.undo == Some(true) { self.erase(&self.undo_target(&key))?; }
+        }
+        marker.release = None;
+        self.write(&self.marker_target(), marker)
+    }
+
+    fn recover(&self, marker: &mut Marker) -> Result<(), Error> {
+        if let Some(head) = marker.pending.clone() {
+            if marker.applying { self.restore_undo(marker)?; }
+            // The first import may have published an index before the keystore commit failed.
+            if marker.generation != 0 { self.rebuild(marker)?; }
+            marker.release = Some((head, marker.head.clone()));
+            marker.pending = None;
+            marker.applying = false;
+            self.write(&self.marker_target(), marker)?;
+        }
+        self.release_undo(marker)
+    }
+
+    /// Prepare the identity record and an optional keystore-only undo copy, then commit
+    /// the generation. A crash or failed index publication restores the old credential.
+    fn transact(&self, mut marker: Marker, mut index: Index, startup: Option<String>,
+                changes: Vec<(Change, Option<Value>)>) -> Result<Index, Error> {
+        let mut head = marker.head.clone();
+        let mut writes = Vec::new();
+        let mut backups = Vec::new();
+        for (change, secret) in changes {
+            let key = new_id();
+            let mut undo = None;
+            if let (Change::Put(row), Some(value)) = (&change, secret) {
+                let target = Self::target(&row.key);
+                let old = self.raw(&target)?;
+                undo = Some(old.is_some());
+                if let Some(old) = old { backups.push((self.undo_target(&key), old)); }
+                writes.push((target, (!value.is_null()).then(|| Self::bound(row, &value))));
+            }
+            change.apply(&mut index);
+            self.write(&self.record_target(&key), &Record { previous: head, change, undo })?;
+            head = Some(key);
+        }
+        index.generation = marker.generation.checked_add(1).ok_or(Error::Write)?;
+        index.startup = startup;
+        let old_head = marker.head.clone();
+        let mut prepared = marker.clone();
+        if head != old_head {
+            prepared.pending.clone_from(&head);
+            self.write(&self.marker_target(), &prepared)?;
+        } else if marker.generation == 0 {
+            self.write(&self.marker_target(), &prepared)?;
+        }
+        let result = backups.iter().try_for_each(|(target, old)| self.write_raw(target, old)).and_then(|_| {
+            if !writes.is_empty() {
+                prepared.applying = true;
+                self.write(&self.marker_target(), &prepared)?;
+            }
+            Ok(())
+        }).and_then(|_| writes.iter().try_for_each(|(target, payload)| match payload {
+            Some(payload) => self.write(target, payload),
+            None => self.erase(target),
+        }))
+            .and_then(|_| self.publish(&index));
+        if let Err(error) = result {
+            // Even if the index itself is locked, roll back the secret immediately.
+            if prepared.pending.is_some() && (!prepared.applying || self.restore_undo(&prepared).is_ok()) {
+                prepared.release = head.map(|key| (key, old_head));
+                prepared.pending = None;
+                prepared.applying = false;
+                if self.write(&self.marker_target(), &prepared).is_ok() { let _ = self.release_undo(&mut prepared); }
+            }
+            return Err(error);
+        }
+        marker.generation = index.generation;
+        marker.startup.clone_from(&index.startup);
+        marker.head = head.clone();
+        marker.release = head.filter(|key| Some(key) != old_head.as_ref()).map(|key| (key, old_head));
+        if let Err(error) = self.write(&self.marker_target(), &marker) {
+            // A write that succeeded but could not be read back is resolved by the next checked read.
+            if let Ok(Some(mut current)) = self.decode(&self.marker_target()) {
+                let _ = self.recover(&mut current);
+            }
+            return Err(error);
+        }
+        let _ = self.release_undo(&mut marker);
+        Ok(index)
+    }
+
+    /// A checked keystore marker supersedes the disk index and all legacy lists.
+    pub fn migrate(&self) -> Result<Index, Error> {
+        let marker_target = self.marker_target();
+        let existing: Option<Marker> = self.decode(&marker_target)?;
+        let mut marker = existing.clone().unwrap_or_default();
+        self.recover(&mut marker)?;
+        if marker.generation > 0 {
+            return match self.read() {
+                Ok(Some(index)) => Ok(index),
+                _ => self.rebuild(&marker),
+            };
+        }
+        let disk = if existing.is_none() { self.read_disk()? } else { None };
+        if let Some(disk) = disk {
+            // Round 3 did not bind credential blobs to identities. Keep its UUIDs and recovery
+            // data, and require authenticated repair of any blob with no verifiable descriptor.
+            if std::fs::read_to_string(&self.file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .is_some_and(|v| v["version"] == 4) { return Err(Error::Read); }
+            for change in disk.rows.into_iter().rev().map(Change::Put).chain(disk.pending_delete.into_iter().map(Change::Remove)) {
+                let key = new_id();
+                self.write(&self.record_target(&key), &Record { previous: marker.head.take(), change, undo: None })?;
+                marker.head = Some(key);
+            }
+            marker.generation = disk.generation.checked_add(1).ok_or(Error::Write)?;
+            marker.startup = disk.startup;
+            self.write(&self.marker_target(), &marker)?;
+            return self.rebuild(&marker);
+        }
+        self.import_legacy(marker)
+    }
+
+    fn import_legacy(&self, marker: Marker) -> Result<Index, Error> {
+        let [current, legacy] = self.legacy("accounts")?;
+        let [session, legacy_session] = self.legacy("session")?;
+        let mut entries = Vec::new();
+        let mut startup = None;
+        for (session, list) in [(session, current), (legacy_session, legacy)] {
+            if let Some(session) = session {
+                if !session.is_object() { return Err(Error::Read); }
+                let first = startup.is_none();
+                let id = Self::import_entry(session, &mut entries)?;
+                if first { startup = Some(id); }
+            }
+            if let Some(list) = list {
+                for v in list.as_array().ok_or(Error::Read)? { Self::import_entry(v.clone(), &mut entries)?; }
+            }
+        }
+        let mut changes = Vec::new();
+        for (mut row, payload) in entries.iter().cloned().rev() {
+            row.conflict = entries.iter().any(|(other, _)| other.key != row.key && other.descriptor_eq(&row));
+            changes.push((Change::Put(row), Some(payload)));
+        }
+        self.transact(marker, Index::default(), startup, changes)
+    }
+
+    fn import_entry(entry: Value, entries: &mut Vec<(LoginId, Value)>) -> Result<String, Error> {
+        if !entry.is_object() { return Err(Error::Read); }
+        let row = LoginId::from_entry(&entry).new();
+        let secret = Self::credential(&entry);
+        if let Some((old, _)) = entries.iter().find(|(old, payload)| old.descriptor_eq(&row) && *payload == secret) {
+            return Ok(old.key.clone());
+        }
+        let key = row.key.clone();
+        entries.push((row, secret));
+        Ok(key)
+    }
+
+    fn committed(&self) -> Result<(Marker, Index), Error> {
+        let index = self.migrate()?;
+        let mut marker = self.decode(&self.marker_target())?.ok_or(Error::Read)?;
+        self.recover(&mut marker)?;
+        Ok((marker, index))
     }
 
     pub fn save(&self, descriptor: &LoginId, entry: &Value) -> Result<LoginId, Error> {
-        let mut index = self.migrate()?;
-        let exact = index.rows.iter().position(|row| row.descriptor_eq(descriptor));
-        let provisional = index.rows.iter().position(|row| row.accounts.is_empty() && row.same_principal(descriptor));
-        if let Some(i) = exact.or(provisional) {
-            let mut row = descriptor.clone();
-            row.key.clone_from(&index.rows[i].key);
-            let old = self.secret(&row.key)?;
-            index.rows[i] = row.clone();
-            index.startup = Some(row.key.clone());
-            if let Err(err) = self.write_secret(&row.key, &Self::payload(entry)).and_then(|_| self.publish(&index)) {
-                if let Some(old) = old { let _ = self.write_secret(&row.key, &old); }
-                return Err(err);
+        let (marker, index) = self.committed()?;
+        let selected = if descriptor.key.is_empty() {
+            let mut exact = index.rows.iter().filter(|row| row.descriptor_eq(descriptor) && !row.conflict);
+            let selected = exact.next().or_else(|| {
+                index.rows.iter().find(|row| !row.conflict && row.accounts.is_empty() && row.kind == descriptor.kind
+                    && descriptor.names().any(|name| row.matches(name, &descriptor.server)))
+            });
+            if selected.is_none() && index.rows.iter().any(|row| row.conflict && row.descriptor_eq(descriptor)) {
+                return Err(Error::Read);
             }
-            return Ok(row);
+            selected
+        } else {
+            let row = index.rows.iter().find(|row| row.key == descriptor.key).ok_or(Error::Removed)?;
+            if !row.descriptor_eq(descriptor) && !(row.accounts.is_empty() && row.kind == descriptor.kind
+                && descriptor.names().any(|name| row.user == name && (row.server.is_empty() || row.matches(name, &descriptor.server)))) {
+                let mut actual = descriptor.clone();
+                actual.key.clear();
+                return self.save(&actual, entry);
+            }
+            Some(row)
+        };
+        let mut row = descriptor.clone();
+        if let Some(old) = selected {
+            row.key.clone_from(&old.key);
+            for name in old.names() {
+                if name != row.user && !row.aliases.iter().any(|alias| alias == name) { row.aliases.push(name.into()); }
+            }
+        } else {
+            row = row.new();
         }
-        let row = descriptor.clone().new();
-        index.startup = Some(row.key.clone());
-        index.rows.insert(0, row.clone());
-        self.stage(&[(row.key.clone(), Self::payload(entry))], &index)?;
+        row.conflict = false;
+        let secret = Self::credential(entry);
+        let remember = crate::restore::can_restore(&Self::combined(&row, &secret));
+        row.sign_again = !remember;
+        let secret = if remember { secret } else { Value::Null };
+        self.transact(marker, index, remember.then(|| row.key.clone()), vec![(Change::Put(row.clone()), Some(secret))])?;
         Ok(row)
     }
 
+    fn combined(row: &LoginId, secret: &Value) -> Value {
+        let mut entry = row.value();
+        for (key, value) in secret.as_object().unwrap() { entry[key] = value.clone(); }
+        entry
+    }
+
     pub fn update(&self, key: &str, edit: impl FnOnce(&mut Value) -> bool) -> Result<bool, Error> {
-        if !self.read()?.is_some_and(|idx| idx.rows.iter().any(|row| row.key == key)) { return Ok(false); }
-        let mut secret = self.secret(key)?.ok_or(Error::Removed)?;
+        let index = self.read()?.ok_or(Error::Read)?;
+        let Some(row) = index.rows.iter().find(|row| row.key == key && !row.conflict) else { return Ok(false); };
+        let mut secret = self.verified_secret(row)?.ok_or(Error::Removed)?;
         if !edit(&mut secret) { return Ok(false); }
-        self.write_secret(key, &secret)?;
+        // Refresh updates only the payload, so the published descriptor and generation stay valid.
+        self.write(&Self::target(key), &Self::bound(row, &secret))?;
         Ok(true)
     }
 
-    pub fn activate(&self, previous: &LoginId, observed: &LoginId) -> Result<LoginId, Error> {
-        let mut index = self.read()?.ok_or(Error::Removed)?;
-        let i = index.rows.iter().position(|row| row.key == previous.key).ok_or(Error::Removed)?;
-        let known = &index.rows[i];
-        if !known.server.eq(&observed.server) || known.kind != observed.kind
-            || (!known.accounts.is_empty() && !known.same_principal(observed)) { return Err(Error::Read); }
+    pub fn activate(&self, previous: &LoginId, observed: &LoginId, startup: bool) -> Result<LoginId, Error> {
+        let (marker, index) = self.committed()?;
+        let known = index.rows.iter().find(|row| row.key == previous.key && !row.conflict).ok_or(Error::Removed)?;
+        if !known.descriptor_eq(previous) { return Err(Error::Read); }
+        let secret = self.verified_secret(known)?.ok_or(Error::Read)?;
         let mut row = observed.clone();
         row.key.clone_from(&known.key);
-        if index.rows.iter().any(|other| other.key != row.key && other.descriptor_eq(&row)) { return Err(Error::Read); }
-        if *known != row || index.startup.as_deref() != Some(&row.key) {
-            index.rows[i] = row.clone();
-            index.startup = Some(row.key.clone());
-            self.publish(&index)?;
+        if !known.descriptor_eq(observed) {
+            let same_origin = origin(&known.server).zip(origin(&observed.server)).is_some_and(|(a, b)| a == b);
+            let same_oauth_identity = known.kind != "oauth" || known.user.is_empty();
+            if !same_origin || known.kind != observed.kind || !known.accounts.is_empty() || !same_oauth_identity { return Err(Error::Read); }
+            if index.rows.iter().any(|other| other.key != row.key && other.descriptor_eq(&row)) { return Err(Error::Read); }
+        }
+        for name in known.names() {
+            if name != row.user && !row.aliases.iter().any(|alias| alias == name) { row.aliases.push(name.into()); }
+        }
+        let next_startup = if startup { Some(row.key.clone()) } else { index.startup.clone() };
+        if *known != row || index.startup != next_startup {
+            let rebind = (known.user != row.user || known.server != row.server).then_some(secret);
+            self.transact(marker, index, next_startup, vec![(Change::Put(row.clone()), rebind)])?;
         }
         Ok(row)
     }
 
     pub fn remove(&self, key: &str) -> Result<Vec<LoginId>, Error> {
-        let mut index = self.migrate()?;
-        let before = index.rows.len();
-        index.rows.retain(|r| r.key != key);
-        if index.rows.len() != before {
-            if index.startup.as_deref() == Some(key) { index.startup = None; }
-            index.pending_delete.push(key.to_owned());
-            self.publish(&index)?;
-            index = self.read()?.ok_or(Error::Read)?;
+        let (marker, mut index) = self.committed()?;
+        if let Some(row) = index.rows.iter().find(|row| row.key == key).cloned() {
+            let startup = index.startup.clone().filter(|id| id != key);
+            index = self.transact(marker, index, startup, vec![(Change::Remove(row), None)])?;
         }
-        if index.pending_delete.iter().any(|pending| pending == key) { self.finish_delete(key)?; }
+        if index.pending_delete.iter().any(|r| r.key == key) { self.erase(&Self::target(key))?; }
         Ok(index.rows)
     }
 
-    fn delete_secret(&self, key: &str) -> Result<(), Error> {
-        self.backend.remove(&Self::target(key));
-        if self.backend.read_checked(&Self::target(key)).map_err(|_| Error::Read)?.is_some() { return Err(Error::Write); }
-        Ok(())
+    pub fn pending(&self) -> Result<Vec<LoginId>, Error> {
+        Ok(self.migrate()?.pending_delete)
     }
 
-    fn finish_delete(&self, key: &str) -> Result<(), Error> {
-        let mut index = self.read()?.ok_or(Error::Read)?;
-        if !index.pending_delete.iter().any(|pending| pending == key) { return Ok(()); }
-        self.delete_secret(key)?;
-        index.pending_delete.retain(|pending| pending != key);
-        self.publish(&index)
+    pub fn finish_delete(&self, key: &str) -> Result<(), Error> {
+        let (marker, index) = self.committed()?;
+        if !index.pending_delete.iter().any(|r| r.key == key) { return Ok(()); }
+        self.erase(&Self::target(key))?;
+        let startup = index.startup.clone();
+        self.transact(marker, index, startup, vec![(Change::Clean(key.into()), None)])?;
+        Ok(())
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -336,8 +603,12 @@ mod tests {
         LoginId::from_entry(&json!({"user":user,"server":server,"kind":kind,"accountIds":["account-1"]}))
     }
 
+    fn oauth(refresh: &str) -> Value {
+        json!({"refresh":refresh,"endpoint":"https://mx.example.test/token","client":"fixture"})
+    }
+
     #[test]
-    fn login_identity_distinguishes_auth_kind_exact_unicode_case_server_and_path() {
+    fn login_identity_distinguishes_auth_kind_exact_unicode_case_and_origin() {
         let b = Fake::default();
         let tmp = Temp::new();
         let store = Store::new(&b, "fixture", &tmp.0);
@@ -349,15 +620,16 @@ mod tests {
             account("Éva", "https://other.example.test/Jmap", "password"),
             account("Éva", "https://mx.example.test/jmap", "password"),
         ] {
-            keys.push(store.save(&desc, &json!({"pass":"fixture"})).unwrap().key);
+            let credential = if desc.kind == "oauth" { oauth("fixture") } else { json!({"pass":"fixture"}) };
+            keys.push(store.save(&desc, &credential).unwrap().key);
         }
         let index = store.read().unwrap().unwrap();
-        assert_eq!(index.rows.len(), 5);
-        assert_eq!(keys.iter().collect::<std::collections::HashSet<_>>().len(), 5);
+        assert_eq!(index.rows.len(), 4);
+        assert_eq!(keys[0], keys[4]);
         assert_eq!(index.generation, 6);
         let row = store.save(&account("Éva", "https://mx.example.test/Jmap", "password"), &json!({"pass":"changed"})).unwrap();
         assert_eq!(row.key, keys[0]);
-        assert_eq!(store.entry(&index.rows.iter().find(|r| r.key == keys[1]).unwrap()) .unwrap()["pass"], "fixture");
+        assert_eq!(store.entry(index.rows.iter().find(|r| r.key == keys[1]).unwrap()).unwrap()["refresh"], "fixture");
         assert!(!std::fs::read_to_string(&store.file).unwrap().contains("\"pass\""));
     }
 
@@ -367,8 +639,8 @@ mod tests {
         let tmp = Temp::new();
         let store = Store::new(&b, "fixture", &tmp.0);
         let host = "https://mx.example.test";
-        let alice = store.save(&account("alice", host, "oauth"), &json!({"refresh":"alice"})).unwrap();
-        let bob = store.save(&account("bob", host, "oauth"), &json!({"refresh":"bob"})).unwrap();
+        let alice = store.save(&account("alice", host, "oauth"), &oauth("alice")).unwrap();
+        let bob = store.save(&account("bob", host, "oauth"), &oauth("bob")).unwrap();
         assert_ne!(alice.key, bob.key);
         assert_eq!(store.entry(&alice).unwrap()["refresh"], "alice");
         let alias = store.save(&account("bob@example.test", host, "password"), &json!({"pass":"fixture"})).unwrap();
@@ -383,8 +655,7 @@ mod tests {
         let tmp = Temp::new();
         let store = Store::new(&b, "default", &tmp.0);
         let current = json!([{"user":"mail","server":"https://mx.example.test","kind":"password","pass":"current"}]);
-        let legacy = json!([{"user":"mail","server":"https://mx.example.test","kind":"password","pass":"stale"},
-                            {"user":"old","server":"https://mx.example.test","kind":"password","pass":"legacy"}]);
+        let legacy = json!([{"user":"old","server":"https://mx.example.test","kind":"password","pass":"legacy"}]);
         b.new.borrow_mut().insert(secrets::target("default", "accounts"), current.to_string());
         b.old.borrow_mut().insert("accounts".into(), legacy.to_string());
         b.unreadable.set(Some("accounts"));
@@ -408,13 +679,15 @@ mod tests {
         let store = Store::new(&b, "fixture", &tmp.0);
         let first = store.save(&account("mail", "https://mx.example.test", "password"), &json!({"pass":"fixture"})).unwrap();
         let previous = std::fs::read(&store.file).unwrap();
-        let secret_snapshot = b.new.borrow().clone();
+        let original = store.raw(&Store::target(&first.key)).unwrap();
         let locked = std::fs::OpenOptions::new().read(true).share_mode(3).open(&store.file).unwrap();
         assert_eq!(store.save(&account("mail", "https://other.example.test", "password"), &json!({"pass":"other"})), Err(Error::Write));
         assert_eq!(store.remove(&first.key), Err(Error::Write));
         drop(locked);
         assert_eq!(std::fs::read(&store.file).unwrap(), previous);
-        assert_eq!(*b.new.borrow(), secret_snapshot);
+        assert_eq!(store.raw(&Store::target(&first.key)).unwrap(), original);
+        assert_eq!(b.new.borrow().keys().filter(|k| k.starts_with("mdmail/login/")).count(), 1);
+        assert_eq!(store.read().unwrap().unwrap().rows, vec![first]);
     }
 
     #[test]
@@ -423,12 +696,12 @@ mod tests {
         let tmp = Temp::new();
         let store = Store::new(&b, "fixture", &tmp.0);
         let row = account("mail", "https://mx.example.test", "oauth");
-        let old = store.save(&row, &json!({"refresh":"initial"})).unwrap();
+        let old = store.save(&row, &oauth("initial")).unwrap();
         assert!(store.remove(&old.key).unwrap().is_empty());
-        let new = store.save(&row, &json!({"refresh":"new login"})).unwrap();
+        let new = store.save(&row, &oauth("new login")).unwrap();
         assert_ne!(old.key, new.key);
         assert!(!store.update(&old.key, |_| panic!("removed credential must not be changed")).unwrap());
-        assert!(store.secret(&old.key).unwrap().is_none());
+        assert!(store.verified_secret(&old).unwrap().is_none());
         assert_eq!(store.entry(&new).unwrap()["refresh"], "new login");
     }
 
@@ -445,5 +718,100 @@ mod tests {
         assert_eq!(saved.key, row.key);
         assert_eq!(reopened.key, saved.key);
         assert!(crate::restore::can_restore(&store.entry(&reopened).unwrap()));
+    }
+
+    #[test]
+    fn a_swapped_payload_never_restores_for_the_index_identity() {
+        let b = Fake::default();
+        let dir = Temp::new();
+        let store = Store::new(&b, "fixture", &dir.0);
+        let alice = store.save(&account("alice", "https://a.test", "password"), &json!({"pass":"a"})).unwrap();
+        let bob = store.save(&account("bob", "https://b.test", "password"), &json!({"pass":"b"})).unwrap();
+        let bad = store.raw(&Store::target(&bob.key)).unwrap().unwrap();
+        b.write(&Store::target(&alice.key), &bad);
+        assert_eq!(store.entry(&alice), Err(Error::Read));
+        assert!(!crate::restore::can_restore(&alice.value()));
+        assert_eq!(store.entry(&bob).unwrap()["pass"], "b");
+    }
+
+    #[test]
+    fn committed_history_rebuilds_lost_and_damaged_indexes_and_keeps_tombstones() {
+        let b = Fake::default();
+        let dir = Temp::new();
+        let store = Store::new(&b, "fixture", &dir.0);
+        let legacy = json!([{"user":"removed","server":"https://a.test","kind":"password","pass":"old"}]);
+        b.write(&secrets::target("fixture", "accounts"), &legacy.to_string());
+        let removed = store.migrate().unwrap().rows.remove(0);
+        let kept = store.save(&account("kept", "https://b.test", "password"), &json!({"pass":"new"})).unwrap();
+        store.remove(&removed.key).unwrap();
+        // A restart can replay local cleanup even after the credential itself is gone.
+        std::fs::remove_file(&store.file).unwrap();
+        b.unreadable.set(Some("accounts"));
+        let rebuilt = store.migrate().unwrap();
+        assert_eq!(rebuilt.rows, vec![kept.clone()]);
+        assert_eq!(rebuilt.pending_delete, vec![removed.clone()]);
+        store.finish_delete(&removed.key).unwrap();
+        std::fs::write(&store.file, b"broken").unwrap();
+        let rebuilt = store.migrate().unwrap();
+        assert_eq!(rebuilt.rows, vec![kept.clone()]);
+        assert!(rebuilt.pending_delete.is_empty());
+        assert_eq!(store.entry(&kept).unwrap()["pass"], "new");
+        assert!(store.verified_secret(&removed).unwrap().is_none());
+    }
+
+    #[test]
+    fn migration_keeps_conflicting_startup_and_list_credentials_for_explicit_repair() {
+        let b = Fake::default();
+        let dir = Temp::new();
+        let store = Store::new(&b, "fixture", &dir.0);
+        let one = json!({"user":"mail","server":"https://mx.test","kind":"password","pass":"startup"});
+        let mut two = one.clone();
+        two["pass"] = json!("list");
+        b.write(&secrets::target("fixture", "session"), &one.to_string());
+        b.write(&secrets::target("fixture", "accounts"), &json!([two.clone()]).to_string());
+        let index = store.migrate().unwrap();
+        assert_eq!(index.rows.len(), 2);
+        assert!(index.rows.iter().all(|row| row.conflict && !crate::restore::can_restore(&store.entry(row).unwrap())));
+        assert_eq!(store.verified_secret(&index.rows[0]).unwrap().unwrap()["pass"], "startup");
+        assert_eq!(store.verified_secret(&index.rows[1]).unwrap().unwrap()["pass"], "list");
+        let repaired = store.save(&index.rows[1], &two).unwrap();
+        assert_eq!(repaired.key, index.rows[1].key);
+        assert!(!repaired.conflict);
+        assert_eq!(store.read().unwrap().unwrap().rows[0], index.rows[0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_existing_index_write_rolls_back_with_or_without_an_old_credential() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for entry in [json!({}), json!({"pass":"old"})] {
+            let b = Fake::default();
+            let dir = Temp::new();
+            let store = Store::new(&b, "fixture", &dir.0);
+            let row = store.save(&account("mail", "https://mx.test", "password"), &entry).unwrap();
+            let before = store.raw(&Store::target(&row.key)).unwrap();
+            let locked = std::fs::OpenOptions::new().read(true).share_mode(3).open(&store.file).unwrap();
+            assert_eq!(store.save(&row, &json!({"pass":"new"})), Err(Error::Write));
+            assert_eq!(store.raw(&Store::target(&row.key)).unwrap(), before);
+            drop(locked);
+            assert_eq!(store.read().unwrap().unwrap().rows, vec![row]);
+        }
+    }
+
+    #[test]
+    fn an_unremembered_login_keeps_its_uuid_through_new_mailbox_grants_and_index_rebuild() {
+        let b = Fake::default();
+        let dir = Temp::new();
+        let store = Store::new(&b, "fixture", &dir.0);
+        let mut desc = account("mail", "https://mx.test", "password");
+        let id = store.save(&desc, &json!({})).unwrap();
+        assert!(id.sign_again);
+        assert!(store.verified_secret(&id).unwrap().is_none());
+        desc.accounts.push("shared".into());
+        std::fs::remove_file(&store.file).unwrap();
+        let saved = store.save(&desc, &json!({"pass":"fixture"})).unwrap();
+        assert_eq!(saved.key, id.key);
+        assert_eq!(saved.accounts, desc.accounts);
+        assert!(crate::restore::can_restore(&store.entry(&saved).unwrap()));
     }
 }

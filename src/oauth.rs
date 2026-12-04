@@ -425,35 +425,108 @@ fn refresh_in(b: &dyn crate::secrets::Backend, profile: &str, srv: &dyn TokenSer
     }
 }
 
-/// Refresh under a cross-process lock. Stalwart rotates refresh tokens, so another instance may
-/// have used ours already: adopt the stored token first, and on a rejection try what the keyring
-/// holds now and our own (see `next_token`). A rejection of all of them is final: the error says
-/// "Session expired" and the caller must not try again until the user signs in. Never deletes
-/// anything.
-pub fn refresh(t: &Tokens) -> Result<Tokens, String> {
-    if t.refresh.is_none() { return Err(format!("{NEEDS_SIGN_IN}; sign in again.")); }
-    if t.user.is_empty() { return refresh_with(&HttpServer, t, t.refresh.as_deref().unwrap()); }
-    let Some(_lock) = RefreshLock::acquire() else { return Err("The saved sign-in is busy. Try again.".into()); };
-    let Some(entry) = entry_by_key(&t.user) else { return Err(format!("{NEEDS_SIGN_IN}; sign in again.")); };
-    if entry["endpoint"].as_str() != Some(&t.token_endpoint) || entry["client"].as_str() != Some(&t.client_id) {
-        return Err(format!("{NEEDS_SIGN_IN}; sign in again."));
+const SAVE_TOKEN_ERROR: &str = "Could not save the renewed sign-in. mdmail is using it for this session and will retry.";
+
+#[derive(Clone)]
+struct Rotation {
+    previous: String,
+    current: String,
+    last_try: Instant,
+}
+
+static ROTATIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Rotation>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn persist_rotation(store: &crate::login_store::Store<'_>, key: &str, rotation: &Rotation) -> Result<(), crate::login_store::Error> {
+    store.update(key, |v| {
+        if v["refresh"] != rotation.previous { return false; }
+        v["refresh"] = json!(rotation.current);
+        true
+    })?;
+    Ok(())
+}
+
+fn flush_rotation(store: &crate::login_store::Store<'_>, key: &str) -> bool {
+    let Some(rotation) = ROTATIONS.lock().unwrap().get(key).cloned() else { return true; };
+    let ok = persist_rotation(store, key, &rotation).is_ok();
+    let mut pending = ROTATIONS.lock().unwrap();
+    if ok { pending.remove(key); }
+    else if let Some(rotation) = pending.get_mut(key) { rotation.last_try = Instant::now(); }
+    ok
+}
+
+pub fn flush_saved_tokens(key: &str) -> Option<&'static str> {
+    let pending = ROTATIONS.lock().unwrap().contains_key(key);
+    if !pending { return None; }
+    let saved = RefreshLock::acquire().is_some_and(|_lock| flush_rotation(&login_store(), key));
+    (!saved).then_some(SAVE_TOKEN_ERROR)
+}
+
+pub fn retry_pending(key: &str) {
+    {
+        let mut pending = ROTATIONS.lock().unwrap();
+        let Some(rotation) = pending.get_mut(key) else { return; };
+        if rotation.last_try.elapsed() < Duration::from_secs(10) { return; }
+        rotation.last_try = Instant::now();
     }
-    let used = entry["refresh"].as_str().ok_or_else(|| format!("{NEEDS_SIGN_IN}; sign in again."))?;
-    match refresh_with(&HttpServer, t, used) {
-        Ok(tokens) => {
-            if let Some(next) = tokens.refresh.as_ref() {
-                let _ = login_store().update(&t.user, |v| {
-                    if v["refresh"] != used { return false; }
-                    v["refresh"] = json!(next);
-                    true
-                });
-            }
-            Ok(tokens)
+    let key = key.to_owned();
+    std::thread::spawn(move || {
+        if flush_saved_tokens(&key).is_some() {
+            crate::ui::post::hop(move |sh, cx| sh.oauth_storage_warning(cx, &key, SAVE_TOKEN_ERROR));
         }
-        Err(e) if is_rejection(&e) => Err(format!("{NEEDS_SIGN_IN}; sign in again. ({e})")),
-        Err(e) => Err(e),
+    });
+}
+
+pub fn refresh(t: &Tokens) -> Result<Tokens, String> { refresh_for(t, false) }
+
+pub fn refresh_for(t: &Tokens, defer_save: bool) -> Result<Tokens, String> {
+    let mine = t.refresh.as_deref().ok_or(format!("{NEEDS_SIGN_IN}; sign in again."))?;
+    if t.user.is_empty() { return refresh_with(&HttpServer, t, mine); }
+    let Some(_lock) = RefreshLock::acquire() else { return Err("The saved sign-in is busy. Try again.".into()); };
+    let result = refresh_saved(&login_store(), &HttpServer, t, defer_save);
+    if matches!(result, Ok((_, false))) {
+        let key = t.user.clone();
+        crate::ui::post::hop(move |sh, cx| sh.oauth_storage_warning(cx, &key, SAVE_TOKEN_ERROR));
+    }
+    result.map(|(tokens, _)| tokens)
+}
+
+fn refresh_saved(store: &crate::login_store::Store<'_>, server: &dyn TokenServer, t: &Tokens, defer_save: bool)
+    -> Result<(Tokens, bool), String> {
+    let key = &t.user;
+    let expired = || format!("{NEEDS_SIGN_IN}; sign in again.");
+    let index = store.read().map_err(|_| "Could not read the saved sign-in. Try again.".to_owned())?.ok_or_else(expired)?;
+    let row = index.rows.iter().find(|row| &row.key == key).ok_or_else(expired)?;
+    let entry = store.entry(row).map_err(|_| "The saved sign-in needs attention.".to_owned())?;
+    if entry["endpoint"].as_str() != Some(&t.token_endpoint) || entry["client"].as_str() != Some(&t.client_id) {
+        return Err(expired());
+    }
+    let disk = entry["refresh"].as_str().ok_or_else(expired)?;
+    let pending = ROTATIONS.lock().unwrap().get(key).filter(|r| r.previous == disk || r.current == disk).cloned();
+    let mut used = pending.as_ref().map_or(disk, |r| &r.current).to_owned();
+    let mine = t.refresh.as_deref().ok_or_else(expired)?;
+    let mut tried = Vec::new();
+    loop {
+        tried.push(used.clone());
+        match refresh_with(server, t, &used) {
+            Ok(tokens) => {
+                let next = tokens.refresh.as_deref().unwrap_or(&used);
+                if disk != next {
+                    ROTATIONS.lock().unwrap().insert(key.clone(), Rotation {
+                        previous: disk.into(), current: next.into(), last_try: Instant::now(),
+                    });
+                }
+                return Ok((tokens, defer_save || flush_rotation(store, key)));
+            }
+            Err(e) => match next_token(&tried, mine, Some(disk), is_rejection(&e)) {
+                Next::Retry(token) => used = token,
+                Next::Transient => return Err(e),
+                Next::NeedsSignIn => return Err(format!("{NEEDS_SIGN_IN}; sign in again. ({e})")),
+            },
+        }
     }
 }
+
 
 /// Best-effort token revocation on sign-out (RFC 7009).
 pub fn revoke(base: &str, t: &Tokens) {
@@ -602,17 +675,15 @@ fn login_store() -> crate::login_store::Store<'static> {
 }
 
 pub fn migrate_logins() -> Result<(), crate::login_store::Error> {
-    let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
+    let lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
     let store = login_store();
     let index = store.migrate()?;
-    store.recover();
+    let pending = store.pending()?;
+    for row in &pending { finish_removal(&store, row, &index.rows)?; }
+    drop(lock);
+    if !pending.is_empty() && index.rows.is_empty() { crate::signout::wipe_last(); }
     crate::login_migration::migrate_logins(&crate::config_dir(), &index.rows)
         .map_err(|_| crate::login_store::Error::Write)
-}
-
-pub fn with_login_inventory(action: impl FnOnce(&[LoginId])) {
-    let Some(_lock) = RefreshLock::acquire() else { return; };
-    if let Ok(Some(index)) = login_store().read() { action(&index.rows); }
 }
 
 pub fn login_keys() -> Vec<String> {
@@ -637,21 +708,14 @@ pub fn entry_by_key(key: &str) -> Option<Value> {
 
 pub fn save_login(id: &LoginId, entry: &Value) -> Result<LoginId, crate::login_store::Error> {
     let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
-    login_store().save(id, entry)
+    let row = login_store().save(id, entry)?;
+    ROTATIONS.lock().unwrap().remove(&row.key);
+    Ok(row)
 }
 
-pub fn activate_login(previous: &LoginId, observed: &LoginId, original_refresh: Option<&str>, refresh: Option<&str>) -> Result<LoginId, crate::login_store::Error> {
+pub fn activate_login(previous: &LoginId, observed: &LoginId, startup: bool) -> Result<LoginId, crate::login_store::Error> {
     let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
-    let store = login_store();
-    let row = store.activate(previous, observed)?;
-    if let Some(refresh) = refresh.filter(|r| Some(*r) != original_refresh) {
-        store.update(&row.key, |v| {
-            if v["refresh"].as_str() != original_refresh { return false; }
-            v["refresh"] = json!(refresh);
-            true
-        })?;
-    }
-    Ok(row)
+    login_store().activate(previous, observed, startup)
 }
 
 pub fn change_saved_password(key: &str, previous: &str, password: &str) -> bool {
@@ -708,6 +772,25 @@ pub fn forget_login(id: &LoginId) -> LoginRemoval {
         Err(crate::login_store::Error::Read) => LoginRemoval::InventoryUnavailable,
         Err(_) => LoginRemoval::Retry,
     }
+}
+
+fn finish_removal(store: &crate::login_store::Store<'_>, id: &LoginId, remaining: &[LoginId]) -> Result<(), crate::login_store::Error> {
+    store.remove(&id.key)?;
+    crate::signout::wipe_login(id, Some(remaining));
+    store.finish_delete(&id.key)?;
+    ROTATIONS.lock().unwrap().remove(&id.key);
+    Ok(())
+}
+
+pub fn cleanup_login(id: &LoginId, live: &[LoginId]) -> bool {
+    let Some(_lock) = RefreshLock::acquire() else { return false; };
+    let store = login_store();
+    let Ok(Some(index)) = store.read() else { return false; };
+    let Ok(pending) = store.pending() else { return false; };
+    let Some(removed) = pending.iter().find(|row| row.key == id.key) else { return true; };
+    let mut remaining = index.rows;
+    remaining.extend_from_slice(live);
+    finish_removal(&store, removed, &remaining).is_ok()
 }
 
 #[cfg(test)]
@@ -902,7 +985,9 @@ pub fn remembered_status_with_source() -> (Remembered, crate::secrets::Source) {
     let store = login_store();
     let status = match store.read() {
         Ok(Some(i)) => i.startup.map_or(Remembered::Missing, |key| {
-            i.rows.iter().find(|row| row.key == key).and_then(|row| store.entry(row).ok())
+            i.rows.iter().find(|row| row.key == key).map(|row| {
+                store.entry(row).unwrap_or_else(|_| json!(row))
+            })
                 .map_or(Remembered::Unreadable, Remembered::Some)
         }),
         Ok(None) => Remembered::Missing,

@@ -423,6 +423,12 @@ fn search_step(text: &str, running: Option<&str>) -> SearchStep {
 enum OpenMode { Activate, LayoutPreview }
 
 impl Shell {
+    pub(crate) fn oauth_storage_warning(&mut self, cx: &mut Cx<'_, Msg>, key: &str, warning: &str) {
+        if self.accounts.iter().any(|account| account.login.key == key) {
+            self.status = warning.into();
+            cx.request_redraw_all();
+        }
+    }
     pub fn new(demo: bool) -> Shell {
         let mut m = Metrics { radius: Metrics::DEFAULT.radius * settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32 / 8.0, ..Metrics::DEFAULT };
         let prefs = settings::Settings::load();
@@ -918,7 +924,7 @@ impl Shell {
         let mut lines = last.lines();
         let (server, user) = (lines.next().unwrap_or("").trim().to_string(), lines.next().unwrap_or("").trim().to_string());
         self.signin = if self.demo { SignIn::new("", "robin@example.com") } else { SignIn::new(&server, &user) };
-        self.signin.manage_accounts = !self.accounts.is_empty();
+        self.signin.manage_accounts = !self.accounts.is_empty() || !crate::recovery::older().is_empty();
         if !status.is_empty() { self.signin.status = status.clone(); self.signin.error = true; }
         self.session = Session::SignIn(status);
         self.focus.focus(Fid::Sign(signin::Part::Field(if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password })));
@@ -1024,6 +1030,7 @@ impl Shell {
         // the session generation did meanwhile; the generation only decides whether a session
         // comes up
         let id = self.signin.attempt;
+        let repair = self.signin.repair_login.clone();
         std::thread::spawn(move || {
             let fail = move |e: String| {
                 post::hop(move |sh, cx| {
@@ -1061,7 +1068,7 @@ impl Shell {
                 sh.signin.sso_busy = false;
                 let st = sh.shared.clone();
                 std::thread::spawn(move || {
-                    let result = app::begin_session(&st, c, &server, &user, entry, None, gen);
+                    let result = app::begin_session_for(&st, c, &server, &user, entry, None, gen, repair.as_deref());
                     let accounts = crate::oauth::saved_logins();
                     post::hop(move |sh, cx| {
                         if sh.signin.attempt != id || !app::is_attempt(gen) { return; }
@@ -1104,6 +1111,7 @@ impl Shell {
             });
             0
         });
+        self.accounts[self.active].needs_attention = false;
         self.session = Session::Live { client: client.clone(), user: s.login.user.clone() };
         if let Some(notice) = s.notice { self.status = notice; }
         self.pim_full_catch_up.clear();

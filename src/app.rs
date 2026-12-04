@@ -53,13 +53,7 @@ pub fn initials(s: &str) -> String {
 pub fn sign_in_form(server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> Result<(jmap::Client, security::FormEntry), String> {
     restore::check_login(server, user)?;
     let client = jmap::Client::connect(server, user, pass, totp)?;
-    let descriptor = client.login_descriptor(server, user);
-    let saved: Vec<_> = oauth::accounts().into_iter().filter(|v| {
-        let old = oauth::LoginId::from_entry(v);
-        old.kind == descriptor.kind && old.matches(&descriptor.user, &descriptor.server)
-            && (old.accounts.is_empty() || old.descriptor_eq(&descriptor))
-    }).collect();
-    let entry = security::form_sign_in_entry(&saved, server, user, pass, totp, remember);
+    let entry = security::form_sign_in_entry(&[], server, user, pass, totp, remember);
     Ok((client, entry))
 }
 
@@ -83,54 +77,49 @@ pub struct Session {
 }
 
 /// Seal credential writes and publication of the session against replacement or cancellation.
-pub fn begin_session(st: &Shared, mut c: jmap::Client, server: &str, user: &str,
+pub fn begin_session(st: &Shared, c: jmap::Client, server: &str, user: &str,
                      entry: security::FormEntry, restored: Option<&Value>, gen: u64) -> Result<Session, String> {
+    begin_session_for(st, c, server, user, entry, restored, gen, None)
+}
+
+pub fn begin_session_for(st: &Shared, mut c: jmap::Client, server: &str, user: &str,
+                         entry: security::FormEntry, restored: Option<&Value>, gen: u64,
+                         repair: Option<&str>) -> Result<Session, String> {
     let _attempt = ATTEMPT_GATE.lock().unwrap();
     if !is_attempt(gen) { return Err("Sign-in cancelled.".into()); }
     let mut shared = st.lock().unwrap();
-    let descriptor = c.login_descriptor(server, user);
-    let may_refresh_saved = restored.is_some() || !matches!(&entry, security::FormEntry::Nothing);
-    let failed = |_| "The saved sign-in could not be updated. Try signing in again.".to_owned();
+    let mut descriptor = c.login_descriptor(server, user);
+    let failed = |_| "The saved sign-in could not be updated. Check Manage accounts and try again.".to_owned();
     let login = if let Some(previous) = restored {
         let id = oauth::LoginId::from_entry(previous);
-        let token = c.tokens();
-        oauth::activate_login(&id, &descriptor, previous["refresh"].as_str(),
-            token.as_ref().and_then(|t| t.refresh.as_deref())).map_err(failed)?
+        oauth::activate_login(&id, &descriptor, true).map_err(failed)?
     } else {
-        match entry {
-            security::FormEntry::Remember(mut value) => {
+        descriptor.key = repair.unwrap_or("").to_owned();
+        let mut value = match entry {
+            security::FormEntry::Nothing => json!({}),
+            security::FormEntry::Remember(value) | security::FormEntry::Repair(value) => {
+                let mut value = value;
                 if let Some(tokens) = c.tokens() {
                     value["refresh"] = json!(tokens.refresh);
                     value["endpoint"] = json!(tokens.token_endpoint);
                     value["client"] = json!(tokens.client_id);
+                } else {
+                    value["authUser"] = json!(user);
                 }
-                let mut check = value.clone();
-                check["kind"] = json!(descriptor.kind);
-                check["server"] = json!(descriptor.server);
-                check["user"] = json!(descriptor.user);
-                if restore::can_restore(&check) { oauth::save_login(&descriptor, &value).map_err(failed)? }
-                else { descriptor.clone().new() }
+                value
             }
-            security::FormEntry::Repair(value) => {
-                let previous = oauth::saved_logins().into_iter().find(|a| {
-                    a.id.descriptor_eq(&descriptor) || (a.id.accounts.is_empty() && a.id.kind == "password"
-                        && a.id.matches(&descriptor.user, &descriptor.server))
-                });
-                if let Some(previous) = previous {
-                    let pass = value["pass"].as_str().unwrap_or("");
-                    if !oauth::change_saved_password(&previous.id.key, "", pass) {
-                        return Err("That saved password changed meanwhile. Try signing in again.".into());
-                    }
-                    oauth::activate_login(&previous.id, &descriptor, None, None).map_err(failed)?
-                } else { descriptor.clone().new() }
-            }
-            security::FormEntry::Nothing => oauth::saved_logins().into_iter().find(|a| a.id.descriptor_eq(&descriptor))
-                .map_or_else(|| descriptor.clone().new(), |a| a.id),
-        }
+        };
+        if descriptor.kind == "password" && value["pass"].is_null() { value["authUser"] = Value::Null; }
+        oauth::save_login(&descriptor, &value).map_err(failed)?
     };
-    let notice = (login.kind == "oauth" && !user.is_empty() && user != login.user)
+    let mut notice = (login.kind == "oauth" && !user.is_empty() && user != login.user)
         .then(|| format!("The browser signed in as {}.", login.user));
-    c.bind_login(login.clone(), may_refresh_saved && oauth::entry_by_key(&login.key).is_some());
+    if restored.is_some() {
+        if let Some(warning) = oauth::flush_saved_tokens(&login.key) {
+            notice = Some(notice.map_or_else(|| warning.into(), |msg| format!("{msg} {warning}")));
+        }
+    }
+    c.bind_login(login.clone(), !login.sign_again);
     crate::login_migration::bind_session(&c);
     let c = Arc::new(c);
     *RESTORE_PENDING.lock().unwrap() = None;
@@ -199,9 +188,8 @@ pub fn restore_connect(v: Value, switching: bool, source: Option<secrets::Source
         if !restore::can_restore(&v) {
             break Err(("This saved account needs attention. Sign in again from Manage accounts.".into(), true));
         }
-        let mut attempt_entry = v.clone();
-        attempt_entry["loginId"] = Value::Null;
-        let e = match restore::connect(&attempt_entry) {
+        if !is_attempt(gen) { return None; }
+        let e = match restore::connect_for(&v, true) {
             Ok(c) => break Ok(c),
             Err(e) => e,
         };
@@ -299,7 +287,11 @@ pub fn remove_saved_login(id: &oauth::LoginId, active: Option<&oauth::LoginId>) 
     }
     if let Some(c) = unified::forget_login(id) { crate::writeq::global().forget(&crate::writeq::key(&c)); }
     let remaining = remaining_logins(&result, active);
-    signout::wipe_login(id, remaining.as_deref());
+    if let Some(remaining) = remaining.as_ref() {
+        if !oauth::cleanup_login(id, remaining) { return Err(removal_issue(&oauth::LoginRemoval::Retry).unwrap().into()); }
+    } else {
+        signout::wipe_login(id, None);
+    }
     if remaining.as_ref().is_some_and(Vec::is_empty) { signout::wipe_last(); }
     removal_issue(&result).map_or(Ok(()), |e| Err(e.into()))
 }
@@ -372,14 +364,18 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, _account: &str) -> O
     // what was read from the account's address book; the book itself stays on the server
     trustbook::clear();
     livesync::forget_all();
-    if removal.as_ref().is_some_and(|out| *out != oauth::LoginRemoval::Retry) {
-        signout::wipe_login(&id, remaining.as_deref());
+    let mut cleanup_failed = false;
+    if let Some(remaining) = remaining.as_ref() {
+        cleanup_failed = !oauth::cleanup_login(&id, remaining);
+    } else if removal == Some(oauth::LoginRemoval::InventoryUnavailable) {
+        signout::wipe_login(&id, None);
     }
-    if last { signout::wipe_last(); }
+    if last && !cleanup_failed { signout::wipe_last(); }
     // the list's own state goes too: a page still loading must not append rows of this account
     mail::forget_list();
     // a credential that stayed in the keychain is not "signed out"
-    Some(removal.as_ref().and_then(removal_issue).unwrap_or("Signed out.").into())
+    let issue = if cleanup_failed { removal_issue(&oauth::LoginRemoval::Retry) } else { removal.as_ref().and_then(removal_issue) };
+    Some(issue.unwrap_or("Signed out.").into())
 }
 
 /// The account security page ended the session of account `key` (its `state_key`; a password

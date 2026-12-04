@@ -275,9 +275,13 @@ impl Client {
     }
 
     pub fn connect_oauth(server: &str, tokens: crate::oauth::Tokens) -> R<Client> {
+        Self::connect_oauth_for(server, tokens, false)
+    }
+
+    pub fn connect_oauth_for(server: &str, tokens: crate::oauth::Tokens, defer_save: bool) -> R<Client> {
         let mut t = tokens;
         if t.expires.is_some_and(|x| x <= std::time::Instant::now()) || t.access.is_empty() {
-            t = crate::oauth::refresh(&t)?;
+            t = crate::oauth::refresh_for(&t, defer_save)?;
         }
         Self::open(&normalize_base(server), format!("Bearer {}", t.access), Some(t), "")
     }
@@ -380,9 +384,11 @@ impl Client {
         accounts.sort();
         accounts.dedup();
         crate::oauth::LoginId {
-            key: String::new(), user: if oauth { self.username.clone() } else { typed.to_owned() },
+            key: String::new(), user: self.username.clone(),
             server: crate::login_store::canonical_server(server),
             kind: if oauth { "oauth".into() } else { "password".into() }, accounts,
+            aliases: (!oauth && !typed.is_empty() && typed != self.username).then(|| typed.to_owned()).into_iter().collect(),
+            conflict: false, sign_again: false,
         }
     }
 
@@ -443,7 +449,10 @@ impl Client {
     fn renew_if_due(&self) -> R<()> {
         self.guard()?;
         if let Some(m) = &self.oauth {
-            let due = m.lock().unwrap().expires.is_some_and(|x| x <= std::time::Instant::now());
+            let t = m.lock().unwrap();
+            let due = t.expires.is_some_and(|x| x <= std::time::Instant::now());
+            crate::oauth::retry_pending(&t.user);
+            drop(t);
             if due {
                 if let Err(err) = self.renew() { if auth_rejected(&err) { return Err(err); } }
             }
@@ -896,7 +905,7 @@ impl Client {
     /// held it first: one request per update, in order (Bulwark setMailboxRole).
     pub fn set_mailbox_role(&self, list: &[Value], id: &str, role: Option<&str>) -> R<()> {
         let retention = crate::folders::changed_retention_roles(list, id, role);
-        crate::retention::change_roles(&self.state_key(), &retention, || self.write_mailbox_role(list, id, role))
+        crate::retention::change_roles(&self.account_scope(), &retention, || self.write_mailbox_role(list, id, role))
     }
 
     fn write_mailbox_role(&self, list: &[Value], id: &str, role: Option<&str>) -> Result<(), crate::retention::RoleWriteError> {

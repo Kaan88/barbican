@@ -91,10 +91,11 @@ pub fn connect(v: &Value) -> Result<Client, String> {
     let mut client = crate::restore::connect(v)?;
     let id = crate::oauth::LoginId::from_entry(v);
     if !id.key.is_empty() {
-        if id.kind == "oauth" && !id.accounts.is_empty() && id.user != client.username {
-            return Err("The saved OAuth sign-in returned a different account.".into());
-        }
+        let observed = client.login_descriptor(&id.server, &id.user);
+        let id = crate::oauth::activate_login(&id, &observed, false)
+            .map_err(|_| "The saved sign-in returned a different principal or was changed. Sign in again.".to_owned())?;
         client.bind_login(id, true);
+        crate::login_migration::bind_session(&client);
     }
     Ok(client)
 }
@@ -209,9 +210,7 @@ pub fn connected() -> Vec<(String, Arc<Client>)> {
 /// each one's push stream so the unified list and its count follow every account. A login
 /// whose sign-in was rejected keeps its notice ("needs to sign in again") for the caller.
 pub fn warm_up(on_change: Option<Notify>) {
-    for v in crate::oauth::accounts() {
-        if !crate::restore::can_restore(&v) { continue; }
-        let Some(user) = v["loginId"].as_str().map(String::from) else { continue };
+    for user in crate::oauth::login_keys() {
         let on_change = on_change.clone();
         std::thread::spawn(move || {
             if client(&user).is_some() {

@@ -71,6 +71,7 @@ pub struct SignIn {
     pub retry: bool,
     /// There are local saved sign-ins the user can manage without a connection.
     pub manage_accounts: bool,
+    pub repair_login: Option<String>,
     /// The line under the title: what went wrong, or "Continue in your browser…".
     pub status: String,
     pub error: bool,
@@ -101,7 +102,7 @@ impl SignIn {
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, resolved: None, edit_server: false, retry: false, manage_accounts: false, status: String::new(), error: false, parts: Vec::new() }
+        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, resolved: None, edit_server: false, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new() }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }

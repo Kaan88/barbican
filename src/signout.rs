@@ -210,11 +210,10 @@ pub fn wipe_login(id: &crate::oauth::LoginId, remaining: Option<&[crate::oauth::
     }
 
     // A provisional legacy row has no account IDs yet. Until it connects, keep account
-    // settings on that origin. Recheck the index under the lock in case another alias signed in.
+    // settings on that origin. The caller holds the checked inventory lock for shared cleanup.
     if let Some(remaining) = remaining {
-        crate::oauth::with_login_inventory(|inventory| {
             for account in &id.accounts {
-                if remaining.iter().chain(inventory).any(|other| {
+                if remaining.iter().any(|other| {
                     other.key != id.key && (id.same_account(other, account)
                         || (other.accounts.is_empty() && crate::login_store::origin(&other.server) == crate::login_store::origin(&id.server)))
                 }) { continue; }
@@ -225,7 +224,6 @@ pub fn wipe_login(id: &crate::oauth::LoginId, remaining: Option<&[crate::oauth::
                     let _ = crate::retention::set_consent(Some(&scope), role, None);
                 }
             }
-        });
     }
     let file = roots.config.join("login.txt");
     if std::fs::read_to_string(&file).is_ok_and(|text| {

@@ -350,6 +350,7 @@ pub struct Page {
     /// The account page's lines.
     account: settings::Account,
     pub managed_accounts: Vec<SettingRow>,
+    pub recovery_target: Option<String>,
     pub memory_login: Option<String>,
     pub accounts_only: bool,
     /// The pointer is over this page in the list.
@@ -403,7 +404,7 @@ impl Page {
             tabs = s.tab_models(s.bool("showAdvancedSettings", false));
             tabs.retain(|tab| tab.id != "admin");
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], memory_login: None, accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], recovery_target: None, memory_login: None, accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
             ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_revealed: [false; 2], ai_save: Rect::default() };
@@ -870,8 +871,20 @@ impl Page {
         }
     }
 
+    pub fn preview_recovered(&mut self, label: String, desc: String, body: &str) {
+        let area = crate::ui::caret::style(TextArea::with_text(body)).read_only(true)
+            .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
+        self.lines = Some(Lines { key: "recovery.preview".into(), tab: self.tab_id().into(), label, desc, area,
+            script_before: None, saving: None, rect: Rect::default(), save: Rect::default(),
+            cancel: Rect::default(), hover: None });
+    }
+
     /// Save (`keep`) or cancel the multi-line editor.
     pub fn close_lines(&mut self, keep: bool) -> Act {
+        if self.lines.as_ref().is_some_and(|l| l.key == "recovery.preview") {
+            self.lines = None;
+            return Act::Redraw;
+        }
         if self.lines.as_ref().is_some_and(|l| l.saving.is_some()) { return Act::None; }
         if keep && self.lines.as_ref().is_some_and(|l| l.key == "server.sieve.text") {
             if self.waits_for_server() { return Act::Say(SERVER_WAIT.into()); }
@@ -1198,6 +1211,13 @@ impl Page {
         l.area.draw(p, area, &colors, caret_on, super::caret::on(caret_on, frame));
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
+        if l.key == "recovery.preview" {
+            let width = button::width(p, "Close", button::Kind::Secondary);
+            l.cancel = Rect::new(x + w - width, by, width, button::HEIGHT);
+            button::draw(p, pal, l.cancel, "Close", button::Kind::Secondary,
+                button::Look { hovered: l.hover == Some(false), ..Default::default() });
+            return;
+        }
         let save = if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" }
             else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") { "Apply to draft" } else { "Save" };
         let sw = button::width(p, save, button::Kind::Primary);

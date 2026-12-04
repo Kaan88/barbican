@@ -22,6 +22,8 @@ pub struct Entry {
     pub id: String,
     /// The login it belongs to (only that account is offered it).
     pub account: String,
+    pub source_server: String,
+    pub source_user: String,
     /// "Reply", "New message", ... and the message it answers (empty for a new one).
     pub title: String,
     pub of: String,
@@ -59,7 +61,8 @@ impl Entry {
     /// The entry for a draft that would go out as `o`.
     pub fn from_outgoing(id: &str, account: &str, title: &str, of: &str, from_index: usize, o: &Outgoing) -> Entry {
         Entry {
-            id: id.into(), account: account.into(), title: title.into(), of: of.into(),
+            id: id.into(), account: account.into(), source_server: String::new(), source_user: String::new(),
+            title: title.into(), of: of.into(),
             from: o.from.clone(), from_index, from_id: String::new(), from_override: o.from_override.clone(),
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
             html: o.html.clone(),
@@ -77,6 +80,20 @@ impl Entry {
 
     /// The same entry naming identity `id`.
     pub fn with_from_id(mut self, id: &str) -> Entry { self.from_id = id.to_string(); self }
+
+    pub fn with_source(mut self, login: Option<&crate::oauth::LoginId>) -> Entry {
+        if let Some(login) = login {
+            self.source_server.clone_from(&login.server);
+            self.source_user.clone_from(&login.user);
+        }
+        self
+    }
+
+    pub fn source_label(&self) -> String {
+        let user = if self.source_user.is_empty() { &self.account } else { &self.source_user };
+        let server = if self.source_server.is_empty() { "Original server unknown" } else { &self.source_server };
+        format!("{user} · {server}")
+    }
 
     pub fn attachments(&self) -> Vec<Attachment> {
         self.attachments.iter().map(|(b, n, m, s)| Attachment { blob_id: b.clone(), name: n.clone(), mime: m.clone(), size: *s }).collect()
@@ -152,7 +169,8 @@ impl Entry {
 
     fn to_json(&self) -> Value {
         json!({
-            "id": self.id, "account": self.account, "title": self.title, "of": self.of,
+            "id": self.id, "account": self.account, "server": self.source_server, "user": self.source_user,
+            "title": self.title, "of": self.of,
             "from": self.from, "fromIndex": self.from_index, "fromId": self.from_id,
             "fromOverride": self.from_override.as_ref().map(|(n, e)| json!([n, e])),
             "to": self.to, "cc": self.cc, "bcc": self.bcc, "subject": self.subject, "text": self.text,
@@ -170,7 +188,8 @@ impl Entry {
         let id = v["id"].as_str()?.to_string();
         let attachments = serde_json::from_value(v["attachments"].clone()).ok();
         Some(Entry {
-            id, account: s("account"), title: s("title"), of: s("of"), from: s("from"),
+            id, account: s("account"), source_server: s("server"), source_user: s("user"),
+            title: s("title"), of: s("of"), from: s("from"),
             from_index: v["fromIndex"].as_u64().unwrap_or(0) as usize,
             from_id: s("fromId"),
             from_override: v["fromOverride"].as_array().and_then(|a| Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))),
@@ -238,6 +257,41 @@ pub fn left_for(account: &str, live: &[String]) -> Vec<Entry> {
     let mut v: Vec<Entry> = read_at(&path()).into_iter().filter(|e| e.account == account && !live.contains(&e.id)).collect();
     v.sort_by_key(|e| e.at);
     v
+}
+
+pub fn older() -> Vec<Entry> { older_at(&path()) }
+
+fn older_at(path: &Path) -> Vec<Entry> {
+    read_at(path).into_iter().filter(|e| !crate::login_store::valid_id(&e.account)).collect()
+}
+
+pub fn assign_older(id: &str, login: &crate::oauth::LoginId) -> std::io::Result<bool> {
+    assign_older_at(&path(), id, login)
+}
+
+fn assign_older_at(path: &Path, id: &str, login: &crate::oauth::LoginId) -> std::io::Result<bool> {
+    if !crate::login_store::valid_id(&login.key) { return Ok(false); }
+    let mut all = read_at(path);
+    let Some(draft) = all.iter_mut().find(|e| e.id == id && !crate::login_store::valid_id(&e.account)) else { return Ok(false); };
+    // The original server may be different. Blob, message and sender IDs are local to it.
+    if !draft.attachments.is_empty() || draft.inline.as_ref().is_some_and(|parts| !parts.is_empty()) {
+        draft.missing = Some("Attachments from the older draft must be added again.".into());
+    }
+    draft.attachments.clear();
+    draft.inline = Some(Vec::new());
+    draft.html = None;
+    draft.draft_id = None;
+    draft.answering = None;
+    draft.of.clear();
+    draft.in_reply_to.clear();
+    draft.references.clear();
+    draft.from.clear();
+    draft.from_id.clear();
+    draft.from_index = 0;
+    draft.from_override = None;
+    draft.account.clone_from(&login.key);
+    crate::settings::write_file(path, json!({"drafts":all.iter().map(Entry::to_json).collect::<Vec<_>>()}).as_object().unwrap())?;
+    Ok(true)
 }
 
 #[cfg(test)]

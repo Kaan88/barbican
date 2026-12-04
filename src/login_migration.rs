@@ -16,39 +16,59 @@ fn edit(path: &Path, edit: impl FnOnce(&mut Map<String, Value>) -> bool) -> io::
 }
 
 fn move_key(map: &mut Map<String, Value>, from: &str, to: &str) -> bool {
-    if from == to || map.contains_key(to) { return false; }
-    let Some(value) = map.remove(from) else { return false; };
-    map.insert(to.into(), value);
+    if from == to { return false; }
+    let Some(old) = map.remove(from) else { return false; };
+    let Some(current) = map.get_mut(to) else { map.insert(to.into(), old); return true; };
+    match (current, old) {
+        (Value::Array(current), Value::Array(old)) => {
+            for value in old { if !current.contains(&value) { current.push(value); } }
+        }
+        (Value::Object(current), Value::Object(old)) => {
+            for (key, value) in old { current.entry(key).or_insert(value); }
+        }
+        (Value::Number(current), Value::Number(old)) if old.as_i64() > current.as_i64() => *current = old,
+        (_, old) => { map.insert(from.into(), old); return false; }
+    }
     true
 }
 
-fn uniquely_owned(rows: &[LoginId], row: &LoginId, old_key: impl Fn(&LoginId) -> String) -> bool {
-    let target = old_key(row);
-    rows.iter().filter(|r| old_key(r) == target).count() == 1
+fn uniquely_owned(rows: &[LoginId], row: &LoginId, old: &str, key: impl Fn(&LoginId, &str) -> String) -> bool {
+    !rows.iter().any(|other| other.key != row.key && other.names().any(|name| key(other, name) == old))
 }
 
 pub fn migrate_logins(dir: &Path, rows: &[LoginId]) -> io::Result<()> {
-    let marker = dir.join("login-data-v3");
-    if marker.is_file() { return Ok(()); }
-    let draft_path = dir.join("recovery").join("drafts.json");
+    migrate_drafts(dir, rows)?;
+    for row in rows { migrate_keys(dir, rows, row)?; }
+    Ok(())
+}
+
+fn migrate_drafts(dir: &Path, rows: &[LoginId]) -> io::Result<()> {
+    edit(&dir.join("recovery").join("drafts.json"), |root| {
+        let mut changed = false;
+        for draft in root.get_mut("drafts").and_then(Value::as_array_mut).into_iter().flatten() {
+            let Some(old) = draft["account"].as_str() else { continue; };
+            if login_store::valid_id(old) { continue; }
+            let user = draft["user"].as_str().filter(|s| !s.is_empty()).unwrap_or(old);
+            // A username or the last active server is not proof of where a draft was written.
+            let Some(server) = draft["server"].as_str().filter(|s| login_store::origin(s).is_some()) else { continue; };
+            let mut candidates = rows.iter().filter(|row| row.names().any(|name| row.server == login_store::canonical_server(server) && name == user));
+            if let Some(row) = candidates.next().filter(|_| candidates.next().is_none()) {
+                if draft["user"].as_str().is_none_or(str::is_empty) { draft["user"] = Value::String(user.to_owned()); }
+                draft["account"] = Value::String(row.key.clone());
+                changed = true;
+            }
+        }
+        changed
+    })
+}
+
+fn migrate_keys(dir: &Path, rows: &[LoginId], row: &LoginId) -> io::Result<()> {
     let reminders = dir.join(crate::reminders::STATE_FILE);
-    for row in rows.iter().filter(|r| !r.user.is_empty()) {
-        if uniquely_owned(rows, row, |r| r.user.clone()) {
-            edit(&draft_path, |root| {
-                let mut changed = false;
-                if let Some(drafts) = root.get_mut("drafts").and_then(Value::as_array_mut) {
-                    for draft in drafts {
-                        if draft["account"] == row.user {
-                            draft["account"] = Value::String(row.key.clone());
-                            changed = true;
-                        }
-                    }
-                }
-                changed
-            })?;
+    for user in row.names().filter(|name| !name.is_empty()) {
+        if uniquely_owned(rows, row, user, |_, name| name.to_owned()) {
             crate::settings::with_live(|settings| {
                 if let Some(colors) = settings.prefs.get_mut("sharedCalendarColors").and_then(Value::as_object_mut) {
-                    let prefix = format!("{}|", row.user);
+                    let prefix = format!("{user}|");
                     let keys: Vec<_> = colors.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
                     let mut changed = false;
                     for key in keys { changed |= move_key(colors, &key, &format!("{}|{}", row.key, &key[prefix.len()..])); }
@@ -56,17 +76,18 @@ pub fn migrate_logins(dir: &Path, rows: &[LoginId]) -> io::Result<()> {
                 }
             });
         }
-        if uniquely_owned(rows, row, |r| crate::chat_file(&r.user).to_lowercase()) {
-            migrate_file(&dir.join(crate::chat_file(&row.user)), &dir.join(crate::chat_file(&row.key)))?;
+        let chat = |_: &LoginId, name: &str| crate::chat_file(name).to_lowercase();
+        if uniquely_owned(rows, row, &chat(row, user), chat) {
+            migrate_file(&dir.join(crate::chat_file(user)), &dir.join(crate::chat_file(&row.key)))?;
         }
-        let legacy_login = |r: &LoginId| crate::assistant::logins::login_key(&r.server, &r.user);
-        if uniquely_owned(rows, row, legacy_login) {
-            let old = legacy_login(row);
-            edit(&dir.join("ai-memory.json"), |map| move_key(map, &old, &row.key))?;
+        let legacy_login = |row: &LoginId, name: &str| crate::assistant::logins::login_key(&row.server, name);
+        let old = legacy_login(row, user);
+        if uniquely_owned(rows, row, &old, legacy_login) {
+            crate::assistant::memory::Store::directory(dir).migrate_account(&old, &row.key)?;
         }
-        let owner = |r: &LoginId| crate::reminders::owner_key(&r.server, &r.user);
-        if uniquely_owned(rows, row, owner) {
-            let old = owner(row);
+        let owner = |r: &LoginId, name: &str| crate::reminders::owner_key(&r.server, name);
+        let old = owner(row, user);
+        if uniquely_owned(rows, row, &old, owner) {
             let _guard = crate::reminders::state_guard();
             edit(&reminders, |root| {
                 let mut changed = false;
@@ -85,8 +106,9 @@ pub fn migrate_logins(dir: &Path, rows: &[LoginId]) -> io::Result<()> {
             })?;
         }
     }
-    std::fs::write(marker, b"1\n")
+    Ok(())
 }
+
 
 fn migrate_file(from: &Path, to: &Path) -> io::Result<()> {
     if !from.exists() || to.exists() { return Ok(()); }
@@ -98,13 +120,21 @@ pub fn bind_session(c: &crate::jmap::Client) {
     let Some(id) = &c.login else { return; };
     let dir = crate::config_dir();
     let rows = crate::oauth::descriptors();
+    let _ = migrate_keys(&dir, &rows, id);
+    let _ = migrate_drafts(&dir, &rows);
     for account in &id.accounts {
         let next = login_store::account_scope(&id.server, account);
-        for user in [&c.username, &id.user] {
+        let prior_scope = format!("account:{}\n{account}", id.server);
+        if prior_scope != next {
+            crate::settings::migrate_account_scope(&prior_scope, &next, None);
+            crate::settings_sync::migrate_owner(&prior_scope, &next);
+            let _ = crate::retention::migrate_scope(&prior_scope, &next);
+        }
+        for user in id.names() {
             let before = format!("{}\n{}\n{}", c.base, user, account);
             let preferred = crate::identities::account_key(user, &id.server);
             let can_move_preferred = account == &c.account && rows.iter()
-                .filter(|other| crate::identities::account_key(&other.user, &other.server) == preferred)
+                .filter(|other| other.names().any(|name| crate::identities::account_key(name, &other.server) == preferred))
                 .all(|other| other.key == id.key || id.same_account(other, account));
             crate::settings::migrate_account_scope(&before, &next,
                 can_move_preferred.then_some(preferred.as_str()));
