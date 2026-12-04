@@ -402,6 +402,21 @@ impl Flow<'_, '_> {
         page.height = rect.bottom();
     }
 
+    fn mail_transfer(&mut self, page: &mut Page, w: f32, change: &tools::mail::MailChange, status: Option<&str>, error: Option<&str>, font: Font) {
+        let pal = self.pal;
+        self.text(page, 10.0, 7.0, w - 20.0, &change.summary, font);
+        if let Some(error) = error {
+            self.text(page, 10.0, page.height + 4.0, w - 20.0, error, Font { ink: pal.danger, ..font });
+        }
+        if let Some(status) = status {
+            self.text(page, 10.0, page.height + 4.0, w - 20.0, status, font);
+        } else if change.can_undo() {
+            page.control(Rect::new(10.0, page.height + 4.0, 60.0, 23.0), Hit::Undo(self.row),
+                "Undo", button::Kind::Subtle, true);
+        }
+        page.background(Rect::new(0.0, 0.0, w, page.height + 7.0), 8.0, pal.page, pal.line);
+    }
+
     fn approval(&mut self, page: &mut Page, w: f32, card: &Approval, approved: Option<bool>, automatic: bool, links_open: bool) {
         let pal = self.pal;
         let pending = !automatic && approved.is_none();
@@ -587,20 +602,8 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
                 return page;
             }
             if let Some(change) = &result.mail_change {
-                flow.text(&mut page, 10.0, 7.0, w - 20.0, &change.summary, small);
-                if result.is_error {
-                    let y = page.height + 4.0;
-                    let error = result.content.strip_prefix(&format!("{}. ", change.summary)).unwrap_or(&result.content);
-                    flow.text(&mut page, 10.0, y, w - 20.0, error, Font { ink: pal.danger, ..small });
-                }
-                if let Some(status) = undo_status {
-                    let y = page.height + 4.0;
-                    flow.text(&mut page, 10.0, y, w - 20.0, status, small);
-                } else if change.can_undo() {
-                    page.control(Rect::new(10.0, page.height + 4.0, 60.0, 23.0), Hit::Undo(i),
-                        "Undo", button::Kind::Subtle, true);
-                }
-                page.background(Rect::new(0.0, 0.0, w, page.height + 7.0), 8.0, pal.page, pal.line);
+                let error = result.is_error.then(|| result.content.strip_prefix(&format!("{}. ", change.summary)).unwrap_or(&result.content));
+                flow.mail_transfer(&mut page, w, change, undo_status.as_deref(), error, small);
                 return page;
             }
             let name = step_label(&call.name);
@@ -630,6 +633,7 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
                 }
             }
         }
+        Row::MailTransfer { change, undo_status } => flow.mail_transfer(&mut page, w, change, undo_status.as_deref(), None, small),
         Row::Approval { card, approved, automatic, links_open } => flow.approval(&mut page, w, card, *approved, *automatic, *links_open),
         Row::Error(error) => {
             flow.text(&mut page, 10.0, 6.0, w - 20.0, error, Font { ink: pal.danger, ..small });

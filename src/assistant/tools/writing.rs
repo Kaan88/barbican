@@ -1,7 +1,7 @@
 //! Assistant compose, draft and send tools (5.7). The approval describes the same prepared
 //! envelope and body the tool will use, including automatic reply recipients and identity Bcc.
 use super::mail::{self, one_message, str_arg, str_list_arg, Login, Target};
-use super::{bool_, obj, str_, str_list, Ctx, Outcome, Risk, RiskOf, Tool};
+use super::{bool_, obj, str_, str_list, Ctx, Outcome, Risk, Tool};
 use crate::{compose, jmap, recipients, rte};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -17,19 +17,19 @@ pub(super) fn tools() -> Vec<Tool> {
     });
     vec![
         Tool {
-            name: "open_compose", risk: RiskOf::Fixed(Risk::Change),
+            name: "open_compose", risk: Risk::Change,
             description: "Open a new message, reply or forward in the composer for the user to review. Prefer this unless the user clearly asked to send.",
             parameters: obj(params.clone(), &[]), describe: Some(describe_open), details: None,
             confirm_label: None, run: Some(open), timeout_ms: None,
         },
         Tool {
-            name: "save_draft", risk: RiskOf::Fixed(Risk::Change),
+            name: "save_draft", risk: Risk::Change,
             description: "Write a message, reply or forward and save it to Drafts without sending.",
             parameters: obj(params.clone(), &[]), describe: Some(describe_draft), details: Some(details),
             confirm_label: None, run: Some(save), timeout_ms: Some(60_000),
         },
         Tool {
-            name: "send_message", risk: RiskOf::Fixed(Risk::Confirm),
+            name: "send_message", risk: Risk::Confirm,
             description: "Send an email (new, reply or forward) right away. The user always reviews the full message and must click Send. Only when explicitly asked to send.",
             parameters: obj(params, &["body"]), describe: Some(describe_send), details: Some(details),
             confirm_label: Some(|_| Some("Send".into())), run: Some(send), timeout_ms: Some(180_000),

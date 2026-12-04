@@ -258,11 +258,10 @@ fn live_round2_extras_and_denied_routing() {
     assert!(tool(&auto, "jmap_request", json!({"calls":[{"name": "Identity/set", "args":{
         "accountId": alice.account_for("urn:ietf:params:jmap:submission"),
         "update": {id_before[0]["id"].as_str().unwrap(): {"bcc": [{"email": "bob@barbican.test"}]}}
-    }}]})).unwrap().contains("skipped"));
-    let card = deny.asked().pop().unwrap();
-    assert!(card.always && card.danger && card.description.contains("where your mail goes"));
+    }}]})).unwrap().contains("read-only"));
+    assert!(deny.asked().is_empty());
     assert_eq!(alice.identities().unwrap(), id_before);
-    eprintln!("PASS Automatic Identity/set bcc displayed danger approval, refused, Identity unchanged");
+    eprintln!("PASS raw Identity/set was refused before approval, Identity unchanged");
 
     let inbox = alice.role_ids().unwrap()["inbox"].clone();
     let raw = format!("From: bob@barbican.test\r\nTo: alice@barbican.test\r\nReturn-Path: <bob@barbican.test>\r\nDisposition-Notification-To: bob@barbican.test\r\nMessage-ID: <{tag}@barbican.test>\r\nSubject: {tag}\r\n\r\nLocal thread body.\r\n");
@@ -355,9 +354,8 @@ fn live_round3_automatic_requires_approval() {
     for patch in [json!({"mailboxIds": {trash:true}}),
         json!({format!("mailboxIds/{inbox}"):null, format!("mailboxIds/{trash}"):true})] {
         assert!(tool(&auto, "jmap_request", json!({"calls":[{"name":"Email/set", "args":{
-            "accountId": alice.account, "update": {id.clone():patch}}}]})).unwrap().contains("skipped"));
-        let card = decline.asked().pop().unwrap();
-        assert!(card.always && card.danger && card.description.contains("which folders show your mail"));
+            "accountId": alice.account, "update": {id.clone():patch}}}]})).unwrap().contains("read-only"));
+        assert!(decline.asked().is_empty());
         let r = fixture_method(&alice, cap, "Email/get", json!({"ids":[id], "properties":["mailboxIds"]}));
         assert_eq!(r["list"][0]["mailboxIds"], json!({inbox:true}));
     }

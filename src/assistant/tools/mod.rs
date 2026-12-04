@@ -64,8 +64,7 @@ pub const MAX_IDS: usize = 100;
 /// The limit when neither the tool nor its risk gives one.
 pub const DEFAULT_LIMIT_MS: u64 = 60000;
 
-/// The risk levels (5.1). `risk` may be a function of the arguments, for tools that can read or
-/// write depending on the call (the JMAP one).
+/// Risk levels for the assistant tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Risk {
     /// looks something up (needs "look things up" on)
@@ -98,8 +97,7 @@ impl Risk {
         }
     }
 
-    /// Whether the call is one of the lookups (`isLookup`): read, ui, or a risk that depends on
-    /// the arguments.
+    /// Whether the call reads data or navigates in the window.
     pub fn is_lookup(self) -> bool {
         matches!(self, Risk::Read | Risk::Ui)
     }
@@ -107,30 +105,6 @@ impl Risk {
     /// Whether the call changes something (and so needs the action setting).
     pub fn is_action(self) -> bool {
         matches!(self, Risk::Change | Risk::Confirm)
-    }
-}
-
-/// The risk of a tool: fixed, or worked out from the call's arguments.
-#[derive(Clone, Copy)]
-pub enum RiskOf {
-    Fixed(Risk),
-    PerCall(fn(&Value) -> Risk),
-}
-
-impl RiskOf {
-    pub fn of(&self, args: &Value) -> Risk {
-        match self {
-            RiskOf::Fixed(r) => *r,
-            RiskOf::PerCall(f) => f(args),
-        }
-    }
-
-    /// `isLookup`: a per-call risk is always a lookup (it may be one), a fixed one when read or ui.
-    pub fn is_lookup(&self) -> bool {
-        match self {
-            RiskOf::Fixed(r) => r.is_lookup(),
-            RiskOf::PerCall(_) => true,
-        }
     }
 }
 
@@ -292,6 +266,8 @@ pub trait Host: Send + Sync + 'static {
     /// `approve(description, opts)`: true = do it. With `always: false` the panel shows a `Did:`
     /// card and answers true at once. On Stop the host must dismiss the card and release its wait.
     fn approve(&self, description: &str, opts: Approve<'_>, signal: &Cancel) -> bool;
+    /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
+    fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.
     fn navigate(&self, target: &NavigationTarget) -> Result<Navigation, String> {
         Err("Window navigation is not available here.".into())
@@ -324,7 +300,7 @@ pub struct Tool {
     pub name: &'static str,
     pub description: &'static str,
     pub parameters: Value,
-    pub risk: RiskOf,
+    pub risk: Risk,
     /// `describe`: the card's text; it can pin a resolved target into the execution arguments.
     /// `None` means `${name} ${json(args).slice(0, 300)}`.
     pub describe: Option<fn(&mut Value, &Ctx) -> Result<String, String>>,
@@ -339,10 +315,6 @@ pub struct Tool {
 }
 
 impl Tool {
-    pub fn risk_of(&self, args: &Value) -> Risk {
-        self.risk.of(args)
-    }
-
     pub fn is_lookup(&self) -> bool {
         self.risk.is_lookup()
     }
@@ -603,7 +575,7 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
     if tool.name == "remember" && !ctx.settings.memory {
         return Ok(Outcome::error("Remember notes for later chats is switched off in Settings."));
     }
-    let risk = tool.risk_of(&args);
+    let risk = tool.risk;
     let cancel = &ctx.signal;
 
     if risk.is_action() {
@@ -838,7 +810,7 @@ mod tests {
                 "archive_messages", "move_messages", "copy_messages", "mark_messages", "delete_messages", "create_tag"
             ]
         );
-        let risk = |n: &str| find(n).unwrap().risk_of(&Value::Null);
+        let risk = |n: &str| find(n).unwrap().risk;
         for n in ["search_mail", "list_messages", "read_message", "read_attachment", "list_folders", "list_accounts", "list_tags"] {
             assert_eq!(risk(n), Risk::Read, "{n}");
         }
@@ -855,20 +827,6 @@ mod tests {
         assert_eq!(find("search_mail").unwrap().limit_ms(Risk::Read), 90000);
         assert_eq!(find("create_tag").unwrap().limit_ms(Risk::Change), 20000);
         assert_eq!(find("delete_messages").unwrap().limit_ms(Risk::Confirm), 30000);
-        // a per-call risk is a lookup whatever it answers
-        let per = Tool {
-            name: "jmap_request",
-            description: "",
-            parameters: obj(json!({}), &[]),
-            risk: RiskOf::PerCall(|_| Risk::Change),
-            describe: None,
-            details: None,
-            confirm_label: None,
-            run: None,
-            timeout_ms: None,
-        };
-        assert!(per.is_lookup());
-        assert_eq!(per.risk_of(&Value::Null), Risk::Change);
     }
 
     #[test]
@@ -950,14 +908,14 @@ mod tests {
     }
 
     #[test]
-    fn per_call_risk_controls_execution_and_approval_metadata() {
+    fn a_confirm_tool_keeps_its_approval_metadata_after_preparation() {
         let host = Arc::new(TestHost::new(true));
         let ctx = ctx(&settings(false, Actions::Auto), host.clone());
         let tool = Tool {
             name: "mixed",
             description: "",
             parameters: obj(json!({}), &[]),
-            risk: RiskOf::PerCall(|a| if a["write"] == true { Risk::Confirm } else { Risk::Read }),
+            risk: Risk::Confirm,
             describe: Some(|a, _| {
                 // A prepared argument doesn't reclassify the original call.
                 a["write"] = json!(false);
@@ -968,11 +926,6 @@ mod tests {
             run: Some(|_, _| Ok(Outcome::ok("ran"))),
             timeout_ms: None,
         };
-        assert_eq!(
-            run_registered(&tool, json!({}), &ctx).unwrap(),
-            Outcome::error("Looking things up is switched off in the settings.")
-        );
-        assert!(host.asked().is_empty());
         assert_eq!(run_registered(&tool, json!({"write": true}), &ctx).unwrap(), Outcome::ok("ran"));
         let asked = host.asked();
         assert_eq!(asked.len(), 1);
@@ -1027,7 +980,7 @@ mod tests {
             name: "slow",
             description: "slow",
             parameters: obj(json!({}), &[]),
-            risk: RiskOf::Fixed(Risk::Change),
+            risk: Risk::Change,
             describe: None,
             details: None,
             confirm_label: None,
@@ -1124,7 +1077,7 @@ mod tests {
             name: "huge",
             description: "",
             parameters: obj(json!({}), &[]),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,
@@ -1147,7 +1100,7 @@ mod tests {
             name: "boom",
             description: "",
             parameters: obj(json!({}), &[]),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,

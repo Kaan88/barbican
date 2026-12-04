@@ -377,6 +377,12 @@ impl Settings {
 
     pub(super) fn validate_provider(&self, provider: &Provider, redactor: &super::redact::Redactor) -> Result<(), ProviderError> {
         self.validate_provider_fields(redactor).map_err(ProviderError::new)?;
+        // This also covers Claude before the CLI starts and its MCP bridge is offered.
+        redactor.check_protocol(&json!({
+            "model": null, "messages": [{"role":"system"}, {"role":"user"}, {"role":"assistant"}, {"role":"tool"}],
+            "content": [{"type":"text"}, {"type":"thinking"}, {"type":"tool_result"}],
+            "tools": null, "system": null, "stream": null, "max_tokens": null,
+        }))?;
         if redactor.contains_key(&provider.base_url) || redactor.contains_key(&crate::mailto::decode_lenient(&provider.base_url))
             || redactor.contains_key(&provider.model) {
             return Err(ProviderError::new("The selected provider address or model contains a configured API key."));
@@ -530,6 +536,7 @@ impl Settings {
         self.scrub_model_menu(&redactor);
         file["assistant"] = self.to_value();
         scrub_file_models(&mut file, &redactor);
+        reject_file_keys(&file, &redactor)?;
         let slots = [
             (OPENAI_SECRET, self.openai_key.trim(), self.bound_origin(Kind::OpenAi, &self.openai_base_url)?),
             (ANTHROPIC_SECRET, self.anthropic_key.trim(), self.bound_origin(Kind::Anthropic, &self.anthropic_base_url)?),
@@ -643,11 +650,12 @@ fn configured_keys() -> [String; 3] {
     })
 }
 
-pub(crate) fn backup_value(mut file: Value) -> Value {
+pub(crate) fn backup_value(mut backup: Value) -> Value {
     let keys = configured_keys();
     let redactor = super::redact::Redactor::new(keys.iter().map(String::as_str));
-    scrub_file_models(&mut file, &redactor);
-    file
+    scrub_file_models(&mut backup["desktop"], &redactor);
+    redactor.scrub(&mut backup, &|field| redactor.contains_key(field), true);
+    backup
 }
 
 /// Apply and save a v2 edit, migrating the legacy slot and its bound keystore entry first.
@@ -695,6 +703,13 @@ pub(crate) fn read_file() -> Result<Value, String> {
     }
 }
 
+fn reject_file_keys(file: &Value, redactor: &super::redact::Redactor) -> Result<(), String> {
+    if redactor.contains_in_json(file) {
+        return Err("Settings contain a configured API key outside a key field. Remove it before saving.".into());
+    }
+    Ok(())
+}
+
 /// Writes `settings.json` through a temporary file, so a crash never leaves half a file.
 pub(crate) fn write_file(v: &Value) -> Result<(), String> {
     let p = path();
@@ -702,7 +717,9 @@ pub(crate) fn write_file(v: &Value) -> Result<(), String> {
     let tmp = p.with_extension("json.tmp");
     let keys = configured_keys();
     let mut safe = v.clone();
-    scrub_file_models(&mut safe, &super::redact::Redactor::new(keys.iter().map(String::as_str)));
+    let redactor = super::redact::Redactor::new(keys.iter().map(String::as_str));
+    scrub_file_models(&mut safe, &redactor);
+    reject_file_keys(&safe, &redactor)?;
     std::fs::write(&tmp, safe.to_string()).and_then(|_| std::fs::rename(&tmp, &p)).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("The settings could not be saved: {e}")
@@ -1502,6 +1519,44 @@ mod tests {
     }
 
     #[test]
+    fn exports_scan_every_setting_and_final_writes_refuse_keys_anywhere() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        let key = "whole-settings-credential-8742";
+        let clean = json!({"unrelated":{"keep":true}});
+        write_file(&clean).unwrap();
+        assert!(write_entry(OPENAI_SECRET, key, "https://example.test"));
+        let bad = json!({"unrelated":{"nested":[{"text":format!("Uses {key}")}], (format!("dynamic-{key}")):true}});
+        assert!(write_file(&bad).unwrap_err().contains("configured API key"));
+        assert_eq!(read_file().unwrap(), clean);
+
+        // Simulate data already written by older builds in both independent settings stores.
+        std::fs::write(path(), bad.to_string()).unwrap();
+        let prefs = json!({"custom":{"nested":[format!("Uses {key}")], (key):"value"}});
+        let settings = crate::settings::Settings::with_prefs(prefs.as_object().unwrap().clone());
+        let exported = settings.export();
+        assert!(!exported.to_string().contains(key));
+        assert_eq!(exported["settings"]["custom"]["nested"][0], "Uses [redacted key]");
+        assert_eq!(exported["desktop"]["unrelated"]["nested"][0]["text"], "Uses [redacted key]");
+        let mut form = Settings::load();
+        assert!(form.save().unwrap_err().contains("configured API key"));
+        clean_store();
+    }
+
+    #[test]
+    fn provider_protocol_tokens_as_keys_fail_locally_before_the_request() {
+        let server = FakeServer::start(vec![]);
+        for key in ["messages", "role", "user", "text"] {
+            let mut settings = Settings { openai_model: "fixture".into(), openai_base_url: server.base.clone(), ..Settings::default() };
+            settings.set_key(Kind::OpenAi, key);
+            let provider = pick_provider(&settings, None).unwrap();
+            let error = complete(&settings, &provider, "write", "draft", &Cancel::new(), &mut |_| {}).unwrap_err();
+            assert_eq!(error.message, super::super::redact::Redactor::PROTOCOL_ERROR);
+        }
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
     fn configured_keys_are_refused_in_non_secret_fields_at_save_and_before_use() {
         let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         clean_store();
@@ -1552,7 +1607,7 @@ mod tests {
             Entry::Assistant(super::super::history::AssistantTurn {
                 text: format!("replay {other}"), raw: super::super::history::Raw::OpenAi,
                 tool_calls: vec![super::super::history::ToolCall { id: "c".into(), name: "test".into(),
-                    args: json!({old: format!("called with {other}")}), invalid: false }],
+                    args: json!({"argument": format!("called with {other}")}), invalid: false }],
             }),
             Entry::Tool { results: vec![super::super::history::ToolResult {
                 id: "c".into(), name: "test".into(), content: format!("result {old}"), is_error: false,

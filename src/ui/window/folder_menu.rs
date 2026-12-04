@@ -60,6 +60,7 @@ pub enum Ask {
     Contact(String), Group(String),
     Files(Vec<(String, bool)>),
     Draft(u64),
+    MaskedAddress(u64),
     Recovered(Vec<String>),
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
     SettingsReset,
@@ -125,7 +126,7 @@ pub const ASK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500
 /// Whether input to the question `a`, up since `at`, is still held back (`ASK_SETTLE`, only
 /// for retention and the asynchronous After export prompt).
 pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
-    matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. }) && since.is_some_and(|d| d < ASK_SETTLE)
+    matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. } | Ask::MaskedAddress(_)) && since.is_some_and(|d| d < ASK_SETTLE)
 }
 
 impl Shell {
@@ -565,6 +566,8 @@ impl Shell {
                     (format!("Delete {what}?"), format!("{permanent} will be deleted for good. The rest will move to Trash."), "Delete")
                 }
             }
+            Ask::MaskedAddress(_) => ("Create a masked address?".into(),
+                "Mail sent to the new address will be delivered to your account.".into(), "Create address"),
             Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
             Ask::Recovered(ids) => (
                 if ids.len() == 1 { "Discard the recovered draft?".into() } else { format!("Discard {} recovered drafts?", ids.len()) },
@@ -666,6 +669,7 @@ impl Shell {
             Ask::Group(id) => self.contacts_delete_group(cx, id),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
+            Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
             Ask::SettingsReset => self.settings_reset(cx),
@@ -695,7 +699,7 @@ impl Shell {
                     None => self.status = "The list changed. Check the selection and try again.".into(),
                 }
             }
-            Ask::Draft(_) => {}
+            Ask::Draft(_) | Ask::MaskedAddress(_) => {}
         }
         cx.request_redraw_all();
     }

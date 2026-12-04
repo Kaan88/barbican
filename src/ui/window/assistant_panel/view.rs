@@ -929,8 +929,12 @@ impl Shell {
     }
 
     fn ai_undo_mail(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
-        let Some(log::Entry { row: Row::Step { result, undo_status: None, .. }, .. }) = self.ai.log.rows.get(i) else { return };
-        let Some(change) = result.mail_change.clone().filter(tools::mail::MailChange::can_undo) else { return };
+        let change = match self.ai.log.rows.get(i).map(|entry| &entry.row) {
+            Some(Row::Step { result, undo_status: None, .. }) => result.mail_change.as_ref(),
+            Some(Row::MailTransfer { change, undo_status: None }) => Some(change),
+            _ => None,
+        };
+        let Some(change) = change.filter(|change| change.can_undo()).cloned() else { return; };
         if self.demo {
             self.ai.log.set_undo_status(i, "Undone".into());
             return;

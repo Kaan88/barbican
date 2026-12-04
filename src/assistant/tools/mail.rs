@@ -5,7 +5,7 @@
 //! only within its server (2.0, [`MessageRef`]). The tools take those three from the model and
 //! refuse a message whose login is not one of the current logins.
 use crate::assistant::context::{self, MessageRef};
-use crate::assistant::tools::{bool_, cap, int_, json, obj, str_, str_list, Ctx, Outcome, Risk, RiskOf, Tool, LOGGED_OUT, MAX_IDS, MAX_RESULT};
+use crate::assistant::tools::{bool_, cap, int_, json, obj, str_, str_list, Ctx, Outcome, Risk, Tool, LOGGED_OUT, MAX_IDS, MAX_RESULT};
 use crate::jmap::Client;
 use crate::tags::TagDef;
 use serde_json::{Map, Value};
@@ -641,7 +641,7 @@ pub fn tools() -> Vec<Tool> {
                 }),
                 &[],
             ),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,
@@ -652,7 +652,7 @@ pub fn tools() -> Vec<Tool> {
             name: "list_messages",
             description: "List the newest messages in one folder.",
             parameters: obj(json!({"folder": str_("Folder name or path."), "limit": int_("1-100, default 25."), "unreadOnly": bool_("")}), &["folder"]),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,
@@ -663,7 +663,7 @@ pub fn tools() -> Vec<Tool> {
             name: "read_message",
             description: "Read one message: headers, attachment list and text. Set headers=true for all raw headers, raw=true for the full source.",
             parameters: obj(json!({"id": ref_schema(), "headers": bool_(""), "raw": bool_("")}), &["id"]),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,
@@ -674,7 +674,7 @@ pub fn tools() -> Vec<Tool> {
             name: "read_attachment",
             description: "Read an attachment of a message. Text-like files (txt, csv, json, xml, ics, vcf, eml, html) are returned as text; others only as name, type and size.",
             parameters: obj(json!({"id": ref_schema(), "name": str_("Attachment file name, or its part name.")}), &["id", "name"]),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,
@@ -685,7 +685,7 @@ pub fn tools() -> Vec<Tool> {
             name: "list_folders",
             description: "List all mail folders with paths and accounts. counts=true adds total/unread counts (slower).",
             parameters: obj(json!({"counts": bool_(""), "account": str_("")}), &[]),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,
@@ -696,7 +696,7 @@ pub fn tools() -> Vec<Tool> {
             name: "list_accounts",
             description: "List mail accounts (type, e.g. jmap/imap/pop3) and their sending identities.",
             parameters: obj(json!({}), &[]),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,
@@ -707,7 +707,7 @@ pub fn tools() -> Vec<Tool> {
             name: "list_tags",
             description: "List the message tags (key, name, color).",
             parameters: obj(json!({}), &[]),
-            risk: RiskOf::Fixed(Risk::Read),
+            risk: Risk::Read,
             describe: None,
             details: None,
             confirm_label: None,
@@ -718,7 +718,7 @@ pub fn tools() -> Vec<Tool> {
             name: "archive_messages",
             description: "Archive messages.",
             parameters: obj(json!({"ids": ids_schema()}), &["ids"]),
-            risk: RiskOf::Fixed(Risk::Change),
+            risk: Risk::Change,
             describe: Some(|a, ctx| Ok(format!("Archive {}", subjects(&message_ids(a)?, ctx)?))),
             details: None,
             confirm_label: None,
@@ -729,7 +729,7 @@ pub fn tools() -> Vec<Tool> {
             name: "move_messages",
             description: "Move messages to another folder (name or path from list_folders).",
             parameters: obj(json!({"ids": ids_schema(), "folder": str_("")}), &["ids", "folder"]),
-            risk: RiskOf::Fixed(Risk::Change),
+            risk: Risk::Change,
             describe: Some(|a, ctx| describe_transfer(a, ctx, "Move")),
             details: None,
             confirm_label: None,
@@ -741,9 +741,9 @@ pub fn tools() -> Vec<Tool> {
             description: "Copy messages to another folder. Copying to another account requires approval.",
             parameters: obj(json!({"ids": ids_schema(), "folder": str_("Folder name, path or ID."),
                 "destinationAccount": str_("Optional destination account name, ID or login from list_accounts.")}), &["ids", "folder"]),
-            risk: RiskOf::Fixed(Risk::Change),
+            risk: Risk::Change,
             describe: Some(|a, ctx| describe_transfer(a, ctx, "Copy")),
-            details: None,
+            details: Some(|a| a["_copyReview"].as_str().map(str::to_owned)),
             confirm_label: None,
             run: Some(copy_messages),
             timeout_ms: None,
@@ -762,7 +762,7 @@ pub fn tools() -> Vec<Tool> {
                 }),
                 &["ids"],
             ),
-            risk: RiskOf::Fixed(Risk::Change),
+            risk: Risk::Change,
             describe: Some(|a, ctx| describe_mark(a, ctx)),
             details: None,
             confirm_label: None,
@@ -773,7 +773,7 @@ pub fn tools() -> Vec<Tool> {
             name: "delete_messages",
             description: "Delete messages: to the Trash, or permanently with permanent=true. The user is always asked first. Only when the user asked to delete.",
             parameters: obj(json!({"ids": ids_schema(), "permanent": bool_("Skip the Trash. Cannot be undone.")}), &["ids"]),
-            risk: RiskOf::Fixed(Risk::Confirm),
+            risk: Risk::Confirm,
             describe: Some(|a, ctx| {
                 let ids = message_ids(a)?;
                 check_messages(ctx, &groups(&ids, ctx)?)?;
@@ -794,7 +794,7 @@ pub fn tools() -> Vec<Tool> {
             name: "create_tag",
             description: "Create a new message tag.",
             parameters: obj(json!({"name": str_(""), "color": str_("Hex color like #3366FF.")}), &["name"]),
-            risk: RiskOf::Fixed(Risk::Change),
+            risk: Risk::Change,
             describe: Some(|a, _| Ok(format!("Create tag “{}”", str_arg(a, "name")))),
             details: None,
             confirm_label: None,
@@ -1487,6 +1487,18 @@ struct MailUndo {
 }
 
 impl MailChange {
+    fn new(verb: &str, destinations: &[String], undo: Vec<MailUndo>) -> Self {
+        let count = undo.len();
+        let noun = if count == 1 { "message" } else { "messages" };
+        Self { summary: format!("{verb} {count} {noun} to {}", destinations.join(", ")), undo }
+    }
+
+    fn report(ctx: &Ctx, verb: &str, destination: &str, acknowledged: &[MailUndo]) {
+        if !acknowledged.is_empty() {
+            ctx.host.mail_changed(Self::new(verb, &[destination.to_owned()], acknowledged.to_vec()));
+        }
+    }
+
     pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
 
     pub(crate) fn demo() -> Self {
@@ -1553,7 +1565,8 @@ fn transfer_rows(t: &Target, ids: &[String], before: &dyn Fn(bool) -> Result<(),
     Ok((ordered, state.into()))
 }
 
-fn transfer_update(ctx: &Ctx, t: &Target, ids: &[String], folder: &str, copy: bool, flags: &Map<String, Value>, undo: &mut Vec<MailUndo>) -> Result<(), String> {
+fn transfer_update(ctx: &Ctx, t: &Target, ids: &[String], folder: &str, copy: bool, flags: &Map<String, Value>,
+    (verb, destination): (&str, &str), undo: &mut Vec<MailUndo>) -> Result<(), String> {
     let mut patch = flags.clone();
     if copy {
         patch.insert(format!("mailboxIds/{}", folder.replace('~', "~0").replace('/', "~1")), json!(true));
@@ -1587,8 +1600,10 @@ fn transfer_update(ctx: &Ctx, t: &Target, ids: &[String], folder: &str, copy: bo
                 "accountId": t.account, "ifInState": state, "update": updates
             }, "s"]]))?;
             let response = &response[0][1];
+            let start = undo.len();
             undo.extend(pending.into_iter().filter(|item| response["updated"].get(&item.id).is_some()
                 && response["notUpdated"].get(&item.id).is_none()));
+            MailChange::report(ctx, verb, destination, &undo[start..]);
             check_set(response, &changed, false)
         })?;
     }
@@ -1597,14 +1612,13 @@ fn transfer_update(ctx: &Ctx, t: &Target, ids: &[String], folder: &str, copy: bo
 
 fn transfer_result(verb: &str, destinations: &[String], undo: Vec<MailUndo>, result: Result<(), String>) -> Result<Outcome, String> {
     if let (true, Err(message)) = (undo.is_empty(), &result) { return Err(message.clone()); }
-    let count = undo.len();
-    let noun = if count == 1 { "message" } else { "messages" };
-    let summary = format!("{verb} {count} {noun} to {}", destinations.join(", "));
+    let change = MailChange::new(verb, destinations, undo);
+    let summary = &change.summary;
     let mut outcome = match result {
         Ok(()) => Outcome::ok(format!("{summary}.")),
         Err(message) => Outcome::error(format!("{summary}. {message}")),
     };
-    outcome.mail_change = Some(MailChange { summary, undo });
+    outcome.mail_change = Some(change);
     Ok(outcome)
 }
 
@@ -1625,8 +1639,10 @@ fn archive_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
                     r["created"]["a"]["id"].as_str().ok_or("The server did not confirm that it created Archive.")?.to_owned()
                 }
             };
-            destinations.push(transfer_label(ctx, &t, &folder)?);
-            transfer_update(ctx, &t, &ids, &folder, false, &Map::new(), &mut undo)?;
+            let label = transfer_label(ctx, &t, &folder)?;
+            let result = transfer_update(ctx, &t, &ids, &folder, false, &Map::new(), ("Archived", &label), &mut undo);
+            destinations.push(label);
+            result?;
         }
         Ok(())
     })();
@@ -1644,7 +1660,7 @@ fn transfer_label(ctx: &Ctx, target: &Target, id: &str) -> Result<String, String
 fn describe_transfer(a: &mut Value, ctx: &Ctx, verb: &str) -> Result<String, String> {
     let ids = message_ids(a)?;
     let groups = groups(&ids, ctx)?;
-    let [(source, _)] = groups.as_slice() else { return Err("Move or copy messages from one account at a time.".into()); };
+    let [(source, pinned_ids)] = groups.as_slice() else { return Err("Move or copy messages from one account at a time.".into()); };
     let spec = str_arg(a, "folder");
     let want = spec.trim_matches('/').to_lowercase();
     let account_spec = str_arg(a, "destinationAccount");
@@ -1669,6 +1685,28 @@ fn describe_transfer(a: &mut Value, ctx: &Ctx, verb: &str) -> Result<String, Str
     a["_resolvedFolder"] = json!({"id": folder.id, "label": destination, "login": dest.login, "account": dest.account,
         "generation": dest.generation(), "sourceGeneration": source.generation()});
     a["_crossAccount"] = json!(cross);
+    a["_copyReview"] = Value::Null;
+    if cross {
+        use std::fmt::Write;
+        let mut review = format!("Destination login: {} ({})\nDestination account: {} ({})\nDestination folder: {} ({})\n\n",
+            context::one_line(&dest.client.username), context::one_line(&dest.login),
+            context::one_line(&folder.account_name), context::one_line(&dest.account),
+            context::one_line(&folder.path), context::one_line(&folder.id));
+        for chunk in pinned_ids.chunks(source.client.max_get()) {
+            let rows = source.get(ctx, "Email/get", json!({"ids":chunk,"properties":["id","subject"]}))?;
+            for id in chunk {
+                let row = rows.iter().find(|row| row["id"] == *id)
+                    .ok_or_else(|| gone(MessageRef { login: &source.login, account: &source.account, id }))?;
+                let subject = context::one_line(str_arg(row, "subject"));
+                let subject = if subject.is_empty() { "(no subject)" } else { &subject };
+                let _ = writeln!(review, "{}  {subject}", context::one_line(id));
+            }
+        }
+        a["_copyReview"] = json!(review);
+        a["_copyIds"] = json!(pinned_ids);
+        let noun = if pinned_ids.len() == 1 { "message" } else { "messages" };
+        return Ok(format!("Copy {} {noun} to {destination}", pinned_ids.len()));
+    }
     Ok(format!("{verb} {} to {label} ({destination})", subjects(&ids, ctx)?))
 }
 
@@ -1702,21 +1740,26 @@ fn transfer_messages(a: &Value, ctx: &Ctx, copy: bool) -> Result<Outcome, String
     }
     check_messages(ctx, &groups)?;
     let folder = str_arg(approved, "id");
+    let label = str_arg(approved, "label");
+    let verb = if copy { "Copied" } else { "Moved" };
     let mut undo = Vec::new();
     let result = if a["_crossAccount"] == true {
+        let ids: Vec<String> = serde_json::from_value(a["_copyIds"].clone()).map_err(|_| "Missing reviewed source IDs.")?;
         use crate::copymsg::{self, Dest, Place};
         let from = Place { login: source.login.clone(), account: source.account.clone() };
         let to = Dest { place: Place { login: dest.login.clone(), account: dest.account.clone() }, mailbox: folder.into() };
         let route = copymsg::route(&from, &to.place);
         ids.iter().try_for_each(|id| {
             let new_id = copymsg::copy_one(&CopySide { ctx, target: source }, &CopySide { ctx, target: &dest }, route, &from, &to, id, true)?;
-            undo.push(MailUndo::new(&dest, &new_id, json!({"mailboxIds": { (folder): true }}), Value::Null));
+            let ack = MailUndo::new(&dest, &new_id, json!({"mailboxIds": { (folder): true }}), Value::Null);
+            MailChange::report(ctx, verb, label, std::slice::from_ref(&ack));
+            undo.push(ack);
             Ok(())
         })
     } else {
-        transfer_update(ctx, source, ids, folder, copy, &Map::new(), &mut undo)
+        transfer_update(ctx, source, ids, folder, copy, &Map::new(), (verb, label), &mut undo)
     };
-    transfer_result(if copy { "Copied" } else { "Moved" }, &[str_arg(approved, "label").into()], undo, result)
+    transfer_result(verb, &[label.into()], undo, result)
 }
 
 fn describe_mark(a: &Value, ctx: &Ctx) -> Result<String, String> {
@@ -1786,8 +1829,10 @@ fn mark_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             let mut undo = Vec::new();
             let result = destinations.try_for_each(|((t, ids), folder)| {
                 let folder = folder.ok_or("The junk destination is missing.")?;
-                labels.push(transfer_label(ctx, &t, &folder)?);
-                transfer_update(ctx, &t, &ids, &folder, false, &patch, &mut undo)
+                let label = transfer_label(ctx, &t, &folder)?;
+                let result = transfer_update(ctx, &t, &ids, &folder, false, &patch, ("Moved", &label), &mut undo);
+                labels.push(label);
+                result
             });
             return transfer_result("Moved", &labels, undo, result);
         }
@@ -2269,6 +2314,33 @@ mod tests {
     }
 
     #[test]
+    fn cross_account_copy_approval_lists_all_unique_source_ids_and_the_destination() {
+        let mut store = fake::store().account("b", "Shared").mailbox("b", json!({"id":"elsewhere","name":"Clients"}));
+        let mut ids = Vec::new();
+        for i in 0..9 {
+            let id = format!("review{i}");
+            store = store.email("a", fake::email(&id, "inbox", "a@example.test", "b@example.test",
+                &format!("Full subject {i}"), "2026-11-30T00:00:00Z", "", &[]));
+            ids.push(fake::message(&id));
+        }
+        ids.push(ids[0].clone());
+        let host = Arc::new(TestHost::new(false));
+        let ctx = Ctx::new(&Settings { actions: Actions::Auto, ..Settings::default() },
+            host.clone(), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let result = run_tool(&ToolCall { id:"review".into(), name:"copy_messages".into(), invalid:false,
+            args:json!({"ids":ids,"destinationAccount":"b","folder":"Clients"}) }, &ctx).unwrap();
+        assert!(result.content.contains("skipped") && store.calls("Email/copy").is_empty());
+        let asked = host.asked();
+        assert!(asked[0].always && asked[0].description.contains("9 messages"));
+        let details = asked[0].details.as_deref().unwrap();
+        for line in ["Destination login:", "(l1)", "Destination account: Shared (b)", "Destination folder: /Clients (elsewhere)"] {
+            assert!(details.contains(line), "{details}");
+        }
+        for i in 0..9 { assert_eq!(details.matches(&format!("review{i}  Full subject {i}")).count(), 1); }
+        assert!(!details.contains("and "));
+    }
+
+    #[test]
     fn copying_to_another_account_asks_and_undo_removes_only_the_copy() {
         let store = fake::store().account("b", "Shared")
             .mailbox("b", json!({"id":"elsewhere","name":"Clients"}));
@@ -2404,6 +2476,59 @@ mod tests {
         assert!(partial.is_error && partial.content.contains("some may already have happened"));
         assert!(f.store.email_of("a", "M1").is_null(), "the first fake item was confirmed");
         assert!(!f.store.email_of("a", "M2").is_null(), "the denied fake item was left alone");
+    }
+
+    #[test]
+    fn move_batches_publish_acknowledged_undo_even_after_stop_or_timeout() {
+        use std::sync::{mpsc, Condvar};
+        use std::time::Duration;
+        struct Report(mpsc::Sender<MailChange>);
+        impl crate::assistant::tools::Host for Report {
+            fn approve(&self, _: &str, _: crate::assistant::tools::Approve<'_>, _: &Cancel) -> bool { true }
+            fn mail_changed(&self, change: MailChange) { self.0.send(change).unwrap(); }
+        }
+
+        for stop in [false, true] {
+            let store = fake::store();
+            let (entered, entered_rx) = mpsc::channel();
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let latch = release.clone();
+            store.on_request(move |calls| {
+                if calls[0][0] == "Email/set" && calls[0][1]["update"].get("M2").is_some() {
+                    entered.send(()).unwrap();
+                    let _guard = latch.1.wait_timeout_while(latch.0.lock().unwrap(), Duration::from_secs(3), |ready| !*ready).unwrap();
+                }
+            });
+            let client = store.client("a");
+            let mut session = client.session.clone();
+            session["capabilities"]["urn:ietf:params:jmap:core"] = json!({"maxObjectsInSet": 1});
+            client.set_live_session(session);
+            let mail = Arc::new(fake::TestMail::new(vec![Login::with_id("l1", client)], vec![]));
+            let (report, reports) = mpsc::channel();
+            let host = Arc::new(Report(report));
+            let settings = Settings { actions: Actions::Auto, ..Settings::default() };
+            let signal = Cancel::new();
+            let ctx = Ctx::new(&settings, host.clone(), mail.clone(), signal.clone());
+            let mut tool = tools().into_iter().find(|tool| tool.name == "move_messages").unwrap();
+            tool.timeout_ms = Some(700);
+            let run = std::thread::spawn(move || super::super::run_registered(&tool,
+                json!({"ids":[fake::message("M1"),fake::message("M2")], "folder":"Clients"}), &ctx).unwrap());
+            let first = reports.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(first.summary, "Moved 1 message to Ann Example/Inbox/Clients");
+            assert!(first.can_undo());
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            if stop { signal.cancel(); }
+            assert!(run.join().unwrap().is_error);
+            *release.0.lock().unwrap() = true;
+            release.1.notify_one();
+            let second = reports.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(second.summary, first.summary);
+            let undo = Ctx::new(&settings, host, mail, Cancel::new());
+            first.undo(&undo).unwrap();
+            second.undo(&undo).unwrap();
+            assert_eq!(store.email_of("a", "M1")["mailboxIds"], json!({"inbox":true}));
+            assert_eq!(store.email_of("a", "M2")["mailboxIds"], json!({"inbox":true}));
+        }
     }
 
     #[test]

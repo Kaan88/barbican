@@ -351,7 +351,7 @@ fn pane_shortcut_refocuses_before_it_closes() {
 fn width_hiding_preserves_the_run_and_all_approval_replies() {
     let mut panel = Panel::default();
     panel.open = true;
-    panel.run = Some(Run::new(Some(("message-a".into(), None)), None));
+    panel.run = Some(Run::new(Some(("message-from-a-passage".into(), None)), None));
     let card = || approval_event("Send the update", tools::Approve {
         report_after: false, html_links: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
     });
@@ -365,14 +365,14 @@ fn width_hiding_preserves_the_run_and_all_approval_replies() {
     assert!(panel.sync_width(layout::ASSISTANT_MIN + 16.0));
     assert!(panel.view.reveal_pending && panel.open && !panel.width_hidden);
     assert!(panel.sync_width(layout::ASSISTANT_MIN - 1.0));
-    panel.preview_changed(Some("message-a"));
+    panel.preview_changed(Some("message-a"), Some("message-a"));
     assert!(panel.sync_width(layout::ASSISTANT_MIN + 16.0));
     let run = panel.run.as_ref().unwrap();
     assert!(!run.cancel.is_cancelled() && !run.approval_scope.is_cancelled());
     assert_eq!(panel.log.pending, Some(0));
     assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
     assert_eq!(queued_reply.as_ref().unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
-    panel.preview_changed(Some("message-b"));
+    panel.preview_changed(Some("message-a"), Some("message-b"));
     assert!(panel.run.as_ref().unwrap().approval_scope.is_cancelled());
     assert!(panel.log.pending.is_none());
     assert_eq!(queued_reply.unwrap().try_recv(), Ok(false));

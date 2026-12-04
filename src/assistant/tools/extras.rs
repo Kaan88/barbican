@@ -1,6 +1,6 @@
 //! mdmail-specific tools sharing the existing Settings and server writers.
 use super::mail::{self, str_arg, Target};
-use super::{bool_, json as show, obj, records, str_, Ctx, Outcome, Risk, RiskOf, Tool};
+use super::{bool_, json as show, obj, records, str_, Ctx, Outcome, Risk, Tool};
 use crate::{filters_x as rules, server_settings as server, sieve, vacation};
 use serde_json::{json, Value};
 
@@ -11,15 +11,15 @@ use crate::settings::ASSISTANT_TOGGLES;
 pub(super) fn tools() -> Vec<Tool> {
     let p = || str_("");
     let read = |name, description, parameters, run| Tool {
-        name, description, parameters, run: Some(run), risk: RiskOf::Fixed(Risk::Read),
+        name, description, parameters, run: Some(run), risk: Risk::Read,
         describe: None, details: None, confirm_label: None, timeout_ms: None,
     };
     let write = |name, description, parameters, risk, describe, run| Tool {
         risk, describe: Some(describe), details: Some(|a| a["_details"].as_str().map(str::to_owned)),
         timeout_ms: Some(60_000), ..read(name, description, parameters, run)
     };
-    let confirm = RiskOf::Fixed(Risk::Confirm);
-    let change = RiskOf::Fixed(Risk::Change);
+    let confirm = Risk::Confirm;
+    let change = Risk::Change;
     vec![
         read("read_thread", "Read the conversation containing a message. Give its id from search_mail or list_messages.",
             obj(json!({"id": mail::ref_schema()}), &["id"]), mail::read_thread),

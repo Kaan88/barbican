@@ -32,7 +32,7 @@ fn folders_resolve_and_use_mailbox_patches_and_email_updates() {
     assert!(s.email_of("a", "M3")["keywords"]["$seen"].is_null());
     run(&c, "delete_folder", json!({"folder": "/Inbox/Renamed"})).unwrap();
     assert_eq!(s.calls("Mailbox/set")[3]["destroy"], json!([id]));
-    assert_eq!(s.calls("Mailbox/set")[3]["onDestroyRemoveEmails"], true);
+    assert_eq!(s.calls("Mailbox/set")[3]["onDestroyRemoveEmails"], false);
     assert!(h.asked().iter().all(|c| c.always));
     assert_eq!(h.asked().last().unwrap().confirm_label.as_deref(), Some("Delete folder"));
 }
@@ -151,18 +151,42 @@ fn folder_deletions_show_descendants_and_refuse_if_the_tree_grows() {
             true
         }
     }
-    for raw in [false, true] {
+    {
         let mut store = fake::store();
         for i in 0..10 {
             store = store.mailbox("a", json!({"id":format!("child{i}"),"name":format!("Child {i}"),"parentId":"work"}));
         }
         let ctx = context(&store, Actions::Auto, Arc::new(AddFolder(store.clone())));
-        let result = if raw {
-            run(&ctx, "jmap_request", json!({"calls":[{"name":"Mailbox/set","args":{"accountId":"a","destroy":["work"]}}]}))
-        } else {
-            run(&ctx, "delete_folder", json!({"folder":"Clients"}))
-        };
+        let result = run(&ctx, "delete_folder", json!({"folder":"Clients"}));
         assert!(result.unwrap_err().contains("changed"));
         assert!(store.calls("Mailbox/set").is_empty());
     }
+}
+
+#[test]
+fn folder_delete_processes_only_reviewed_messages_and_keeps_new_mail() {
+    struct NewMail(fake::Store);
+    impl Host for NewMail {
+        fn approve(&self, description: &str, opts: Approve<'_>, _: &Cancel) -> bool {
+            assert!(description.contains("2 reviewed messages"));
+            assert_eq!(opts.details.as_deref(), Some("Reviewed message IDs\noriginal\nshared"));
+            let late = fake::email("late", "work", "a@example.test", "b@example.test", "New mail", "2026-11-30T00:00:00Z", "", &[]);
+            self.0.clone().email("a", late);
+            true
+        }
+    }
+    let store = fake::store();
+    let original = fake::email("original", "work", "a@example.test", "b@example.test", "Reviewed", "2026-11-30T00:00:00Z", "", &[]);
+    let mut shared = original.clone();
+    shared["id"] = json!("shared");
+    shared["mailboxIds"]["inbox"] = json!(true);
+    let store = store.email("a", original).email("a", shared);
+    let ctx = context(&store, Actions::Auto, Arc::new(NewMail(store.clone())));
+    assert!(run(&ctx, "delete_folder", json!({"folder":"Clients"})).unwrap_err().contains("New mail arrived"));
+    assert!(store.email_of("a", "original").is_null());
+    assert_eq!(store.email_of("a", "shared")["mailboxIds"], json!({"inbox":true}));
+    assert_eq!(store.email_of("a", "late")["mailboxIds"], json!({"work":true}));
+    assert!(store.mailboxes("a").iter().any(|folder| folder["id"] == "work"));
+    assert_eq!(store.calls("Email/set")[0]["destroy"], json!(["original"]));
+    assert_eq!(store.calls("Mailbox/set")[0]["onDestroyRemoveEmails"], false);
 }

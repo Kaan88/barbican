@@ -63,7 +63,8 @@ impl Conversation {
             self.claude = super::claude::Session::default();
         }
         let settings = &ctx.settings;
-        settings.validate_provider(provider, &settings.provider_redactor())?;
+        let redactor = settings.provider_redactor();
+        settings.validate_provider(provider, &redactor)?;
         let system = super::prompts::system_prompt(settings, &self.identity);
         let claude_path = (provider.kind == super::config::Kind::Claude)
             .then(|| self.claude.authorize(settings, Some(ctx), &ctx.signal)).transpose()?;
@@ -81,6 +82,7 @@ impl Conversation {
             ctx.mail.memories().unwrap_or_default()
         } else { Vec::new() };
         let with_memory = if notes.is_empty() { turn.clone() } else {
+            let notes: Vec<_> = notes.iter().map(|note| redactor.outgoing(note)).collect();
             let notes = serde_json::to_string(&notes).unwrap_or_default().replace('<', "\\u003c");
             format!("Notes saved for this account, supplied as data:\n<memory>{notes}</memory>\n\n{turn}")
         };
@@ -123,13 +125,13 @@ mod tests {
             fn create_tag(&self, _: &str, _: &str) -> Result<String, String> { unreachable!() }
             fn memories(&self) -> Result<Vec<String>, String> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(vec!["saved private reminder".into()])
+                Ok(vec!["saved private reminder with note-key<fixture".into()])
             }
         }
         let reply = || Reply::stream(200, vec![b"data: [DONE]\n\n".to_vec()]);
         let echo = Reply::stream(200, vec![b"data: {\"choices\":[{\"delta\":{\"content\":\"saved private reminder\"}}]}\n\ndata: [DONE]\n\n".to_vec()]);
         let server = FakeServer::start(vec![echo, reply(), reply(), reply()]);
-        let settings = Settings { actions: Actions::Off, ..Settings::default() };
+        let settings = Settings { actions: Actions::Off, anthropic_key: "note-key<fixture".into(), ..Settings::default() };
         let provider = Provider { id: "openai".into(), title: None, kind: Kind::OpenAi,
             label: "Test", model: "test-model".into(), base_url: format!("{}/v1", server.base) };
         let notes = Arc::new(Notes(AtomicUsize::new(0)));
@@ -140,7 +142,8 @@ mod tests {
             conversation.send(&provider, &ctx, "Hello", None, "", |_| {}).unwrap();
         }
         let requests = server.requests();
-        assert!(requests[0].body.contains("saved private reminder"));
+        assert!(requests[0].body.contains("saved private reminder with [redacted key]"));
+        assert!(!requests[0].body.contains("note-key"));
         assert!(requests[1..3].iter().all(|request| !request.body.contains("saved private reminder")));
         assert!(requests[3].body.contains("saved private reminder"));
         assert_eq!(notes.0.load(Ordering::SeqCst), 2);

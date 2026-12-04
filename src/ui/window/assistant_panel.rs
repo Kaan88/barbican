@@ -163,8 +163,8 @@ impl Panel {
         self.clear_preview();
     }
 
-    fn preview_changed(&mut self, next_row: Option<&str>) {
-        if self.run.as_ref().is_some_and(|run| run.context.as_ref().map(|(row, _)| row.as_str()) != next_row) {
+    fn preview_changed(&mut self, previous_reader: Option<&str>, next_reader: Option<&str>) {
+        if previous_reader != next_reader {
             self.deny_approvals();
         }
         self.clear_preview();
@@ -263,7 +263,8 @@ fn step_label(name: &str) -> &str {
         "show_folder" => "Showed a folder",
         "open_address_book" => "Opened the address book",
         "jmap_accounts" => "Looked at your JMAP accounts",
-        "jmap_request" => "Asked the JMAP server",
+        "jmap_request" => "Read from the JMAP server",
+        "create_masked_address" => "Created a masked address",
         "jmap_download" => "Downloaded from the JMAP server",
         name => name,
     }
@@ -383,10 +384,19 @@ struct UiHost {
     approval_scope: Cancel,
     login: String,
     events: Arc<std::sync::Mutex<Vec<AnswerEvent>>>,
+    log_id: Arc<()>,
+    undo_source: Option<Arc<AppMail>>,
 }
 
 impl UiHost {
-    fn emit(&self, event: AnswerEvent) -> bool {
+    fn emit(&self, mut event: AnswerEvent) -> bool {
+        if let AnswerEvent::Step { result, .. } = &mut event {
+            if self.undo_source.is_some() && result.mail_change.as_ref().is_some_and(tools::mail::MailChange::can_undo) {
+                // Acknowledged batches already have individual reversible log entries.
+                if !result.is_error { return true; }
+                result.mail_change = None;
+            }
+        }
         let events = self.events.clone();
         let mut pending = events.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(AnswerEvent::Text(previous)), AnswerEvent::Text(chunk)) = (pending.last_mut(), &event) {
@@ -446,6 +456,18 @@ fn approval_event(description: &str, opts: tools::Approve<'_>) -> (AnswerEvent, 
 }
 
 impl tools::Host for UiHost {
+    fn mail_changed(&self, change: tools::mail::MailChange) {
+        let Some(mail) = self.undo_source.clone() else { return; };
+        let log_id = self.log_id.clone();
+        let generation = self.generation;
+        post::hop(move |sh, cx| {
+            if !app::is_current(generation) || !Arc::ptr_eq(&sh.ai.log.id, &log_id) { return; }
+            let row = sh.ai.log.push(Row::MailTransfer { change, undo_status: None });
+            sh.ai.log.undo_mail.insert(row, mail);
+            sh.ai_redraw(cx);
+        });
+    }
+
     fn approve(&self, description: &str, opts: tools::Approve<'_>, signal: &Cancel) -> bool {
         if self.cancel.is_cancelled() || self.approval_scope.is_cancelled() || signal.is_cancelled() || !app::is_current(self.generation) {
             return false;
@@ -711,7 +733,9 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(super) fn ai_preview_changed(&mut self, next_row: Option<&str>) { self.ai.preview_changed(next_row); }
+    pub(super) fn ai_preview_changed(&mut self, next_row: Option<&str>) {
+        self.ai.preview_changed(self.reader.guard.current(), next_row);
+    }
 
     pub(super) fn ai_command(&mut self, cx: &mut Cx<'_, Msg>, rest: &str) -> String {
         if !self.demo || !crate::automation::enabled() { return "error demo only".into(); }
@@ -728,9 +752,9 @@ impl Shell {
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
                 "html_links_open": self.ai.log.rows.iter().any(|entry| matches!(&entry.row, Row::Approval { links_open: true, .. })),
                 "undo_available": self.ai.log.rows.iter().any(|entry| matches!(&entry.row,
-                    Row::Step { result, undo_status: None, .. } if result.mail_change.as_ref().is_some_and(tools::mail::MailChange::can_undo))),
+                    Row::MailTransfer { change, undo_status: None } if change.can_undo())),
                 "undone": self.ai.log.rows.iter().any(|entry| matches!(&entry.row,
-                    Row::Step { undo_status: Some(status), .. } if status == "Undone")),
+                    Row::MailTransfer { undo_status: Some(status), .. } if status == "Undone")),
                 "close_confirmation": self.ai.log.pending.is_some() && self.ai.view.close_confirmation == self.ai.log.pending,
                 "dock_focused": self.ai_has_keyboard() && self.ai.view.focus == Some(Hit::Transcript),
                 "navigation_links": self.ai.log.rows.iter().filter(|entry| matches!(&entry.row,
@@ -811,9 +835,10 @@ impl Shell {
         self.ai.view.focus = Some(Hit::Prompt);
         self.ai_wake(cx);
         let demo = self.demo;
+        let log_id = self.ai.log.id.clone();
         std::thread::spawn(move || {
             if demo {
-                let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope, login: String::new(), events: Default::default() });
+                let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope, login: String::new(), events: Default::default(), log_id, undo_source: None });
                 demo_answer(host, &text, &cancel);
                 ai_finished(id, generation, None);
                 return;
@@ -826,7 +851,7 @@ impl Shell {
             let identity = &mail.list[0].1.username;
             let mut convo = conversation.unwrap_or_else(|| Conversation::new(identity));
             let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope,
-                login: mail.list[0].2.id.clone(), events: Default::default() });
+                login: mail.list[0].2.id.clone(), events: Default::default(), log_id, undo_source: Some(mail.clone()) });
             let ctx = tools::Ctx::new(&settings, host.clone(), mail, cancel);
             let open = opened.as_ref().map(|message| context::OpenMessage { message: message.message(), subject: &subject });
             let _ = convo.send(&provider, &ctx, &text, open, &selection, |event| { host.emit(event); });
@@ -867,6 +892,25 @@ Reply-To: replies@example.test
 
 The project review is on Thursday.".into()),
             confirm_label: Some("Send email".into()), always: true, danger: true,
+        }, cancel) {
+            host.emit(AnswerEvent::Text("The demo recorded your approval.".into()));
+        }
+    } else if prompt == "copy the reviewed messages." || prompt == "delete the reviewed folder." || prompt == "create a masked address." {
+        let (description, name, details, confirm_label) = match prompt.as_str() {
+            "copy the reviewed messages." => (
+                "Copy 9 messages to Shared Projects/Archive", "copy_messages",
+                Some("Destination login: robin@example.test (fixture)\nDestination account: Shared Projects (team)\nDestination folder: /Archive (archive)\n\n"
+                    .to_owned() + &(1..=9).map(|n| format!("review{n}  Full subject {n}")).collect::<Vec<_>>().join("\n")),
+                "Copy messages",
+            ),
+            "delete the reviewed folder." => (
+                "Delete the folder Projects, including “Q3 report”, and the 2 reviewed messages. New mail will keep the folder from being deleted.",
+                "delete_folder", Some("Reviewed message IDs\nreview1\nreview2".into()), "Delete folder",
+            ),
+            _ => ("Create an enabled masked address on Robin (shop.example)", "create_masked_address", None, "Create address"),
+        };
+        if host.approve(description, tools::Approve {
+            name, details, html_links: None, report_after: false, confirm_label: Some(confirm_label.into()), always: true, danger: true,
         }, cancel) {
             host.emit(AnswerEvent::Text("The demo recorded your approval.".into()));
         }

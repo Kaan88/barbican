@@ -9,6 +9,7 @@ pub(super) enum Row {
     User { text: String, passage: String },
     Answer { text: String, reply: Option<ReplyTarget> },
     Step { call: ai::ToolCall, result: tools::Outcome, expanded: bool, undo_status: Option<String> },
+    MailTransfer { change: tools::mail::MailChange, undo_status: Option<String> },
     Approval { card: Approval, approved: Option<bool>, automatic: bool, links_open: bool },
     Error(String),
     Copy { start: usize },
@@ -22,6 +23,7 @@ pub(super) struct Entry {
 
 #[derive(Default)]
 pub(super) struct Log {
+    pub id: Arc<()>,
     pub rows: Vec<Entry>,
     pub streaming: Option<usize>,
     pub pending: Option<usize>,
@@ -63,7 +65,11 @@ impl Log {
             AnswerEvent::TurnStart => self.finish_segment(),
             AnswerEvent::Step { call, result } => {
                 self.finish_segment();
-                self.push(Row::Step { call, result, expanded: false, undo_status: None });
+                if let Some(change) = result.mail_change.as_ref().filter(|_| !result.is_error) {
+                    self.push(Row::MailTransfer { change: change.clone(), undo_status: None });
+                } else {
+                    self.push(Row::Step { call, result, expanded: false, undo_status: None });
+                }
             }
             AnswerEvent::Approval(card) => {
                 self.finish_segment();
@@ -101,10 +107,13 @@ impl Log {
     }
 
     pub fn set_undo_status(&mut self, i: usize, status: String) {
-        if let Some(Entry { row: Row::Step { undo_status, .. }, .. }) = self.rows.get_mut(i) {
-            *undo_status = Some(status);
-            self.changed(i);
-        }
+        let Some(entry) = self.rows.get_mut(i) else { return; };
+        let undo_status = match &mut entry.row {
+            Row::Step { undo_status, .. } | Row::MailTransfer { undo_status, .. } => undo_status,
+            _ => return,
+        };
+        *undo_status = Some(status);
+        self.changed(i);
     }
 
     pub fn toggle_links(&mut self, i: usize) {

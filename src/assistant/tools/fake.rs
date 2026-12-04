@@ -227,6 +227,7 @@ impl Store {
             for (kind, cap) in [
                 ("AddressBook", "urn:ietf:params:jmap:contacts"),
                 ("Calendar", "urn:ietf:params:jmap:calendars"),
+                ("x:MaskedEmail", "urn:stalwart:jmap"),
             ] {
                 if a.objects.contains_key(kind) {
                     caps[cap] = json!({});
@@ -403,9 +404,27 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
             }
             "Mailbox/set" => {
                 let acc = state.account_mut(&account);
-                let mut result = set_rows(&mut acc.mailboxes, args, "mb");
+                let mut safe = args.clone();
+                let mut refused = Map::new();
+                if args["onDestroyRemoveEmails"] == false {
+                    if let Some(ids) = safe["destroy"].as_array_mut() {
+                        ids.retain(|id| {
+                            let id = id.as_str().unwrap();
+                            if acc.emails.iter().any(|email| email["mailboxIds"][id] == true) {
+                                refused.insert(id.into(), json!({"type":"mailboxHasEmail"}));
+                                false
+                            } else { true }
+                        });
+                    }
+                }
+                let mut result = set_rows(&mut acc.mailboxes, &safe, "mb");
+                result["notDestroyed"] = json!(refused);
                 result["newState"] = json!("s1");
                 json!([name, result, id])
+            }
+            "x:MaskedEmail/set" => {
+                let rows = state.account_mut(&account).objects.entry("x:MaskedEmail".into()).or_default();
+                json!([name, set_rows(rows, args, "masked"), id])
             }
             "EmailSubmission/set" => json!([name, {"accountId": account, "created": {"s": {"id": "submission1"}}}, id]),
             "AddressBook/get" | "ContactCard/get" | "Calendar/get" | "CalendarEvent/get" => {

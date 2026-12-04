@@ -78,6 +78,9 @@ impl Server {
                                     result
                                 });
                                 let redactor = ctx.settings.provider_redactor();
+                                if let Err(problem) = redactor.check_protocol(&response) {
+                                    return error(&rpc["id"], -32603, &problem.message);
+                                }
                                 if let Some(result) = response.get_mut("result") {
                                     redactor.outgoing_body(result);
                                 } else if let Some(error) = response.get_mut("error") {
