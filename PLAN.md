@@ -2394,3 +2394,6 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - The rail follows saved provider settings, including origin-bound API keys, keyless local OpenAI-compatible endpoints and Claude Code executable discovery. Settings Save, import and reset refresh the rail immediately. Demo mode keeps the Assistant available.
 - The 720 × 480 minimum still leaves 54 px between Admin and Assistant with both buttons enabled. The pinned toolkit has no sparkle glyph, so the rail shares mdmail’s existing Assistant panel icon.
 - Tests cover changes to saved configuration with a fake keystore and CLI. The light and dark mockshot probes cover rail geometry, keyboard and pointer activation, returning from Calendar, composer blocking and pending approvals.
+
+- The reader's shared top bar puts the Assistant drawer toggle after More and above the open panel. The configured button also appears over an empty reader. Under the Below Subject preference, message actions stay below the subject and the drawer keeps its top-right position.
+- The drawer uses a right-facing version of the toolkit's sidebar outline. The current pin has a left-sidebar glyph. The next pin's `HALF` is a split circle and `WINDOW` has a horizontal title divider.

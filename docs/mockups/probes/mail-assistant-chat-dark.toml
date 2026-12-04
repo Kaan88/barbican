@@ -7,7 +7,7 @@ steps = [
   "sleep 1.0", "assistant state ?? \"navigation_links\":1",
   "assistant send Open the address book.", "key F6", "key Ctrl+2", "assistant state ?? \"open\":false",
   "sleep 1.0", "key Ctrl+1",
-  "assistant open", "sleep 0.3", "assistant state ?? \"navigation_links\":2", "click 1207 63",
+  "assistant open", "sleep 0.3", "assistant state ?? \"navigation_links\":2", "click 1207 107",
   "assistant state ?? \"rows\":0", "key Ctrl+Shift+Y", "assistant state ?? \"open\":false", "folder a0-inbox",
   "open 0", "sleep 0.5", "tool more", "menu-pick AI assistant", "sleep 0.2", "assistant state ?? \"width\":380.0",
   "down 900 500", "hover 940 500", "up 940 500", "assistant state ?? \"width\":340.0",
@@ -38,7 +38,7 @@ tol = 3
 id = "assistant.header"
 pkg = "M13"
 kind = "color"
-at = [950, 60]
+at = [950, 104]
 token = "--bar"
 tol = 3
 
@@ -54,7 +54,7 @@ tol = 3
 id = "assistant.bubble"
 pkg = "M13"
 kind = "present"
-rect = [1030, 122, 1267, 158]
+rect = [1030, 166, 1267, 202]
 token = "--on"
 ctol = 3
 min = 1200
@@ -80,7 +80,7 @@ min = 360
 id = "assistant.table"
 pkg = "M13"
 kind = "present"
-rect = [911, 184, 1160, 270]
+rect = [911, 228, 1160, 314]
 token = "--line"
 ctol = 3
 min = 250

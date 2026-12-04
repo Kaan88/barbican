@@ -1,0 +1,34 @@
+mock = "mail-3pane"
+theme = "light"
+demo = "mockups"
+steps = [
+  "open 0",
+  "assistant state ?? \"drawer\":true",
+  "assistant state ?? \"open\":false",
+  "hover 600 20"
+]
+
+[[probe]]
+id = "drawer.glyph"
+pkg = "V33"
+kind = "present"
+rect = [1248, 55, 1265, 71]
+token = "--text"
+ctol = 9
+min = 12
+
+[[probe]]
+id = "drawer.more-to-left"
+pkg = "V33"
+kind = "ink-width"
+rect = [1213, 56, 1234, 69]
+expect = 11
+tol = 2
+
+[[probe]]
+id = "drawer.inactive"
+pkg = "V33"
+kind = "color"
+at = [1244, 63]
+token = "--page"
+tol = 3

@@ -614,6 +614,16 @@ impl Shell {
         !self.signed_out() && if self.demo { self.ai_enabled() } else { self.assistant_configured }
     }
 
+    pub(super) fn reader_drawer_on(&self) -> bool {
+        self.assistant_rail_on() && self.reader_shown() && self.forced != states::Forced::Error
+    }
+
+    pub(super) fn reader_drawer_bar(&self, f: &Frame) -> Option<Rect> {
+        self.reader_drawer_on().then(|| Rect::new(
+            f.reader.x, f.reader.y, f.content.right() - f.reader.x, self.m.toolbar_h,
+        ))
+    }
+
     pub(super) fn ai_passage(&mut self, cx: &mut Cx<'_, Msg>, source: String, message: Option<Value>,
         text: &str, action: prompts::PassageAsk) {
         let Some(reader) = self.reader.guard.current().map(str::to_owned) else { return; };
@@ -651,6 +661,7 @@ impl Shell {
             }
             "state" => return json!({
                 "open": self.ai_visible(), "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
+                "drawer": self.reader_drawer_on(),
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
                 "close_confirmation": self.ai.log.pending.is_some() && self.ai.view.close_confirmation == self.ai.log.pending,
                 "dock_focused": self.ai_has_keyboard() && self.ai.view.focus == Some(Hit::Transcript),

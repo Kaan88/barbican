@@ -1184,7 +1184,7 @@ impl Shell {
             Event::Text(_) | Event::Preedit(_) if has_keyboard => {}
             // The rail toggles on release and uses the panel's current keyboard focus.
             Event::Press { x, y, button: Button::Left, .. }
-                if self.target(cx, x, y) == Some(Target::Rail(RailItem::Assistant)) => return false,
+                if matches!(self.target(cx, x, y), Some(Target::Rail(RailItem::Assistant) | Target::AssistantDrawer)) => return false,
             Event::Press { .. } | Event::ChildFocus(Some(_)) => {
                 if has_keyboard {
                     self.ai_leave_keyboard(cx);

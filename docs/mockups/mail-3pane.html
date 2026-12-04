@@ -66,11 +66,11 @@ if (assistant !== null) {
 if (assistant === "open") {
   const content = document.querySelector(".content");
   content.style.marginRight = "380px";
+  content.style.overflow = "visible";
   const list = content.querySelector(".list");
   list.style.width = "294px";
-  const tools = content.querySelectorAll(".cmdbar > .btn");
-  for (const tool of Array.from(tools).slice(5, -1)) tool.style.display = "none";
 }
 </script>
+<script src="reader-drawer.js"></script>
 </body>
 </html>

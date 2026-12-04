@@ -345,3 +345,23 @@ fn pane_shortcut_refocuses_before_it_closes() {
     assert_eq!(panel_shortcut(true, false), Shortcut::Focus);
     assert_eq!(panel_shortcut(true, true), Shortcut::Close);
 }
+
+#[test]
+fn reader_drawer_uses_rail_visibility_in_mail_even_without_a_message() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.demo = false;
+    shell.pane_off = false;
+    shell.assistant_configured = false;
+    assert!(!shell.reader_drawer_on());
+
+    shell.assistant_configured = true;
+    shell.reader.clear(0);
+    assert!(shell.reader_drawer_on());
+    shell.reader.shown = rp::Shown::Ready;
+    assert!(shell.reader_drawer_on());
+
+    shell.view = RailItem::Calendar;
+    assert!(shell.assistant_rail_on());
+    assert!(!shell.reader_drawer_on());
+}

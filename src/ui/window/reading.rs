@@ -52,6 +52,7 @@ pub enum Pick {
 pub enum Cmd {
     Compose(Kind),
     Assistant,
+    ReaderTool(Tool),
     Mail(String),
     Move,
     CopyAccount,
@@ -1164,6 +1165,16 @@ impl Shell {
             Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).enabled(enabled("tag")),
             Item::new(d(Cmd::Phish), "Report p&hishing\u{2026}").icon(icons::SHIELD).sep(),
         ];
+        let message = menu_message(&ids, |id| mail::email(id), self.rx.msg.as_deref());
+        for t in self.reader.hidden_tools().filter(|t| !matches!(t, Tool::Move | Tool::Tag)) {
+            let label = match t {
+                Tool::Star if message.as_ref().is_some_and(|m| m["keywords"]["$flagged"] == true) => "Unstar",
+                Tool::Unread if message.as_ref().is_some_and(|m| m["keywords"]["$seen"] != true) => "Mark as read",
+                Tool::Spam if mail::acting_role(folder, &ids) == "junk" => "Not spam",
+                _ => t.label(),
+            };
+            items.push(Item::new(d(Cmd::ReaderTool(t)), label).icon(t.icon()).enabled(self.shared_tool_error(t).is_none()));
+        }
         if let Some(id) = ids.first().filter(|id| self.can_write_row(id)) {
             let pinned = mail::email(id).is_some_and(|m| m["keywords"]["$pinned"] == true);
             items.push(Item::new(d(Cmd::Mail(if pinned { "unpin" } else { "pin" }.into())),
@@ -1326,6 +1337,8 @@ impl Shell {
             }
             Cmd::Mail(a) => { if let Some(ids) = live { self.act(cx, ids, &a, expand); } }
             Cmd::Assistant => self.ai_toggle(cx),
+            Cmd::ReaderTool(t) if self.reader.guard.is_open(reader_id) => self.tool(cx, t),
+            Cmd::ReaderTool(_) => {}
             Cmd::Move => { self.rx.menu_for = ids.clone(); self.open_picker_for(cx, ids, expand); }
             Cmd::CopyAccount | Cmd::CopyFolders(_) => {}
             Cmd::CopyTo(dest) => self.ask_copy_messages(cx, ids, dest, expand),

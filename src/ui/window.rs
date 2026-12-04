@@ -101,7 +101,7 @@ pub enum Fid {
     EmptyAction,
     TransferCancel,
     GTitle, GRail, GSide, GList, GReader, GAssistant, GSign,
-    Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader, Assistant,
+    Search, Rail(RailItem), Head, Compose, Tree, Fold, List, Reader, Assistant, AssistantDrawer,
     /// A part of the sign-in form.
     Sign(signin::Part),
     /// A part of the composer.
@@ -145,6 +145,7 @@ enum Target {
     RowControl(usize, mlist::RowAction),
     /// A button of the reader's toolbar.
     Tool(Tool),
+    AssistantDrawer,
     /// Another part of the reader (banner buttons, cards, conversation rows).
     Part(rp::Part),
     /// A part of the sign-in form.
@@ -541,6 +542,12 @@ impl Shell {
             let (mail, grip, panel) = layout::assistant_frame(f.content, width, other);
             f.assistant = panel;
             f.assistant_grip = grip;
+            if self.reader_drawer_on() {
+                for r in [&mut f.assistant, &mut f.assistant_grip] {
+                    r.y += self.m.toolbar_h;
+                    r.h = (r.h - self.m.toolbar_h).max(0.0);
+                }
+            }
             if self.pane_off {
                 f.list = mail;
                 f.reader = mail;
@@ -1810,7 +1817,11 @@ impl Shell {
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
         if !self.pane_off && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
-        if self.reader_shown() && f.reader.contains(x, y) {
+        let reader_bar = self.reader_drawer_bar(&f);
+        if reader_bar.is_some_and(|bar| rp::assistant_drawer_rect(bar).contains(x, y)) {
+            return Some(Target::AssistantDrawer);
+        }
+        if self.reader_shown() && (f.reader.contains(x, y) || reader_bar.is_some_and(|bar| bar.contains(x, y))) {
             if self.reader.on_reply_menu(x, y) { return Some(Target::Part(rp::Part::ReplyMenu)); }
             if let Some(t) = self.reader.tool_at(x, y) { return Some(Target::Tool(t)); }
             if let Some(p) = self.reader.part_at(x, y) { return Some(Target::Part(p)); }
@@ -1877,6 +1888,7 @@ impl Shell {
             Target::TreeRow(i) => self.tree.outline.rect(side.tree, self.m.row_pitch, self.tree_scroll, i)?,
             Target::ListRow(r) | Target::RowControl(r, _) => self.mlist.row_rect(self.list_body(&f), r)?,
             Target::Tool(t) => self.reader.tool_rect(t)?.inset(-2.0),
+            Target::AssistantDrawer => rp::assistant_drawer_rect(self.reader_drawer_bar(&f)?).inset(-2.0),
             Target::Part(rp::Part::ReplyMenu) => self.reader.tool_rect(Tool::ReplyAll)?.inset(-2.0),
             Target::Part(p) => self.reader.part_rect(p)?.inset(-2.0),
             Target::Sign(p) => self.signin.rect(p)?.inset(-4.0),
@@ -2033,6 +2045,8 @@ impl Shell {
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
             Target::Rail(RailItem::Assistant) if self.assistant_rail_on() => self.ai_toggle(cx),
+            Target::AssistantDrawer if self.reader_drawer_on() => self.ai_toggle(cx),
+            Target::AssistantDrawer => {},
             Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
             Target::Rail(RailItem::Settings) => self.open_settings(),
             Target::Rail(RailItem::Files) => self.open_files(),
@@ -2279,6 +2293,9 @@ impl Shell {
             _ => match focused {
                 Some(Fid::List) => self.list_key(cx, &name, k.mods),
                 Some(Fid::Reader) => self.reader_key(cx, &name, k.mods),
+                Some(Fid::AssistantDrawer) if plain && !k.repeat && matches!(name, KeyName::Enter | KeyName::Space) => {
+                    self.activate(cx, Target::AssistantDrawer);
+                }
                 Some(Fid::Sign(p)) => self.sign_key(cx, p, &name),
                 Some(Fid::Tree) if !self.folded() => self.tree_key(cx, &name),
                 Some(Fid::Tree) => self.strip_key(cx, &name),
@@ -3046,6 +3063,7 @@ impl Shell {
         let files_side = files_side || (admin_view && !folded);
         let assistant = self.ai_visible();
         let assistant_rail = self.assistant_rail_on();
+        let assistant_drawer = self.reader_drawer_on();
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -3071,6 +3089,7 @@ impl Shell {
         }
         if empty_action { f.add_in_group(Fid::GList, Fid::EmptyAction); }
         if reader { f.add_in_group(Fid::GReader, Fid::Reader); }
+        if assistant_drawer { f.add_in_group(Fid::GReader, Fid::AssistantDrawer); }
         if assistant { f.add_in_group(Fid::GAssistant, Fid::Assistant); }
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
@@ -3113,6 +3132,7 @@ impl Shell {
             Fid::List if self.mlist.sel.cursor().is_some() => None,
             Fid::List => Some(f.list.inset(4.0)),
             Fid::Reader => Some(f.reader.inset(4.0)),
+            Fid::AssistantDrawer => self.reader_drawer_bar(&f).map(rp::assistant_drawer_rect),
             Fid::ListHead(p) => self.head_rect(p),
             Fid::EmptyAction => self.empty_btn,
             Fid::PageTools => self.page_tool().map(|t| t.2),
@@ -3490,10 +3510,11 @@ impl Shell {
             crate::avatars::clear_surface(crate::avatars::Surface::Reader);
             p.fill(f.reader, pal.page);
             states::reader_skeleton(p, &pal, f.reader);
-        } else if self.reader_shown() && meets(damage, f.reader) {
+        } else if self.reader_shown() && (meets(damage, f.reader) || self.reader_drawer_bar(f).is_some_and(|bar| meets(damage, bar))) {
             let (px, py) = self.content_pointer();
             let look = rp::Look {
                 toolbar: self.toolbar,
+                assistant_bar: self.reader_drawer_bar(f),
                 back: self.reading,
                 focused: self.focus.is_focused(Fid::Reader) && focused,
                 pointer_in: f.reader.contains(px, py),
@@ -3704,15 +3725,18 @@ impl App for Shell {
         let root = tree.root();
         let mut children = Vec::new();
         let mut focus = root;
-        let item = RailItem::Assistant;
-        if let Some(r) = self.focus_rect(cx, Fid::Rail(item)).filter(|_| self.assistant_rail_on()) {
-            let id = a11y::id("rail.assistant");
-            let mut node = a11y::button(item.label(), "", r, self.modal_open() || self.cal_modal());
+        for (fid, label, author) in [
+            (Fid::Rail(RailItem::Assistant), RailItem::Assistant.label(), "rail.assistant"),
+            (Fid::AssistantDrawer, "Assistant panel", "reader.assistant"),
+        ] {
+            let Some(r) = self.focus_rect(cx, fid) else { continue };
+            let id = a11y::id(author);
+            let mut node = a11y::button(label, "", r, self.modal_open() || self.cal_modal());
             node.set_toggled(if self.ai_visible() { Toggled::True } else { Toggled::False });
             node.set_keyboard_shortcut(super::tips::ASSISTANT_KEY);
             tree.add(id, node);
             children.push(id);
-            if self.focus.is_focused(Fid::Rail(item)) { focus = id; }
+            if self.focus.is_focused(fid) { focus = id; }
         }
         tree.add(root, a11y::window(cx.title(), cx.scale(), children));
         focus
@@ -3743,13 +3767,16 @@ impl App for Shell {
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         if let Event::Action(action) = &event {
             use mdshared_ui::a11y::{self, accesskit::Action};
-            if action.target_node == a11y::id("rail.assistant") && self.assistant_rail_on()
-                && !self.modal_open() && !self.cal_modal() {
-                let item = RailItem::Assistant;
+            let control = if action.target_node == a11y::id("reader.assistant") && self.reader_drawer_on() {
+                Some((Fid::AssistantDrawer, Target::AssistantDrawer))
+            } else if action.target_node == a11y::id("rail.assistant") && self.assistant_rail_on() {
+                Some((Fid::Rail(RailItem::Assistant), Target::Rail(RailItem::Assistant)))
+            } else { None };
+            if let Some((fid, target)) = control.filter(|_| !self.modal_open() && !self.cal_modal()) {
                 match action.action {
-                    Action::Click => self.activate(cx, Target::Rail(item)),
+                    Action::Click => self.activate(cx, target),
                     Action::Focus => {
-                        self.focus.focus(Fid::Rail(item));
+                        self.focus.focus(fid);
                         self.focus.key_used();
                     }
                     _ => return,
@@ -4241,7 +4268,8 @@ impl App for Shell {
                 let hot = matches!(self.hover, Some(Target::SideGrip)) || self.side.dragging();
                 splitter::draw(p, &pal, self.side.rects(layout::body(w, h, &self.m), Axis::Horizontal), Axis::Horizontal, hot);
             }
-            if meets(damage, f.mail_area()) {
+            let assistant_bar = self.reader_drawer_bar(&f);
+            if meets(damage, f.mail_area()) || assistant_bar.is_some_and(|bar| meets(damage, bar)) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
                 self.draw_content(p, &f, damage, focused, hc, cx.anim());
                 self.motion_content(cx, p);
@@ -4251,6 +4279,11 @@ impl App for Shell {
             if meets(damage, f.assistant) && f.assistant.w > 0.0 {
                 self.draw_ai(cx, p, &f);
                 self.sync_ime(cx);
+            }
+            if let Some(bar) = assistant_bar.filter(|bar| meets(damage, *bar)) {
+                let rect = rp::assistant_drawer_rect(bar);
+                self.button_fill(p, rect, Target::AssistantDrawer, self.ai_visible());
+                p.icon(icons::SIDEBAR_RIGHT, self.m.icon, rect.cx(), rect.cy(), pal.text);
             }
             if meets(damage, f.content) || damage.y < f.content.y { self.draw_content_edge(p, &f); }
             if self.dock_shown() {

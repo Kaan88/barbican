@@ -403,7 +403,7 @@ pub enum Shown {
 pub enum Tool { Back, Reply, ReplyAll, Forward, Archive, Delete, Spam, Move, Tag, Unread, Star, Newer, Older, More }
 
 impl Tool {
-    fn icon(self) -> &'static str {
+    pub(super) fn icon(self) -> &'static str {
         match self {
             Tool::Back => icons::BACK,
             Tool::Reply | Tool::ReplyAll => {
@@ -766,6 +766,10 @@ impl Reader {
 
     pub fn tool_rect(&self, t: Tool) -> Option<Rect> { self.geo.tools.iter().find(|(x, _)| *x == t).map(|(_, r)| *r) }
 
+    pub(super) fn hidden_tools(&self) -> impl Iterator<Item = Tool> + '_ {
+        TOOLS.into_iter().filter(|&t| t != Tool::More && self.tool_rect(Tool::More).is_some() && self.tool_rect(t).is_none())
+    }
+
     pub fn view(&self) -> Rect { self.geo.view }
 
     /// The pane's other part at a point (banner buttons, cards, conversation rows).
@@ -982,6 +986,8 @@ impl Clamped for mdshared_ui::viewport::Viewport {
 /// How the pane is drawn just now.
 pub struct Look {
     pub toolbar: ToolbarAt,
+    /// The top bar shared with the Assistant drawer, ending at the content's right edge.
+    pub assistant_bar: Option<Rect>,
     /// The pane is off and the message took the list's place: a Back button leads the toolbar.
     pub back: bool,
     pub focused: bool,
@@ -998,6 +1004,13 @@ pub struct Look {
 const WEB_MARGIN: f32 = 16.0;
 
 const TOOLS: [Tool; 13] = [Tool::Reply, Tool::ReplyAll, Tool::Forward, Tool::Archive, Tool::Delete, Tool::Spam, Tool::Move, Tool::Tag, Tool::Unread, Tool::Star, Tool::Newer, Tool::Older, Tool::More];
+const TOOL_SIZE: f32 = 32.0;
+const TOOL_GAP: f32 = 2.0;
+const TOOL_INSET: f32 = 8.0;
+
+pub(super) fn assistant_drawer_rect(bar: Rect) -> Rect {
+    Rect::new(bar.right() - TOOL_INSET - TOOL_SIZE, bar.cy() - TOOL_SIZE / 2.0, TOOL_SIZE, TOOL_SIZE)
+}
 
 /// Which buttons get their label first when "Show toolbar labels" is on and not all fit: the
 /// mockups' two (Reply, Move), then the most used.
@@ -1008,7 +1021,7 @@ const LABEL_ORDER: [Tool; 10] = [Tool::Reply, Tool::Move, Tool::Archive, Tool::D
 /// gets its label while there is room, in [`LABEL_ORDER`]; the second value is those buttons.
 fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool) -> (Vec<(Tool, Rect)>, Vec<Tool>) {
     let mut out = Vec::new();
-    let btn = 32.0;
+    let btn = TOOL_SIZE;
     let y = bar.cy() - btn / 2.0;
     // the kit's `.cmdbar`: 8 px padding, 2 px between buttons, a 13 px gap with a rule between the groups;
     // a button with a label is 1 + 10 + icon 16 + 6 + the label + 10 + 1 (a menu one has a 12 px chevron and a 6 px gap more)
@@ -1019,7 +1032,12 @@ fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool) ->
     };
     let tools: Vec<Tool> = back.then_some(Tool::Back).into_iter().chain(TOOLS.iter().copied().take(10)).collect();
     // the right group's left edge, and the room the left group has without labels
-    let rx_end = bar.right() - 8.0 - 3.0 * btn - 3.0 * 2.0;
+    let back_w = if back { width(p, Tool::Back, false) + TOOL_GAP } else { 0.0 };
+    let right = [Tool::More, Tool::Older, Tool::Newer];
+    let n_right = right.iter().enumerate().take_while(|(i, _)| {
+        *i == 0 || bar.w >= 2.0 * TOOL_INSET + back_w + (*i + 1) as f32 * (btn + TOOL_GAP)
+    }).count();
+    let rx_end = bar.right() - TOOL_INSET - n_right as f32 * (btn + TOOL_GAP);
     let mut plain = bar.x + 8.0;
     for &t in &tools {
         if matches!(t, Tool::Reply | Tool::Archive | Tool::Move) && plain > bar.x + 8.0 { plain += 11.0; }
@@ -1041,7 +1059,7 @@ fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool) ->
         x += w + 2.0;
     }
     let mut rx = bar.right() - 8.0;
-    for t in [Tool::More, Tool::Older, Tool::Newer] {
+    for &t in &right[..n_right] {
         rx -= btn;
         out.push((t, Rect::new(rx, y, btn, btn)));
         rx -= 2.0;
@@ -1311,6 +1329,20 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut R
     let t0 = Instant::now();
     let fresh = rd.fresh;
     draw_pane(p, cols, m, area, rd, look, sender_look);
+    let top_tools = look.toolbar == ToolbarAt::Top && !rd.is_empty();
+    if top_tools || look.assistant_bar.is_some() {
+        let bar = look.assistant_bar.unwrap_or(Rect::new(area.x, area.y, area.w, m.toolbar_h));
+        p.fill(bar, cols.pal.page);
+        if top_tools {
+            let tools_bar = if look.assistant_bar.is_some() {
+                Rect::new(bar.x, bar.y, (bar.w - TOOL_SIZE - TOOL_GAP).max(0.0), bar.h)
+            } else { bar };
+            let (tools, labelled) = toolbar(p, m, tools_bar, look.back, look.labels);
+            rd.geo.tools = tools;
+            draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
+        }
+        p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), cols.pal.line);
+    }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     rd.draw_ms = Some(ms);
     // a new body's first frame: shaping, its lines and the paint (the long-mail timing)
@@ -1340,14 +1372,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // the toolbar on top, or under the subject
     let top = look.toolbar == ToolbarAt::Top;
     let mut view = area;
-    if top {
-        let bar = Rect::new(area.x, area.y, area.w, m.toolbar_h);
-        // the same in a conversation as for one message (Settings > Show toolbar labels)
-        let (tools, labelled) = toolbar(p, m, bar, look.back, look.labels);
-        rd.geo.tools = tools;
-        draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
-        p.fill(Rect::new(area.x, bar.bottom() - 1.0, area.w, 1.0), pal.line);
-        view = Rect::new(area.x, bar.bottom(), area.w, (area.h - m.toolbar_h).max(0.0));
+    if top || look.assistant_bar.is_some() {
+        view = Rect::new(area.x, area.y + m.toolbar_h, area.w, (area.h - m.toolbar_h).max(0.0));
     }
     rd.geo.view = view;
     rd.geo.parts.clear();
