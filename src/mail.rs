@@ -2233,11 +2233,22 @@ fn ask_once_at(key: &str, ask: bool, now: std::time::Instant, question: impl FnO
     })
 }
 
+pub(crate) fn delete_reason(role: &str) -> Option<crate::jmap::DeleteReason> {
+    use crate::jmap::DeleteReason;
+    if crate::settings::str_pref("deleteAction", "trash") == "permanent" { return Some(DeleteReason::Setting); }
+    (role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false)))
+        .then(|| DeleteReason::FolderRole(role.into()))
+}
+
+pub(crate) fn delete_confirmation(id: &str, role: &str) -> Option<crate::jmap::DeleteConfirmation> {
+    let message = email(id).or_else(|| conv_message(id))?;
+    crate::jmap::DeleteConfirmation::new(&message, delete_reason(role)?)
+}
+
 /// Whether deleting from a folder of this role is for good (Trash; Junk with
 /// permanentlyDeleteJunk; anywhere with deleteAction "permanent").
 pub fn delete_destroys(role: &str) -> bool {
-    role == "trash" || (role == "junk" && crate::settings::bool_pref("permanentlyDeleteJunk", false))
-        || crate::settings::str_pref("deleteAction", "trash") == "permanent"
+    delete_reason(role).is_some()
 }
 
 /// One question for an action on a selection split by folder role (a view over several
@@ -2294,12 +2305,15 @@ pub struct ApplyPlan {
     pub move_scope: Vec<(String, String)>,
     pub failures: Vec<(String, String)>,
     pub restore_patches: HashMap<String, Value>,
+    /// The mailbox the conversation action put each message in.
+    pub restore_destinations: HashMap<String, Value>,
     /// The server's ids of the messages.
     pub ids: Vec<String>,
     /// The shared/group account the rows came from (unified inbox), if any.
     pub shared: Option<String>,
     /// Delete for good (in Trash; in Junk with permanentlyDeleteJunk).
     pub permanent: bool,
+    pub(crate) confirmed_delete: Vec<(String, crate::jmap::DeleteConfirmation)>,
     /// Move a delete to Trash and mark it read in the same shared write.
     pub read_after: bool,
     /// (id, receivedAt) for archiving into year / month folders.
@@ -2320,6 +2334,9 @@ pub struct ApplyPlan {
 pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> ApplyPlan {
     let current_role = acting_role(folder, ids);
     let permanent = action == "delete" && delete_destroys(&current_role);
+    let confirmed_delete = if permanent {
+        ids.iter().filter_map(|id| Some((crate::unified::real_id(id).to_string(), delete_confirmation(id, &current_role)?))).collect()
+    } else { Vec::new() };
     // rows of a shared/group account (unified inbox) go out with that account's id
     let shared = ids.first().and_then(|i| shared_account(i));
     let next_snapshot = next_after(open, selection);
@@ -2352,8 +2369,8 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
         }
     }
     let read_after = action == "delete" && !permanent && crate::settings::str_pref("deleteAction", "trash") == "trash-and-read";
-    ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, read_after, received, archive_mode, removed, close_reader, open_next,
-        expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new() }
+    ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, confirmed_delete, read_after, received, archive_mode, removed, close_reader, open_next,
+        expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new(), restore_destinations: HashMap::new() }
 }
 
 /// The keyword (and the value it is set to) a mark or tag action changes.
@@ -2584,15 +2601,18 @@ pub fn conversation_move_scope(ids: &[String]) -> Vec<(String, String)> {
 pub fn replaces_mailboxes(action: &str) -> bool { matches!(action, "delete" | "spam" | "notspam") }
 
 pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
+    if p.permanent && p.action == "delete" {
+        let scoped = p.shared.as_deref().filter(|account| *account != c.account).map(|account| c.scoped(account));
+        let client = scoped.as_ref().unwrap_or(c);
+        p.failures = permanent_failures(client, p);
+        return Ok(());
+    }
     if !p.expanded { return apply_remote(c, p); }
     if let Some((keyword, on)) = action_keyword(&p.action) {
         let path = crate::jmap::keyword_path(&keyword);
         let updates: Vec<_> = p.ids.iter().map(|id| (id.clone(), json!({path.clone(): if on { json!(true) } else { Value::Null }}))).collect();
         p.failures = c.email_set_report(&updates, &[]);
-    } else if p.permanent {
-        let messages = conversation_source_messages(c, p)?;
-        let ids = messages.into_iter().filter_map(|(m, _)| m["id"].as_str().map(String::from)).collect::<Vec<_>>();
-        p.failures.extend(c.email_set_report(&[], &ids));
+
     } else if crate::undo::moves(&p.action) || p.action.starts_with("moveto:") {
         scoped_move(c, p)?;
     } else { return apply_remote(c, p); }
@@ -2642,7 +2662,6 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
     };
     let read_after = p.read_after;
     let replace_mailboxes = replaces_mailboxes(action);
-    let restore_memberships = matches!(action, "delete" | "spam");
     let archive = action == "archive";
     let marks: &[(&str, bool)] = match action {
         "spam" => &[("$junk", true), ("$notjunk", false)],
@@ -2659,12 +2678,8 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
         if replace_mailboxes {
             let destination = json!({target: true});
             if message["mailboxIds"] != destination {
-                changes.insert("mailboxIds".into(), destination);
-                if restore_memberships {
-                    restore = restore_mailbox_memberships(&message["mailboxIds"], target);
-                } else {
-                    restore.insert("mailboxIds".into(), message["mailboxIds"].clone());
-                }
+                changes.insert("mailboxIds".into(), destination.clone());
+                restore = restore_mailbox_memberships(&message["mailboxIds"], target);
             }
         } else if &source != target {
             let remove = crate::jmap::mailbox_path(&source);
@@ -2682,8 +2697,10 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
         if !changes.is_empty() {
             updates.push((id.to_string(), Value::Object(changes)));
             p.restore_patches.insert(id.to_string(), Value::Object(restore));
+            p.restore_destinations.insert(id.to_string(), json!(target));
         } else if archive {
             p.restore_patches.insert(id.to_string(), json!({}));
+            p.restore_destinations.insert(id.to_string(), json!(target));
         } else {
             p.failures.push((id.to_string(), "The message is already in the destination folder.".into()));
         }
@@ -2691,22 +2708,35 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
     p.failures.extend(c.email_set_report(&updates, &[]));
     let failures: HashSet<_> = p.failures.iter().map(|(id, _)| id.as_str()).collect();
     p.restore_patches.retain(|id, _| !failures.contains(id.as_str()));
+    p.restore_destinations.retain(|id, _| !failures.contains(id.as_str()));
     Ok(())
+}
+
+fn permanent_failures(c: &Client, p: &ApplyPlan) -> Vec<(String, String)> {
+    let confirmed = p.confirmed_delete.iter().map(|(id, _)| id.as_str()).collect::<HashSet<_>>();
+    let mut failures = c.destroy_confirmed(&p.confirmed_delete);
+    failures.extend(p.ids.iter().filter(|id| !confirmed.contains(id.as_str()))
+        .map(|id| (id.clone(), "The original message folders could not be confirmed.".into())));
+    failures
 }
 
 pub fn apply_remote(c: &Client, p: &ApplyPlan) -> Result<(), String> {
     let ids = &p.ids;
     let check = |r: (usize, Vec<String>)| if r.1.is_empty() { Ok(()) } else { Err(r.1.join("; ")) };
+    if p.permanent && p.action == "delete" {
+        let scoped = p.shared.as_deref().filter(|account| *account != c.account).map(|account| c.scoped(account));
+        let failures = permanent_failures(scoped.as_ref().unwrap_or(c), p);
+        if failures.is_empty() { return Ok(()); }
+        return Err(format!("Skipped {} messages. {}", failures.len(), failures[0].1));
+    }
     if let Some(acct) = &p.shared {
         let action = match p.action.as_str() {
-            "delete" if p.permanent => "destroy",
             "delete" if p.read_after => "trash-read",
             action => action,
         };
         return crate::unified::shared_apply(c, acct, ids, action);
     }
     match p.action.as_str() {
-        "delete" if p.permanent => c.destroy(ids).map(|_| ()),
         "delete" if p.read_after => { check(c.set_keyword(ids, "$seen", true)?)?; check(c.move_to_role(ids, "trash")?) }
         "delete" => check(c.move_to_role(ids, "trash")?),
         "archive" if !p.received.is_empty() => archive_dated(c, &p.received, &p.archive_mode),
@@ -2741,13 +2771,48 @@ pub fn archive_path(received: &str, mode: &str) -> Vec<String> {
 
 #[cfg(test)]
 #[test]
+fn permanent_delete_skips_messages_moved_to_another_mailbox() {
+    let client = Client::fake("https://permanent-delete.example.test", "own", &[], |calls| {
+        let args = &calls[0][1];
+        let tag = &calls[0][2];
+        Ok(vec![match calls[0][0].as_str().unwrap() {
+            "Email/get" => json!(["Email/get", {"state": "fresh", "list": [
+                {"id": "held", "mailboxIds": {"junk": true}},
+                {"id": "moved", "mailboxIds": {"junk": true, "archive": true}}
+            ]}, tag]),
+            "Mailbox/get" => json!(["Mailbox/get", {"list": [{"id": "junk", "role": "junk"}]}, tag]),
+            "Email/set" => {
+                assert_eq!(args["ifInState"], "fresh");
+                assert_eq!(args["destroy"], json!(["held"]));
+                json!(["Email/set", {"destroyed": ["held"]}, tag])
+            }
+            other => panic!("unexpected {other}"),
+        }])
+    });
+    let mut plan = ApplyPlan { action: "delete".into(), ids: vec!["held".into(), "moved".into()], shared: None,
+        permanent: true, confirmed_delete: ["held", "moved"].map(|id| (id.into(),
+            crate::jmap::DeleteConfirmation::new(&json!({"mailboxIds": {"junk": true}}), crate::jmap::DeleteReason::FolderRole("junk".into())).unwrap())).into(),
+        read_after: false, received: vec![], archive_mode: String::new(), removed: true, close_reader: false,
+        open_next: None, expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new(),
+        restore_destinations: HashMap::new() };
+    apply_remote_record(&client, &mut plan).unwrap();
+    assert_eq!(plan.failures.len(), 1);
+    assert_eq!(plan.failures[0].0, "moved");
+}
+
+#[cfg(test)]
+#[test]
 fn shared_trash_and_read_is_one_write_and_a_permanent_plan_only_destroys() {
     let c = Client::fake("https://shared-delete.example.test", "own", &[], |calls| {
         let args = &calls[0][1];
         assert_eq!(args["accountId"], "shared");
         match calls[0][0].as_str().unwrap() {
             "Mailbox/get" => Ok(vec![json!(["Mailbox/get", {"list": [{"id": "trash", "role": "trash"}]}, "0"])]),
-            "Email/set" if args["destroy"] == json!(["hard"]) => Ok(vec![json!(["Email/set", {"destroyed": ["hard"]}, "d"])]),
+            "Email/get" => Ok(vec![json!(["Email/get", {"state": "s", "list": [{"id": "hard", "mailboxIds": {"trash": true}}]}, "g"])]),
+            "Email/set" if args["destroy"] == json!(["hard"]) => {
+                assert_eq!(args["ifInState"], "s");
+                Ok(vec![json!(["Email/set", {"destroyed": ["hard"]}, "set"])])
+            }
             "Email/set" => {
                 assert_eq!(args["update"], json!({"soft": {"mailboxIds": {"trash": true}, "keywords/$seen": true}}));
                 Ok(vec![json!(["Email/set", {"updated": {"soft": null}}, "s"])])
@@ -2756,11 +2821,13 @@ fn shared_trash_and_read_is_one_write_and_a_permanent_plan_only_destroys() {
         }
     });
     let mut plan = ApplyPlan { action: "delete".into(), ids: vec!["soft".into()], shared: Some("shared".into()),
-        permanent: false, read_after: true, received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None,
-        expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new() };
+        permanent: false, confirmed_delete: vec![], read_after: true, received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None,
+        expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new(), restore_destinations: HashMap::new() };
     assert_eq!(apply_remote(&c, &plan), Ok(()));
     plan.ids = vec!["hard".into()];
     plan.permanent = true;
+    plan.confirmed_delete = vec![("hard".into(), crate::jmap::DeleteConfirmation::new(
+        &json!({"mailboxIds": {"trash": true}}), crate::jmap::DeleteReason::FolderRole("trash".into())).unwrap())];
     plan.read_after = false;
     assert_eq!(apply_remote(&c, &plan), Ok(()));
 }

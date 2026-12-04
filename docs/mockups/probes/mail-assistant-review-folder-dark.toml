@@ -18,6 +18,15 @@ ctol = 3
 min = 240
 
 [[probe]]
+id = "assistant.review-details"
+pkg = "M13"
+kind = "present"
+rect = [925, 220, 1250, 480]
+token = "--field"
+ctol = 3
+min = 2500
+
+[[probe]]
 id = "assistant.composer"
 pkg = "M13"
 kind = "color"

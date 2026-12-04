@@ -1,0 +1,31 @@
+mock = "compose-writing"
+theme = "light"
+demo = "mockups"
+steps = ["composer new Ada Fernwood <ada@example.com>", "composer set subject Updated plan", "composer set body Thanks for the plan. Could we meet Friday?", "composer ai", "sleep 0.6", "click 1123 429"]
+
+[[probe]]
+id = "M3a.language-list-fill"
+pkg = "M3a"
+kind = "present"
+rect = [890, 110, 1100, 408]
+token = "--popup"
+ctol = 3
+min = 46000
+
+[[probe]]
+id = "M3a.language-list-text"
+pkg = "M3a"
+kind = "present"
+rect = [910, 87, 997, 394]
+token = "--text"
+ctol = 18
+min = 145
+
+[[probe]]
+id = "M3a.language-selection-check"
+pkg = "M3a"
+kind = "present"
+rect = [887, 56, 913, 84]
+token = "--accent"
+ctol = 62
+min = 2

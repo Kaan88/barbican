@@ -79,6 +79,7 @@ pub(super) fn keep_chosen_from(k: &mut Composer, fallback: usize) {
 /// A message just sent and held by the server: Undo takes it back until `until`.
 pub struct Sent {
     pub submission: String,
+    retry_key: u64,
     pub until: Instant,
     /// What the composer held, to open it again after an undo.
     pub title: String,
@@ -113,6 +114,17 @@ pub struct DemoOut {
     pub gone: std::collections::HashSet<String>,
     /// For each line of `sent`: whether it joined a conversation (an undo takes it out again).
     pub joined: Vec<bool>,
+    fail_undo_restore: bool,
+    fail_send_recovery: bool,
+}
+
+struct PendingSend {
+    gen: u64,
+    seq: u64,
+    outgoing: jmap::Outgoing,
+    delay: u64,
+    at: Option<i64>,
+    snap: Sent,
 }
 
 /// The composer's window state that outlives one composer.
@@ -133,6 +145,9 @@ pub struct CompState {
     pub quit_anyway: Option<Instant>,
     /// Where the status line's Undo link was drawn.
     pub undo_link: Option<Rect>,
+    undo_retry: HashMap<u64, Sent>,
+    send_check: Option<PendingSend>,
+    recovery_send: Option<(jmap::Outgoing, u64)>,
     /// Counts sends: each send's own token (`Composer::sending`).
     pub send_seq: u64,
     /// Why the sending identities could not be read (the From row says it).
@@ -407,8 +422,10 @@ impl Shell {
     pub(super) fn compose_draft(&mut self, cx: &mut Cx<'_, Msg>, m: &serde_json::Value) {
         if !compose::composer_draft(m) { return; }
         // already parked: it comes back from its slot (one composer per draft)
-        if let Some(id) = m["id"].as_str().and_then(|d| self.parked_with_draft(d)) { return self.resume(cx, id); }
-        if self.composer.as_ref().is_some_and(|_| compose::snapshot().draft_id() == m["id"].as_str()) { return cx.request_redraw_all(); }
+        let account = m["__draftAccount"].as_str();
+        if let Some(id) = m["id"].as_str().and_then(|d| self.parked_with_draft(d, account)) { return self.resume(cx, id); }
+        if self.composer.is_some() && compose::snapshot().draft_id() == m["id"].as_str()
+            && self.same_draft_account(compose::draft_account().as_deref(), account) { return cx.request_redraw_all(); }
         if self.composer_busy(cx) { return; }
         if let Some(id) = m["id"].as_str() { self.protect_draft(id); }
         let (o, _) = compose::start_draft(m);
@@ -420,6 +437,11 @@ impl Shell {
             let f = k.saved_form();
             crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
         }
+    }
+
+    pub(super) fn same_draft_account(&self, left: Option<&str>, right: Option<&str>) -> bool {
+        let primary = match &self.session { Session::Live { client, .. } => Some(client.account.as_str()), _ => None };
+        left.or(primary) == right.or(primary)
     }
 
     fn open_composer(&mut self, cx: &mut Cx<'_, Msg>, title: &str, of: &str, o: compose::Opening, reload_ids: bool) {
@@ -460,9 +482,10 @@ impl Shell {
         if images.is_empty() { return; }
         let gen = k.gen;
         let c = client.clone();
+        let reading = c.in_account(compose::draft_account().as_deref());
         std::thread::spawn(move || {
             for (cid, blob, mime) in images {
-                let Ok(bytes) = c.download_capped(&c.account, &blob, &mime, 12 * 1024 * 1024) else { continue };
+                let Ok(bytes) = reading.download_capped(&reading.account, &blob, &mime, 12 * 1024 * 1024) else { continue };
                 let Some(bitmap) = inline_thumbnail(&bytes) else { continue };
                 let client = c.clone();
                 post::hop(move |sh, cx| {
@@ -746,9 +769,11 @@ impl Shell {
     /// Closes the composer (nothing saved here: see `compose_close`).
     fn composer_gone(&mut self, cx: &mut Cx<'_, Msg>) {
         // sent, discarded, or saved and closed: nothing of it needs recovering
-        if let Some(k) = self.composer.take() { if !k.recovery.is_empty() { self.recovery_done(&k.recovery); } }
+        if let Some(k) = self.composer.take() {
+            if !k.recovery.is_empty() { self.recovery_done(&k.recovery, compose::draft_account().as_deref()); }
+        }
         self.refresh_protected_drafts();
-        self.timers.cancel(Timer::Autosave);
+        if !self.recovery_slots_pending() { self.timers.cancel(Timer::Autosave); }
         self.timers.cancel(Timer::SendWait);
         crate::autosave::reset();
         self.focus.focus(if self.list_shown() { Fid::List } else { Fid::Reader });
@@ -1452,6 +1477,11 @@ impl Shell {
         if self.menu.is_some() || self.view != RailItem::Mail { return false; }
         let Some(c) = self.composer.as_mut() else { return false };
         let Some(popup) = c.writing.as_mut() else { return false };
+        if matches!(event, Event::Focus(false) | Event::PressLost { .. } | Event::PointerLeave) {
+            popup.event(cx, event);
+            cx.request_redraw_all();
+            return false;
+        }
         if !matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }
             | Event::Release { .. } | Event::PointerMove { .. } | Event::Wheel { .. }) {
             return false;
@@ -1589,6 +1619,27 @@ impl Shell {
 
     /// Send now (`at` None) or at `at` (Unix ms, schedule send).
     pub(super) fn compose_send(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>) {
+        self.comp.recovery_send = None;
+        self.compose_send_inner(cx, at, None);
+    }
+
+    pub(super) fn send_without_recovery(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, key: u64, at: Option<i64>) {
+        let Some((outgoing, delay)) = self.comp.recovery_send.take() else { return };
+        let Some(k) = self.composer.as_mut().filter(|k| k.gen == gen) else { return };
+        k.sync_body();
+        if compose::content_key(&k.saved_form()) == key {
+            self.compose_send_inner(cx, at, Some((outgoing, delay)));
+        } else {
+            k.note = "The draft changed. Review it before sending.".into();
+            k.note_error = true;
+            cx.request_redraw_all();
+        }
+    }
+
+    pub(super) fn cancel_send_without_recovery(&mut self) { self.comp.recovery_send = None; }
+
+    fn compose_send_inner(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>, approved: Option<(jmap::Outgoing, u64)>) {
+        if self.composer.as_ref().is_some_and(|k| k.sending.is_some()) { return; }
         // nothing sends past the send warnings dialog but its own Send anyway (which closes it first)
         if self.composer.as_ref().is_some_and(composer::modal_open) {
             if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
@@ -1630,12 +1681,20 @@ impl Shell {
             }
             return cx.request_redraw_all();
         }
+        let recovery_account = self.compose_login().0;
         let Some(k) = self.composer.as_mut() else { return };
         k.sync_body();
         k.sugg = None;
         let mut f = k.form();
-        let check = compose::check_send(&mut f, &crate::settings::Settings::load(), at, &k.note);
-        k.show_form(&f);
+        let send_anyway = approved.is_some();
+        let check = match approved {
+            Some((outgoing, delay)) => SendCheck::Go(outgoing, delay),
+            None => {
+                let check = compose::check_send(&mut f, &crate::settings::Settings::load(), at, &k.note);
+                k.show_form(&f);
+                check
+            }
+        };
         match check {
             SendCheck::Queued => { k.busy = Some("Sending\u{2026}"); }
             SendCheck::Stop(why) => {
@@ -1653,7 +1712,24 @@ impl Shell {
                     if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
                 }
             }
-            SendCheck::Go(o, delay) => {
+            SendCheck::Go(mut o, delay) => {
+                if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
+                o.operation_scope = Some(k.recovery.clone());
+                let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &recovery_account, &k.title, &k.of, k.from_index, &o);
+                let write = if self.demo_out.fail_send_recovery {
+                    Err(std::io::Error::other("Recovery write refused by the demo"))
+                } else if matches!(self.session, Session::Live { .. }) { crate::recovery::put(entry) }
+                else { Ok(()) };
+                k.recovery_failed = write.is_err();
+                if write.is_err() && !send_anyway {
+                    k.busy = None;
+                    let gen = k.gen;
+                    let key = compose::content_key(&k.saved_form());
+                    self.comp.recovery_send = Some((o, delay));
+                    self.ask_open(super::folder_menu::Ask::SendWithoutRecovery { gen, key, at });
+                    if self.comp.quitting { self.quit_refused(cx, crate::recovery::WRITE_FAILED); }
+                    return cx.request_redraw_all();
+                }
                 k.busy = Some("Sending\u{2026}");
                 k.note.clear();
                 k.ghost = None;
@@ -1662,6 +1738,7 @@ impl Shell {
                 let style = settings::bool_pref(crate::smart_compose::PREF, true).then(|| crate::smart_compose::observe_sent(&k.own_text(), &k.sender_name(), &compose::signature_text(k.from_index))).flatten();
                 let snap = Sent {
                     submission: String::new(),
+                    retry_key: 0,
                     until: Instant::now(),
                     title: k.title.clone(),
                     of: k.of.clone(),
@@ -1682,14 +1759,7 @@ impl Shell {
                 match &self.session {
                     Session::Live { client, .. } => {
                         let c = client.clone();
-                        self.timers.arm(Timer::SendWait, cx.now());
-                        std::thread::spawn(move || {
-                            let r = c.send_message(&o);
-                            post::hop(move |sh, cx| {
-                                if !sh.is_live(&c) { return; }
-                                sh.sent(cx, gen, seq, r, delay, at, snap);
-                            });
-                        });
+                        self.run_live_send(cx, c, PendingSend { gen, seq, outgoing: o, delay, at, snap });
                     }
                     // guarded by `compose_offline`: nothing goes out
                     Session::Restoring | Session::SignIn(_) => {}
@@ -1708,6 +1778,35 @@ impl Shell {
             }
         }
         cx.request_redraw_all();
+    }
+
+    fn run_live_send(&mut self, cx: &mut Cx<'_, Msg>, c: Arc<jmap::Client>, pending: PendingSend) {
+        self.timers.arm(Timer::SendWait, cx.now());
+        std::thread::spawn(move || {
+            let writing = c.in_account(pending.outgoing.mail_account.as_deref());
+            let result = writing.send_message(&pending.outgoing);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) || crate::autosave::gen() != pending.gen { return; }
+                if result.as_ref().is_err_and(|error| error == crate::mail_operations::SEND_UNKNOWN) {
+                    if let Some(k) = sh.composer.as_mut() {
+                        k.busy = Some(crate::mail_operations::SEND_UNKNOWN);
+                        k.note = crate::mail_operations::SEND_UNKNOWN.into();
+                        k.note_error = false;
+                    }
+                    sh.status = crate::mail_operations::SEND_UNKNOWN.into();
+                    sh.comp.send_check = Some(pending);
+                    sh.timers.arm_in(Timer::SendWait, cx.now(), Duration::from_secs(8));
+                    cx.request_redraw_all();
+                    return;
+                }
+                let acknowledge = result.is_ok();
+                let scope = pending.outgoing.operation_scope;
+                sh.sent(cx, pending.gen, pending.seq, result, pending.delay, pending.at, pending.snap);
+                if let Some(scope) = scope.filter(|scope| acknowledge && crate::recovery::remove_checked(scope).is_ok()) {
+                    writing.acknowledge_mail_operation("send", &scope);
+                }
+            });
+        });
     }
 
     fn sent(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, seq: u64, r: Result<Option<String>, String>, delay: u64, at: Option<i64>, mut snap: Sent) {
@@ -1729,6 +1828,7 @@ impl Shell {
                     _ if at.is_some() => { learn_style(&snap); self.status = compose::scheduled_toast(at.unwrap_or(0)) }
                     Some(s) if delay > 0 && !late => {
                         snap.submission = s;
+                        snap.retry_key = seq;
                         snap.until = Instant::now() + Duration::from_secs(delay);
                         // a send still held before it can no longer be taken back: it counts now
                         if let Some(old) = self.undo.take() { learn_style(&old); }
@@ -1745,27 +1845,30 @@ impl Shell {
                 self.conv_after_send(cx);
             }
             Err(e) => {
+                let note = if e.starts_with("The earlier version was sent.") { e } else { format!("Not sent: {e}") };
                 match self.composer.as_mut().filter(|_| ours) {
-                    Some(k) => { k.busy = None; k.sending = None; k.note = format!("Not sent: {e}"); k.note_error = true; }
-                    None => self.status = format!("Not sent: {e}"),
+                    Some(k) => { k.busy = None; k.sending = None; k.note = note.clone(); k.note_error = true; }
+                    None => self.status = note.clone(),
                 }
-                if self.comp.quitting && ours { self.quit_refused(cx, "The message was not sent"); }
+                if self.comp.quitting && ours { self.quit_refused(cx, &note); }
             }
         }
         self.quit_when_done(cx);
         cx.request_redraw_all();
     }
 
-    /// A send went unanswered for a minute: the composer is given back, saying the message
-    /// may still go out (a late answer is then only reported).
+    /// An unanswered send stays attached to its composer while we wait for the worker or
+    /// repeat the read-only reconciliation of an uncertain submission.
     pub(super) fn send_wait_tick(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(k) = self.composer.as_mut() else { return };
-        if k.sending.take().is_none() { return; }
-        k.busy = None;
-        k.note = "No answer from the server. The message may still go out: look in Sent before sending it again.".into();
-        k.note_error = true;
-        crate::autosave::finish(crate::autosave::gen(), None);
-        if self.comp.quitting { self.quit_refused(cx, "The message got no answer from the server"); }
+        if let (Some(pending), Session::Live { client, .. }) = (self.comp.send_check.take(), &self.session) {
+            self.run_live_send(cx, client.clone(), pending);
+            return;
+        }
+        let Some(k) = self.composer.as_mut().filter(|k| k.sending.is_some()) else { return };
+        k.busy = Some(crate::mail_operations::SEND_UNKNOWN);
+        k.note = crate::mail_operations::SEND_UNKNOWN.into();
+        k.note_error = false;
+        if self.comp.quitting { self.quit_refused(cx, crate::mail_operations::SEND_UNKNOWN); }
         cx.request_redraw_all();
     }
 
@@ -1803,15 +1906,7 @@ impl Shell {
         self.status = "Undoing\u{2026}".into();
         match &self.session {
             Session::Live { client, .. } => {
-                let c = client.clone();
-                let sub = u.submission.clone();
-                std::thread::spawn(move || {
-                    let r = c.cancel_submission(&sub);
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        sh.undone(cx, r, u);
-                    });
-                });
+                self.cancel_held_send(client.clone(), u);
             }
             // guarded by `compose_offline`: nothing goes out
             Session::Restoring | Session::SignIn(_) => {}
@@ -1821,31 +1916,66 @@ impl Shell {
                 if self.demo_out.joined.pop() == Some(true) {
                     if let Some(m) = self.demo_out.thread.pop() { if let Some(i) = m["id"].as_str() { self.demo_out.gone.insert(i.to_string()); } }
                 }
-                self.undone(cx, Ok(None), u);
+                let result = if std::mem::take(&mut self.demo_out.fail_undo_restore) {
+                    Err("Drafts restore failed. The server kept the message.".into())
+                } else { Ok(None) };
+                self.undone(cx, result, u);
             }
         }
         cx.request_redraw_all();
         true
     }
 
+    fn cancel_held_send(&mut self, c: Arc<jmap::Client>, u: Sent) {
+        std::thread::spawn(move || {
+            let r = c.cancel_submission(&u.submission);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                sh.undone(cx, r, u);
+            });
+        });
+    }
+
+    pub(super) fn retry_undo_send(&mut self, cx: &mut Cx<'_, Msg>, key: u64) {
+        let Some(u) = self.comp.undo_retry.remove(&key) else { return };
+        self.hide_send_restore_retry(key);
+        if !self.undo_offered() { self.status = "Checking the canceled message…".into(); }
+        match &self.session {
+            Session::Live { client, .. } => self.cancel_held_send(client.clone(), u),
+            Session::Demo { .. } => self.undone(cx, Ok(Some(jmap::DraftLocation {
+                account: "demo".into(), id: format!("demo-restored-{key}"),
+            })), u),
+            Session::Restoring | Session::SignIn(_) => {}
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn clear_send_restore(&mut self) {
+        for (key, _) in std::mem::take(&mut self.comp.undo_retry) { self.hide_send_restore_retry(key); }
+        self.comp.send_check = None;
+        self.comp.recovery_send = None;
+    }
+
     /// The send was taken back: the server put the message back in Drafts as `draft` (its id).
-    fn undone(&mut self, cx: &mut Cx<'_, Msg>, r: Result<Option<String>, String>, u: Sent) {
+    fn undone(&mut self, cx: &mut Cx<'_, Msg>, r: Result<Option<jmap::DraftLocation>, String>, u: Sent) {
         match r {
             Ok(draft) => {
-                self.status = "Sending undone.".into();
+                let keep_undo = self.undo_offered();
+                if !keep_undo { self.status = "Sending undone.".into(); }
                 // the reply leaves the open conversation again
                 self.conv_after_send(cx);
                 let mut o = compose::Opening::default();
                 [o.to, o.cc, o.bcc, o.subject] = u.fields.clone();
                 if self.composer.is_some() {
                     // opened meanwhile (the hop came late): the message stays in Drafts
-                    self.status = if draft.is_some() { "Sending undone: the message is in Drafts.".into() } else { "Sending undone, but the server kept no draft of it.".into() };
+                    if !keep_undo { self.status = "Sending undone. The message is in Drafts.".into(); }
                     return cx.request_redraw_all();
                 }
                 // the composer again with what it was sent with: threading, attachments,
                 // identities and From; the draft is the one the server restored
                 compose::restore(u.state);
                 let _ = compose::take_draft_id();
+                if let Some(location) = &draft { compose::set_draft_location(location, crate::autosave::gen()); }
                 crate::rte::set_doc(u.doc);
                 self.open_composer(cx, &u.title, &u.of, o, false);
                 if let Some(k) = self.composer.as_mut() {
@@ -1856,9 +1986,7 @@ impl Shell {
                     k.from_chosen = true;
                     k.from_addr = compose::from_address(u.from_index as i32);
                     k.from_id = compose::identity_id_at(u.from_index);
-                    let gen = k.gen;
-                    if let Some(id) = &draft {
-                        compose::set_draft_id(id, gen);
+                    if draft.is_some() {
                         let f = k.saved_form();
                         crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
                     }
@@ -1867,22 +1995,40 @@ impl Shell {
                 // no draft came back: save one now, or a Close would keep nothing
                 if draft.is_none() { self.compose_save(cx, false); }
             }
-            Err(e) => self.status = format!("Could not undo: {e}"),
+            Err(e) if e == "The message has already been sent." => {
+                learn_style(&u);
+                if !self.undo_offered() { self.status = e; }
+            }
+            Err(e) => {
+                let error = format!("Could not undo: {e}");
+                if !self.undo_offered() { self.status = error.clone(); }
+                let key = u.retry_key;
+                self.offer_send_restore_retry(key, &error);
+                self.comp.undo_retry.insert(key, u);
+            }
         }
         cx.request_redraw_all();
     }
 
     /// The autosave tick: a draft is saved two seconds after the last change.
     pub(super) fn autosave_tick(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(k) = self.composer.as_mut() else { return };
+        self.recovery_slots_tick(cx);
+        let Some(k) = self.composer.as_mut() else {
+            if !self.recovery_slots_pending() { self.timers.cancel(Timer::Autosave); }
+            return;
+        };
         // the bin's first press waits only so long
         if k.discard_armed.is_some_and(|(t, _)| t.elapsed() >= composer::DISCARD_ARM) && k.disarm() { cx.request_redraw_all(); }
         k.sync_body();
         let f = k.saved_form();
         let key = crate::autosave::current_key(compose::cheap_key(&f), || compose::content_key(&f));
-        let due = crate::autosave::tick_due(key, k.busy == Some("Sending\u{2026}")) && compose::worth_autosaving(&f);
+        let sending = k.sending.is_some() || k.busy == Some("Sending\u{2026}")
+            || matches!(self.fm.ask, Some(super::folder_menu::Ask::SendWithoutRecovery { .. }));
+        let due = crate::autosave::tick_due(key, sending) && compose::worth_autosaving(&f);
         // while the server lacks it, the text is kept on this machine too (`crate::recovery`)
+        let was_failed = k.recovery_failed;
         self.recovery_tick(key, &f);
+        if self.composer.as_ref().is_some_and(|k| was_failed != k.recovery_failed) { cx.request_redraw_all(); }
         if due { self.compose_save(cx, false); }
     }
 
@@ -1902,7 +2048,9 @@ impl Shell {
             compose::SaveStep::Nothing => self.composer_gone(cx),
             compose::SaveStep::AlreadySaved => if close { self.composer_gone(cx); self.status = "Draft saved.".into(); },
             compose::SaveStep::Save => {
-                let o = compose::outgoing(&f);
+                let mut o = compose::outgoing(&f);
+                if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
+                o.operation_scope = Some(k.recovery.clone());
                 k.saved_without_from = o.from.is_empty();
                 let gen = crate::autosave::begin_save(key);
                 if close { k.busy = Some("Saving\u{2026}"); }
@@ -1912,7 +2060,7 @@ impl Shell {
                         let c = client.clone();
                         let replace = o.replaces_draft.clone();
                         std::thread::spawn(move || {
-                            let r = c.save_draft(&o, replace.as_deref(), &protected);
+                            let r = c.in_account(o.mail_account.as_deref()).save_draft(&o, replace.as_deref(), &protected);
                             post::hop(move |sh, cx| {
                                 if !sh.is_live(&c) { return; }
                                 sh.saved(cx, gen, key, r, close);
@@ -1983,9 +2131,10 @@ impl Shell {
             if let Some(k) = self.composer.as_mut() { k.busy = Some("Discarding\u{2026}"); }
             return;
         }
+        let mail_account = compose::draft_account();
         if let Some(id) = compose::take_draft_id() {
             if let Session::Live { client, .. } = &self.session {
-                let c = client.clone();
+                let c = client.in_account(mail_account.as_deref());
                 std::thread::spawn(move || {
                     let r = c.destroy(&[id]);
                     if let Err(e) = r { post::hop(move |sh, cx| { sh.status = format!("Could not remove the draft: {e}"); cx.request_redraw_all(); }); }
@@ -2006,8 +2155,9 @@ impl Shell {
                 let gen = crate::autosave::gen();
                 if let Some(k) = self.composer.as_mut() { k.note = "Uploading\u{2026}".into(); k.note_error = false; }
                 self.dock.upload_started(gen);
+                let writing = c.in_account(compose::draft_account().as_deref());
                 std::thread::spawn(move || {
-                    let (atts, err) = compose::upload_files(&c, files);
+                    let (atts, err) = compose::upload_files(&writing, files);
                     post::hop(move |sh, cx| {
                         // into the composer it was picked for, open or parked (`window/dock.rs`)
                         if !sh.is_live(&c) { return; }
@@ -2378,6 +2528,21 @@ impl Shell {
             "fromfiles" => { self.composer_act(cx, CPart::FromFiles); "ok".into() }
             "save" => { self.compose_save(cx, false); "ok".into() }
             "undo" => if self.undo_send(cx) { "ok".into() } else { "nothing to undo".into() },
+            "retry-undo" => {
+                if let Some(key) = arg.parse().ok().or_else(|| self.comp.undo_retry.keys().copied().max()) {
+                    self.retry_undo_send(cx, key);
+                }
+                "ok".into()
+            },
+            "retry-visible" if self.demo => serde_json::json!(self.visible_send_retry()).to_string(),
+            "undo-retries" if self.demo => {
+                let mut keys = self.comp.undo_retry.keys().copied().collect::<Vec<_>>();
+                keys.sort_unstable();
+                serde_json::json!(keys).to_string()
+            },
+            "fail-undo-restore" if self.demo => { self.demo_out.fail_undo_restore = true; "ok".into() },
+            "fail-send-recovery" if self.demo => { self.demo_out.fail_send_recovery = true; "ok".into() },
+            "allow-send-recovery" if self.demo => { self.demo_out.fail_send_recovery = false; "ok".into() },
             "outbox" => serde_json::json!({"sent": self.demo_out.sent, "drafts": self.demo_out.drafts}).to_string(),
             _ => "usage: composer new [TO] | state | set to|cc|bcc|subject|body TEXT | type to|cc|bcc TEXT | pick [N] | backspace FIELD | blur | find TEXT|next|prev|close | schedule [N] | send | save | close | discard | attach | quote | outgoing | undo | outbox".into(),
         }

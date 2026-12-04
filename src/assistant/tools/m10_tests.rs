@@ -178,17 +178,25 @@ fn named_masked_address_creation_asks_even_in_automatic_mode() {
 
 #[test]
 fn download_scrubs_structured_secrets_and_configured_keys_before_truncation() {
-    let body = json!({"a":{"private_key":"fake-attachment-private-key", "verificationCode":"fake-verification"},
-        "account-az9":"visible az9", "z":"x".repeat(75_000)}).to_string();
-    let store = fake::store().blob("download-json", &body);
+    let small = json!({"a":{"private_key":"fake-attachment-private-key", "verificationCode":"fake-verification"},
+        "account-az9":"visible az9"});
+    let mut large = small.clone();
+    large["z"] = json!("x".repeat(75_000));
+    let large = large.to_string();
+    let store = fake::store().blob("download-json", &small.to_string()).blob("large-json", &large);
     let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
     Arc::make_mut(&mut ctx.settings).openai_key = "az9".into();
     let raw = call(&ctx, "jmap_download", json!({"blobId":"download-json", "type":"application/json"}));
     let result: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(result["size"], body.len());
+    assert_eq!(result["truncated"], false);
+    let text: Value = serde_json::from_str(result["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, json!({"a":{}, "account-[redacted key]":"visible [redacted key]"}));
+    let raw = call(&ctx, "jmap_download", json!({"blobId":"large-json", "type":"application/json"}));
+    let result: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(result["size"], large.len());
     assert_eq!(result["truncated"], true);
     let text = result["text"].as_str().unwrap();
-    assert!(text.starts_with(r#"{"a":{},"account-[redacted key]":"visible [redacted key]","z":"#));
+    assert!(text.starts_with(r#"{"a":{},"#) && text.contains(r#""z":"xxx"#), "{text}");
     assert!(!text.contains("fake-") && !text.contains("az9"));
 }
 

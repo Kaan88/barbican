@@ -161,9 +161,11 @@ pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
 /// The id bit of a note row and of a read-only value row (`form_row`): ids no control row has.
 pub const NOTE_ID: u32 = 1 << 20;
 pub const VALUE_ID: u32 = 1 << 21;
+const AI_MODEL: u32 = 1 << 22;
+const AI_MODEL_KEY: &str = "ai.claudeModel";
 
 /// A settings row as the form's row; `id` is its index in the page (with `NOTE_ID` or `VALUE_ID`
-/// for a note or a read-only value).
+/// for a note or a read-only value), apart from the Claude model row whose ID is fixed.
 pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     Some(match r.kind.as_str() {
         "section" | "empty" => Row::header(r.label.clone()),
@@ -186,6 +188,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
                 "ai.translateTo" => "English",
                 _ => "",
             };
+            let id = if r.key == AI_MODEL_KEY { AI_MODEL } else { id };
             let row = Row::text(id, r.label.clone(), r.text.clone()).help(r.desc.clone()).placeholder(placeholder);
             if r.kind == "password" { row.secret() } else { row }
         }
@@ -615,6 +618,10 @@ impl Page {
                 }
                 self.form.show_with_controls(r as u32, c);
             }
+            if row.key == AI_MODEL_KEY && row.kind == "text" {
+                self.form.show_as_combo(AI_MODEL, crate::assistant::config::CLAUDE_MODELS.iter()
+                    .map(|&(id, title)| (title, id)));
+            }
             // a read-only value and a note (toolkit Form row marks)
             if row.kind == "value" {
                 if row.text.is_empty() { self.form.show_as_note(NOTE_ID | r as u32); } else { self.form.show_as_value(VALUE_ID | r as u32); }
@@ -690,6 +697,11 @@ impl Page {
     pub fn row_by_key(&self, tab: &str, key: &str) -> Option<usize> {
         if key.is_empty() || tab != self.tab_id() { return None; }
         self.rows.iter().position(|r| r.key == key)
+    }
+
+    fn form_row_index(&self, id: u32) -> Option<usize> {
+        if id == AI_MODEL { self.row_by_key("ai", AI_MODEL_KEY) }
+        else { self.rows.get(id as usize).map(|_| id as usize) }
     }
 
     /// [`flush`](Self::flush) where the window does not hear the answer at once: kept for it
@@ -807,7 +819,7 @@ impl Page {
             Outcome::Redraw => Act::Redraw,
             Outcome::Changed { id, value: FormValue::Text(t) } => {
                 if self.pending.as_ref().is_some_and(|p| p.id != id) { self.flush_deferred(); }
-                let key = self.rows.get(id as usize).map(|r| r.key.clone()).unwrap_or_default();
+                let key = self.form_row_index(id).map(|i| self.rows[i].key.clone()).unwrap_or_default();
                 self.pending = Some(Typed { id, key, tab: self.tab_id().to_string(), text: t });
                 Act::Redraw
             }
@@ -928,13 +940,16 @@ impl Page {
                 _ => Act::Unused,
             };
         }
+        if self.tab_id() == "ai" && mods.ctrl && !mods.alt && matches!(key, KeyName::Char('s' | 'S'))
+            && (!self.dropdown_open() || self.form.close_combo()) {
+            self.flush_deferred();
+            return Act::Button(ai::SAVE.into());
+        }
         if self.tab_id() == "ai" && !self.dropdown_open() {
-            let action = if (mods.ctrl && !mods.alt && matches!(key, KeyName::Char('s' | 'S')))
-                || (self.form.focus_on_close() && matches!(key, KeyName::Enter | KeyName::Space)) {
+            let action = if self.form.focus_on_close() && matches!(key, KeyName::Enter | KeyName::Space) {
                 Some(ai::SAVE)
-            } else if let Some(row) = self.form.focus_id().and_then(|i| self.rows.get(i as usize)) {
+            } else if let Some(row) = self.form.focus_id().and_then(|id| self.form_row_index(id)).map(|i| &self.rows[i]) {
                 match (row.key.as_str(), key) {
-                    ("ai.claudeModel", KeyName::Down) if mods.ctrl => Some("ai.suggest.claude"),
                     ("ai.openaiKey", KeyName::Char('u' | 'U')) if mods.ctrl && mods.shift => Some("ai.reveal.openai"),
                     ("ai.anthropicKey", KeyName::Char('u' | 'U')) if mods.ctrl && mods.shift => Some("ai.reveal.anthropic"),
                     _ => None,
@@ -954,6 +969,7 @@ impl Page {
             self.open(self.shown[j]);
             return Act::Redraw;
         }
+        if *key == KeyName::Escape && self.form.close_combo() { return Act::Redraw; }
         // Escape in a text box puts back what was there before the typing
         if *key == KeyName::Escape && self.pending.is_some() && self.form.focus_id() == self.pending.as_ref().map(|p| p.id) {
             self.pending = None;
@@ -962,6 +978,10 @@ impl Page {
         }
         self.kb = true;
         let enter = *key == KeyName::Enter && self.pending.is_some();
+        // Keep the old shortcut alongside the toolkit combo's Down and Alt+Down.
+        let mods = if *key == KeyName::Down && mods.ctrl && !mods.alt && !mods.shift && self.form.focus_id() == Some(AI_MODEL) {
+            Mods { ctrl: false, ..mods }
+        } else { mods };
         let mut o = self.form.key(key, mods, typed);
         // the form's Close button is not shown: Tab goes past it
         if *key == KeyName::Tab && self.form.focus_on_close() && self.tab_id() != "ai" { o = self.form.key(key, mods, typed); }
@@ -991,7 +1011,6 @@ impl Page {
         if self.tab_id() == "ai" && !self.dropdown_open() {
             for (key, action) in [
                 ("ai.openaiKey", "ai.reveal.openai"), ("ai.anthropicKey", "ai.reveal.anthropic"),
-                ("ai.claudeModel", "ai.suggest.claude"),
             ] {
                 if self.assistant_trailing(key).is_some_and(|r| r.contains(x, y)) && self.form.body_rect().contains(x, y) {
                     self.flush_deferred();
@@ -1089,13 +1108,18 @@ impl Page {
 
     /// The rectangle of the text row (one with a caret) the keyboard is on.
     fn focused_text_row(&self) -> Option<Rect> {
-        let id = self.form.focus_id()? as usize;
-        self.rows.get(id).filter(|r| matches!(r.kind.as_str(), "text" | "password"))?;
-        self.row_rect_of(id)
+        let i = self.form_row_index(self.form.focus_id()?)?;
+        self.rows.get(i).filter(|r| matches!(r.kind.as_str(), "text" | "password"))?;
+        self.row_rect_of(i)
+    }
+
+    pub(super) fn combo_activation_key(&self, key: &KeyName, mods: Mods) -> bool {
+        !self.find_focus && self.form.focus_id() == Some(AI_MODEL) && !mods.ctrl && !mods.control
+            && if mods.alt { matches!(key, KeyName::Down | KeyName::Up) } else { *key == KeyName::F(4) }
     }
 
     pub fn repeats_activation(&self, key: &KeyName) -> bool {
-        let kind = self.form.focus_id().and_then(|id| self.rows.get(id as usize)).map(|row| row.kind.as_str());
+        let kind = self.form.focus_id().and_then(|id| self.form_row_index(id)).map(|i| self.rows[i].kind.as_str());
         match key {
             KeyName::Enter | KeyName::Space => self.lines.is_some() || self.dropdown_open()
                 || matches!(kind, Some("button" | "toggle" | "select" | "rule" | "identity" | "textarea")),
@@ -1405,17 +1429,13 @@ impl Page {
                 p.text_center(Face::Ui, 12.0, rect, if self.ai_revealed[i] { "Hide" } else { "Show" }, pal.accent);
             }
         }
-        if let Some(rect) = self.assistant_trailing("ai.claudeModel") {
-            p.rbox(rect, 4.0, pal.field);
-            p.icon(super::icons::DOWN, 12.0, rect.cx(), rect.cy(), pal.text);
-        }
         p.restore(clip);
     }
 
-    pub fn assistant_trailing(&self, key: &str) -> Option<Rect> {
+    fn assistant_trailing(&self, key: &str) -> Option<Rect> {
         let id = self.row_by_key("ai", key)?;
         let control = self.form.control_rect(id);
-        let w = if key == "ai.claudeModel" { 24.0 } else { 44.0 };
+        let w = 44.0;
         (control.w > w).then(|| Rect::new(control.right() - w - 2.0, control.y + 2.0, w, control.h - 4.0))
     }
 
@@ -1570,6 +1590,54 @@ mod tests {
     }
 
     fn tab(id: &str) -> SettingTab { SettingTab { id: id.into(), label: id.into(), ..Default::default() } }
+
+    fn claude_model_page() -> Page {
+        let mut page = Page::new(true, settings::Account::default());
+        page.ai_form = Some(crate::assistant::config::Settings {
+            claude_model: "claude-sonnet-5-5".into(), ..Default::default()
+        });
+        assert!(page.open_id("ai"));
+        assert!(page.form.focus_row(AI_MODEL));
+
+        let mut bitmap = mdshared_text::Bitmap::new(1280, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let pal = super::super::metrics::Colours::new(false).pal;
+        page.form.draw(&mut painter, &pal, Rect::new(0.0, 0.0, 1280.0, 800.0), true);
+        page
+    }
+
+    #[test]
+    fn ctrl_s_closes_suggestions_and_saves_the_text_shown_in_the_model_field() {
+        let mut page = claude_model_page();
+        let plain = Mods::default();
+        let ctrl = Mods { ctrl: true, ..plain };
+        page.key(&KeyName::Char('a'), ctrl, None);
+        page.key(&KeyName::Char('s'), plain, Some("sonnet"));
+        assert!(page.form.combo_open(AI_MODEL));
+        page.key(&KeyName::Down, plain, None);
+        assert_eq!(page.key(&KeyName::Char('s'), ctrl, None), Act::Button(ai::SAVE.into()));
+        assert!(!page.form.combo_open(AI_MODEL));
+        assert!(page.pending.is_none());
+        assert_eq!(page.ai_form.as_ref().unwrap().claude_model, "sonnet");
+    }
+
+    #[test]
+    fn the_claude_model_combo_applies_ids_and_custom_text() {
+        let mut page = claude_model_page();
+        let mods = Mods::default();
+        page.key(&KeyName::Down, mods, None);
+        assert!(page.form.combo_open(AI_MODEL));
+        page.key(&KeyName::Down, mods, None);
+        page.key(&KeyName::Enter, mods, None);
+        page.flush();
+        assert_eq!(page.ai_form.as_ref().unwrap().claude_model, "claude-haiku-5-5");
+
+        page.key(&KeyName::Char('a'), Mods { ctrl: true, ..mods }, None);
+        page.key(&KeyName::Char('c'), mods, Some("custom-model"));
+        page.key(&KeyName::Tab, mods, None);
+        assert_eq!(page.ai_form.as_ref().unwrap().claude_model, "custom-model");
+    }
 
     #[test]
     fn the_keystore_pages_need_the_keystore() {

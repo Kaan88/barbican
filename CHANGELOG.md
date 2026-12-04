@@ -7,16 +7,30 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Live Assistant approvals require hardware input and a verified screen. Keep configured keys out of saved conversation turns, scrub JSON attachments before they reach the model, and require a new review when a folder's ancestry changes. Masked-address cards show the website and description separately.
+- Live Assistant approvals require hardware input and a verified screen. Keep configured keys out of retained conversation turns, scrub JSON attachments before they reach the model, and require a new review when a folder's ancestry changes. Masked-address cards show the website and description separately.
 
 - Raw JMAP is read-only in the assistant. Named actions review the exact messages before folder deletion or cross-account copy, and each confirmed transfer batch offers Undo even after Stop. The assistant redacts provider keys and shows Reply-To and HTML link destinations on send cards.
+
+- Align the Claude Code model and composer language suggestions with their fields, keep formatting aligned with Undo after AI Replace, wait for the Copy code preview to present, and add track paging to calendar import review.
+- Keep Copy code cancellable when presentation cannot be verified, support keyboard shortcuts in the Claude Code model combo, and dismiss the calendar destination menu before scrolling.
+
+- Interrupted calendar splits have separate review notices with the series and cutoff date. Finish split requires the recorded successor to match, and subdaily rules cannot be split. Whitespace-only edits preserve full contact addresses.
+
+- Interrupted calendar splits wait for Finish split or Keep original. A split requires simple recurrence rules and a fresh check of the selected occurrence. Late task-note failures offer Retry, street edits preserve the rest of the address, and device-only settings changes stay out of the sync queue.
+
+- Calendar confirms a split’s successor before truncating the original and recovers interrupted splits. Event edits preserve other calendar links and unchanged splits keep recurring exclusions and extra dates. Turning Tasks off submits focused notes and keeps failed edits available. Contact saves guard concurrent changes, vCards round-trip all address fields, and settings import and sync preserve unrelated changes.
+
+- Send anyway keeps the approval for the current message. Recovery recognizes sent messages with receipt and sender options, and explicit submission refusals can be retried.
+
+- Permanent deletion checks the exact folders confirmed. Ambiguous sends stay in checking, recovered edits remain available as drafts, and Undo Send retries independently in the correct account.
+
+- Permanent deletion and conversation Undo recheck changes from other clients. Undo Send keeps recoverable mail on the server and offers Retry. Draft saves preserve folders and keywords, detect attachment replacements, and reconcile lost write replies.
 
 - Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.
 
 - Keep spelling underlines aligned when scrolling a short composer.
 
 - Retain the existing reader and conversation-card priming and still handling with the updated toolkit.
-
 
 - The Assistant drawer keeps its place in the full-width reader as other actions move into More. Both Assistant buttons stay selected when space is tight, and pending approvals wait until the window is wide enough.
 

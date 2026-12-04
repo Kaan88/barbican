@@ -128,7 +128,13 @@ pub fn submission_of(id: &str) -> Option<(String, Option<DateTime<Local>>)> {
 /// back to Drafts. With `edit`, the draft is fetched in full to be opened; None when it could not be.
 pub fn cancel(c: &Client, submission: &str, edit: bool) -> Result<Option<serde_json::Value>, String> {
     let res = c.cancel_submission(submission)?;
-    Ok(match (res, edit) { (Some(eid), true) => c.email_full(&eid, false).ok(), _ => None })
+    Ok(match (res, edit) {
+        (Some(draft), true) => c.scoped(&draft.account).email_full(&draft.id, false).ok().map(|mut message| {
+            message["__draftAccount"] = serde_json::json!(draft.account);
+            message
+        }),
+        _ => None,
+    })
 }
 
 /// Move a scheduled message's release to `when`; the toast text when done.

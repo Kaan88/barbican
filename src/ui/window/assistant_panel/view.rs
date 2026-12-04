@@ -82,6 +82,7 @@ pub(super) struct View {
     presented: Option<Rect>,
     pub(super) focus_after_draw: bool,
     card_painted: HashMap<Hit, CardFrame>,
+    card_sample: Option<(Instant, Option<FrameSample>)>,
     covered: Vec<Rect>,
     pub menu: Option<menu::Menu<Choice>>,
     menu_press: bool,
@@ -759,16 +760,12 @@ impl Shell {
         let was_ready = self.ai_presented_in(f);
         let stamp = Instant::now();
         let (repaint, sample) = self.ai.view.record_geometry(f.assistant, damage, stamp, covered, self.ai.prompt.menu_open());
-        if let Some(rect) = sample {
-            let sample = (!self.demo_approval_automation()).then(|| FrameSample::paint_at(p, rect.x + 3.0, rect.cy(), cx.scale(), self.col.pal.field));
-            cx.proxy().send(Msg::Run(Box::new(move |sh, cx| {
-                let verified = !cx.hidden() && !cx.window().is_minimized().unwrap_or(false)
-                    && sample.is_none_or(|sample| sample.verified(cx.window()));
-                if sh.ai.view.verify_cards(stamp, InputTime::frame(Instant::now()), verified) {
-                    sh.ai_redraw(cx);
-                }
-            })));
-        }
+        self.ai.view.card_sample = sample.map(|rect| {
+            let sample = (!self.demo_approval_automation()).then(|| {
+                FrameSample::paint_at(p, rect.x + 3.0, rect.cy(), cx.scale(), self.col.pal.field)
+            });
+            (stamp, sample)
+        });
         if repaint { cx.request_redraw(f.assistant); }
         if !self.ai_presented_in(f) { return; }
         if std::mem::take(&mut self.ai.view.focus_after_draw) {
@@ -779,6 +776,14 @@ impl Shell {
             self.declare_focus(f);
         }
         self.sync_ime(cx);
+    }
+
+    pub(in crate::ui::window) fn ai_frame_presented(&mut self, cx: &mut Cx<'_, Msg>, report: &mdshared_ui::host::Presented) {
+        if report.repeat { return; }
+        let Some((stamp, sample)) = self.ai.view.card_sample.take() else { return };
+        let verified = report.ok && report.on_screen && !cx.hidden() && !cx.window().is_minimized().unwrap_or(false)
+            && sample.as_ref().map_or_else(|| self.demo_approval_automation(), |sample| sample.verified(cx.window()));
+        if self.ai.view.verify_cards(stamp, InputTime::frame(Instant::now()), verified) { self.ai_redraw(cx); }
     }
 
     pub(in crate::ui::window) fn ai_cancel_press(&mut self) { self.ai.view.pressed = None; }
