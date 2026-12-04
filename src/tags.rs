@@ -164,7 +164,7 @@ pub const DOT_PX: f32 = 9.0;
 
 /// A tag colour's dot in a menu: [`color_rgb`] through the colour-blind setting, as bytes.
 pub fn dot_rgb(name: &str) -> [u8; 3] {
-    let c = crate::a11y::color(color_rgb(name));
+    let c = color_rgb(name);
     [(c >> 16) as u8, (c >> 8) as u8, c as u8]
 }
 

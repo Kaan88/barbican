@@ -867,38 +867,10 @@
      "desc": ""
     },
     {
-     "kind": "select",
-     "label": "Contrast",
-     "desc": "More contrast makes text, borders and the focus outline darker or lighter on any theme, and underlines links. System follows your device.",
-     "key": "contrast",
-     "options": [
-      [
-       "system",
-       "System"
-      ],
-      [
-       "more",
-       "More"
-      ],
-      [
-       "normal",
-       "Normal"
-      ]
-     ],
-     "default": "system"
-    },
-    {
      "kind": "toggle",
      "label": "Underline links",
      "desc": "Underlines links in the app and in messages, so they don't depend on colour.",
      "key": "underlineLinks",
-     "default": false
-    },
-    {
-     "kind": "toggle",
-     "label": "Colour-blind-safe colours",
-     "desc": "Uses tag, folder and calendar colours that stay distinct with red-green or blue-yellow colour blindness.",
-     "key": "colorBlindPalette",
      "default": false
     },
     {

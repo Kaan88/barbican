@@ -1,11 +1,11 @@
-//! Bulwark's Settings > Accessibility (lib/accessibility-settings.ts, lib/mail-reading.ts,
-//! lib/cvd-palette.ts) applied natively: the message
+//! Bulwark's Settings > Accessibility (lib/accessibility-settings.ts, lib/mail-reading.ts)
+//! applied natively: the message
 //! body through CSS (and a hash-allowed script for text sizing) in the reader's HTML.
 
 /// Bulwark ACCESSIBILITY_DEFAULTS (same keys and values as prefs.json stores them).
 pub const DEFAULTS: &[(&str, &str)] = &[
-    ("contrast", "system"), ("reduceTransparency", "system"), ("underlineLinks", "false"), ("showColorNames", "false"),
-    ("colorBlindPalette", "false"), ("appFont", "default"),
+    ("reduceTransparency", "system"), ("underlineLinks", "false"), ("showColorNames", "false"),
+    ("appFont", "default"),
     ("readingWidth", "full"), ("readingMask", "false"),
     ("reduceMotion", "system"), ("pauseAnimatedImages", "system"), ("focusRing", "off"), ("focusAlwaysVisible", "false"),
     ("singleKeyShortcuts", "true"), ("largeTargets", "system"), ("largeCursor", "false"), ("openOnHover", "true"),
@@ -103,7 +103,6 @@ pub struct A11y {
     pub underline_links: bool,
     /// 0 off, 1 normal, 2 thick, 3 extra
     pub focus_ring: i32,
-    pub cvd: bool,
     pub single_keys: bool,
     /// seconds a toast stays; 0 = until closed
     pub toast_secs: u64,
@@ -164,12 +163,11 @@ impl A11y {
     pub fn from(prefs: &serde_json::Map<String, serde_json::Value>, sys: System) -> A11y {
         let p = &P(prefs);
         A11y {
-            more_contrast: match p.str("contrast", "system").as_str() { "more" => true, "normal" => false, _ => sys.high_contrast },
+            more_contrast: sys.high_contrast,
             reduce_motion: toggle(p, "reduceMotion", sys.reduce_motion),
             large_targets: toggle(p, "largeTargets", sys.touch),
             underline_links: p.bool("underlineLinks", false),
             focus_ring: match p.str("focusRing", "off").as_str() { "normal" => 1, "thick" => 2, "extra" => 3, _ => 0 },
-            cvd: p.bool("colorBlindPalette", false),
             single_keys: p.bool("singleKeyShortcuts", true),
             toast_secs: toast_secs(prefs),
             confirm_delete: p.bool("confirmDelete", false),
@@ -244,33 +242,6 @@ if(fit){{var d=document.documentElement;var w=d.scrollWidth,c=d.clientWidth;if(w
     }
 }
 
-/// Bulwark cvdHue + CVD_COLORS: the colour-blind-safe (Okabe-Ito) stand-in for a colour.
-pub fn cvd_color(rgb: u32) -> u32 {
-    let (r, g, b) = (((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0, (rgb & 0xff) as f32 / 255.0);
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let delta = max - min;
-    let l = (max + min) / 2.0;
-    let sat = if delta == 0.0 { 0.0 } else { delta / (1.0 - (2.0 * l - 1.0).abs()) };
-    if sat < 0.15 { return 0x999999; }
-    let mut hue = (if max == r { ((g - b) / delta) % 6.0 } else if max == g { (b - r) / delta + 2.0 } else { (r - g) / delta + 4.0 }) * 60.0;
-    if hue < 0.0 { hue += 360.0; }
-    match hue {
-        h if !(18.0..345.0).contains(&h) => 0xD55E00,
-        h if h < 44.0 => 0xE69F00,
-        h if h < 70.0 => 0xF0E442,
-        h if h < 165.0 => 0x009E73,
-        h if h < 200.0 => 0x56B4E9,
-        h if h < 255.0 => 0x0072B2,
-        _ => 0xCC79A7,
-    }
-}
-
-/// A colour as the user's palette shows it (colour-blind-safe when chosen).
-pub fn color(rgb: u32) -> u32 {
-    if crate::settings::bool_pref("colorBlindPalette", false) { cvd_color(rgb) } else { rgb }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,7 +263,7 @@ mod tests {
         let s = A11y::from(&settings(json!({})), System { high_contrast: true, reduce_motion: true, touch: true });
         assert!(s.more_contrast && s.reduce_motion && s.large_targets);
         let off = A11y::from(&settings(json!({"contrast": "normal", "reduceMotion": "off", "largeTargets": "off"})), System { high_contrast: true, reduce_motion: true, touch: true });
-        assert!(!off.more_contrast && !off.reduce_motion && !off.large_targets);
+        assert!(off.more_contrast && !off.reduce_motion && !off.large_targets);
         assert!(DEFAULTS.iter().any(|d| *d == ("focusRing", "off")));
         assert!(reset_keys().contains(&"fontSize") && !reset_keys().contains(&"doNotDisturb"));
     }
@@ -303,13 +274,13 @@ mod tests {
         let css = a.mail_css(false);
         assert!(css.contains("text-decoration-line:underline"));
         assert!(css.contains("max-width:80ch"));
-        let o = A11y::from(&settings(json!({"mailOverrideStyles": "high-contrast", "contrast": "more", "mailMinFontSize": 16})), System::default());
+        let o = A11y::from(&settings(json!({"mailOverrideStyles": "high-contrast", "mailMinFontSize": 16})), System { high_contrast: true, ..Default::default() });
         assert!(o.override_active());
         let css = o.mail_css(true);
         assert!(css.contains("color:#ffffff") && css.contains("max(calc(0.875rem * 1), 16px)"));
         // override sizes come from CSS, so no sizing script
         assert!(o.mail_script().is_none());
-        let n = A11y::from(&settings(json!({"mailOverrideStyles": "high-contrast", "contrast": "normal"})), System { high_contrast: true, ..Default::default() });
+        let n = A11y::from(&settings(json!({"mailOverrideStyles": "high-contrast", "contrast": "more"})), System::default());
         assert!(!n.override_active());
         let s = A11y::from(&settings(json!({"mailTextScale": 1.25})), System::default());
         assert!(s.mail_script().unwrap().contains("f=1.25"));
@@ -317,14 +288,4 @@ mod tests {
         assert!((f.text_factor() - 1.125).abs() < 1e-6);
     }
 
-    #[test]
-    fn cvd_palette() {
-        assert_eq!(cvd_color(0xef4444), 0xD55E00); // red
-        assert_eq!(cvd_color(0xf97316), 0xE69F00); // orange
-        assert_eq!(cvd_color(0xeab308), 0xF0E442); // yellow
-        assert_eq!(cvd_color(0x22c55e), 0x009E73); // green
-        assert_eq!(cvd_color(0x3b82f6), 0x0072B2); // blue
-        assert_eq!(cvd_color(0xa855f7), 0xCC79A7); // purple
-        assert_eq!(cvd_color(0x9ca3af), 0x999999); // grey
-    }
 }

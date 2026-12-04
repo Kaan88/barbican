@@ -153,7 +153,7 @@ fn a_tag_is_named_by_its_label_else_its_last_part() {
 
 /// A tag's colour (the user's tags, src/tags.rs; an unknown keyword is grey).
 fn tag_color(defs: &[crate::tags::TagDef], id: &str) -> Color {
-    rgb(crate::a11y::color(defs.iter().find(|t| t.id == id).map(|t| crate::tags::color_rgb(&t.color)).unwrap_or(0x9ca3af)))
+    rgb(defs.iter().find(|t| t.id == id).map(|t| crate::tags::color_rgb(&t.color)).unwrap_or(0x9ca3af))
 }
 
 // ---------------- folders ----------------
@@ -208,10 +208,10 @@ pub fn source_folder_rows(list: &[Value]) -> Vec<(String, String, i32, &'static 
 }
 
 fn role_color(role: &str) -> Color {
-    rgb(crate::a11y::color(match role {
+    rgb(match role {
         "inbox" => 0x818cf8, "drafts" => 0xa78bfa, "sent" => 0x34d399, "archive" => 0xf59e0b,
         "junk" => 0xf87171, "trash" => 0xa1a1aa, _ => 0xd4d4d4,
-    }))
+    })
 }
 
 pub(crate) fn count_text(role: &str, unread: i64, total: i64) -> String {
@@ -552,7 +552,7 @@ pub fn tag_rows() -> Vec<Tag> {
     TAG_COUNTS.with(|c| {
         let c = c.borrow();
         rows.into_iter().map(|r| Tag {
-            color: rgb(crate::a11y::color(crate::tags::color_rgb(&r.def.color))),
+            color: rgb(crate::tags::color_rgb(&r.def.color)),
             count: c.get(&r.def.id).filter(|n| **n > 0).map(|n| n.to_string()).unwrap_or_default(),
             id: r.def.id, name: r.def.label, depth: r.depth, chevron: r.chevron,
         }).collect()
@@ -813,7 +813,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     let tint_from = tags.first().copied();
     let (tags, tag_names) = if ctx.lp.tag_chips { (tags, tag_names) } else { (vec![], vec![]) };
     let acct = m["__account"].as_str().filter(|_| ctx.unified).unwrap_or("");
-    let acct_color = if acct.is_empty() { None } else { Some(rgb(crate::a11y::color(crate::unified::account_color(acct)))) };
+    let acct_color = if acct.is_empty() { None } else { Some(rgb(crate::unified::account_color(acct))) };
     let row_tint = if let (true, Some(c)) = (ctx.mark == "tint", acct_color) { c.with_alpha(0.10) } else if ctx.lp.tint_rows { tint_from.map(|c| c.with_alpha(0.12)).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)) } else { Color::from_argb_u8(0, 0, 0, 0) };
     // one-time codes only for fresh mail (Bulwark: received within the last day)
     let fresh = t.as_ref().is_some_and(|t| { let age = Local::now().signed_duration_since(*t); age.num_minutes() >= -5 && age.num_hours() <= 24 });
