@@ -5,7 +5,7 @@
 //! only within its server (2.0, [`MessageRef`]). The tools take those three from the model and
 //! refuse a message whose login is not one of the current logins.
 use crate::assistant::context::{self, MessageRef};
-use crate::assistant::tools::{bool_, cap, int_, json, obj, str_, str_list, Ctx, Outcome, Risk, Tool, LOGGED_OUT, MAX_IDS, MAX_RESULT};
+use crate::assistant::tools::{bool_, int_, json, obj, str_, str_list, Ctx, Outcome, Risk, Tool, LOGGED_OUT, MAX_IDS, MAX_RESULT};
 use crate::jmap::Client;
 use crate::tags::TagDef;
 use serde_json::{Map, Value};
@@ -482,10 +482,9 @@ fn truncate_blob(text: String, budget: usize) -> String {
         let omitted = count - cut;
         let note = if omitted == 0 { String::new() } else { format!("\n… (cut off, {omitted} more characters)") };
         let limit = budget.saturating_sub(note.chars().count());
-        if cut <= limit {
-            return format!("{}{note}", text.chars().take(cut).collect::<String>());
-        }
-        cut = limit;
+        let safe = super::super::redact::safe_prefix(&text, limit).chars().count();
+        if cut == safe { return format!("{}{note}", super::super::redact::safe_prefix(&text, cut)); }
+        cut = cut.min(safe);
     }
 }
 
@@ -510,7 +509,7 @@ pub(super) fn open_context(ctx: &Ctx, id: &MessageId) -> Result<String, String> 
     let boxes = target.send(ctx, false, || target.client.mailboxes())?;
     let path = raw["mailboxIds"].as_object().into_iter().flat_map(|m| m.keys())
         .find_map(|key| context::mailbox_path(&boxes, key));
-    Ok(context::message_for_model(&raw, id.message(), path.as_deref()))
+    Ok(context::message_for_model(&raw, id.message(), path.as_deref(), &ctx.settings.provider_redactor()))
 }
 
 pub(super) fn target_of(mail: &dyn Mail, login: &str, account: &str) -> Result<Target, String> {
@@ -1075,7 +1074,7 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     if raw {
         let m = message_get(ctx, &t, &id, json!({"properties": ["id", "blobId", "subject", "from"]}))?;
         let blob = m["blobId"].as_str().filter(|s| !s.is_empty()).ok_or("This message has no source to download.")?;
-        let (_, _, source) = super::jmap::inspect_blob(&t, ctx, blob, "message.eml", "message/rfc822", super::jmap::BlobRead::Message)?;
+        let (_, _, source) = super::jmap::inspect_blob(&t, ctx, blob, "message.eml", "message/rfc822", None, super::jmap::BlobRead::Message)?;
         let mut result = Outcome::ok(truncate_blob(source, MAX_RESULT));
         result.draft_target = DraftTarget::verified(id, &m, &t.client, false);
         return Ok(result);
@@ -1093,10 +1092,11 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     }))?;
     let folders = ctx.folders.get(ctx)?;
     let folder = folder_of(&m, &folders, &t.login, &t.account);
-    let mut out = context::message_for_model(&m, id.message(), folder.map(|f| f.path.as_str()));
+    let redactor = ctx.settings.provider_redactor();
+    let mut out = context::message_for_model(&m, id.message(), folder.map(|f| f.path.as_str()), &redactor);
     if headers {
         out.push('\n');
-        out.push_str(&all_headers(&m));
+        out.push_str(&all_headers(&m, &redactor));
     }
     let mut result = Outcome::ok(out);
     result.draft_target = DraftTarget::verified(id, &m, &t.client, false);
@@ -1111,6 +1111,7 @@ pub(super) fn read_thread(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let threads = t.get(ctx, "Thread/get", json!({"ids": [thread], "properties": ["id", "emailIds"]}))?;
     let ids = threads.first().and_then(|v| v["emailIds"].as_array()).ok_or("The thread could not be read.")?;
     let folders = ctx.folders.get(ctx)?;
+    let redactor = ctx.settings.provider_redactor();
     let mut properties = context::EMAIL_PROPERTIES.to_vec();
     properties.push("mailboxIds");
     let mut out = String::new();
@@ -1122,7 +1123,7 @@ pub(super) fn read_thread(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             let m = got.swap_remove(index);
             let r = MessageRef { login: &t.login, account: &t.account, id: id.as_str().unwrap_or_default() };
             let folder = folder_of(&m, &folders, &t.login, &t.account);
-            let block = context::message_for_model(&m, r, folder.map(|f| f.path.as_str()));
+            let block = context::message_for_model(&m, r, folder.map(|f| f.path.as_str()), &redactor);
             if out.chars().count() + block.chars().count() + 2 > MAX_RESULT - 100 {
                 out.push_str("More messages in this thread were omitted.\n");
                 return Ok(Outcome::ok(out));
@@ -1141,15 +1142,14 @@ fn message_get(ctx: &Ctx, t: &Target, id: &MessageId, mut args: Value) -> Result
 }
 
 /// `<all-headers>`: every header, repeated names joined with ` | `, cut at 20000.
-fn all_headers(m: &Value) -> String {
+fn all_headers(m: &Value, redactor: &super::super::redact::Redactor) -> String {
     let mut names: Vec<String> = Vec::new();
     let mut values: Vec<Vec<String>> = Vec::new();
     for h in m["headers"].as_array().cloned().unwrap_or_default() {
         let name = context::one_line(h["name"].as_str().unwrap_or(""));
-        if name.is_empty() {
-            continue;
-        }
-        let value = context::one_line(h["value"].as_str().unwrap_or(""));
+        if name.is_empty() || super::jmap::secret_field(&name) { continue; }
+        let decoded = super::jmap::decode_header(h["value"].as_str().unwrap_or(""));
+        let value = context::one_line(&redactor.outgoing_text(&decoded));
         match names.iter().position(|n| n.eq_ignore_ascii_case(&name)) {
             Some(i) => values[i].push(value),
             None => {
@@ -1159,7 +1159,7 @@ fn all_headers(m: &Value) -> String {
         }
     }
     let lines: Vec<String> = names.iter().zip(values.iter()).map(|(n, vs)| format!("{n}: {}", vs.join(" | "))).collect();
-    format!("<all-headers>\n{}\n</all-headers>", cap(&neutralise_tool_tags(&lines.join("\n")), 20000))
+    format!("<all-headers>\n{}\n</all-headers>", super::cap_publication(&neutralise_tool_tags(&lines.join("\n")), 20000, redactor))
 }
 
 fn neutralise_tool_tags(text: &str) -> String {
@@ -1214,7 +1214,7 @@ fn read_attachment(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let Some(blob) = att["blobId"].as_str() else {
         return Ok(Outcome::error(format!("No attachment \"{name}\". It has: none.")));
     };
-    let (_, typ, text) = super::jmap::inspect_blob(&t, ctx, blob, att_name, mime, super::jmap::BlobRead::Attachment)?;
+    let (_, typ, text) = super::jmap::inspect_blob(&t, ctx, blob, att_name, mime, att["charset"].as_str(), super::jmap::BlobRead::Attachment)?;
     let att_name = ctx.settings.provider_redactor().outgoing(att_name);
     let open = format!("<attachment name=\"{}\" type=\"{}\">\n", attr(&att_name), attr(&typ));
     const CLOSE: &str = "\n</attachment>";
@@ -1224,7 +1224,7 @@ fn read_attachment(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 
 /// A value inside an attribute: one short line, no literal quotes or angle brackets.
 fn attr(s: &str) -> String {
-    context::one_line(s).chars().take(1000).collect::<String>()
+    super::super::redact::safe_prefix(&context::one_line(s), 1000)
         .replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
@@ -1415,18 +1415,22 @@ pub(super) struct MailUndo {
     account: String,
     generation: u64,
     id: String,
-    // The exact fields this action changed. A null restore means a newly copied message.
+    // The exact fields this action changed. A null restore sends a newly copied message to Trash.
     expected: Value,
     restore: Value,
-    restore_missing_folders: bool,
+    source_folders: Option<Arc<FolderPaths>>,
     uncertain: bool,
 }
+
+pub(super) type FolderPaths = std::collections::HashMap<String, Vec<(String, String)>>;
 
 impl MailChange {
     fn new(verb: &str, destinations: &[String], undo: Vec<MailUndo>) -> Self {
         let count = undo.len();
         let noun = if count == 1 { "message" } else { "messages" };
-        Self { summary: format!("{verb} {count} {noun} to {}", destinations.join(", ")), undo }
+        let mut summary = format!("{verb} {count} {noun} to {}", destinations.join(", "));
+        if undo.iter().any(|entry| entry.restore.is_null()) { summary.push_str(". Undo moves the copy to Trash in the destination account."); }
+        Self { summary, undo }
     }
 
     pub(super) fn report(ctx: &Ctx, verb: &str, destination: &str, acknowledged: &[MailUndo]) {
@@ -1439,18 +1443,20 @@ impl MailChange {
         if undo.is_empty() && uncertain.is_empty() { return; }
         let had_uncertain = !uncertain.is_empty();
         undo.extend(uncertain.into_iter().map(|mut entry| { entry.uncertain = true; entry }));
-        let mut change = Self::new("Moved", &["Trash".into()], undo);
-        if had_uncertain { change.summary = Self::uncertain_trash_summary(change.undo.len()); }
+        let mut summary = format!("Updated {} reviewed messages for folder deletion", undo.len());
+        if had_uncertain { summary = Self::uncertain_trash_summary(undo.len()); }
+        let change = Self { summary, undo };
         ctx.host.mail_changed(change);
     }
 
     fn uncertain_trash_summary(count: usize) -> String {
         let noun = if count == 1 { "message" } else { "messages" };
-        format!("Trash move for {count} reviewed {noun}. Some of these may not have moved.")
+        format!("Folder removal for {count} reviewed {noun}. Some of these may not have moved.")
     }
 
     pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
 
+    #[cfg(test)]
     pub(crate) fn has_uncertain_undo(&self) -> bool { self.undo.iter().any(|entry| entry.uncertain) }
 
     pub(crate) fn discard_undo(&mut self) { self.undo.clear(); }
@@ -1465,7 +1471,7 @@ impl MailChange {
     pub(crate) fn demo() -> Self {
         Self { summary: "Moved 2 messages to Alex Morgan/Projects".into(), undo: vec![MailUndo {
             login: String::new(), account: String::new(), generation: 0, id: String::new(),
-            expected: Value::Null, restore: Value::Null, restore_missing_folders: false, uncertain: false,
+            expected: Value::Null, restore: Value::Null, source_folders: None, uncertain: false,
         }] }
     }
 
@@ -1487,12 +1493,12 @@ impl MailUndo {
     pub(super) fn id(&self) -> &str { &self.id }
 
     fn new(t: &Target, id: &str, expected: Value, restore: Value) -> Self {
-        Self { login: t.login.clone(), account: t.account.clone(), generation: t.generation(), id: id.into(), expected, restore, restore_missing_folders: false, uncertain: false }
+        Self { login: t.login.clone(), account: t.account.clone(), generation: t.generation(), id: id.into(), expected, restore, source_folders: None, uncertain: false }
     }
 
-    pub(super) fn folder_move(t: &Target, id: &str, expected: Value, original: &Value) -> Self {
+    pub(super) fn folder_move(t: &Target, id: &str, expected: Value, original: &Value, paths: &Arc<FolderPaths>) -> Self {
         let mut change = Self::new(t, id, json!({"mailboxIds": expected}), json!({"mailboxIds": original}));
-        change.restore_missing_folders = true;
+        change.source_folders = Some(paths.clone());
         change
     }
 
@@ -1503,37 +1509,74 @@ impl MailUndo {
             let (rows, state) = transfer_rows(&t, &[self.id.clone()], before)?;
             let row = &rows[0];
             // The original memberships can mean an uncertain Trash write is still in flight.
-            if self.restore_missing_folders && row["mailboxIds"] == self.restore["mailboxIds"] {
+            if self.source_folders.is_some() && row["mailboxIds"] == self.restore["mailboxIds"] {
                 return Err("The message is already in its original folders.".into());
             }
             if self.expected.as_object().is_none_or(|fields| fields.iter().any(|(field, value)| original_value(row, field) != *value)) {
                 return Err("The message changed after this action.".into());
             }
-            let mut args = if self.restore.is_null() {
-                json!({"destroy": [self.id]})
-            } else {
-                let mut restore = self.restore.clone();
-                if self.restore_missing_folders {
-                    before(false)?;
-                    let folders = t.client.mailboxes()?;
-                    let ids = restore["mailboxIds"].as_object_mut().ok_or("The original folders are unavailable.")?;
-                    ids.retain(|id, on| *on == true && folders.iter().any(|folder| folder["id"] == *id));
-                    if ids.is_empty() {
-                        let inbox = mailbox_for_role(&folders, "inbox")?.ok_or("There is no Inbox to restore this message to.")?;
-                        ids.insert(inbox, Value::Bool(true));
-                    }
-                }
-                json!({"update": {(&self.id): restore}})
-            };
+            let restore = if self.restore.is_null() {
+                before(false)?;
+                let trash = mailbox_for_role(&t.client.mailboxes()?, "trash")?.ok_or("The destination account has no Trash.")?;
+                json!({"mailboxIds": {(trash): true}})
+            } else if let Some(paths) = &self.source_folders {
+                let ids = restore_folders(&t, &self.restore["mailboxIds"], paths, before)?;
+                json!({"mailboxIds": ids})
+            } else { self.restore.clone() };
+            let mut args = json!({"update": {(&self.id): restore}});
             args["accountId"] = json!(self.account);
             args["ifInState"] = json!(state);
             before(true)?;
             let reply = t.client.call(json!([["Email/set", args, "s"]]))?;
             let confirmed = reply.iter().find(|method| method[0] == "Email/set" && method[2] == "s")
                 .ok_or("The server did not confirm the Undo.")?;
-            check_set(&confirmed[1], &[self.id.clone()], self.restore.is_null())
+            check_set(&confirmed[1], &[self.id.clone()], false)
         })
     }
+}
+
+/// Restore the reviewed membership IDs. A deleted folder is restored by its exact
+/// parent and name, with one state-guarded creation for each missing path component.
+fn restore_folders(t: &Target, original: &Value, paths: &FolderPaths, before: &dyn Fn(bool) -> Result<(), String>) -> Result<Map<String, Value>, String> {
+    before(false)?;
+    let (mut folders, mut state) = t.client.mailboxes_with_state()?;
+    let mut restored = Map::new();
+    let ids = original.as_object().ok_or("The original folders are unavailable.")?;
+    for (id, _) in ids.iter().filter(|(_, present)| **present == true) {
+        if folders.iter().any(|folder| folder["id"] == *id) {
+            restored.insert(id.clone(), Value::Bool(true));
+            continue;
+        }
+        let path = paths.get(id).ok_or("An original folder outside the reviewed tree is unavailable.")?;
+        let mut parent: Option<String> = None;
+        for (original, name) in path {
+            if folders.iter().any(|folder| folder["id"] == *original) {
+                parent = Some(original.clone());
+                continue;
+            }
+            if !paths.contains_key(original) { return Err("An original parent folder is unavailable.".into()); }
+            let mut matches = folders.iter().filter(|folder| folder["parentId"].as_str() == parent.as_deref() && folder["name"] == *name);
+            if let Some(existing) = matches.next() {
+                if matches.next().is_some() || !existing["role"].is_null() {
+                    return Err("The original folder path is now ambiguous or belongs to a system folder.".into());
+                }
+                parent = Some(existing["id"].as_str().ok_or("The server omitted the restored folder ID.")?.to_owned());
+                continue;
+            }
+            let if_state = state.as_deref().ok_or("The server omitted the folder state.")?;
+            before(true)?;
+            let reply = t.client.call(json!([["Mailbox/set", {"accountId":t.account,"ifInState":if_state,
+                "create":{"restore":{"name":name,"parentId":parent}}}, "restore"]]))?;
+            let result = reply.iter().find(|item| item[0] == "Mailbox/set" && item[2] == "restore")
+                .map(|item| &item[1]).ok_or("The server did not confirm restoring the folder.")?;
+            let created = crate::jmap::created_id(result, "restore")?;
+            folders.push(json!({"id":created,"name":name,"parentId":parent}));
+            parent = Some(created);
+            state = result["newState"].as_str().map(str::to_owned);
+        }
+        restored.insert(parent.ok_or("The original folder path is missing.")?, Value::Bool(true));
+    }
+    Ok(restored)
 }
 
 fn transfer_rows(t: &Target, ids: &[String], before: &dyn Fn(bool) -> Result<(), String>) -> Result<(Vec<Value>, String), String> {
@@ -1686,6 +1729,7 @@ fn describe_transfer(a: &mut Value, ctx: &Ctx, verb: &str) -> Result<String, Str
                 let _ = writeln!(review, "{}  {subject}", context::one_line(id));
             }
         }
+        review.push_str("\nUndo moves the copy to Trash in the destination account.");
         a["_copyReview"] = json!(review);
         a["_copyIds"] = json!(pinned_ids);
         let noun = if pinned_ids.len() == 1 { "message" } else { "messages" };
@@ -2411,8 +2455,9 @@ mod tests {
     }
 
     #[test]
-    fn copying_to_another_account_asks_and_undo_removes_only_the_copy() {
+    fn copying_to_another_account_asks_and_undo_moves_only_the_copy_to_destination_trash() {
         let store = fake::store().account("b", "Shared")
+            .mailbox("b", json!({"id":"b-trash","name":"Trash","role":"trash"}))
             .mailbox("b", json!({"id":"elsewhere","name":"Clients"}));
         let args = json!({"folder":"Clients","destinationAccount":"b","ids":[fake::message("M1")]});
         let original = store.email_of("a", "M1");
@@ -2425,10 +2470,14 @@ mod tests {
             assert!(host.asked()[0].always && host.asked()[0].description.contains("Shared/Clients"));
             if approved {
                 let mut change = result.mail_change.unwrap();
-                assert_eq!(change.summary, "Copied 1 message to Shared/Clients");
+                assert_eq!(change.summary, "Copied 1 message to Shared/Clients. Undo moves the copy to Trash in the destination account.");
+                assert!(host.asked()[0].details.as_deref().unwrap().contains("Undo moves the copy to Trash"));
                 assert_eq!(store.emails("b").len(), 1);
                 change.undo(&ctx).unwrap();
-                assert!(store.emails("b").is_empty());
+                assert_eq!(store.emails("b")[0]["mailboxIds"], json!({"b-trash":true}));
+                let writes = store.calls("Email/set");
+                assert_eq!(writes.last().unwrap()["accountId"], "b");
+                assert!(writes.iter().all(|args| args["destroy"].is_null()));
             } else {
                 assert!(result.content.contains("skipped") && store.calls("Email/copy").is_empty());
             }

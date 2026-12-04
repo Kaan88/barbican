@@ -113,13 +113,13 @@ fn verified_forward_target_comes_from_the_fetched_original() {
     let host = Arc::new(fake::TestHost::new(true));
     let ctx = context(&store, Actions::Ask, host);
     let out = run(&ctx, "save_draft", json!({
-        "forward": fake::message("M2"), "to": ["review@example.test"], "body": "For your review."
+        "forward": fake::message("M1"), "to": ["review@example.test"], "body": "For your review."
     })).unwrap();
     let target = out.draft_target.unwrap();
-    assert_eq!(target.message.id, "M2");
+    assert_eq!(target.message.id, "M1");
     assert_eq!(target.message.account, "a");
-    assert_eq!(target.subject, "Invoice 42");
-    assert!(target.sender.contains("bob@example.test"));
+    assert_eq!(target.subject, "Lunch on Thursday");
+    assert!(target.sender.contains("ann@example.test"));
     assert!(!target.account_name.is_empty());
     assert!(target.forward);
 }
@@ -172,7 +172,7 @@ fn folder_delete_processes_only_reviewed_messages_and_keeps_new_mail() {
     impl Host for NewMail {
         fn approve(&self, description: &str, opts: Approve<'_>, _: &Cancel) -> bool {
             assert!(description.contains("2 reviewed messages"));
-            assert_eq!(opts.details.as_deref(), Some("Reviewed folders\n/Inbox/Clients\n\nUndo restores messages to their original folders if they still exist, or to Inbox.\n\nReviewed message IDs\noriginal\nshared"));
+            assert_eq!(opts.details.as_deref(), Some("Reviewed folders\n/Inbox/Clients\n\nUndo restores the original folder memberships and recreates deleted folders as needed.\n\nReviewed message IDs\noriginal\nshared"));
             let late = fake::email("late", "work", "a@example.test", "b@example.test", "New mail", "2026-11-30T00:00:00Z", "", &[]);
             self.0.clone().email("a", late);
             true
@@ -187,7 +187,7 @@ fn folder_delete_processes_only_reviewed_messages_and_keeps_new_mail() {
     let ctx = context(&store, Actions::Auto, Arc::new(NewMail(store.clone())));
     assert!(run(&ctx, "delete_folder", json!({"folder":"Clients"})).unwrap_err().contains("still has mail"));
     assert_eq!(store.email_of("a", "original")["mailboxIds"], json!({"trash":true}));
-    assert_eq!(store.email_of("a", "shared")["mailboxIds"], json!({"inbox":true,"trash":true}));
+    assert_eq!(store.email_of("a", "shared")["mailboxIds"], json!({"inbox":true}));
     assert_eq!(store.email_of("a", "late")["mailboxIds"], json!({"work":true}));
     assert!(store.mailboxes("a").iter().any(|folder| folder["id"] == "work"));
     assert!(store.calls("Email/set").iter().all(|args| args["destroy"].is_null()));
@@ -304,7 +304,9 @@ fn moving_the_folder_immediately_before_the_write_never_destroys_mail_and_offers
     let mut changes = host.0.lock().unwrap();
     assert_eq!(changes.len(), 1);
     changes[0].undo(&ctx).unwrap();
-    assert_eq!(mailboxes(), json!({"inbox":true}));
+    let restored = store.mailboxes("a").into_iter().find(|folder| folder["name"] == "Clients").unwrap();
+    assert_eq!(restored["parentId"], "projects");
+    assert_eq!(mailboxes(), json!({(restored["id"].as_str().unwrap()): true}));
 }
 
 #[test]
@@ -406,6 +408,7 @@ fn outgoing_text_attachments_are_checked_in_their_declared_charset() {
     let mime = format!("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-16BE\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
         STANDARD.encode(&big_endian));
     let fixtures = [
+        ("unlabelled", "note.txt", "text/plain", "", big_endian.as_slice()),
         ("le", "note.txt", "text/plain", "UTF-16LE", little_endian.as_slice()),
         ("be", "note.txt", "text/plain; charset=\"UTF-16BE\"", "", big_endian.as_slice()),
         ("mime", "attached.eml", "message/rfc822", "", mime.as_bytes()),
@@ -421,12 +424,12 @@ fn outgoing_text_attachments_are_checked_in_their_declared_charset() {
     let mut ctx = context(&store, Actions::Auto, host.clone());
     Arc::make_mut(&mut ctx.settings).openai_key = KEY.into();
     for tool in ["send_message", "save_draft"] {
-        for (id, reason) in [("le", OUTGOING_KEY), ("be", OUTGOING_KEY), ("mime", OUTGOING_KEY), ("broken", UNREADABLE_ATTACHMENT)] {
+        for (id, reason) in [("unlabelled", OUTGOING_KEY), ("le", OUTGOING_KEY), ("be", OUTGOING_KEY), ("mime", OUTGOING_KEY), ("broken", UNREADABLE_ATTACHMENT)] {
             let args = json!({"forward":fake::message(id),"to":["review@example.test"],"body":"For review"});
             assert_eq!(run(&ctx, tool, args).unwrap_err(), reason, "{tool}: {id}");
         }
     }
-    assert_eq!(host.refused.lock().unwrap().as_slice(), [OUTGOING_KEY, OUTGOING_KEY, OUTGOING_KEY, UNREADABLE_ATTACHMENT].repeat(2));
+    assert_eq!(host.refused.lock().unwrap().as_slice(), [OUTGOING_KEY, OUTGOING_KEY, OUTGOING_KEY, OUTGOING_KEY, UNREADABLE_ATTACHMENT].repeat(2));
     assert!(host.asked().is_empty());
     assert!(store.calls("Email/set").is_empty());
     assert!(store.calls("EmailSubmission/set").is_empty());
@@ -465,7 +468,7 @@ fn folder_trash_keeps_one_undo_when_a_lost_reply_precedes_the_write() {
     let mut changes = host.0.lock().unwrap();
     assert_eq!(changes.len(), 1);
     let undo = &mut changes[0];
-    assert_eq!(undo.summary, "Trash move for 2 reviewed messages. Some of these may not have moved.");
+    assert_eq!(undo.summary, "Folder removal for 2 reviewed messages. Some of these may not have moved.");
     assert!(undo.can_undo());
 
     assert!(undo.undo(&ctx).unwrap_err().contains("Restored 0 of 2"));
@@ -482,4 +485,59 @@ fn folder_trash_keeps_one_undo_when_a_lost_reply_precedes_the_write() {
     assert_eq!(store.email_of("a", "late")["mailboxIds"], json!({"work":true}));
     assert_eq!(store.email_of("a", "kept")["mailboxIds"], json!({"work":true}));
     assert_eq!(store.calls("Email/set").len(), 2, "Undo only writes for the message that moved");
+}
+
+#[test]
+fn outgoing_archives_pdf_and_office_files_use_the_unreadable_refusal() {
+    use super::writing::UNREADABLE_ATTACHMENT;
+    let mut store = drafts();
+    let examples: &[(&str, &str, &str, &[u8])] = &[
+        ("zip", "notes.bin", "application/octet-stream", b"PK\x03\x04fixture"),
+        ("pdf", "notes", "application/pdf", b"%PDF-1.7"),
+        ("office", "notes.docx", "application/octet-stream", b"fixture"),
+    ];
+    for (id, name, mime, bytes) in examples {
+        let attachment = json!({"partId":"2", "blobId":id, "name":name, "type":mime});
+        store = store.email("a", fake::email(id, "inbox", "sender@example.test", "me@example.test", "Attached",
+            "2026-11-30T00:00:00Z", "Safe original text", &[attachment])).blob_bytes(id, bytes);
+    }
+    let host = Arc::new(fake::TestHost::new(true));
+    let ctx = context(&store, Actions::Auto, host.clone());
+    for tool in ["send_message", "save_draft"] {
+        for (id, _, _, _) in examples {
+            let args = json!({"forward":fake::message(id),"to":["review@example.test"],"body":"For review"});
+            assert_eq!(run(&ctx, tool, args).unwrap_err(), UNREADABLE_ATTACHMENT);
+        }
+    }
+    assert_eq!(host.refused.lock().unwrap().as_slice(), [UNREADABLE_ATTACHMENT; 6]);
+    assert!(host.asked().is_empty());
+    assert!(store.calls("Email/set").is_empty());
+}
+
+#[test]
+fn folder_delete_undo_recreates_shared_nested_memberships_without_adding_trash() {
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Review(Mutex<Vec<super::mail::MailChange>>);
+    impl Host for Review {
+        fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { true }
+        fn mail_changed(&self, change: super::mail::MailChange) { self.0.lock().unwrap().push(change); }
+    }
+    let mut email = fake::email("shared", "nested", "sender@example.test", "me@example.test", "Shared", "2026-11-30T00:00:00Z", "", &[]);
+    email["mailboxIds"] = json!({"archive":true,"work":true,"nested":true});
+    let store = fake::store().mailbox("a", json!({"id":"nested","name":"Nested","parentId":"work"})).email("a", email);
+    let host = Arc::new(Review::default());
+    let ctx = context(&store, Actions::Auto, host.clone());
+    run(&ctx, "delete_folder", json!({"folder":"Clients"})).unwrap();
+    assert_eq!(store.email_of("a", "shared")["mailboxIds"], json!({"archive":true}));
+    let mut undo = host.0.lock().unwrap().remove(0);
+    undo.undo(&ctx).unwrap();
+    let folders = store.mailboxes("a");
+    let clients = folders.iter().find(|folder| folder["name"] == "Clients").unwrap();
+    let nested = folders.iter().find(|folder| folder["name"] == "Nested").unwrap();
+    assert_eq!(clients["parentId"], "inbox");
+    assert_eq!(nested["parentId"], clients["id"]);
+    assert_eq!(store.email_of("a", "shared")["mailboxIds"],
+        json!({"archive":true,(clients["id"].as_str().unwrap()):true,(nested["id"].as_str().unwrap()):true}));
+    assert!(store.calls("Email/set").iter().all(|args| args["destroy"].is_null()));
 }

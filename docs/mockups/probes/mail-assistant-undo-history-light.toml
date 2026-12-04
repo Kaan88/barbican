@@ -1,0 +1,20 @@
+mock = "mail-assistant-approval"
+theme = "light"
+demo = "mockups"
+steps = [
+  "open 0", "sleep 3.0", "assistant open", "sleep 0.6",
+  "assistant send Show the unconfirmed Trash move.", "sleep 1.0",
+  "assistant state ?? \"undo_available\":true", "click 1259 106", "sleep 0.4",
+  "assistant state ?? \"open\":false", "assistant open", "sleep 0.7",
+  "assistant state ?? \"undo_available\":true", "click 1207 106", "sleep 0.6",
+  "assistant state ?? \"rows\":2", "assistant state ?? \"undo_available\":true", "hover 1100 650"
+]
+
+[[probe]]
+id = "assistant.retained-undo-card"
+pkg = "M13"
+kind = "present"
+rect = [910, 158, 1270, 274]
+token = "--line"
+ctol = 4
+min = 240

@@ -225,8 +225,9 @@ pub enum Job {
 
 /// The quoted email put inside `<email>`: cut to [`MAX_QUOTE`] characters (the limit the composer
 /// and the extension use) and with its closing tags neutralised ([`neutralise_tags`]).
-fn quoted(text: &str) -> String {
-    neutralise_tags(&text.chars().take(MAX_QUOTE).collect::<String>())
+fn quoted(text: &str, redactor: &super::redact::Redactor) -> String {
+    let clean = redactor.outgoing_text(text);
+    redactor.outgoing_text(&neutralise_tags(super::redact::safe_prefix(&clean, MAX_QUOTE)))
 }
 
 /// The draft's own text (the selection or the body) put inside `<text>`: never cut, because the
@@ -237,7 +238,13 @@ fn draft_text(text: &str) -> String {
 
 /// `buildPrompt(job)`: none when a rewrite or translation has no text (then
 /// [`NOTHING_TO_WORK_ON`] shows).
-pub fn build_prompt(doc: &ComposeDoc, d: &ComposeDetails, instructions: &str, job: &Job) -> Option<String> {
+#[cfg(test)]
+pub(crate) fn build_prompt(doc: &ComposeDoc, d: &ComposeDetails, instructions: &str, job: &Job) -> Option<String> {
+    build_prompt_redacted(doc, d, instructions, job, &Default::default())
+}
+
+pub(crate) fn build_prompt_redacted(doc: &ComposeDoc, d: &ComposeDetails, instructions: &str, job: &Job,
+    redactor: &super::redact::Redactor) -> Option<String> {
     let text = if doc.selection.is_empty() { &doc.own } else { &doc.selection };
     let standing = instructions.trim();
     let extra = if standing.is_empty() { String::new() } else { format!("\n\nStanding instructions from the user:\n{standing}") };
@@ -260,7 +267,7 @@ pub fn build_prompt(doc: &ComposeDoc, d: &ComposeDetails, instructions: &str, jo
                     neutralise_tags(&headers.join("\n"))));
             }
             if !doc.quote.is_empty() {
-                lines.push(format!("It answers this email:\n<email>\n{}\n</email>", quoted(&doc.quote)));
+                lines.push(format!("It answers this email:\n<email>\n{}\n</email>", quoted(&doc.quote, redactor)));
             }
             if !doc.selection.is_empty() {
                 lines.push(format!("Rewrite or continue this selected part:\n<text>\n{}\n</text>", draft_text(&doc.selection)));
@@ -582,4 +589,15 @@ When you write an email or a reply for the user, put only the email text (no sub
         assert_eq!(clean_result("<text>\nsee <\\/text>\n<\\/text>"), "see </text>");
         assert_eq!(clean_result("```\n<\\/email>\n```"), "</email>");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn quoted_composer_context_redacts_before_the_prompt_limit() {
+    let key = "synthetic-key-at-quote-limit-F95";
+    let doc = ComposeDoc { quote: format!("{}{key} more", "x".repeat(MAX_QUOTE - 3)), ..Default::default() };
+    let prompt = build_prompt_redacted(&doc, &ComposeDetails::default(), "", &Job::Write { ask: String::new() },
+        &super::redact::Redactor::new([key])).unwrap();
+    assert!(!prompt.contains("synthetic") && !prompt.contains("[re"), "{prompt}");
+    assert!(prompt.contains("xxx\n</email>"));
 }

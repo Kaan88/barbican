@@ -414,9 +414,7 @@ impl Flow<'_, '_> {
         if status.available() && change.can_undo() {
             let y = page.height + 4.0;
             page.control(Rect::new(10.0, y, 60.0, 23.0), Hit::Undo(self.row), "Undo", button::Kind::Subtle, true);
-            if change.has_uncertain_undo() || matches!(status, UndoStatus::Retry(_)) {
-                page.control(Rect::new(78.0, y, 75.0, 23.0), Hit::DismissUndo(self.row), "Dismiss", button::Kind::Subtle, true);
-            }
+            page.control(Rect::new(78.0, y, 75.0, 23.0), Hit::DismissUndo(self.row), "Dismiss", button::Kind::Subtle, true);
         }
         page.background(Rect::new(0.0, 0.0, w, page.height + 7.0), 8.0, pal.page, pal.line);
     }
@@ -639,6 +637,7 @@ pub(super) fn row(p: &mut Painter, pal: Palette, i: usize, row: &Row, w: f32, si
         }
         Row::MailTransfer { change, undo_status } => flow.mail_transfer(&mut page, w, change, undo_status, None, small),
         Row::Approval { card, approved, automatic, links_open } => flow.approval(&mut page, w, card, *approved, *automatic, *links_open),
+        Row::UndoHistory => flow.text(&mut page, 0.0, 0.0, w, "Undo from previous chats", small),
         Row::Error(error) => {
             flow.text(&mut page, 10.0, 6.0, w - 20.0, error, Font { ink: pal.danger, ..small });
             page.background(Rect::new(0.0, 0.0, w, page.height + 6.0), 8.0, pal.page, pal.danger);

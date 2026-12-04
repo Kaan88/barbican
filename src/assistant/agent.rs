@@ -80,7 +80,7 @@ pub fn run(
             } else {
                 match tools::run_tool(call, ctx) {
                     Ok(o) => o,
-                    Err(message) => Outcome::error(tools::cap(&format!("{FAILED}{message}"), tools::MAX_RESULT)),
+                    Err(message) => Outcome::error(tools::cap_publication(&format!("{FAILED}{message}"), tools::MAX_RESULT, &redactor)),
                 }
             };
             let mut outcome = outcome;

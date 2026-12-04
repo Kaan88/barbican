@@ -2889,3 +2889,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Windows checks name-surrogate reparse tags on an attribute handle, then opens ordinary data streams for cloud and deduplication filters. WebView2 drops use the child event point and its origin in the app window, with separate hover state for each native surface.
 - A refused drop shows a note above the blocking UI. Calendar guards menus, drags, the task overlay and its editor. A positionless drop uses an open composer in any view or the current view's own default.
 - Windows passed 2,281 unit tests and both integration tests, with 44 ignored. The release built without warnings. All 24 probes passed across 14 private-desktop captures, including parked-upload quit refusal through window Close. See `../review/img/v35-explorer/review-follow-up/`. The native WebView2 drop and cloud-provider hydration still need hand verification.
+
+## v35-aifix — Assistant read-only review follow-up
+
+- Read and inspect attachment text with the same charset decoder. Oversized, unreadable, and unsupported archive or document attachments require the composer. Tool output decodes encoded headers and redacts HTML source before publication and clipping.
+- Folder deletion keeps memberships outside the reviewed tree and moves messages without another folder to Trash. Undo restores the original memberships and recreates deleted source folders as needed. Undo of a cross-account copy moves the copy to the destination account’s Trash.
+- Undo cards and their reviewed memberships survive a closed panel or a new chat. A state mismatch only discards unconfirmed entries for its own batch. Tool preparation ignores model parameters beginning with an underscore.
+- The lane starts at `df1c8c3`. The full Windows suite passed 2,289 unit tests and two integration tests, with 44 ignored. The release built with zero warnings.
+- All 46 probes passed across 14 light and dark captures. Both Chrome and mdmail launched on unswitched private desktops, and mdmail never took the foreground. The report and composites are under `../review/img/v35-aifix/verified/`.

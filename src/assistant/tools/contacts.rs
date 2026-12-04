@@ -113,9 +113,10 @@ fn values<'a>(card: &'a Value, key: &str, field: &str) -> Vec<&'a str> {
     card[key].as_object().into_iter().flat_map(|m| m.values()).filter_map(|v| v[field].as_str()).collect()
 }
 
-fn summary(t: &Target, card: &Value, books: &[Value], short: bool) -> Value {
+fn summary(t: &Target, card: &Value, books: &[Value], short: bool, redactor: &super::super::redact::Redactor) -> Value {
     let note = values(card, "notes", "note").join("\n");
-    let note = if short { note.chars().take(300).collect() } else { note };
+    let note = redactor.outgoing_text(&note);
+    let note = if short { super::super::redact::safe_prefix(&note, 300) } else { &note };
     let title = card["titles"].as_object().into_iter().flat_map(|m| m.values())
         .find(|v| v["kind"] != "role").map_or("", |v| str_arg(v, "name"));
     json!({
@@ -129,6 +130,7 @@ fn summary(t: &Target, card: &Value, books: &[Value], short: bool) -> Value {
 fn group(c: &Value) -> bool { c["kind"] == "group" || c["members"].is_object() }
 
 fn search(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let redactor = ctx.settings.provider_redactor();
     let words = str_arg(a, "query").trim().to_lowercase();
     let mut results = vec![];
     for t in records::targets(ctx, CAP) {
@@ -137,7 +139,7 @@ fn search(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             let name = crate::contacts::display_name(&card);
             if std::iter::once(name.as_str()).chain(values(&card, "emails", "address"))
                 .chain(values(&card, "organizations", "name")).any(|s| s.to_lowercase().contains(&words)) {
-                results.push(summary(&t, &card, &books, true));
+                results.push(summary(&t, &card, &books, true, &redactor));
                 if results.len() == 50 { return Ok(Outcome::ok(pretty(&json!(results)))); }
             }
         }
@@ -160,7 +162,7 @@ fn lookup(ctx: &Ctx, spec: &str) -> Result<(Target, Value, Value), String> {
 
 fn get(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let (t, v, _) = lookup(ctx, str_arg(a, "id"))?;
-    let summary = summary(&t, &v, &books(&t, ctx)?, false);
+    let summary = summary(&t, &v, &books(&t, ctx)?, false, &ctx.settings.provider_redactor());
     Ok(Outcome::ok(format!("{}\n\nvCard:\n{}", pretty(&summary), crate::vcard::generate(&[v]))))
 }
 

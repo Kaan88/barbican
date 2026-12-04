@@ -1,6 +1,6 @@
 //! Assistant calendar and task tools over JSCalendar (5.9).
 use super::mail::{check_set, str_arg, Target};
-use super::{bool_, cap, json as pretty, obj, records, str_, Ctx, Outcome, Risk, Tool};
+use super::{bool_, json as pretty, obj, records, str_, Ctx, Outcome, Risk, Tool};
 use crate::{calendar as cal, recurrence as recur};
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -160,7 +160,8 @@ fn recurring(e: &Value) -> bool {
         || e["recurrenceId"].is_string()
 }
 
-fn item(t: &Target, e: &Value, calendar: &Value, occurrence: Option<&recur::Occurrence>, user: Tz) -> Value {
+fn item(t: &Target, e: &Value, calendar: &Value, occurrence: Option<&recur::Occurrence>, user: Tz,
+    redactor: &super::super::redact::Redactor) -> Value {
     let task = cal::is_task(e);
     let all_day = e["showWithoutTime"] == true;
     let zone = item_tz(e, user);
@@ -184,7 +185,10 @@ fn item(t: &Target, e: &Value, calendar: &Value, occurrence: Option<&recur::Occu
         "title": title, "kind": if task { "task" } else { "event" }, "start": start, "end": end});
     if recurring(e) { row["recurring"] = json!(true); }
     if !location.is_empty() { row["location"] = json!(location); }
-    if !description.is_empty() { row["description"] = json!(description.chars().take(2000).collect::<String>()); }
+    if !description.is_empty() {
+        let safe = redactor.outgoing_text(description);
+        row["description"] = json!(super::super::redact::safe_prefix(&safe, 2000));
+    }
     if task {
         if !end.is_null() { row["due"] = end; }
         row["completed"] = json!(e["progress"] == "completed" || e["percentComplete"] == 100);
@@ -203,6 +207,7 @@ fn items(t: &Target, ctx: &Ctx) -> Result<Vec<Value>, String> {
 fn local_midnight(d: NaiveDate) -> NaiveDateTime { d.and_hms_opt(0, 0, 0).unwrap() }
 
 fn events(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let redactor = ctx.settings.provider_redactor();
     let user = crate::vacation::user_tz();
     let from = str_arg(a, "from");
     let to = str_arg(a, "to");
@@ -228,7 +233,7 @@ fn events(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
                 (absolute.0.with_timezone(&zone).naive_local(), absolute.1.with_timezone(&zone).naive_local())
             };
             for occ in recur::occurrences(&e, f, end) {
-                let row = item(&t, &e, c, Some(&occ), user);
+                let row = item(&t, &e, c, Some(&occ), user, &redactor);
                 if !filter.is_empty() && !["title", "location", "description"].iter().any(|k| str_arg(&row, k).to_lowercase().contains(&filter)) { continue; }
                 let start = if all_day { utc(occ.start, user) } else { utc(occ.start, zone) };
                 out.insert((start, seq), row);
@@ -243,6 +248,7 @@ fn events(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 }
 
 fn tasks(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let redactor = ctx.settings.provider_redactor();
     let user = crate::vacation::user_tz();
     let mut rows = vec![];
     for t in records::targets(ctx, cal::CAL) {
@@ -250,7 +256,7 @@ fn tasks(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         if cals.iter().all(disabled) { continue; }
         for e in items(&t, ctx)?.into_iter().filter(cal::is_task) {
             let Some(c) = cals.iter().find(|c| !disabled(c) && in_calendar(&e, c)) else { continue; };
-            let row = item(&t, &e, c, None, user);
+            let row = item(&t, &e, c, None, user, &redactor);
             if row["completed"] != true || a["includeCompleted"] == true {
                 rows.push(row);
                 if rows.len() == LIMIT { return Ok(Outcome::ok(pretty(&json!(rows)))); }
@@ -396,8 +402,9 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     require_tasks(ctx, cal::is_task(&e))?;
     if !writable(&t, &c) { return Err("This calendar does not take changes.".into()); }
     let patch = edit_fields(a, &e, crate::vacation::user_tz())?;
+    let redactor = ctx.settings.provider_redactor();
     let changes: Vec<_> = ["title", "start", "end", "allDay", "due", "location", "description", "completed"].into_iter()
-        .filter_map(|k| a.get(k).map(|v| format!("{k} → {}", cap(&v.to_string(), 200)))).collect();
+        .filter_map(|k| a.get(k).map(|v| format!("{k} → {}", super::cap_publication(&v.to_string(), 200, &redactor)))).collect();
     let series = if recurring(&e) { " (the whole series)" } else { "" };
     let desc = format!("Change “{}” in {}{series}: {}", str_arg(&e, "title"), str_arg(&c, "name"), changes.join(", "));
     let mut set = json!({"update": {str_arg(&e, "id"): patch}});
@@ -449,7 +456,7 @@ fn update(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let id = str_arg(&e, "id").to_owned();
     check_set(&r, std::slice::from_ref(&id), false)?;
     for (key, v) in a["_set"]["update"][&id].as_object().into_iter().flatten() { e[key] = v.clone(); }
-    let item = item(&t, &e, &a["_calendar"], None, crate::vacation::user_tz());
+    let item = item(&t, &e, &a["_calendar"], None, crate::vacation::user_tz(), &ctx.settings.provider_redactor());
     Ok(Outcome::ok(format!("Updated: {}", pretty(&item))))
 }
 

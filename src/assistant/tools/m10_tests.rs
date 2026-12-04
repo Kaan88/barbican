@@ -295,3 +295,57 @@ fn raw_download_accepts_exactly_sixteen_mib_and_refuses_one_more_byte() {
         args: json!({"blobId":"over-limit","type":"text/plain"}), invalid:false }, &ctx);
     assert!(over.unwrap_err().contains("too large to inspect safely"));
 }
+
+#[test]
+fn attachment_read_decodes_utf16_bom_declared_and_alternating_nuls_before_scrubbing() {
+    let key = "synthetic-wide-attachment-Z83";
+    let plain = format!("Visible before {key} and after");
+    let le = plain.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    let be = plain.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>();
+    let bom = [&[0xff, 0xfe][..], &le].concat();
+    let declared = format!("日本語の文書にある値 {key}");
+    let declared = declared.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>();
+    let examples = [("bom", None, &bom), ("le", None, &le), ("be", None, &be), ("declared", Some("UTF-16BE"), &declared)];
+    let mut store = fake::store();
+    for (id, charset, bytes) in examples {
+        store = store.email("a", fake::email(id, "inbox", "a@example.test", "b@example.test", "Wide body",
+            "2026-11-30T00:00:00Z", "", &[json!({"partId":"p","blobId":id,"name":"wide.txt","type":"text/plain","charset":charset})]))
+            .blob_bytes(id, bytes);
+    }
+    let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(true)));
+    Arc::make_mut(&mut ctx.settings).openai_key = key.into();
+    for (id, _, _) in examples {
+        let body = call(&ctx, "read_attachment", json!({"id":fake::message(id),"name":"wide.txt"}));
+        assert!(body.contains("[redacted key]") && !body.contains(key) && !body.contains('\0'), "{body}");
+        assert!(body.contains(if id == "declared" { "日本語の文書" } else { "and after" }), "{body}");
+    }
+}
+
+#[test]
+fn encoded_mail_headers_and_raw_html_scrub_keys_before_they_leave_the_tools() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let key = "fixture-header-key-K84";
+    let encoded = format!("=?UTF-8?B?{}?=", STANDARD.encode(key));
+    let mut email = fake::email("encoded", "inbox", "a@example.test", "b@example.test", "Message", "2026-11-30T00:00:00Z", "", &[]);
+    email["headers"] = json!([{"name":"Subject","value":format!("Visible {encoded}")}]);
+    email["header:Subject:asRaw:all"] = json!([encoded]);
+    let blob_id = email["blobId"].as_str().unwrap().to_owned();
+    let html = format!("From: a@example.test\r\nSubject: {encoded}\r\nContent-Type: text/html\r\n\r\n<p>Keep fixture-header-&#107;ey-K84 here</p>");
+    let store = fake::store().email("a", email).blob(&blob_id, &html);
+    let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(true)));
+    Arc::make_mut(&mut ctx.settings).openai_key = key.into();
+    let headers = call(&ctx, "read_message", json!({"id":fake::message("encoded"),"headers":true}));
+    assert!(headers.contains("Subject: Visible [redacted key]") && !headers.contains(&encoded), "{headers}");
+    let raw = call(&ctx, "read_message", json!({"id":fake::message("encoded"),"raw":true}));
+    assert!(raw.contains("<p>Keep [redacted key] here</p>") && !raw.contains("&#107;"), "{raw}");
+    let raw_headers = call(&ctx, "jmap_request", json!({"calls":[{"name":"Email/get","args":{
+        "accountId":"a","ids":["encoded"],"properties":["headers","header:Subject:asRaw:all"]}}]}));
+    let raw_headers: Value = serde_json::from_str(&raw_headers).unwrap();
+    let row = &raw_headers["responses"][0][1]["list"][0];
+    assert_eq!(row["header:Subject:asRaw:all"], json!(["[redacted key]"]));
+    assert_eq!(row["headers"][0]["value"], "Visible [redacted key]");
+    let before = store.requests().len();
+    let snippets = call(&ctx, "jmap_request", json!({"calls":[{"name":"SearchSnippet/get","args":{"accountId":"a"}}]}));
+    assert!(snippets.contains("search_mail"));
+    assert_eq!(store.requests().len(), before);
+}

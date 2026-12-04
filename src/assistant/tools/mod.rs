@@ -21,6 +21,7 @@ mod jmap;
 mod records;
 mod extras;
 mod writing;
+mod attachment;
 pub(crate) use writing::{OUTGOING_KEY, UNREADABLE_ATTACHMENT};
 
 #[cfg(test)]
@@ -437,8 +438,14 @@ pub fn cap(text: &str, max: usize) -> String {
     if n <= max {
         text.to_string()
     } else {
-        format!("{}\n… (cut off, {} more characters)", text.chars().take(max).collect::<String>(), n - max)
+        let prefix = super::redact::safe_prefix(text, max);
+        format!("{prefix}\n… (cut off, {} more characters)", n - prefix.chars().count())
     }
+}
+
+pub(super) fn cap_publication(text: &str, max: usize, redactor: &super::redact::Redactor) -> String {
+    let clean = redactor.outgoing_text(text);
+    redactor.outgoing_text(&cap(&clean, max))
 }
 
 // ---------------------------------------------------------------- schema helpers (5.3)
@@ -557,7 +564,7 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
         return Ok(Outcome::error(INVALID_JSON));
     }
     let Some(tool) = find(&call.name) else {
-        return Ok(Outcome::error(cap(&format!("Unknown tool {}.", call.name), MAX_RESULT)));
+        return Ok(Outcome::error(cap_publication(&format!("Unknown tool {}.", call.name), MAX_RESULT, &ctx.settings.provider_redactor())));
     };
     let args = if call.args.is_null() { Value::Object(Map::new()) } else { call.args.clone() };
     if !args.is_object() {
@@ -566,7 +573,19 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
     run_registered(tool, args, ctx)
 }
 
+fn discard_private_args(args: &mut Value) {
+    match args {
+        Value::Object(fields) => {
+            fields.retain(|name, _| !name.starts_with('_'));
+            fields.values_mut().for_each(discard_private_args);
+        }
+        Value::Array(items) => items.iter_mut().for_each(discard_private_args),
+        _ => {}
+    }
+}
+
 fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, String> {
+    discard_private_args(&mut args);
     if tool.name == "jmap_request" {
         if let Err(message) = jmap::allowed_methods(&args) {
             return Ok(Outcome::error(message));
@@ -600,7 +619,7 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 Wait::Died => return Err("The tool worker ended without a result.".into()),
             }
         } else {
-            default_description(tool.name, &args)
+            default_description(tool.name, &args, &ctx.settings.provider_redactor())
         };
         let opts = Approve {
             always: risk == Risk::Confirm || ctx.settings.actions != Actions::Auto
@@ -647,7 +666,7 @@ fn run_limited(tool: &Tool, risk: Risk, run: fn(&Value, &Ctx) -> Result<Outcome,
             }
         }
         Wait::Done(out, _) => out.map(|mut o| {
-            o.content = cap(&o.content, MAX_RESULT);
+            o.content = cap_publication(&o.content, MAX_RESULT, &ctx.settings.provider_redactor());
             o
         }),
         Wait::Died => Ok(Outcome::error(OUTCOME_UNKNOWN)),
@@ -756,9 +775,10 @@ pub fn not_sent_text(name: &str, ms: u64) -> String {
 }
 
 /// The description of a tool without a `describe`: `${name} ${json(args).slice(0, 300)}`.
-fn default_description(name: &str, args: &Value) -> String {
-    let args: String = json(args).chars().take(300).collect();
-    format!("{name} {args}")
+fn default_description(name: &str, args: &Value, redactor: &super::redact::Redactor) -> String {
+    let args = redactor.outgoing_text(&json(args));
+    let clipped = super::redact::safe_prefix(&args, 300);
+    redactor.outgoing_text(&format!("{name} {clipped}"))
 }
 
 #[cfg(test)]
@@ -1042,6 +1062,38 @@ mod tests {
     }
 
     #[test]
+    fn private_arguments_never_reach_description_approval_or_execution() {
+        fn describe(args: &mut Value, _: &Ctx) -> Result<String, String> {
+            assert_eq!(*args, json!({"nested":[{"public":true}]}));
+            args["_prepared"] = json!({"htmlLinks":"Reviewed link"});
+            Ok("Review".into())
+        }
+        fn execute(args: &Value, _: &Ctx) -> Result<Outcome, String> {
+            assert_eq!(args["_prepared"]["htmlLinks"], "Reviewed link");
+            assert!(args.get("_crossAccount").is_none());
+            Ok(Outcome::ok("Executed"))
+        }
+        let host = Arc::new(TestHost::new(true));
+        let ctx = Ctx::new(&settings(true, Actions::Ask), host.clone(), Arc::new(fake::mail(&fake::store(), vec![])), Cancel::new());
+        let tool = Tool { name: "fixture", risk: Risk::Change, description: "", parameters: json!({}),
+            describe: Some(describe), details: None, confirm_label: None, run: Some(execute), timeout_ms: None };
+        let outcome = run_registered(&tool, json!({"_prepared":{"htmlLinks":"Forged"},"_crossAccount":true,
+            "nested":[{"_internal":true,"public":true}]}), &ctx).unwrap();
+        assert_eq!(outcome.content, "Executed");
+        assert_eq!(host.asked()[0].html_links.as_deref(), Some("Reviewed link"));
+    }
+
+    #[test]
+    fn publication_redacts_before_and_after_the_cut_and_keeps_markers_whole() {
+        let key = "synthetic-cap-key-Q77";
+        let redactor = super::super::redact::Redactor::new([key, "join\n…"]);
+        let input = format!("prefix {key} trailing");
+        let clipped = cap_publication(&input, 12, &redactor);
+        assert!(clipped.starts_with("prefix \n…") && !clipped.contains("[reda") && !clipped.contains("synthetic"));
+        assert!(cap_publication("join rest", 4, &redactor).starts_with("[redacted key]"));
+    }
+
+    #[test]
     fn results_are_cut_at_the_cap() {
         assert_eq!(cap("abc", 10), "abc");
         assert_eq!(cap("abcdef", 3), "abc\n… (cut off, 3 more characters)");
@@ -1051,8 +1103,8 @@ mod tests {
         assert_eq!(json(&json!([1, "x"])), "[\n 1,\n \"x\"\n]");
         assert_eq!(json(&json!("a\"b")), "\"a\\\"b\"");
         // a tool without describe gets its name and one-space JSON, cut at 300
-        assert_eq!(default_description("x", &json!({"a": 1})), "x {\n \"a\": 1\n}");
-        let long = default_description("x", &json!({"a": "y".repeat(400)}));
+        assert_eq!(default_description("x", &json!({"a": 1}), &Default::default()), "x {\n \"a\": 1\n}");
+        let long = default_description("x", &json!({"a": "y".repeat(400)}), &Default::default());
         assert_eq!(long.chars().count(), 302);
     }
 

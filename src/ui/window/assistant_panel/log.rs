@@ -7,6 +7,7 @@ use mdshared_ui::feed::Feed;
 pub(super) type ReplyTarget = tools::mail::DraftTarget;
 
 pub(super) enum Row {
+    UndoHistory,
     User { text: String, passage: String },
     Answer { text: String, reply: Option<ReplyTarget> },
     Step { call: ai::ToolCall, result: tools::Outcome, expanded: bool, undo_status: UndoStatus },
@@ -86,7 +87,7 @@ impl Row {
                 redact_optional(&mut card.html_links);
             }
             Row::Error(text) => *text = safe(text),
-            Row::Copy { .. } => {}
+            Row::Copy { .. } | Row::UndoHistory => {}
         }
     }
 }
@@ -105,13 +106,14 @@ pub(super) struct Log {
     pub feed: Feed,
     pub dirty: Option<usize>,
     pub undo_mail: std::collections::HashMap<usize, Arc<AppMail>>,
+    undo_attempts: std::collections::HashMap<usize, Arc<()>>,
 }
 
 impl Default for Log {
     fn default() -> Self {
         Self {
             id: Arc::new(()), redactor: Redactor::default(), rows: Vec::new(),
-            streaming: None, pending: None, dirty: None, undo_mail: Default::default(),
+            streaming: None, pending: None, dirty: None, undo_mail: Default::default(), undo_attempts: Default::default(),
             feed: Feed::new(0.0).with_gap(12.0).with_padding(12.0, 12.0).with_stick_slop(120.0),
         }
     }
@@ -212,6 +214,7 @@ impl Log {
         if !status.available() || !change.can_undo() { return None; }
         let change = change.clone();
         *status = UndoStatus::Running;
+        self.undo_attempts.insert(i, Arc::new(()));
         self.changed(i);
         Some(change)
     }
@@ -219,6 +222,7 @@ impl Log {
     pub fn finish_undo(&mut self, i: usize, mut change: tools::mail::MailChange, result: Result<(), String>) -> bool {
         let Some((current, status)) = self.rows.get_mut(i).and_then(|entry| entry.row.transfer_mut()) else { return false; };
         if *status != UndoStatus::Running { return false; }
+        self.undo_attempts.remove(&i);
         change.summary = std::mem::take(&mut current.summary);
         *current = change;
         *status = match result {
@@ -234,15 +238,28 @@ impl Log {
         if !change.can_undo() { return; }
         change.discard_undo();
         *status = UndoStatus::Dismissed;
+        self.undo_attempts.remove(&i);
         self.undo_mail.remove(&i);
         self.changed(i);
     }
 
-    pub fn close_uncertain_undos(&mut self) {
-        for i in 0..self.rows.len() {
-            if self.rows[i].row.transfer().is_some_and(|(change, _)| change.has_uncertain_undo()) {
-                self.dismiss_undo(i);
-            }
+    pub fn undo_attempt(&self, i: usize) -> Option<Arc<()>> { self.undo_attempts.get(&i).cloned() }
+
+    pub fn finish_attempt(&mut self, attempt: &Arc<()>, change: tools::mail::MailChange, result: Result<(), String>) -> bool {
+        let Some(i) = self.undo_attempts.iter().find_map(|(i, id)| Arc::ptr_eq(id, attempt).then_some(*i)) else { return false; };
+        self.finish_undo(i, change, result)
+    }
+
+    pub fn keep_undo_history(&mut self) {
+        let mut previous = std::mem::take(self);
+        self.id = previous.id;
+        self.redactor = previous.redactor;
+        for (index, entry) in previous.rows.into_iter().enumerate() {
+            if !entry.row.transfer().is_some_and(|(change, _)| change.can_undo()) { continue; }
+            if self.rows.is_empty() { self.push(Row::UndoHistory); }
+            let i = self.push(entry.row);
+            if let Some(mail) = previous.undo_mail.remove(&index) { self.undo_mail.insert(i, mail); }
+            if let Some(attempt) = previous.undo_attempts.remove(&index) { self.undo_attempts.insert(i, attempt); }
         }
     }
 
