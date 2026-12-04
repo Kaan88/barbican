@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Stop polling unresolved sends after a bounded wait, preserve a recovery draft before guarded cleanup, and keep unsaved contact and calendar edits until their original account returns.
+
 - Restore unsaved contact and event editors after signing back in. Keep the new title and timing when splitting a recurring event, check paged group references when merging contacts, and drop unrecognized keys from synced settings.
 
 - Reconcile interrupted sends and draft saves, keep refused send copies available for editing, and preserve mail moved by another client when undoing Delete or Archive. Recover interrupted calendar splits with server-defaulted event fields.

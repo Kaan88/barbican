@@ -10,6 +10,8 @@ use std::sync::{LazyLock, Mutex};
 static ACTIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub(crate) const SEND_UNKNOWN: &str = "Sending status unknown — checking…";
+pub(crate) const SEND_UNCONFIRMED: &str = "Could not confirm whether the message was sent. Check Sent before sending another copy.";
+const SUBMISSION_WAIT_SECONDS: i64 = 120;
 pub(crate) const DRAFT_UNKNOWN: &str = "Draft save status unknown. Checking for the server copy…";
 
 #[derive(Clone)]
@@ -132,8 +134,32 @@ impl Operation {
 
     pub fn begin(&mut self, phase: Phase, state: Option<String>) -> Result<(), String> {
         self.dispatch_state = state;
-        self.missing_since = None;
+        self.missing_since = matches!(phase, Phase::Submit(_)).then(|| chrono::Utc::now().timestamp());
         self.record(phase)
+    }
+
+    pub fn submission_check(&mut self, email: &str) -> Result<&'static str, String> {
+        let now = chrono::Utc::now().timestamp();
+        if self.missing_since.is_none() {
+            self.missing_since = Some(now);
+            self.record(Phase::Submit(email.into())).map_err(|_| SEND_UNCONFIRMED)?;
+        }
+        Ok(if self.missing_since.is_some_and(|at| now.saturating_sub(at) >= SUBMISSION_WAIT_SECONDS) {
+            SEND_UNCONFIRMED
+        } else { SEND_UNKNOWN })
+    }
+
+    /// Match the recovery entry to the submitted version before saving a separate copy.
+    pub fn send_recovery(&self, client: &Client, scope: Option<&str>) -> Option<Outgoing> {
+        let id = scope?;
+        let entry = crate::recovery::left_for(client.login_key(), &[]).into_iter().find(|entry| {
+            entry.id == id && entry.draft_account.as_ref().is_none_or(|account| account == &client.account)
+        })?;
+        let mut saved = entry.to_outgoing();
+        if self.draft_content != digest(draft_fields(&saved).to_string()) { return None; }
+        saved.replaces_draft = None;
+        saved.operation_scope = Some(format!("{id}-submit-recovery"));
+        Some(saved)
     }
 
     pub fn clear_checked(&mut self) -> std::io::Result<()> {

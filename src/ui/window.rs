@@ -203,7 +203,6 @@ enum Session {
 
 /// Only the forms survive a rejected session. Account lists and permissions are read again.
 struct RejectedEditors {
-    login: String,
     view: RailItem,
     contact: Option<Box<super::contacts_page::editor::Editor>>,
     event: Option<Box<super::calendar_editor::Editor>>,
@@ -363,7 +362,7 @@ pub struct Shell {
     cal: calendar_view::CalUi,
     /// The Contacts view (v27).
     contacts: contacts_view::ContactsUi,
-    rejected_editors: Option<RejectedEditors>,
+    rejected_editors: HashMap<String, RejectedEditors>,
     /// The Stalwart admin view (v29, `window/admin_view.rs`).
     admin: admin_view::AdminUi,
     /// The sidebar's account head (setting `sidebarAccountHead`, off by default: accounts switch
@@ -554,7 +553,7 @@ impl Shell {
             files: Default::default(),
             cal: Default::default(),
             contacts: Default::default(),
-            rejected_editors: None,
+            rejected_editors: HashMap::new(),
             admin: Default::default(),
             show_head: crate::settings::Settings::load().bool(HEAD_KEY, false),
             storage: None,
@@ -1170,16 +1169,17 @@ impl Shell {
             Some(Box::new(editor))
         });
         if contact.is_some() || event.is_some() {
-            self.rejected_editors = Some(RejectedEditors { login, view: self.view, contact, event });
+            self.rejected_editors.insert(login, RejectedEditors { view: self.view, contact, event });
         }
     }
 
     fn restore_rejected_editors(&mut self, login: &str) -> Option<RailItem> {
-        let saved = self.rejected_editors.take()?;
-        if saved.login != login {
-            self.status = "Unsaved contact or event changes were discarded because a different account signed in.".into();
+        let Some(saved) = self.rejected_editors.remove(login) else {
+            if !self.rejected_editors.is_empty() {
+                self.status = "Unsaved contact or event changes are waiting in the original account.".into();
+            }
             return None;
-        }
+        };
         let view = if saved.event.is_some() && (saved.view == RailItem::Calendar || saved.contact.is_none()) {
             RailItem::Calendar
         } else { RailItem::Contacts };
@@ -5324,20 +5324,23 @@ mod tests {
             let login = if same_login { &alice } else { &bob };
             sh.session = Session::Live { client: login.clone() };
             let view = sh.restore_rejected_editors(login.login_key());
-            assert!(sh.rejected_editors.is_none());
-            if same_login {
-                assert!(matches!(view, Some(RailItem::Calendar)));
-                let editor = sh.cal.page.as_ref().unwrap().editor.as_ref().unwrap();
-                assert_eq!(editor.form().title, "Unsaved event");
-                assert!(!editor.busy);
-                let super::super::contacts_page::Act::Save(job) = sh.contacts.page.as_mut().unwrap().save() else { panic!("expected the restored contact"); };
-                assert_eq!(job.form.given, "Unsaved contact");
-            } else {
+            if !same_login {
                 assert!(view.is_none());
                 assert!(sh.cal.page.as_ref().unwrap().editor.is_none());
                 assert!(!sh.contacts.page.as_ref().unwrap().editing());
-                assert!(sh.status.contains("a different account signed in"));
+                assert!(sh.status.contains("waiting in the original account"));
+                assert!(sh.rejected_editors.contains_key(alice.login_key()));
+                sh.session = Session::Live { client: alice.clone() };
+                assert!(matches!(sh.restore_rejected_editors(alice.login_key()), Some(RailItem::Calendar)));
+            } else {
+                assert!(matches!(view, Some(RailItem::Calendar)));
             }
+            assert!(sh.rejected_editors.is_empty());
+            let editor = sh.cal.page.as_ref().unwrap().editor.as_ref().unwrap();
+            assert_eq!(editor.form().title, "Unsaved event");
+            assert!(!editor.busy);
+            let super::super::contacts_page::Act::Save(job) = sh.contacts.page.as_mut().unwrap().save() else { panic!("expected the restored contact"); };
+            assert_eq!(job.form.given, "Unsaved contact");
         }
     }
 

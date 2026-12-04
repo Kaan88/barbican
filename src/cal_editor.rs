@@ -859,11 +859,19 @@ fn successor_matches(pending: &Value, successor: &Value) -> bool {
 // Removing a successor requires proof that no server-side content was added.
 fn successor_removable(pending: &Value, successor: &Value) -> bool {
     if let Some(confirmed) = pending.get("confirmed") { return confirmed == successor; }
-    let mut comparable = successor.clone();
-    if let Some(event) = comparable.as_object_mut() {
-        for property in ["id", "created", "updated", "blobId"] { event.remove(property); }
-    }
-    comparable == pending["next"]
+    let planned = &pending["next"];
+    let Some(event) = successor.as_object() else { return false; };
+    // Allow Stalwart's generated values and empty defaults. An actual change to
+    // metadata, attendee options or participants is still a reason to keep the event.
+    let defaults = |key: &str, value: &Value| match key {
+        "id" | "created" | "updated" | "blobId" | "version" | "isOrigin" => true,
+        "isDraft" | "mayInviteSelf" | "mayInviteOthers" | "hideAttendees" => *value == false,
+        "metadata" | "privateMetadata" => value.is_null() || value.as_object().is_some_and(Map::is_empty),
+        _ => false,
+    };
+    let comparable = Value::Object(event.iter().filter(|(key, value)|
+        planned.get(*key).is_some() || !defaults(key, value)).map(|(key, value)| (key.clone(), value.clone())).collect());
+    comparable == *planned
 }
 
 fn read_review(path: &std::path::Path, uid: Option<&str>) -> Result<Value, String> {
@@ -1237,6 +1245,28 @@ mod tests {
     }
 
     #[test]
+    fn keep_original_ignores_stalwart_defaults_but_preserves_added_event_data() {
+        let planned = json!({"uid":"next","title":"Following","duration":"PT1H"});
+        let pending = json!({"next":planned});
+        let mut actual = planned;
+        actual["id"] = json!("server-id");
+        actual["version"] = json!(1);
+        actual["isOrigin"] = json!(true);
+        actual["isDraft"] = json!(false);
+        actual["mayInviteSelf"] = json!(false);
+        actual["hideAttendees"] = json!(false);
+        actual["metadata"] = json!({});
+        actual["privateMetadata"] = Value::Null;
+        assert!(successor_removable(&pending, &actual));
+        for (property, value) in [("metadata", json!({"custom":"keep"})),
+            ("description", json!("Edited elsewhere")), ("hideAttendees", json!(true))] {
+            let mut changed = actual.clone();
+            changed[property] = value;
+            assert!(!successor_removable(&pending, &changed), "{property}");
+        }
+    }
+
+    #[test]
     fn a_lost_split_reply_checks_duration_participants_and_overrides() {
         let next = json!({"uid":"next","title":"Following","duration":"PT1H","calendarIds":{"a":true},
             "participants":{"guest":{"email":"guest@example.test"}},
@@ -1454,13 +1484,6 @@ mod tests {
 
             let data = json!({"start":rid,"title":"Following","timeZone":"Etc/UTC"});
             let source = alice.clone();
-            let interrupted = Client::fake("http://127.0.0.1:18090", &account, &[calendar::CAL], move |calls| {
-                if calls[0][0] == "CalendarEvent/set" && calls[0][1].get("update").is_some() {
-                    return Err("simulated interruption before truncation".into());
-                }
-                source.request(calls.clone())
-            });
-            let source = alice.clone();
             let lost_create = Client::fake("http://127.0.0.1:18090", &account, &[calendar::CAL], move |calls| {
                 let result = source.request(calls.clone())?;
                 if calls[0][0] == "CalendarEvent/set" && calls[0][1].get("create").is_some()
@@ -1469,32 +1492,27 @@ mod tests {
                 }
                 Ok(result)
             });
-            let interrupt = |original: &str, path: &std::path::Path, lose_create: bool| -> Result<Value, String> {
+            let interrupt = |original: &str, path: &std::path::Path| -> Result<Value, String> {
                 let (master, state) = read_split_original(&alice, &account, original)?;
                 let master = master.ok_or("Missing original fixture.")?;
                 let pending = split_plan(&alice, &master, rid, data.as_object().unwrap(), false, &[]);
-                let (server, error) = if lose_create { (&lost_create, "simulated loss of the create reply") }
-                    else { (&interrupted, "simulated interruption before truncation") };
-                let result = save_split(server, path, pending, &state);
-                if result != Err(error.into()) {
+                let result = save_split(&lost_create, path, pending, &state);
+                if result != Err("simulated loss of the create reply".into()) {
                     return Err(format!("Expected the fake client to interrupt a confirmed create: {result:?}"));
                 }
                 let journal = read_split(path)?.ok_or("The interrupted split lost its journal.")?;
-                let successor = if lose_create {
-                    assert!(journal.get("confirmed").is_none());
-                    let successor = read_split_events(&alice, &journal)?.successor.ok_or("The successor was not found.")?;
-                    let added = successor.as_object().unwrap().keys()
-                        .filter(|key| journal["next"].get(*key).is_none()).collect::<Vec<_>>();
-                    eprintln!("Stalwart added calendar successor properties: {added:?}");
-                    successor
-                } else { journal.get("confirmed").cloned().ok_or("The successor was not recorded.")? };
+                assert!(journal.get("confirmed").is_none());
+                let successor = read_split_events(&alice, &journal)?.successor.ok_or("The successor was not found.")?;
+                let added = successor.as_object().unwrap().keys()
+                    .filter(|key| journal["next"].get(*key).is_none()).collect::<Vec<_>>();
+                eprintln!("Stalwart added calendar successor properties: {added:?}");
                 if !pending_splits_at(&alice, &dir).review.iter().any(|notice| notice.id == original && notice.can_finish) || read(original)? != master {
                     return Err("The original changed or the intended successor could not be confirmed.".into());
                 }
                 Ok(successor)
             };
 
-            let next = interrupt(&original, &path, true)?;
+            let next = interrupt(&original, &path)?;
             let plan = review_finish_at(&alice, &path, None)?;
             if !plan.summary.contains("before 2040-02-14 09:00") || read(&original)? != master {
                 return Err("The confirmation did not describe the original end without changing it.".into());
@@ -1510,7 +1528,7 @@ mod tests {
             keep_event["uid"] = json!(format!("{tag}-keep"));
             let keep = create(&alice, &account, keep_event, false)?;
             let intact = read(&keep)?;
-            let removed = interrupt(&keep, &keep_path, false)?;
+            let removed = interrupt(&keep, &keep_path)?;
             let message = keep_original_at(&alice, &keep_path, None)?;
             if !message.contains("new series was removed") || read(&keep)? != intact
                 || !crate::cal_extra::lookup_uids(&alice, &account, &[removed["uid"].as_str().unwrap()])?.is_empty() {

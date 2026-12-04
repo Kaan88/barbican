@@ -138,9 +138,11 @@ def run(exe, out, theme, port):
         send("cal new 2026-11-26T14:00:00 2026-11-26T15:00:00 OtherLogin")
         send("fixture-push-rejected")
         send("fixture-sign-in")
-        assert shell()["active"] == 0 and "a different account signed in" in shell()["status"], shell()
+        assert shell()["active"] == 0 and "waiting in the original account" in shell()["status"], shell()
         assert "OtherLogin" not in send("cal open")
-        print(f"{theme}: editor guards, calendar scope, sign-in recovery, and discard on a different login passed")
+        send("account 1")
+        send("cal state", "OtherLogin")
+        print(f"{theme}: editor guards, calendar scope, and recovery after returning to the original login passed")
     finally:
         app.close()
 

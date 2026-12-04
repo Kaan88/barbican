@@ -847,6 +847,9 @@ fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_accou
         let mut fixture = ReviewFixture { client: &bob, ids: vec![] };
         let sending = jmap::Outgoing { to: alice.username.clone(), subject: tag, text: "Held in Bob's account.".into(),
             hold_seconds: 120, ..Default::default() };
+        let submission_account = bob.account_for("urn:ietf:params:jmap:submission");
+        let initial = bob.call(json!([["EmailSubmission/get", {"accountId": submission_account, "ids": []}, "state"]])).unwrap();
+        let submission_state = initial[0][1]["state"].as_str().unwrap().to_owned();
         let acknowledged = Arc::new(std::sync::Mutex::new(None));
         let reply_id = acknowledged.clone();
         let source = bob.clone();
@@ -878,6 +881,23 @@ fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_accou
         let id = received[0][1]["list"][0]["emailId"].as_str().unwrap().to_string();
         fixture.ids.push(id.clone());
         assert_eq!(result.unwrap().as_deref(), Some(sid.as_str()), "reconciled the lost submission by querying Stalwart");
+        let stale_cancel = bob.request(json!([["EmailSubmission/set", {
+            "accountId": submission_account, "ifInState": submission_state,
+            "update": { sid.as_str(): {"undoStatus": "canceled"} }
+        }, "c"]])).unwrap();
+        assert_eq!(stale_cancel[0][0], "error");
+        assert_eq!(stale_cancel[0][1]["type"], "stateMismatch");
+        assert_eq!(received[0][1]["list"][0]["undoStatus"], "pending");
+
+        let draft_folder = bob.role_ids().unwrap()["drafts"].clone();
+        let draft = fixture.create(vec![json!({"mailboxIds": {draft_folder:true},
+            "keywords":{"$draft":true},"subject":"Guarded send copy"})]).remove(0);
+        let (before, _) = bob.email_snapshot(std::slice::from_ref(&draft), &["id", "keywords"]).unwrap();
+        bob.update("Email/set", &bob.account, vec![(draft.clone(), json!({"keywords/$flagged":true}))]).unwrap();
+        assert_eq!(bob.email_set_in_state(&before, json!({"destroy":[draft]})).unwrap(), None);
+        assert!(bob.email_mailboxes(&draft).unwrap().is_some());
+        eprintln!("PASS stale ifInState refused both submission cancellation and send-copy destruction");
+
 
         // Expose the two real loopback accounts as different mail and submission targets.
         // Any draft request against the default account fails this test before reaching it.

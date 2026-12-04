@@ -1773,7 +1773,7 @@ impl Shell {
                 self.conv_after_send(cx);
             }
             Err(e) => {
-                let note = if e.starts_with("The earlier version was sent.") { e } else { format!("Not sent: {e}") };
+                let note = send_error_note(e);
                 match self.composer.as_mut().filter(|_| ours) {
                     Some(k) => { k.busy = None; k.sending = None; k.note = note.clone(); k.note_error = true; }
                     None => self.status = note.clone(),
@@ -1786,7 +1786,7 @@ impl Shell {
     }
 
     /// An unanswered send stays attached to its composer while we wait for the worker or
-    /// repeat the read-only reconciliation of an uncertain submission.
+    /// reconcile an uncertain submission.
     pub(super) fn send_wait_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         if let (Some(pending), Session::Live { client, .. }) = (self.comp.send_check.take(), &self.session) {
             self.run_live_send(cx, client.clone(), pending);
@@ -2520,8 +2520,24 @@ impl Shell {
     }
 }
 
+fn send_error_note(error: String) -> String {
+    if error.starts_with("The earlier version was sent.") || error == crate::mail_operations::SEND_UNCONFIRMED {
+        error
+    } else {
+        format!("Not sent: {error}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_composer_does_not_label_an_unconfirmed_submission_not_sent() {
+        use crate::mail_operations::SEND_UNCONFIRMED;
+        assert_eq!(super::send_error_note(SEND_UNCONFIRMED.into()), SEND_UNCONFIRMED);
+        assert_eq!(super::send_error_note("The server rejected the recipient.".into()),
+            "Not sent: The server rejected the recipient.");
+    }
+
     use super::*;
 
     fn ids(list: &[(&str, &str)]) -> Vec<serde_json::Value> {

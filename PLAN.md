@@ -2972,3 +2972,9 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Integrate the fetched Assistant follow-up alongside the verified sign-in and archive fixes.
 - The full suite passed 2,325 tests. Four loopback Stalwart checks passed and restored Alice and Bob's fixture data.
 - The release built with zero warnings. All 28 visual probes passed across 14 private-desktop captures, and both editor interaction runs passed. See `../review/img/v35-mailfix/merge-2d79427b/`.
+
+### Send recovery review follow-up
+
+- SMTP queuing can precede Stalwart's submission record, and Stalwart may already have read the Email before deletion. Stop automatic status checks after two minutes and keep uncertain deliveries in the journal. With a verified recovery entry, save a separate draft before conditionally removing the send copy, then query again. A missing record and copy still leave delivery unconfirmed. An explicit cancellation lets the composer reuse its draft.
+- A bare 503 stays ambiguous even with Retry-After. A refusal clears unscoped send journals. Scoped retries finish guarded cleanup before making another temporary copy. Draft creation requires a known write state, and the Drafts scan can reconcile a missing header index.
+- Keep Original can remove a split successor after a lost reply when only Stalwart's default properties differ. Rejected-session editor changes stay in memory under their login when another account signs in.
