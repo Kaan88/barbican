@@ -23,7 +23,6 @@ pub enum Pick {
     Acct(Acct),
     Do(Cmd),
     From(usize),
-    Classification(Option<crate::classification::Label>),
     Spelling(std::ops::Range<usize>, String, crate::ui::composer::SpellAction),
     Writing(crate::ui::composer_writing::Entry),
     WritingChoice(crate::ui::composer_writing::Choice, usize),

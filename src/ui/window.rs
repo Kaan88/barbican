@@ -2560,7 +2560,6 @@ impl Shell {
             Pick::Acct(a) => a,
             Pick::Do(c) => return self.mail_cmd(cx, c),
             Pick::From(i) => return self.compose_from(cx, i),
-            Pick::Classification(label) => return self.composer_classify(cx, label),
             Pick::Spelling(range, word, action) => return self.composer_spelling(cx, range, &word, action),
             Pick::Writing(entry) => return self.open_writing(cx, entry, false),
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),

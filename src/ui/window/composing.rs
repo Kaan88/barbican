@@ -1112,17 +1112,6 @@ impl Shell {
             CPart::ImagePrev | CPart::ImageNext => if let Some(k) = self.composer.as_mut() {
                 k.step_inline_image(part == CPart::ImageNext);
             },
-            CPart::Classification => {
-                if let Some((r, current)) = self.composer.as_ref().and_then(|k| k.rect(part).map(|r| (r, k.classification))) {
-                    let items: Vec<MarkedItem<Pick>> = std::iter::once(None)
-                        .chain(crate::classification::Label::ALL.into_iter().map(Some))
-                        .map(|label| Item::new(Pick::Classification(label), label.map_or("No label", |l| l.name()))
-                            .radio(label == current).into()).collect();
-                    let mut m = Menu::new_marked(items, r.x, r.bottom(), false).around(r).min_width(200.0);
-                    m.set_high_contrast(cx.high_contrast());
-                    self.menu = Some(m.into());
-                }
-            }
             CPart::Priority => if let Some(k) = self.composer.as_mut() { k.cycle_priority(); },
             CPart::FromFiles => self.open_file_picker(cx),
             CPart::AttMore => if let Some(k) = self.composer.as_mut() { k.atts_open = !k.atts_open; },
@@ -1200,14 +1189,6 @@ impl Shell {
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
             CPart::Field(_) | CPart::Body | CPart::Find | CPart::OverName | CPart::OverAddr => {}
-        }
-        cx.request_redraw_all();
-    }
-
-    pub(super) fn composer_classify(&mut self, cx: &mut Cx<'_, Msg>, label: Option<crate::classification::Label>) {
-        if let Some(k) = self.composer.as_mut().filter(|k| k.busy.is_none()) {
-            k.classification = label;
-            k.note.clear();
         }
         cx.request_redraw_all();
     }
@@ -2286,7 +2267,6 @@ impl Shell {
                     "dialog": k.dialog.as_ref().map(Dialog::title),
                     "time_list": k.dialog.as_ref().is_some_and(Dialog::time_list_open),
                     "custom_time": k.dialog.as_ref().and_then(Dialog::custom_time), "priority": k.priority,
-                    "classification": k.classification.map(crate::classification::Label::name),
                     "quote": k.quote.as_ref().map(|q| serde_json::json!({"open": q.open, "pill": q.foldable()})),
                     "attachments": compose::attachment_rows().iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
                     "draft_saved": crate::autosave::is_saved(compose::content_key(&k.saved_form())),

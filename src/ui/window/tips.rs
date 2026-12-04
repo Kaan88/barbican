@@ -316,7 +316,6 @@ impl Shell {
             CPartTip::Ai => "AI writing help".into(),
             CPartTip::SpellingPrev => "Previous spelling issue".into(),
             CPartTip::SpellingNext => "Next spelling issue".into(),
-            CPartTip::Classification => "Classification label".into(),
             CPartTip::Priority => format!("Priority: {} (click to change)", match k.priority_label() { "" => "Normal", l => l }),
             CPartTip::Discard => "Discard the draft".into(),
             CPartTip::Close => tip::keyed("Close (the draft is kept)", Cmd::CloseComposer),

@@ -173,7 +173,6 @@ pub enum Part {
     PopOut,
     /// The footer's priority button: Normal, High, Low.
     Priority,
-    Classification,
     Proofread,
     Ai,
     Templates,
@@ -1172,7 +1171,6 @@ impl Composer {
         v.push(Part::Field(Fld::To));
         if !self.show_cc { v.extend([Part::CcBcc, Part::BccLink]); }
         v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
-        v.push(Part::Classification);
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
         v.push(Part::Body);
         if self.quote_pill() { v.push(Part::Quote); }
@@ -2039,7 +2037,6 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let rowr = Rect::new(x0 - 8.0, top, cr - x0 + 8.0, row_h);
         // the input's rect first (what `rect` finds), then the row: a press between the chips
         // or beside them is the input's (`part_at` takes the last that holds the point)
-        let field_parts = c.parts.len();
         c.parts.push((Part::Field(fld), r));
         c.parts.push((Part::Field(fld), rowr));
         for (i, r, open) in placed {
@@ -2068,27 +2065,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         // the field's own underline edge (toolkit): drawn on a rect that ends at the row's
         // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
         // underline are invisible (the rows have no box)
-        let mut dr = Rect::new(r.x, ly - 2.0, r.w, LINE_H + 5.0);
-        if fld == Fld::Subject {
-            let label = c.classification.map_or("Classification", |label| label.name());
-            let width = p.measure(Face::Ui, m.text_small, label) + 28.0;
-            let chip = Rect::new(dr.right() - width, dr.cy() - 11.0, width, 22.0);
-            let on = c.classification.is_some();
-            let fill = if hot(Part::Classification) { pal.hover } else { pal.page };
-            p.frame(chip, 6.0, fill, if on { pal.accent } else { pal.line });
-            let ink = if on { pal.accent } else { pal.muted };
-            p.text(Face::Ui, m.text_small, chip.x + 8.0, chip.cy(), label, ink, width - 24.0);
-            p.icon(icons::DOWN, 10.0, chip.right() - 10.0, chip.cy(), ink);
-            if look.focus == Some(Part::Classification) && look.ring {
-                mdshared_ui::focus::draw_ring(p, pal, chip, 6.0);
-            }
-            c.parts.push((Part::Classification, chip));
-            let reserved = width + 8.0;
-            dr.w = (dr.w - reserved).max(0.0);
-            for (_, hit) in &mut c.parts[field_parts..field_parts + 2] {
-                hit.w = (hit.w - reserved).max(0.0);
-            }
-        }
+        let dr = Rect::new(r.x, ly - 2.0, r.w, LINE_H + 5.0);
         field::draw(p, &bare, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
         if !fl.focused || fl.disabled {
             p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
@@ -2923,7 +2900,7 @@ mod tests {
         let stops = c.stops();
         assert!(!stops.contains(&Part::CcBcc));
         let subject = stops.iter().position(|p| *p == Part::Field(Fld::Subject)).unwrap();
-        assert_eq!(&stops[subject..subject + 3], &[Part::Field(Fld::Subject), Part::Classification, Part::Body]);
+        assert_eq!(&stops[subject..subject + 2], &[Part::Field(Fld::Subject), Part::Body]);
     }
 
     #[test]
