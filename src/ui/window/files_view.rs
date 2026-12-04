@@ -785,13 +785,14 @@ impl Shell {
                 let gen = crate::autosave::gen();
                 if let Some(k) = self.composer.as_mut() { k.note = "Attaching\u{2026}".into(); k.note_error = false; }
                 self.dock.upload_started(gen);
+                let writing = c.in_account(crate::compose::draft_account().as_deref());
                 std::thread::spawn(move || {
                     let mut atts = vec![];
                     let mut err = None;
                     for n in &picked {
                         let blob = n["blobId"].as_str().unwrap_or("").to_string();
                         let from = files::acc_of(n);
-                        let res = match crate::reader::blob_copy_request(&from, &c.account, &blob) {
+                        let res = match crate::reader::blob_copy_request(&from, &writing.account, &blob) {
                             None => Ok(blob.clone()),
                             Some(req) => c.call(req).and_then(|r| crate::reader::copied_blob(&Value::from(r), &blob)),
                         };
