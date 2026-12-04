@@ -1,0 +1,20 @@
+mock = "shell-dialog-confirm"
+theme = "light"
+demo = "mockups"
+steps = ["composer pref sendConfirmation off", "composer new bob@barbican.test",
+         "composer set subject Recheck delivery", "composer set body Keep a copy.",
+         "composer unconfirmed-send", "composer send", "drag-state ?? Send another copy?",
+         "composer state ?? without a copy in Sent", 'composer outbox ?? "sent":[]',
+         "key Enter", 'composer outbox ?? "sent":[]',
+         "composer send", "drag-state ?? Send another copy?", "fask yes",
+         "composer outbox ?? Recheck delivery",
+         "composer new bob@barbican.test", "composer set subject Confirm another copy", "composer set body Keep a copy.",
+         "composer unconfirmed-send", "composer send", "drag-state ?? Send another copy?", "sleep 0.5"]
+
+[[probe]]
+id = "mailsafe.resend-approval-button"
+kind = "present"
+rect = [300, 200, 980, 700]
+token = "--danger"
+ctol = 4
+min = 200

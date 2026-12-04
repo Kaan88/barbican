@@ -60,6 +60,7 @@ pub enum Ask {
     Draft(u64),
     MaskedAddress(u64),
     SendWithoutRecovery { gen: u64, key: u64, at: Option<i64> },
+    RepeatUnconfirmedSend,
     Recovered(Vec<String>),
     RemoveLogin { login: crate::oauth::LoginId, count: usize },
     RemoveOldSignIns,
@@ -648,6 +649,11 @@ impl Shell {
                 "Could not write the recovery copy on this device.".into(),
                 "Send anyway",
             ),
+            Ask::RepeatUnconfirmedSend => (
+                "Send another copy?".into(),
+                "This message may already have gone out without a copy in Sent.".into(),
+                "Send another copy",
+            ),
             Ask::AfterFolderExport { ids, action, .. } => (
                 if *action == "archive" { format!("Archive {} exported messages?", ids.len()) }
                 else { format!("Move {} exported messages to Trash?", ids.len()) },
@@ -710,6 +716,7 @@ impl Shell {
         if let Ask::Retention { account, role, folder, days, revision, .. } = a {
             return self.retention_answer(cx, account, role, folder, days, revision, yes);
         }
+        if matches!(a, Ask::RepeatUnconfirmedSend) { return self.answer_repeat_send(cx, yes); }
         if !yes {
             if matches!(a, Ask::SendWithoutRecovery { .. }) { self.cancel_send_without_recovery(); }
             return cx.request_redraw_all();
@@ -799,7 +806,7 @@ impl Shell {
                     None => self.status = "The list changed. Check the selection and try again.".into(),
                 }
             }
-            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::DiscardCalendarScope => {}
+            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend => {}
         }
         cx.request_redraw_all();
     }

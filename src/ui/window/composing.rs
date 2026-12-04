@@ -137,6 +137,7 @@ pub struct DemoOut {
     pub joined: Vec<bool>,
     fail_undo_restore: bool,
     fail_send_recovery: bool,
+    unconfirmed_send: bool,
 }
 
 struct PendingSend {
@@ -146,6 +147,9 @@ struct PendingSend {
     delay: u64,
     at: Option<i64>,
     snap: Sent,
+    review: Option<String>,
+    resending: bool,
+    key: u64,
 }
 
 /// The composer's window state that outlives one composer.
@@ -166,6 +170,7 @@ pub struct CompState {
     pub undo_link: Option<Rect>,
     undo_retry: HashMap<u64, Sent>,
     send_check: Option<PendingSend>,
+    repeat_send: Option<PendingSend>,
     recovery_send: Option<(jmap::Outgoing, u64)>,
     /// Counts sends: each send's own token (`Composer::sending`).
     pub send_seq: u64,
@@ -456,9 +461,19 @@ impl Shell {
             && self.same_draft_account(compose::draft_account().as_deref(), account) { return cx.request_redraw_all(); }
         if self.composer_busy(cx) { return; }
         if let Some(id) = m["id"].as_str() { self.protect_draft(id); }
+        let scope = match (&self.session, m["id"].as_str()) {
+            (Session::Live { client }, Some(id)) =>
+                crate::mail_operations::unconfirmed_draft_scope(&client.in_account(account), id),
+            _ => None,
+        };
         let (o, _) = compose::start_draft(m);
         self.open_composer(cx, "Draft", "", o, true);
         if let Some(k) = self.composer.as_mut() {
+            if let Some(scope) = scope {
+                k.recovery = scope;
+                k.note = crate::mail_operations::SEND_UNCONFIRMED.into();
+                k.note_error = true;
+            }
             k.priority = compose::draft_priority(m);
             k.classification = crate::classification::Label::from_draft(m);
             k.missing = compose::missing_mark(m);
@@ -1680,36 +1695,42 @@ impl Shell {
                 self.comp.send_seq += 1;
                 let seq = self.comp.send_seq;
                 k.sending = Some(seq);
+                let key = compose::content_key(&k.saved_form());
+                let pending = PendingSend { gen, seq, outgoing: o, delay, at, snap, review: None, resending: false, key };
                 match &self.session {
-                    Session::Live { client, .. } => {
-                        let c = client.clone();
-                        self.run_live_send(cx, c, PendingSend { gen, seq, outgoing: o, delay, at, snap });
-                    }
+                    Session::Live { client, .. } => self.run_live_send(cx, client.clone(), pending),
+                    Session::Demo { .. } if self.demo_out.unconfirmed_send =>
+                        self.offer_repeat_send(cx, pending, "demo-submission".into()),
+                    Session::Demo { .. } => self.run_demo_send(cx, pending),
                     // guarded by `compose_offline`: nothing goes out
                     Session::Restoring | Session::SignIn(_) => {}
-                    Session::Demo { .. } => {
-                        let line = format!("from={} to={} cc={} bcc={} subject={} hold={} at={}", o.from, o.to, o.cc, o.bcc, o.subject, o.hold_seconds, o.send_at.unwrap_or(0));
-                        self.demo_out.sent.push(line);
-                        // a reply joins the open conversation (`window/thread_web.rs`)
-                        let before = self.demo_out.thread.len();
-                        self.conv_demo_sent(&o);
-                        let joined = self.demo_out.thread.len() > before;
-                        self.demo_out.joined.push(joined);
-                        let sub = (delay > 0 && at.is_none()).then(|| "demo-submission".to_string());
-                        self.sent(cx, gen, seq, Ok(sub), delay, at, snap);
-                    }
                 }
             }
         }
         cx.request_redraw_all();
     }
 
-    fn run_live_send(&mut self, cx: &mut Cx<'_, Msg>, c: Arc<jmap::Client>, pending: PendingSend) {
+    fn run_demo_send(&mut self, cx: &mut Cx<'_, Msg>, pending: PendingSend) {
+        let PendingSend { gen, seq, outgoing: o, delay, at, snap, .. } = pending;
+        let line = format!("from={} to={} cc={} bcc={} subject={} hold={} at={}", o.from, o.to, o.cc, o.bcc, o.subject, o.hold_seconds, o.send_at.unwrap_or(0));
+        self.demo_out.sent.push(line);
+        // a reply joins the open conversation (`window/thread_web.rs`)
+        let before = self.demo_out.thread.len();
+        self.conv_demo_sent(&o);
+        self.demo_out.joined.push(self.demo_out.thread.len() > before);
+        let sub = (delay > 0 && at.is_none()).then(|| "demo-submission".to_string());
+        self.sent(cx, gen, seq, Ok(sub), delay, at, snap);
+    }
+
+    fn run_live_send(&mut self, cx: &mut Cx<'_, Msg>, c: Arc<jmap::Client>, mut pending: PendingSend) {
         self.timers.arm(Timer::SendWait, cx.now());
         std::thread::spawn(move || {
             let writing = c.in_account(pending.outgoing.mail_account.as_deref());
             let mut adopted = None;
-            let result = writing.send_message_with_draft(&pending.outgoing, &mut adopted);
+            let mut prompt = None;
+            // Approval is for the old journal only. A timer checks the new attempt without it.
+            let approval = pending.review.take();
+            let result = writing.send_message_reviewed(&pending.outgoing, &mut adopted, approval.as_deref(), &mut prompt);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) || crate::autosave::gen() != pending.gen { return; }
                 if result.as_ref().is_err_and(|error| error == crate::mail_operations::SEND_UNKNOWN) {
@@ -1730,7 +1751,11 @@ impl Shell {
                     sh.refresh_protected_drafts();
                     sh.timers.arm(Timer::Autosave, cx.now());
                 }
+                if let Some(review) = prompt {
+                    return sh.offer_repeat_send(cx, pending, review);
+                }
                 let acknowledge = result.is_ok();
+                let result = if pending.resending { result.map_err(resend_error) } else { result };
                 let scope = pending.outgoing.operation_scope;
                 sh.sent(cx, pending.gen, pending.seq, result, pending.delay, pending.at, pending.snap);
                 if let Some(scope) = scope.filter(|scope| acknowledge && crate::recovery::remove_checked(scope).is_ok()) {
@@ -1738,6 +1763,41 @@ impl Shell {
                 }
             });
         });
+    }
+
+    fn offer_repeat_send(&mut self, cx: &mut Cx<'_, Msg>, mut pending: PendingSend, review: String) {
+        pending.review = Some(review);
+        self.comp.repeat_send = Some(pending);
+        self.timers.cancel(Timer::SendWait);
+        if let Some(composer) = self.composer.as_mut() {
+            composer.busy = None;
+            composer.note = crate::mail_operations::SEND_UNCONFIRMED.into();
+            composer.note_error = true;
+        }
+        self.ask_open(super::folder_menu::Ask::RepeatUnconfirmedSend);
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn answer_repeat_send(&mut self, cx: &mut Cx<'_, Msg>, confirmed: bool) {
+        let Some(mut pending) = self.comp.repeat_send.take() else { return };
+        if crate::autosave::gen() != pending.gen { return; }
+        let unchanged = self.composer.as_mut().is_some_and(|composer| {
+            composer.sync_body();
+            composer.sending == Some(pending.seq) && compose::content_key(&composer.saved_form()) == pending.key
+        });
+        if confirmed && unchanged {
+            pending.resending = true;
+            match &self.session {
+                Session::Live { client, .. } => return self.run_live_send(cx, client.clone(), pending),
+                Session::Demo { .. } => {
+                    self.demo_out.unconfirmed_send = false;
+                    return self.run_demo_send(cx, pending);
+                }
+                Session::Restoring | Session::SignIn(_) => {}
+            }
+        }
+        self.sent(cx, pending.gen, pending.seq, Err(crate::mail_operations::SEND_UNCONFIRMED.into()),
+            pending.delay, pending.at, pending.snap);
     }
 
     fn sent(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, seq: u64, r: Result<Option<String>, String>, delay: u64, at: Option<i64>, mut snap: Sent) {
@@ -1884,6 +1944,7 @@ impl Shell {
     pub(super) fn clear_send_restore(&mut self) {
         for (key, _) in std::mem::take(&mut self.comp.undo_retry) { self.hide_send_restore_retry(key); }
         self.comp.send_check = None;
+        self.comp.repeat_send = None;
         self.comp.recovery_send = None;
     }
 
@@ -2520,6 +2581,7 @@ impl Shell {
                 serde_json::json!(keys).to_string()
             },
             "fail-undo-restore" if self.demo => { self.demo_out.fail_undo_restore = true; "ok".into() },
+            "unconfirmed-send" if self.demo => { self.demo_out.unconfirmed_send = true; "ok".into() },
             "fail-send-recovery" if self.demo => { self.demo_out.fail_send_recovery = true; "ok".into() },
             "allow-send-recovery" if self.demo => { self.demo_out.fail_send_recovery = false; "ok".into() },
             "outbox" => serde_json::json!({"sent": self.demo_out.sent, "drafts": self.demo_out.drafts}).to_string(),
@@ -2528,8 +2590,19 @@ impl Shell {
     }
 }
 
-fn send_error_note(error: String) -> String {
+const RESEND_FAILED: &str = "Could not send another copy:";
+
+fn resend_error(error: String) -> String {
     if error.starts_with("The earlier version was sent.") || error == crate::mail_operations::SEND_UNCONFIRMED {
+        error
+    } else {
+        format!("{RESEND_FAILED} {error} Earlier delivery remains unconfirmed.")
+    }
+}
+
+fn send_error_note(error: String) -> String {
+    if error.starts_with("The earlier version was sent.") || error.starts_with(RESEND_FAILED)
+        || error == crate::mail_operations::SEND_UNCONFIRMED {
         error
     } else {
         format!("Not sent: {error}")
@@ -2542,6 +2615,10 @@ mod tests {
     fn the_composer_does_not_label_an_unconfirmed_submission_not_sent() {
         use crate::mail_operations::SEND_UNCONFIRMED;
         assert_eq!(super::send_error_note(SEND_UNCONFIRMED.into()), SEND_UNCONFIRMED);
+        assert_eq!(super::send_error_note(super::resend_error(SEND_UNCONFIRMED.into())), SEND_UNCONFIRMED);
+        let refused = super::send_error_note(super::resend_error("The server refused this request.".into()));
+        assert!(refused.starts_with("Could not send another copy:"));
+        assert!(refused.ends_with("Earlier delivery remains unconfirmed."));
         assert_eq!(super::send_error_note("The server rejected the recipient.".into()),
             "Not sent: The server rejected the recipient.");
     }

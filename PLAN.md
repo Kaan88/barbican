@@ -3008,3 +3008,12 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Keep Original can remove a split successor after a lost reply when only Stalwart's default properties differ. Rejected-session editor changes stay in memory under their login when another account signs in.
 - Merged fetched main at `ba68d78f`. The full suite passed 2,345 tests. Four loopback Stalwart checks passed and restored Alice and Bob, including stale submission and Email write conditions and both choices after a lost calendar create reply.
 - The release built without warnings. All 26 visual probes and both interaction runs passed on private desktops. See `../review/img/v35-mailfix/fable2/`.
+
+
+### Final send reconciliation review
+
+- An unconfirmed submit leaves the composer available for editing and parking. Reopening the saved draft retains its unresolved send. Sending another copy requires approval for that exact earlier operation. Unscoped actions can run again after reporting unconfirmed delivery.
+- Replay a pending create with the same payload, Message-ID and Email state. Resolve a state mismatch by looking for the original Message-ID. Older operations without a recorded payload remain lookup-only.
+- Adopt the recovery draft or retire its unchanged version when another copy is known to exist. If delivery raced removal of the send copy, warn that there may be no copy in Sent.
+- Fetched main at `ba68d78f`, already included in the branch. The full suite passed 2,348 tests. Six live Stalwart tests restored Alice and Bob, including parking and reopening after an unconfirmed submission. Stalwart rejected the late original create with `stateMismatch` after the replay committed. The live case covers a request arriving with stale state, while concurrently admitted requests still depend on the server's write isolation.
+- The release built with zero warnings. All eight light and dark probes passed on private desktops with no focus change. The resend probes checked that Enter cancels and the explicit action sends one copy. See `../review/img/v35-mailfix/fable3/`.

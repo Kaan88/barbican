@@ -1,5 +1,5 @@
 //! Durable IDs for JMAP creates whose HTTP response can be lost.
-//! Only operation metadata is stored locally. Mail content stays in the draft store or on JMAP.
+//! A pending create retains its exact request locally so a retry uses the same content and Message-ID.
 use crate::jmap::{Client, Outgoing};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -10,7 +10,7 @@ use std::sync::{LazyLock, Mutex};
 static ACTIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub(crate) const SEND_UNKNOWN: &str = "Sending status unknown — checking…";
-pub(crate) const SEND_UNCONFIRMED: &str = "Could not confirm whether the message was sent. Check Sent before sending another copy.";
+pub(crate) const SEND_UNCONFIRMED: &str = "Could not confirm delivery. The message may have gone out without a copy in Sent.";
 const SUBMISSION_WAIT_SECONDS: i64 = 120;
 pub(crate) const DRAFT_UNKNOWN: &str = "Draft save status unknown. Checking for the server copy…";
 
@@ -37,6 +37,9 @@ pub(crate) struct Operation {
     pub same_draft: bool,
     pub original: Option<Value>,
     pub copy: Option<Value>,
+    pub backup: Option<Value>,
+    pub create_payload: Option<Value>,
+    pub unconfirmed: bool,
     pub dispatch_state: Option<String>,
     pub missing_since: Option<i64>,
     pub phase: Option<Phase>,
@@ -65,6 +68,26 @@ pub(crate) fn journal_path(c: &Client, kind: &str, scope: &str) -> PathBuf {
     crate::account_data_dir().join("mail-operations").join(c.login_key()).join(format!("{name}.json"))
 }
 
+/// A parked or autosaved draft must keep its unresolved send when reopened by Email ID.
+pub(crate) fn remember_unconfirmed_draft(c: &Client, scope: &str, id: &str) -> Result<(), String> {
+    let Some(record) = unconfirmed_record(c, scope) else { return Ok(()); };
+    let link = json!({"scope": scope, "messageId": record["messageId"]});
+    crate::settings::write_text(&journal_path(c, "unconfirmed-draft", id), &link.to_string())
+        .map_err(|_| "Could not record the unresolved send for this draft.".into())
+}
+
+pub(crate) fn unconfirmed_draft_scope(c: &Client, id: &str) -> Option<String> {
+    let link: Value = serde_json::from_str(&std::fs::read_to_string(journal_path(c, "unconfirmed-draft", id)).ok()?).ok()?;
+    let scope = link["scope"].as_str()?;
+    let record = unconfirmed_record(c, scope)?;
+    (record["messageId"] == link["messageId"]).then(|| scope.to_owned())
+}
+
+fn unconfirmed_record(c: &Client, scope: &str) -> Option<Value> {
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(journal_path(c, "send", scope)).ok()?).ok()?;
+    (record["phase"] == "submit" && record["unconfirmed"] == true && record["messageId"].is_string()).then_some(record)
+}
+
 impl Operation {
     pub fn open(c: &Client, kind: &str, o: &Outgoing, replace: Option<&str>) -> Result<Self, String> {
         let draft = draft_fields(o);
@@ -82,7 +105,7 @@ impl Operation {
         if !ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) { return Err(unknown.into()); }
         let mut op = Self { path, message_id: String::new(), content, draft_content,
             same_content: true, same_draft: true, original: None, copy: None,
-            dispatch_state: None, missing_since: None, phase: None };
+            backup: None, create_payload: None, unconfirmed: false, dispatch_state: None, missing_since: None, phase: None };
         match std::fs::read_to_string(&op.path) {
             Ok(text) => {
                 let data: Value = serde_json::from_str(&text).map_err(|_| unknown)?;
@@ -96,6 +119,9 @@ impl Operation {
                 op.draft_content = data["draftContent"].as_str().unwrap_or("").to_string();
                 op.original = data["original"].as_object().map(|object| Value::Object(object.clone()));
                 op.copy = data["copy"].as_object().cloned().map(Value::Object);
+                op.backup = data["backup"].as_object().cloned().map(Value::Object);
+                op.create_payload = data["create"].as_object().cloned().map(Value::Object);
+                op.unconfirmed = data["unconfirmed"] == true;
                 op.dispatch_state = data["dispatchState"].as_str().map(String::from);
                 op.missing_since = data["missingSince"].as_i64();
                 op.phase = Some(match data["phase"].as_str() {
@@ -124,10 +150,13 @@ impl Operation {
             Phase::Saved(id) => ("saved", Some(id)),
             Phase::Sent(id) => ("sent", Some(id)),
         };
+        let create = matches!(phase, Phase::Create).then_some(self.create_payload.as_ref()).flatten();
         let data = json!({"messageId": self.message_id, "content": self.content, "draftContent": self.draft_content,
             "phase": name, "emailId": email, "original": self.original, "copy": self.copy,
+            "backup": self.backup, "unconfirmed": self.unconfirmed, "create": create,
             "dispatchState": self.dispatch_state, "missingSince": self.missing_since});
         crate::settings::write_text(&self.path, &data.to_string()).map_err(|_| "Could not save the mail operation on this device.")?;
+        if !matches!(phase, Phase::Create) { self.create_payload = None; }
         self.phase = Some(phase);
         Ok(())
     }
@@ -139,6 +168,7 @@ impl Operation {
     }
 
     pub fn submission_check(&mut self, email: &str) -> Result<&'static str, String> {
+        if self.unconfirmed { return Ok(SEND_UNCONFIRMED); }
         let now = chrono::Utc::now().timestamp();
         if self.missing_since.is_none() {
             self.missing_since = Some(now);
@@ -169,6 +199,7 @@ impl Operation {
             Err(error) => return Err(error),
         }
         self.phase = None;
+        self.create_payload = None;
         Ok(())
     }
 

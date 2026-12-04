@@ -723,6 +723,90 @@ fn review_message(tag: &str, i: usize, thread: bool, box_ids: Value, seen: bool,
 
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_mailsafe_replays_an_interrupted_create_and_fences_the_late_request() {
+    use std::sync::Mutex;
+    let alice = Arc::new(connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD"));
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let baseline = [fixture_snapshot(&alice), fixture_snapshot(&bob)];
+    {
+        let mut fixture = ReviewFixture { client: &alice, ids: vec![] };
+        let first = Arc::new(Mutex::new(None::<Value>));
+        let captured = first.clone();
+        let real = alice.clone();
+        let fault = Client::fake(URL, &alice.account, &[], move |calls| {
+            if calls[0][0] == "Email/set" && calls[0][1]["create"].is_object() {
+                let mut original = captured.lock().unwrap();
+                if let Some(first) = original.as_ref() {
+                    assert_eq!(calls, first, "replay keeps the exact message and Email state");
+                } else {
+                    *original = Some(calls.clone());
+                    return Err("Simulated timeout before the original request reaches Stalwart".into());
+                }
+            }
+            real.request(calls.clone())
+        });
+        let scope = format!("v35-replay-{}", chrono::Utc::now().timestamp_millis());
+        let outgoing = jmap::Outgoing { operation_scope: Some(scope.clone()), subject: scope.clone(),
+            text: "Local interrupted draft create fixture".into(), ..Default::default() };
+        assert_eq!(fault.save_draft(&outgoing, None, &Default::default()).unwrap_err(), crate::mail_operations::DRAFT_UNKNOWN);
+        let id = fault.save_draft(&outgoing, None, &Default::default()).unwrap();
+        fixture.ids.push(id.clone());
+        let late = first.lock().unwrap().take().unwrap();
+        let answer = alice.request(late.clone()).unwrap();
+        if let Some(extra) = answer[0][1]["created"]["d"]["id"].as_str().filter(|extra| *extra != id) {
+            fixture.ids.push(extra.to_string());
+        }
+        assert_eq!(answer[0][0], "error");
+        assert_eq!(answer[0][1]["type"], "stateMismatch");
+        let read = alice.call(json!([["Email/get", {"accountId": alice.account, "ids": [&id],
+            "properties": ["id", "messageId", "keywords"]}, "verify"]])).unwrap();
+        assert_eq!(read[0][1]["list"][0]["messageId"], late[0][1]["create"]["d"]["messageId"]);
+        assert_eq!(read[0][1]["list"][0]["keywords"]["$draft"], true);
+        fault.acknowledge_mail_operation("draft", &scope);
+    }
+    assert_eq!([fixture_snapshot(&alice), fixture_snapshot(&bob)], baseline);
+    eprintln!("PASS quiet-mailbox replay saved one draft and Stalwart rejected the late original with stateMismatch. Alice and Bob restored.");
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
+fn live_mailsafe_can_park_and_reopen_an_unconfirmed_send() {
+    use crate::mail_operations::{Operation, Phase, RecoveredSend, SEND_UNCONFIRMED};
+    let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
+    let baseline = [fixture_snapshot(&alice), fixture_snapshot(&bob)];
+    let scope = format!("v35-unconfirmed-{}", chrono::Utc::now().timestamp_millis());
+    {
+        let mut removed = ReviewFixture { client: &alice, ids: vec![] };
+        let roles = alice.role_ids().unwrap();
+        let drafts = &roles["drafts"];
+        let id = removed.create(vec![review_message(&scope, 0, false, json!({drafts: true}), true, "2026-12-03T09:00:00Z")]).remove(0);
+        drop(removed);
+        let mut outgoing = jmap::Outgoing { operation_scope: Some(scope.clone()), subject: scope.clone(),
+            to: bob.username.clone(), text: "Local unconfirmed send fixture".into(), ..Default::default() };
+        let mut op = Operation::open(&alice, "send", &outgoing, None).unwrap();
+        let id_to_confirm = op.message_id.clone();
+        op.unconfirmed = true;
+        op.record(Phase::Submit(id)).unwrap();
+        drop(op);
+        assert!(matches!(alice.recovered_send(&outgoing).unwrap(), RecoveredSend::None));
+        let draft = alice.save_draft(&outgoing, None, &Default::default()).unwrap();
+        let _parked = ReviewFixture { client: &alice, ids: vec![draft.clone()] };
+        outgoing.operation_scope = crate::mail_operations::unconfirmed_draft_scope(&alice, &draft);
+        assert_eq!(outgoing.operation_scope.as_deref(), Some(scope.as_str()));
+        outgoing.replaces_draft = Some(draft);
+        let mut prompt = None;
+        assert_eq!(alice.send_message_reviewed(&outgoing, &mut None, None, &mut prompt).unwrap_err(), SEND_UNCONFIRMED);
+        assert_eq!(prompt, Some(id_to_confirm));
+        Operation::open(&alice, "send", &outgoing, None).unwrap().clear_checked().unwrap();
+        alice.acknowledge_mail_operation("draft", &scope);
+    }
+    assert_eq!([fixture_snapshot(&alice), fixture_snapshot(&bob)], baseline);
+    eprintln!("PASS Stalwart saved and reopened an unconfirmed draft and Send required explicit approval. Alice and Bob restored.");
+}
+
+#[test]
+#[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_mailsafe_confirmed_deletion_cancel_and_conversation_undo() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let alice = Arc::new(connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD"));

@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Let users park drafts after an unconfirmed send and require confirmation before sending another copy. Retry interrupted draft creation with the original Message-ID and server state.
+
 - Stop polling unresolved sends after a bounded wait, preserve a recovery draft before guarded cleanup, and keep unsaved contact and calendar edits until their original account returns.
 
 - Restore unsaved contact and event editors after signing back in. Keep the new title and timing when splitting a recurring event, check paged group references when merging contacts, and drop unrecognized keys from synced settings.
