@@ -91,11 +91,8 @@ fn no_identity(from: &str) -> String {
 pub(crate) const OUTGOING_KEY: &str =
     "This message contains one of your AI keys. Open it in the composer to send it yourself.";
 
-const REVIEW_ATTACHMENT: &str = "An outgoing text attachment could not be checked. Open the message in the composer to review it.";
-
 fn check_outgoing(ctx: &Ctx, t: &Target, calls: &[Value], details: Option<&str>, links: Option<&str>) -> Result<(), String> {
     let redactor = ctx.settings.provider_redactor();
-    if !redactor.has_keys() { return Ok(()); }
     let blocked = || {
         ctx.host.refuse(OUTGOING_KEY);
         OUTGOING_KEY.to_owned()
@@ -111,17 +108,20 @@ fn check_outgoing(ctx: &Ctx, t: &Target, calls: &[Value], details: Option<&str>,
         let Some(blob) = part["blobId"].as_str() else { continue; };
         let mime = str_arg(part, "type");
         let name = str_arg(part, "name");
-        if !mail::is_textish(mime, name) && !mime.eq_ignore_ascii_case("image/svg+xml") { continue; }
         let bytes = t.send(ctx, false, || t.client.download_capped(&t.account, blob, mime, super::jmap::BLOB_INSPECT_LIMIT))
-            .map_err(|_| REVIEW_ATTACHMENT)?;
-        if attachment_has_key(&redactor, &bytes, mime, name)? { return Err(blocked()); }
+            .map_err(|_| blocked())?;
+        if attachment_has_key(&redactor, &bytes, mime, name).map_err(|()| blocked())? {
+            return Err(blocked());
+        }
     }
     Ok(())
 }
 
-fn attachment_has_key(redactor: &crate::assistant::redact::Redactor, bytes: &[u8], mime: &str, name: &str) -> Result<bool, &'static str> {
+fn attachment_has_key(redactor: &crate::assistant::redact::Redactor, bytes: &[u8], mime: &str, name: &str) -> Result<bool, ()> {
+    use mail_parser::Encoding;
     let has_key = |text: &str| redactor.contains_in_json(&Value::String(text.into()));
     let has_bytes = |bytes: &[u8]| {
+        if redactor.contains_key_bytes(bytes) { return true; }
         if let Some((big_endian, body)) = bytes.strip_prefix(&[0xfe, 0xff]).map(|b| (true, b))
             .or_else(|| bytes.strip_prefix(&[0xff, 0xfe]).map(|b| (false, b))) {
             let words = body.chunks_exact(2).map(|pair| {
@@ -132,23 +132,34 @@ fn attachment_has_key(redactor: &crate::assistant::redact::Redactor, bytes: &[u8
         } else { has_key(&String::from_utf8_lossy(bytes)) }
     };
     if has_bytes(bytes) { return Ok(true); }
+    // JMAP usually supplies the decoded body. Also check an attachment that is itself a
+    // transfer-encoded body, including MIME line folding and quoted-printable soft breaks.
+    if bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || b"+/= \t\r\n".contains(byte)) {
+        let (decoded, malformed) = Encoding::Base64.decode_checked(bytes);
+        if !malformed && has_bytes(&decoded) { return Ok(true); }
+    }
+    if bytes.contains(&b'=') && has_bytes(&Encoding::QuotedPrintable.decode(bytes)) { return Ok(true); }
     if mime.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html"))
         || name.to_ascii_lowercase().ends_with(".html") {
         if has_key(&mail_parser::decoders::html::html_to_text(&String::from_utf8_lossy(bytes))) { return Ok(true); }
     }
-    let is_message = mime.to_ascii_lowercase().starts_with("message/") || name.to_ascii_lowercase().ends_with(".eml");
-    if !is_message { return Ok(false); }
-    let message = mail_parser::MessageParser::new().parse(bytes).ok_or(REVIEW_ATTACHMENT)?;
+    let is_message = mime.trim().to_ascii_lowercase().starts_with("message/") || name.to_ascii_lowercase().ends_with(".eml");
+    // A mislabeled attachment can contain a complete MIME entity with its own encoding.
+    let has_mime_headers = bytes.split(|byte| *byte == b'\n').take_while(|line| !line.is_empty() && *line != b"\r")
+        .any(|line| [b"content-type:".as_slice(), b"content-transfer-encoding:", b"mime-version:"].iter()
+            .any(|header| line.get(..header.len()).is_some_and(|name| name.eq_ignore_ascii_case(header))));
+    if !is_message && !has_mime_headers { return Ok(false); }
+    let message = mail_parser::MessageParser::new().parse(bytes).ok_or(())?;
     for part in message.parts() {
         if part.headers().into_iter().any(|header| {
             let decoded = header.parse_as(mail_parser::HeaderForm::Text);
             decoded.value().as_text().is_some_and(has_key)
         }) { return Ok(true); }
-        if part.has_problems() { return Err(REVIEW_ATTACHMENT); }
+        if part.has_problems() { return Err(()); }
         if !part.is_multipart() && !part.is_message() {
             let (decoded, problems) = part.decoded_checked();
             if has_bytes(&decoded) { return Ok(true); }
-            if !problems.is_empty() { return Err(REVIEW_ATTACHMENT); }
+            if !problems.is_empty() { return Err(()); }
         }
     }
     Ok(false)

@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Inspect every Assistant send and draft attachment for configured AI keys, including binary and MIME-encoded attachments. Keep Undo for unconfirmed Trash moves and indicate that some messages may still be in their original folders.
+
 - Refuse Assistant sends and drafts that contain a configured AI key. Recover Undo after a lost Trash-move reply, redact streaming writing previews, and keep clipped approval controls disarmed.
 
 - Redact Assistant transcript content at insertion and provider content before sending. Raw message previews omit attachment payloads. Folder deletion moves reviewed mail to Trash with one Undo, and approval buttons need their own verified screen samples.

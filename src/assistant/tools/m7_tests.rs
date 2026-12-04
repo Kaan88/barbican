@@ -346,8 +346,53 @@ fn reviewed_forward_matches_its_email_set_and_secret_messages_get_only_a_refusal
 }
 
 #[test]
-fn folder_trash_recovers_one_undo_for_only_the_messages_moved_before_a_lost_reply() {
-    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+fn binary_attachments_are_checked_before_either_send_or_save() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    const KEY: &str = "synthetic-binary-attachment-key-Y67";
+    let encoded = STANDARD.encode(format!("AI_KEY={KEY}\r\n"));
+    let quoted = KEY.bytes().map(|byte| format!("={byte:02X}")).collect::<Vec<_>>();
+    let quoted = quoted.chunks(12).map(|line| line.concat()).collect::<Vec<_>>().join("=\r\n");
+    let mut store = drafts();
+    let oversized = "!".repeat(super::jmap::BLOB_INSPECT_LIMIT + 1);
+    let literal = format!("\0AI_KEY={KEY}\n");
+    let disguised_mime = format!("Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n");
+    let examples = [("literal", Some(literal.as_str())), ("base64", Some(encoded.as_str())),
+        ("quoted", Some(quoted.as_str())), ("mime", Some(disguised_mime.as_str())),
+        ("oversized", Some(oversized.as_str())), ("missing", None), ("safe", Some("\0AI_KEY=disabled\n"))];
+    for (id, bytes) in examples {
+        let attachment = json!({"partId":"2", "blobId":id, "name":".env", "type":"application/octet-stream"});
+        store = store.email("a", fake::email(id, "inbox", "sender@example.test", "me@example.test", "Attached",
+            "2026-11-30T00:00:00Z", "Safe original text", &[attachment]));
+        if let Some(bytes) = bytes { store = store.blob(id, bytes); }
+    }
+    let host = Arc::new(fake::TestHost::new(true));
+    let mut ctx = context(&store, Actions::Auto, host.clone());
+    Arc::make_mut(&mut ctx.settings).openai_key = KEY.into();
+    let forward = |id| json!({"forward":fake::message(id),"to":["review@example.test"],"body":"For review"});
+    for tool in ["send_message", "save_draft"] {
+        for (id, _) in &examples[..6] {
+            assert_eq!(run(&ctx, tool, forward(id)).unwrap_err(), super::writing::OUTGOING_KEY, "{tool}: {id}");
+        }
+    }
+    assert!(host.asked().is_empty());
+    assert_eq!(host.refused.lock().unwrap().as_slice(), [super::writing::OUTGOING_KEY; 12]);
+    assert!(store.calls("Email/set").is_empty());
+    assert!(store.calls("EmailSubmission/set").is_empty());
+    Arc::make_mut(&mut ctx.settings).openai_key.clear();
+    assert_eq!(run(&ctx, "save_draft", forward("oversized")).unwrap_err(), super::writing::OUTGOING_KEY);
+    assert!(store.calls("Email/set").is_empty());
+    Arc::make_mut(&mut ctx.settings).openai_key = KEY.into();
+    run(&ctx, "save_draft", forward("safe")).unwrap();
+    run(&ctx, "send_message", forward("safe")).unwrap();
+    let creates: Vec<_> = store.calls("Email/set").into_iter().filter(|args| args["create"].is_object()).collect();
+    assert_eq!(creates.len(), 2);
+    assert!(creates.iter().all(|args| args["create"]["d"]["bodyStructure"].to_string().contains(r#""blobId":"safe""#)));
+    assert_eq!(store.calls("EmailSubmission/set").len(), 1);
+}
+
+#[test]
+fn folder_trash_keeps_one_undo_when_a_lost_reply_precedes_the_write() {
+    use std::sync::Mutex;
     use super::mail::MailChange;
     #[derive(Default)]
     struct Review(Mutex<Vec<MailChange>>);
@@ -356,38 +401,37 @@ fn folder_trash_recovers_one_undo_for_only_the_messages_moved_before_a_lost_repl
         fn mail_changed(&self, change: MailChange) { self.0.lock().unwrap().push(change); }
     }
     let store = fake::store()
-        .email("a", fake::email("moved", "work", "a@example.test", "b@example.test", "Moved", "2026-11-30T00:00:00Z", "", &[]))
+        .email("a", fake::email("late", "work", "a@example.test", "b@example.test", "Late", "2026-11-30T00:00:00Z", "", &[]))
         .email("a", fake::email("kept", "work", "a@example.test", "b@example.test", "Kept", "2026-11-30T00:00:00Z", "", &[]))
         .deny_write("a", "kept");
-    let offline = Arc::new(AtomicBool::new(false));
-    let offline_on_loss = offline.clone();
-    let lost = AtomicBool::new(false);
-    store.on_reply(move |calls, response| {
-        if calls[0][0] == "Email/set" && !lost.swap(true, Ordering::SeqCst) {
-            offline_on_loss.store(true, Ordering::SeqCst);
-            return Err("Lost the reply after the write".into());
-        }
-        if offline_on_loss.load(Ordering::SeqCst) { return Err("Disconnected".into()); }
-        Ok(response)
+    let deferred = Arc::new(Mutex::new(None));
+    let lost = deferred.clone();
+    store.override_call(move |calls| {
+        let mut lost = lost.lock().unwrap();
+        if calls[0][0] != "Email/set" || lost.is_some() { return None; }
+        *lost = Some(calls.clone());
+        Some(Err("Disconnected before the server applied the write".into()))
     });
     let host = Arc::new(Review::default());
     let ctx = context(&store, Actions::Auto, host.clone());
     let error = run(&ctx, "delete_folder", json!({"folder":"Clients"})).unwrap_err();
-    assert!(error.contains("Checking which messages moved"));
+    assert!(error.contains("The folder was kept"));
     assert!(store.calls("Mailbox/set").is_empty());
-    assert_eq!(store.email_of("a", "moved")["mailboxIds"], json!({"trash":true}));
-    assert_eq!(store.email_of("a", "kept")["mailboxIds"], json!({"work":true}));
-    let mut changes = std::mem::take(&mut *host.0.lock().unwrap());
+    assert_eq!(store.calls("Email/get").len(), 2, "no read to reconcile the uncertain write");
+    assert!(store.calls("Email/set").is_empty());
+    assert_eq!(store.email_of("a", "late")["mailboxIds"], json!({"work":true}));
+    let changes = host.0.lock().unwrap();
     assert_eq!(changes.len(), 1);
-    let mut undo = changes.remove(0);
-    assert!(undo.needs_reconcile() && !undo.can_undo());
-    offline.store(false, Ordering::SeqCst);
-    undo.reconcile(&ctx).unwrap();
-    assert_eq!(undo.summary, "Moved 1 message to Trash");
-    assert_eq!(store.calls("Email/set").len(), 1, "reconnection only reads");
+    let undo = &changes[0];
+    assert_eq!(undo.summary, "Trash move for 2 reviewed messages. Some of these may not have moved.");
     assert!(undo.can_undo());
-    undo.undo(&ctx).unwrap();
-    assert_eq!(store.email_of("a", "moved")["mailboxIds"], json!({"work":true}));
+
+    let delayed_write = deferred.lock().unwrap().clone().unwrap();
+    store.client("a").call(delayed_write).unwrap();
+    assert_eq!(store.email_of("a", "late")["mailboxIds"], json!({"trash":true}));
     assert_eq!(store.email_of("a", "kept")["mailboxIds"], json!({"work":true}));
-    assert_eq!(store.calls("Email/set").len(), 2);
+    undo.undo(&ctx).unwrap();
+    assert_eq!(store.email_of("a", "late")["mailboxIds"], json!({"work":true}));
+    assert_eq!(store.email_of("a", "kept")["mailboxIds"], json!({"work":true}));
+    assert_eq!(store.calls("Email/set").len(), 2, "Undo only writes for the message that moved");
 }

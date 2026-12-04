@@ -969,37 +969,6 @@ impl Shell {
         } else if let Some(prompt) = item.prompt { self.ai_send_text(cx, item.label, prompt); }
     }
 
-    pub(in crate::ui::window) fn ai_reconcile_transfers(&mut self, cx: &mut Cx<'_, Msg>) {
-        let log = &mut self.ai.log;
-        let log_id = log.id.clone();
-        let mut checking = Vec::new();
-        for (&i, mail) in &log.undo_mail {
-            let Some(log::Entry { row: Row::MailTransfer { change, .. }, .. }) = log.rows.get(i) else { continue; };
-            if change.needs_reconcile() && log.reconciling.insert(i) { checking.push((i, mail.clone(), change.clone())); }
-        }
-        if checking.is_empty() { return; }
-        let proxy = cx.proxy();
-        std::thread::spawn(move || {
-            struct ReconcileHost;
-            impl Host for ReconcileHost {
-                fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { false }
-            }
-            for (i, mail, mut change) in checking {
-                let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(ReconcileHost), mail, Cancel::new());
-                let resolved = change.reconcile(&ctx).is_ok();
-                let log_id = log_id.clone();
-                proxy.send(Msg::Run(Box::new(move |sh, cx| {
-                    if !Arc::ptr_eq(&sh.ai.log.id, &log_id) { return; }
-                    sh.ai.log.reconciling.remove(&i);
-                    if resolved {
-                        sh.ai.log.reconcile_transfer(i, change);
-                        sh.ai_redraw(cx);
-                    }
-                })));
-            }
-        });
-    }
-
     fn ai_undo_mail(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let change = match self.ai.log.rows.get(i).map(|entry| &entry.row) {
             Some(Row::Step { result, undo_status: None, .. }) => result.mail_change.as_ref(),

@@ -1399,7 +1399,6 @@ pub(super) fn mailbox_for_role(list: &[Value], role: &str) -> Result<Option<Stri
 pub struct MailChange {
     pub summary: String,
     undo: Vec<MailUndo>,
-    pending: Vec<MailUndo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1418,7 +1417,7 @@ impl MailChange {
     fn new(verb: &str, destinations: &[String], undo: Vec<MailUndo>) -> Self {
         let count = undo.len();
         let noun = if count == 1 { "message" } else { "messages" };
-        Self { summary: format!("{verb} {count} {noun} to {}", destinations.join(", ")), undo, pending: Vec::new() }
+        Self { summary: format!("{verb} {count} {noun} to {}", destinations.join(", ")), undo }
     }
 
     pub(super) fn report(ctx: &Ctx, verb: &str, destination: &str, acknowledged: &[MailUndo]) {
@@ -1427,56 +1426,34 @@ impl MailChange {
         }
     }
 
-    pub(super) fn report_folder_move(ctx: &Ctx, undo: Vec<MailUndo>, pending: Vec<MailUndo>) {
-        if undo.is_empty() && pending.is_empty() { return; }
+    pub(super) fn report_folder_move(ctx: &Ctx, mut undo: Vec<MailUndo>, uncertain: Vec<MailUndo>) {
+        if undo.is_empty() && uncertain.is_empty() { return; }
+        let had_uncertain = !uncertain.is_empty();
+        undo.extend(uncertain);
         let mut change = Self::new("Moved", &["Trash".into()], undo);
-        change.pending = pending;
-        if change.needs_reconcile() && change.reconcile(ctx).is_err() {
-            change.summary = "Checking which messages moved to Trash".into();
-        }
+        if had_uncertain { change.summary = Self::uncertain_trash_summary(change.undo.len()); }
         ctx.host.mail_changed(change);
     }
 
-    pub fn needs_reconcile(&self) -> bool { !self.pending.is_empty() }
-
-    /// One uncertain batch belongs to a single login and account. Reconnect only reads it.
-    pub fn reconcile(&mut self, ctx: &Ctx) -> Result<(), String> {
-        let Some(first) = self.pending.first() else { return Ok(()); };
-        let t = target_of(ctx.mail.as_ref(), &first.login, &first.account)?;
-        if first.generation != t.generation() { return Err(LOGGED_OUT.into()); }
-        let ids = self.pending.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>();
-        let rows = t.guarded(ctx, |before| {
-            let mut rows = Vec::new();
-            for chunk in ids.chunks(t.client.max_get()) {
-                before(false)?;
-                rows.extend(t.client.email_snapshot(chunk, &["id", "mailboxIds"])?.1);
-            }
-            Ok(rows)
-        })?;
-        let mut matched = Vec::new();
-        for entry in std::mem::take(&mut self.pending) {
-            if rows.iter().any(|row| row["id"] == entry.id && row["mailboxIds"] == entry.expected["mailboxIds"]) {
-                matched.push(entry);
-            }
-        }
-        self.undo.extend(matched);
-        let undo = std::mem::take(&mut self.undo);
-        *self = Self::new("Moved", &["Trash".into()], undo);
-        if self.undo.is_empty() { self.summary = "No reviewed messages moved to Trash".into(); }
-        Ok(())
+    fn uncertain_trash_summary(count: usize) -> String {
+        let noun = if count == 1 { "message" } else { "messages" };
+        format!("Trash move for {count} reviewed {noun}. Some of these may not have moved.")
     }
 
-    pub fn can_undo(&self) -> bool { self.pending.is_empty() && !self.undo.is_empty() }
+    pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
+
+    pub(crate) fn demo_uncertain_trash() -> Self {
+        Self { summary: Self::uncertain_trash_summary(2), ..Self::demo() }
+    }
 
     pub(crate) fn demo() -> Self {
         Self { summary: "Moved 2 messages to Alex Morgan/Projects".into(), undo: vec![MailUndo {
             login: String::new(), account: String::new(), generation: 0, id: String::new(),
             expected: Value::Null, restore: Value::Null, restore_missing_folders: false,
-        }], pending: Vec::new() }
+        }] }
     }
 
     pub fn undo(&self, ctx: &Ctx) -> Result<(), String> {
-        if self.needs_reconcile() { return Err("Wait until the Trash move has been checked.".into()); }
         let mut failed = 0;
         for change in &self.undo {
             if change.undo(ctx).is_err() { failed += 1; }
@@ -1511,6 +1488,7 @@ impl MailUndo {
         t.guarded(ctx, |before| {
             let (rows, state) = transfer_rows(&t, &[self.id.clone()], before)?;
             let row = &rows[0];
+            if self.restore_missing_folders && row["mailboxIds"] == self.restore["mailboxIds"] { return Ok(()); }
             if self.expected.as_object().is_none_or(|fields| fields.iter().any(|(field, value)| original_value(row, field) != *value)) {
                 return Err("The message changed after this action.".into());
             }

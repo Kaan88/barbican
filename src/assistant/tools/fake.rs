@@ -39,13 +39,13 @@ impl State {
 /// Called with every request the transport gets, before the fake answers it and outside its
 /// lock: a test can block there (a request waiting in the transport) or sign a login out.
 pub type Hook = Arc<dyn Fn(&Value) + Send + Sync>;
-type ReplyHook = Arc<dyn Fn(&Value, Vec<Value>) -> Result<Vec<Value>, String> + Send + Sync>;
+type CallOverride = Arc<dyn Fn(&Value) -> Option<Result<Vec<Value>, String>> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct Store {
     inner: Arc<Mutex<State>>,
     hook: Arc<Mutex<Option<Hook>>>,
-    reply_hook: Arc<Mutex<Option<ReplyHook>>>,
+    call_override: Arc<Mutex<Option<CallOverride>>>,
 }
 
 fn lower(v: &Value) -> String {
@@ -210,8 +210,8 @@ impl Store {
         *self.hook.lock().unwrap() = Some(Arc::new(f));
     }
 
-    pub fn on_reply(&self, f: impl Fn(&Value, Vec<Value>) -> Result<Vec<Value>, String> + Send + Sync + 'static) {
-        *self.reply_hook.lock().unwrap() = Some(Arc::new(f));
+    pub fn override_call(&self, f: impl Fn(&Value) -> Option<Result<Vec<Value>, String>> + Send + Sync + 'static) {
+        *self.call_override.lock().unwrap() = Some(Arc::new(f));
     }
 
     pub fn deny_write(self, account: &str, id: &str) -> Store {
@@ -223,7 +223,7 @@ impl Store {
     pub fn client(&self, account: &str) -> crate::jmap::Client {
         let state = self.inner.clone();
         let hook = self.hook.clone();
-        let reply_hook = self.reply_hook.clone();
+        let call_override = self.call_override.clone();
         let account = account.to_string();
         let mut using = vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"];
         let accounts: Map<String, Value> = self.inner.lock().unwrap().accounts.iter().map(|a| {
@@ -252,9 +252,9 @@ impl Store {
                 if let Some(f) = f {
                     f(calls);
                 }
-                let reply = answer(&state, calls)?;
-                let after = reply_hook.lock().unwrap().clone();
-                if let Some(after) = after { after(calls, reply) } else { Ok(reply) }
+                let intercept = call_override.lock().unwrap().clone();
+                if let Some(reply) = intercept.and_then(|f| f(calls)) { return reply; }
+                answer(&state, calls)
             },
         );
         client.session["accounts"] = Value::Object(accounts);

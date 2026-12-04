@@ -2621,6 +2621,14 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - All 62 probes passed across 18 light and dark captures. The launcher placed every mdmail window on an unswitched private Windows desktop before startup, and no probe window took focus. The report and composites are under `../review/img/v34-aisafety/round6/verified/`.
 
 
+### Attachment checks, uncertain Trash Undo and stable tests
+
+- The Assistant checks literal key bytes in every outgoing attachment and inspects base64 and quoted-printable bodies. Missing, unreadable and over-cap blobs get the composer-only refusal for both Send and Save Draft.
+- A lost Trash reply leaves one immediately available Undo with the reviewed membership snapshots. The transcript says “Some of these may not have moved.” Undo checks the current memberships and skips messages still in their original folders.
+- Notice tests use a fixed clock and fresh stores. The test process also gets its own data root regardless of PID reuse. The fake writing provider releases each chunk after the test observes the previous preview.
+- Fetched origin/main at `3b9f75a`, already included in the lane. The full Windows suite passed 2,375 unit tests and two integration tests, with 46 ignored. The notice and composer suites passed 20 runs each, for 560 test executions. The release built with zero warnings.
+- All 56 probes passed across 16 light and dark captures. Every probe window started on an unswitched private desktop, and none took focus. The report and composites are under `../review/img/v34-aisafety/round7/verified/`.
+
 ## v34-datasafe
 
 - Calendar journals a successor UID and the intended split under the login’s profile before creating the successor. Recovery checks the UID at sign-in and on a calendar reload. The original is truncated only after the successor is confirmed and under the calendar state precondition. A concurrent edit to the original’s schedule leaves the split pending for review.

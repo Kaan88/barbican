@@ -61,6 +61,10 @@ impl Redactor {
         self.keys.iter().any(|key| text.contains(key))
     }
 
+    pub(super) fn contains_key_bytes(&self, bytes: &[u8]) -> bool {
+        self.keys.iter().any(|key| bytes.windows(key.len()).any(|window| window == key.as_bytes()))
+    }
+
     fn hits(&self, text: &str, prefixes: bool) -> Vec<Range<usize>> {
         let mut hits = Vec::new();
         for key in &self.keys {

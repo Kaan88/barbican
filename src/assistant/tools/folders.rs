@@ -304,7 +304,7 @@ fn trash_reviewed(t: &Target, messages: &[(String, DeleteConfirmation)], folders
     // Preserve the exact restore and expected memberships before handing the batch to the transport.
     uncertain.extend(prepared);
     let reply = t.client.email_set_in_state(&state, json!({"update": update}))
-        .map_err(|_| "The server did not confirm the Trash move. The folder was kept. Checking which messages moved.")?;
+        .map_err(|_| "The server did not confirm the Trash move. The folder was kept.")?;
     let Some(result) = reply else {
         uncertain.clear();
         return Err("The mailbox changed after review. Review the folder and ask again.".into());

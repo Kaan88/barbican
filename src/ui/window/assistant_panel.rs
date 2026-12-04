@@ -473,7 +473,6 @@ impl tools::Host for UiHost {
         let generation = self.generation;
         post::hop(move |sh, cx| {
             if app::is_current(generation) && sh.ai.record_transfer(&log_id, change, mail) {
-                sh.ai_reconcile_transfers(cx);
                 sh.ai_redraw(cx);
             }
         });
@@ -681,7 +680,6 @@ impl Shell {
     }
 
     fn ai_reveal(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.ai_reconcile_transfers(cx);
         if self.frame(cx).assistant.w <= 0.0 {
             self.status = "Widen the window to show the assistant.".into();
             return cx.request_redraw_all();
@@ -965,10 +963,13 @@ The project review is on Thursday.".into()),
         }, cancel) {
             host.emit(AnswerEvent::Text("The demo recorded your approval.".into()));
         }
-    } else if prompt == "move messages to projects." {
-        let call = ai::ToolCall { id: "demo".into(), name: "move_messages".into(), args: json!({}), invalid: false };
-        let mut result = tools::Outcome::ok("Moved 2 messages to Alex Morgan/Projects.");
-        result.mail_change = Some(tools::mail::MailChange::demo());
+    } else if matches!(prompt.as_str(), "move messages to projects." | "show the unconfirmed trash move.") {
+        let (name, change) = if prompt == "move messages to projects." {
+            ("move_messages", tools::mail::MailChange::demo())
+        } else { ("delete_folder", tools::mail::MailChange::demo_uncertain_trash()) };
+        let call = ai::ToolCall { id: "demo".into(), name: name.into(), args: json!({}), invalid: false };
+        let mut result = tools::Outcome::ok(change.summary.clone());
+        result.mail_change = Some(change);
         host.emit(AnswerEvent::Step { call, result });
     } else if prompt == "open the address book." {
         // Give the background probe a chance to navigate before the fake tool returns.

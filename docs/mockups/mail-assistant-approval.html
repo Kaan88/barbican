@@ -56,10 +56,12 @@ https://meet.example.test/project</pre>
 <script>
 if (location.search.includes("send-links")) document.querySelector(".assistant-links").open = true;
 if (location.search.includes("transfer-undo")) {
-  const prompt = '<div class="assistant-user">Move messages to projects.</div>';
-  const card = control => '<div class="assistant-card transfer"><div>Moved 2 messages to Alex Morgan/Projects</div>' + control + '</div>';
-  document.querySelector(".assistant-log").innerHTML = prompt + card('<div style="margin-top:4px">Undone</div>') +
-    prompt + card('<button class="btn subtle">Undo</button>');
+  const prompt = (text) => '<div class="assistant-user">' + text + '</div>';
+  const card = (text, control) => '<div class="assistant-card transfer"><div>' + text + '</div>' + control + '</div>';
+  document.querySelector(".assistant-log").innerHTML = prompt("Move messages to projects.") +
+    card("Moved 2 messages to Alex Morgan/Projects", '<div style="margin-top:4px">Undone</div>') +
+    prompt("Show the unconfirmed Trash move.") +
+    card("Trash move for 2 reviewed messages. Some of these may not have moved.", '<button class="btn subtle">Undo</button>');
   document.querySelector(".assistant-submit").title = "Send";
   document.querySelector(".assistant-submit").innerHTML = '<svg viewBox="0 0 16 16"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg>';
 }

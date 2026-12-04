@@ -525,26 +525,26 @@ mod tests {
     fn split_key_echo_is_redacted_in_the_joined_preview_and_the_final_answer() {
         let key = "synthetic-writing-credential-R31";
         let sse = |text| format!("data: {}\n\n", serde_json::json!({"choices":[{"delta":{"content":text}}]})).into_bytes();
+        let (release, chunks) = std::sync::mpsc::channel();
         let server = FakeServer::start(vec![Reply::stream(200, vec![
             sse(&format!("<text>Echo {}", &key[..16])), sse(&format!("{}</text>", &key[16..])), b"data: [DONE]\n\n".to_vec(),
-        ]).with_gap(240)]);
+        ]).gate_chunks(chunks)]);
         let settings = config::Settings { openai_base_url: server.base.clone(), openai_model: "fake".into(),
             anthropic_key: key.into(), ..Default::default() };
         let mut popup = Popup::new(target(), settings, false);
         popup.start(Job::Rewrite { how: "Make it shorter.".into() });
-        let until = Instant::now() + Duration::from_secs(2);
-        let mut saw_first = false;
-        let mut saw_joined = false;
-        while popup.running() && Instant::now() < until {
-            popup.tick();
-            if popup.running() {
-                saw_first |= popup.output.text().contains("Echo ") && !popup.output.text().contains("[redacted key]");
-                saw_joined |= popup.output.text().contains("[redacted key]");
+        for expected in [format!("<text>Echo {}", &key[..16]), "<text>Echo [redacted key]</text>".into()] {
+            let until = Instant::now() + Duration::from_secs(5);
+            while popup.output.text() != expected && popup.running() && Instant::now() < until {
+                popup.tick();
+                std::thread::sleep(Duration::from_millis(10));
             }
+            assert!(popup.running(), "the fake reply is still waiting at the gate");
+            assert_eq!(popup.output.text(), expected);
             assert!(!popup.output.text().contains(key));
-            std::thread::sleep(Duration::from_millis(10));
+            release.send(()).unwrap();
         }
-        assert!(saw_first && saw_joined);
+        finish(&mut popup);
         assert_eq!(popup.result(), "Echo [redacted key]");
         assert_eq!(popup.output.text(), popup.result());
     }

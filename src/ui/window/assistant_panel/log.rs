@@ -79,7 +79,6 @@ pub(super) struct Log {
     pub dirty: Option<usize>,
     pub end: f32,
     pub undo_mail: std::collections::HashMap<usize, Arc<AppMail>>,
-    pub reconciling: std::collections::HashSet<usize>,
 }
 
 impl Log {
@@ -166,15 +165,6 @@ impl Log {
     pub fn toggle(&mut self, i: usize) {
         if let Some(Entry { row: Row::Step { expanded, .. }, .. }) = self.rows.get_mut(i) {
             *expanded = !*expanded;
-            self.changed(i);
-        }
-    }
-
-    pub fn reconcile_transfer(&mut self, i: usize, change: tools::mail::MailChange) {
-        let Some(entry) = self.rows.get_mut(i) else { return; };
-        if let Row::MailTransfer { change: current, .. } = &mut entry.row {
-            *current = change;
-            entry.row.redact(&self.redactor);
             self.changed(i);
         }
     }

@@ -46,11 +46,16 @@ fn app_config_dir() -> PathBuf {
     }
 }
 
-/// The folder a unit-test process keeps its config and data in (`<temp>/mdmail-test-<pid>`),
-/// so tests never touch the real %APPDATA% / %LOCALAPPDATA%. Not removed when the run ends.
+/// A fresh root for each unit-test process, even when the operating system reuses a PID.
 #[cfg(test)]
-fn test_root() -> PathBuf {
-    std::env::temp_dir().join(format!("mdmail-test-{}", std::process::id()))
+fn test_root() -> &'static PathBuf {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let mut nonce = [0; 8];
+        getrandom::getrandom(&mut nonce).expect("generate test directory suffix");
+        let suffix = u64::from_ne_bytes(nonce);
+        std::env::temp_dir().join(format!("mdmail-test-{}-{suffix:016x}", std::process::id()))
+    })
 }
 
 /// Large machine-local data: downloaded updates (shared by every profile, `data_dir()/updates`)

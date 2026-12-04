@@ -6,7 +6,7 @@ steps = [
   "assistant send Move messages to projects.", "sleep 1.0",
   "assistant state ?? \"undo_available\":true",
   "sleep 0.8", "click 955 246", "sleep 0.4", "assistant state ?? \"undone\":true",
-  "assistant send Move messages to projects.", "sleep 0.8",
+  "assistant send Show the unconfirmed Trash move.", "sleep 0.8",
   "assistant state ?? \"undo_available\":true", "assistant state ?? \"undone\":true", "hover 1100 650"
 ]
 
