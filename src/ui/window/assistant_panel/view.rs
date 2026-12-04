@@ -18,11 +18,11 @@ struct CardFrame {
 
 const RESET: &str = "M2.5 6a5.8 5.8 0 1 1 0 4M2.5 2.5V6H6";
 const SETTINGS: &str = "M6.8 2h2.4l.4 1.7 1.2.7 1.7-.5 1.2 2.1-1.2 1.2v1.5l1.2 1.2-1.2 2.1-1.7-.5-1.2.7-.4 1.8H6.8l-.4-1.8-1.2-.7-1.7.5-1.2-2.1 1.2-1.2V7.2L2.3 6l1.2-2.1 1.7.5 1.2-.7z M10 8a2 2 0 1 1-4 0 2 2 0 0 1 4 0z";
-const CHEVRON: &str = "M4 6l4 4 4-4";
+pub(super) const CHEVRON: &str = "M4 6l4 4 4-4";
 const SEND: &str = "M8 13V3M3.5 7.5L8 3l4.5 4.5";
 const STOP: &str = "M4 4h8v8H4z";
 const TICK: &str = "mdmail.assistant.tick";
-const EFFORT: [(&str, &str); 5] = [("", "Auto"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("max", "Max")];
+pub(super) const EFFORT: [(&str, &str); 5] = [("", "Auto"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("max", "Max")];
 
 #[derive(Clone)]
 pub(super) enum Choice { Prompt(MenuItem), Provider(String), Effort(&'static str), Heading }
@@ -88,6 +88,7 @@ pub(super) struct View {
     card_samples: Vec<(Hit, Rect, Option<FrameSample>)>,
     covered: Vec<Rect>,
     pub menu: Option<menu::Menu<Choice>>,
+    pub(super) settings_popover: Option<super::settings_popover::SettingsPopover>,
     menu_press: bool,
     hit_rects: Vec<(Hit, Rect)>,
     context: Option<(String, Rect)>,
@@ -118,6 +119,7 @@ impl View {
         self.close_confirmation = None;
         self.pressed = None;
         self.menu = None;
+        if let Some(popup) = self.settings_popover.as_mut() { popup.close(); }
         self.selecting = false;
         self.bar_drag = None;
         self.ime = false;
@@ -302,7 +304,7 @@ impl View {
         self.hit_rects.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
     }
 
-    fn rect(&self, hit: Hit) -> Option<Rect> {
+    pub(super) fn rect(&self, hit: Hit) -> Option<Rect> {
         self.hit_rects.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r)
     }
 
@@ -365,11 +367,11 @@ fn intersection(a: Rect, b: Rect) -> Rect {
 
 fn translated(r: Rect, x: f32, y: f32) -> Rect { Rect::new(x + r.x, y + r.y, r.w, r.h) }
 
-fn provider_label(provider: &config::Provider) -> &str {
+pub(super) fn provider_label(provider: &config::Provider) -> &str {
     provider.title.as_deref().unwrap_or(provider.label)
 }
 
-fn effort_applies(provider: &config::Provider) -> bool {
+pub(super) fn effort_applies(provider: &config::Provider) -> bool {
     provider.kind != config::Kind::OpenAi && ai::anthropic::supports_effort(&provider.model)
 }
 
@@ -423,7 +425,9 @@ impl Paint<'_, '_> {
         }
         let ink = if primary && enabled { pal.on_accent } else if enabled { pal.text } else { pal.muted };
         self.p.icon(icon, 15.0, r.cx(), r.cy(), ink);
-        self.view.ring(self.p, &pal, hit, r);
+        if hit != Hit::Settings || !self.view.settings_popover.as_ref().is_some_and(|s| s.is_open()) {
+            self.view.ring(self.p, &pal, hit, r);
+        }
     }
 
     fn combo(&mut self, hit: Hit, r: Rect, label: &str) {
@@ -558,7 +562,7 @@ impl Paint<'_, '_> {
         if !usable {
             let text = "Set up an AI service first: an OpenAI-compatible one (OpenAI, Ollama, …) or Anthropic.";
             y += self.p.paragraph(Face::Ui, self.size, x, y, w, text, pal.muted) + 8.0;
-            self.frame_button(Hit::Settings, Rect::new(x, y, 124.0, 30.0), "Open settings", button::Kind::Primary, y + 30.0 <= body.bottom());
+            self.frame_button(Hit::OpenAiSettings, Rect::new(x, y, 124.0, 30.0), "Open settings", button::Kind::Primary, y + 30.0 <= body.bottom());
         }
     }
 
@@ -681,7 +685,7 @@ impl Shell {
         let subject = row.map(|_| self.reader.head.as_ref().map_or("", |h| h.subject.as_str()));
         let pal = self.col.pal;
         let hc = cx.high_contrast();
-        let pointer = self.content_pointer();
+        let pointer = if self.ai_settings_popover_open() { popup::AWAY } else { self.content_pointer() };
         let busy = self.ai.run.is_some();
         let size = self.m.text;
         let provider = self.ai.provider();
@@ -763,6 +767,12 @@ impl Shell {
             paint.view.ring(paint.p, &pal, Hit::Transcript, ring);
         }
         paint.p.restore(clip);
+        if let Some(anchor) = paint.view.rect(Hit::Settings) {
+            if let Some(settings) = paint.view.settings_popover.as_mut() {
+                settings.draw(paint.p, &pal, panel, anchor, provider.as_ref(), &ai.settings.effort,
+                    self.pointer, self.focus.focused());
+            }
+        }
         if let Some(menu) = paint.view.menu.as_mut() {
             let from_actions = paint.view.focus == Some(Hit::Actions);
             let menu_area = if from_actions {
@@ -821,7 +831,7 @@ impl Shell {
     pub(in crate::ui::window) fn ai_cancel_press(&mut self) { self.ai.view.pressed = None; }
 
     pub(in crate::ui::window) fn ai_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
-        if !self.ai.view.is_presented() { return None; }
+        if !self.ai.view.is_presented() || self.ai_settings_popover_open() { return None; }
         let v = &self.ai.view;
         if v.menu.is_some() || self.ai.prompt.menu_open() || v.covered.iter().any(|r| r.contains(x, y)) { return None; }
         if let Some(hit) = v.hit(x, y) {
@@ -880,6 +890,10 @@ impl Shell {
 
     fn ai_open_menu(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit) {
         let Some(r) = self.ai.view.rect(hit) else { return; };
+        self.ai_open_menu_at(cx, hit, r);
+    }
+
+    pub(super) fn ai_open_menu_at(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit, r: Rect) {
         self.ai.prompt.close_menu();
         let items = match hit {
             Hit::Provider => {
@@ -922,7 +936,7 @@ impl Shell {
         self.ai_redraw(cx);
     }
 
-    fn ai_menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+    pub(super) fn ai_menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(menu) = self.ai.view.menu.as_mut() else { return false; };
         let mut close = false;
         let choice = match event {
@@ -1010,11 +1024,8 @@ impl Shell {
             }
             Hit::Close | Hit::ConfirmClose => self.ai_request_close(cx),
             Hit::Reset => self.ai.new_chat(),
-            Hit::Settings => {
-                self.ai_hide(cx);
-                self.go_view(cx, RailItem::Settings);
-                if let Some(page) = self.settings_page.as_mut() { page.open_id("ai"); }
-            }
+            Hit::Settings => self.ai_open_settings_popover(cx),
+            Hit::OpenAiSettings => self.ai_open_full_settings(cx),
             Hit::ClearSelection => {
                 self.ai.selection = None;
                 self.ai.view.focus = Some(Hit::Prompt);

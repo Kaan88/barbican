@@ -1,0 +1,78 @@
+mock = "mail-assistant"
+theme = "light"
+demo = "mockups"
+steps = [
+  "open 0",
+  "sleep 0.4",
+  "assistant open",
+  "sleep 0.3",
+  "click 1233 107",
+  "assistant state ?? \"settings_popover\":true",
+  "assistant state ?? \"settings_focus\":\"Some(AssistantSetting(Provider))\"",
+  "key Enter",
+  "assistant state ?? \"menu\":true",
+  "key Escape",
+  "assistant state ?? \"menu\":false",
+  "assistant state ?? \"settings_popover\":true",
+  "key Tab",
+  "assistant state ?? \"settings_focus\":\"Some(AssistantSetting(FullSettings))\"",
+  "key Tab",
+  "assistant state ?? \"settings_focus\":\"Some(AssistantSetting(Provider))\"",
+  "key Escape",
+  "key-repeat Escape",
+  "assistant state ?? \"settings_popover\":false",
+  "assistant state ?? \"settings_focus\":\"Some(Assistant)\"",
+  "assistant state ?? \"open\":true",
+  "click 1233 107",
+  "assistant state ?? \"settings_popover\":true",
+  "click 26 105",
+  "assistant state ?? \"settings_popover\":false",
+  "shell ?? \"view\":\"Mail\"",
+  "click 1233 107",
+  "assistant state ?? \"settings_popover\":true",
+  "click 1233 107",
+  "assistant state ?? \"settings_popover\":false",
+  "click 1233 107",
+  "key Enter",
+  "key Down",
+  "key Enter",
+  "assistant state ?? \"provider\":\"claude:",
+  "key Tab",
+  "assistant state ?? \"settings_focus\":\"Some(AssistantSetting(Effort))\"",
+  "key Enter",
+  "key Down",
+  "key Enter",
+  "assistant state ?? \"effort\":\"low\"",
+  "key Shift+Tab",
+  "key Enter",
+  "key Enter",
+  "assistant state ?? \"provider\":\"openai\"",
+  "key Shift+Tab",
+  "key Enter",
+  "settings state ?? \"tab\":\"ai\"",
+  "settings close",
+  "assistant open",
+  "sleep 0.3",
+  "assistant send Summarize the project update.",
+  "sleep 0.3",
+  "click 1233 107",
+  "assistant state ?? \"settings_popover\":true",
+  "hover 600 28",
+]
+
+[[probe]]
+id = "M3d.assistant-settings-surface"
+pkg = "M3d"
+kind = "color"
+at = [1150, 145]
+token = "--popup"
+tol = 3
+
+[[probe]]
+id = "M3d.open-ai-settings"
+pkg = "M3d"
+kind = "present"
+rect = [925, 193, 1250, 228]
+token = "--accent"
+ctol = 3
+min = 4000

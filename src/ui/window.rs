@@ -112,6 +112,8 @@ pub enum Fid {
     Comp(super::composer::Part),
     WritingCard,
     Writing(super::composer_writing::Control),
+    AssistantSettingsCard,
+    AssistantSetting(assistant_panel::AssistantSetting),
     /// The Files view, or the composer's Files picker over it.
     Files,
     /// The Calendar screen.
@@ -3517,6 +3519,10 @@ impl Shell {
         let assistant_rail = self.assistant_rail_on();
         let assistant_drawer = self.reader_drawer_on();
         let assistant = self.ai_panel_visible(frame);
+        if self.focus.scope() == Some(Fid::AssistantSettingsCard) && (!assistant || !self.ai_settings_popover_open()) {
+            self.ai_close_settings_popover();
+        }
+        let assistant_settings = self.ai_settings_stops();
         let reader_tools: Vec<_> = [Tool::Back, Tool::More].into_iter().filter(|&t| reader
             && match t { Tool::Back => self.reading, _ => self.reader.is_ready() }
             && self.reader.tool_in_view(t, self.reader_tool_pane(frame)).is_some()).collect();
@@ -3552,7 +3558,10 @@ impl Shell {
             if assistant_drawer { f.add_in_group(Fid::GReader, Fid::AssistantDrawer); }
             f.add_in_group(Fid::GReader, Fid::Reader);
         }
-        if assistant { f.add_in_group(Fid::GAssistant, Fid::Assistant); }
+        if assistant {
+            f.add_in_group(Fid::GAssistant, Fid::Assistant);
+            for setting in assistant_settings { f.add_in(Fid::AssistantSettingsCard, Fid::AssistantSetting(setting)); }
+        }
         // the composer takes the list's and the reader's place
         for p in comp { f.add_in_group(Fid::GReader, Fid::Comp(p)); }
         if settings_on { f.add_in_group(Fid::GReader, Fid::Settings); }
@@ -4380,7 +4389,7 @@ impl App for Shell {
                 return;
             }
         }
-        if self.writing_event(cx, &event) { self.after(cx); return; }
+        if self.writing_event(cx, &event) || self.ai_settings_popover_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }

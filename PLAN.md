@@ -2856,3 +2856,8 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Keep Reveal and the app’s reader and conversation priming. Windows Graphics Capture returned `0x80070057` on the unswitched private desktop, including when the recorder thread was attached there. Two earlier guarded recordings were stopped when the demo window briefly entered the foreground. There is no valid 44-trial comparison for #239. Ask 7 (#254) is for the next pin.
 - Toolkit audit. Existing Parley text now visibly leans when it needs synthetic italic (#238), with the same layout advances. #225 shares the mixed-checkbox mark and toggle rule with the new table header check. #256 documents the Windows BitBlt limitation without changing the result or the Copy verification. The rich editor pieces, point-aware file drop, and new drawing options are available for their own lanes.
 - On Windows, 2,271 unit tests and both integration tests passed, with 43 ignored. Light and dark review captures are in `../review/img/v35-pin6/`.
+
+### Merge at 3c9477c
+
+- The Assistant gear opens a toolkit Popover for the current AI service and, where available, effort. It links to Settings → AI for provider setup. Escape closes a nested list before dismissing the popover, and dismissal restores keyboard focus to the gear.
+- Retain the toolkit pin at `562bbfb` and the default Reveal behavior. The flash recorder was not run in this round. Private-desktop captures are in `../review/img/v35-pin6/merge-3c9477c/`.

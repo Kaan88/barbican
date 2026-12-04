@@ -19,6 +19,11 @@
       <button class="assistant-icon" title="Settings"><svg viewBox="0 0 16 16"><path d="M6.8 2h2.4l.4 1.7 1.2.7 1.7-.5 1.2 2.1-1.2 1.2v1.5l1.2 1.2-1.2 2.1-1.7-.5-1.2.7-.4 1.8H6.8l-.4-1.8-1.2-.7-1.7.5-1.2-2.1 1.2-1.2V7.2L2.3 6l1.2-2.1 1.7.5 1.2-.7z M10 8a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"/></svg></button>
       <button class="assistant-icon" title="Close"><svg viewBox="0 0 16 16"><path d="M3.5 3.5l9 9m0-9-9 9"/></svg></button>
     </header>
+    <section class="assistant-settings-popover" aria-label="Assistant settings" hidden>
+      <h2>Assistant settings</h2>
+      <button>Service: OpenAI-compatible <span>⌄</span></button>
+      <button class="open-ai-settings">Open AI settings</button>
+    </section>
     <div class="assistant-context">Now about: Q3 planning: draft agenda for Thursday</div>
     <div class="assistant-log" role="log" aria-live="polite">
       <div class="assistant-user">Summarize the project update.</div>
@@ -40,6 +45,9 @@
 <script>
 const theme = location.hash === "#dark" ? "dark" : "light";
 document.documentElement.dataset.theme = theme;
+if (location.search.startsWith("?mail-assistant-settings-")) {
+  document.querySelector(".assistant-settings-popover").hidden = false;
+}
 document.querySelector("iframe").src = "mail-3pane.html?assistant=open#" + theme;
 </script>
 </body>
