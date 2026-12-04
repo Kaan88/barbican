@@ -170,6 +170,7 @@ pub enum Act {
     ImportUrl(String),
     /// The import dialog's Import: the ticked events (indexes) into calendar `target`.
     ImportRun { target: String, keep_alerts: bool, picked: Vec<usize> },
+    CheckImportResults,
     /// The subscription dialog's Subscribe or Save (`id` empty: a new subscription).
     SubscribeRun { id: String, url: String, name: String, color: String, interval: i64 },
     /// A subscribed calendar's menu (its calendar id): read the feed now, edit, unsubscribe.
@@ -1542,6 +1543,10 @@ impl Page {
                 if let Some(super::cal_dialogs::Dialog::Import(d)) = self.dlg.as_mut().map(|g| &mut g.d) { d.busy = true; d.error = None; }
                 Act::ImportRun { target, keep_alerts, picked }
             }
+            DAct::CheckImportResults => {
+                if let Some(super::cal_dialogs::Dialog::Import(d)) = self.dlg.as_mut().map(|g| &mut g.d) { d.checking = true; d.error = None; }
+                Act::CheckImportResults
+            }
             DAct::Subscribe { id, url, name, color, interval } => {
                 if let Some(super::cal_dialogs::Dialog::Subscribe(s)) = self.dlg.as_mut().map(|g| &mut g.d) { s.busy = true; s.error = None; }
                 Act::SubscribeRun { id, url, name, color, interval }
@@ -1640,6 +1645,10 @@ impl Page {
 
     // ---------------- drawing ----------------
 
+    fn recurrence_notice_height(&self) -> f32 {
+        if self.recurrence_limited && self.view != View::Tasks { 30.0 } else { 0.0 }
+    }
+
     /// Draws the sidebar in `side` and the page in `r` (the content area). `win`: the whole
     /// window, for the dialogs.
     pub fn draw(&mut self, p: &mut Painter, cols: &super::metrics::Colours, side: Rect, r: Rect, win: Rect, m: &Metrics, focused: bool) {
@@ -1661,8 +1670,9 @@ impl Page {
             p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), &n, pal.muted);
         } else {
             let clip = p.clip(body);
-            if self.recurrence_limited && self.view != View::Tasks {
-                let notice = Rect::new(body.x, body.y, body.w, 30.0);
+            let notice_h = self.recurrence_notice_height().min(body.h);
+            if notice_h > 0.0 {
+                let notice = Rect::new(body.x, body.y, body.w, notice_h);
                 p.fill(notice, mix(pal.warn, pal.page, 0.9));
                 p.text(Face::Ui, m.text_small, notice.x + 16.0, notice.cy(),
                     "Some repeat occurrences were omitted. Try a shorter date range.", pal.text, (notice.w - 32.0).max(0.0));
@@ -2413,7 +2423,10 @@ impl Page {
     }
 
     /// How far the agenda scrolls: its height and a margin past the content under the head.
-    fn agenda_max(&self) -> f32 { (self.agenda_height() + 8.0 - (self.content.h - HEAD_H).max(0.0)).max(0.0) }
+    fn agenda_max(&self) -> f32 {
+        let viewport = (self.content.h - HEAD_H - self.recurrence_notice_height()).max(0.0);
+        (self.agenda_height() + 8.0 - viewport).max(0.0)
+    }
 
     fn draw_agenda(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
         let w = body.w.min(860.0);
@@ -3639,6 +3652,23 @@ mod tests {
         q.agenda = agenda_rows(1);
         drawn(&mut q);
         assert_eq!(q.agenda_max(), 0.0);
+    }
+
+    #[test]
+    fn the_recurrence_notice_leaves_the_last_agenda_row_fully_visible_at_the_end() {
+        let mut p = page();
+        p.apply_prefs(&prefs(), false);
+        p.set_view(View::Agenda);
+        p.agenda = agenda_rows(20);
+        drawn(&mut p);
+        let full_height_max = p.agenda_max();
+        p.recurrence_limited = true;
+        drawn(&mut p);
+        assert_eq!(p.agenda_max(), full_height_max + p.recurrence_notice_height());
+        assert!(matches!(p.wheel(0.0, 100_000.0), Act::Redraw));
+        drawn(&mut p);
+        let (_, row) = p.hits.iter().find(|(hit, _)| *hit == Hit::Row("x19".into())).unwrap();
+        assert!(row.bottom() <= p.content.bottom());
     }
 
     #[test]

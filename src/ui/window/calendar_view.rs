@@ -552,6 +552,7 @@ impl Shell {
             Act::ImportPick => self.cal_import_pick(),
             Act::ImportUrl(url) => self.cal_import_url(url),
             Act::ImportRun { target, keep_alerts, picked } => self.cal_import_run(cx, target, keep_alerts, picked),
+            Act::CheckImportResults => self.cal_check_import_results(cx),
             // one subscription job at a time: a refresh writing back what an edit or an
             // unsubscribe changed meanwhile would undo it (`cal_extra::merge_refreshed` keeps the
             // file right; this keeps the calendar's own state right)
@@ -844,16 +845,16 @@ impl Shell {
     /// file's reminders (`cal_extra::import_events`: a uid already there is skipped or linked).
     fn cal_import_run(&mut self, cx: &mut Cx<'_, Msg>, target: String, keep: bool, picked: Vec<usize>) {
         use crate::ui::cal_dialogs::Dialog;
-        let (events, unconfirmed) = match self.cal.page.as_ref().and_then(|p| p.dlg.as_ref()).map(|g| &g.d) {
-            Some(Dialog::Import(d)) => (d.events.clone(), d.unconfirmed_uids(&picked)),
+        let (events, retry) = match self.cal.page.as_ref().and_then(|p| p.dlg.as_ref()).map(|g| &g.d) {
+            Some(Dialog::Import(d)) if picked.iter().all(|i| d.can_submit_index(*i)) => (d.events.clone(), d.retrying()),
             _ => return,
         };
         match self.cal_live() {
             Some(c) => {
                 std::thread::spawn(move || {
                     let list = picked.iter().map(|i| events[*i].clone()).collect();
-                    let res = if unconfirmed.is_empty() { cal_extra::import_events(&c, &target, list, keep) }
-                        else { cal_extra::import_events_retry(&c, &target, list, keep, &unconfirmed) };
+                    let res = if retry { cal_extra::import_events_retry(&c, &target, list, keep) }
+                        else { cal_extra::import_events(&c, &target, list, keep) };
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         let Some(Dialog::Import(d)) = sh.cal.page.as_mut().and_then(|p| p.dlg.as_mut()).map(|g| &mut g.d) else { return };
@@ -861,7 +862,7 @@ impl Shell {
                         match res {
                             Ok(r) => {
                                 let summary = cal_extra::import_summary(&r);
-                                if d.retain_failures(&picked, r) {
+                                if d.retain_failures(&picked, &target, r) {
                                     sh.cal_load(true);
                                     sh.fetch_reminders(cx, true);
                                     cx.request_redraw_all();
@@ -885,6 +886,37 @@ impl Shell {
                 self.cal_dialog_done(cx, Ok(cal_extra::import_summary(&cal_extra::Imported { created: n, ..Default::default() })));
             }
         }
+    }
+
+    fn cal_check_import_results(&mut self, cx: &mut Cx<'_, Msg>) {
+        use crate::ui::cal_dialogs::Dialog;
+        let Some(Dialog::Import(d)) = self.cal.page.as_ref().and_then(|p| p.dlg.as_ref()).map(|g| &g.d) else { return };
+        let events = d.events.clone();
+        let pending = d.pending_results();
+        if pending.is_empty() {
+            self.cal_dialog_done(cx, Err("The waiting events have no UID to look up.".into()));
+            return;
+        }
+        let Some(c) = self.cal_live() else {
+            self.cal_dialog_done(cx, Err("No results are available in the demo.".into()));
+            return;
+        };
+        std::thread::spawn(move || {
+            let res = cal_extra::confirm_import_results(&c, &pending);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                let Some(Dialog::Import(d)) = sh.cal.page.as_mut().and_then(|p| p.dlg.as_mut()).map(|g| &mut g.d) else { return };
+                if !Arc::ptr_eq(&d.events, &events) { return; }
+                match res {
+                    Ok(confirmed) if d.finish_check(&confirmed) => {
+                        if !confirmed.is_empty() { sh.cal_load(true); sh.fetch_reminders(cx, true); }
+                        cx.request_redraw_all();
+                    }
+                    Ok(confirmed) => sh.cal_dialog_done(cx, Ok(format!("Confirmed {} pending events.", confirmed.len()))),
+                    Err(e) => sh.cal_dialog_done(cx, Err(e)),
+                }
+            });
+        });
     }
 
     /// An import or a subscription finished: done closes the dialog and reads the calendar
@@ -1385,6 +1417,30 @@ impl Shell {
                 self.cal.events.extend(demo_cal::allday_cluster(today));
                 Act::Range
             }
+            "demo" if arg == "dense" => {
+                if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
+                let today = self.cal_today().0;
+                self.cal.events.retain(|e| e["id"] != "demo-dense");
+                self.cal.events.push(json!({"id":"demo-dense", "title":"Dense repeating event", "start":format!("{today}T00:00:00"),
+                    "duration":"PT1M", "recurrenceRule":{"frequency":"minutely"}, "calendarIds":{"c-personal":true}}));
+                Act::Range
+            }
+            "demo" if matches!(arg, "large-import" | "waiting-import") => {
+                if !matches!(self.session, Session::Demo { .. }) { return "error the demo only".into(); }
+                let targets = self.cal_import_targets();
+                let page = self.cal.page.as_mut().unwrap();
+                let count = if arg == "large-import" { 20_000 } else { 3 };
+                let events = (1..=count).map(|i| json!({"uid":format!("example-event-{i}"), "title":format!("Event {i}"),
+                    "start":format!("{}T09:00:00", page.today)})).collect();
+                let Ok(mut review) = prepare_import("events.ics", events, targets, &page.fmt) else { return "error no demo review".into() };
+                if arg == "waiting-import" {
+                    let waiting = |i| (i, cal_extra::ImportFailure { message: "Waiting for result (Create not confirmed): The request timed out.".into(), unconfirmed: true });
+                    let refused = cal_extra::ImportFailure { message: "Create refused: You do not have permission to add this event.".into(), unconfirmed: false };
+                    review.retain_failures(&[0, 1, 2], "c-personal", cal_extra::Imported { failed: vec![waiting(0), (1, refused), waiting(2)], ..Default::default() });
+                }
+                page.show_import(review);
+                Act::Redraw
+            }
             // an edge drag's result: new start and end, a scope for a series
             "resize" => match (id_of(self, word(0)), stamp(word(1)), stamp(word(2))) {
                 (Some(id), Some(s), Some(e)) => Act::Resize(id, s, e, word(3).parse().unwrap_or(2)),
@@ -1451,7 +1507,7 @@ impl Shell {
             "tasklist" => { let page = self.cal.page.as_mut().unwrap(); if let Some(i) = page.task_lists.iter().position(|l| l.0 == arg || l.1 == arg) { page.task_list = Some(page.task_lists[i].0.clone()); } else { page.task_list = None; } Act::Range }
             "task" => Act::NewTask(arg.to_string()),
             "done" => { let done = !self.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == arg).is_some_and(|t| t.done); Act::TaskDone(arg.to_string(), done) }
-            _ => return "usage: cal open|state|events|view V|goto D|today|prev|next|select ID|click ID|edit ID|new S E T|title|location|notes|guest|allday|repeat|calendar|reminder|times|save|answer|cancel|delete|move|resize|task|done|more|import|subscribe|dialog|subref|subedit|unsub|demo allday".into(),
+            _ => return "usage: cal open|state|events|view V|goto D|today|prev|next|select ID|click ID|edit ID|new S E T|title|location|notes|guest|allday|repeat|calendar|reminder|times|save|answer|cancel|delete|move|resize|task|done|more|import|subscribe|dialog|subref|subedit|unsub|demo allday|dense|large-import|waiting-import".into(),
         };
         self.cal_act(cx, act);
         cx.request_redraw_all();
@@ -1491,7 +1547,7 @@ mod tests {
             write!(ics, "BEGIN:VEVENT\r\nUID:{tag}-{i}\r\nSUMMARY:Fixture {i}\r\nDTSTAMP:20261204T000000Z\r\nDTSTART:20400105T090000Z\r\nDURATION:PT1H\r\nEND:VEVENT\r\n").unwrap();
         }
         let uid = format!("{tag}-weekly");
-        write!(ics, "BEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:Weekly fixture\r\nDTSTAMP:20261204T000000Z\r\nDTSTART:20400207T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap();
+        write!(ics, "BEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:Weekly fixture\r\nDTSTAMP:20261204T000000Z\r\nDTSTART:20400207T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY\r\nEXDATE:20400221T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap();
         let bytes = cal_extra::url_fixture::fetch(cal_extra::url_fixture::calendar(ics.as_bytes())).expect("fetch the large fixture");
         let list = parse_import(Some(&alice), bytes).expect("parse the 2,000-event file");
         assert_eq!(list.len(), 2000);
@@ -1532,7 +1588,13 @@ mod tests {
         assert_eq!(former["recurrenceRule"]["until"], "2040-02-14T08:59:59");
         assert_eq!(next["recurrenceRule"]["frequency"], "weekly");
         assert_eq!(next["start"], "2040-02-14T09:00:00");
-        eprintln!("Imported 2,000 events. The editor showed Weekly, and This and following retained both sides of the split.");
+        assert!(former["recurrenceOverrides"]["2040-02-21T09:00:00"].is_null());
+        assert_eq!(next["recurrenceOverrides"]["2040-02-21T09:00:00"]["excluded"], true);
+        let from = recurrence::parse_local("2040-02-14T00:00:00").unwrap();
+        let to = recurrence::parse_local("2040-02-29T00:00:00").unwrap();
+        let starts: Vec<_> = recurrence::occurrences(next, from, to).into_iter().map(|o| recurrence::fmt_local(o.start)).collect();
+        assert_eq!(starts, ["2040-02-14T09:00:00", "2040-02-28T09:00:00"]);
+        eprintln!("Imported 2,000 events. This and following carried the future EXDATE into the successor, and that week stayed cancelled.");
     }
 
     /// Uses the loopback HTTP fixture through the guard, then Stalwart's own parse and import.

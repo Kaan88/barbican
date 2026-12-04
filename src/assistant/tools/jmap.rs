@@ -299,105 +299,13 @@ fn request_body(a: &Value, t: &Target) -> Result<Value, String> {
     Ok(json!({"using": using, "methodCalls": calls}))
 }
 
-fn task_kind(kind: &str) -> bool {
-    let kind = kind.rsplit([':', '.']).next().unwrap_or(kind);
-    ["task", "calendartask", "todo", "vtodo"].iter().any(|k| kind.eq_ignore_ascii_case(k))
-}
+const CALENDAR_TOOLS_ONLY: &str =
+    "Calendar Tasks is off. Use the calendar tools for events. Raw JMAP calendar and task methods are disabled.";
 
-fn contains_task(value: &Value) -> bool {
-    if crate::calendar::is_task(value) { return true; }
-    match value {
-        Value::Array(values) => values.iter().any(contains_task),
-        Value::Object(fields) => fields.iter().any(|(key, value)| {
-            let key = key.rsplit('/').next().unwrap_or(key).to_ascii_lowercase();
-            (matches!(key.as_str(), "@type" | "type" | "objecttype") && value.as_str().is_some_and(task_kind))
-                || (key == "istask" && truthy(value)) || contains_task(value)
-        }),
-        _ => false,
-    }
-}
-
-const TASK_SCOPE_UNKNOWN: &str = "Calendar Tasks is off. This raw request does not identify which calendar objects it would access.";
-
-fn check_event_ids(t: &Target, before: &dyn Fn(bool) -> Result<(), String>, account: &str, ids: &Value) -> Result<(), String> {
-    let check = |ids: Value| -> Result<(), String> {
-        before(false)?;
-        let reply = t.client.call(json!([["CalendarEvent/get", {"accountId": account, "ids": ids,
-            "properties": ["id", "@type", "progress", "due", "percentComplete"]}, "types"]]))?;
-        let list = reply.first().filter(|r| r[0] == "CalendarEvent/get").and_then(|r| r[1]["list"].as_array()).ok_or(TASK_SCOPE_UNKNOWN)?;
-        if list.iter().any(contains_task) { return Err(super::calendar::TASKS_OFF.into()); }
-        if ids.as_array().is_some_and(|ids| ids.iter().any(|id| !list.iter().any(|event| event.get("id") == Some(id)))) {
-            return Err(TASK_SCOPE_UNKNOWN.into());
-        }
-        Ok(())
-    };
-    if ids.is_null() { return check(Value::Null); }
-    for chunk in ids.as_array().ok_or(TASK_SCOPE_UNKNOWN)?.chunks(t.client.max_get()) { check(json!(chunk))?; }
-    Ok(())
-}
-
-fn account_for<'a>(t: &'a Target, args: &'a Value) -> &'a str {
-    args["accountId"].as_str().unwrap_or(&t.account)
-}
-
-fn check_task_access(t: &Target, before: &dyn Fn(bool) -> Result<(), String>, calls: &[Value]) -> Result<(), String> {
-    for call in calls {
-        let (kind, verb) = call[0].as_str().and_then(|s| s.split_once('/')).ok_or(TASK_SCOPE_UNKNOWN)?;
-        let args = &call[1];
-        if task_kind(kind) { return Err(super::calendar::TASKS_OFF.into()); }
-        if kind.eq_ignore_ascii_case("calendar") && any_key(args, &|k, v, referenced| k == "ondestroyremoveevents" && (referenced || truthy(v))) {
-            return Err(TASK_SCOPE_UNKNOWN.into());
-        }
-        if !kind.eq_ignore_ascii_case("calendarevent") { continue; }
-        if contains_task(args) { return Err(super::calendar::TASKS_OFF.into()); }
-        if any_key(args, &|_, _, referenced| referenced) { return Err(TASK_SCOPE_UNKNOWN.into()); }
-        let account = account_for(t, args);
-        match verb.to_ascii_lowercase().as_str() {
-            "get" => check_event_ids(t, before, account, &args["ids"])?,
-            "set" => {
-                if any_key(&args["update"], &|k, _, _| matches!(k, "progress" | "due" | "percentcomplete")) {
-                    return Err(super::calendar::TASKS_OFF.into());
-                }
-                let ids: Vec<Value> = args["update"].as_object().into_iter().flat_map(|o| o.keys().map(|id| json!(id)))
-                    .chain(args["destroy"].as_array().into_iter().flatten().cloned()).collect();
-                check_event_ids(t, before, account, &json!(ids))?;
-            }
-            "copy" => {
-                let from = args["fromAccountId"].as_str().ok_or(TASK_SCOPE_UNKNOWN)?;
-                let ids: Vec<Value> = args["create"].as_object().ok_or(TASK_SCOPE_UNKNOWN)?.values().map(|v| v["id"].clone()).collect();
-                if ids.iter().any(|id| !id.is_string()) { return Err(TASK_SCOPE_UNKNOWN.into()); }
-                check_event_ids(t, before, from, &json!(ids))?;
-            }
-            // These return IDs or parsed objects. Check the response before passing it to the assistant.
-            "query" | "querychanges" | "changes" | "parse" => {}
-            _ => return Err(TASK_SCOPE_UNKNOWN.into()),
-        }
-    }
-    Ok(())
-}
-
-fn check_task_results(t: &Target, before: &dyn Fn(bool) -> Result<(), String>, calls: &[Value], result: &Value) -> Result<(), String> {
-    for response in result["methodResponses"].as_array().into_iter().flatten() {
-        let Some((kind, verb)) = response[0].as_str().and_then(|s| s.split_once('/')) else { continue };
-        if !kind.eq_ignore_ascii_case("calendarevent") { continue; }
-        let body = &response[1];
-        let args = calls.iter().find(|c| c[2] == response[2]).ok_or(TASK_SCOPE_UNKNOWN)?;
-        let account = account_for(t, &args[1]);
-        match verb.to_ascii_lowercase().as_str() {
-            "parse" | "get" if contains_task(body) => {
-                return Err(super::calendar::TASKS_OFF.into());
-            }
-            "query" => check_event_ids(t, before, account, &body["ids"])?,
-            "querychanges" | "changes" => {
-                if truthy(&body["removed"]) || truthy(&body["destroyed"]) { return Err(TASK_SCOPE_UNKNOWN.into()); }
-                let ids: Vec<_> = ["created", "updated", "added"].into_iter().flat_map(|k| body[k].as_array().into_iter().flatten())
-                    .map(|v| if v.is_object() { v["id"].clone() } else { v.clone() }).collect();
-                check_event_ids(t, before, account, &json!(ids))?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+fn calendar_method(method: &str) -> bool {
+    let Some((kind, _)) = method.split_once('/') else { return false };
+    let kind = kind.rsplit([':', '.']).next().unwrap_or(kind).to_ascii_lowercase();
+    kind.contains("calendar") || kind.contains("task") || matches!(kind.as_str(), "participantidentity" | "schedulingidentity" | "todo" | "vtodo")
 }
 
 fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -406,17 +314,12 @@ fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let payload = if write { a["_request"].clone() } else { request_body(a, &t)? };
     let using: Vec<String> = serde_json::from_value(payload["using"].clone()).map_err(|e| e.to_string())?;
     let calls = payload["methodCalls"].as_array().ok_or("Give JMAP calls.")?;
+    let calendar = calls.iter().any(|call| call[0].as_str().is_some_and(calendar_method));
     let r = t.guarded(ctx, |before| {
-        let mut guarded = !ctx.tasks_enabled();
-        if guarded { check_task_access(&t, before, calls)?; }
-        // Check under the same dispatch turn as the actual request, after any approval or wait.
-        if !guarded && !ctx.tasks_enabled() {
-            check_task_access(&t, before, calls)?;
-            guarded = true;
-        }
+        // The account queue may have waited for approval or an earlier request.
+        if calendar && !ctx.tasks_enabled() { return Err(CALENDAR_TOOLS_ONLY.into()); }
         before(write)?;
         let result = t.client.assistant_request(&using, &payload["methodCalls"])?;
-        if guarded || !ctx.tasks_enabled() { check_task_results(&t, before, calls, &result)?; }
         if !write { ctx.checkpoint()?; }
         Ok(result)
     })?;
@@ -470,39 +373,45 @@ mod tests {
     use crate::assistant::Cancel;
 
     #[test]
-    fn raw_tasks_are_blocked_at_dispatch_after_an_approval_was_prepared() {
+    fn tasks_off_refuses_calendar_batches_before_dispatch_and_leaves_other_raw_methods_available() {
         let store = fake::store()
-            .object("a", "CalendarEvent", json!({"id":"task", "@type":"Task", "title":"Hidden task"}))
-            .object("a", "CalendarEvent", json!({"id":"event", "@type":"Event", "title":"Visible event"}));
+            .object("a", "CalendarEvent", json!({"id":"event", "@type":"Event", "title":"Visible event", "start":"2040-02-07T09:00:00"}));
         let mut settings = Settings::default();
         settings.actions = Actions::Ask;
         let mut ctx = Ctx::new(&settings, Arc::new(fake::TestHost::new(true)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let reference = json!({"resultOf":"q","name":"CalendarEvent/query","path":"/ids"});
+        let read = json!({"calls":[
+            {"name":"CalendarEvent/query","args":{"accountId":"a"},"callId":"q"},
+            {"name":"CalendarEvent/get","args":{"accountId":"a","#ids":reference}}
+        ]});
+        let mut mixed = json!({"calls":[
+            {"name":"CalendarEvent/set","args":{"accountId":"a","update":{"event":{"title":"Changed event"}}}},
+            {"name":"CalendarEvent/get","args":{"accountId":"a","ids":["event"]}},
+            {"name":"Core/echo","args":{"value":"mixed batch"}}
+        ]});
         ctx.tasks_override = Some(true);
-        let call = |name, args| json!({"calls":[{"name":name, "args":args}]});
-        let mut stale = call("CalendarEvent/set", json!({"accountId":"a", "update":{"task":{"title":"Stale"}}}));
-        describe_jmap(&mut stale, &ctx).unwrap();
+        describe_jmap(&mut mixed, &ctx).unwrap();
         ctx.tasks_override = Some(false);
-        assert_eq!(request(&stale, &ctx).unwrap_err(), super::super::calendar::TASKS_OFF);
-        for raw in [
-            call("Task/get", json!({})),
-            call("CalendarTask/set", json!({"destroy":["task"]})),
-            call("CalendarEvent/get", json!({"accountId":"a", "properties":["title"], "ids":["task"]})),
-        ] {
-            let mut raw = raw;
-            if jmap_risk(&raw).is_action() { describe_jmap(&mut raw, &ctx).unwrap(); }
-            assert_eq!(request(&raw, &ctx).unwrap_err(), super::super::calendar::TASKS_OFF);
+
+        assert_eq!(request(&mixed, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY);
+        assert_eq!(request(&read, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY);
+        for name in ["Calendar/get", "CalendarEvent/parse", "CalendarEventNotification/get", "ParticipantIdentity/get",
+            "cAlEnDaR/gEt", "Task/get", "vendor.CalendarTask/get", "CalendarShare/get"] {
+            let raw = json!({"calls":[{"name":name, "args":{"properties":["title"]}}]});
+            assert_eq!(request(&raw, &ctx).unwrap_err(), CALENDAR_TOOLS_ONLY, "{name}");
         }
-        for body in [json!({"create":{"n":{"@type":"Task", "title":"Blocked"}}}), json!({"destroy":["task"]})] {
-            let mut blocked = call("CalendarEvent/set", body);
-            describe_jmap(&mut blocked, &ctx).unwrap();
-            assert_eq!(request(&blocked, &ctx).unwrap_err(), super::super::calendar::TASKS_OFF);
-        }
-        assert!(store.calls("CalendarEvent/set").is_empty());
-        let got = request(&call("CalendarEvent/get", json!({"accountId":"a", "ids":["event"]})), &ctx).unwrap();
-        assert!(got.content.contains("Visible event"));
-        let mut edit = call("CalendarEvent/set", json!({"accountId":"a", "update":{"event":{"title":"Changed event"}}}));
-        describe_jmap(&mut edit, &ctx).unwrap();
-        request(&edit, &ctx).unwrap();
+        assert!(store.requests().is_empty());
+        let echo = json!({"calls":[{"name":"Core/echo","args":{"value":"still allowed"}}]});
+        assert!(request(&echo, &ctx).unwrap().content.contains("still allowed"));
+        let typed = super::super::calendar::tools().into_iter().find(|t| t.name == "list_events").unwrap();
+        assert!((typed.run.unwrap())(&json!({"start":"2040-02-07","end":"2040-02-08"}), &ctx).is_ok());
+
+        ctx.tasks_override = Some(true);
+        let returned = request(&read, &ctx).unwrap();
+        assert!(returned.content.contains("Visible event"));
+        let returned = request(&mixed, &ctx).unwrap();
+        assert!(returned.content.contains("mixed batch"));
         assert_eq!(store.calls("CalendarEvent/set").len(), 1);
+        assert!(store.calls("CalendarEvent/get").iter().any(|args| args["#ids"] == reference));
     }
 }

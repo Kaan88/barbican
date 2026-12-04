@@ -2413,3 +2413,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Partial imports retain unsubmitted rows across retries. Refused and unconfirmed writes are shown separately. Before retrying an unconfirmed write, the importer looks up its UID and skips or links the event if it already exists.
 - Local Stalwart imported 2,000 events into Alice's disposable calendar. An imported weekly series showed Weekly in the editor, and “This and following” split the series at the selected occurrence. The attendee and long-interval leap-day fixture passed again. Bob's mailbox stayed at seven messages, and both accounts returned to one calendar and zero events.
 - The full suite passed 2,221 tests, and the release built with zero warnings. All 103 probes passed across 24 light and dark release captures. The window stayed in the background. Composites are in `review/img/v33-calendar/round3/`.
+
+### Review round 4
+
+- With Tasks off, raw JMAP refuses an entire batch containing a calendar or task method before dispatch. The refusal directs the assistant to the typed calendar tools for events. With Tasks on, raw requests keep server-side result references and the original response.
+- “This and following” keeps future EXDATEs and modified instances when the rule stays the same. Earlier exceptions stay with the original. The live Stalwart import and split kept the cancelled week absent. Alice and Bob each returned to one calendar and zero events.
+- An import write with an unknown outcome stays in the review as “Waiting for result” with retry disabled. Check results confirms a matching UID in the original target calendar. An empty lookup leaves the row waiting. Confirmed refusals can be retried after a UID lookup.
+- Agenda uses the viewport below the recurrence notice to determine its scroll limit. Import review supports Page Up, Page Down, Home, End, and dragging the toolkit scrollbar thumb.
+- The full suite passed 2,225 tests. The release built with zero warnings, and all 38 probes passed across 14 light and dark captures. The large import probes also dragged to the last row. The window stayed in the background. Composites are under `review/img/v33-calendar/round4/`.

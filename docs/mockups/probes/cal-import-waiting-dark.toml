@@ -1,0 +1,22 @@
+# Calendar import review with two unconfirmed writes and one confirmed refusal.
+mock = "cal-import"
+demo = "mockups"
+theme = "dark"
+steps = ["cal open", "cal view week", "cal demo waiting-import", 'cal dialog ?? "waiting":2', "click 428 266", 'cal dialog ?? "picked":1']
+
+[[probe]]
+id = "DLG.card"
+pkg = "DLG"
+kind = "color"
+at = [640, 200]
+token = "--popup"
+tol = 3
+
+[[probe]]
+id = "DLG.primary"
+pkg = "DLG"
+kind = "present"
+rect = [640, 560, 920, 700]
+token = "--accent"
+ctol = 6
+min = 600
