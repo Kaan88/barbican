@@ -1,13 +1,18 @@
 # Barbican roadmap
 
-**Goal: a functional Bulwark webmail 1.21.2 clone for the features the owner uses, in a UI of its own.** Since 2026-11-25: Slint is being replaced by the owner's toolkit markdown-shared-rs, Barbican no longer copies Bulwark's look, and the features in docs/FEATURE-CUT.md are cut (the plugin platform among them). The AI assistant follows the owner's Thunderbird extension, not Bulwark.
+**Goal: a functional Bulwark webmail 1.21.2 clone for the features one owner uses with their own Stalwart accounts, in a UI of its own.** Since 2026-11-25: Slint is being replaced by the owner's toolkit markdown-shared-rs, Barbican no longer copies Bulwark's look, and the features in docs/FEATURE-CUT.md are cut (the plugin platform among them). The AI assistant follows the owner's Thunderbird extension, not Bulwark. Since 2026-12-04 (v35) the team and organisation features are archived (docs/ARCHIVE.md) and the app serves one person.
 
-Updated 2026-12-04 (v33 re-check of the open parity rows); 2026-12-02 (full catalogue audit); 2026-11-25 (feature cut, UI toolkit move, AI assistant spec; the order below replaces everything after it); 2026-11-23 (0.1.0 released, schedule added), after the C# port was dropped (PORT-PLAN-DROPPED.md).
+Updated 2026-12-04 (v35 single-user reframe: GAPS.md lists only the open work; team features and the
+deferred items are archived in docs/ARCHIVE.md); 2026-12-04 (v33 re-check of the open parity rows);
+2026-12-02 (full catalogue audit); 2026-11-25 (feature cut, UI toolkit move, AI assistant spec; the
+order below replaces everything after it); 2026-11-23 (0.1.0 released, schedule added), after the C#
+port was dropped (PORT-PLAN-DROPPED.md).
 
 **Inputs:**
-- GAPS.md: Bulwark gaps, as P0–P3.
+- GAPS.md: the gaps still open for one owner, in plain order.
 - CSHARP-LESSONS.md: what the C# port leaves us.
 - docs/from-csharp/: Bulwark-referenced specs and the plugin catalogue (the web plugin bridge there is archived; we do not use it).
+- docs/ARCHIVE.md: the archived team features, one revertable group each, and the deferred planning.
 
 **A row is done** when it works end to end in the real app, matches Bulwark's behaviour (cite the Bulwark file:line), and is checked through the hidden automation channel. Server writes are checked live only on the test account.
 
@@ -19,31 +24,34 @@ Sizes: S = up to 2 days, M = up to a week, L = several weeks. Two tracks ran sid
 
 ## Order from here (2026-12-04)
 
-`spec/parity.csv` records parity row by row. The v33 audit re-checked all 98 open rows against main `cb34cd1` using Rust call sites, the catalogue's Bulwark references, PLAN.md and the background demo's Settings dump. The 344 rows now total 255 done, 23 partial, 1 missing and 65 wont-do. The release table and phase lists below are historical.
+`spec/parity.csv` records parity row by row. The v33 audit re-checked all 98 open rows against main `cb34cd1` using Rust call sites, the catalogue's Bulwark references, PLAN.md and the background demo's Settings dump. After the v35 archive the 361 rows read 232 done, 16 partial, 53 deferred and 60 wont-do. The release table and phase lists below are historical.
 
 Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVAL.md (the toolkit move), docs/AI-ASSISTANT-SPEC.md (AI milestones M1-M15), docs/mockups/ (the approved look), PLAN.md (lane notes), review/fable/report.md in the coordinator's folder (the design review).
 
 **Merged since the v29 catalogue audit**
 
 - Mail groups rows by conversation in folders, search, shared accounts and unified views. The reader has TNEF, source, forward as EML, Save to Files, quick rules, phishing with Undo and search highlights. Folder controls, tree read, import/export, cross-account copy, hover actions and pins are wired.
-- Calendar has invitation updates and cancellation, capped all-day rows, local iCalendar import, webcal refresh and reminders across sign-ins. Files has native and WebView2 previews, thumbnails, selection, conflict handling and ZIP download. Shared mailboxes, live updates outside mail and persisted notices are in place.
-- The composer has spelling, templates, custom send times, priority, generic classifications, directory mention suggestions and CID restoration for supported drafts. Settings includes the rule editor, vacation templates, account details, security, storage and protocol handling. The assistant has the new tools and core, Claude Code bridge, docked panel, writing help and provider settings.
+- Calendar has invitation updates and cancellation, capped all-day rows, local iCalendar import, webcal refresh and reminders across sign-ins. Files has native and WebView2 previews, thumbnails, selection, conflict handling and ZIP download. Live updates outside mail and persisted notices are in place (shared mailboxes and shared calendars are archived since, see docs/ARCHIVE.md).
+- The composer has spelling, custom send times, priority and CID restoration for supported drafts. Settings includes the rule editor, vacation templates, account details, security, storage and protocol handling. The assistant has the new tools and core, Claude Code bridge, docked panel, writing help and provider settings. (Templates, classifications and @mentions are archived since, see docs/ARCHIVE.md.)
 
 **Before the polish pass**
 
-1. **Rich compose and draft reopen (L).** Toolkit rich editing, formatting, links, image insertion and paste, and editing rich external drafts with CID parts. [N-004, G-058]
-2. **Small-window mail layout (M).** Automatic sidebar folding, list-only mode and toolbar overflow. [N-006]
-3. **Calendar and daily-use Settings (M each).** Honor Tasks off in the Tasks view, add iCalendar import by URL, expose the nested tags switch and implement Compose placement. [S-enableCalendarTasks, G-106, S-nestedTags, S-composePlacement]
-4. **Accessibility and composer depth (M each).** Scale Settings and menu text, verify native Windows IME behavior, add grammar proofreading and announce assistant log updates to screen readers. Organization classification policies and visual signature editing are still open. [S-fontSize, G-091, G-078, S-keyless-040, AI-M13, G-077, G-024]
+1. **Rich compose and draft reopen (L).** Toolkit rich editing, formatting, links, image insertion and paste, and editing rich external drafts with CID parts. Waits for the toolkit IME part. [N-004, G-058]
+2. **Visual signature editor (S).** Signatures are edited as HTML source today; the visual editor comes with the rich composer. [G-024]
+3. **AI panel rich transcript (M).** The selectable rich transcript on toolkit K-sel (#252, #255, #257); the panel's chat, cards and approvals are built. [AI-M13]
+4. **Explorer drag and drop (M).** Toolkit `file_drop_points` (#251) is on main; wiring the drop and the owner's hand check remain. [G-102]
 5. **Menu and focus adoption (M).** Preserve the Move filter in a cascade, move the address overflow items into the toolkit, and reuse Dropdown Tab and focus routing. [T-003, T-005, T-007]
+6. **Windows IME hand check (S).** Composition, candidate placement and the caret with a real IME. [G-091]
 
-Contact activity and related-contact navigation (G-011), more themes and theme import (G-070), and optional Explorer drag (G-102) remain later work. The owner cut the Contacts Schedule action and the server directory browser on 2026-12-03 (N-001, N-002). The composer still uses directory results for supported mention lookups.
+The nested tags switch (S-nestedTags) is in progress in its own lane. [S-nestedTags]
+
+The archive (docs/ARCHIVE.md) covers shared mailboxes, sharing, invitations, groups, templates, phishing reports, the External chip, mentions, organisation labels and the rest, each as a revertable group; the parity file keeps their rows as `deferred` or `wont-do`. The owner cut the Contacts Schedule action and the server directory browser on 2026-12-03 (N-001, N-002). Messages marked `$phishing` keep their warning and blocked links (G-049).
 
 **The polish gate.** When the lanes the owner wants before polish are merged, the owner checks the final results. On approval, a Fable high review covers polish and design consistency, followed by fix lanes. Open items from the 2026-12-01 design review include small windows (1.7), star state (2.4), the reader's shape between a message and a conversation (2.5), and editor details (2.10).
 
 **After polish:** Linux desktop validation (G-007, G-090), packaging and updater validation (G-087, G-088). Releases wait for the owner's approval. Printing is cut (G-008, G-010 and G-074).
 
-Cut and not coming back: see docs/FEATURE-CUT.md (plugins, offline and outbox, i18n and time zone, admin writes, delegation and Pro, Files sync and WOPI, pop-out windows, app lock, grant management for mail, calendars and address books, Find a time, tour, list columns and order, tabs and structured cards, RTL, swipe and other mobile-only settings, the reading pane at the bottom). Settings hidden since with a reason in `settings::NOT_APPLICABLE`: Bulwark's web styles, interface layout; focus outline, large targets, visual alerts and the rail account list dropped (owner 2026-12-02). Public file links (the owner's Stalwart fork's file sharing) and file links in mail (G-079) are cut (owner 2026-12-02); sharing Files with other users stays. Settings link rows to other pages are not built: one home per setting (owner 2026-12-02). Date format region stays (owner 2026-12-02).
+Cut and not coming back: see docs/FEATURE-CUT.md (plugins, offline and outbox, i18n and time zone, admin writes, delegation and Pro, Files sync and WOPI, pop-out windows, app lock, grant management for mail, calendars and address books, Find a time, tour, list columns and order, tabs and structured cards, RTL, swipe and other mobile-only settings, the reading pane at the bottom). Settings hidden since with a reason in `settings::NOT_APPLICABLE`: Bulwark's web styles, interface layout; focus outline, large targets, visual alerts and the rail account list dropped (owner 2026-12-02). Public file links (the owner's Stalwart fork's file sharing) and file links in mail (G-079) are cut (owner 2026-12-02). Settings link rows to other pages are not built: one home per setting (owner 2026-12-02). Date format region stays (owner 2026-12-02). The archived team features (shared mailboxes, sharing, invitations, groups, templates, phishing reports and the rest) are each one revertable group in docs/ARCHIVE.md; deferred with them: grammar proofreading, Compose button placement, the theme gallery and theme import, Settings and menu text scaling, Linux desktop verification.
 
 ## Schedule (history, superseded 2026-11-25)
 
