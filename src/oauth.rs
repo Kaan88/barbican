@@ -131,7 +131,7 @@ fn clients_path() -> std::path::PathBuf {
 /// A client id for this authorization server: registered dynamically when possible, else the configured one.
 fn client_id(m: &Meta, redirect: &str, fallback: &str) -> String {
     let Some(reg) = &m.registration else { return fallback.to_string() };
-    let mut cache: Value = std::fs::read_to_string(clients_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+    let cache: Value = std::fs::read_to_string(clients_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
     if let Some(id) = cache[reg.as_str()].as_str() { return id.to_string(); }
     let body = json!({
         "client_name": "mdmail",
@@ -144,12 +144,7 @@ fn client_id(m: &Meta, redirect: &str, fallback: &str) -> String {
     });
     match http().post(reg).json(&body).send().and_then(|r| r.json::<Value>()) {
         Ok(v) => match v["client_id"].as_str() {
-            Some(id) => {
-                cache[reg.as_str()] = json!(id);
-                let _ = std::fs::create_dir_all(crate::config_dir());
-                let _ = std::fs::write(clients_path(), cache.to_string());
-                id.to_string()
-            }
+            Some(id) => id.to_string(),
             None => fallback.to_string(),
         },
         Err(_) => fallback.to_string(),
@@ -164,7 +159,7 @@ pub fn open_browser(url: &str) {
 /// `gen`: the session generation the sign-in belongs to (`app::session_gen`); a Cancel or a
 /// sign-out bumps it, and the sign-in then stops before the browser opens or while it waits.
 pub fn sign_in(base: &str, account: &str, fallback_client: &str, gen: u64) -> Result<Tokens, String> {
-    let cancelled = || !crate::app::is_current(gen);
+    let cancelled = || !crate::app::is_attempt(gen);
     if cancelled() { return Err("Sign-in cancelled.".into()); }
     let meta = discover(base, account)?;
     // fixed port so a pre-registered client can list an exact redirect URI
@@ -316,6 +311,7 @@ impl Drop for RefreshLock {
 
 /// Whether a stored entry is the OAuth account this session belongs to: the same user, and the
 /// same token endpoint when both sides know theirs (two servers may share a user name).
+#[cfg(test)]
 fn is_session_account(a: &Value, user: &str, endpoint: &str) -> bool {
     a["kind"] == "oauth" && a["user"].as_str() == Some(user) && match a["endpoint"].as_str() {
         Some(e) if !e.is_empty() && !endpoint.is_empty() => e == endpoint,
@@ -324,6 +320,7 @@ fn is_session_account(a: &Value, user: &str, endpoint: &str) -> bool {
 }
 
 /// The refresh token stored for an account in a list of remembered accounts.
+#[cfg(test)]
 fn find_refresh(all: &[Value], user: &str, endpoint: &str) -> Option<String> {
     if user.is_empty() { return None; }
     all.iter().find(|a| is_session_account(a, user, endpoint)).and_then(|a| a["refresh"].as_str().map(String::from))
@@ -334,6 +331,7 @@ fn find_refresh(all: &[Value], user: &str, endpoint: &str) -> Option<String> {
 /// whatever its user, when its endpoint is ours and its refresh token is the one just `used`: a
 /// 0.1.0 session of an SSO sign-in has no user, and a stale duplicate of the account is healed
 /// the same way.
+#[cfg(test)]
 fn rotate_in(all: &mut [Value], user: &str, endpoint: &str, used: &str, refresh: &str) -> bool {
     let mut changed = false;
     for a in all.iter_mut() {
@@ -349,6 +347,7 @@ fn rotate_in(all: &mut [Value], user: &str, endpoint: &str, used: &str, refresh:
 }
 
 /// The refresh token currently stored for this session's account.
+#[cfg(test)]
 fn stored_refresh_in(b: &dyn crate::secrets::Backend, profile: &str, t: &Tokens) -> Option<String> {
     find_refresh(&accounts_in(b, profile), &t.user, &t.token_endpoint)
 }
@@ -361,6 +360,7 @@ fn put_in(b: &dyn crate::secrets::Backend, profile: &str, name: &str, value: &st
 
 /// Write a rotated refresh token (`new`, issued for `used`) back so other instances see it. The
 /// caller holds the [`RefreshLock`].
+#[cfg(test)]
 fn store_rotated_in(b: &dyn crate::secrets::Backend, profile: &str, user: &str, endpoint: &str, used: &str, new: &str) {
     let mut all = accounts_in(b, profile);
     if rotate_in(&mut all, user, endpoint, used, new) { put_in(b, profile, "accounts", &Value::Array(all).to_string()); }
@@ -404,6 +404,7 @@ fn refresh_with(srv: &dyn TokenServer, t: &Tokens, rt: &str) -> Result<Tokens, S
 
 /// The refresh loop of [`refresh`] against one secret store and token endpoint; the caller holds
 /// the [`RefreshLock`].
+#[cfg(test)]
 fn refresh_in(b: &dyn crate::secrets::Backend, profile: &str, srv: &dyn TokenServer, t: &Tokens) -> Result<Tokens, String> {
     let mine = t.refresh.as_deref().ok_or(format!("{NEEDS_SIGN_IN}; sign in again."))?;
     let mut used = stored_refresh_in(b, profile, t).filter(|s| !s.is_empty()).unwrap_or_else(|| mine.to_string());
@@ -431,8 +432,27 @@ fn refresh_in(b: &dyn crate::secrets::Backend, profile: &str, srv: &dyn TokenSer
 /// anything.
 pub fn refresh(t: &Tokens) -> Result<Tokens, String> {
     if t.refresh.is_none() { return Err(format!("{NEEDS_SIGN_IN}; sign in again.")); }
-    let _lock = RefreshLock::acquire();
-    refresh_in(crate::secrets::store(), crate::profile::current(), &HttpServer, t)
+    if t.user.is_empty() { return refresh_with(&HttpServer, t, t.refresh.as_deref().unwrap()); }
+    let Some(_lock) = RefreshLock::acquire() else { return Err("The saved sign-in is busy. Try again.".into()); };
+    let Some(entry) = entry_by_key(&t.user) else { return Err(format!("{NEEDS_SIGN_IN}; sign in again.")); };
+    if entry["endpoint"].as_str() != Some(&t.token_endpoint) || entry["client"].as_str() != Some(&t.client_id) {
+        return Err(format!("{NEEDS_SIGN_IN}; sign in again."));
+    }
+    let used = entry["refresh"].as_str().ok_or_else(|| format!("{NEEDS_SIGN_IN}; sign in again."))?;
+    match refresh_with(&HttpServer, t, used) {
+        Ok(tokens) => {
+            if let Some(next) = tokens.refresh.as_ref() {
+                let _ = login_store().update(&t.user, |v| {
+                    if v["refresh"] != used { return false; }
+                    v["refresh"] = json!(next);
+                    true
+                });
+            }
+            Ok(tokens)
+        }
+        Err(e) if is_rejection(&e) => Err(format!("{NEEDS_SIGN_IN}; sign in again. ({e})")),
+        Err(e) => Err(e),
+    }
 }
 
 /// Best-effort token revocation on sign-out (RFC 7009).
@@ -462,6 +482,7 @@ pub enum Origin {
 /// The refresh token another instance stored in the session entry since this restore read it:
 /// the stored session is oauth, of this endpoint and this account (or of none yet), and holds a
 /// token that is neither the one read nor ours.
+#[cfg(test)]
 fn newer_session_token(session: &Value, ours: &Value, read: Option<&str>, names: &[&str], server: &str) -> Option<String> {
     let ep = ours["endpoint"].as_str().unwrap_or("");
     if session["kind"] != "oauth" || ep.is_empty() || session["endpoint"].as_str() != Some(ep) { return None; }
@@ -481,6 +502,7 @@ fn newer_session_token(session: &Value, ours: &Value, read: Option<&str>, names:
 /// this instance's own (never older than the one it just used), unless `session` (the stored
 /// entry, read under the same lock) holds one another instance wrote since. The list never
 /// gives a token to a restored session, because an entry of it can be a rotation behind.
+#[cfg(test)]
 fn merge_account(mut all: Vec<Value>, v: &Value, origin: &Origin, session: Option<&Value>, names: &[&str]) -> (Vec<Value>, Value) {
     let mut v = v.clone();
     let user = v["user"].as_str().unwrap_or("").to_string();
@@ -498,6 +520,7 @@ fn merge_account(mut all: Vec<Value>, v: &Value, origin: &Origin, session: Optio
 }
 
 /// [`remember`] against one secret store; the caller holds the [`RefreshLock`].
+#[cfg(test)]
 fn remember_in(b: &dyn crate::secrets::Backend, profile: &str, v: &Value, origin: &Origin) {
     let Ok(accounts) = checked_accounts(b, profile) else { return; };
     let session = remembered_in(b, profile);
@@ -510,6 +533,7 @@ fn remember_in(b: &dyn crate::secrets::Backend, profile: &str, v: &Value, origin
 /// kind: "oauth" (secret = refresh token, plus endpoint/client) or "password". The
 /// read-modify-write runs under the refresh lock, so it cannot overwrite a token another
 /// instance rotated and stored in between.
+#[cfg(test)]
 pub fn remember(v: &Value, origin: Origin) {
     let Some(_lock) = RefreshLock::acquire() else { return; };
     remember_in(crate::secrets::store(), crate::profile::current(), v, &origin);
@@ -519,6 +543,7 @@ pub fn remember(v: &Value, origin: Origin) {
 /// keeps its order, and the session entry changes only when it already is this account. (A
 /// `remember` moves the account first and makes it the session.) Nothing is written when the
 /// account has no entry.
+#[cfg(test)]
 fn update_account_in(b: &dyn crate::secrets::Backend, profile: &str, v: &Value) {
     let user = v["user"].as_str().unwrap_or("");
     let server = v["server"].as_str().unwrap_or("");
@@ -535,6 +560,7 @@ fn update_account_in(b: &dyn crate::secrets::Backend, profile: &str, v: &Value) 
 /// or a password, is never overwritten). Like [`update_account_in`] it keeps the list's order and
 /// changes the session entry only when it is this account, and the same cleared entry. True when
 /// the list entry was written.
+#[cfg(test)]
 fn repair_account_in(b: &dyn crate::secrets::Backend, profile: &str, v: &Value) -> bool {
     let user = v["user"].as_str().unwrap_or("");
     let server = v["server"].as_str().unwrap_or("");
@@ -550,12 +576,14 @@ fn repair_account_in(b: &dyn crate::secrets::Backend, profile: &str, v: &Value) 
 }
 
 /// [`repair_account_in`] on the real store, under the refresh lock (read and write in one go).
+#[cfg(test)]
 pub fn repair_account(v: &Value) -> bool {
     let Some(_lock) = RefreshLock::acquire() else { return false; };
     repair_account_in(crate::secrets::store(), crate::profile::current(), v)
 }
 
 /// [`update_account_in`] on the real store, under the refresh lock.
+#[cfg(test)]
 pub fn update_account(v: &Value) {
     let _lock = RefreshLock::acquire();
     update_account_in(crate::secrets::store(), crate::profile::current(), v);
@@ -563,27 +591,72 @@ pub fn update_account(v: &Value) {
 
 /// All remembered accounts (most recently used first).
 pub fn accounts() -> Vec<Value> {
-    accounts_in(crate::secrets::store(), crate::profile::current())
+    let store = login_store();
+    store.read().ok().flatten().into_iter().flat_map(|i| i.rows).filter_map(|row| store.entry(&row).ok()).collect()
 }
 
-/// Saved-login identity, suitable for keeping in the UI without its secret. Missing fields
-/// are part of the identity: a missing server must never match an account on another server.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoginId {
-    pub user: String,
-    pub server: String,
+pub use crate::login_store::LoginId;
+
+fn login_store() -> crate::login_store::Store<'static> {
+    crate::login_store::Store::new(crate::secrets::store(), crate::profile::current(), &crate::config_dir())
 }
 
-impl LoginId {
-    pub fn from_entry(v: &Value) -> Self {
-        Self { user: v["user"].as_str().unwrap_or("").into(), server: v["server"].as_str().unwrap_or("").into() }
-    }
+pub fn migrate_logins() -> Result<(), crate::login_store::Error> {
+    let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
+    let store = login_store();
+    let index = store.migrate()?;
+    store.recover();
+    crate::login_migration::migrate_logins(&crate::config_dir(), &index.rows)
+        .map_err(|_| crate::login_store::Error::Write)
+}
 
-    pub fn matches(&self, user: &str, server: &str) -> bool {
-        self.user.eq_ignore_ascii_case(user)
-            && (self.server == server || (!self.server.is_empty() && !server.is_empty()
-                && crate::jmap::normalize_base(&self.server).eq_ignore_ascii_case(&crate::jmap::normalize_base(server))))
+pub fn with_login_inventory(action: impl FnOnce(&[LoginId])) {
+    let Some(_lock) = RefreshLock::acquire() else { return; };
+    if let Ok(Some(index)) = login_store().read() { action(&index.rows); }
+}
+
+pub fn login_keys() -> Vec<String> {
+    login_store().read().ok().flatten().into_iter().flat_map(|i| i.rows).map(|r| r.key).collect()
+}
+
+pub fn login_label(key: &str) -> String {
+    login_store().read().ok().flatten().into_iter().flat_map(|i| i.rows)
+        .find(|row| row.key == key).map_or_else(|| key.to_owned(), |row| row.user)
+}
+
+pub fn entry_by_key(key: &str) -> Option<Value> {
+    let store = login_store();
+    let index = store.read().ok().flatten()?;
+    let row = index.rows.iter().find(|row| row.key == key)?;
+    store.entry(row).ok()
+}
+
+pub fn save_login(id: &LoginId, entry: &Value) -> Result<LoginId, crate::login_store::Error> {
+    let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
+    login_store().save(id, entry)
+}
+
+pub fn activate_login(previous: &LoginId, observed: &LoginId, original_refresh: Option<&str>, refresh: Option<&str>) -> Result<LoginId, crate::login_store::Error> {
+    let _lock = RefreshLock::acquire().ok_or(crate::login_store::Error::Read)?;
+    let store = login_store();
+    let row = store.activate(previous, observed)?;
+    if let Some(refresh) = refresh.filter(|r| Some(*r) != original_refresh) {
+        store.update(&row.key, |v| {
+            if v["refresh"].as_str() != original_refresh { return false; }
+            v["refresh"] = json!(refresh);
+            true
+        })?;
     }
+    Ok(row)
+}
+
+pub fn change_saved_password(key: &str, previous: &str, password: &str) -> bool {
+    let Some(_lock) = RefreshLock::acquire() else { return false; };
+    login_store().update(key, |secret| {
+        if secret["pass"] != previous { return false; }
+        secret["pass"] = json!(password);
+        true
+    }).unwrap_or(false)
 }
 
 #[derive(Clone)]
@@ -592,6 +665,7 @@ pub struct SavedLogin {
     pub needs_attention: bool,
 }
 
+#[cfg(test)]
 fn saved_logins_in(b: &dyn crate::secrets::Backend, profile: &str) -> Vec<SavedLogin> {
     let mut entries = accounts_in(b, profile);
     // A legacy installation, or a failed accounts write, can have only the startup session.
@@ -603,11 +677,15 @@ fn saved_logins_in(b: &dyn crate::secrets::Backend, profile: &str) -> Vec<SavedL
 }
 
 pub fn saved_logins() -> Vec<SavedLogin> {
-    saved_logins_in(crate::secrets::store(), crate::profile::current())
+    let store = login_store();
+    store.read().ok().flatten().into_iter().flat_map(|i| i.rows).map(|id| {
+        let needs_attention = !store.entry(&id).is_ok_and(|v| crate::restore::can_restore(&v));
+        SavedLogin { id, needs_attention }
+    }).collect()
 }
 
 pub fn saved_entry(id: &LoginId) -> Option<Value> {
-    accounts().into_iter().chain(remembered()).find(|v| &LoginId::from_entry(v) == id)
+    entry_by_key(&id.key)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -621,9 +699,14 @@ pub enum LoginRemoval {
 /// under the same lock can authorize cleanup of profile-wide account data.
 pub fn forget_login(id: &LoginId) -> LoginRemoval {
     let Some(_lock) = RefreshLock::acquire() else { return LoginRemoval::InventoryUnavailable; };
-    forget_login_in(crate::secrets::store(), crate::profile::current(), id)
+    match login_store().remove(&id.key) {
+        Ok(rows) => LoginRemoval::Complete(rows),
+        Err(crate::login_store::Error::Read) => LoginRemoval::InventoryUnavailable,
+        Err(_) => LoginRemoval::Retry,
+    }
 }
 
+#[cfg(test)]
 fn checked_accounts(b: &dyn crate::secrets::Backend, profile: &str) -> Result<Vec<Value>, crate::secrets::ReadError> {
     match crate::secrets::load_checked(b, profile, "accounts")? {
         Some(text) => serde_json::from_str(&text).map_err(|_| crate::secrets::ReadError),
@@ -631,6 +714,7 @@ fn checked_accounts(b: &dyn crate::secrets::Backend, profile: &str) -> Result<Ve
     }
 }
 
+#[cfg(test)]
 fn checked_session(b: &dyn crate::secrets::Backend, profile: &str) -> Result<Option<Value>, crate::secrets::ReadError> {
     let Some(text) = crate::secrets::load_checked(b, profile, "session")? else { return Ok(None); };
     let entry = serde_json::from_str::<Value>(&text).map_err(|_| crate::secrets::ReadError)?;
@@ -640,14 +724,14 @@ fn checked_session(b: &dyn crate::secrets::Backend, profile: &str) -> Result<Opt
 /// A delayed shared-data wipe must check the store again when it actually runs.
 pub fn with_empty_inventory(action: impl FnOnce()) -> bool {
     let Some(_lock) = RefreshLock::acquire() else { return false; };
-    let (b, profile) = (crate::secrets::store(), crate::profile::current());
-    if !checked_accounts(b, profile).is_ok_and(|a| a.is_empty()) || checked_session(b, profile) != Ok(None) {
+    if !login_store().read().ok().flatten().is_some_and(|i| i.rows.is_empty() && i.startup.is_none()) {
         return false;
     }
     action();
     true
 }
 
+#[cfg(test)]
 fn forget_login_in(b: &dyn crate::secrets::Backend, profile: &str, id: &LoginId) -> LoginRemoval {
     use LoginRemoval::*;
     let matches = |v: &Value| {
@@ -691,6 +775,7 @@ fn forget_login_in(b: &dyn crate::secrets::Backend, profile: &str, id: &LoginId)
 }
 
 /// Whether a stored entry is the account that signed in as any of `names` on `server`.
+#[cfg(test)]
 fn is_account(a: &Value, names: &[&str], server: &str) -> bool {
     let s = a["server"].as_str().unwrap_or("");
     let same_server = server.is_empty() || s.is_empty()
@@ -699,11 +784,13 @@ fn is_account(a: &Value, names: &[&str], server: &str) -> bool {
     same_server && names.iter().any(|n| !n.is_empty() && n.eq_ignore_ascii_case(u))
 }
 
+#[cfg(test)]
 fn accounts_in(b: &dyn crate::secrets::Backend, profile: &str) -> Vec<Value> {
     crate::secrets::load(b, profile, "accounts").and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_array().cloned()).unwrap_or_default()
 }
 
+#[cfg(test)]
 fn remembered_in(b: &dyn crate::secrets::Backend, profile: &str) -> Option<Value> {
     crate::secrets::load(b, profile, "session").and_then(|s| serde_json::from_str(&s).ok())
 }
@@ -746,6 +833,7 @@ pub enum Retire {
 /// the lock locked for good, while an entry left with the markers gone only asks that build for
 /// the PIN that opens it. A user who had the lock on simply gets no lock. The caller holds the
 /// [`RefreshLock`].
+#[cfg(test)]
 pub fn retire_app_lock_in(b: &dyn crate::secrets::Backend, profile: &str, dir: &std::path::Path) -> Retire {
     if dir.join(APP_LOCK_RETIRED_FILE).exists() { return Retire::AlreadyDone; }
     let strip = |v: &mut Value| v.as_object_mut().is_some_and(|o| o.remove(RETIRED_LOCK_MARKER).is_some());
@@ -772,6 +860,7 @@ pub fn retire_app_lock_in(b: &dyn crate::secrets::Backend, profile: &str, dir: &
 /// [`retire_app_lock_in`] on the real store and this profile's config folder, under the refresh
 /// lock. A start never waits long for it: when another mdmail holds the lock, the clean-up is
 /// left to the next start.
+#[cfg(test)]
 pub fn retire_app_lock() -> Retire {
     let dir = crate::config_dir();
     if dir.join(APP_LOCK_RETIRED_FILE).exists() { return Retire::AlreadyDone; }
@@ -788,6 +877,7 @@ pub enum Remembered {
     Some(Value),
 }
 
+#[cfg(test)]
 fn remembered_status_in(b: &dyn crate::secrets::Backend, profile: &str) -> (Remembered, crate::secrets::Source) {
     let (text, source) = crate::secrets::load_with_source(b, profile, "session");
     let status = match text {
@@ -805,7 +895,16 @@ pub fn remembered_status() -> Remembered { remembered_status_with_source().0 }
 
 /// [`remembered_status`], and where the entry came from (for the start-up diagnostic line).
 pub fn remembered_status_with_source() -> (Remembered, crate::secrets::Source) {
-    remembered_status_in(crate::secrets::store(), crate::profile::current())
+    let store = login_store();
+    let status = match store.read() {
+        Ok(Some(i)) => i.startup.map_or(Remembered::Missing, |key| {
+            i.rows.iter().find(|row| row.key == key).and_then(|row| store.entry(row).ok())
+                .map_or(Remembered::Unreadable, Remembered::Some)
+        }),
+        Ok(None) => Remembered::Missing,
+        Err(_) => Remembered::Unreadable,
+    };
+    (status, crate::secrets::Source::New)
 }
 
 pub fn remembered() -> Option<Value> {
@@ -1009,7 +1108,7 @@ mod tests {
     const ANN: &str = "ann@example.test";
     const SERVER: &str = "https://mail.example.test";
     fn remove(b: &Fake, user: &str, server: &str) -> LoginRemoval {
-        forget_login_in(b, "p", &LoginId { user: user.into(), server: server.into() })
+        forget_login_in(b, "p", &LoginId::from_entry(&json!({"user":user,"server":server})))
     }
 
     #[test]

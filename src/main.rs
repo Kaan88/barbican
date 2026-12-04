@@ -71,6 +71,8 @@ mod undo;
 mod unified;
 mod shared_mail;
 mod oauth;
+mod login_store;
+mod login_migration;
 mod profile;
 mod redirect;
 mod retention;
@@ -775,7 +777,7 @@ pub fn set_own_addresses(addrs: Vec<String>) { MY_ADDRS.with(|a| *a.borrow_mut()
 /// addresses and the name on the mail screen.
 /// Returns them in the order shown (the first names the user).
 pub fn set_identities(c: &jmap::Client, list: &[Value]) -> Vec<Value> {
-    let ids = identities::ordered_for(list, &c.username, &c.base);
+    let ids = identities::ordered_for_client(list, c);
     let addrs: Vec<String> = ids.iter().filter_map(|i| i["email"].as_str().map(String::from)).collect();
     MY_ADDRS.with(|a| *a.borrow_mut() = addrs);
     ids
@@ -991,7 +993,6 @@ fn main() -> std::io::Result<()> {
     let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
         Start::Window { demo } => {
-            if !demo { assistant::memory::remove_old_chats(); }
             ui::run(demo)
         },
         Start::DemoRefused => {

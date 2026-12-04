@@ -76,7 +76,7 @@ pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
             expires: None,
             token_endpoint: v["endpoint"].as_str().unwrap_or("").into(),
             client_id: v["client"].as_str().unwrap_or("").into(),
-            user: user.to_owned(),
+            user: v["loginId"].as_str().unwrap_or("").to_owned(),
         };
         crate::jmap::Client::connect_oauth(&server, t)
     } else if let Some(e) = crate::jmap::cleared_password_rejection(&v) {

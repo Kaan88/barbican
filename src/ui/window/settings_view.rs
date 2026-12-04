@@ -25,11 +25,13 @@ fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate
         kind: "button".into(), key, label, desc, text: text.into(), ..Default::default()
     };
     for (i, a) in accounts.iter().enumerate() {
-        let server = crate::identities::url_hostname(&a.login.server);
+        let duplicate = accounts.iter().enumerate().any(|(j, other)| j != i && a.name == other.name);
+        let server = if duplicate { a.login.server.clone() } else { crate::identities::url_hostname(&a.login.server) };
         let status = if a.needs_attention { "Needs attention" } else if i == active { "Current account" } else { "Saved sign-in" };
         let mut parts = vec![status];
         if !a.email.is_empty() && a.email != a.name { parts.push(&a.email); }
         if !server.is_empty() { parts.push(&server); }
+        if duplicate { parts.push(if a.login.kind == "oauth" { "Single sign-on" } else { "Password" }); }
         let detail = parts.join(" · ");
         rows.push(button(format!("accounts.remove.{i}"), a.name.clone(), detail,
             if i == active && !a.needs_attention { "Sign out" } else { "Remove" }));
@@ -85,6 +87,20 @@ impl Shell {
         // navigation tool hid the dialog with a conversation still in memory.
         self.ai.reset();
         self.ai.open = false;
+        if let Session::Live { client, .. } = &self.session {
+            if let Some(id) = &client.login {
+                let active = self.accounts.get(self.active).cloned();
+                let refreshed: Vec<_> = crate::oauth::saved_logins().into_iter().map(Account::from_saved).map(|mut a| {
+                    a.needs_attention |= crate::unified::login_rejected(&a.login.key);
+                    if let Some(previous) = self.accounts.iter().find(|row| row.login.key == a.login.key) { a.unread = previous.unread; }
+                    a
+                }).collect();
+                self.accounts = refreshed;
+                self.active = self.accounts.iter().position(|a| a.login.key == id.key).unwrap_or_else(|| {
+                    if let Some(active) = active { self.accounts.insert(0, active); 0 } else { usize::MAX }
+                });
+            }
+        }
         let (store, account) = match &self.session {
             Session::Live { client, .. } => (!crate::automation::enabled(), settings::Account::from_client(Some(client))),
             Session::Demo { account } => (false, settings::Account {
@@ -104,6 +120,7 @@ impl Shell {
             None => Page::new(store, account),
         };
         let mut page = page;
+        if let Session::Live { client, .. } = &self.session { page.memory_login = client.login.as_ref().map(|id| id.key.clone()); }
         page.accounts_only = matches!(self.session, Session::SignIn(_));
         if page.accounts_only {
             page.tabs.retain(|tab| tab.id == "account");
@@ -115,7 +132,7 @@ impl Shell {
         if let Session::Live { client, .. } = &self.session {
             // the pages are this account's: another one's out-of-office data and identities go
             crate::server_settings::set_account(&self.srv, &client.state_key());
-            crate::server_settings::claim(&self.srv, &client.state_key(), &client.username, &client.base);
+            crate::server_settings::claim_client(&self.srv, client);
             page.srv = Some(self.srv.clone());
             page.load();
         } else if demo::mockups() {
@@ -609,8 +626,8 @@ impl Shell {
                 sh.status = match result {
                     Ok(()) => {
                         let active = sh.accounts.get(sh.active).map(|a| a.login.clone());
-                        sh.accounts.retain(|a| a.login != account.login);
-                        sh.active = active.and_then(|id| sh.accounts.iter().position(|a| a.login == id)).unwrap_or(usize::MAX);
+                        sh.accounts.retain(|a| a.login.key != account.login.key);
+                        sh.active = active.and_then(|id| sh.accounts.iter().position(|a| a.login.key == id.key)).unwrap_or(usize::MAX);
                         sh.signin.manage_accounts = !sh.accounts.is_empty();
                         sh.refresh_account_rows();
                         "Account removed from this device.".into()

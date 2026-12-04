@@ -258,6 +258,7 @@ impl Shell {
 
     /// The chip of draft `id` was clicked: its composer comes back (the open one is parked first).
     pub(super) fn resume(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
+        if self.draft_open_blocked(cx) { return; }
         // a quit waits for the drafts: none comes back into a composer meanwhile
         if self.comp.quitting { return; }
         let Some(s) = self.dock.slot(id) else { return };
@@ -386,7 +387,7 @@ impl Shell {
     // ---------------- draft recovery ----------------
 
     /// The login the recovery store files drafts under.
-    fn rec_account(&self) -> String { self.compose_login().0 }
+    fn rec_account(&self) -> String { self.shared.lock().unwrap().as_ref().and_then(|c| c.login.as_ref()).map_or_else(|| self.compose_login().0, |id| id.key.clone()) }
 
     /// Writes parked draft `id` to the recovery store.
     fn rec_put_slot(&mut self, id: u64) {
@@ -453,6 +454,7 @@ impl Shell {
 
     /// Restore: each recovered draft becomes a parked one (a chip) and is saved to the server.
     fn recovery_restore(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.draft_open_blocked(cx) { return; }
         let (ids, kept_original) = self.recover_slots();
         for id in ids { self.park_save(cx, id); }
         self.status = if kept_original {

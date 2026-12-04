@@ -29,7 +29,7 @@ pub struct Login {
 impl Login {
     /// The id for a client: [`crate::assistant::logins::assistant_login_id`] of its key.
     pub fn id_for(client: &Client) -> String {
-        crate::assistant::logins::assistant_login_id(&crate::assistant::logins::login_key(&client.base, &client.username))
+        client.login.as_ref().map_or_else(|| crate::assistant::logins::assistant_login_id(&crate::assistant::logins::login_key(&client.base, &client.username)), |id| id.key.clone())
     }
 
     pub fn new(client: Client) -> Login {

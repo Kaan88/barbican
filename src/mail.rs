@@ -468,7 +468,7 @@ pub fn mailboxes_loaded(c: &Client, load: MailboxLoad) -> Option<Option<String>>
     let stale = base.is_some() && BOXES.with(|b| b.borrow().state != base);
     if stale { return None; }
     if !crate::unified::is_active(c) && !crate::unified::active_user().is_empty() { return None; }
-    BOXES.with(|b| { let mut b = b.borrow_mut(); b.list = list; b.account = c.account.clone(); b.scope = c.state_key(); b.state = state.map(|s| (c.state_key(), s)); });
+    BOXES.with(|b| { let mut b = b.borrow_mut(); b.list = list; b.account = c.account.clone(); b.scope = c.account_scope(); b.state = state.map(|s| (c.state_key(), s)); });
     // the copy and move pickers hold this login's folders from before
     crate::ctxmenu::folders_changed(&crate::unified::login_of(c));
     set_tag_counts(counts);
@@ -2067,7 +2067,7 @@ pub fn all_conversation_rows(ids: &[String]) -> bool {
 
 fn cache_account(id: &str) -> Option<String> {
     match crate::unified::parse_row(id) {
-        Some((login, shared, _)) => crate::unified::cached_client(login).map(|c| c.key_for(shared.unwrap_or(&c.account))),
+        Some((login, shared, _)) => crate::unified::cached_client(login).map(|c| c.scoped(shared.unwrap_or(&c.account)).account_scope()),
         None => Some(folder_scope()),
     }
 }

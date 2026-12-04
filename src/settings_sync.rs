@@ -209,7 +209,8 @@ fn blob_for(prefs: &Map<String, Value>, acct: &str, owner: &str) -> Map<String, 
             continue;
         }
         if PER_ACCOUNT.contains(&k.as_str()) {
-            if let Some(e) = prefs.get(k).and_then(|m| m.get(acct)) { out.insert(k.clone(), json!({ acct: e })); }
+            let local = if owner.starts_with("account:") { owner } else { acct };
+            if let Some(e) = prefs.get(k).and_then(|m| m.get(local)) { out.insert(k.clone(), json!({ acct: e })); }
             continue;
         }
         out.insert(k.clone(), prefs.get(k).cloned().unwrap_or(Value::Null));
@@ -238,7 +239,8 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
         if PER_ACCOUNT.contains(&k.as_str()) {
             let Some(e) = v.get(acct) else { continue };
             let mut m = prefs.get(k).cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
-            if m.get(acct) != Some(e) { m[acct] = e.clone(); prefs.insert(k.clone(), m); changed.push(k.clone()); }
+            let local = if owner.starts_with("account:") { owner } else { acct };
+            if m.get(local) != Some(e) { m[local] = e.clone(); prefs.insert(k.clone(), m); changed.push(k.clone()); }
             continue;
         }
         let before = prefs.get(k).cloned();
@@ -755,7 +757,7 @@ pub fn local_saved(prefs: &Map<String, Value>) {
     if s.dirty { schedule_push(); }
 }
 
-fn keep_cross() -> bool { crate::oauth::accounts().len() > 1 }
+fn keep_cross() -> bool { crate::oauth::login_keys().len() > 1 }
 
 /// A sign-in, a restored session or an account switch: pull for `c` in the background. Nothing
 /// is pushed for it until this pull has settled.
@@ -765,7 +767,7 @@ pub fn begin(c: std::sync::Arc<Client>) {
     let ok = supported(&c);
     *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = if ok { None } else { Some(UNSUPPORTED) };
     *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let a = Active { owner: c.state_key(), acct: crate::identities::account_key(&c.username, &c.base), client: c, gen, settled: false, blocked: false };
+    let a = Active { owner: c.account_scope(), acct: crate::identities::account_key(&c.username, &c.base), client: c, gen, settled: false, blocked: false };
     crate::settings::with_live(|s| {
         if !current(gen) { return; }
         let migrated = with_state(|st| {
@@ -862,6 +864,15 @@ pub fn forget_detached_login(id: &crate::oauth::LoginId) -> Option<String> {
         persist(st);
         Some(key)
     })
+}
+
+pub fn migrate_owner(before: &str, after: &str) {
+    with_state(|st| {
+        if st.owner.as_deref() == Some(before) {
+            st.owner = Some(after.into());
+            persist(st);
+        }
+    });
 }
 
 fn forget(owner: &str) {

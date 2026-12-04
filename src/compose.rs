@@ -448,7 +448,10 @@ pub(crate) fn resolve_reply_identity(ids: &[Value], r: &ReplyFrom, auto: bool, m
 /// override as (name, email).
 pub fn set_identities(username: &str, base: &str, ids: &[Value], reply: &ReplyFrom) -> (usize, Option<(String, String)>) {
     // the user's order: the login's own first, the default sender in front (Bulwark)
-    let ids = &crate::identities::ordered_for(ids, username, base)[..];
+    set_ordered_identities(&crate::identities::ordered_for(ids, username, base), reply)
+}
+
+pub fn set_ordered_identities(ids: &[Value], reply: &ReplyFrom) -> (usize, Option<(String, String)>) {
     let sigs: Vec<(String, String)> = ids.iter().map(|i| (i["textSignature"].as_str().unwrap_or("").to_string(), i["htmlSignature"].as_str().unwrap_or("").to_string())).collect();
     let list: Vec<String> = ids.iter().map(|i| {
         let (n, e) = (i["name"].as_str().unwrap_or(""), i["email"].as_str().unwrap_or(""));

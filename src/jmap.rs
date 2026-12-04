@@ -16,6 +16,7 @@ pub struct Client {
     pub base: String,
     pub account: String,
     pub username: String,
+    pub login: Option<crate::oauth::LoginId>,
     pub caps: Vec<String>,
     /// The session as first fetched (RFC 8620 §2).
     pub session: Value,
@@ -303,7 +304,7 @@ impl Client {
         let gate = |k: &str, d: u64| Arc::new(Gate::new(core[k].as_u64().unwrap_or(d) as usize));
         Ok(Client {
             http, auth: Arc::new(std::sync::Mutex::new(auth)), oauth: oauth.map(|t| Arc::new(std::sync::Mutex::new(t))),
-            base: base.to_string(), account, username, caps,
+            base: base.to_string(), account, username, caps, login: None,
             requests: gate("maxConcurrentRequests", 4), uploads: gate("maxConcurrentUpload", 4),
             rejected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live: std::sync::RwLock::new(s.clone()), session: s,
@@ -323,7 +324,7 @@ impl Client {
     pub fn scoped(&self, account: &str) -> Client {
         Client {
             http: self.http.clone(), auth: self.auth.clone(), oauth: self.oauth.clone(),
-            base: self.base.clone(), account: account.to_string(), username: self.username.clone(),
+            base: self.base.clone(), account: account.to_string(), username: self.username.clone(), login: self.login.clone(),
             caps: self.caps.clone(), session: self.session.clone(),
             live: std::sync::RwLock::new(self.live.read().unwrap().clone()),
             requests: self.requests.clone(), uploads: self.uploads.clone(),
@@ -347,7 +348,7 @@ impl Client {
             "primaryAccounts": {"urn:ietf:params:jmap:mail": account}, "capabilities": {}});
         Client {
             http: http_client(None).expect("http client"), auth: Arc::new(std::sync::Mutex::new(String::new())), oauth: None,
-            base: base.to_string(), account: account.to_string(), username: "ann@example.test".into(),
+            base: base.to_string(), account: account.to_string(), username: "ann@example.test".into(), login: None,
             caps: caps.iter().map(|c| c.to_string()).collect(),
             requests: Arc::new(Gate::new(4)), uploads: Arc::new(Gate::new(4)),
             rejected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -369,6 +370,33 @@ impl Client {
     /// Tie the OAuth session to its remembered account so rotated tokens are written back.
     pub fn set_token_user(&self, user: &str) {
         if let Some(m) = &self.oauth { m.lock().unwrap().user = user.to_string(); }
+    }
+
+    pub fn login_descriptor(&self, server: &str, typed: &str) -> crate::oauth::LoginId {
+        let oauth = self.oauth.is_some();
+        let mut accounts = vec![self.account.clone()];
+        accounts.extend(self.session["accounts"].as_object().into_iter().flat_map(|map| map.keys().cloned()));
+        accounts.extend(self.session["primaryAccounts"].as_object().into_iter().flat_map(|map| map.values().filter_map(Value::as_str).map(str::to_owned)));
+        accounts.sort();
+        accounts.dedup();
+        crate::oauth::LoginId {
+            key: String::new(), user: if oauth { self.username.clone() } else { typed.to_owned() },
+            server: crate::login_store::canonical_server(server),
+            kind: if oauth { "oauth".into() } else { "password".into() }, accounts,
+        }
+    }
+
+    pub fn bind_login(&mut self, id: crate::oauth::LoginId) {
+        self.set_token_user(&id.key);
+        self.login = Some(id);
+    }
+
+    pub fn login_key(&self) -> &str {
+        self.login.as_ref().map_or(self.username.as_str(), |id| id.key.as_str())
+    }
+
+    pub fn account_scope(&self) -> String {
+        self.login.as_ref().map_or_else(|| self.state_key(), |id| crate::login_store::account_scope(&id.server, &self.account))
     }
 
     /// The server's time now (unix seconds), from the HTTP Date of its last answer; None before
@@ -658,7 +686,9 @@ impl Client {
 
     /// [`state_key`](Self::state_key) for another account this login reaches (the account a
     /// capability's objects live in): per-account state is kept under it, never the bare id.
-    pub fn key_for(&self, account: &str) -> String { format!("{}
+    pub fn key_for(&self, account: &str) -> String {
+        if let Some(id) = &self.login { return format!("{}\n{account}", id.key); }
+        format!("{}
 {}
 {}", self.base, self.username, account) }
 
@@ -2114,6 +2144,19 @@ impl Client {
         let list = self.quotas()?;
         Ok(crate::quota::pick(&list).map(|q| (q["used"].as_u64().unwrap_or(0), crate::quota::effective_limit(q))))
     }
+}
+
+#[test]
+fn an_oauth_login_descriptor_uses_the_jmap_username_instead_of_the_hint() {
+    let mut bob = Client::fake("https://mx.example.test", "b1", &[], |_| unreachable!());
+    bob.username = "bob".into();
+    bob.oauth = Some(Arc::new(std::sync::Mutex::new(crate::oauth::Tokens {
+        access: "fixture".into(), refresh: Some("fixture".into()), expires: None,
+        token_endpoint: "https://mx.example.test/token".into(), client_id: "fixture".into(), user: String::new(),
+    })));
+    let id = bob.login_descriptor("https://mx.example.test/Case", "alice");
+    assert_eq!((&*id.user, &*id.kind, &*id.server), ("bob", "oauth", "https://mx.example.test/Case"));
+    assert_eq!(id.accounts, ["b1"]);
 }
 
 /// Body value limit when a message is opened (what the first Email/get asks for).

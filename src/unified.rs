@@ -88,23 +88,15 @@ static WATCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// Connect a client from a remembered account Value (server/user/kind/pass or refresh/endpoint/client).
 pub fn connect(v: &Value) -> Result<Client, String> {
-    let server = v["server"].as_str().unwrap_or("");
-    let user = v["user"].as_str().unwrap_or("");
-    if v["kind"] == "oauth" {
-        let t = crate::oauth::Tokens {
-            access: String::new(),
-            refresh: v["refresh"].as_str().map(String::from),
-            expires: None,
-            token_endpoint: v["endpoint"].as_str().unwrap_or("").into(),
-            client_id: v["client"].as_str().unwrap_or("").into(),
-            user: user.to_string(),
-        };
-        Client::connect_oauth(server, t)
-    } else if let Some(e) = crate::jmap::cleared_password_rejection(v) {
-        Err(e)
-    } else {
-        Client::connect(server, user, v["pass"].as_str().unwrap_or(""), "")
+    let mut client = crate::restore::connect(v)?;
+    let id = crate::oauth::LoginId::from_entry(v);
+    if !id.key.is_empty() {
+        if id.kind == "oauth" && !id.accounts.is_empty() && id.user != client.username {
+            return Err("The saved OAuth sign-in returned a different account.".into());
+        }
+        client.bind_login(id);
     }
+    Ok(client)
 }
 
 /// Register the active session's client under its remembered user.
@@ -132,7 +124,7 @@ pub fn login_rejected(user: &str) -> bool {
 /// name, which need not be the address that was typed to sign in.
 pub fn login_of(c: &Client) -> String {
     let found = POOL.lock().unwrap().as_ref().and_then(|p| p.iter().find(|(_, x)| std::ptr::eq(x.as_ref(), c)).map(|(k, _)| k.clone()));
-    found.unwrap_or_else(|| c.username.clone())
+    found.unwrap_or_else(|| c.login_key().to_owned())
 }
 
 /// How many signed-in sessions other than `c` this run holds (remembered or not).
@@ -174,7 +166,7 @@ pub fn client(user: &str) -> Option<Arc<Client>> {
     if with_rejections(|r| r.is_rejected(user)) { return None; }
     // a login that just failed is not retried on every refresh (each try waits for the timeout)
     if FAILED.lock().unwrap().as_ref().and_then(|f| f.get(user)).is_some_and(|t| t.elapsed() < RETRY_AFTER) { return None; }
-    let v = crate::oauth::accounts().into_iter().find(|a| a["user"].as_str() == Some(user) && crate::restore::can_restore(a))?;
+    let v = crate::oauth::entry_by_key(user).filter(crate::restore::can_restore)?;
     let c = match connect(&v) {
         Ok(c) => Arc::new(c),
         Err(e) => {
@@ -196,7 +188,7 @@ pub fn client(user: &str) -> Option<Arc<Client>> {
 pub fn forget_login(id: &crate::oauth::LoginId) -> Option<Arc<Client>> {
     let mut pool = POOL.lock().unwrap();
     let pool = pool.as_mut()?;
-    let user = pool.iter().find(|(user, c)| id.matches(user, &c.base)).map(|(user, _)| user.clone())?;
+    let user = id.key.clone();
     if let Some(watches) = WATCHING.lock().unwrap().as_mut() { watches.remove(&user); }
     if let Some(counts) = OTHER_UNREAD.lock().unwrap().as_mut() { counts.remove(&user); }
     pool.remove(&user)
@@ -219,7 +211,7 @@ pub fn connected() -> Vec<(String, Arc<Client>)> {
 pub fn warm_up(on_change: Option<Notify>) {
     for v in crate::oauth::accounts() {
         if !crate::restore::can_restore(&v) { continue; }
-        let Some(user) = v["user"].as_str().map(String::from) else { continue };
+        let Some(user) = v["loginId"].as_str().map(String::from) else { continue };
         let on_change = on_change.clone();
         std::thread::spawn(move || {
             if client(&user).is_some() {
@@ -231,7 +223,7 @@ pub fn warm_up(on_change: Option<Notify>) {
 
 /// "USER needs to sign in again." once per rejected login (None when already said).
 pub fn rejection_notice(user: &str) -> Option<String> {
-    with_rejections(|r| r.take_notice(user)).then(|| format!("{user} needs to sign in again."))
+    with_rejections(|r| r.take_notice(user)).then(|| format!("{} needs to sign in again.", crate::oauth::login_label(user)))
 }
 
 /// Inbox unread of every other remembered login (own accounts, not shared ones), from the last
@@ -263,7 +255,7 @@ pub fn refresh_other_logins(done: Notify, force: bool) {
     let gen = WATCH_GEN.load(std::sync::atomic::Ordering::SeqCst);
     std::thread::spawn(move || {
         let active = active_user();
-        let users: Vec<String> = crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).filter(|u| *u != active).collect();
+        let users: Vec<String> = crate::oauth::login_keys().into_iter().filter(|u| *u != active).collect();
         let handles: Vec<_> = users.into_iter().map(|user| std::thread::spawn(move || {
             let n = client(&user).and_then(|c| mailboxes_of(&c, &c.account).ok()).and_then(|b| inbox_of(&b).map(|i| i["unreadEmails"].as_i64().unwrap_or(0)));
             (user, n)
@@ -341,14 +333,14 @@ pub fn include_group() -> bool { crate::settings::bool_pref("includeGroupInUnifi
 /// not change when the most recently used account moves to the front.
 pub fn account_color(user: &str) -> u32 {
     const C: [u32; 8] = [0x3b82f6, 0x22c55e, 0xf97316, 0xa855f7, 0xec4899, 0x14b8a6, 0xeab308, 0xef4444];
-    let mut users: Vec<String> = crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).collect();
+    let mut users: Vec<String> = crate::oauth::login_keys();
     users.sort();
     let i = users.iter().position(|a| a == user).unwrap_or_else(|| user.bytes().map(|b| b as usize).sum());
     C[i % C.len()]
 }
 
 /// Bulwark shows the account dot only once two or more accounts are signed in.
-pub fn several_accounts() -> bool { crate::oauth::accounts().len() > 1 }
+pub fn several_accounts() -> bool { crate::oauth::login_keys().len() > 1 }
 
 /// One mailbox owner the unified view reads: a login's own account or a shared one it reaches.
 #[derive(Clone)]
@@ -384,7 +376,7 @@ pub fn shared_accounts(session: &Value, own: &str) -> Vec<String> {
 fn users() -> Vec<String> {
     let active = active_user();
     if !cross_account() { return if active.is_empty() { vec![] } else { vec![active] }; }
-    let mut all: Vec<String> = crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).collect();
+    let mut all: Vec<String> = crate::oauth::login_keys();
     if !active.is_empty() {
         all.retain(|user| user != &active);
         // A shared account reachable through the active login gets the same row ID here as

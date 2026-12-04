@@ -308,13 +308,13 @@ impl Mail for AppMail {
 
     fn memories(&self) -> Result<Vec<String>, String> {
         let c = self.memory_client()?;
-        let key = ai::memory::account_key(&c.base, &c.username);
+        let key = c.login_key().to_owned();
         ai::memory::Store::profile().notes(&key).map_err(|e| e.to_string())
     }
 
     fn remember(&self, note: &str) -> Result<(), String> {
         let c = self.memory_client()?;
-        let key = ai::memory::account_key(&c.base, &c.username);
+        let key = c.login_key().to_owned();
         ai::memory::Store::profile().add(&key, note).map_err(|e| e.to_string())
     }
 

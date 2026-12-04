@@ -216,6 +216,14 @@ pub fn claim(cache: &Shared, owner: &str, username: &str, server: &str) -> Strin
     owner.to_string()
 }
 
+pub fn claim_client(cache: &Shared, c: &Client) {
+    let owner = claim(cache, &c.state_key(), &c.username, &c.base);
+    if c.login.is_some() {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.owner == owner { cache.owner_key = c.account_scope(); }
+    }
+}
+
 /// The identities of the page in the user's order (the default sender first).
 fn ordered_identities(k: &Cache) -> Vec<Value> {
     let p = crate::settings::Settings::load();
@@ -1304,7 +1312,7 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         return Some(Some(Box::new(move |c: &Client, _| {
             if c.state_key() != owner { return Err(ACCOUNT_CHANGED.into()); }
             // per account, as Bulwark keys it (JMAP identity ids are the account's own)
-            let account = ids::account_key(&c.username, &c.base);
+            let account = if c.login.is_some() { c.account_scope() } else { ids::account_key(&c.username, &c.base) };
             crate::settings::update_pref(ids::KEY_PREFERRED, |v| ids::encode_preferred(v, &account, &id));
             Ok(())
         })));

@@ -350,6 +350,7 @@ pub struct Page {
     /// The account page's lines.
     account: settings::Account,
     pub managed_accounts: Vec<SettingRow>,
+    pub memory_login: Option<String>,
     pub accounts_only: bool,
     /// The pointer is over this page in the list.
     pub hover: Option<usize>,
@@ -402,7 +403,7 @@ impl Page {
             tabs = s.tab_models(s.bool("showAdvancedSettings", false));
             tabs.retain(|tab| tab.id != "admin");
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], memory_login: None, accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
             ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_revealed: [false; 2], ai_save: Rect::default() };
@@ -574,6 +575,7 @@ impl Page {
     }
 
     fn memory_account(&self) -> String {
+        if let Some(id) = &self.memory_login { return id.clone(); }
         crate::assistant::memory::account_key(&self.account.server, &self.account.email)
     }
 

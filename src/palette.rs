@@ -176,11 +176,12 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
     let acct = "Account";
     for a in &x.accounts {
         if *a == x.account { continue; }
-        let mut c = cmd(&format!("account:{a}"), acct, I_USER, &format!("Switch to {a}"), "");
-        c.keywords = vec!["Switch account".into(), a.clone()];
+        let label = crate::oauth::login_label(a);
+        let mut c = cmd(&format!("account:{a}"), acct, I_USER, &format!("Switch to {label}"), "");
+        c.keywords = vec!["Switch account".into(), label];
         v.push(c);
     }
-    v.push(cmd("sign-out", acct, I_SIGNOUT, &if x.account.is_empty() { "Sign out".to_string() } else { format!("Sign out of {}", x.account) }, ""));
+    v.push(cmd("sign-out", acct, I_SIGNOUT, &if x.account.is_empty() { "Sign out".to_string() } else { format!("Sign out of {}", crate::oauth::login_label(&x.account)) }, ""));
     v
 }
 

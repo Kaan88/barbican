@@ -112,6 +112,12 @@ pub fn ordered_for(ids: &[Value], username: &str, server: &str) -> Vec<Value> {
     ordered(ids, username, decode_preferred(p.prefs.get(KEY_PREFERRED), &account_key(username, server)).as_deref())
 }
 
+pub fn ordered_for_client(ids: &[Value], c: &crate::jmap::Client) -> Vec<Value> {
+    if c.login.is_none() { return ordered_for(ids, &c.username, &c.base); }
+    let prefs = crate::settings::Settings::load();
+    ordered(ids, &c.username, decode_preferred(prefs.prefs.get(KEY_PREFERRED), &c.account_scope()).as_deref())
+}
+
 // ---------------- checks (lib/validation.ts) ----------------
 
 /// isValidEmail (validation.ts:4); the domain may be written in Unicode.

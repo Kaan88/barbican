@@ -765,11 +765,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                     Followup::Switch => {
                         c.set_basic_password(&new);
                         // a remembered sign-in is rewritten only when it holds the password just replaced
-                        if let Some(user) = c.basic_user() {
-                            if let Some(v) = remembered_with_password(&crate::oauth::accounts(), &user, &c.base, &cur, &new) {
-                                crate::oauth::update_account(&v);
-                            }
-                        }
+                        crate::oauth::change_saved_password(c.login_key(), &cur, &new);
                         "Password changed.".to_string()
                     }
                     Followup::EndSession => {
@@ -933,10 +929,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
 /// Clear the remembered password of this account when it is the one typed in the two-step form
 /// (the account stays in the switcher; only the stale secret goes).
 fn clear_remembered_password(c: &Client, typed: &str) -> bool {
-    let Some(user) = c.basic_user() else { return false };
-    let Some(v) = cleared_password_entry(&crate::oauth::accounts(), &user, &c.base, typed) else { return false };
-    crate::oauth::update_account(&v);
-    true
+    c.basic_user().is_some() && !typed.is_empty() && crate::oauth::change_saved_password(c.login_key(), typed, "")
 }
 
 /// The sign-out's status line with the reason for it after it (a keychain warning stays in front).

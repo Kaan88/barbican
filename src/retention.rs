@@ -325,6 +325,24 @@ impl Ledger {
 /// accounts never share one and nothing of the address is in the name.
 pub fn file_for(account: &str) -> std::path::PathBuf { dir().join(format!("{}.json", account_id(account))) }
 
+pub(crate) fn migrate_scope(before: &str, after: &str) -> std::io::Result<()> {
+    let _guard = lock();
+    let old = file_for(before);
+    let new = file_for(after);
+    if old.is_file() && !new.exists() { std::fs::rename(old, new)?; }
+    let file = dir().join("consent.json");
+    let mut consents = read_consent_locked(&file);
+    let mut changed = false;
+    for (role, _, _) in ROLES {
+        if let Some(days) = consents.remove(&consent_key(before, role)) {
+            consents.entry(consent_key(after, role)).or_insert(days);
+            changed = true;
+        }
+    }
+    if changed { edit_consent_locked(|current| *current = consents)?; }
+    Ok(())
+}
+
 /// The record, read under the files' lock (held for the read only).
 fn load(account: &str) -> Ledger { let _g = lock(); Ledger::from_json(&read_json(&file_for(account))) }
 /// The record written under the files' lock (held for the write only).
@@ -497,7 +515,7 @@ fn scan_with(c: &crate::jmap::Client, prefs: &crate::settings::Settings, consent
     if LOOKING.swap(true, Ordering::SeqCst) { return Ok(vec![]); }
     let _looking = Looking;
     let consent = &consent();
-    let account = c.state_key();
+    let account = c.account_scope();
     let mut l = load(&account);
     let before = l.clone();
     // no folder on for this account: no records kept, no request, no clock question
@@ -552,7 +570,7 @@ fn apply_with(c: &crate::jmap::Client, p: &Plan, prefs: &crate::settings::Settin
     let wait = |why: &str| Ok(Done { deleted: 0, stopped: Some(why.into()) });
     if LOOKING.swap(true, Ordering::SeqCst) { return wait("another look runs"); }
     let _looking = Looking;
-    if c.state_key() != p.account || enabled(prefs, &consent(), &p.account, &p.role) != Some(p.days) { return wait("retention changed"); }
+    if c.account_scope() != p.account || enabled(prefs, &consent(), &p.account, &p.role) != Some(p.days) { return wait("retention changed"); }
     let lane = crate::writeq::key(c);
     let may_go = || crate::writeq::global().pending_for(&lane) == 0;
     if !may_go() { return wait("mail changes are still being sent"); }
@@ -705,7 +723,7 @@ mod tests {
         let _s = serial();
         let log = std::sync::Arc::new(Mutex::new(vec![]));
         let c = server_of("u6", log.clone(), false);
-        let account = c.state_key();
+        let account = c.account_scope();
         // a value that only came by sync (no yes), with the clock off and no server time: no
         // request, no records, and no "clock" status to show
         c.set_server_now(None);
@@ -789,7 +807,7 @@ mod tests {
             set_consent(Some("other"), "trash", Some(9)).unwrap();
             Ok(vec![json!(["Mailbox/set", {"updated": null, "notUpdated": {"t": {"type": "forbidden"}}}, call[2]])])
         });
-        let account = c.state_key();
+        let account = c.account_scope();
         let revision = role_revision().unwrap();
         for (role, days) in [("trash", 30), ("junk", 7)] { set_consent(Some(&account), role, Some(days)).unwrap(); }
         set_consent(Some("other"), "trash", Some(5)).unwrap();
@@ -833,7 +851,7 @@ mod tests {
                 } else { json!({"updated": {"t": null}}) };
                 Ok(vec![json!(["Mailbox/set", result, call[2]])])
             });
-            let account = c.state_key();
+            let account = c.account_scope();
             set_consent(Some(&account), "trash", Some(30)).unwrap();
             let mut record = Ledger::default();
             record.seen.insert(seen_key("trash", "t"), seen(&[("old", NOW - 40 * DAY)]));
@@ -906,7 +924,7 @@ mod tests {
         let c = server(log.clone(), false);
         c.set_server_now(Some(NOW));
         let p = prefs(&[("retentionTrashDays", 30)]);
-        let account = c.state_key();
+        let account = c.account_scope();
         let yes = yes_for(&account, &[("trash", 30)]);
         // another account's yes is not this one's
         assert_eq!(apply(&c, &Plan { account: account.clone(), role: "trash".into(), folder: "t".into(), name: "Trash".into(), days: 30, ids: vec!["old".into()] },
@@ -982,7 +1000,7 @@ mod tests {
         let _s = serial();
         let log = std::sync::Arc::new(Mutex::new(vec![]));
         let c = server_of("u3", log.clone(), false);
-        let account = c.state_key();
+        let account = c.account_scope();
         let _ = std::fs::remove_file(file_for(&account));
         let p = prefs(&[("retentionTrashDays", 30)]);
         let yes = yes_for(&account, &[("trash", 30)]);
@@ -1043,7 +1061,7 @@ mod tests {
         let all: Vec<String> = ids.values().cloned().collect();
         let _s = serial();
         let p = prefs(&[("retentionTrashDays", 1), ("retentionJunkDays", 1)]);
-        let account = c.state_key();
+        let account = c.account_scope();
         let yes = yes_for(&account, &[("trash", 1), ("junk", 1)]);
         let _ = std::fs::remove_file(file_for(&account));
         // without the user's yes nothing is ever planned (or recorded)

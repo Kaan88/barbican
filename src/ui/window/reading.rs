@@ -2107,7 +2107,7 @@ impl Shell {
 
     /// Whose thumbnails these are (a result for another login is not shown).
     fn login_key(&self) -> String {
-        match &self.session { Session::Live { user, .. } => user.clone(), Session::Demo { account } => format!("demo:{account}"), _ => String::new() }
+        match &self.session { Session::Live { client, .. } => client.login_key().to_owned(), Session::Demo { account } => format!("demo:{account}"), _ => String::new() }
     }
 
     // ---------------- screenshots ----------------

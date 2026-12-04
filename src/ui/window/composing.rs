@@ -174,8 +174,16 @@ impl Shell {
     /// saved, and a chip at the foot of the mail view brings it back), so the new one can open.
     /// True when the open one has to stay (it is sending or saving; the status says so).
     fn composer_busy(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if self.draft_open_blocked(cx) { return true; }
         if self.composer.is_none() { return false; }
         !self.park(cx)
+    }
+
+    pub(super) fn draft_open_blocked(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if !self.signing_out { return false; }
+        self.status = "Wait until the account change finishes before opening a draft.".into();
+        cx.request_redraw_all();
+        true
     }
 
     pub(super) fn compose_new(&mut self, cx: &mut Cx<'_, Msg>, to: &str, cc: &str, bcc: &str, subject: &str, body: &str) {
@@ -424,6 +432,7 @@ impl Shell {
     }
 
     fn open_composer(&mut self, cx: &mut Cx<'_, Msg>, title: &str, of: &str, o: compose::Opening, reload_ids: bool) {
+        if self.draft_open_blocked(cx) { return; }
         crate::autosave::reset();
         let reply = o.reply.clone();
         let mut c = Composer::new(title, of, &o);
@@ -682,13 +691,20 @@ impl Shell {
         }
     }
 
+    fn set_current_identities(&self, login: &str, base: &str, ids: &[Value], reply: &compose::ReplyFrom) -> (usize, Option<(String, String)>) {
+        match &self.session {
+            Session::Live { client, .. } => compose::set_ordered_identities(&crate::identities::ordered_for_client(ids, client), reply),
+            _ => compose::set_identities(login, base, ids, reply),
+        }
+    }
+
     pub(super) fn compose_identities_changed(&mut self, ids: &[Value]) {
         if self.composer.is_none() || self.comp.ids_pending.is_some() { return; }
         let Some(reply) = self.comp.ids_reply.clone() else { return };
         self.comp.ids_error = None;
         let (login, base) = self.compose_login();
         let before = compose::from_list();
-        let (idx, over) = compose::set_identities(&login, &base, ids, &reply);
+        let (idx, over) = self.set_current_identities(&login, &base, ids, &reply);
         // An already rendered From menu holds indices into the old list.
         if before != compose::from_list() { self.menu = None; }
         let Some(k) = self.composer.as_mut() else { return };
@@ -709,7 +725,7 @@ impl Shell {
             let f = k.saved_form();
             crate::autosave::unedited(compose::content_key(&f))
         };
-        let (idx, over) = compose::set_identities(login, base, ids, reply);
+        let (idx, over) = self.set_current_identities(login, base, ids, reply);
         self.style_scan();
         let Some(k) = self.composer.as_mut() else { return };
         // what the user picked meanwhile (or a parked or recovered draft had) stays, by its address

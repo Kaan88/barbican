@@ -189,52 +189,46 @@ pub fn wipe_last() {
 /// Removing a saved login while another is in use cannot clear the profile-wide WebView
 /// or attachment cache. Preserve names that cannot be attributed uniquely, and keep unsaved
 /// drafts in recovery until they are saved or discarded in the composer.
-pub fn wipe_login(id: &crate::oauth::LoginId, state_key: Option<&str>, remaining: Option<&[crate::oauth::LoginId]>) {
-    let r = Roots::current();
-    let user = &id.user;
-    let base = crate::jmap::normalize_base(&id.server);
-    if !user.is_empty() && remaining.is_some_and(|all| all.iter().all(|a|
-        !crate::chat_file(user).eq_ignore_ascii_case(&crate::chat_file(&a.user)))) {
-        crate::notices::forget_account(&[user]);
-        remove_login_paths(&r, &[r.config.join(crate::chat_file(user))]);
+pub fn wipe_login(id: &crate::oauth::LoginId, remaining: Option<&[crate::oauth::LoginId]>) {
+    let roots = Roots::current();
+    if id.key.is_empty() { return; }
+    crate::notices::forget_account(&[&id.key]);
+    remove_login_paths(&roots, &[roots.config.join(crate::chat_file(&id.key))]);
+    forget_owner(&roots.config.join(crate::reminders::STATE_FILE), &id.key);
+    let _ = crate::assistant::memory::Store::profile().forget_account(&id.key);
+    for account in &id.accounts {
+        let cache = crate::avatars::account_scope(&format!("{}\n{account}", id.key));
+        remove_login_paths(&roots, &[roots.config.join("avatars").join(cache)]);
     }
-    let owner = crate::reminders::owner_key(&base, user);
-    forget_owner(&r.config.join(crate::reminders::STATE_FILE), &owner);
-    let login_key = crate::assistant::logins::login_key(&id.server, user);
-    crate::assistant::logins::forget_login(&login_key);
-    let _ = crate::assistant::memory::Store::profile().forget_account(&login_key);
-    let identity = crate::identities::account_key(user, &base);
-    let identity_unique = remaining.is_some_and(|all|
-        all.iter().all(|a| crate::identities::account_key(&a.user, &a.server) != identity));
-    let scope = state_key.map(str::to_owned).or_else(|| crate::settings_sync::forget_detached_login(id));
-    crate::settings::with_live(|s| {
-        let mut changed = false;
-        if identity_unique {
-            if let Some(defaults) = s.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(serde_json::Value::as_object_mut) {
-                changed |= defaults.remove(&identity).is_some();
+
+    // A provisional legacy row has no account IDs yet. Until it connects, keep account
+    // settings on that origin. Recheck the index under the lock in case another alias signed in.
+    if let Some(remaining) = remaining {
+        crate::oauth::with_login_inventory(|inventory| {
+            for account in &id.accounts {
+                if remaining.iter().chain(inventory).any(|other| {
+                    other.key != id.key && (id.same_account(other, account)
+                        || (other.accounts.is_empty() && crate::login_store::origin(&other.server) == crate::login_store::origin(&id.server)))
+                }) { continue; }
+                let scope = crate::login_store::account_scope(&id.server, account);
+                crate::settings::with_live(|s| { if s.forget_account_scope(&scope) { s.save(); } });
+                remove_login_paths(&roots, &[crate::retention::file_for(&scope)]);
+                for (role, _, _) in crate::retention::ROLES {
+                    let _ = crate::retention::set_consent(Some(&scope), role, None);
+                }
             }
-        }
-        if let Some(key) = scope.as_deref() { changed |= s.forget_account_scope(key); }
-        if changed { s.save(); }
-    });
-    if let Some(key) = scope.as_deref() {
-        let path = r.config.join("avatars").join(crate::avatars::account_scope(key));
-        remove_login_paths(&r, &[path, crate::retention::file_for(key)]);
-        for (role, _, _) in crate::retention::ROLES {
-            let _ = crate::retention::set_consent(Some(key), role, None);
-        }
+        });
     }
-    let file = r.config.join("login.txt");
+    let file = roots.config.join("login.txt");
     if std::fs::read_to_string(&file).is_ok_and(|text| {
         let mut lines = text.lines();
         let server = lines.next().unwrap_or("");
         let user = lines.next().unwrap_or("");
         id.matches(user, server)
-    }) {
+    }) && remaining.is_some_and(|rows| rows.iter().all(|row| !row.matches(&id.user, &id.server))) {
         let _ = std::fs::remove_file(file);
     }
 }
-
 fn remove_login_paths(r: &Roots, paths: &[PathBuf]) {
     schedule(r, paths);
     let done: Vec<_> = paths.iter().filter(|p| remove_any(p).is_ok()).cloned().collect();

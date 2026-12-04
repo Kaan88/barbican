@@ -1820,6 +1820,9 @@ pub fn with_live(f: impl FnOnce(&mut Settings)) {
 impl Settings {
     pub(crate) fn forget_account_scope(&mut self, scope: &str) -> bool {
         let mut changed = false;
+        if let Some(map) = self.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(Value::as_object_mut) {
+            changed |= map.remove(scope).is_some();
+        }
         for key in crate::folders::APPEARANCE_KEYS {
             if crate::folders::appearance_map(self.prefs.get(key), scope).is_some() {
                 let value = crate::folders::with_appearance_map(self.prefs.get(key), scope, Value::Null);
@@ -1835,6 +1838,41 @@ impl Settings {
         }
         changed
     }
+}
+
+pub(crate) fn migrate_account_scope(before: &str, after: &str, user: &str, server: &str) {
+    with_live(|s| {
+        let mut changed = false;
+        for key in crate::folders::APPEARANCE_KEYS {
+            let old = crate::folders::appearance_map(s.prefs.get(key), before).cloned();
+            if let Some(old) = old {
+                let mut value = crate::folders::with_appearance_map(s.prefs.get(key), before, Value::Null);
+                if crate::folders::appearance_map(Some(&value), after).is_none() {
+                    value = crate::folders::with_appearance_map(Some(&value), after, old);
+                }
+                s.prefs.insert(key.into(), value);
+                changed = true;
+            }
+        }
+        if let Some(pins) = s.prefs.get_mut(crate::folders::KEY_PINNED).and_then(Value::as_array_mut) {
+            let prefix = crate::folders::pin_key(before, "");
+            for pin in pins {
+                if let Some(mailbox) = pin.as_str().and_then(|p| p.strip_prefix(&prefix)) {
+                    *pin = Value::String(crate::folders::pin_key(after, mailbox));
+                    changed = true;
+                }
+            }
+        }
+        if let Some(map) = s.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(Value::as_object_mut) {
+            let key = crate::identities::account_key(user, server);
+            // A legacy user key has no account ID. Copy it into the verified scope and keep the
+            // old value available to migrate a second session with a different mail account.
+            if let Some(value) = map.get(&key).cloned() {
+                if !map.contains_key(after) { map.insert(after.into(), value); changed = true; }
+            }
+        }
+        if changed { s.save(); }
+    });
 }
 
 #[cfg(test)]

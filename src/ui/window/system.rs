@@ -154,7 +154,7 @@ impl Shell {
     /// how the question names it. None signed out.
     pub(super) fn retention_account(&self) -> Option<(String, String)> {
         match &self.session {
-            Session::Live { client, user } => Some((client.state_key(), user.clone())),
+            Session::Live { client, user } => Some((client.account_scope(), user.clone())),
             Session::Demo { account } => Some((format!("demo\n{account}"), self.accounts.get(*account).map(|a| a.email.clone()).unwrap_or_default())),
             _ => None,
         }
@@ -421,7 +421,7 @@ impl Shell {
                 (all.get(*account).cloned().unwrap_or_default(), all)
             }
             Session::Live { client, .. } => (crate::unified::login_of(client),
-                crate::oauth::accounts().iter().filter_map(|a| a["user"].as_str().map(String::from)).collect()),
+                crate::oauth::login_keys()),
             _ => return,
         };
         match notify::plan_account(&r, &current, &signed_in) {
@@ -429,7 +429,7 @@ impl Shell {
             notify::AccountPlan::Missing => self.status = "That message belongs to an account that is not signed in.".into(),
             notify::AccountPlan::Switch(user) => match (&self.session, signed_in.iter().position(|a| *a == user)) {
                 (Session::Demo { .. }, Some(i)) => { self.switch_demo(cx, i); self.open_here(cx, r, true); }
-                (Session::Live { .. }, Some(_)) => match self.accounts.iter().position(|a| a.name == user) {
+                (Session::Live { .. }, Some(_)) => match self.accounts.iter().position(|a| a.login.key == user) {
                     Some(i) => self.switch_live(cx, i, Some(r)),
                     None => self.status = format!("That message belongs to {user}, which is not signed in here."),
                 },
@@ -582,7 +582,7 @@ impl Shell {
         // signed out, switched, or this login is the session's now
         // and still one of the signed-in logins, not turned down (the list may have changed since)
         if !self.is_live(&session) || crate::unified::login_of(&session) == user { return; }
-        if !self.accounts.iter().any(|a| a.name == user) || crate::unified::login_rejected(&user) { self.other_reminders.remove(&user); return; }
+        if !self.accounts.iter().any(|a| a.login.key == user) || crate::unified::login_rejected(&user) { self.other_reminders.remove(&user); return; }
         let r = match self.other_reminders.entry(user.clone()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => match reminders::Runner::start(&c) { Some(r) => v.insert(r), None => return },
@@ -748,7 +748,7 @@ impl Shell {
             post::hop(move |sh, cx| {
                 let again = notices::finish_pull(&job.owner);
                 if !sh.is_live(&c) {
-                    if again && matches!(&sh.session, Session::Live { client, .. } if client.state_key() == job.owner) {
+                    if again && matches!(&sh.session, Session::Live { client, .. } if client.account_scope() == job.owner) {
                         sh.pull_notices();
                     }
                     return;

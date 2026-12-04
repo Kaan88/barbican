@@ -688,7 +688,7 @@ pub struct Runner {
 impl Runner {
     /// A runner for this login; None when it has no calendars.
     pub fn start(c: &Client) -> Option<Runner> {
-        c.has(CAL).then(|| Runner { owner: owner_key(&c.base, &c.username), base: c.base.trim_end_matches('/').to_lowercase(), primary: c.account_for(CAL),
+        c.has(CAL).then(|| Runner { owner: c.login.as_ref().map_or_else(|| owner_key(&c.base, &c.username), |id| id.key.clone()), base: c.base.trim_end_matches('/').to_lowercase(), primary: c.account_for(CAL),
             gen: RUN_GEN.load(std::sync::atomic::Ordering::SeqCst), ..Default::default() })
     }
 

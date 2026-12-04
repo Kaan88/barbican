@@ -361,7 +361,7 @@ pub fn fetch_all(c: &Client) -> Result<Loaded, String> {
         }
         let mut list = r[0][1]["list"].as_array().cloned().unwrap_or_default();
         list.sort_by_key(|x| (x["sortOrder"].as_i64().unwrap_or(0), x["name"].as_str().unwrap_or("").to_lowercase()));
-        for cal in list { cals.push(prepare_calendar(cal, &c.username, &primary, &acc, (!is_primary).then_some(name.as_str()), &colors)); }
+        for cal in list { cals.push(prepare_calendar(cal, c.login_key(), &primary, &acc, (!is_primary).then_some(name.as_str()), &colors)); }
         // live updates (livesync): the states the data is read at, the events' taken before
         // their read; kept only once this account's read went through
         let ev_state = crate::livesync::state_of(c, "CalendarEvent", &acc);
@@ -924,7 +924,7 @@ pub fn create_in(c: &Client, cal: &str, mut obj: Value) -> Result<(), String> {
 /// Blocking for an own calendar.
 pub fn set_color(c: &Client, cal: &Value, color: &str) -> Result<(), String> {
     if cal["_shared"] == true {
-        let key = shared_color_key(&c.username, cal["_acc"].as_str().unwrap_or(""), cal["_rid"].as_str().unwrap_or(""));
+        let key = shared_color_key(c.login_key(), cal["_acc"].as_str().unwrap_or(""), cal["_rid"].as_str().unwrap_or(""));
         crate::settings::update_pref("sharedCalendarColors", |v| {
             let mut map = v.cloned().filter(|m| m.is_object()).unwrap_or(json!({}));
             map[key] = json!(color);

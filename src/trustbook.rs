@@ -647,6 +647,10 @@ pub type Finished = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
 /// Whether the device's untagged list may be filed into `c`'s book (see [`sole_remembered`]).
 fn single_account(c: &Client) -> bool {
+    if let Some(id) = &c.login {
+        return crate::oauth::login_keys().as_slice() == [id.key.as_str()]
+            && crate::unified::sessions_besides(c) == 0;
+    }
     let login = crate::unified::login_of(c);
     sole_remembered(&crate::oauth::accounts(), &[c.username.as_str(), login.as_str()], &c.base, crate::unified::sessions_besides(c))
 }

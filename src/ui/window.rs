@@ -728,6 +728,7 @@ impl Shell {
     // ---------------- the session: demo and real ----------------
 
     fn start_demo(&mut self, cx: &mut Cx<'_, Msg>) {
+        let _ = crate::oauth::migrate_logins();
         if crate::oauth::remembered().is_some_and(|v| !crate::restore::can_restore(&v)) {
             self.sign_in_needed(cx, "A saved account needs attention.".into());
             self.manage_accounts(cx);
@@ -737,11 +738,13 @@ impl Shell {
         if demo::mockups() { self.seed_centre(); }
         self.accounts = demo::accounts().into_iter().enumerate()
             .map(|(i, a)| Account {
-                login: crate::oauth::LoginId { user: a.email.clone(), server: "https://demo.example.invalid".into() },
+                login: crate::oauth::LoginId::from_entry(&json!({"user":a.email,"server":"https://demo.example.invalid","kind":"password"})),
                 name: a.name, email: a.email, unread: demo::inbox_unread(i), needs_attention: false,
             }).collect();
         for saved in crate::oauth::saved_logins() {
-            if !self.accounts.iter().any(|a| a.login == saved.id) { self.accounts.push(Account::from_saved(saved)); }
+            if let Some(row) = self.accounts.iter_mut().find(|a| a.login.descriptor_eq(&saved.id)) {
+                row.login = saved.id;
+            } else { self.accounts.push(Account::from_saved(saved)); }
         }
         self.switch_demo(cx, 0);
         self.mailto_pending(cx);
@@ -774,6 +777,7 @@ impl Shell {
     /// folders; without one, the sign-in placeholder.
     fn start_real(&mut self) {
         self.session = Session::Restoring;
+        let gen = app::new_attempt();
         let st = self.shared.clone();
         std::thread::spawn(move || {
             let (v, source) = match app::startup() {
@@ -788,7 +792,7 @@ impl Shell {
                 app::Startup::Unreadable(msg) => { post::hop(move |sh, cx| sh.sign_in_needed(cx, msg)); return; }
                 app::Startup::Form => { post::hop(|sh, cx| sh.sign_in_needed(cx, String::new())); return; }
             };
-            restore_worker(&st, v, Some(source));
+            restore_worker(&st, v, Some(source), gen);
         });
     }
 
@@ -812,7 +816,8 @@ impl Shell {
         self.switch_then = then;
         self.status = format!("Switching to {name}\u{2026}");
         let st = self.shared.clone();
-        std::thread::spawn(move || switch_worker(&st, v));
+        let gen = app::new_attempt();
+        std::thread::spawn(move || switch_worker(&st, v, gen));
         cx.request_redraw_all();
     }
 
@@ -850,7 +855,8 @@ impl Shell {
         self.signin.retry = false;
         cx.set_title("mdmail");
         let st = self.shared.clone();
-        std::thread::spawn(move || restore_worker(&st, v, None));
+        let gen = app::new_attempt();
+        std::thread::spawn(move || restore_worker(&st, v, None, gen));
     }
 
     /// The session's composer and held message go with the session (nothing of one account
@@ -1006,8 +1012,7 @@ impl Shell {
             cx.request_redraw_all();
             return;
         }
-        let st = self.shared.clone();
-        let gen = app::session_gen();
+        let gen = app::new_attempt();
         // every answer lands for this attempt (`landed_for`) while it is the current one, whatever
         // the session generation did meanwhile; the generation only decides whether a session
         // comes up
@@ -1022,7 +1027,7 @@ impl Shell {
                         // the host is found WITHOUT the password; only then does it go there
                         match jmap::probe(&server) {
                             Ok(host) => {
-                                if !app::is_current(gen) { return fail("Sign-in cancelled.".into()); }
+                                if !app::is_attempt(gen) { return fail("Sign-in cancelled.".into()); }
                                 server = host.clone();
                                 post::hop(move |sh, cx| { if sh.signin.resolved_for(id, &host) { cx.request_redraw_all(); } });
                             }
@@ -1038,25 +1043,28 @@ impl Shell {
                 Ok(session) => session,
                 Err(e) => return fail(e),
             };
-            // not remembered yet: only a sign-in the form still wants is saved (see the hop)
-            let Some(session) = app::begin_session(&st, c, &server, &user, None, crate::oauth::Origin::SignIn, gen) else {
-                return fail("Signed out meanwhile.".into());
-            };
-            let load = mail::fetch_mailboxes(&session.client, None);
-            let accounts = crate::oauth::saved_logins();
-            post::hop(move |sh, cx| {
-                let mine = sh.signin.attempt == id;
-                if !mine || !app::is_current(gen) {
-                    // cancelled or ended between begin_session and here: let the session go
-                    sh.drop_orphan(&session.client);
-                    if mine { sh.signin.landed_for(id, Err("The sign-in was interrupted; try again.".into())); cx.request_redraw_all(); }
-                    return;
-                }
-                let (st, c, user, server) = (sh.shared.clone(), session.client.clone(), session.user.clone(), server);
-                std::thread::spawn(move || app::confirm_sign_in(&st, &c, &user, &server, entry, gen));
-                sh.signin.landed_for(id, Ok(()));
-                sh.session_up(cx, session, load, accounts);
-                sh.focus.focus(Fid::List);
+            let load = mail::fetch_mailboxes(&c, None);
+            post::hop(move |sh, _cx| {
+                if sh.signin.attempt != id || !app::is_attempt(gen) { return; }
+                // The form accepted this attempt. Escape and Cancel cannot race the commit.
+                sh.signin.sso_busy = false;
+                let st = sh.shared.clone();
+                std::thread::spawn(move || {
+                    let result = app::begin_session(&st, c, &server, &user, entry, None, gen);
+                    let accounts = crate::oauth::saved_logins();
+                    post::hop(move |sh, cx| {
+                        if sh.signin.attempt != id || !app::is_attempt(gen) { return; }
+                        match result {
+                            Ok(session) => {
+                                sh.signin.landed_for(id, Ok(()));
+                                sh.session_up(cx, session, load, accounts);
+                                sh.focus.focus(Fid::List);
+                            }
+                            Err(e) => { sh.signin.landed_for(id, Err(e)); }
+                        }
+                        cx.request_redraw_all();
+                    });
+                });
             });
         });
     }
@@ -1079,14 +1087,14 @@ impl Shell {
         self.drop_composer(cx);
         let client = s.client.clone();
         self.accounts = saved.into_iter().map(Account::from_saved).collect();
-        self.active = self.accounts.iter().position(|a| a.login.matches(&s.user, &client.base)).unwrap_or_else(|| {
+        self.active = self.accounts.iter().position(|a| a.login.key == s.login.key).unwrap_or_else(|| {
             self.accounts.insert(0, Account {
-                login: crate::oauth::LoginId { user: s.user.clone(), server: client.base.clone() },
-                name: s.user.clone(), email: s.name.clone(), unread: 0, needs_attention: false,
+                login: s.login.clone(), name: s.login.user.clone(), email: client.username.clone(), unread: 0, needs_attention: false,
             });
             0
         });
-        self.session = Session::Live { client: client.clone(), user: s.user.clone() };
+        self.session = Session::Live { client: client.clone(), user: s.login.user.clone() };
+        if let Some(notice) = s.notice { self.status = notice; }
         self.pim_full_catch_up.clear();
         self.pim_reconnect_pending.clear();
         self.shared_refresh(false);
@@ -3937,8 +3945,7 @@ fn folder_icon(code: &str) -> &'static str {
 
 /// Switches to another remembered account (blocking: a worker thread): as a restore, but a
 /// failure only says so and the session in use stays.
-fn switch_worker(st: &crate::Shared, v: serde_json::Value) {
-    let gen = app::session_gen();
+fn switch_worker(st: &crate::Shared, v: serde_json::Value, gen: u64) {
     let ended = || post::hop(|sh, cx| { sh.switching = false; sh.switch_then = None; cx.request_redraw_all(); });
     let Some((res, v)) = app::restore_connect(v, true, None, gen) else { ended(); return };
     let c = match res {
@@ -3960,13 +3967,15 @@ fn switch_worker(st: &crate::Shared, v: serde_json::Value) {
     };
     let server = v["server"].as_str().unwrap_or("").to_string();
     let user = v["user"].as_str().unwrap_or("").to_string();
-    let (remember, origin) = app::restored_remember(&v);
-    let Some(session) = app::begin_session(st, c, &server, &user, remember, origin, gen) else { ended(); return };
+    let session = match app::begin_session(st, c, &server, &user, crate::security::FormEntry::Nothing, Some(&v), gen) {
+        Ok(session) => session,
+        Err(e) => { ended(); post::hop(move |sh, cx| { if app::is_attempt(gen) { sh.status = e; cx.request_redraw_all(); } }); return; }
+    };
     let load = mail::fetch_mailboxes(&session.client, None);
     let accounts = crate::oauth::saved_logins();
     post::hop(move |sh, cx| {
         let held = sh.shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|x| Arc::ptr_eq(x, &session.client));
-        if !app::is_current(gen) || !held {
+        if !app::is_attempt(gen) || !held {
             sh.drop_orphan(&session.client);
             sh.switching = false;
             sh.switch_then = None;
@@ -3982,8 +3991,7 @@ fn switch_worker(st: &crate::Shared, v: serde_json::Value) {
 
 /// Restores a remembered session (blocking: a worker thread) and brings it up, or shows the form
 /// with why not, and "Try again" when the server was only not reached.
-fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate::secrets::Source>) {
-    let gen = app::session_gen();
+fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate::secrets::Source>, gen: u64) {
     let Some((res, v)) = app::restore_connect(v, false, source, gen) else { return };
     let c = match res {
         Ok(c) => c,
@@ -3991,6 +3999,7 @@ fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate
             let retry = !rejected && app::retry_value().is_some();
             let id = crate::oauth::LoginId::from_entry(&v);
             post::hop(move |sh, cx| {
+                if !app::is_attempt(gen) { return; }
                 sh.sign_in_needed(cx, msg);
                 sh.signin.retry = retry;
                 if rejected {
@@ -4002,11 +4011,13 @@ fn restore_worker(st: &crate::Shared, v: serde_json::Value, source: Option<crate
     };
     let server = v["server"].as_str().unwrap_or("").to_string();
     let user = v["user"].as_str().unwrap_or("").to_string();
-    let (remember, origin) = app::restored_remember(&v);
-    let Some(session) = app::begin_session(st, c, &server, &user, remember, origin, gen) else { return };
+    let session = match app::begin_session(st, c, &server, &user, crate::security::FormEntry::Nothing, Some(&v), gen) {
+        Ok(session) => session,
+        Err(e) => { post::hop(move |sh, cx| { if app::is_attempt(gen) { sh.sign_in_needed(cx, e); } }); return; }
+    };
     let load = mail::fetch_mailboxes(&session.client, None);
     let accounts = crate::oauth::saved_logins();
-    post::hop(move |sh, cx| sh.session_up(cx, session, load, accounts));
+    post::hop(move |sh, cx| { if app::is_attempt(gen) { sh.session_up(cx, session, load, accounts); } });
 }
 
 impl App for Shell {
