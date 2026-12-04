@@ -1282,7 +1282,7 @@ impl Shell {
             return cx.request_redraw_all();
         }
         let items = self.tag_rows(&ids, from_list);
-        if items.len() <= 2 { self.status = "There are no tags yet (Settings > Tags).".into(); return; }
+        if items.is_empty() { return; }
         // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
         let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
         let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0)
@@ -1302,14 +1302,14 @@ impl Shell {
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref());
         let current = mail::view_login();
         let login = |id: &String| mail::owner(id).unwrap_or_else(|| current.clone());
-        let owner = ids.first().map(&login).unwrap_or_else(|| current.clone());
-        let defs = if ids.iter().all(|id| login(id) == owner) { crate::tags::defs_for(&owner) } else { Vec::new() };
-        let mut items: Vec<MarkedItem<Pick>> = defs.into_iter().map(|t| {
+        let owner = tag_owner(ids, &login);
+        let defs = owner.as_deref().map(crate::tags::defs_for).unwrap_or_default();
+        let mut items: Vec<MarkedItem<Pick>> = defs.iter().map(|t| {
             let on = menu_has_tag(first.as_ref(), &t.id, from_list);
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
-            Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&t.label)).multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
+            Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&crate::tags::full_path(&defs, t))).multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
         }).collect();
-        items.push(Item::new(Pick::Do(Cmd::NewTag), "New tag…").icon(icons::PLUS).sep().into());
+        if owner.is_some() { items.push(Item::new(Pick::Do(Cmd::NewTag), "New tag…").icon(icons::PLUS).sep().into()); }
         items.push(Item::new(Pick::Do(Cmd::ManageTags), "Manage tags").icon(icons::EDIT).into());
         items
     }
@@ -2420,6 +2420,11 @@ fn menu_has_tag(message: Option<&Value>, tag: &str, from_list: bool) -> bool {
 
 /// Brings the tag rows of `lv` to what the messages have (`has(tag)`): the tick, and the id the
 /// next press runs.
+pub(super) fn tag_owner(ids: &[String], login: &impl Fn(&String) -> String) -> Option<String> {
+    let owner = login(ids.first()?);
+    ids.iter().all(|id| login(id) == owner).then_some(owner)
+}
+
 fn tick_tag_rows(lv: &mut Menu<Pick>, has: &dyn Fn(&str) -> bool) {
     for it in lv.items.iter_mut() {
         let Some(tag) = tag_of(&it.id) else { continue };

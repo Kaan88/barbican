@@ -17,13 +17,14 @@ pub struct TagNew {
     pub error: String,
     /// The messages the new tag goes on.
     pub ids: Vec<String>,
+    pub login: String,
     /// The picker was opened from the list (the tag goes back to the list's menu, not the reader's).
     pub expand: bool,
 }
 
 impl TagNew {
-    pub fn new(ids: Vec<String>, expand: bool) -> TagNew {
-        TagNew { field: TextField::default(), input: crate::ui::textin::input("mdmail.field.tag-new"), error: String::new(), ids, expand }
+    pub fn new(ids: Vec<String>, expand: bool, login: String) -> TagNew {
+        TagNew { field: TextField::default(), input: crate::ui::textin::input("mdmail.field.tag-new"), error: String::new(), ids, expand, login }
     }
 
     /// The name typed, without the spaces around it.
@@ -41,10 +42,11 @@ struct TagNewGeo { card: Rect, field: Rect, cancel: Rect, create: Rect }
 impl Shell {
     /// Opens the card for `ids` (`expand`: the picker came from the list).
     pub(super) fn open_tag_new(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
-        if ids.is_empty() { return; }
+        let current = crate::mail::view_login();
+        let Some(login) = super::reading::tag_owner(&ids, &|id| crate::mail::owner(id).unwrap_or_else(|| current.clone())) else { return };
         self.menu = None;
         self.tip_hide();
-        self.rx.tag_new = Some(TagNew::new(ids, expand));
+        self.rx.tag_new = Some(TagNew::new(ids, expand, login));
         self.popup_opened(cx);
         cx.request_redraw_all();
     }
@@ -160,7 +162,7 @@ impl Shell {
         let Some(t) = self.rx.tag_new.as_mut() else { return };
         let name = t.name().to_string();
         let (ids, expand) = (t.ids.clone(), t.expand);
-        let login = crate::mail::view_login();
+        let login = t.login.clone();
         let mut defs = crate::tags::defs_for(&login);
         let colour = crate::tags::next_colour(&defs);
         match crate::tags::add_path(&mut defs, &name, colour) {
@@ -183,12 +185,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_one_message_owner_can_create_a_tag() {
+        let owner = |id: &String| if id.starts_with('a') { "alice".to_string() } else { "bob".to_string() };
+        assert_eq!(super::super::reading::tag_owner(&["a1".into(), "a2".into()], &owner).as_deref(), Some("alice"));
+        assert_eq!(super::super::reading::tag_owner(&["a1".into(), "b1".into()], &owner), None);
+        assert_eq!(super::super::reading::tag_owner(&[], &owner), None);
+    }
+
+    #[test]
     fn the_new_tag_card_reads_its_name_without_the_spaces() {
-        let mut t = TagNew::new(vec!["m1".into()], false);
+        let mut t = TagNew::new(vec!["m1".into()], false, "owner".into());
         assert_eq!(t.name(), "", "an empty field makes nothing");
         t.field.set_text("  Work/Clients  ");
         assert_eq!(t.name(), "Work/Clients", "a slash nests it; the spaces go");
         assert_eq!(t.ids, ["m1"]);
+        assert_eq!(t.login, "owner");
         assert!(!t.expand);
     }
 }

@@ -76,7 +76,7 @@ pub fn nested() -> bool { crate::settings::snapshot().get("nestedTags").and_then
 /// RFC 8621 keyword syntax for the whole `$label:<id>`, within Stalwart's length.
 pub fn valid_id(id: &str) -> bool {
     let kw = format!("{PREFIX}{id}");
-    !id.is_empty() && kw.len() <= MAX_KEYWORD && kw.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"(){]%*\"\\".contains(&b))
+    !id.split(SEPARATOR).any(str::is_empty) && kw.len() <= MAX_KEYWORD && kw.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"(){]%*\"\\".contains(&b))
 }
 
 /// One level of an id from a name: lowercase, anything outside [a-z0-9_-] folded to one dash
@@ -136,6 +136,16 @@ pub fn name_taken(defs: &[TagDef], parent: Option<&str>, name: &str, except: Opt
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row { pub path: String, pub def: Option<TagDef>, pub label: String, pub depth: i32, pub kids: bool }
 
+/// Full path with current ancestor labels and missing levels as ids.
+pub fn full_path(defs: &[TagDef], tag: &TagDef) -> String {
+    let mut prefix = String::new();
+    tag.id.split(SEPARATOR).map(|part| {
+        if !prefix.is_empty() { prefix.push(SEPARATOR); }
+        prefix.push_str(part);
+        defs.iter().find(|d| d.id == prefix).map(|d| d.label.as_str()).unwrap_or(part).to_string()
+    }).collect::<Vec<_>>().join(" / ")
+}
+
 /// The tags in sidebar order. Without nesting each is its own root. With it, the tree the ids
 /// describe, keeping the user's order within a level: a tag sits under its parent tag when that
 /// is defined, and under a group row otherwise, so a missing level shows as the heading it is
@@ -144,7 +154,7 @@ pub struct Row { pub path: String, pub def: Option<TagDef>, pub label: String, p
 /// state (`ui::folder_tree`), so every row is here.
 pub fn rows(defs: &[TagDef], nested: bool) -> Vec<Row> {
     if !nested {
-        return defs.iter().map(|d| Row { path: d.id.clone(), def: Some(d.clone()), label: d.label.clone(), depth: 0, kids: false }).collect();
+        return defs.iter().map(|d| Row { path: d.id.clone(), def: Some(d.clone()), label: full_path(defs, d), depth: 0, kids: false }).collect();
     }
     struct Node { path: String, def: Option<TagDef>, kids: Vec<Node> }
     fn place(level: &mut Vec<Node>, levels: &[&str], prefix: &str, def: &TagDef) {
@@ -242,10 +252,13 @@ pub fn add_path(defs: &mut Vec<TagDef>, name: &str, colour: &str) -> Result<Stri
     // the tag is the last level; the ones before it are the parent's path
     let mut parent = String::new();
     for level in &levels[..levels.len() - 1] {
-        let slug = normalize_level(level);
-        let part = if slug.is_empty() { generated_level(level) } else { slug };
-        if !parent.is_empty() { parent.push(SEPARATOR); }
-        parent.push_str(&part);
+        let current = (!parent.is_empty()).then_some(parent.as_str());
+        if let Some(found) = defs.iter().find(|d| parent_of(&d.id) == current && d.label.trim().to_lowercase() == level.to_lowercase()) {
+            parent = found.id.clone();
+        } else {
+            let taken: Vec<String> = defs.iter().map(|d| d.id.clone()).collect();
+            parent = choose_id(current, level, &taken);
+        }
     }
     let parent = (!parent.is_empty()).then_some(parent);
     let id = add(defs, parent.as_deref(), levels[levels.len() - 1])?;
@@ -282,6 +295,20 @@ mod tests {
 
     fn d(id: &str) -> TagDef { TagDef { id: id.into(), label: id.rsplit('/').next().unwrap().into(), color: "blue".into() } }
 
+    #[test]
+    fn renamed_parent_and_flat_paths() {
+        let mut defs = vec![d("red")];
+        rename(&mut defs, "red", "Urgent").unwrap();
+        assert_eq!(add_path(&mut defs, "urgent/Now", "blue").unwrap(), "red/now");
+        assert_eq!(rows(&defs, false)[1].label, "Urgent / Now");
+        let other = add_path(&mut defs, "Red/Now", "blue").unwrap();
+        assert!(!other.starts_with("red/"));
+    }
+    #[test]
+    fn empty_id_levels_are_dropped() {
+        let value = json!([{ "id": "/a" }, { "id": "a/" }, { "id": "a//b" }, { "id": "a/b" }]);
+        assert_eq!(parse(Some(&value)).iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), vec!["a/b"]);
+    }
     #[test]
     fn ids_follow_bulwark() {
         assert_eq!(normalize_level("  Work Stuff!! "), "work-stuff");

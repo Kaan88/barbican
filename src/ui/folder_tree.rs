@@ -363,6 +363,10 @@ mod tests {
             ("Tags".to_string(), 0), ("work".to_string(), 1), ("work/clients".to_string(), 2),
             ("lost".to_string(), 1), ("lost/child".to_string(), 2)]);
         assert_eq!(t.label(&Key::TagGroup("lost".into())), "lost");
+        assert!(t.outline.select(&Key::Tag("lost/child".into())).is_some());
+        t.outline.collapse(&Key::TagGroup("lost".into()));
+        assert_eq!(t.outline.selected(), Some(&Key::TagGroup("lost".into())));
+        t.outline.expand(&Key::TagGroup("lost".into()));
         assert!(t.tag("lost").is_none(), "a group is no tag");
         assert!(t.tag("work/clients").is_some());
         // a group is not a strip button; the tags are, nested or not

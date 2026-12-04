@@ -3814,7 +3814,7 @@ impl Shell {
             let b = row_box(r, &m);
             let selected = self.tree.outline.selected() == Some(&row.id);
             let hot = self.hover == Some(Target::TreeRow(i));
-            if matches!(row.id, Key::Section(_) | Key::TagGroup(_)) {
+            if matches!(row.id, Key::Section(_)) {
                 // the kit's .exp-head:hover: the hover fill, radius 6, no press fill
                 if hot { p.rbox(b, 6.0, pal.hover); }
             } else {

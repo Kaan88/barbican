@@ -594,7 +594,7 @@ impl Shell {
                 (format!("Delete the folder \u{201c}{}\u{201d}?", folder(id)), text.into(), "Delete")
             }
             Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))),
-                "It leaves your list of tags only.\nNo message is changed on the server.".into(), "Delete"),
+                "It leaves your list of tags only.\nNo message is changed on the server.\nIf you create a tag with the same name later, messages that still carry it will show it again.".into(), "Delete"),
             Ask::Contact(id) => {
                 let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
@@ -1298,6 +1298,14 @@ fn undoable(mut r: Rename) -> Rename { r.field_mut().set_undo(true); r }
 mod careful_tests {
     use super::*;
     use crate::ui::confirm::{Choice, Key};
+
+    #[test]
+    fn deleting_a_tag_explains_that_keywords_remain() {
+        let sh = Shell::new(true);
+        let (_, text, _) = sh.ask_words(&Ask::TagDelete("work".into()));
+        assert!(text.contains("No message is changed on the server."));
+        assert!(text.contains("If you create a tag with the same name later, messages that still carry it will show it again."));
+    }
 
     #[test]
     fn turning_retention_on_is_hard_to_answer_yes_by_accident() {

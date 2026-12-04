@@ -203,6 +203,11 @@ impl Shell {
             match a {
                 Act::Server(key, value) => self.settings_server_edit(&key, value),
                 Act::Say(t) => self.status = t,
+                Act::Applied(key) if key.starts_with("tag.rename:") => {
+                    let rows = mail::folder_rows();
+                    let tags = mail::tag_rows();
+                    self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
+                }
                 _ => {}
             }
         }
