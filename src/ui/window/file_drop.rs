@@ -4,6 +4,31 @@ use crate::ui::files_page::Page;
 use std::path::Path;
 
 const GUIDE: &str = "Drop files on a message you're writing, or in Files.";
+pub(super) const REFUSAL_TIMER: &str = "file-drop-refusal";
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::ui) enum DropSource {
+    Host,
+    #[cfg(any(windows, test))]
+    Web(u64),
+}
+
+#[derive(Default)]
+pub(super) struct DropUi {
+    sources: HashSet<DropSource>,
+    pub(super) refusal: Option<&'static str>,
+}
+
+impl DropUi {
+    pub(super) fn hovered(&self) -> bool { !self.sources.is_empty() }
+
+    fn hover(&mut self, source: DropSource, over: bool) -> bool {
+        let hovered = self.hovered();
+        if over { self.sources.insert(source); }
+        else { self.sources.remove(&source); }
+        hovered != self.hovered()
+    }
+}
 
 #[derive(Debug, PartialEq)]
 enum Destination {
@@ -37,7 +62,6 @@ fn destination(
             Destination::Folder(folder)
         });
     }
-    if at.is_none() { return Destination::NewMessage; }
     match view {
         RailItem::Mail if composer.is_none() => Destination::NewMessage,
         RailItem::Calendar => Destination::Calendar,
@@ -58,34 +82,75 @@ fn import_paths(paths: Vec<PathBuf>, ext: &str) -> (Vec<PathBuf>, bool) {
 }
 
 impl Shell {
-    pub(super) fn file_drop_ready(&self) -> bool {
-        matches!(self.session, Session::Live { .. } | Session::Demo { .. })
-            && !self.signed_out() && !self.account_transition_active() && !self.editor_write_pending()
-            && !self.comp.quitting && !self.popups().any() && !self.composer_modal() && !self.cal_modal()
-            && self.files.picker.is_none() && !self.files_has_preview()
+    pub(super) fn file_drop_refusal(&self) -> Option<&'static str> {
+        if self.account_transition_active() {
+            return Some("Wait for the account change to finish, then drop the files again.");
+        }
+        if self.signed_out() || !matches!(self.session, Session::Live { .. } | Session::Demo { .. }) {
+            return Some("Sign in first, then drop the files again.");
+        }
+        if self.comp.quitting {
+            return Some("mdmail is closing. Reopen it before dropping files.");
+        }
+        if self.editor_write_pending() || self.fm.rename.is_some() {
+            return Some("Finish editing first, then drop the files again.");
+        }
+        if self.composer_modal() {
+            return Some("Answer the message question first, then drop the files again.");
+        }
+        if self.composer.as_ref().is_some_and(|k| k.busy.is_some() || k.sending.is_some()) {
+            return Some("Wait until the composer is ready, then drop the files again.");
+        }
+        let pops = self.popups();
+        if self.menu.is_some() || pops.field_menu {
+            return Some("Close the open menu first, then drop the files again.");
+        }
+        if pops.menu.is_some() || self.ai_settings_popover_open() || self.composer.as_ref().is_some_and(|k| k.writing.is_some()) {
+            return Some("Close the open popover first, then drop the files again.");
+        }
+        if pops.modal {
+            return Some("Close the open dialog first, then drop the files again.");
+        }
+        match self.view {
+            RailItem::Calendar => self.cal.page.as_ref().and_then(|p| p.file_drop_refusal()),
+            RailItem::Contacts if self.contacts.page.as_ref().is_some_and(|p| p.popup_open() || p.busy.is_some()) =>
+                Some("Finish what you’re doing in Contacts, then drop the files again."),
+            _ => self.files_drop_refusal(),
+        }
     }
 
-    pub(in crate::ui) fn file_hover(&mut self, cx: &mut Cx<'_, Msg>, over: bool) {
-        if self.file_drop_hover != over {
-            self.file_drop_hover = over;
+    pub(in crate::ui) fn file_hover(&mut self, cx: &mut Cx<'_, Msg>, source: DropSource, over: bool) {
+        if self.file_drop.hover(source, over) {
             cx.request_redraw_all();
         }
     }
 
-    pub(in crate::ui) fn files_dropped(&mut self, cx: &mut Cx<'_, Msg>, at: Option<(f32, f32)>, paths: Vec<PathBuf>) {
-        self.file_hover(cx, false);
-        if paths.is_empty() || !self.file_drop_ready() { return; }
+    pub(in crate::ui) fn files_dropped(&mut self, cx: &mut Cx<'_, Msg>, source: DropSource, at: Option<(f32, f32)>, paths: Vec<PathBuf>) -> Option<&'static str> {
+        self.file_hover(cx, source, false);
+        if paths.is_empty() { return None; }
+        if let Some(note) = self.file_drop_refusal() {
+            self.file_drop.refusal = Some(note);
+            cx.timer_at(REFUSAL_TIMER, cx.now() + Duration::from_secs(6));
+            cx.request_redraw_all();
+            return Some(note);
+        }
+        if self.file_drop.refusal.take().is_some() { cx.request_redraw_all(); }
         let frame = self.frame(cx);
-        let composer = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|_| self.comp_area(&frame));
+        let composer = self.composer.as_ref().filter(|_| at.is_none() || self.view == RailItem::Mail).map(|_| self.comp_area(&frame));
         let parked = self.parked_drop_hits().filter(|_| self.dock_shown());
         let target = destination(self.view, at, composer, parked, self.files.page.as_ref());
-        let (mut paths, rejected) = regular_paths(paths);
-        if !rejected.is_empty() {
-            self.status = rejected;
-            cx.request_redraw_all();
-            if paths.is_empty() { return; }
-            self.sync_toasts(cx);
-        }
+        let mut paths = if matches!(target, Destination::Composer | Destination::Parked(_) | Destination::NewMessage) {
+            paths
+        } else {
+            let (accepted, rejected) = regular_paths(paths);
+            if !rejected.is_empty() {
+                self.status = rejected;
+                cx.request_redraw_all();
+                if accepted.is_empty() { return None; }
+                self.sync_toasts(cx);
+            }
+            accepted
+        };
         if let Some(ext) = match target {
             Destination::Calendar => Some("ics"),
             Destination::Contacts => Some("vcf"),
@@ -95,7 +160,7 @@ impl Shell {
             (paths, other) = import_paths(paths, ext);
             if other {
                 self.status = GUIDE.into();
-                if paths.is_empty() { return cx.request_redraw_all(); }
+                if paths.is_empty() { cx.request_redraw_all(); return None; }
                 self.sync_toasts(cx);
             }
         }
@@ -103,8 +168,12 @@ impl Shell {
             Destination::Composer => self.compose_attach_paths(cx, None, paths),
             Destination::Parked(id) => self.compose_attach_paths(cx, Some(id), paths),
             Destination::NewMessage => {
-                self.compose_new(cx, "", "", "", "", "");
-                self.compose_attach_paths(cx, None, paths);
+                // Refuse a batch with no regular files before opening a blank draft.
+                if let Err(error) = check_new_attachments(&paths) { self.status = format!("Not attached: {error}"); }
+                else {
+                    self.compose_new(cx, "", "", "", "", "");
+                    self.compose_attach_paths(cx, None, paths);
+                }
             }
             Destination::Folder(cwd) => self.files_upload_paths(cx, cwd, paths),
             Destination::Calendar => {
@@ -122,6 +191,18 @@ impl Shell {
             Destination::Guide => self.status = GUIDE.into(),
         }
         cx.request_redraw_all();
+        None
+    }
+
+    pub(super) fn draw_file_drop_refusal(&self, p: &mut Painter, w: f32, h: f32) {
+        let Some(note) = self.file_drop.refusal else { return };
+        let width = (w - 32.0).min(p.measure(Face::Ui, self.m.text, note) + 28.0);
+        let text_width = (width - 28.0).max(1.0);
+        let height = p.paragraph_height(Face::Ui, self.m.text, text_width, note) + 16.0;
+        let rect = Rect::new((w - width) / 2.0, h - height - 16.0, width, height);
+        let pal = self.col.pal;
+        p.frame(rect, self.m.radius, pal.popup, pal.popup_line);
+        p.paragraph(Face::Ui, self.m.text, rect.x + 14.0, rect.y + 8.0, text_width, note, pal.text);
     }
 
     /// Inject the payload of a host drop for private-desktop probes.
@@ -132,9 +213,23 @@ impl Shell {
             let (Ok(x), Ok(y)) = (first.parse::<f32>(), y.parse::<f32>()) else { return "error invalid drop coordinates".into() };
             (Some((x, y)), paths)
         };
-        self.files_dropped(cx, at, paths.split('|').filter(|p| !p.is_empty()).map(PathBuf::from).collect());
-        "ok".into()
+        let paths = paths.split('|').filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+        self.files_dropped(cx, DropSource::Host, at, paths).unwrap_or("ok").into()
     }
+}
+
+fn check_new_attachments(paths: &[PathBuf]) -> Result<(), String> {
+    let mut failures = Vec::new();
+    for path in paths {
+        match crate::local_file::metadata(path) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                let name = path.file_name().map_or_else(|| "file".into(), |name| name.to_string_lossy());
+                failures.push(format!("{name} ({error})"));
+            }
+        }
+    }
+    Err(failures.join(", "))
 }
 
 fn regular_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, String) {
@@ -172,14 +267,45 @@ mod tests {
         let route = |view, at| destination(view, at, None, std::iter::empty(), None);
         assert_eq!(route(RailItem::Calendar, point), Destination::Calendar);
         assert_eq!(route(RailItem::Contacts, point), Destination::Contacts);
-        assert_eq!(route(RailItem::Calendar, None), Destination::NewMessage);
-        assert_eq!(route(RailItem::Contacts, None), Destination::NewMessage);
+        assert_eq!(route(RailItem::Calendar, None), Destination::Calendar);
+        assert_eq!(route(RailItem::Contacts, None), Destination::Contacts);
         let mut page = Page::new(false);
         page.cwd = "current-folder".into();
         for at in [point, None] {
             assert_eq!(destination(RailItem::Files, at, None, std::iter::empty(), Some(&page)),
                 Destination::Folder("current-folder".into()));
         }
+        for view in [RailItem::Calendar, RailItem::Contacts, RailItem::Files] {
+            let composer = Rect::new(665.0, 40.0, 615.0, 720.0);
+            assert_eq!(destination(view, None, Some(composer), std::iter::empty(), Some(&page)),
+                Destination::Composer);
+        }
+    }
+
+    #[test]
+    fn late_leave_from_another_native_surface_does_not_clear_the_outline() {
+        let mut ui = DropUi::default();
+        let a = DropSource::Web(1);
+        let b = DropSource::Web(2);
+        assert!(ui.hover(DropSource::Host, true));
+        assert!(!ui.hover(DropSource::Host, true), "one enter per dragged path");
+        assert!(!ui.hover(a, true));
+        assert!(!ui.hover(DropSource::Host, false));
+        assert!(!ui.hover(b, true));
+        assert!(!ui.hover(a, false));
+        assert!(ui.hover(b, false));
+        assert!(!ui.hovered());
+    }
+
+    #[test]
+    fn a_switch_and_pending_quit_have_distinct_refusal_notes() {
+        let mut shell = Shell::new(true);
+        shell.session = Session::Demo { account: 0 };
+        shell.switching = true;
+        assert!(shell.file_drop_refusal().unwrap().contains("account change"));
+        shell.switching = false;
+        shell.comp.quitting = true;
+        assert!(shell.file_drop_refusal().unwrap().contains("mdmail is closing"));
     }
 
     #[test]

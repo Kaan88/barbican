@@ -2877,8 +2877,15 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 ## v35-explorer — G-102
 
-- Explorer drops use client coordinates to reach the composer, a parked draft chip, or the Files folder under a row or tile. A drop elsewhere in Mail opens a draft when the composer is closed. With no client point, an open composer takes priority, followed by the current Files folder and a new draft.
+- Explorer drops use client coordinates to reach the composer, a parked draft chip, or the Files folder under a row or tile. A drop elsewhere in Mail opens a draft when the composer is closed. With no client point, an open composer takes priority. Otherwise the current view supplies the default.
 - Attach and Explorer share the upload and its completion. A dropped image is an attachment. Files keeps its conflict review. Calendar reviews the first .ics in a drop, and Contacts can review several .vcf files together. Folders and non-regular files are refused, and the attachment size is checked before reading.
 - Window enter and leave highlight the window. The toolkit needs logical client coordinates during external drag-over to highlight an individual target. Reader WebView2 drops use the same router.
 - Owner hand check on a throwaway demo profile. Drag a file over the window and leave, then drop over an HTML message, a composer body, an expanded reply and a parked chip. Drop a same-name file into Files and on a folder row and tile, then check the conflict choices. Drop .ics and .vcf files into their views, and check the notes for a folder and an unrelated file.
 - Windows passed 2,276 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All 22 probes passed across 12 light and dark captures on unswitched private desktops. Review pairs and the report are in `../review/img/v35-explorer/`. No live account or native Explorer gesture was used.
+
+### Review follow-up
+
+- Each attachment batch tries all its files. Open and parked drafts report failed filenames with their reasons. A parked upload failure keeps mdmail open during quit, and demo Files reports skipped uploads.
+- Windows checks name-surrogate reparse tags on an attribute handle, then opens ordinary data streams for cloud and deduplication filters. WebView2 drops use the child event point and its origin in the app window, with separate hover state for each native surface.
+- A refused drop shows a note above the blocking UI. Calendar guards menus, drags, the task overlay and its editor. A positionless drop uses an open composer in any view or the current view's own default.
+- Windows passed 2,281 unit tests and both integration tests, with 44 ignored. The release built without warnings. All 24 probes passed across 14 private-desktop captures, including parked-upload quit refusal through window Close. See `../review/img/v35-explorer/review-follow-up/`. The native WebView2 drop and cloud-provider hydration still need hand verification.

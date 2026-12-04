@@ -1,0 +1,42 @@
+mock = "shell-toasts"
+theme = "light"
+demo = "mockups"
+steps = [
+    "cal open",
+    "cal view week",
+    "cal more",
+    "drop-files default docs/mockups/assets/team-offsite.ics ?? Close the open menu first",
+    "key Escape",
+    "cal new 2026-11-25T10:00 2026-11-25T11:00 Demo event",
+    "drop-files default docs/mockups/assets/team-offsite.ics ?? Finish editing the calendar first",
+    "cal cancel",
+    "contacts open",
+    "contacts new",
+    "drop-files default docs/mockups/assets/explorer-contact.vcf ?? in Contacts",
+    "contacts cancel",
+    "files open",
+    "files cd fd-offsite",
+    "files select fo-1",
+    "files activate",
+    "files preview state ?? image",
+    "drop-files 750 360 docs/mockups/assets/team-offsite.ics ?? Close the file preview first",
+    "key Escape",
+    "composer new Ada Fernwood <ada.fernwood@example.com>",
+    "composer ai",
+    "drop-files default docs/mockups/assets/team-offsite.ics ?? Close the open popover first",
+    "key Escape",
+    "composer set subject Venue quotes",
+    "composer set body I have attached the quotes.",
+    "composer send",
+    "composer warn ?? no file is attached",
+    "drop-files default docs/mockups/assets/team-offsite.ics ?? Answer the message question first",
+]
+
+[[probe]]
+id = "G102.drop-refusal"
+pkg = "G102"
+kind = "present"
+rect = [400, 730, 900, 792]
+token = "--popup"
+ctol = 2
+min = 750

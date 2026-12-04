@@ -21,6 +21,13 @@ steps = [
     "files conflict keep",
     "files rows ?? team-offsite (1).ics",
     "drop-files 850 650 docs/mockups/assets/team-offsite.ics",
+    "drop-files 850 650 docs/mockups/assets/team-offsite.ics ?? Answer the upload question first",
+    "files conflict skip",
+    "files state ?? 1 skipped (team-offsite.ics)",
+    "pick docs/mockups/assets/missing-upload.pdf",
+    "files tool Upload",
+    "files state ?? 1 skipped (missing-upload.pdf (",
+    "drop-files 850 650 docs/mockups/assets/team-offsite.ics",
     "files conflict state ?? team-offsite.ics",
 ]
 

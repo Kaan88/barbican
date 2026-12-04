@@ -2076,6 +2076,7 @@ impl Shell {
 
     fn compose_attach(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.compose_offline() { return cx.request_redraw_all(); }
+        if self.composer.as_ref().is_some_and(|k| k.sending.is_some()) { return; }
         let Some(files) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
         self.compose_attach_paths(cx, None, files);
     }
@@ -2094,10 +2095,6 @@ impl Shell {
             }
             None => {
                 let Some(k) = self.composer.as_mut() else { return };
-                if k.busy.is_some() || k.sending.is_some() || composer::modal_open(k) {
-                    self.status = "Wait until the composer is ready to attach files.".into();
-                    return cx.request_redraw_all();
-                }
                 k.disarm();
                 (k, compose::draft_account())
             }
@@ -2287,6 +2284,19 @@ impl Shell {
             }
             // park the open composer (a chip at the foot of the mail view), resume chip `n` (0 first)
             "park" => if self.park(cx) { format!("ok parked {}", self.dock.slots.len()) } else { format!("not parked: {}", self.status) },
+            "fixture-parked-upload" if self.demo => {
+                let Some(slot) = self.dock.slots.first() else { return "error no parked draft".into() };
+                let gen = slot.comp.gen;
+                match arg {
+                    "start" => self.dock.upload_started(gen),
+                    "fail" if self.comp.quitting && self.dock.uploading(gen) > 0 => {
+                        self.attachments_landed(cx, gen, Vec::new(), Some("fixture.mkv (upload failed)".into()));
+                        if self.comp.quitting { return "error quit was not refused".into(); }
+                    }
+                    _ => return "error unexpected parked upload state".into(),
+                }
+                "ok".into()
+            }
             "hold-park-save" if self.demo && crate::automation::enabled() => match arg {
                 "on" => { self.demo_out.hold_park_save = true; "ok".into() }
                 "off" => { self.resume_demo_park_saves(cx); "ok".into() }

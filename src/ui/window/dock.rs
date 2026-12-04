@@ -407,21 +407,28 @@ impl Shell {
         self.dock.upload_done(gen);
         let g = parked::resolve_gen(&self.dock.renames, gen);
         let uploading = self.dock.uploading(g) > 0;
-        let note = |k: &mut Composer| match &err {
-            Some(e) => { k.note = format!("Not attached: {e}"); k.note_error = true; }
+        let error_note = err.map(|e| format!("Not attached: {e}"));
+        let note = |k: &mut Composer| match &error_note {
+            Some(e) => { k.note.clone_from(e); k.note_error = true; }
             None => { k.note = if uploading { "Uploading…".into() } else { String::new() }; k.note_error = false; }
         };
         if self.composer.as_ref().is_some_and(|k| k.gen == g) && crate::autosave::gen() == g {
             if let Some(k) = self.composer.as_mut() { note(k); }
             compose::add_attachments(atts);
-            if self.comp.quitting && !uploading && self.composer.as_ref().is_some_and(|k| k.busy.is_none()) {
-                if err.is_some() { self.quit_refused(cx, "Some files could not be attached"); }
-                else { self.compose_save(cx, true); self.quit_when_done(cx); }
+            if self.comp.quitting {
+                if let Some(why) = &error_note { self.quit_refused(cx, why); }
+                else if !uploading && self.composer.as_ref().is_some_and(|k| k.busy.is_none()) {
+                    self.compose_save(cx, true);
+                    self.quit_when_done(cx);
+                }
             }
             return cx.request_redraw_all();
         }
         let Some(id) = self.dock.slots.iter().find(|s| s.comp.gen == g).map(|s| s.id) else { return };
-        if let Some(e) = &err { self.status = format!("Not attached: {e}"); }
+        if let Some(why) = &error_note {
+            if self.comp.quitting { self.quit_refused(cx, why); }
+            else { self.status.clone_from(why); }
+        }
         if atts.is_empty() {
             if let Some(s) = self.dock.slot(id) { note(&mut s.comp); }
             self.quit_when_done(cx);
@@ -856,6 +863,7 @@ impl Shell {
             DockHit::Chip(id) => {
                 let s = self.dock.slots.iter().find(|s| s.id == *id)?;
                 let what = match &s.save { Save::Failed(e) => format!("Not saved ({e}): click to go on writing"), _ => "Go on writing".into() };
+                let what = if s.comp.note.starts_with("Not attached:") { format!("{} · {what}", s.comp.note) } else { what };
                 (format!("dock:{id}"), what)
             }
             DockHit::Close(id) => (format!("dockx:{id}"), "Close (it stays in Drafts)".into()),
@@ -910,9 +918,11 @@ impl Shell {
         let n = self.dock.slots.len();
         for (i, s) in self.dock.slots.iter().enumerate() {
             let label = parked::chip_label(&s.comp.text(composer::Fld::Subject), &s.comp.title);
-            let note = if self.dock.uploading(s.comp.gen) > 0 { Some("Uploading…") } else { parked::chip_note(&s.save) };
+            let attach_error = s.comp.note.starts_with("Not attached:");
+            let note = if self.dock.uploading(s.comp.gen) > 0 { Some("Uploading…") }
+                else if attach_error { Some(s.comp.note.as_str()) } else { parked::chip_note(&s.save) };
             let lw = p.measure(Face::Ui, m.text, &label);
-            let nw = note.map(|t| p.measure(Face::Ui, m.text_small, t) + 8.0).unwrap_or(0.0);
+            let nw = note.map(|t| p.measure(Face::Ui, m.text_small, t).min(CHIP_MAX * 0.53) + 8.0).unwrap_or(0.0);
             let w = (12.0 + 16.0 + 8.0 + lw + nw + 4.0 + CHIP_X + 4.0).min(CHIP_MAX);
             let left = n - i - 1;
             // room for this chip and, when more follow, the "+N" after it
@@ -932,7 +942,7 @@ impl Shell {
             let room = (chip.right() - CHIP_X - 8.0 - nw - tx).max(0.0);
             let drawn = p.text(Face::Ui, m.text, tx, cy, &label, pal.text, room);
             if let Some(t) = note {
-                let ink = if matches!(s.save, Save::Failed(_)) { pal.danger } else { pal.muted };
+                let ink = if attach_error || matches!(s.save, Save::Failed(_)) { pal.danger } else { pal.muted };
                 p.text(Face::Ui, m.text_small, tx + drawn + 8.0, cy, t, ink, nw);
             }
             let xr = Rect::new(chip.right() - CHIP_X - 4.0, cy - CHIP_X / 2.0, CHIP_X, CHIP_X);

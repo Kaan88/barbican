@@ -5,7 +5,7 @@ steps = [
     "contacts open",
     "drop-files 750 360 packaging/icons/mdmail-64.png",
     "shell ?? Drop files on a message you're writing, or in Files.",
-    "drop-files 750 360 docs/mockups/assets/explorer-contact.vcf",
+    "drop-files default docs/mockups/assets/explorer-contact.vcf",
     "contacts import-review ?? 1 contact in explorer-contact.vcf.",
 ]
 

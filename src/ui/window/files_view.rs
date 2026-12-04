@@ -530,6 +530,26 @@ impl Shell {
         self.files_upload_paths(cx, cwd, picked);
     }
 
+    pub(super) fn files_drop_refusal(&self) -> Option<&'static str> {
+        if self.files_has_preview() {
+            Some("Close the file preview first, then drop the files again.")
+        } else if self.files.picker.is_some() {
+            Some("Close the attachment picker first, then drop the files again.")
+        } else if self.view == RailItem::Files {
+            if self.files.upload.is_some() {
+                Some("Answer the upload question first, then drop the files again.")
+            } else if self.files.page.as_ref().is_some_and(Page::popup_open) {
+                Some("Finish editing in Files first, then drop the files again.")
+            } else if self.files.page.as_ref().is_some_and(|p| p.busy.is_some()) {
+                Some("Wait until Files is ready, then drop the files again.")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
     pub(super) fn files_upload_paths(&mut self, cx: &mut Cx<'_, Msg>, cwd: String, paths: Vec<std::path::PathBuf>) {
         let Some(page) = self.files.page.as_ref() else { return };
         if page.busy.is_some() || page.popup_open() {
@@ -642,12 +662,24 @@ impl Shell {
             });
         } else if let transfer::Job::Files(paths) = job {
             let mut changes = 0;
+            let mut skipped = Vec::new();
             let steps = transfer::plan_file_uploads(&names, &target.existing, &target.taken, &choices);
             for (i, (path, step)) in paths.iter().zip(steps).enumerate() {
-                let mime = crate::compose::mime_for(&names[i]);
-                let Ok(meta) = crate::local_file::metadata(path) else { continue };
+                let name = &names[i];
+                if matches!(step, transfer::Step::Skip) {
+                    skipped.push(name.clone());
+                    continue;
+                }
+                let meta = match crate::local_file::metadata(path) {
+                    Ok(meta) => meta,
+                    Err(error) => { skipped.push(format!("{name} ({error})")); continue; }
+                };
                 let size = meta.len();
-                if size > crate::jmap::DEFAULT_MAX_UPLOAD as u64 { continue; }
+                if size > crate::jmap::DEFAULT_MAX_UPLOAD as u64 {
+                    skipped.push(format!("{name} (larger than the server allows)"));
+                    continue;
+                }
+                let mime = crate::compose::mime_for(name);
                 let args = match step {
                     transfer::Step::Skip => continue,
                     transfer::Step::Replace(id) => json!({"update": {id: {"size": size, "mediaType": mime, "blobId": format!("demo-replacement-{}", demo_blob_serial())}}}),
@@ -656,7 +688,11 @@ impl Shell {
                 demo_set(&args);
                 changes += 1;
             }
-            self.files_done(cx, format!("Uploaded {changes} of {} files", names.len()));
+            let mut report = format!("Uploaded {changes} of {} files", names.len());
+            if !skipped.is_empty() {
+                report.push_str(&format!(", {} skipped ({})", skipped.len(), skipped.join(", ")));
+            }
+            self.files_done(cx, report);
         }
     }
 
