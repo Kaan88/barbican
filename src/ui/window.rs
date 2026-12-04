@@ -524,6 +524,11 @@ impl Shell {
 
     pub fn dark(&self) -> bool { self.col.pal.dark }
 
+    fn assistant_frame(&self, area: Rect, preferred: f32) -> (Rect, Rect, Rect) {
+        let other = if self.pane_off { self.m.reader_min } else { self.m.list_min + self.m.reader_min };
+        layout::assistant_frame(area, preferred, other)
+    }
+
     fn frame(&self, cx: &Cx<'_, Msg>) -> Frame {
         let (w, h) = cx.size();
         let mut f = layout::frame(w, h, &self.m, &self.side, &self.list);
@@ -533,10 +538,13 @@ impl Shell {
             f.reader = f.content;
             f.list_grip = Rect::default();
         }
-        if self.ai_visible() {
-            let width = self.ai.preferred_width(self.saved.assistant_width);
-            let other = if self.pane_off { self.m.reader_min } else { self.m.list_min + self.m.reader_min };
-            let (mail, grip, panel) = layout::assistant_frame(f.content, width, other);
+        let assistant_before_park = self.assistant_layout_before_web_park();
+        if self.ai_visible() && !matches!(assistant_before_park, Some(reading::AssistantBeforeLayout::Closed)) {
+            let width = match assistant_before_park {
+                Some(reading::AssistantBeforeLayout::Width(width)) => width,
+                _ => self.ai.preferred_width(self.saved.assistant_width),
+            };
+            let (mail, grip, panel) = self.assistant_frame(f.content, width);
             f.assistant = panel;
             f.assistant_grip = grip;
             if self.pane_off {

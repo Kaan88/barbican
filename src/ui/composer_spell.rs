@@ -23,14 +23,14 @@ pub struct Spelling {
     views: std::collections::VecDeque<(View, Vec<Mark>)>,
 }
 
-pub(super) type Scrollbars = (Option<(Rect, Rect)>, Option<(Rect, Rect)>);
-
 #[derive(PartialEq)]
 struct View {
     area: Rect,
     size: f32,
     scale: f32,
-    bars: Scrollbars,
+    // The document caret and its painted position identify where the text sits in the view,
+    // even when the viewport is too short for a scrollbar or its thumb has not moved a pixel.
+    caret: (usize, Rect),
 }
 
 struct Mark {
@@ -106,9 +106,10 @@ impl Spelling {
         self.issues().get(hit.issue).cloned()
     }
 
-    pub fn draw(&mut self, p: &mut Painter, body: &mut TextArea, area: Area, bars: Scrollbars, ink: Rgb) {
+    pub fn draw(&mut self, p: &mut Painter, body: &mut TextArea, area: Area, caret: Option<Rect>, ink: Rgb) {
         if body.preedit().is_some() || self.issues().is_empty() { return; }
-        let view = View { area: area.rect, size: area.size, scale: p.scale, bars };
+        let Some(caret) = caret else { self.invalidate(); return; };
+        let view = View { area: area.rect, size: area.size, scale: p.scale, caret: (body.caret().0, caret) };
         let existing = self.views.iter().position(|(key, _)| *key == view);
         match existing {
             Some(0) => {}
@@ -255,9 +256,9 @@ mod tests {
         let mut checked = spelling.snapshot(&text);
         checked.issues = text.match_indices("mispelled").map(|(at, word)| at..at + word.len()).collect();
         assert!(spelling.accept(checked));
-        let bars = body.bars(&mut gfx, area);
         let mut bmp = mdshared_text::Bitmap::new(170, 80);
-        spelling.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &mut body, area, bars, [255, 0, 0]);
+        let caret = body.caret_rect(&mut gfx, area);
+        spelling.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &mut body, area, caret, [255, 0, 0]);
         let marks = &spelling.views[0].1;
         assert!(marks.first().is_some_and(|mark| mark.issue > 0));
         let mut expected = Vec::new();
@@ -268,6 +269,39 @@ mod tests {
             marks.iter().map(|m| (m.issue, m.rect)).collect::<Vec<_>>(),
             expected.iter().map(|m| (m.issue, m.rect)).collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn short_viewport_scroll_moves_spelling_marks_without_a_scrollbar() {
+        use mdshared_ui::{gfx::{Face, Gfx}, textarea::Outcome, theme::LIGHT};
+        let text = "mispelled\nrecieved\nhirring";
+        let mut body = TextArea::with_text(text);
+        let area = Area::new(Rect::new(0.0, 0.0, 170.0, 18.0), Face::Ui, 14.0, 1.0);
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(170, 18);
+        let mut spelling = Spelling::default();
+        assert!(spelling.want());
+        let mut checked = spelling.snapshot(text);
+        checked.issues = vec![0..9, 10..18, 19..26].into();
+        assert!(spelling.accept(checked));
+
+        let draw = |body: &mut TextArea, spelling: &mut Spelling, bmp: &mut mdshared_text::Bitmap, gfx: &mut Gfx| {
+            let mut painter = Painter::new(bmp, gfx, 1.0);
+            let caret = body.draw(&mut painter, area, &mdshared_ui::textarea::AreaColors::from_palette(&LIGHT), true, false);
+            let bars = body.bars(painter.gfx, area);
+            assert_eq!(bars, (None, None));
+            spelling.draw(&mut painter, body, area, caret, LIGHT.danger);
+        };
+        draw(&mut body, &mut spelling, &mut bmp, &mut gfx);
+        assert_eq!(spelling.views[0].1[0].issue, 0);
+        assert_eq!(body.wheel(&mut gfx, area, (40.0, 8.0), (0.0, -24.0)), Outcome::Redraw);
+        draw(&mut body, &mut spelling, &mut bmp, &mut gfx);
+        assert_eq!(spelling.views[0].1[0].issue, 1);
+        let top = spelling.views[0].1[0].rect.y;
+        assert_eq!(body.wheel(&mut gfx, area, (40.0, 8.0), (0.0, -2.0)), Outcome::Redraw);
+        draw(&mut body, &mut spelling, &mut bmp, &mut gfx);
+        assert_eq!(spelling.views[0].1[0].issue, 1);
+        assert_eq!(spelling.views[0].1[0].rect.y, top - 2.0);
     }
     #[test]
     fn a_long_paragraph_edit_rechecks_only_surrounding_words() {

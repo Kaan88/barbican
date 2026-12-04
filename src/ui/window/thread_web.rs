@@ -1105,15 +1105,19 @@ impl Shell {
         for w in self.rx.cards.webs.iter_mut() { if w.owner.is_some() { w.release(&bg); } }
     }
 
-    /// A popup just opened over the card pages: capture them before the host parks them.
-    pub(super) fn capture_card_stills(&mut self, cx: &mut Cx<'_, Msg>) {
+    /// Capture the shown card pages before the host parks them. Returns whether every such
+    /// page supplied a still.
+    pub(super) fn capture_card_stills(&mut self, cx: &Cx<'_, Msg>) -> bool {
+        let mut complete = true;
         for w in &self.rx.cards.webs {
             if w.place != Some(Place::Shown) { continue; }
             if let (Some(img), Some(b)) = (w.web.capture(cx), w.owner.as_ref().and_then(|o| self.reader.cards.get_mut(o))) {
                 b.still = Some(img);
+            } else {
+                complete = false;
             }
         }
-        self.reader.card_stills = true;
+        complete
     }
 
     /// The shows of the open message's page and of the card pages, as one number: it changes

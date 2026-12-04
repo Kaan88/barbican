@@ -92,6 +92,22 @@ pub enum Cmd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose { Cover, Shot }
 
+#[derive(Clone, Copy)]
+pub(super) enum AssistantBeforeLayout {
+    Closed,
+    Width(f32),
+}
+
+#[derive(Clone, Copy, Default)]
+enum AssistantWebPark {
+    #[default]
+    Idle,
+    Pending { layout: AssistantBeforeLayout, reader: bool, cards: bool },
+    Parking { layout: AssistantBeforeLayout, frame: Instant },
+    Reflowing { hold_for_drag: bool, frame: Instant },
+    Returning(Instant),
+}
+
 /// The reader's U5 state in the window.
 #[derive(Default)]
 pub struct Rx {
@@ -129,6 +145,7 @@ pub struct Rx {
     /// Keeps the captured pages in the parent bitmap through every damage piece of the frame
     /// that shows the native children again. The host reveals the bitmap before moving them.
     return_stills: Option<Instant>,
+    assistant_web_park: AssistantWebPark,
     /// How the last still was made.
     pub capture: String,
     pub preview: Option<(u64, Purpose)>,
@@ -287,6 +304,34 @@ impl Shell {
         if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); }
     }
 
+    pub(super) fn assistant_layout_before_web_park(&self) -> Option<AssistantBeforeLayout> {
+        match self.rx.assistant_web_park {
+            AssistantWebPark::Pending { layout, .. } | AssistantWebPark::Parking { layout, .. } => Some(layout),
+            _ => None,
+        }
+    }
+
+    /// Opening or widening the assistant exposes a strip of the old native slot. Keep its still
+    /// there while parking, then paint the new layout while the native child is offscreen.
+    pub(super) fn park_web_for_assistant_layout(&mut self, cx: &mut Cx<'_, Msg>, layout: AssistantBeforeLayout) {
+        if self.rx.covered || !self.reader_shown()
+            || matches!(self.rx.assistant_web_park, AssistantWebPark::Pending { .. }) { return; }
+        let reader = self.rx.place == Some(Place::Shown);
+        let cards = self.live_card_page_meets(self.frame(cx).reader);
+        if !reader && !cards { return; }
+        // Only park this layout change with a picture for every visible page.
+        let still = if reader {
+            let Some(image) = self.web.as_ref().and_then(|w| w.capture(cx)) else { return; };
+            Some(image)
+        } else { None };
+        if cards && !self.capture_card_stills(cx) { return; }
+        if let Some(image) = still {
+            self.reader.still = Some(image);
+        }
+        self.rx.assistant_web_park = AssistantWebPark::Pending { layout, reader, cards };
+        cx.request_redraw_all();
+    }
+
     /// Before the frame is drawn: a popup that just opened over the page takes its still first
     /// (`capture_child`, else WebView2's own picture), so the page can be parked under it.
     pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -302,12 +347,38 @@ impl Shell {
         let same_pages = !open && was_covered && self.page_shows() == self.rx.parked_shows;
         let lingering = same_pages && (self.rx.open_last || self.popup_fading());
         self.rx.open_last = open;
-        let covered = open || lingering;
+        let now = cx.now();
+        let resizing = self.ai_resizing();
+        self.rx.assistant_web_park = match self.rx.assistant_web_park {
+            AssistantWebPark::Pending { layout, reader, cards } if self.ai_visible() && !was_covered => {
+                if reader {
+                    self.reader.show_still = true;
+                    self.rx.capture = "capture_child (Parent): assistant layout".into();
+                }
+                if cards { self.reader.card_stills = true; }
+                AssistantWebPark::Parking { layout, frame: now }
+            }
+            AssistantWebPark::Parking { layout, frame } if frame != now => AssistantWebPark::Reflowing {
+                hold_for_drag: matches!(layout, AssistantBeforeLayout::Width(_)), frame: now,
+            },
+            AssistantWebPark::Reflowing { hold_for_drag, frame } if frame != now && !(hold_for_drag && resizing) => {
+                AssistantWebPark::Returning(now)
+            }
+            park @ AssistantWebPark::Returning(frame) if frame == now => park,
+            park @ (AssistantWebPark::Parking { .. } | AssistantWebPark::Reflowing { .. }) => park,
+            _ => AssistantWebPark::Idle,
+        };
+        let assistant_park = matches!(self.rx.assistant_web_park, AssistantWebPark::Parking { .. } | AssistantWebPark::Reflowing { .. });
+        self.reader.crop_stills = matches!(self.rx.assistant_web_park, AssistantWebPark::Reflowing { .. } | AssistantWebPark::Returning(_));
+        if assistant_park && !matches!(self.rx.assistant_web_park, AssistantWebPark::Reflowing { hold_for_drag: true, .. } if resizing) {
+            cx.request_redraw_all();
+        }
+        let covered = open || lingering || assistant_park;
         let shown = self.rx.place == Some(Place::Shown);
         if covered && !was_covered {
             self.rx.parked_shows = self.page_shows();
         }
-        if covered && !was_covered && shown && self.reader.html {
+        if covered && !was_covered && !assistant_park && shown && self.reader.html {
             let img = self.web.as_ref().and_then(|w| w.capture(cx));
             match img {
                 Some(i) => {
@@ -322,7 +393,10 @@ impl Shell {
             }
         }
         if covered {
-            if !was_covered { self.capture_card_stills(cx); }
+            if !was_covered && !assistant_park {
+                self.capture_card_stills(cx);
+                self.reader.card_stills = true;
+            }
             self.rx.return_stills = None;
         } else if same_pages && (self.reader.show_still || self.reader.card_stills && !self.reader.card_slots.is_empty()) {
             // Until WebView2 draws again, the child may show the pixels supplied by the host.
@@ -340,7 +414,10 @@ impl Shell {
     pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame) {
         // parked after its popup closed (`web_before_draw`): the next frame brings the pages (the
         // reader's, the cards', the Files preview's) back once nothing fades over them any more
-        if self.rx.covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
+        if self.rx.covered && !self.rx.open_last && !self.popup_fading()
+            && !matches!(self.rx.assistant_web_park, AssistantWebPark::Parking { .. } | AssistantWebPark::Reflowing { .. }) {
+            cx.request_redraw_all();
+        }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
         let shown = self.reader_shown() && self.view == RailItem::Mail;
         self.place_card_webs(cx, shown);

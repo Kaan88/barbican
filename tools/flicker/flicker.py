@@ -348,24 +348,164 @@ def case_park_changed(r):
     page.close()
 
 
-def case_park_restyle(r):
+def case_park_restyle(r, return_only=False):
     """A page shown again while it stays parked after its menu closed (the theme changes within
     the menu's fade-out), then a second menu at once: it must open over the page in the new theme,
     not over the first menu's still (v32-flicker review). Each trial is its own recording."""
     r.s("open 2")
     time.sleep(2.5)
     page = r.page()
+    dark = r.j("shell")["dark"]
     for k in range(int(os.environ.get("FLICKER_TRIALS", "4"))):
-        theme = "dark" if k % 2 == 0 else "light"
+        theme = "light" if dark else "dark"
         def restyle():
             page.rclick(60, 40); time.sleep(0.6)
             r.s("key escape")
+            if return_only:
+                time.sleep(0.035)
+                if r.j("shell")["menu"] or not r.j("reader")["web"]["covered"]:
+                    raise RuntimeError("theme change must start after menu close with the page still parked")
             r.s(f"theme {theme}")
-            page.rclick(240, 140); time.sleep(0.8)
-            r.s("key escape"); time.sleep(0.7)
+            if return_only:
+                time.sleep(0.75)
+            else:
+                page.rclick(240, 140); time.sleep(0.8)
+                r.s("key escape"); time.sleep(0.7)
         r.record(f"restyle-{k}", restyle)
         time.sleep(1.0)
+        dark = not dark
     page.close()
+
+
+def reader_move_state(r):
+    web = r.j("reader")["web"]
+    if web["place"] != "Shown" or not web["slot"]:
+        raise RuntimeError(f"reader WebView is not shown: {web}")
+    return web["slot"]
+
+
+def web_child_slots(hwnd):
+    """Visible Wry child rectangles in parent client pixels, excluding parked windows."""
+    origin, client = wt.POINT(), wt.RECT()
+    u32.ClientToScreen(wt.HWND(hwnd), ctypes.byref(origin))
+    u32.GetClientRect(wt.HWND(hwnd), ctypes.byref(client))
+    slots = {}
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def child(handle, _):
+        handle = wt.HWND(handle)
+        name = ctypes.create_unicode_buffer(32)
+        u32.GetClassNameW(handle, name, len(name))
+        if name.value == "WRY_WEBVIEW" and u32.IsWindowVisible(handle):
+            rect = wt.RECT()
+            if u32.GetWindowRect(handle, ctypes.byref(rect)):
+                x0 = max(0, rect.left - origin.x)
+                x1 = min(client.right, rect.right - origin.x)
+                y0 = max(0, rect.top - origin.y)
+                y1 = min(client.bottom, rect.bottom - origin.y)
+                if x0 < x1 and y0 < y1:
+                    slots[str(handle.value)] = [x0, y0, x1, y1]
+        return True
+
+    u32.EnumChildWindows(wt.HWND(hwnd), child, 0)
+    return slots
+
+
+def move_trials(r, name, state, step):
+    """Each sampled step moves a shown child. Keep the geometry alongside the frames."""
+    for k in range(int(os.environ.get("FLICKER_TRIALS", "6"))):
+        before = state(r)
+        children_before = web_child_slots(r.hwnd)
+        trial = f"{name}-{k}"
+
+        def move():
+            # Give WGC a stable sample on either side even for one-draw changes, such as wheel.
+            # These rail hovers do not touch a reader child or its exposed strip.
+            r.s("hover 26 105")
+            time.sleep(0.22)
+            r.s("rec mark slot-before " + json.dumps(before, separators=(",", ":")))
+            step(k)
+            time.sleep(0.45)
+            after = state(r)
+            children_after = web_child_slots(r.hwnd)
+            if before == after or not any(children_after.get(h, slot) != slot for h, slot in children_before.items()):
+                raise RuntimeError(f"{trial}: the child did not move: {before}")
+            r.s("rec mark slot-after " + json.dumps(after, separators=(",", ":")))
+            (r.out / trial / "slots.json").write_text(json.dumps({
+                "before": before, "after": after,
+                "children_before": children_before, "children_after": children_after,
+            }))
+            r.s("hover 500 66")
+
+        r.record(trial, move)
+
+
+def open_move_reader(r):
+    r.s("open 2")
+    time.sleep(2.5)
+    r.page().close()
+
+
+def drag_step(r, start, end, y):
+    r.s(f"down {start} {y}")
+    r.s(f"hover {end} {y}")
+    time.sleep(0.12)
+    r.s(f"up {end} {y}")
+
+
+def case_web_splitters(r):
+    open_move_reader(r)
+
+    def split(k, list_pane):
+        shell = r.j("shell")
+        x = 52 + int(shell["sidebar"].split(":")[1])
+        if list_pane:
+            x += int(shell["list"].split(":")[1])
+        drag_step(r, x, x + (48 if k % 2 == 0 else -48), 420)
+
+    move_trials(r, "list-splitter", reader_move_state, lambda k: split(k, True))
+    move_trials(r, "sidebar-splitter", reader_move_state, lambda k: split(k, False))
+
+
+def case_web_sidebar(r):
+    open_move_reader(r)
+    move_trials(r, "sidebar-fold", reader_move_state,
+                lambda k: r.s("fold on" if k % 2 == 0 else "fold off"))
+
+
+def case_web_assistant(r):
+    open_move_reader(r)
+    move_trials(r, "assistant-toggle", reader_move_state, lambda _: r.s("key ctrl+shift+y"))
+    if not r.j("assistant state")["open"]:
+        r.s("assistant open")
+        time.sleep(0.6)
+
+    def resize(k):
+        x = round(1280 - r.j("assistant state")["width"])
+        drag_step(r, x, x + (64 if k % 2 == 0 else -64), 420)
+
+    move_trials(r, "assistant-resize", reader_move_state, resize)
+
+
+def case_web_card_scroll(r):
+    r.s("open 8")
+    time.sleep(2.5)
+    ids = [card["id"] for card in r.j("reader")["conv"]["cards"]]
+    card_id = next(i for i in ids if i.endswith("-m104"))
+    r.s(f"thread {ids.index(card_id)}")
+    time.sleep(2.0)
+    r.page("Hi Robin").close()
+
+    def state(run):
+        conv = run.j("reader")["conv"]
+        card = next(c for c in conv["cards"] if c["id"] == card_id)
+        web = next(p for p in conv["pages"] if p["owner"] == card_id)
+        if web["place"] != "Shown" or not card["screen"]:
+            raise RuntimeError(f"card WebView is not shown: {web}")
+        return {"screen": card["screen"], "scroll": conv["scroll"], "clip": web["at"]}
+
+    move_trials(r, "card-scroll", state,
+                lambda k: r.s(f"wheel 1100 650 0 {(-44 if k % 2 == 0 else 44)}"))
 
 
 def case_theme_reader(r):
@@ -529,6 +669,11 @@ CASES = {
     "park-repeat": ("mockups-html", case_park_repeat),
     "park-changed": ("mockups-html", case_park_changed),
     "park-restyle": ("mockups-html", case_park_restyle),
+    "park-restyle-return": ("mockups-html", lambda r: case_park_restyle(r, return_only=True)),
+    "web-splitters": ("mockups-html", case_web_splitters),
+    "web-sidebar": ("mockups-html", case_web_sidebar),
+    "web-assistant": ("mockups-html", case_web_assistant),
+    "web-card-scroll": ("mockups-html", case_web_card_scroll),
     "theme-reader": ("mockups-html", case_theme_reader),
     "theme-repeat": ("mockups-html", case_theme_repeat),
     "theme-card": ("mockups-html", case_theme_card),
