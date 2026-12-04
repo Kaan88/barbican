@@ -915,6 +915,49 @@ pub fn html_text(h: &str) -> String {
     to_text(&d)
 }
 
+/// Text for a reader without a WebView. A link contributes its target once, even when the
+/// label spans several inline elements.
+pub(crate) fn reader_text(html: &str) -> String {
+    fn finish_link(out: &mut String, link: Option<(usize, String)>) {
+        let Some((start, url)) = link else { return };
+        let label = out[start..].trim();
+        if label == url { return; }
+        if label.is_empty() {
+            out.push_str(&url);
+        } else {
+            let end = out.trim_end().len();
+            out.insert_str(end, &format!(" ({url})"));
+        }
+    }
+
+    let mut out = String::new();
+    let mut link = None;
+    for token in tokenize(html) {
+        match token {
+            Tok::Text(text) => out.push_str(&text.replace('\u{a0}', " ")),
+            Tok::Open { name, attrs, .. } if name == "a" => {
+                finish_link(&mut out, link.take());
+                link = attr(&attrs, "href").map(str::trim).filter(|url| !url.is_empty())
+                    .map(|url| (out.len(), url.to_owned()));
+            }
+            Tok::Close(name) if name == "a" => finish_link(&mut out, link.take()),
+            Tok::Open { name, .. } if matches!(name.as_str(), "br" | "li") => out.push('\n'),
+            Tok::Close(name) if matches!(name.as_str(), "p" | "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => out.push('\n'),
+            _ => {}
+        }
+    }
+    finish_link(&mut out, link);
+    let mut text = String::new();
+    for line in out.trim().lines().map(str::trim) {
+        if !line.is_empty() || !text.ends_with("\n\n") {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
 /// The look of a quote's blockquote: Gmail's own, so Gmail folds it.
 // overflow-x:auto keeps whatever the original paints inside the quote's box (a wide table scrolls)
 pub const QUOTE_STYLE: &str = "margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto";

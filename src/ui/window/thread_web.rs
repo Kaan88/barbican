@@ -27,6 +27,34 @@ const SPARE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 /// The most card bodies fetched at once.
 const LOADS_MAX: usize = 3;
 
+/// Keep already assigned pages, then fill the remaining slots in conversation order.
+fn plan_card_pages<'a>(mut ready: Vec<String>, owners: impl Iterator<Item = &'a str>, capacity: usize) -> Vec<String> {
+    let owners: HashSet<_> = owners.collect();
+    ready.sort_by_key(|id| !owners.contains(id.as_str()));
+    ready.truncate(capacity);
+    ready
+}
+
+struct CardPreview {
+    owner: String,
+    show: u64,
+}
+
+impl CardPreview {
+    fn matches(&self, owner: Option<&str>, show: u64) -> bool {
+        owner == Some(self.owner.as_str()) && show == self.show
+    }
+}
+
+fn card_input_current(event: &WebEvent, input_show: u64, live_show: Option<u64>) -> bool {
+    let show = match event {
+        WebEvent::Link(_) | WebEvent::Key { .. } => input_show,
+        WebEvent::Body(hit) => hit.seq,
+        _ => return true,
+    };
+    show != 0 && live_show == Some(show)
+}
+
 /// One card page.
 pub(super) struct CardWeb {
     web: MailWeb,
@@ -67,8 +95,8 @@ pub struct Pool {
     /// The open message's page: in a conversation (what was told) and its scroll.
     main_conv: bool,
     main_at: f32,
-    /// Card pictures asked for a screenshot: (tag, request).
-    shots: HashSet<(u32, u64)>,
+    /// Card pictures asked for a screenshot, keyed by (tag, request).
+    shots: HashMap<(u32, u64), CardPreview>,
     /// What answering a card waits for: (message, kind) once its body lands.
     then: Option<(String, Kind)>,
     /// A draft card's body on its way (it opens the composer when it lands).
@@ -868,6 +896,7 @@ impl Shell {
                     b.head.avatar_sender.id = id.into();
                 }
                 self.rx.cards.prepared.insert(id.to_string(), prep);
+                self.update_card_page_intents();
                 if self.rx.cards.draft.as_deref() == Some(id) {
                     self.rx.cards.draft = None;
                     if self.composer.is_none() && self.draft_is_ours(id) && crate::compose::composer_draft(&m) { self.compose_draft(cx, &m); }
@@ -891,7 +920,7 @@ impl Shell {
     // ---------------- the pages ----------------
 
     /// What card page `tag` said.
-    pub(crate) fn card_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, ev: WebEvent) {
+    pub(crate) fn card_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, show: u64, ev: WebEvent) {
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..)) {
@@ -901,6 +930,8 @@ impl Shell {
             }) { return; }
         }
         let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.tag == tag) else { return };
+        let live_show = (w.owner.is_some() && w.seq == w.web.seq()).then_some(w.seq);
+        if !card_input_current(&ev, show, live_show) { return; }
         match ev {
             WebEvent::FileNavigationFailed(_) => {}
             WebEvent::Shell => { w.shell = true; w.web.shell_loaded(); }
@@ -916,10 +947,12 @@ impl Shell {
             }
             WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { cx.request_redraw_all(); } }
             WebEvent::Preview(n, res) => {
-                if !self.rx.cards.shots.remove(&(tag, n)) { return; }
-                let owner = w.owner.clone();
-                if let (Some(img), Some(b)) = (res.ok().and_then(|png| image::load_from_memory(&png).ok()).map(|i| i.to_rgba8()), owner.and_then(|o| self.reader.cards.get_mut(&o))) {
-                    b.still = Some((img.width(), img.height(), img.into_raw()));
+                let Some(request) = self.rx.cards.shots.remove(&(tag, n)) else { return };
+                if request.matches(w.owner.as_deref(), w.seq) {
+                    let image = res.ok().and_then(|png| image::load_from_memory(&png).ok()).map(|i| i.to_rgba8());
+                    if let (Some(img), Some(b)) = (image, self.reader.cards.get_mut(&request.owner)) {
+                        b.still = Some((img.width(), img.height(), img.into_raw()));
+                    }
                 }
                 self.card_shots_flush(cx);
             }
@@ -965,13 +998,31 @@ impl Shell {
         self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)).map(|w| &w.web)
     }
 
-    /// Reconcile the pool with the expanded HTML cards. A card showing fallback text stays
-    /// eligible for the next available page.
-    fn card_pages(&mut self, cx: &mut Cx<'_, Msg>) {
-        let want: Vec<String> = self.reader.other_open().into_iter().filter(|id| {
+    /// Which expanded HTML cards can get a page. A full pool leaves the rest eligible
+    /// for promotion when one of its owners closes.
+    fn planned_card_pages(&self, open: &[String]) -> Vec<String> {
+        let ready = open.iter().filter(|&id| {
             self.reader.cards.get(id).is_some_and(|b| b.state == rp::Shown::Ready)
                 && self.rx.cards.prepared.get(id).is_some_and(|p| p.html.is_some())
-        }).collect();
+        }).cloned().collect();
+        let capacity = if self.cards_web_ok() { POOL_MAX } else { self.rx.cards.webs.len() };
+        plan_card_pages(ready, self.rx.cards.webs.iter().filter_map(|w| w.owner.as_deref()), capacity)
+    }
+
+    /// Set the render path before painting, including for cached bodies and pages that are
+    /// still being created. The allocator consumes this same plan after drawing.
+    pub(super) fn update_card_page_intents(&mut self) {
+        let open = self.reader.other_open();
+        let planned = self.planned_card_pages(&open);
+        for id in open {
+            if let Some(body) = self.reader.cards.get_mut(&id) {
+                body.html = planned.contains(&id);
+            }
+        }
+    }
+
+    fn card_pages(&mut self, cx: &mut Cx<'_, Msg>) {
+        let want = self.planned_card_pages(&self.reader.other_open());
         let bg = crate::mailview::reader_bg();
         let prefs = settings::snapshot();
         let mut layout_changed = false;
@@ -1004,7 +1055,11 @@ impl Shell {
                 Some(k) => k,
                 None if self.rx.cards.webs.len() < POOL_MAX && self.cards_web_ok() => match self.new_card_web(cx) {
                     Some(k) => k,
-                    None => break,
+                    None => {
+                        self.update_card_page_intents();
+                        cx.request_redraw_all();
+                        break;
+                    }
                 },
                 // The remaining cards show fallback text until a page frees.
                 None => break,
@@ -1018,7 +1073,7 @@ impl Shell {
             w.owner = Some(id.clone());
             w.bg = bg.clone();
             w.at = 0.0;
-            if let Some(b) = self.reader.cards.get_mut(&id) { b.html = true; b.images_blocked = blocked; }
+            if let Some(b) = self.reader.cards.get_mut(&id) { b.images_blocked = blocked; }
             layout_changed = true;
         }
         if layout_changed { cx.request_redraw_all(); }
@@ -1147,8 +1202,10 @@ impl Shell {
     /// True: the shot waits for them.
     pub(super) fn card_shots_wait(&mut self) -> bool {
         for w in self.rx.cards.webs.iter_mut() {
-            if w.place != Some(Place::Shown) || w.owner.is_none() { continue; }
-            if let Ok(n) = w.web.preview() { self.rx.cards.shots.insert((w.tag, n)); }
+            let Some(owner) = w.owner.as_ref().filter(|_| w.place == Some(Place::Shown)) else { continue };
+            if let Ok(n) = w.web.preview() {
+                self.rx.cards.shots.insert((w.tag, n), CardPreview { owner: owner.clone(), show: w.seq });
+            }
         }
         if !self.rx.cards.shots.is_empty() { self.reader.card_stills = true; }
         !self.rx.cards.shots.is_empty()
@@ -1251,10 +1308,10 @@ impl Shell {
             ("web-key", r) => {
                 let (id, key) = r.split_once(' ').unwrap_or_default();
                 let Some(event @ WebEvent::Key { .. }) = webview::page_key(key) else { return "usage: thread web-key ID KEY".into(); };
-                let Some(tag) = self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)).map(|w| w.tag) else {
+                let Some((tag, show)) = self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)).map(|w| (w.tag, w.seq)) else {
                     return "no expanded HTML card".into();
                 };
-                self.card_web_event(cx, tag, event);
+                self.card_web_event(cx, tag, show, event);
                 "ok".into()
             }
             ("key", k) => {
@@ -1272,6 +1329,61 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_html_card_reserves_a_page_before_it_draws() {
+        let ready = || ["new", "a", "b", "c", "d", "e", "f"].map(String::from).to_vec();
+        assert!(plan_card_pages(ready(), ["a", "b", "c", "d", "e"].into_iter(), POOL_MAX).contains(&"new".into()));
+        assert!(!plan_card_pages(ready(), ["a", "b", "c", "d", "e", "f"].into_iter(), POOL_MAX).contains(&"new".into()));
+        assert!(plan_card_pages(ready(), std::iter::empty(), 0).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_ready_card_uses_the_html_path_before_the_pool_has_created_a_view() {
+        let mut shell = Shell::new(true);
+        let messages = vec![json!({"id": "card"}), json!({"id": "main"})];
+        let (cards, main) = cards_of("main", &messages);
+        let mut conversation = Conv::new(cards, &main);
+        conversation.expand_all();
+        shell.reader.conv = Some(conversation);
+        let mut body = CardBody::loading(Head::default());
+        body.landed(Arc::new(json!({"id": "card", "preview": "Fallback"})), &[], true);
+        shell.reader.cards.insert("card".into(), body);
+        shell.rx.cards.prepared.insert("card".into(), crate::Prepared {
+            html: Some("<p>Page</p>".into()), text: "Fallback".into(), remote: false, sanitized: String::new(),
+        });
+
+        shell.update_card_page_intents();
+        let card = &shell.reader.cards["card"];
+        assert!(card.html && !card.page_shown && shell.rx.cards.webs.is_empty());
+
+        shell.rx.cards.error = Some("WebView unavailable".into());
+        shell.update_card_page_intents();
+        assert!(!shell.reader.cards["card"].html);
+    }
+
+    #[test]
+    fn card_input_rejects_links_menus_and_keys_from_previous_shows() {
+        let link = WebEvent::Link("https://example.test".into());
+        let key = webview::page_key("|Delete").unwrap();
+        let menu = WebEvent::Body(crate::ui::body_menu::parse(r#"{"s":7}"#).unwrap());
+        for event in [link, key, menu] {
+            assert!(card_input_current(&event, 7, Some(7)));
+            assert!(!card_input_current(&event, 7, Some(8)));
+            assert!(!card_input_current(&event, 7, None));
+        }
+        assert!(!card_input_current(&WebEvent::Link(String::new()), 0, Some(0)));
+    }
+
+    #[test]
+    fn card_preview_belongs_to_the_original_owner_and_show() {
+        let request = CardPreview { owner: "original".into(), show: 3 };
+        assert!(request.matches(Some("original"), 3));
+        assert!(!request.matches(Some("new"), 3));
+        assert!(!request.matches(Some("original"), 4));
+        assert!(!request.matches(None, 3));
+    }
 
     #[test]
     fn the_line_about_what_is_left_out() {

@@ -10,7 +10,7 @@
 //! policy ([`link_action`]: the browser for web links, the composer for mailto, nothing while the
 //! message's links are off).
 //!
-//! Keys: the page posts the app's single-key shortcuts (`key:flags|key`, [`page_key`]); keys
+//! Keys: the page posts the app's single-key shortcuts (`key:show:flags|key`, [`page_key`]); keys
 //! with Ctrl, the F keys and Escape come from the controller's `AcceleratorKeyPressed`
 //! ([`accel_key`]) and are kept from the page, so F6 leaves the view and the shortcuts work
 //! while it has the keyboard.
@@ -167,6 +167,14 @@ pub fn navigation(url: &str, locked: bool, links_off: bool) -> (bool, Option<Str
     }
 }
 
+#[cfg(test)]
+#[test]
+fn page_input_keeps_the_source_show_separate_from_the_payload() {
+    assert_eq!(page_input("7:https://example.test/path"), Some((7, "https://example.test/path")));
+    assert_eq!(page_input("4:s|ArrowUp"), Some((4, "s|ArrowUp")));
+    assert_eq!(page_input("s|ArrowUp"), None);
+}
+
 /// A key the page posted (`flags|key`: c Ctrl, s Shift, a Alt, r repeat).
 pub fn page_key(spec: &str) -> Option<WebEvent> {
     let (flags, key) = spec.split_once('|')?;
@@ -189,6 +197,13 @@ pub fn page_key(spec: &str) -> Option<WebEvent> {
     };
     let mods = Mods { ctrl: flags.contains('c'), shift: flags.contains('s'), alt: flags.contains('a'), ..Mods::default() };
     Some(WebEvent::Key { name, mods, repeat: flags.contains('r') })
+}
+
+/// The shell identifies the show that produced an input, before it is queued to the window.
+#[cfg(any(windows, test))]
+fn page_input(spec: &str) -> Option<(u64, &str)> {
+    let (show, payload) = spec.split_once(':')?;
+    Some((show.parse().ok()?, payload))
 }
 
 fn page_code(json: &str) -> Option<WebEvent> {
@@ -309,11 +324,13 @@ mod imp {
 
     /// What view `tag` said goes to the window: the reader's own view is 0, a conversation card's
     /// page has its own number (`window/thread_web.rs`).
-    fn send_from(tag: u32, ev: WebEvent) {
+    fn send_from(tag: u32, ev: WebEvent) { send_input(tag, 0, ev); }
+
+    fn send_input(tag: u32, show: u64, ev: WebEvent) {
         match tag {
             0 => post::hop(move |sh, cx| sh.web_event(cx, ev)),
             tag if tag & FILES_TAG != 0 => post::hop(move |sh, cx| sh.files_web_event(cx, tag, ev)),
-            _ => post::hop(move |sh, cx| sh.card_web_event(cx, tag, ev)),
+            _ => post::hop(move |sh, cx| sh.card_web_event(cx, tag, show, ev)),
         };
     }
 
@@ -500,6 +517,7 @@ mod imp {
         pending: Vec<String>,
         seq: u64,
         previews: u64,
+        card_show: Rc<Cell<(u64, u64)>>,
         /// 0 for the reader's own view, else the conversation card's number.
         tag: u32,
         /// A card page's links are off (its message was reported as phishing).
@@ -652,7 +670,11 @@ mod imp {
 
         /// A conversation card's page (v29-thread): the same locked-down view, its events tagged
         /// `tag` (never 0) and its height its own (`WebEvent::Height`).
-        pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> { Self::create_with(cx, tag.max(1)) }
+        pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> {
+            let mut web = Self::create_with(cx, tag.max(1))?;
+            web.run("window.__bb.card()".into());
+            Ok(web)
+        }
 
         pub fn create_file(cx: &mut Cx<'_, Msg>) -> Result<MailWeb, String> {
             Self::create_with(cx, FILES_TAG)
@@ -671,6 +693,11 @@ mod imp {
             let key_file = file.clone();
             let file_undo = Rc::new(Cell::new(false));
             let app_undo = file_undo.clone();
+            // Native accelerators have no document payload. Stamp them with the last
+            // acknowledged show, and disable that stamp while the card changes owner.
+            let card_show = Rc::new(Cell::new((0u64, 0u64)));
+            let ipc_show = card_show.clone();
+            let key_show = card_show.clone();
             let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
             let builder = WebViewBuilder::new_with_web_context(&mut ctx);
             let builder = if let Some(content) = file.clone() {
@@ -728,7 +755,12 @@ mod imp {
                     let b = req.body().as_str();
                     let ev = if b == "shell" { Some(WebEvent::Shell) }
                         else if let Some(n) = b.strip_prefix("ready:") { n.parse().ok().map(WebEvent::Ready) }
-                        else if let Some(n) = b.strip_prefix("revealed:") { n.parse().ok().map(WebEvent::Revealed) }
+                        else if let Some(n) = b.strip_prefix("revealed:") {
+                            n.parse().ok().map(|n| {
+                                if ipc_show.get().0 == n { ipc_show.set((n, n)); }
+                                WebEvent::Revealed(n)
+                            })
+                        }
                         // a card's page keeps its own height
                         else if let (true, Some(m)) = (tag != 0, b.strip_prefix("height:").or_else(|| b.strip_prefix("resize:"))) {
                             super::parse_measure(m).map(|(s, h, w)| WebEvent::Height(s, h, w))
@@ -736,7 +768,18 @@ mod imp {
                         // the first height comes before `revealed`; a later one (images, a resize) redraws
                         else if let Some(m) = b.strip_prefix("height:") { super::measured(m); None }
                         else if let Some(m) = b.strip_prefix("resize:") { super::measured(m).map(WebEvent::Revealed) }
-                        else if let Some(k) = b.strip_prefix("key:") { super::page_key(k) }
+                        else if let Some(k) = b.strip_prefix("key:") {
+                            if let Some((show, key)) = super::page_input(k) {
+                                if let Some(event) = super::page_key(key) { send_input(tag, show, event); }
+                            }
+                            None
+                        }
+                        else if let (true, Some(u)) = (tag != 0 && tag & FILES_TAG == 0, b.strip_prefix("link:")) {
+                            if let Some((show, url)) = super::page_input(u) {
+                                send_input(tag, show, WebEvent::Link(url.into()));
+                            }
+                            None
+                        }
                         else if let Some(j) = b.strip_prefix("ctx:") { crate::ui::body_menu::parse(j).map(WebEvent::Body) }
                         else if let Some(j) = b.strip_prefix("code:") { super::page_code(j) }
                         else if let Some(d) = b.strip_prefix("wheel:") { super::parse_wheel(d).map(WebEvent::Wheel) }
@@ -750,7 +793,7 @@ mod imp {
                     }
                     let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
                     let (allow, link) = super::navigation(&url, lock.get(), off);
-                    if let Some(u) = link { send_from(tag, WebEvent::Link(u)); }
+                    if let (0, Some(u)) = (tag, link) { send_from(tag, WebEvent::Link(u)); }
                     allow
                 })
                 .with_new_window_req_handler(move |url, _| {
@@ -758,7 +801,7 @@ mod imp {
                     if let Some(file) = &popup_file {
                         let file = content(file);
                         if file.document() && popup_ready.get() { send_from(file.tag(), WebEvent::Link(url)); }
-                    } else { send_from(tag, WebEvent::Link(url)); }
+                    } else if tag == 0 { send_from(tag, WebEvent::Link(url)); }
                     NewWindowResponse::Deny
                 })
                 .build_as_child(cx.window())
@@ -782,7 +825,8 @@ mod imp {
                     let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
                     // SAFETY: as above.
                     unsafe { args.PhysicalKeyStatus(&mut status)?; args.SetHandled(true)?; }
-                    send_from(key_file.as_ref().map_or(0, |file| content(file).tag()), WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
+                    let source = key_file.as_ref().map_or(tag, |file| content(file).tag());
+                    send_input(source, key_show.get().1, WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
                 }
                 Ok(())
             }));
@@ -798,7 +842,7 @@ mod imp {
             drop_hwnd.set(HWND(hwnd.0 as _));
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
             let id = cx.register_child_with_bounds(raw, adapter.clone()).map_err(|e| format!("{e:?}"))?;
-            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, drop_source, locked, pending: Vec::new(), seq: 0, previews: 0, tag, links_off, file, file_undo })
+            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, drop_source, locked, pending: Vec::new(), seq: 0, previews: 0, card_show, tag, links_off, file, file_undo })
         }
 
         pub fn set_file_undo(&self, enabled: bool) { self.file_undo.set(enabled); }
@@ -889,6 +933,7 @@ mod imp {
         /// Loads a message page (hidden until laid out). Answers its show number.
         pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
             self.seq += 1;
+            self.card_show.set((self.seq, 0));
             let js = format!("window.__bb.show({},{},{},{},{})", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
                 serde_json::Value::from(crate::mailview::mail_sandbox(script)), serde_json::json!(crate::search_ui::body_terms()));
             self.run(js);
@@ -899,6 +944,7 @@ mod imp {
         /// Shows the open message again (new colours), at the scroll position it had.
         pub fn reshow(&mut self, html: &str, script: bool, bg: &str) -> u64 {
             self.seq += 1;
+            self.card_show.set((self.seq, 0));
             let js = format!("window.__bb.show({},{},{},{},{});window.__bb.keep()", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
                 serde_json::Value::from(crate::mailview::mail_sandbox(script)), serde_json::json!(crate::search_ui::body_terms()));
             self.run(js);
@@ -915,6 +961,7 @@ mod imp {
         /// The view shows nothing.
         pub fn blank(&mut self, bg: &str) {
             self.seq += 1;
+            self.card_show.set((self.seq, 0));
             if self.tag == 0 { super::shown(self.seq); }
             self.run(format!("window.__bb.blank({})", serde_json::Value::from(bg)));
         }

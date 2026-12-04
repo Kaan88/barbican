@@ -2,13 +2,18 @@ mock = "mail-assistant"
 theme = "dark"
 demo = "mockups"
 steps = [
+  "pane off",
   "open 0",
+  "shell ?? \"reading\":true",
   "sleep 0.4",
   "assistant open",
   "sleep 0.3",
   "click 1233 107",
   "assistant state ?? \"settings_popover\":true",
   "assistant state ?? \"settings_focus\":\"Some(AssistantSetting(Provider))\"",
+  "key Alt+Left",
+  "shell ?? \"reading\":true",
+  "assistant state ?? \"settings_popover\":true",
   "key Enter",
   "assistant state ?? \"menu\":true",
   "key Escape",
@@ -51,6 +56,8 @@ steps = [
   "key Enter",
   "settings state ?? \"tab\":\"ai\"",
   "settings close",
+  "pane right",
+  "open 0",
   "assistant open",
   "sleep 0.3",
   "assistant send Summarize the project update.",
