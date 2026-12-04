@@ -276,9 +276,10 @@ mod imp {
     use std::rc::{Rc, Weak};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetForegroundWindow, IsChild, SetWindowPos,
+        GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, IsChild, SetWindowPos,
         SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     };
     use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -293,7 +294,7 @@ mod imp {
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-    use winit::raw_window_handle::{RawWindowHandle, Win32WindowHandle};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle};
     use wry::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
     use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
@@ -665,7 +666,40 @@ mod imp {
             let builder = if let Some(content) = file.clone() {
                 builder.with_https_scheme(true).with_custom_protocol("mdmail-file".into(), move |_, req| file_response(&content, req))
             } else { builder.with_html(crate::mailview::shell_html()) };
+            let hwnd = cx.window().window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+                _ => None,
+            });
             let view = builder
+                // WebView2 has its own drop target. Keep external files out of HTML and route
+                // reader drops with the same client coordinates as drops on the host window.
+                .with_drag_drop_handler(move |event| {
+                    use wry::DragDropEvent;
+                    if tag == FILES_TAG { return true; }
+                    match event {
+                        DragDropEvent::Enter { .. } => { post::hop(|sh, cx| sh.file_hover(cx, true)); }
+                        DragDropEvent::Leave => { post::hop(|sh, cx| sh.file_hover(cx, false)); }
+                        DragDropEvent::Drop { paths, .. } => {
+                            let point = hwnd.and_then(|hwnd| {
+                                let mut point = POINT::default();
+                                // Sample while OLE is delivering the drop. The later UI message
+                                // may run after Explorer has moved the cursor.
+                                unsafe {
+                                    (GetCursorPos(&mut point).is_ok() && ScreenToClient(hwnd, &mut point).as_bool())
+                                        .then_some(point)
+                                }
+                            });
+                            post::hop(move |sh, cx| {
+                                let (w, h) = cx.size();
+                                let at = point.map(|p| (p.x as f32 / cx.scale(), p.y as f32 / cx.scale()))
+                                    .filter(|&(x, y)| x >= 0.0 && y >= 0.0 && x < w && y < h);
+                                sh.files_dropped(cx, at, paths);
+                            });
+                        }
+                        _ => {}
+                    }
+                    true
+                })
                 .with_visible(false)
                 .with_focused(false)
                 .with_devtools(false)

@@ -12,6 +12,7 @@ mod centre;
 mod assistant_panel;
 mod composing;
 mod dock;
+mod file_drop;
 mod contacts_view;
 mod admin_view;
 mod files_view;
@@ -290,6 +291,7 @@ pub struct Shell {
     caret_blink_bg: bool,
     shots: Vec<(PathBuf, Sender<String>)>,
     status: String,
+    file_drop_hover: bool,
     /// The status line's text as toasts (`window/toasts.rs`).
     toasts: toasts::Toasts,
     /// The tooltip of the control under the pointer or the keyboard (`window/tips.rs`).
@@ -504,6 +506,7 @@ impl Shell {
             caret_blink_bg: false,
             shots: Vec::new(),
             status: String::new(),
+            file_drop_hover: false,
             toasts: toasts::Toasts::new(),
             tips: tips::Tips::default(),
             dock: dock::Dock::default(),
@@ -3114,6 +3117,14 @@ impl Shell {
             if !matches!(cmd, "shell" | "screenshot") { return Some("Account change in progress.".into()); }
         }
         let num = |s: Option<&str>| s.and_then(|v| v.parse::<f32>().ok());
+        if cmd == "drop-files" && self.demo { return Some(self.file_drop_command(cx, rest)); }
+        if cmd == "drop-hover" && self.demo {
+            return Some(match rest {
+                "enter" | "leave" => { self.file_hover(cx, rest == "enter"); "ok".into() }
+                "state" => format!("hover {}", self.file_drop_hover),
+                _ => "usage: drop-hover enter|leave|state".into(),
+            });
+        }
         if super::framerec::recording() { super::framerec::event(&format!("cmd {}", line.trim())); }
         if cmd == "rec" { return Some(super::framerec::command(rest)); }
         if cmd == "fixture-contacts-reload" && self.demo {
@@ -4299,6 +4310,18 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // The recorder must never see paths dragged in from the desktop.
+        match event {
+            Event::FilesDropped(drop) => {
+                self.files_dropped(cx, drop.at, drop.paths);
+                self.after(cx);
+                return;
+            }
+            Event::FileHovered(_) => { self.file_hover(cx, true); return; }
+            Event::FileHoverCancelled => { self.file_hover(cx, false); return; }
+            Event::FileDropped(_) => return,
+            _ => {}
+        }
         if self.editor_write_pending() {
             if matches!(event, Event::Resize { .. } | Event::Scale(_)) { cx.request_redraw_all(); }
             return;
@@ -5021,6 +5044,9 @@ impl App for Shell {
         match super::caret::end(damage) {
             Some(at) => cx.timer_at(super::caret::TIMER, at),
             None => { cx.cancel_timer(super::caret::TIMER); }
+        }
+        if self.file_drop_hover && self.file_drop_ready() {
+            p.outline(Rect::new(1.0, 1.0, w - 2.0, h - 2.0), 0.0, pal.accent);
         }
         self.capture_shots(cx, p, damage, w, h);
         // the HTML view in its slot (shown, parked under a popup, hidden)

@@ -1054,11 +1054,38 @@ pub fn missing_mark(m: &Value) -> Option<String> {
 /// Upload files to attach (picked or dropped): the attachments made, and the error that stopped
 /// the run (the files before it are kept). Add them with `add_attachments`.
 pub fn upload_files(c: &Client, files: Vec<std::path::PathBuf>) -> (Vec<Attachment>, Option<String>) {
-    let mut added = vec![];
-    for f in files {
-        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    let limit = c.max_upload();
+    attachments_from_paths(files, |path, mime| {
+        use std::io::Read;
+        let (file, meta) = crate::local_file::open(path).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        if meta.len() > limit as u64 { return Err(attachment_too_large(limit)); }
+        file.take((limit as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        c.upload(bytes, mime)
+    })
+}
+
+fn attachment_too_large(limit: usize) -> String {
+    format!("The file is larger than the server allows ({} MB).", limit / 1_000_000)
+}
+
+pub(crate) fn demo_attachments(files: Vec<std::path::PathBuf>) -> (Vec<Attachment>, Option<String>) {
+    attachments_from_paths(files, |path, _| {
+        let size = crate::local_file::metadata(path).map_err(|e| e.to_string())?.len();
+        if size > crate::jmap::DEFAULT_MAX_UPLOAD as u64 { return Err(attachment_too_large(crate::jmap::DEFAULT_MAX_UPLOAD)); }
+        Ok(("demo".into(), size as usize))
+    })
+}
+
+fn attachments_from_paths(
+    files: Vec<std::path::PathBuf>,
+    mut attach: impl FnMut(&std::path::Path, &str) -> Result<(String, usize), String>,
+) -> (Vec<Attachment>, Option<String>) {
+    let mut added = Vec::new();
+    for path in files {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
         let mime = mime_for(&name);
-        match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| c.upload(b, mime)) {
+        match attach(&path, mime) {
             Ok((blob_id, size)) => added.push(Attachment { blob_id, name, mime: mime.into(), size }),
             Err(e) => return (added, Some(e)),
         }
@@ -1432,6 +1459,34 @@ pub(crate) fn set_draft_location(draft: &crate::jmap::DraftLocation, gen: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attachment_upload_keeps_duplicate_basenames_and_stops_at_the_limit() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("mdmail-attach-{}", crate::recovery::new_id()));
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let files = [root.join("notes.txt"), nested.join("notes.txt"), root.join("over.txt")];
+        for (path, bytes) in files.iter().zip(["first", "second", "this is over the limit"]) {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let c = Client::fake("https://upload.example.test", "drafts", &[], |calls| {
+            assert_eq!(calls[0][0], "blob/upload");
+            assert_eq!(calls[0][1]["accountId"], "drafts");
+            assert_eq!(calls[0][1]["type"], "text/plain");
+            let text = calls[0][1]["text"].as_str().unwrap();
+            assert!(matches!(text, "first" | "second"));
+            Ok(vec![serde_json::json!(["blob/upload", {"blobId": text}, "u"])])
+        });
+        c.set_live_session(serde_json::json!({"capabilities": {"urn:ietf:params:jmap:core": {"maxSizeUpload": 6}}}));
+        let (attached, error) = upload_files(&c, files.to_vec());
+        for path in files { std::fs::remove_file(path).unwrap(); }
+        std::fs::remove_dir(nested).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(attached.iter().map(|a| (a.name.as_str(), a.blob_id.as_str(), a.size)).collect::<Vec<_>>(),
+            [("notes.txt", "first", 5), ("notes.txt", "second", 6)]);
+        assert!(error.unwrap().contains("larger than the server allows"));
+    }
+
     #[test]
     fn only_plain_equivalent_cid_drafts_enter_the_plain_composer() {
         let mut message = serde_json::json!({

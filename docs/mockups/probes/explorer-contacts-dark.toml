@@ -1,0 +1,28 @@
+mock = "contacts-editor"
+theme = "dark"
+demo = "mockups"
+steps = [
+    "contacts open",
+    "drop-files 750 360 packaging/icons/mdmail-64.png",
+    "shell ?? Drop files on a message you're writing, or in Files.",
+    "drop-files 750 360 docs/mockups/assets/explorer-contact.vcf",
+    "contacts import-review ?? 1 contact in explorer-contact.vcf.",
+]
+
+[[probe]]
+id = "G102.contacts-review-action"
+pkg = "G102"
+kind = "present"
+rect = [640, 120, 940, 250]
+token = "--accent"
+ctol = 4
+min = 400
+on_mock = { rect = [1195, 762, 1264, 786] }
+
+[[probe]]
+id = "G102.contacts-review-page"
+pkg = "G102"
+kind = "color"
+at = [1250, 500]
+token = "--page"
+tol = 3

@@ -527,7 +527,25 @@ impl Shell {
         if page.busy.is_some() || page.in_list() || page.in_trash() { return; }
         let cwd = page.cwd.clone();
         let Some(picked) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
-        let job = transfer::Job::Files(picked);
+        self.files_upload_paths(cx, cwd, picked);
+    }
+
+    pub(super) fn files_upload_paths(&mut self, cx: &mut Cx<'_, Msg>, cwd: String, paths: Vec<std::path::PathBuf>) {
+        let Some(page) = self.files.page.as_ref() else { return };
+        if page.busy.is_some() || page.popup_open() {
+            self.status = "Wait until Files is ready to upload.".into();
+            return cx.request_redraw_all();
+        }
+        if self.files.no_storage {
+            self.status = "Files storage is unavailable.".into();
+            return cx.request_redraw_all();
+        }
+        if files::virtual_label(&cwd).is_some() || cwd == files::TRASH_LOC
+            || (!cwd.is_empty() && files::node(&cwd).is_none_or(|n| !files::is_dir(&n) || files::is_trashed(&cwd))) {
+            self.status = "Open a folder in Files to upload there.".into();
+            return cx.request_redraw_all();
+        }
+        let job = transfer::Job::Files(paths);
         let children = files::children(&cwd);
         let existing = transfer::existing_entries(&children);
         let conflicts = transfer::find_conflicts(&transfer::incoming(&job), &existing);
@@ -579,13 +597,17 @@ impl Shell {
         u.sample_stamp = Arc::new(());
         let stamp = u.sample_stamp.clone();
         let name = conflict.name.clone();
+        let limit = match &self.session {
+            Session::Live { client } => client.max_upload(),
+            _ => crate::jmap::DEFAULT_MAX_UPLOAD,
+        } as u64;
         std::thread::spawn(move || {
             use std::io::Read;
-            let sample = std::fs::metadata(&path).ok().map(|meta| {
-                let cap = crate::files_view::MAX_THUMB_BYTES;
+            let sample = crate::local_file::metadata(&path).ok().map(|meta| {
+                let cap = crate::files_view::MAX_THUMB_BYTES.min(limit);
                 let mime = crate::compose::mime_for(&name);
                 let picture = if crate::files_view::can_thumb(&name, mime, meta.len(), true, true) {
-                    std::fs::File::open(path).ok().and_then(|file| {
+                    crate::local_file::open(&path).ok().filter(|(_, meta)| meta.len() <= cap).and_then(|(file, _)| {
                         let mut bytes = Vec::new();
                         file.take(cap + 1).read_to_end(&mut bytes).ok()?;
                         (bytes.len() as u64 <= cap).then(|| crate::files_view::thumbnail(&name, mime, &bytes)).flatten()
@@ -602,7 +624,7 @@ impl Shell {
     }
 
     fn files_run_upload(&mut self, cx: &mut Cx<'_, Msg>, cwd: &str, job: transfer::Job, choices: std::collections::HashMap<String, transfer::Choice>) {
-        if !cwd.is_empty() && files::node(cwd).is_none_or(|n| !files::is_dir(&n)) {
+        if !cwd.is_empty() && files::node(cwd).is_none_or(|n| !files::is_dir(&n) || files::is_trashed(cwd)) {
             self.files_done(cx, "The upload folder is no longer available.".into());
             return;
         }
@@ -623,7 +645,9 @@ impl Shell {
             let steps = transfer::plan_file_uploads(&names, &target.existing, &target.taken, &choices);
             for (i, (path, step)) in paths.iter().zip(steps).enumerate() {
                 let mime = crate::compose::mime_for(&names[i]);
-                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                let Ok(meta) = crate::local_file::metadata(path) else { continue };
+                let size = meta.len();
+                if size > crate::jmap::DEFAULT_MAX_UPLOAD as u64 { continue; }
                 let args = match step {
                     transfer::Step::Skip => continue,
                     transfer::Step::Replace(id) => json!({"update": {id: {"size": size, "mediaType": mime, "blobId": format!("demo-replacement-{}", demo_blob_serial())}}}),

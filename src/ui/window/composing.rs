@@ -1559,6 +1559,10 @@ impl Shell {
             if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
             return cx.request_redraw_all();
         }
+        if self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0) {
+            self.status = "Wait for the attachments to finish uploading.".into();
+            return cx.request_redraw_all();
+        }
         // some of them could not be carried in: asked each time (Back to editing the default)
         if let Some(why) = self.composer.as_ref().and_then(|k| k.missing.clone()) {
             if let Some(k) = self.composer.as_mut() {
@@ -2035,6 +2039,10 @@ impl Shell {
 
     /// Close: an untouched composer goes; one with content is saved as a draft first.
     fn compose_close(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0) {
+            self.status = "Wait for the attachments to finish uploading.".into();
+            return cx.request_redraw_all();
+        }
         if let Some(c) = &mut self.composer { c.suspend_writing(); }
         cx.cancel_timer(writing::TIMER);
         let blank = self.composer.as_ref().is_none_or(|k| k.is_blank());
@@ -2066,37 +2074,50 @@ impl Shell {
         self.quit_when_done(cx);
     }
 
-    /// Attach: files from the picker, uploaded (the demo keeps their names and sizes only).
     fn compose_attach(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.compose_offline() { return cx.request_redraw_all(); }
         let Some(files) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
-        match &self.session {
-            Session::Live { client, .. } => {
-                let c = client.clone();
-                let gen = crate::autosave::gen();
-                if let Some(k) = self.composer.as_mut() { k.note = "Uploading\u{2026}".into(); k.note_error = false; }
-                self.dock.upload_started(gen);
-                let writing = c.in_account(compose::draft_account().as_deref());
-                std::thread::spawn(move || {
-                    let (atts, err) = compose::upload_files(&writing, files);
-                    post::hop(move |sh, cx| {
-                        // into the composer it was picked for, open or parked (`window/dock.rs`)
-                        if !sh.is_live(&c) { return; }
-                        sh.attachments_landed(cx, gen, atts, err);
-                    });
+        self.compose_attach_paths(cx, None, files);
+    }
+
+    /// The Attach picker and a file drop use the same attachment upload and completion.
+    pub(super) fn compose_attach_paths(&mut self, cx: &mut Cx<'_, Msg>, parked: Option<u64>, files: Vec<PathBuf>) {
+        if self.comp.quitting || self.compose_offline() { return cx.request_redraw_all(); }
+        let (composer, account) = match parked {
+            Some(id) => {
+                let Some(slot) = self.dock.slots.iter_mut().find(|s| s.id == id) else { return };
+                if slot.then == crate::parked::Then::Close {
+                    self.status = "The draft is closing. Reopen it to attach files.".into();
+                    return cx.request_redraw_all();
+                }
+                (&mut slot.comp, slot.state.draft_account().map(str::to_owned))
+            }
+            None => {
+                let Some(k) = self.composer.as_mut() else { return };
+                if k.busy.is_some() || k.sending.is_some() || composer::modal_open(k) {
+                    self.status = "Wait until the composer is ready to attach files.".into();
+                    return cx.request_redraw_all();
+                }
+                k.disarm();
+                (k, compose::draft_account())
+            }
+        };
+        let gen = composer.gen;
+        if let Session::Live { client } = &self.session {
+            let c = client.clone();
+            composer.note = "Uploading…".into();
+            composer.note_error = false;
+            self.dock.upload_started(gen);
+            let writing = c.in_account(account.as_deref());
+            std::thread::spawn(move || {
+                let (atts, err) = compose::upload_files(&writing, files);
+                post::hop(move |sh, cx| {
+                    if sh.is_live(&c) { sh.attachments_landed(cx, gen, atts, err); }
                 });
-            }
-            // guarded by `compose_offline`: nothing goes out
-            Session::Restoring | Session::SignIn(_) => {}
-            Session::Demo { .. } => {
-                let atts = files.iter().map(|p| crate::jmap::Attachment {
-                    blob_id: "demo".into(),
-                    name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                    mime: compose::mime_for(&p.to_string_lossy()).into(),
-                    size: std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0),
-                }).collect();
-                compose::add_attachments(atts);
-            }
+            });
+        } else {
+            let (atts, err) = compose::demo_attachments(files);
+            self.attachments_landed(cx, gen, atts, err);
         }
         cx.request_redraw_all();
     }
@@ -2124,7 +2145,8 @@ impl Shell {
         if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return self.exit_counting(cx); }
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let busy = self.composer.as_ref().and_then(|k| k.busy);
-        let open = self.composer.as_ref().map(|k| crate::parked::Open { blank: k.is_blank(), busy: k.busy.is_some() });
+        let uploading = self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0);
+        let open = self.composer.as_ref().map(|k| crate::parked::Open { blank: k.is_blank(), busy: k.busy.is_some() || uploading });
         // parked drafts the server does not hold yet are saved and waited for as well
         let plan = crate::parked::quit_plan(online, open, self.dock.unsaved());
         if plan == crate::parked::Quit::Exit { return self.exit_counting(cx); }
@@ -2143,6 +2165,10 @@ impl Shell {
             // a send, save or discard runs (or a send waits behind a save): it finishes the quit;
             // a save now would replace a queued send
             self.status = format!("{b} Quitting when it is done.");
+            return cx.request_redraw_all();
+        }
+        if uploading {
+            self.status = "Waiting for attachments before quitting…".into();
             return cx.request_redraw_all();
         }
         self.status = "Saving the draft before quitting\u{2026}".into();

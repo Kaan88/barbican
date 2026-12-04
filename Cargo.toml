@@ -85,6 +85,10 @@ keyring = { version = "3", features = ["async-secret-service", "async-io", "cryp
 zbus = "4.4"
 rfd = { version = "0.15", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# Open dropped paths without following a link swapped in after the metadata check.
+libc = "0.2"
+
 [features]
 # the automation channel's writing test commands (rx-import / rx-find / rx-destroy); test builds only
 automation-writes = []

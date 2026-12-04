@@ -2874,3 +2874,11 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 ### Merge at 42f4be7
 
 - Keep the Assistant provider box, context label and Actions font metrics from the font pass alongside the settings Popover and transcript Feed. Both lane probe sets run on private desktops. Review captures are in `../review/img/v35-pin6/merge-42f4be7/`.
+
+## v35-explorer — G-102
+
+- Explorer drops use client coordinates to reach the composer, a parked draft chip, or the Files folder under a row or tile. A drop elsewhere in Mail opens a draft when the composer is closed. With no client point, an open composer takes priority, followed by the current Files folder and a new draft.
+- Attach and Explorer share the upload and its completion. A dropped image is an attachment. Files keeps its conflict review. Calendar reviews the first .ics in a drop, and Contacts can review several .vcf files together. Folders and non-regular files are refused, and the attachment size is checked before reading.
+- Window enter and leave highlight the window. The toolkit needs logical client coordinates during external drag-over to highlight an individual target. Reader WebView2 drops use the same router.
+- Owner hand check on a throwaway demo profile. Drag a file over the window and leave, then drop over an HTML message, a composer body, an expanded reply and a parked chip. Drop a same-name file into Files and on a folder row and tile, then check the conflict choices. Drop .ics and .vcf files into their views, and check the notes for a folder and an unrelated file.
+- Windows passed 2,276 unit tests and both integration tests, with 44 ignored. The release built with zero warnings. All 22 probes passed across 12 light and dark captures on unswitched private desktops. Review pairs and the report are in `../review/img/v35-explorer/`. No live account or native Explorer gesture was used.

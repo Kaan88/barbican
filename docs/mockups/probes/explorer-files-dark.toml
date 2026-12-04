@@ -1,0 +1,47 @@
+mock = "files-upload-conflict"
+theme = "dark"
+demo = "mockups"
+steps = [
+    "files open",
+    "files cd *trash",
+    "drop-files 350 185 docs/mockups/assets/team-offsite.ics",
+    "files state ?? Open a folder in Files to upload there.",
+    "files cd fd-projects",
+    "files details off",
+    "files view grid",
+    "sleep 0.4",
+    "drop-files 350 185 docs/mockups/assets/team-offsite.ics",
+    "files state ?? Uploaded 1 of 1 files",
+    "files cd fd-offsite",
+    "files rows ?? team-offsite.ics",
+    "drop-files default packaging/icons/mdmail-64.png",
+    "files rows ?? mdmail-64.png",
+    "drop-files 850 650 docs/mockups/assets/team-offsite.ics",
+    "files conflict state ?? team-offsite.ics",
+    "files conflict keep",
+    "files rows ?? team-offsite (1).ics",
+    "drop-files 850 650 docs/mockups/assets/team-offsite.ics",
+    "files conflict state ?? team-offsite.ics",
+]
+
+[[probe]]
+id = "C4.conflict-card-left"
+pkg = "C4"
+kind = "edge"
+axis = "x"
+line = 325
+from = 385
+to = 420
+token = "--popup"
+ctol = 3
+expect = 401
+tol = 2
+
+[[probe]]
+id = "C4.conflict-replace"
+pkg = "C4"
+kind = "present"
+rect = [790, 485, 874, 555]
+token = "--accent"
+ctol = 3
+min = 600

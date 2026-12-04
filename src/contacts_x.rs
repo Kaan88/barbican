@@ -958,8 +958,8 @@ pub fn merge(c: &Client, cards: &[Value]) -> Result<(), String> {
 fn read_capped(path: &std::path::Path, cap: usize) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
     let too_big = || format!("\"{}\" is larger than the limit ({} MiB).", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), cap / (1024 * 1024));
-    let Ok(f) = std::fs::File::open(path) else { return Ok(None) };
-    if f.metadata().is_ok_and(|m| m.len() > cap as u64) { return Err(too_big()); }
+    let Ok((f, meta)) = crate::local_file::open(path) else { return Ok(None) };
+    if meta.len() > cap as u64 { return Err(too_big()); }
     let mut buf = vec![];
     // never read past the cap + 1, whatever the file grows to
     if f.take(cap as u64 + 1).read_to_end(&mut buf).is_err() { return Ok(None); }

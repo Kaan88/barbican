@@ -1,0 +1,18 @@
+mock = "mail-3pane"
+theme = "dark"
+demo = "mockups"
+steps = [
+    "drop-hover enter", "drop-hover state ?? hover true",
+    "drop-hover leave", "drop-hover state ?? hover false",
+    "drop-hover enter",
+]
+
+[[probe]]
+id = "G102.window-drop-highlight"
+pkg = "G102"
+kind = "present"
+rect = [360, 0, 850, 3]
+token = "--accent"
+ctol = 4
+min = 200
+on_mock = { rect = [50, 50, 270, 110] }

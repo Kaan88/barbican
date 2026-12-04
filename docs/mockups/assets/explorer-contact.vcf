@@ -1,0 +1,6 @@
+BEGIN:VCARD
+VERSION:3.0
+FN:Mira Example
+N:Example;Mira;;;
+EMAIL:mira@example.test
+END:VCARD
