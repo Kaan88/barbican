@@ -73,6 +73,17 @@ pub const TAGS: [(&str, &str, &str); 6] = [
     ("travel", "Travel", "purple"), ("news", "News", "teal"), ("family", "Family", "orange"),
 ];
 
+/// The tags the mockup demo nests (the slides of "Show tags as a tree", Settings > Folders):
+/// the same six with two under Work and one under Receipts, so the tree and its flat list can
+/// both be probed. (id, label, colour)
+pub const TAGS_NESTED: [(&str, &str, &str); 10] = [
+    ("work", "Work", "blue"), ("work/clients", "Clients", "indigo"), ("work/budget", "Budget", "amber"),
+    ("urgent", "Urgent", "red"), ("receipts", "Receipts", "green"), ("receipts/2026", "2026", "lime"),
+    ("travel", "Travel", "purple"), ("news", "News", "teal"), ("family", "Family", "orange"),
+    // a level with no tag of its own: the sidebar shows it as a heading over 2025
+    ("archive/2025", "2025", "gray"),
+];
+
 /// The folders the mockups' sidebar shows: (key, name, parent, role, messages, unread).
 pub const TREE: [(&str, &str, &str, &str, usize, usize); 11] = [
     ("inbox", "Inbox", "", "inbox", 12, 12),
@@ -349,5 +360,11 @@ mod tests {
         assert!(TREE.iter().all(|t| t.5 <= t.4));
         assert_eq!(TAGS.iter().map(|t| t.1).collect::<Vec<_>>(), ["Work", "Urgent", "Receipts", "Travel", "News", "Family"]);
         for r in &ROWS { for t in r.tags { assert!(TAGS.iter().any(|x| x.0 == *t), "{t}"); } }
+        // the nested set is the same tags, some under a tag of their own, one under a level that
+        // is only a heading (archive)
+        let ids: Vec<&str> = TAGS_NESTED.iter().map(|t| t.0).collect();
+        assert!(ids.contains(&"work/clients") && ids.contains(&"work") && ids.contains(&"archive/2025"));
+        assert!(ids.iter().any(|id| id.starts_with("archive/")) && !ids.contains(&"archive"));
+        assert!(TAGS.iter().all(|t| ids.contains(&t.0)));
     }
 }

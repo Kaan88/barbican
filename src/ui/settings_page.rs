@@ -120,9 +120,6 @@ pub fn server_parts(id: &str) -> Vec<&'static str> {
 /// Whether page `id` shows rows from the server.
 pub fn server_tab(id: &str) -> bool { !server_parts(id).is_empty() }
 
-/// What a server part shows without a server (the demo, signed out).
-pub use crate::server_settings::offline_rows;
-
 
 /// A multi-line row being edited: the text in a text area, with Save and Cancel under it.
 pub struct Lines {
@@ -365,6 +362,9 @@ pub struct Page {
     pub managed_accounts: Vec<SettingRow>,
     pub login: Option<String>,
     other_address_input: String,
+    /// The new tag typed on the Folders page and the colour chosen for it, until Create makes it.
+    pub tag_name: String,
+    pub tag_colour: String,
     pub accounts_only: bool,
     /// The pointer is over this page in the list.
     pub hover: Option<usize>,
@@ -417,7 +417,7 @@ impl Page {
             tabs = s.tab_models(s.bool("showAdvancedSettings", false));
             tabs.retain(|tab| tab.id != "admin");
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
             ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_revealed: [false; 2], ai_save: Rect::default() };
@@ -561,9 +561,16 @@ impl Page {
         } else {
             s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
                 Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
-                None => offline_rows(part).unwrap_or(rows),
+                None => crate::app::with_offline_rows(part, rows),
             })
         };
+        // the tags are mdmail's own rows, inside the Email tags section after its tree switch
+        if id == "folders" && !self.accounts_only {
+            let login = self.login.clone().unwrap_or_else(crate::mail::view_login);
+            let tags = s.tag_rows(&login, &self.tag_name, &self.tag_colour);
+            let at = rows.iter().position(|r| r.key == "nestedTags").map_or(0, |i| i + 1);
+            rows.splice(at..at, tags);
+        }
         if let Some(account) = self.login.as_deref().filter(|_| id == "ai" && self.store) {
             let store = crate::assistant::memory::Store::profile();
             let row = |kind: &str, key: String, label: &str, desc: &str, text: &str| SettingRow {
@@ -614,8 +621,56 @@ impl Page {
         Some(result)
     }
 
-    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {
-        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == "ai")
+    /// A change on the Email tags section's own rows: the new tag's name and colour (kept on the
+    /// page until Create), a tag's rename and colour (saved for this login at once).
+    fn tag_apply(&mut self, r: &SettingRow, v: FormValue) -> Act {
+        let login = self.login.clone().unwrap_or_else(crate::mail::view_login);
+        match (r.key.as_str(), &v) {
+            (crate::settings::TAG_NEW_NAME, FormValue::Text(t)) => { self.tag_name = t.clone(); Act::Redraw }
+            (crate::settings::TAG_NEW_COLOUR, FormValue::Choice(i)) => {
+                if let Some(c) = crate::tags::PALETTE.get(*i) { self.tag_colour = (*c).to_string(); }
+                Act::Redraw
+            }
+            _ => {
+                let mut defs = crate::tags::defs_for(&login);
+                let done = if let Some(id) = r.key.strip_prefix("tag.rename:") {
+                    match &v { FormValue::Text(t) => crate::tags::rename(&mut defs, id, t), _ => Ok(()) }
+                } else if let Some(id) = r.key.strip_prefix("tag.colour:") {
+                    // a colour outside the palette (a custom one, offered as its own last choice)
+                    // stays as it is
+                    let current = defs.iter().find(|d| d.id == id).map(|d| d.color.clone()).unwrap_or_default();
+                    let chosen = match &v {
+                        FormValue::Choice(i) => crate::tags::PALETTE.get(*i).map(|c| (*c).to_string()).unwrap_or(current),
+                        _ => current,
+                    };
+                    crate::tags::set_color(&mut defs, id, &chosen);
+                    Ok(())
+                } else { Ok(()) };
+                match done {
+                    Ok(()) => {
+                        crate::tags::save_for(&login, &defs);
+                        self.load();
+                        Act::Applied(r.key.clone())
+                    }
+                    // a duplicate name or a blank one: the page says so and keeps the old text
+                    Err(e) => { self.load(); Act::Say(e) }
+                }
+            }
+        }
+    }
+
+    /// Makes the tag typed on the Folders page: its id, or why not (empty, a name taken at that
+    /// level, too long). The name is kept for another try when it fails.
+    pub(super) fn create_tag(&mut self) -> Result<String, String> {        let login = self.login.clone().unwrap_or_else(crate::mail::view_login);
+        let mut defs = crate::tags::defs_for(&login);
+        let id = crate::tags::add_path(&mut defs, &self.tag_name, &self.tag_colour)?;
+        crate::tags::save_for(&login, &defs);
+        self.tag_name.clear();
+        self.load();
+        Ok(id)
+    }
+
+    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == "ai")
             .ok_or("Assistant memory is unavailable here.")?;
         let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
         crate::assistant::memory::Store::profile().delete(account, &row.text).map_err(|e| e.to_string())?;
@@ -766,9 +821,11 @@ impl Page {
     }
 
     /// Applies a change of the form's row `id`.
-    pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
-        let Some(r) = self.rows.get(id as usize).cloned() else { return Act::None };
+    pub fn apply(&mut self, id: u32, v: FormValue) -> Act {        let Some(r) = self.rows.get(id as usize).cloned() else { return Act::None };
         if r.key.is_empty() { return Act::None; }
+        // the Email tags section's rows: the tags are mdmail's own, saved with the account's
+        // settings (never a server setting), so they are written here
+        if r.key.starts_with("tag.") { return self.tag_apply(&r, v); }
         if r.key == OTHER_ADDRESS_INPUT {
             if let FormValue::Text(text) = v { self.other_address_input = text; }
             return Act::Redraw;
@@ -1828,7 +1885,7 @@ mod tests {
         p.search("encryption at rest");
         assert_eq!(p.tab_id(), "privacy");
         // without a server (the demo): shown, unavailable, with why
-        let demo = offline_rows("security").unwrap();
+        let demo = crate::server_settings::offline_rows("security").unwrap();
         let unavailable: Vec<_> = demo.iter().filter(|r| r.kind == "value").map(|r| (r.label.as_str(), r.text.as_str())).collect();
         assert_eq!(unavailable, [("API keys", "Needs a server"), ("Encryption at rest", "Needs a server")]);
         // drawn as read-only values (Form row marks): no control, so no keyboard stop and no press
@@ -1837,7 +1894,83 @@ mod tests {
         let values: Vec<u32> = q.form.rows().iter().filter_map(|r| match r { Row::Text { id, .. } if id & VALUE_ID != 0 => Some(*id), _ => None }).collect();
         assert!(!values.is_empty(), "the offline rows are values");
         for id in values { assert!(!q.form.focus_row(id), "a value row takes no keyboard"); }
-        assert!(offline_rows("general").is_none());
+        assert!(crate::server_settings::offline_rows("general").is_none());
+    }
+
+    #[test]
+    fn the_folders_page_shows_the_tag_tree_switch() {
+        // the server's folder rows replace the schema's page for "organize", so the tag rows
+        // (Bulwark's Email tags section) are carried over; they used to be read and never shown
+        let prefs = Settings::with_prefs(Default::default());
+        let cfg = crate::ai::Config::default();
+        let acc = settings::Account::default();
+        for rows in [prefs.rows("folders", &cfg, &acc),
+                     crate::app::with_server_rows(&prefs, &crate::server_settings::demo_identities(), "organize", prefs.source_rows("organize", &cfg, &acc))]
+        {
+            let i = rows.iter().position(|r| r.key == "nestedTags").expect("the switch is on the Folders page");
+            assert_eq!(rows[i].label, "Show tags as a tree");
+            assert_eq!(rows[i].kind, "toggle");
+            assert_eq!(rows[i - 1].label, "Email tags", "in the section of the other tag rows");
+            assert!(matches!(form_row(i as u32, &rows[i]), Some(Row::Toggle { .. })));
+        }
+        // a live page: the server's folders follow it, and the switch still shows
+        let mut p = Page::new(false, acc);
+        assert!(p.open_id("folders"));
+        assert!(p.rows.iter().any(|r| r.key == "nestedTags"), "{:?}", p.rows.iter().map(|r| (r.kind.clone(), r.key.clone(), r.label.clone())).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_folders_page_makes_renames_and_deletes_tags() {
+        let _scope = crate::settings::CacheScope::new();
+        let login = "tag-page-login";
+        let mut p = Page::new(false, settings::Account::default());
+        p.login = Some(login.into());
+        assert!(p.open_id("folders"));
+        let at = |p: &Page, k: &str| p.rows.iter().position(|r| r.key == k);
+        // a fresh account starts with the seven colour tags (Bulwark's): the section lists them,
+        // then the new tag's name, colour and Create
+        assert!(at(&p, crate::settings::TAG_NEW_NAME).is_some());
+        assert!(at(&p, crate::settings::TAG_NEW_COLOUR).is_some());
+        assert!(at(&p, crate::settings::TAG_NEW_CREATE).is_some());
+        let fresh = crate::tags::defs_for(login);
+        assert_eq!(fresh.len(), 7);
+        assert!(at(&p, "tag.rename:red").is_some() && at(&p, "tag.delete:pink").is_some());
+        // a tag, then one nested under it
+        p.tag_name = "Work".into();
+        p.tag_colour = "teal".into();
+        assert_eq!(p.create_tag().unwrap(), "work");
+        assert!(at(&p, "tag.rename:work").is_some() && at(&p, "tag.colour:work").is_some() && at(&p, "tag.delete:work").is_some());
+        p.tag_name = "Work/Clients".into();
+        assert_eq!(p.create_tag().unwrap(), "work/clients");
+        p.tag_name = "Work/Budget".into();
+        assert_eq!(p.create_tag().unwrap(), "work/budget");
+        let mine = |login: &str| crate::tags::defs_for(login).into_iter()
+            .filter(|t| t.id == "work" || t.id == "work/clients" || t.id == "work/budget").collect::<Vec<_>>();
+        assert_eq!(mine(login).iter().map(|t| (t.id.as_str(), t.label.as_str(), t.color.as_str())).collect::<Vec<_>>(),
+            vec![("work", "Work", "teal"), ("work/clients", "Clients", "teal"), ("work/budget", "Budget", "teal")]);
+        // a name taken at that level is refused, and the typed name stays for a correction
+        p.tag_name = "work/CLIENTS".into();
+        assert!(p.create_tag().is_err());
+        assert_eq!(p.tag_name, "work/CLIENTS");
+        assert_eq!(crate::tags::defs_for(login).len(), 10);
+        // rename and colour through the section's rows (the page saves them at once)
+        let i = at(&p, "tag.rename:work/clients").unwrap();
+        assert!(matches!(p.apply(i as u32, FormValue::Text("Budget".into())), Act::Say(_)), "a sibling has that name");
+        assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Clients"));
+        assert!(matches!(p.apply(i as u32, FormValue::Text("Customers".into())), Act::Applied(_)));
+        assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Customers"));
+        let c = at(&p, "tag.colour:work").unwrap();
+        assert!(matches!(p.apply(c as u32, FormValue::Choice(4)), Act::Applied(_)));
+        assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work").map(|t| t.color.clone()), Some(crate::tags::PALETTE[4].to_string()));
+        // delete (the window asks, then removes): the tag leaves the page's list only
+        let mut defs = crate::tags::defs_for(login);
+        crate::tags::remove(&mut defs, "work/clients").unwrap();
+        crate::tags::remove(&mut defs, "work/budget").unwrap();
+        crate::tags::remove(&mut defs, "work").unwrap();
+        crate::tags::save_for(login, &defs);
+        p.load();
+        assert!(at(&p, "tag.rename:work").is_none());
+        assert!(at(&p, "tag.rename:red").is_some(), "the colour tags are still there");
     }
 
     #[test]

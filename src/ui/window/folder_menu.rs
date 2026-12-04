@@ -163,8 +163,9 @@ impl Shell {
         // rows that open their choices beside them (the Import and Export formats): (row, choices)
         let mut opens: Vec<(usize, Vec<MarkedItem<Pick>>)> = Vec::new();
         let items: Vec<MarkedItem<Pick>> = match &key {
+            // tags: the tags part of the Folders page (there is no tag editor of its own yet)
+            Key::Section(Section::Tags) | Key::TagGroup(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
-            Key::Section(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
             Key::Folder(id) if id == PENDING || mail::is_virtual_folder(id) => return,
             Key::Folder(id) => {
                 let role = mail::mailbox_role(id);
@@ -367,7 +368,8 @@ impl Shell {
         let row = self.tree.outline.visible().get(i)?;
         let r = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i)?;
         let b = row_box(r, &self.m);
-        let icon_cx = if top_system(row) || matches!(row.id, Key::Tag(_)) { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * self.m.indent };
+        let flat_tag = matches!(row.id, Key::Tag(_) | Key::TagGroup(_)) && !self.tree.tags_nested();
+        let icon_cx = if top_system(row) || flat_tag { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * self.m.indent };
         Some((b, icon_cx + 18.0))
     }
 
@@ -592,7 +594,8 @@ impl Shell {
                 let text = if kids { "Its subfolders go too.\nMessages only in them move to Trash." } else { "Messages only in it move to Trash." };
                 (format!("Delete the folder \u{201c}{}\u{201d}?", folder(id)), text.into(), "Delete")
             }
-            Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))), "It leaves the list of tags. Messages are not changed.".into(), "Delete"),
+            Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))),
+                "It leaves your list of tags only.\nNo message is changed on the server.\nIf you create a tag with the same name later, messages that still carry it will show it again.".into(), "Delete"),
             Ask::Contact(id) => {
                 let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
@@ -742,9 +745,16 @@ impl Shell {
             }
             Ask::Retention { .. } => {}
             Ask::TagDelete(id) => {
-                let mut defs = crate::tags::defs();
+                // the tags are this login's, and the list only: no message is touched
+                let login = self.settings_page.as_ref().and_then(|p| p.login.clone()).unwrap_or_else(mail::view_login);
+                let mut defs = crate::tags::defs_for(&login);
                 match crate::tags::remove(&mut defs, &id) {
-                    Ok(()) => { crate::tags::save(&defs); self.status = "Tag deleted".into(); self.folders_changed(cx); }
+                    Ok(()) => {
+                        crate::tags::save_for(&login, &defs);
+                        self.status = "Tag deleted".into();
+                        if let Some(p) = self.settings_page.as_mut() { p.load(); }
+                        self.folders_changed(cx);
+                    }
                     Err(e) => self.status = e,
                 }
             }
@@ -1026,7 +1036,7 @@ impl Shell {
         match &key {
             Key::Folder(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || crate::shared_mail::is_shared(f) || mail::is_virtual_folder(f)),
             Key::Tag(t) => mdnd::mail_drop_target(None, Some(t), &open, |_| false),
-            Key::Section(_) => None,
+            Key::Section(_) | Key::TagGroup(_) => None,
         }
     }
 
@@ -1292,6 +1302,14 @@ fn undoable(mut r: Rename) -> Rename { r.field_mut().set_undo(true); r }
 mod careful_tests {
     use super::*;
     use crate::ui::confirm::{Choice, Key};
+
+    #[test]
+    fn deleting_a_tag_explains_that_keywords_remain() {
+        let sh = Shell::new(true);
+        let (_, text, _) = sh.ask_words(&Ask::TagDelete("work".into()));
+        assert!(text.contains("No message is changed on the server."));
+        assert!(text.contains("If you create a tag with the same name later, messages that still carry it will show it again."));
+    }
 
     #[test]
     fn turning_retention_on_is_hard_to_answer_yes_by_accident() {
