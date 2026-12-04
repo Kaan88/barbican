@@ -13,7 +13,7 @@ const CAP: &str = "urn:ietf:params:jmap:contacts";
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Field {
     pub section: String,
-    /// The entry's key in the card's map (None: new). For `related` the map key is the name.
+    /// The entry's key in the card's map (None: new).
     pub key: Option<String>,
     pub kind: i32,
     pub kind2: i32,
@@ -58,7 +58,6 @@ pub fn kinds_for(f: &Field) -> (Vec<String>, Vec<String>) {
         "email" | "address" | "url" | "im" => (with_label(CONTEXTS.iter().map(|s| s.to_string()).collect()), vec![]),
         "phone" => (with_label(PHONE_FEATURES.iter().map(|s| s.1.to_string()).collect()), PHONE_CTX.iter().map(|s| s.to_string()).collect()),
         "date" => (DATE_KINDS.iter().map(|s| s.1.to_string()).collect(), vec![]),
-        "related" => (RELATIONS.iter().map(|s| s.1.to_string()).collect(), vec![]),
         _ => (vec![], vec![]),
     }
 }
@@ -153,10 +152,6 @@ pub fn fields_of(c: &Value) -> Vec<Field> {
         let kind = DATE_KINDS.iter().position(|(x, _)| a["kind"] == *x).unwrap_or(3) as i32;
         v.push(Field { section: "date".into(), key: Some(k), kind, a: date_text(&a["date"]), ..Default::default() });
     }
-    for (name, r) in entries(c, "relatedTo") {
-        let kind = related_kind(&r).unwrap_or(0) as i32;
-        v.push(Field { section: "related".into(), key: Some(name.clone()), kind, a: name, ..Default::default() });
-    }
     v
 }
 
@@ -174,22 +169,6 @@ pub fn new_uid() -> String {
     format!("urn:uuid:{}-{}-4{}-{}{}-{}", &h[0..8], &h[8..12], &h[13..16], ["8", "9", "a", "b"][(h.as_bytes()[16] % 4) as usize], &h[17..20], &h[20..32])
 }
 
-pub fn referenced_uid(key: &str) -> Option<String> {
-    let key = key.trim().to_ascii_lowercase();
-    let id = key.strip_prefix("urn:uuid:")?;
-    let mut parts = id.split('-');
-    for len in [8, 4, 4, 4, 12] {
-        let part = parts.next()?;
-        if part.len() != len || !part.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-    }
-    parts.next().is_none().then_some(key)
-}
-
-fn related_kind(r: &Value) -> Option<usize> {
-    r["relation"].as_object()?.iter().filter(|(_, v)| **v == true)
-        .find_map(|(k, _)| RELATIONS.iter().position(|(x, _)| x == k))
-}
-
 fn free_key(m: &Map<String, Value>, prefix: &str) -> String {
     (0..).map(|i| format!("{prefix}{i}")).find(|k| !m.contains_key(k)).unwrap()
 }
@@ -202,7 +181,6 @@ fn put(o: &mut Map<String, Value>, k: &str, v: Value) { if v.is_null() { o.remov
 pub struct Form {
     pub prefix: String, pub given: String, pub middle: String, pub surname: String, pub suffix: String, pub nickname: String,
     pub org: String, pub dept: String, pub job_title: String, pub role: String, pub notes: String,
-    pub referenced_uid: Option<String>,
 }
 
 const NAME_KINDS: [&[&str]; 5] = [&["title", "prefix"], &["given"], &["given2", "middle", "additional"], &["surname"], &["generation", "suffix"]];
@@ -447,30 +425,6 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
         if !unchanged { e.insert("date".into(), parse_date_text(a)?); }
         Ok(Some(e))
     })?);
-    // related: keyed by the person's name or URI
-    let old_rel = o["relatedTo"].as_object().cloned().unwrap_or_default();
-    let mut rel = Map::new();
-    for fl in fields.iter().filter(|x| x.section == "related") {
-        let original_key = fl.key.as_deref();
-        let a = if original_key == Some(fl.a.as_str()) { fl.a.as_str() } else { fl.a.trim() };
-        if a.is_empty() { continue; }
-        let original = original_key.and_then(|key| old_rel.get(key));
-        let old_kind = original.and_then(related_kind);
-        let entry = if let Some(entry) = original.filter(|_| fl.kind as usize == old_kind.unwrap_or(0)) {
-            entry.clone()
-        } else {
-            let mut entry = original.and_then(Value::as_object).cloned().unwrap_or_default();
-            let mut types = entry.get("relation").and_then(Value::as_object).cloned().unwrap_or_default();
-            if let Some(i) = old_kind { types.remove(RELATIONS[i].0); }
-            let kind = RELATIONS.get(fl.kind as usize).map_or("contact", |r| r.0);
-            types.insert(kind.into(), json!(true));
-            entry.entry("@type").or_insert(json!("Relation"));
-            entry.insert("relation".into(), Value::Object(types));
-            Value::Object(entry)
-        };
-        if rel.insert(a.into(), entry).is_some() { return Err("That related person appears twice.".into()); }
-    }
-    out.insert("relatedTo".into(), if rel.is_empty() { Value::Null } else { Value::Object(rel) });
     Ok(out)
 }
 
@@ -643,7 +597,7 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
     for (name, r) in entries(c, "relatedTo") {
         let rel = r["relation"].as_object().and_then(|o| o.iter().find(|(_, v)| **v == true).map(|(k, _)| k.clone())).unwrap_or_default();
         let l = RELATIONS.iter().find(|(k, _)| *k == rel).map(|x| x.1.to_string()).unwrap_or_else(|| if rel.is_empty() { "Related".into() } else { rel.clone() });
-        v.push(line("RELATED PEOPLE", &l, &name, "related", ""));
+        v.push(line("RELATED PEOPLE", &l, name.strip_prefix("urn:uuid:").map(|_| "(contact)").unwrap_or(&name), "", ""));
     }
     let nicks: Vec<String> = entries(c, "nicknames").iter().filter_map(|(_, n)| n["name"].as_str().map(String::from)).collect();
     if !nicks.is_empty() { v.push(line("ABOUT", "Nickname", &nicks.join(", "), "", "")); }
@@ -746,7 +700,6 @@ pub fn chips(c: &Value) -> Vec<String> {
     chips
 }
 
-pub mod activity;
 
 /// A card's photo, decoded and at most 256 px (from its data: URI, or its blob on the server).
 pub fn load_photo(client: Option<&Client>, card: &Value) -> Option<Raster> {
@@ -777,7 +730,6 @@ pub fn editor_of(card: Option<&Value>) -> (Form, Vec<Field>) {
         job_title: entries(c, "titles").iter().find(|(_, t)| t["kind"].as_str().unwrap_or("title") == "title").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default(),
         role: entries(c, "titles").iter().find(|(_, t)| t["kind"] == "role").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default(),
         notes: entries(c, "notes").first().and_then(|(_, n)| n["note"].as_str().map(String::from)).unwrap_or_default(),
-        referenced_uid: None,
     };
     let mut fields = fields_of(c);
     if card.is_none() { fields.push(Field { section: "email".into(), ..Default::default() }); fields.push(Field { section: "phone".into(), kind: 1, ..Default::default() }); }
@@ -828,7 +780,7 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
                 cc.retain(|_, v| !v.is_null());
                 cc.insert("@type".into(), json!("Card"));
                 cc.insert("version".into(), json!("1.0"));
-                cc.insert("uid".into(), json!(f.referenced_uid.as_deref().and_then(referenced_uid).unwrap_or_else(new_uid)));
+                cc.insert("uid".into(), json!(new_uid()));
                 let Some(b) = &book else { return Err("No address book".into()) };
                 cc.insert("addressBookIds".into(), json!({ b: true }));
                 c.call(json!([["ContactCard/set", {"accountId": acc, "create": {"c": cc}}, "s"]]))?
@@ -1219,7 +1171,6 @@ mod tests {
         assert_eq!(fields.iter().find(|f| f.section == "phone").unwrap().kind, 1);
         assert_eq!(fields.iter().find(|f| f.section == "phone").unwrap().kind2, 1);
         assert_eq!(fields.iter().find(|f| f.section == "date").unwrap().a, "1815-12-10");
-        assert_eq!(fields.iter().find(|f| f.section == "related").unwrap().kind, 7);
         let form = Form { given: "Ada".into(), surname: "Lovelace".into(), org: "Analytical Engines".into(), dept: "R&D".into(), job_title: "Countess".into(), notes: "First programmer".into(), nickname: "Enchantress".into(), ..Default::default() };
         let out = build_card(Some(&c), &form, &fields).unwrap();
         assert_eq!(out["emails"]["e0"]["pref"], 1);
@@ -1229,7 +1180,6 @@ mod tests {
         assert_eq!(out["phones"]["p0"]["features"]["mobile"], true);
         assert_eq!(out["addresses"]["a0"]["countryCode"], "GB");
         assert_eq!(out["anniversaries"]["a0"]["date"]["year"], 1815);
-        assert_eq!(out["relatedTo"]["Charles Babbage"]["relation"]["colleague"], true);
         // surname2 survives the name rebuild
         assert!(out["name"]["components"].as_array().unwrap().iter().any(|x| x["kind"] == "surname2"));
         assert_eq!(out["name"]["full"], "Ada Lovelace");
@@ -1237,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn editing_one_relation_patches_only_that_entry_and_preserves_other_types_and_name() {
+    fn editing_a_note_leaves_related_people_and_name_untouched() {
         let original = json!({
             "name":{"@type":"Name","full":"Ada Example","sortAs":{"surname":"Example"}},
             "relatedTo":{
@@ -1245,21 +1195,13 @@ mod tests {
                 "https://example.test/edit":{"@type":"Relation","relation":{"parent":true,"kin":true}}
             }
         });
-        let (form, mut fields) = editor_of(Some(&original));
-        let changed = fields.iter_mut().find(|f| f.a.starts_with("https:")).unwrap();
-        changed.kind = RELATIONS.iter().position(|r| r.0 == "sibling").unwrap() as i32;
-        let out = build_card(Some(&original), &form, &fields).unwrap();
-        assert_eq!(out["name"], original["name"]);
-        assert_eq!(out["relatedTo"]["Keep Me"], original["relatedTo"]["Keep Me"]);
-        let mut patch = out;
+        let (mut form, fields) = editor_of(Some(&original));
+        form.notes = "Updated note".into();
+        let mut patch = build_card(Some(&original), &form, &fields).unwrap();
         patch_contact(&original, &mut patch);
         assert!(patch.get("name").is_none());
-        assert!(patch.get("relatedTo").is_none());
-        assert!(patch.get("relatedTo/Keep Me").is_none());
-        assert_eq!(patch, json!({
-            "relatedTo/https:~1~1example.test~1edit/relation/parent": null,
-            "relatedTo/https:~1~1example.test~1edit/relation/sibling": true
-        }).as_object().unwrap().clone());
+        assert!(patch.keys().all(|key| !key.starts_with("relatedTo")));
+        assert!(patch.get("notes").is_some());
     }
 
     #[test]
@@ -1476,15 +1418,15 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_relation_leaves_unedited_phone_and_organization_out_of_the_request() {
+    fn saving_a_note_leaves_relations_phone_and_organization_out_of_the_request() {
         let original = json!({
             "id":"existing","name":{"full":"Person"},
             "phones":{"p":{"number":"+1 555 0100","features":{"voice":true,"mobile":true},"contexts":{"work":true,"private":true}}},
             "organizations":{"o":{"name":"Example","units":[{"name":"One"},{"name":"Two"}]}},
             "relatedTo":{"Colleague":{"relation":{"friend":true}}}
         });
-        let (form, mut fields) = editor_of(Some(&original));
-        fields.iter_mut().find(|f| f.section == "related").unwrap().a = "Renamed".into();
+        let (mut form, mut fields) = editor_of(Some(&original));
+        form.notes = "Updated note".into();
         let before = original.clone();
         let c = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
             if calls[0][0] == "ContactCard/get" {
@@ -1492,7 +1434,8 @@ mod tests {
             }
             assert_eq!(calls[0][1]["ifInState"], "opening");
             let patch = &calls[0][1]["update"]["existing"];
-            assert_eq!(patch, &json!({"relatedTo/Colleague":null,"relatedTo/Renamed":{"relation":{"friend":true}}}));
+            assert!(patch.get("notes").is_some());
+            assert!(patch.as_object().unwrap().keys().all(|key| !["relatedTo", "phones", "organizations"].iter().any(|field| key.starts_with(field))));
             Ok(vec![json!(["ContactCard/set", {"accountId":"A","updated":{"existing":null}}, "s"])])
         });
         assert_eq!(save_contact(&c, Some(&original), &form, &fields, &PhotoEdit::Unchanged, None).unwrap(), "existing");

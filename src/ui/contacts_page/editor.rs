@@ -1,5 +1,5 @@
 //! The contact editor (Bulwark contact-form, mockup contacts-editor): photo, the name's parts,
-//! company and job title, typed email, phone, address, date, website and related rows, notes, the
+//! company and job title, typed email, phone, address, date and website rows, notes, the
 //! address book and the groups. The model is `contacts_x::Form` and its `Field` rows, and the card
 //! is built by `contacts_x::build_card`, so what the form does not show is kept on save.
 //!
@@ -29,13 +29,12 @@ const GAP: f32 = 8.0;
 const NOTES_H: f32 = 84.0;
 
 /// The sections the form shows, in order: (section, heading, add button label).
-pub const SECTIONS: [(&str, &str, &str); 6] = [
+pub const SECTIONS: [(&str, &str, &str); 5] = [
     ("email", "Email", "Add email"),
     ("phone", "Phone", "Phone"),
     ("address", "Address", "Address"),
     ("date", "Dates", "Birthday"),
     ("url", "Website", "Website"),
-    ("related", "Related people", "Related person"),
 ];
 
 /// Which text box.
@@ -108,31 +107,6 @@ impl Editor {
 
     pub fn is_new(&self) -> bool { self.orig.is_none() }
 
-    pub fn for_related(source: &Value, preferred: Option<&str>, key: &str) -> Option<Self> {
-        let client = crate::contacts::client();
-        let account = crate::contacts::source(source);
-        let books: Vec<_> = crate::contacts::books().into_iter().filter(|b| {
-            crate::contacts::source(b) == account && crate::contacts::writable_book(client.as_deref(), b)
-                && b["id"].as_str().is_some_and(|id| source["addressBookIds"][id] == true)
-        }).collect();
-        let book = preferred.filter(|id| books.iter().any(|b| b["id"] == *id)).map(str::to_owned)
-            .or_else(|| crate::contacts::default_book_in(&books))?;
-        let mut editor = Self::new(None);
-        editor.book = Some(book);
-        editor.books = book_choices(&books);
-        editor.groups = crate::contacts::groups().into_iter().filter(|g| crate::contacts::source(g) == account)
-            .filter_map(|g| Some((g["id"].as_str()?.into(), crate::contacts::display_name(&g), false, false))).collect();
-        editor.form.referenced_uid = contacts_x::referenced_uid(key);
-        let name = key.trim();
-        let lowered = name.to_ascii_lowercase();
-        let (name, email) = if lowered.starts_with("mailto:") { ("", name[7..].trim()) }
-            else if name.contains(':') { ("", "") }
-            else if name.contains('@') { ("", name) }
-            else { (name, "") };
-        editor.prefill(name, email);
-        Some(editor)
-    }
-
     /// Fills a new contact's first email row and first name (the message body's "Add to
     /// contacts": the address of a mail link and the name shown with it).
     pub fn prefill(&mut self, name: &str, email: &str) {
@@ -171,7 +145,6 @@ impl Editor {
                 }
                 "date" => v.push((Slot::A(i), framed("YYYY-MM-DD or --MM-DD"), fl.a.clone())),
                 "url" => v.push((Slot::A(i), framed("example.org"), fl.a.clone())),
-                "related" => v.push((Slot::A(i), framed("Name"), fl.a.clone())),
                 _ => {}
             }
         }

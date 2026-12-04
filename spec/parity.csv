@@ -9,7 +9,7 @@ G-007,platform,Mailto registration and handoff on Linux,n/a (platform),partial,"
 G-008,calendar,Calendar print,calendar-print.tsx,deferred,Group O (docs/ARCHIVE.md).,G-008 (GAPS P1-1),0,S/M
 G-009,calendar,"Find a time depends on Principal/getAvailability, which Stalwart may not support",find-a-time.tsx,wont-do,"cut 2026-11-25 (docs/FEATURE-CUT.md): find a time cut; Suggest times and the availability lookup removed (R2, ROADMAP 2026-11-25)",G-009 (GAPS P1-1),6,S/M
 G-010,contacts,Contact print,contact-print.ts,deferred,Group O (docs/ARCHIVE.md).,G-010 (GAPS P1-2),0,S/M
-G-011,contacts,Contact activity and related people,contact-activity.tsx,done,"src/ui/contacts_page/activity.rs, src/contacts_x/activity.rs. Paged account mail and upcoming events open their records. Related people resolve within the source address books, with a chooser and Create contact.",G-011 (GAPS P1-2),6,S/M
+G-011,contacts,Contact activity and related people,contact-activity.tsx,deferred,Group Q (docs/ARCHIVE.md).,G-011 (GAPS P1-2),0,S/M
 G-012,contacts,"Security review of contacts input: vCard parsing of untrusted files, photo data URI size, export paths",vcard.ts,done,"src/ui/window/contacts_view.rs:486 read_import, :527 write_vcards, :544 shrink_photo; src/vcard.rs:10-22 size limits",G-012 (GAPS P1-2 (review)),1,S/M
 G-013,files,In-app file previews,file-preview-modal.tsx; image-preview-modal.tsx; eml-preview.tsx,done,"src/ui/window/files_preview.rs:219, src/ui/window/files_preview.rs:325. Files previews supported raster images, text, HTML, EML and PDF. SVG and AVIF open externally by owner decision.",G-013 (GAPS P1-3),4,M
 G-014,files,File details panel,file-details-panel.tsx,done,"The panel shows the preview, actions and facts (src/ui/files_page.rs).",G-014 (GAPS P1-3),4,M

@@ -7,7 +7,6 @@
 //! (loading, the workers, the demo, the automation commands) is `window/contacts_view.rs`.
 
 pub mod editor;
-mod activity;
 
 use crate::ui::textin::UndoPass;
 use super::icons;
@@ -17,7 +16,6 @@ use super::list as mlist;
 use super::metrics::{Colours, Metrics};
 use crate::contacts::{self, ContactRow};
 use crate::contacts_x::{self, CtLine, ImportPlan, PhotoEdit};
-use crate::contacts_x::activity as timeline;
 use editor::Editor;
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
@@ -61,8 +59,6 @@ pub enum Hit {
     NewContact, SideRow(usize), SideHead(usize), SidePlus(usize),
     Search, SearchClear, SortBtn, MoreBtn, ListRow(usize),
     Email, Edit, More, Star, CopyLine(usize), WriteLine(usize), RetryRead,
-    MailPages, MailPrevious, MailNext, MailRetry, EventRetry, MailHeading, EventHeading, ActivityMail(usize), ActivityEvent(usize),
-    Related(usize), CreateRelated(usize),
     GroupEmail, GroupRename, GroupMore, GroupRemove(usize), GroupAdd, Suggest(usize),
     DupMerge(usize), DupMergeAll,
     ImportAll, ImportSkip, ImportCancel,
@@ -85,7 +81,6 @@ pub enum MenuCmd {
     Kind(usize, i32),
     Book(String),
     EdGroup(String),
-    OpenRelated { key: String, id: String },
 }
 
 /// A menu the page asks the window for.
@@ -133,8 +128,6 @@ pub enum Act {
     PickPhoto,
     /// The star: mark the contact a favourite (or not).
     Favourite { id: String, on: bool },
-    OpenMail(timeline::MailRow),
-    OpenEvent(timeline::EventRow),
     Menu(Rect, Vec<MenuItem>),
 }
 
@@ -174,7 +167,6 @@ struct Detail {
     fav: bool,
     lines: Vec<CtLine>,
     emails: Vec<String>,
-    related: std::collections::HashMap<usize, Vec<timeline::Person>>,
 }
 
 struct GroupData {
@@ -217,11 +209,7 @@ pub struct Page {
     /// Photos by card id and its change stamp; None: the card has none that can be read.
     photos: std::collections::HashMap<String, Option<Picture>>,
     want_photo: Option<(String, Value)>,
-    activity: Option<activity::Activity>,
-    activity_cache: Vec<activity::Activity>,
     saved_reads: std::collections::HashMap<String, SavedRead>,
-    activity_event_focus: Option<String>,
-    reveal_activity_focus: bool,
     favs: std::collections::HashSet<String>,
     dupes: Vec<Vec<Value>>,
     folded: std::collections::HashSet<String>,
@@ -256,7 +244,7 @@ impl Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, ctx: None, group: None, mode: Mode::View, kb: Kb::List,
             search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
-            note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, activity: None, activity_cache: vec![], activity_event_focus: None, reveal_activity_focus: false, favs: Default::default(), dupes: vec![], folded: Default::default(),
+            note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             saved_reads: Default::default(), hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![], list_sort_hidden: false, detail_hidden: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
@@ -291,7 +279,6 @@ impl Page {
 
     fn load_detail(&mut self) {
         self.build_detail();
-        self.sync_activity();
     }
 
     fn build_detail(&mut self) {
@@ -317,19 +304,12 @@ impl Page {
         chips.extend(contacts::groups_for(&id).into_iter().filter(|g| g.2).map(|g| (g.1, true)));
         let lines = contacts_x::detail_lines(&c, today);
         let emails = lines.iter().filter(|l| l.act == "mail" && !l.value.trim().is_empty()).map(|l| l.value.clone()).collect();
-        let mut related = std::collections::HashMap::new();
-        if lines.iter().any(|l| l.act == "related") {
-            let cards = contacts::cards();
-            for (i, line) in lines.iter().enumerate().filter(|(_, l)| l.act == "related") {
-                related.insert(i, timeline::related_people(&c, &line.value, &cards));
-            }
-        }
         let photo_key = format!("{id}|{}", c["updated"].as_str().unwrap_or(""));
         if !self.photos.contains_key(&photo_key) {
             if let Some(r) = contacts_x::load_photo(None, &c) { self.photos.insert(photo_key.clone(), to_picture(&r)); }
             else if c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo" && x["blobId"].is_string())) { self.want_photo = Some((photo_key.clone(), c.clone())); }
         }
-        self.detail = Some(Detail { id, account: contacts::source(&c).into(), photo_key, fav: contacts::is_favourite(&c), name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines, emails, related });
+        self.detail = Some(Detail { id, account: contacts::source(&c).into(), photo_key, fav: contacts::is_favourite(&c), name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines, emails });
     }
 
     fn build_side(&mut self) {
@@ -473,7 +453,6 @@ impl Page {
 
     pub fn await_saved_read(&mut self, id: &str) {
         self.saved_reads.insert(id.into(), SavedRead::Waiting(contacts::begin_refresh()));
-        self.evict_activity_for(id);
         if self.sel.as_deref() == Some(id) {
             self.detail_scroll = 0.0;
             self.load_detail();
@@ -513,6 +492,12 @@ impl Page {
         };
         self.refresh();
         applied
+    }
+
+    pub(super) fn reveal_detail_rect(&mut self, rect: Rect) {
+        let viewport = self.detail_area;
+        let offset = (rect.bottom() - viewport.bottom() + 6.0).max(0.0) + (rect.y - viewport.y - 6.0).min(0.0);
+        self.detail_scroll = (self.detail_scroll + offset).clamp(0.0, (self.detail_h - viewport.h).max(0.0));
     }
 
     fn retry_saved_read(&mut self) -> Act {
@@ -561,7 +546,6 @@ impl Page {
             MenuCmd::Kind(i, k) => { if let Mode::Edit(ed) = &mut self.mode { ed.set_kind(i, k); } Act::Redraw }
             MenuCmd::Book(b) => { if let Mode::Edit(ed) = &mut self.mode { if ed.books.iter().any(|(id, _)| *id == b) { ed.book = Some(b); } } Act::Redraw }
             MenuCmd::EdGroup(g) => { if let Mode::Edit(ed) = &mut self.mode { ed.toggle_group(&g); } Act::Redraw }
-            MenuCmd::OpenRelated { key, id } => self.open_related(&key, &id),
         }
     }
 
@@ -659,7 +643,7 @@ impl Page {
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().rev().find(|(h, r)| r.contains(x, y)
-            && (!activity::detail_action(*h) || self.detail_area.contains(x, y))).map(|(h, _)| *h)
+            && (*h != Hit::RetryRead || self.detail_area.contains(x, y))).map(|(h, _)| *h)
     }
 
     /// The tooltip of the icon-only button at `x, y` (`ui::tips`): a key naming it, its text and
@@ -717,7 +701,7 @@ impl Page {
             }
             Some(Hit::EdInput(n)) => { if let Mode::Edit(ed) = &mut self.mode { ed.kb = editor::Kb::Input(n); } Act::Redraw }
             Some(hit) => {
-                if activity::detail_action(hit) { self.focus_activity(hit); }
+                if hit == Hit::RetryRead { self.kb = Kb::Detail(hit); }
                 Act::Redraw
             }
             None => Act::None,
@@ -739,7 +723,7 @@ impl Page {
             Hit::Edit => { self.start_edit(); Act::Redraw }
             Hit::More => self.more_menu(rect),
             Hit::Star => self.detail.as_ref().map(|d| Act::Favourite { id: d.id.clone(), on: !d.fav }).unwrap_or(Act::None),
-            h if activity::detail_action(h) => self.activate_detail(h, rect),
+            Hit::RetryRead => self.retry_saved_read(),
             Hit::CopyLine(i) => self.detail.as_ref().and_then(|d| d.lines.get(i)).map(|l| Act::Copy(l.value.clone())).unwrap_or(Act::None),
             Hit::WriteLine(i) => match self.detail.as_ref().and_then(|d| d.lines.get(i)) {
                 Some(l) if l.act == "mail" => Act::Write(vec![l.value.clone()]),
@@ -977,12 +961,24 @@ impl Page {
         if mods.ctrl {
             return match name { KeyName::Char('n') => { self.start_new(); Act::Redraw } KeyName::Char('f') => { self.kb = Kb::Search; Act::Redraw } _ => Act::Unused };
         }
-        if matches!(name, KeyName::Tab) { return self.detail_tab(mods.shift); }
-        if let Kb::Detail(hit) = self.kb {
+        if *name == KeyName::Tab {
+            if !mods.shift && self.kb == Kb::List {
+                if let Some(rect) = self.rect_of(Hit::RetryRead) {
+                    self.kb = Kb::Detail(Hit::RetryRead);
+                    self.reveal_detail_rect(rect);
+                    return Act::Redraw;
+                }
+            }
+            if matches!(self.kb, Kb::Detail(_)) {
+                self.kb = Kb::List;
+                if mods.shift { return Act::Redraw; }
+            }
+            return Act::Unused;
+        }
+        if let Kb::Detail(Hit::RetryRead) = self.kb {
             match name {
                 KeyName::Enter | KeyName::Space => {
-                    return self.hits.iter().find(|(h, _)| *h == hit).map(|(_, rect)| *rect)
-                        .map_or(Act::Redraw, |rect| self.activate_detail(hit, rect));
+                    return if self.rect_of(Hit::RetryRead).is_some() { self.retry_saved_read() } else { Act::Redraw };
                 }
                 KeyName::Escape => { self.kb = Kb::List; return Act::Redraw; }
                 KeyName::Delete => return Act::Unused,
@@ -1003,7 +999,7 @@ impl Page {
                 if let (Some(d), None) = (&self.detail, &self.group) { Act::Delete(d.id.clone()) } else { Act::None }
             }
             KeyName::Char('/') => { self.kb = Kb::Search; Act::Redraw }
-            KeyName::F(5) => { self.reset_activity(); Act::Refetch }
+            KeyName::F(5) => Act::Refetch,
             _ => Act::Unused,
         }
     }
@@ -1026,20 +1022,7 @@ impl Page {
         if let Mode::Edit(ed) = &mut self.mode {
             ed.draw(p, cols, detail, m, self.hover, &mut self.hits, focused_main);
         } else {
-            let split = self.hits.len();
             self.draw_detail(p, cols, detail, m, focused_main);
-            if std::mem::take(&mut self.reveal_activity_focus) {
-                if let Kb::Detail(hit) = self.kb {
-                    if let Some(rect) = self.activity_hit(hit) {
-                        let scroll = self.detail_scroll;
-                        self.reveal_detail_rect(rect);
-                        if self.detail_scroll != scroll {
-                            self.hits.truncate(split);
-                            self.draw_detail(p, cols, detail, m, focused_main);
-                        }
-                    }
-                }
-            }
         }
         // the inputs' menus, over everything
         let win = r;
@@ -1352,7 +1335,7 @@ impl Page {
             p.paragraph(Face::Ui, small, r.x + 14.0, r.y + CARD_HEAD + 8.0, r.w - 28.0, &n.value, pal.text);
             y += h + 12.0;
         }
-        self.draw_activity(p, cols, Rect::new(x, y, w, 0.0), m)
+        y
     }
 
     /// One card of the detail: a heading and its lines; the height it took.
@@ -1402,26 +1385,18 @@ impl Page {
             };
             let icon_only = matches!(l.section.as_str(), "DATES" | "WEB");
             let lead_w = if icon_only { style.lead_width() } else { label_w };
-            let related = d.related.get(&i);
-            let missing = related.is_some_and(Vec::is_empty);
-            let clickable = matches!(l.act.as_str(), "mail" | "url") || related.is_some_and(|p| !p.is_empty());
-            let hit = if related.is_some() { Hit::Related(i) } else { Hit::WriteLine(i) };
-            let value = match related.map(Vec::as_slice) {
-                Some([person]) => &person.name,
-                Some([]) if l.value.to_ascii_lowercase().starts_with("urn:uuid:") => "Contact not found",
-                _ => &l.value,
-            };
+            let clickable = matches!(l.act.as_str(), "mail" | "url");
+            let hit = Hit::WriteLine(i);
             let mut grid = Self::contact_grid().with_columns(lead_w, if icon_only { 2.0 } else { 14.0 });
             if l.value.lines().count() <= 1 || clickable { grid = grid.with_overflow(propgrid::Overflow::Ellipsis); }
             let label = if icon_only { "" } else { l.label.as_str() };
-            let entry = if clickable { grid.link_row(label, value) } else { grid.row(label, value) };
+            let entry = if clickable { grid.link_row(label, &l.value) } else { grid.row(label, &l.value) };
             if let Some(icon) = icon { grid.set_lead_icon(entry, Some(icon)); }
             if l.section == "DATES" { grid.set_note(entry, &l.label); }
             let copy = matches!(l.act.as_str(), "mail" | "tel");
             if copy { grid.set_button(entry, Some(IconButton::new(COPY_SMALL, "Copy"))); }
             let line_h = propgrid::line_height(p);
-            let create_w = if missing { p.measure(Face::Ui, m.text_small, "Create contact") + 18.0 } else { 0.0 };
-            let right_pad = if copy { 11.0 } else { 14.0 + create_w };
+            let right_pad = if copy { 11.0 } else { 14.0 };
             let layout = propgrid::measure(p, &palette, &grid, rr.x + 14.0, rr.y + 17.0 - line_h / 2.0, rr.w - 14.0 - right_pad);
             let parts = grid.parts(&layout, entry);
             if let Some(place) = layout.place(entry).filter(|_| clickable) {
@@ -1437,9 +1412,6 @@ impl Page {
             }
             let clip = p.clip(rr);
             propgrid::draw(p, &palette, &grid, &layout, false);
-            if missing {
-                self.detail_link(p, &pal, Rect::new(rr.right() - 14.0 - create_w, rr.y, create_w, rr.h), "Create contact", Hit::CreateRelated(i), m.text_small);
-            }
             p.restore(clip);
             y += hs[k];
         }
@@ -1679,4 +1651,94 @@ mod tests {
 
 fn to_picture(r: &crate::ui_types::Raster) -> Option<Picture> {
     mdshared_text::image::Image::new(r.width(), r.height(), r.as_raw().clone()).map(Picture::new)
+}
+
+#[cfg(test)]
+mod saved_read_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn page() -> Page {
+        contacts::set_client(None);
+        contacts::set_filter("");
+        contacts::search("");
+        let card = |account: &str, id: &str| json!({
+            "_acc":account, "id":id, "name":{"full":id}, "emails":{"e":{"address":"bob@example.test"}}
+        });
+        contacts::install(vec![], vec![card("account-a", "a"), card("account-b", "b")]);
+        let mut page = Page::new();
+        page.refresh();
+        page.select("a");
+        page
+    }
+
+    fn draw(page: &mut Page) {
+        let mut bitmap = mdshared_text::Bitmap::new(1280, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        page.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &Colours::new(false),
+            Rect::new(0.0, 0.0, 240.0, 800.0), Rect::new(240.0, 0.0, 1040.0, 800.0), &Metrics::DEFAULT, true, false);
+    }
+
+
+    #[test]
+    fn failed_saved_read_keeps_the_card_locked_and_retry_installs_the_fresh_card() {
+        let mut p = page();
+        p.await_saved_read("a");
+        let [(id, generation)] = p.start_saved_reads().try_into().unwrap();
+        assert_eq!(id, "a");
+        p.refresh();
+        p.start_edit();
+        assert!(!p.editing());
+        p.finish_saved_read("a", generation, Err("Connection lost".into()));
+        assert!(matches!(p.saved_reads.get("a"), Some(SavedRead::Failed(_, e)) if e == "Connection lost"));
+        draw(&mut p);
+        assert!(p.rect_of(Hit::RetryRead).is_some());
+        p.start_edit();
+        assert!(!p.editing() && p.detail.is_none());
+
+        assert_eq!(p.key(&KeyName::Tab, Mods::default(), None), Act::Redraw);
+        assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::RetryRead);
+        let [(id, generation)] = p.start_saved_reads().try_into().unwrap();
+        assert_eq!(id, "a");
+        let mut card = contacts::card("a").unwrap();
+        card["emails"]["e"]["address"] = json!("new@example.test");
+        p.finish_saved_read("a", generation, Ok(Some(card)));
+        p.start_edit();
+        assert!(p.editing());
+        p.close_editor();
+        p.await_saved_read("a");
+        let [(id, generation)] = p.start_saved_reads().try_into().unwrap();
+        assert_eq!(id, "a");
+        p.finish_saved_read("a", generation, Ok(None));
+        assert!(contacts::card("a").is_none());
+    }
+
+    #[test]
+    fn bulk_contacts_reads_unlock_the_card_and_win_over_older_targeted_results() {
+        let mut p = page();
+        let (early, stale) = (contacts::begin_refresh(), contacts::cards());
+        p.await_saved_read("a");
+        let installed = contacts::install_bulk(vec![], stale.clone(), early);
+        p.confirm_bulk_read(early, &installed);
+        p.refresh();
+        p.start_edit();
+        assert!(!p.editing(), "a bulk read started before the write cannot unlock the card");
+
+        let [(id, targeted)] = p.start_saved_reads().try_into().unwrap();
+        assert_eq!(id, "a");
+        let mut fresh = stale.clone();
+        fresh.iter_mut().find(|c| c["id"] == "a").unwrap()["emails"]["e"]["address"] = json!("new@example.test");
+        let bulk = contacts::begin_refresh();
+        let installed = contacts::install_bulk(vec![], fresh, bulk);
+        p.confirm_bulk_read(bulk, &installed);
+        p.refresh();
+        p.start_edit();
+        assert!(p.editing());
+        p.close_editor();
+
+        assert!(!p.finish_saved_read("a", targeted, Ok(stale.iter().find(|c| c["id"] == "a").cloned())));
+        assert!(contacts::install_bulk(vec![], stale, early).is_empty());
+        assert_eq!(contacts::card("a").unwrap()["emails"]["e"]["address"], "new@example.test");
+    }
+
 }

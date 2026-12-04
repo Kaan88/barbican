@@ -1306,14 +1306,12 @@ impl Shell {
         });
         let c = client.clone();
         let source = Arc::downgrade(&client);
-        app::watch_push(client, move |types, activity| {
+        app::watch_push(client, move |types| {
             let Some(source) = source.upgrade() else { return };
             post::hop(move |sh, cx| {
                 if !sh.is_live(&source) { return; }
                 sh.writes_ok();
-                sh.contacts_activity_push(activity.as_ref());
-                // A sharing notice can revoke one calendar while the account still offers Calendar.
-                sh.calendar_activity_push(&source, activity.as_ref().filter(|_| !types.contains("ShareNotification")));
+                if sh.close_revoked_editor() { sh.cal_sync(); }
                 sh.push_types.extend(types);
                 sh.timers.arm(Timer::Push, cx.now());
             });

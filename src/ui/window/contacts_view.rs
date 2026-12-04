@@ -7,7 +7,6 @@
 use super::*;
 use crate::contacts;
 use crate::contacts_x;
-use crate::contacts_x::activity;
 use crate::ui::contacts_page::{self as cp, Act, MenuItem, Page};
 
 #[derive(Default)]
@@ -20,9 +19,6 @@ pub(super) struct ContactsUi {
     error: Option<String>,
     /// A reload was asked while one ran.
     pub(super) again: bool,
-    event_open_generation: u64,
-    mail_workers: HashSet<String>,
-    event_workers: HashSet<String>,
 }
 
 impl ContactsUi {
@@ -181,7 +177,6 @@ impl Shell {
     fn contacts_done(&mut self, cx: &mut Cx<'_, Msg>, said: String, select: Option<String>) {
         if let Some(p) = self.contacts.page.as_mut() {
             p.busy = None;
-            if let Some(id) = &select { p.evict_activity_for(id); }
         }
         self.status = said;
         if matches!(self.session, Session::Live { .. }) { self.contacts_load(true); } else { self.contacts_refresh(); }
@@ -306,18 +301,6 @@ impl Shell {
             }
             Act::Menu(anchor, items) => self.contacts_menu(cx, anchor, items),
             Act::Favourite { id, on } => self.contacts_favourite(cx, id, on),
-            Act::OpenMail(row) => {
-                let id = match &self.session {
-                    Session::Live { client } => activity::reader_id(client, client.login_key(), &row),
-                    Session::Demo { .. } => Some(row.id),
-                    _ => None,
-                };
-                if let Some(id) = id {
-                    self.go_view(cx, RailItem::Mail);
-                    if self.view == RailItem::Mail && self.composer.is_none() { self.show_message(cx, &id); }
-                }
-            }
-            Act::OpenEvent(row) => self.contacts_open_event(cx, row),
             Act::PickPhoto => self.contacts_pick_photo(),
             Act::ImportPick => self.contacts_import_pick(),
             Act::ImportRun { skip } => self.contacts_import_run(cx, skip),
@@ -401,7 +384,7 @@ impl Shell {
                         card.retain(|_, v| !v.is_null());
                         card.insert("@type".into(), json!("Card"));
                         card.insert("version".into(), json!("1.0"));
-                        card.insert("uid".into(), json!(form.referenced_uid.as_deref().and_then(contacts_x::referenced_uid).unwrap_or_else(contacts_x::new_uid)));
+                        card.insert("uid".into(), json!(contacts_x::new_uid()));
                         card.insert("id".into(), json!(nid));
                         card.insert("addressBookIds".into(), json!({ book.clone().or_else(contacts::default_book).unwrap_or_default(): true }));
                         demo_set(vec![Value::Object(card)], vec![], vec![]);
@@ -550,7 +533,6 @@ impl Shell {
         if !self.contacts.loaded && !self.contacts.loading && !self.contacts.none && self.contacts.error.is_none() { self.contacts_load(false); }
         let side = if self.folded() { Rect::default() } else { f.side };
         self.contacts_photo();
-        self.contacts_activity();
         let cols = self.col;
         if let Some(page) = self.contacts.page.as_mut() { page.draw(p, &cols, side, f.content, &m, on, on_side); }
         if !self.status.is_empty() {
@@ -592,21 +574,6 @@ impl Shell {
             "rows" => return page.rows.iter().enumerate().map(|(i, r)| format!("{i}:{} <{}>", r.name, r.email)).collect::<Vec<_>>().join("\n"),
             "openside" => match n { Some(i) if i < page.side_len() && page.side_is_target(i) => page.open_side_at(i), _ => return "error no such row".into() },
             "select" => match n.and_then(|i| page.rows.get(i).map(|r| r.id.clone())) { Some(id) => { page.select(&id); Act::Redraw } None => return "error no such row".into() },
-            "activity" => return page.activity_summary(),
-            "hit" => {
-                let hit = match arg.split_once(' ').unwrap_or((arg, "")) {
-                    ("mail", i) => i.parse().ok().map(cp::Hit::ActivityMail),
-                    ("event", i) => i.parse().ok().map(cp::Hit::ActivityEvent),
-                    ("related", i) => i.parse().ok().map(cp::Hit::Related),
-                    ("create", i) => i.parse().ok().map(cp::Hit::CreateRelated),
-                    ("pages", _) => Some(cp::Hit::MailPages),
-                    ("next", _) => Some(cp::Hit::MailNext),
-                    ("previous", _) => Some(cp::Hit::MailPrevious),
-                    _ => None,
-                };
-                return hit.and_then(|h| page.activity_hit(h)).map_or_else(|| "error missing contact activity target".into(),
-                    |r| format!("{:.0} {:.0}", r.cx(), r.cy()));
-            }
             "edit" => { page.start_edit(); Act::Redraw }
             "new" => { page.start_new(); Act::Redraw }
             "cancel" => { page.close_editor(); Act::Redraw }
@@ -850,107 +817,6 @@ impl Shell {
                 self.contacts_done(cx, said, None);
             }
         }
-    }
-
-    /// Mail and Calendar load independently, with one worker per source account for each.
-    fn contacts_activity(&mut self) {
-        let (demo_day, demo_time) = self.cal_today();
-        let live = self.live();
-        let Some(page) = self.contacts.page.as_mut() else { return };
-        page.maintain_cached_activity();
-        let Some(account) = page.activity_account().map(str::to_owned) else { return };
-        if let Some((request, cursor)) = (!self.contacts.mail_workers.contains(&account)).then(|| page.mail_wanted()).flatten() {
-            if let Some(c) = live.clone() {
-                self.contacts.mail_workers.insert(account.clone());
-                std::thread::spawn(move || {
-                    let result = activity::mail_page(&c, &request.key.account, &request.key.addrs, cursor, || request.current());
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        sh.contacts.mail_workers.remove(&request.key.account);
-                        if let Some(p) = sh.contacts.page.as_mut() { p.mail_loaded(&request, result); }
-                        cx.request_redraw_all();
-                    });
-                });
-            } else {
-                let mut next = None;
-                let rows = match self.session {
-                    Session::Demo { account } if request.key.addrs.contains("ada.fernwood@example.com") => {
-                        let inbox = demo::inbox(account);
-                        if cursor.position == 0 { next = Some(activity::Cursor::demo(2)); }
-                        [0, 202, 200].into_iter().skip(cursor.position).take(2).filter_map(|i| {
-                            let m = demo::body(&format!("{inbox}-m{i}"), self.demo_now)?;
-                            Some(activity::MailRow {
-                                account: String::new(), id: m["id"].as_str()?.into(), title: m["subject"].as_str()?.into(),
-                                date: mail::recent_when(&m["receivedAt"]),
-                            })
-                        }).collect()
-                    }
-                    _ => vec![],
-                };
-                page.mail_loaded(&request, Ok(activity::MailPage { rows, next }));
-            }
-        }
-        if let Some(request) = (!self.contacts.event_workers.contains(&account)).then(|| page.events_wanted()).flatten() {
-            if let Some(c) = live {
-                self.contacts.event_workers.insert(account);
-                std::thread::spawn(move || {
-                    let result = activity::upcoming(&c, &request.key.account, &request.key.addrs, chrono::Utc::now(), || request.current());
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&c) { return; }
-                        sh.contacts.event_workers.remove(&request.key.account);
-                        if let Some(p) = sh.contacts.page.as_mut() { p.events_loaded(&request, result); }
-                        cx.request_redraw_all();
-                    });
-                });
-            } else {
-                let now = crate::recurrence::local_to_zone(demo_time, Some("UTC")).and_utc();
-                let rows = match self.session {
-                    Session::Demo { account } => crate::ui::demo_cal::data(account, demo_day)
-                        .map(|data| activity::event_rows("", &data.events, &request.key.addrs, now)).unwrap_or_default(),
-                    _ => vec![],
-                };
-                page.events_loaded(&request, Ok(activity::Upcoming { rows, limited: false }));
-            }
-        }
-    }
-
-    pub(super) fn contacts_calendar_changed(&mut self, accounts: Option<&HashSet<String>>) {
-        if let Some(p) = self.contacts.page.as_mut() { p.invalidate_events(accounts); }
-    }
-
-    pub(super) fn contacts_activity_push(&mut self, push: Option<&crate::livesync::ActivityPush>) {
-        if let Some(p) = self.contacts.page.as_mut() { p.activity_push(push); }
-    }
-
-    fn contacts_open_event(&mut self, cx: &mut Cx<'_, Msg>, row: activity::EventRow) {
-        let Some(c) = self.live() else {
-            if matches!(self.session, Session::Demo { .. }) { self.open_global_event(&row.id, &row.day.to_string()); }
-            return;
-        };
-        let Some(key) = self.contacts.page.as_ref().and_then(|p| p.event_source(&row)) else { return };
-        self.contacts.event_open_generation = self.contacts.event_open_generation.wrapping_add(1);
-        let open_generation = self.contacts.event_open_generation;
-        self.status = "Checking the event…".into();
-        cx.request_redraw_all();
-        std::thread::spawn(move || {
-            let result = activity::revalidate_event(&c, &row, &key.addrs, chrono::Utc::now());
-            post::hop(move |sh, cx| {
-                if !sh.is_live(&c) || sh.view != RailItem::Contacts || sh.contacts.event_open_generation != open_generation { return; }
-                if sh.contacts.page.as_ref().and_then(|p| p.event_source(&row)) != Some(key) {
-                    if sh.status == "Checking the event…" { sh.status.clear(); cx.request_redraw_all(); }
-                    return;
-                }
-                match result {
-                    Ok(Some((fresh, event))) => sh.open_validated_contact_event(&c, fresh, event),
-                    Ok(None) => {
-                        sh.status = "That event is no longer in the upcoming activity.".into();
-                        sh.contacts_calendar_changed(Some(&HashSet::from([row.account])));
-                    }
-                    Err(_) => { sh.status = "Could not check that event. Try opening it again.".into(); }
-                }
-                cx.request_redraw_all();
-            });
-        });
     }
 
     /// A contact's photo kept on the server is fetched off the UI thread, then shown.
