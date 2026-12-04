@@ -370,6 +370,11 @@ impl Shell {
             if s.bottom() > top { s.h = (top - s.y).max(0.0); }
         }
         let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), self.rx.covered);
+        // During an Assistant resize, keep the reader's existing order while it moves.
+        // Reveal remains in effect when the drag ends and for other native children.
+        if self.ai.dragging_width() && self.rx.place == Some(Place::Shown) && place == Place::Shown {
+            w.keep_order_this_frame(cx);
+        }
         w.place(cx, slot.unwrap_or_default(), place);
         self.rx.place = Some(place);
     }

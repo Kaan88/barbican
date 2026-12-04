@@ -129,6 +129,8 @@ impl Panel {
         self.view.drag_width().or(saved).unwrap_or(layout::ASSISTANT_DEFAULT)
     }
 
+    pub(super) fn dragging_width(&self) -> bool { self.view.drag_width().is_some() }
+
     fn provider(&self) -> Option<config::Provider> {
         config::pick_provider(&self.settings, self.preferred.as_deref())
     }
