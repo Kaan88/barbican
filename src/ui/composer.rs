@@ -20,7 +20,7 @@ use crate::recipients::{Sources, Suggestion};
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
-use mdshared_ui::textarea::{Area, AreaColors, FindOptions, TabKey, TextArea};
+use mdshared_ui::textarea::{Area, AreaColors, DropReason, FindOptions, StepId, TabKey, TextArea, UndoEvent};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
 
@@ -46,106 +46,8 @@ fn legacy_signature_start(text: &str, signatures: &[String; 2]) -> Option<usize>
     }).min()
 }
 
-#[derive(Clone, Copy)]
-enum BodyChange { Edit, Separate, Snapshot, Undo, Redo }
-
-#[derive(Clone, Copy, Default)]
-struct BodyVersion { id: u64, confirmed_steps: i64 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct BodyPosition { len: usize, caret: (usize, usize) }
-
-impl BodyPosition {
-    fn read(body: &TextArea) -> Self { Self { len: body.text().len(), caret: body.caret() } }
-}
-
-struct BodyEdit { version: BodyVersion, before: BodyPosition }
-
-struct BodyRedo { edits: Vec<BodyEdit>, version: BodyVersion }
-
-/// Version the actual editor edits. Undo returns the start position of its own step, so the
-/// journal follows that position even when the toolkit coalesces input at the history cap.
-#[derive(Default)]
-struct BodyHistory {
-    current: BodyVersion,
-    next: u64,
-    undo: std::collections::VecDeque<BodyEdit>,
-    redo: Vec<BodyRedo>,
-    sealed: bool,
-}
-
-impl BodyHistory {
-    fn fresh(&mut self, confirmed_steps: i64) -> BodyVersion {
-        self.next += 1;
-        BodyVersion { id: self.next, confirmed_steps }
-    }
-
-    /// Returns whether a branch or a known eviction made any version unreachable.
-    fn changed(&mut self, change: BodyChange, before: BodyPosition, depth: usize, body: &TextArea) -> bool {
-        let mut pruned = false;
-        let after = body.undo_steps();
-        match change {
-            BodyChange::Undo => {
-                let position = BodyPosition::read(body);
-                // A native joined run of typing or deletion changes length monotonically.
-                // When it began with a replacement, the initial selection distinguishes
-                // that boundary from later collapsed carets even if the lengths coincide.
-                let edits: Vec<_> = if let Some(index) = self.undo.iter().rposition(|edit| edit.before == position) {
-                    self.undo.drain(index..).collect()
-                } else {
-                    // Undo reached a step that predates the journal.
-                    pruned = !self.undo.is_empty();
-                    self.undo.clear();
-                    vec![BodyEdit { version: self.fresh(self.current.confirmed_steps - 1), before: position }]
-                };
-                let version = edits[0].version;
-                self.redo.push(BodyRedo { edits, version: self.current });
-                self.current = version;
-                self.sealed = true;
-                if after == 0 && !self.undo.is_empty() {
-                    self.undo.clear();
-                    pruned = true;
-                }
-            }
-            BodyChange::Redo => {
-                if let Some(step) = self.redo.pop() {
-                    self.current = step.version;
-                    self.undo.extend(step.edits);
-                }
-                self.sealed = true;
-            }
-            _ => {
-                pruned = !self.redo.is_empty();
-                self.redo.clear();
-                let distinct = matches!(change, BodyChange::Separate | BodyChange::Snapshot) || self.sealed || after > depth;
-                self.undo.push_back(BodyEdit { version: self.current, before });
-                self.current = self.fresh(self.current.confirmed_steps + i64::from(distinct));
-                self.sealed = false;
-            }
-        }
-        // Use confirmed native boundaries only to retire snapshots. Equal depth at the cap
-        // does not tell whether an edit joined or evicted a step, so Undo resolves that case.
-        while self.undo.front().is_some_and(|edit| self.current.confirmed_steps - edit.version.confirmed_steps > after as i64) {
-            self.undo.pop_front();
-            pruned = true;
-        }
-        pruned
-    }
-
-    fn includes(&self, id: u64) -> bool {
-        self.current.id == id || self.undo.iter().any(|edit| edit.version.id == id)
-            || self.redo.iter().any(|step| step.version.id == id || step.edits.iter().any(|edit| edit.version.id == id))
-    }
-
-    fn reset(&mut self) {
-        self.current = self.fresh(0);
-        self.undo.clear();
-        self.redo.clear();
-        self.sealed = true;
-    }
-}
-
-type RichSnapshot = (u64, crate::rte::model::Doc, Option<crate::rte::quote::QuoteView>, usize);
+// The snapshot is the state immediately after its step, or the starting state before step 1.
+type RichSnapshot = (Option<StepId>, crate::rte::model::Doc, Option<crate::rte::quote::QuoteView>, usize);
 
 fn snapshot_bytes(doc: &crate::rte::model::Doc, quote: Option<&crate::rte::quote::QuoteView>) -> usize {
     use crate::rte::model::Kind;
@@ -351,7 +253,7 @@ pub struct Composer {
     pub body: TextArea,
     pub(crate) writing: Option<super::composer_writing::Popup>,
     pub(crate) writing_enabled: bool,
-    body_history: BodyHistory,
+    writing_base: Option<StepId>,
     writing_edits: Vec<RichSnapshot>,
     rich_body_text: Option<String>,
     /// The reply's or forward's original, taken out of the body's text while it is folded (the
@@ -478,7 +380,7 @@ impl Composer {
         let doc = crate::rte::doc();
         let rich = has_draft_formatting(&doc);
         let (text, quote, images) = lift_body(doc);
-        let mut body = crate::ui::caret::style(TextArea::with_text(&text)).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
+        let mut body = crate::ui::caret::style(TextArea::with_text(&text)).undo_reports(true).tab_key(TabKey::MoveFocus).placeholder("Write your message").line_height(BODY_LINE).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.compose");
         body.set_caret(0);
         Composer {
             missing: None,
@@ -498,7 +400,7 @@ impl Composer {
             writing_enabled: !crate::automation::enabled() && !crate::ui::demo::enabled()
                 && !crate::ai::Config::load_local().hidden,
             writing_edits: Vec::new(),
-            body_history: BodyHistory::default(),
+            writing_base: None,
             rich_body_text: rich.then_some(text),
             quote,
             from_index: 0,
@@ -747,26 +649,46 @@ impl Composer {
                 } else { None }
             })
         };
-        self.edit_body(BodyChange::Separate, |body| body.insert(edit.as_deref().unwrap_or(text)))
+        self.edit_body(|body| body.insert(edit.as_deref().unwrap_or(text)))
     }
 
-    fn edit_body(&mut self, change: BodyChange, edit: impl FnOnce(&mut TextArea) -> bool) -> bool {
-        if self.writing_edits.is_empty() && !matches!(change, BodyChange::Snapshot) { return edit(&mut self.body); }
-        let depth = self.body.undo_steps();
-        let before = BodyPosition::read(&self.body);
-        if !edit(&mut self.body) { return false; }
-        if self.body_history.changed(change, before, depth, &self.body) {
-            self.writing_edits.retain(|(id, ..)| self.body_history.includes(*id));
-            if self.writing_edits.is_empty() && !matches!(change, BodyChange::Snapshot) { self.body_history.reset(); }
+    fn edit_body(&mut self, edit: impl FnOnce(&mut TextArea) -> bool) -> bool {
+        let changed = edit(&mut self.body);
+        self.take_body_undo_events();
+        changed
+    }
+
+    fn writing_state(&self) -> Option<StepId> { self.body.undo_head().or(self.writing_base) }
+
+    fn take_body_undo_events(&mut self) -> Option<StepId> {
+        let mut started = None;
+        for event in self.body.take_undo_events() {
+            match event {
+                UndoEvent::Started(id) => started = Some(id),
+                // Undo and Redo select the snapshot through undo_head. Sealing keeps the same ID.
+                UndoEvent::Undone(_) | UndoEvent::Redone(_) | UndoEvent::Sealed(_) => {}
+                UndoEvent::Dropped(id, DropReason::StepCap | DropReason::ByteCap) => {
+                    // The new oldest step can still undo to the state after the one just trimmed.
+                    let old = self.writing_base.replace(id);
+                    self.writing_edits.retain(|(key, ..)| *key != old);
+                }
+                UndoEvent::Dropped(id, DropReason::NewEdit) => {
+                    self.writing_edits.retain(|(key, ..)| *key != Some(id));
+                }
+                UndoEvent::Dropped(_, DropReason::Cleared) => {
+                    self.writing_base = None;
+                    self.writing_edits.clear();
+                }
+                _ => {}
+            }
         }
-        true
+        started
     }
 
     /// Finish the native typing run when the app moves focus or opens its own menu.
     pub(super) fn seal_body_edit(&mut self) {
-        // Selecting text already starts a boundary. Keep its direction for Undo.
-        if !self.body.has_selection() { self.body.set_caret(self.body.caret().0); }
-        self.body_history.sealed = true;
+        self.body.end_undo_step();
+        self.take_body_undo_events();
     }
 
     pub(super) fn prepare_body_menu(&mut self, pointer: Option<(&mut mdshared_ui::gfx::Gfx, Area, (f32, f32))>) {
@@ -779,51 +701,24 @@ impl Composer {
     }
 
     fn replace_preview(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
-        self.edit_body(BodyChange::Separate, |body| body.replace_range(range, text))
+        self.edit_body(|body| body.replace_range(range, text))
     }
 
     pub(super) fn body_menu_action(&mut self, action: mdshared_ui::textarea::MenuAction) -> bool {
-        use mdshared_ui::textarea::MenuAction;
-        let change = match action {
-            MenuAction::Undo => BodyChange::Undo,
-            MenuAction::Redo => BodyChange::Redo,
-            _ => BodyChange::Separate,
-        };
-        if matches!(action, MenuAction::Copy | MenuAction::SelectAll) { return self.body.apply_menu(action); }
-        self.edit_body(change, |body| body.apply_menu(action))
+        self.edit_body(|body| body.apply_menu(action))
     }
 
     pub(super) fn body_event<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>, area: Area,
         focused: bool, event: &mdshared_ui::host::Event) -> mdshared_ui::textarea::Outcome {
-        use mdshared_ui::{host::Event, keys::KeyName, textarea::Outcome};
-        let key = match event {
-            Event::Key(key) if focused => key.name.clone().map(|name| mdshared_ui::keys::text_key(name, key.mods)),
-            _ => None,
-        };
-        let change = match &key {
-            Some((KeyName::Enter, _)) => BodyChange::Separate,
-            Some((KeyName::Char(c), mods)) if mods.ctrl && !mods.alt => match c {
-                'z' if mods.shift => BodyChange::Redo,
-                'z' => BodyChange::Undo,
-                'y' if !mods.shift => BodyChange::Redo,
-                'v' | 'x' => BodyChange::Separate,
-                _ => BodyChange::Edit,
-            },
-            _ => BodyChange::Edit,
-        };
-        if matches!(event, Event::Focus(_)) && focused { self.seal_body_edit(); }
-        let mut outcome = Outcome::Unused;
-        self.edit_body(change, |body| {
-            outcome = body.on_event(cx, area, focused, event);
-            outcome == Outcome::Edited
-        });
+        let outcome = self.body.on_event(cx, area, focused, event);
+        if self.body.menu_open() { self.body.end_undo_step(); }
+        self.take_body_undo_events();
         outcome
     }
 
     pub(super) fn set_body_text(&mut self, text: &str) {
         self.body.set_text(text);
-        self.body_history.reset();
-        self.writing_edits.clear();
+        self.take_body_undo_events();
     }
 
     pub(super) fn suspend_writing(&mut self) {
@@ -897,7 +792,7 @@ impl Composer {
     /// Copies the body into `compose`'s document, when it changed.
     pub fn sync_body(&mut self) {
         if !self.body_dirty { return; }
-        if let Some((_, doc, quote, _)) = self.writing_edits.iter().rev().find(|(id, ..)| *id == self.body_history.current.id) {
+        if let Some((_, doc, quote, _)) = self.writing_edits.iter().rev().find(|(id, ..)| *id == self.writing_state()) {
             let body = self.body.text();
             let (visible, _) = crate::rte::quote::QuoteView::lift(&self.writing_projection(doc, body));
             if crate::rte::quote::clean(&visible).trim_end_matches('\n') == body.trim_end_matches('\n') {
@@ -1118,15 +1013,19 @@ impl Composer {
             // A rich block can change its plain projection, such as list numbering.
             None => (0..target.original.len(), new.as_str()),
         };
-        let old_id = self.body_history.current.id;
+        let old_id = self.writing_state();
         let old_bytes = (!self.writing_edits.iter().any(|(id, ..)| *id == old_id))
             .then(|| snapshot_bytes(&before, self.quote.as_ref()));
         let new_bytes = snapshot_bytes(&doc, quote.as_ref());
         let total = self.writing_edits.iter().map(|(_, _, _, bytes)| bytes).sum::<usize>();
         if total + old_bytes.unwrap_or(0) + new_bytes > 2 * mdshared_ui::textarea::MAX_UNDO_BYTES { return false; }
-        if !self.edit_body(BodyChange::Snapshot, |body| body.replace_range(range, preview)) { return false; }
-        if let Some(bytes) = old_bytes { self.writing_edits.push((old_id, before, self.quote.clone(), bytes)); }
-        self.writing_edits.push((self.body_history.current.id, doc.clone(), quote.clone(), new_bytes));
+        let changed = self.body.replace_range(range, preview);
+        let step = self.take_body_undo_events();
+        if !changed { return false; }
+        if let Some(id) = step {
+            if let Some(bytes) = old_bytes { self.writing_edits.push((old_id, before, self.quote.clone(), bytes)); }
+            self.writing_edits.push((Some(id), doc.clone(), quote.clone(), new_bytes));
+        }
         self.quote = quote;
         self.rich_body_text = Some(self.body.text().into());
         crate::rte::set_doc(doc);
@@ -2866,7 +2765,7 @@ mod tests {
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let area = Area::new(Rect::new(0.0, 0.0, 400.0, 240.0), Face::Ui, 14.0, 1.0);
         for _ in 0..160 {
-            assert!(c.edit_body(BodyChange::Edit, |body| {
+            assert!(c.edit_body(|body| {
                 body.key(&mut gfx, area, &KeyName::Char('x'), Mods::default(), Some("x")) == Outcome::Edited
             }));
         }
@@ -2882,9 +2781,33 @@ mod tests {
         for _ in 0..mdshared_ui::textarea::MAX_UNDO_STEPS {
             assert!(c.insert_body_text("x"));
         }
-        // The oldest remaining step can still undo back to the AI result.
+        // StepCap drops the original state. The oldest remaining step can still undo to the AI result.
+        assert_eq!(c.writing_base, c.writing_edits[0].0);
         assert_eq!(c.writing_edits.len(), 1);
         assert!(c.insert_body_text("x"));
+        assert!(c.writing_edits.is_empty());
+    }
+
+    #[test]
+    fn byte_cap_keeps_the_ai_result_as_the_oldest_reachable_state() {
+        use mdshared_ui::textarea::{MAX_UNDO_BYTES, MenuAction};
+        let doc = crate::rte::model::Doc { blocks: crate::rte::html::import("<p><b>Original</b></p>") };
+        crate::rte::set_doc(doc);
+        let mut c = Composer::new("Draft", "", &opening("", "", ""));
+        let target = c.writing_target();
+        assert!(c.apply_writing(&target, "Edited"));
+        let step = c.body.undo_head().unwrap();
+        let edited = crate::rte::doc();
+        assert!(c.insert_body_text(&"x".repeat(MAX_UNDO_BYTES)));
+        assert_eq!(c.writing_base, Some(step));
+        assert_eq!(c.writing_edits.len(), 1);
+        assert!(c.body_menu_action(MenuAction::Undo));
+        assert!(!c.body.can_undo());
+        c.body_dirty = true;
+        c.sync_body();
+        assert_eq!(crate::rte::doc(), edited);
+        assert!(c.body_menu_action(MenuAction::Redo));
+        assert!(c.insert_body_text("y"));
         assert!(c.writing_edits.is_empty());
     }
 
@@ -2903,7 +2826,7 @@ mod tests {
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let area = Area::new(Rect::new(0.0, 0.0, 400.0, 240.0), Face::Ui, 14.0, 1.0);
         for ch in "one two".chars() {
-            assert!(c.edit_body(BodyChange::Edit, |body| {
+            assert!(c.edit_body(|body| {
                 body.key(&mut gfx, area, &KeyName::Char(ch), Mods::default(), Some(&ch.to_string())) == Outcome::Edited
             }));
             assert_eq!(c.body.undo_steps(), MAX_UNDO_STEPS);
@@ -2936,7 +2859,7 @@ mod tests {
         let area = Area::new(Rect::new(0.0, 0.0, 400.0, 240.0), Face::Ui, 14.0, 1.0);
         let type_word = |c: &mut Composer, gfx: &mut mdshared_ui::gfx::Gfx, word: &str| {
             for ch in word.chars() {
-                assert!(c.edit_body(BodyChange::Edit, |body| {
+                assert!(c.edit_body(|body| {
                     body.key(gfx, area, &KeyName::Char(ch), Mods::default(), Some(&ch.to_string())) == Outcome::Edited
                 }));
             }
@@ -2944,14 +2867,17 @@ mod tests {
             c.sync_body();
         };
         type_word(&mut c, &mut gfx, "one");
+        let first_word = c.body.open_undo_step().unwrap();
         let caret = c.body.caret_rect(&mut gfx, area).unwrap();
         c.prepare_body_menu(Some((&mut gfx, area, (caret.x + 4.0, caret.y + caret.h / 2.0))));
         // The app owns the visible menu after prepare_body_menu. Dismissing it leaves the editor untouched.
         assert!(!c.body.menu_open());
+        assert_eq!(c.body.open_undo_step(), None);
         assert_eq!(c.body.caret().0, c.body.text().len());
         type_word(&mut c, &mut gfx, "two");
+        assert_ne!(c.body.open_undo_step(), Some(first_word));
         assert_eq!(c.body.text(), format!("{leading}onetwo"));
-        assert!(c.edit_body(BodyChange::Undo, |body| {
+        assert!(c.edit_body(|body| {
             body.key(&mut gfx, area, &KeyName::Char('z'), Mods { ctrl: true, ..Mods::default() }, None) == Outcome::Edited
         }));
         c.body_dirty = true;

@@ -7,6 +7,9 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Align the Claude Code model and composer language suggestions with their fields, keep formatting aligned with Undo after AI Replace, wait for the Copy code preview to present, and add track paging to calendar import review.
+- Keep Copy code cancellable when presentation cannot be verified, support keyboard shortcuts in the Claude Code model combo, and dismiss the calendar destination menu before scrolling.
+
 - Interrupted calendar splits have separate review notices with the series and cutoff date. Finish split requires the recorded successor to match, and subdaily rules cannot be split. Whitespace-only edits preserve full contact addresses.
 
 - Interrupted calendar splits wait for Finish split or Keep original. A split requires simple recurrence rules and a fresh check of the selected occurrence. Late task-note failures offer Retry, street edits preserve the rest of the address, and device-only settings changes stay out of the sync queue.

@@ -2626,3 +2626,18 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Explicit submission refusals show the server error and free Send for a new attempt. Send anyway uses the approved message and schedule without repeating the warnings.
 - Recovery preserves the read-receipt flag, tags and sender options. Its fingerprint follows the restored content, and a failed recovery cleanup keeps the journal and reuses the separate draft on retry.
+
+## v34-pin5 — shared toolkit update
+
+- Pin mdshared-ui, mdshared-app and mdshared-text to markdown-shared-rs cc79afc. Settings uses the editable Claude Code model combo and keeps the ID as the field value. In the composer, Enter chooses a highlighted language and a separate Enter submits the field.
+- AI Replace snapshots use toolkit undo step IDs. Trimming keeps the state the oldest remaining step can still reach. Typing runs end when a context menu opens or the window loses focus.
+- The Copy code preview starts the confirmation delay on the first successful, visible, newly drawn frame. It retries a failed present and checks the Windows input queue timestamp. Calendar import review uses the toolkit scrollbar for thumb dragging and repeating track pages.
+- Full Windows tests passed 2,297 unit tests and both integration tests, with 43 ignored. The release built with zero warnings. All 44 probes passed across 12 background captures with isolated profiles and fake providers.
+- Light and dark before/after comparisons are in ../review/img/v34-pin5/. The temporary baseline capture build enables the old model menu in the background demo for visual comparison. Background interaction checks covered selecting and typing a language, Replace and Undo, and Copy code preview cancellation.
+
+### Review round 2
+
+- Copy code checks the client-surface sample on two successful, visible present reports and keeps the original Windows event-timestamp checks. Escape and Cancel work while verification is pending. Three failures disable Copy and show a status message. Reopening the preview starts a new attempt.
+- Ctrl+S closes model suggestions and saves the text in the field. F4 and Alt+Down open the focused combo. In calendar import review, an outside click dismisses the destination menu before the scrollbar can act.
+- Merged origin/main at 48cc71f. Windows passed 2,312 unit tests and both integration tests, with 45 ignored. The release built with zero warnings. All 40 probes passed across eight light and dark background screens. Composites are under ../review/img/v34-pin5/round2/.
+- Merged the v34-datasafe update at fce71ba. Merged-build review images are under ../review/img/v34-pin5/round2/datasafe-merge/.

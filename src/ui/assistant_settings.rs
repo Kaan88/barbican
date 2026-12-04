@@ -158,7 +158,7 @@ pub fn rows(s: &Settings, revealed: &[bool; 2]) -> Vec<SettingRow> {
     rows.extend([
         section("Claude on this computer", "Uses the installed Claude Code app and its login. No API key is needed."),
         toggle("ai.claudeLocal", "Use Claude on this computer", "", s.claude_local),
-        text("ai.claudeModel", "Model", "Any model Claude Code accepts. Ctrl+Down shows suggestions.", &s.claude_model),
+        text("ai.claudeModel", "Model", "Any model Claude Code accepts. Down shows suggestions.", &s.claude_model),
         text("ai.claudePath", exe, "Optional. Leave blank to find Claude Code automatically.", &s.claude_path),
         action("ai.test.claude", "Claude Code connection", "", "Test"),
         section("Claude Code models in the panel’s menu", note),

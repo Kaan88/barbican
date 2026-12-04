@@ -11,11 +11,11 @@
 //! drawn clipped to its own box in its row's band, so nothing (stacked combining marks, a tall
 //! ligature) paints over another line or a mark.
 //!
-//! Confirmation waits for the first presented frame and the system's double-click interval.
+//! Copy waits for two verified presents and the system's double-click interval.
 //! Queued input and releases without a fresh press cannot confirm Copy.
 use crate::code_preview::{Look, Preview};
 use mdshared_ui::gfx::{Face, Painter, Rect};
-use mdshared_ui::host::Button;
+use mdshared_ui::host::{Button, Presented};
 use std::time::{Duration, Instant};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::scrollarea::{self, ScrollArea};
@@ -26,6 +26,8 @@ use mdshared_ui::{focus, overlay, scroll};
 pub const FONT: f32 = 13.0;
 pub const LINE_H: f32 = 20.0;
 const TITLE: &str = "Copy this code?";
+const PRESENT_FAILURE_LIMIT: u8 = 3;
+const PRESENT_FAILURE: &str = "Can't confirm the preview is on screen";
 const LEGEND: &str = "\u{2192} tab   \u{b7} space at a line end   \u{2039}U+\u{2026}\u{203a} invisible character   \u{2039}40 spaces\u{203a} long blank run   \u{21b5} final line break";
 
 /// A button of the dialog.
@@ -132,7 +134,7 @@ impl InputTime {
     }
 }
 
-struct Presented {
+struct CopyReady {
     at: InputTime,
     delay: Duration,
 }
@@ -154,9 +156,11 @@ pub struct CodeDialog {
     /// The segments as measured (on the first draw).
     pub laid: Option<Laid>,
     pub show_points: bool,
-    pending_frame: Option<Instant>,
+    pending_frame: Option<u64>,
+    drawn: Option<PreviewDraw>,
     verified_frame: bool,
-    presented: Option<Presented>,
+    failed_checks: u8,
+    presented: Option<CopyReady>,
     copy_focus_at: Option<InputTime>,
     pointer_was_outside: bool,
     pointer_entered_copy: bool,
@@ -167,14 +171,43 @@ pub struct CodeDialog {
     drag: Option<Drag>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameAction { Wait, Redraw, Confirm }
+
+enum PreviewDraw { Partial, Whole(Option<FrameSample>) }
+
 impl CodeDialog {
     pub fn new(preview: Preview, back_to_page: bool, card: Option<String>) -> CodeDialog {
         CodeDialog { preview, back_to_page, card, focus: Hit::Cancel, hover: None, pressed: None, scroll: ScrollArea::new(), cell: 0.0, geo: None,
-            laid: None, show_points: false, pending_frame: None, verified_frame: false, presented: None, copy_focus_at: None,
+            laid: None, show_points: false, pending_frame: None, drawn: None, verified_frame: false, failed_checks: 0, presented: None, copy_focus_at: None,
             pointer_was_outside: false, pointer_entered_copy: false, native_input: None, show: None, drag: None }
     }
 
-    pub fn frame_done(&mut self, stamp: Instant, now: Instant, verified: bool, pointer: Option<(f32, f32)>) -> bool {
+    pub fn record_draw(&mut self, p: &mut Painter, damage: Rect, scale: f32, pal: &Palette, background: bool) {
+        if self.confirmation_failed() { return; }
+        let Some(geo) = self.geo else { return };
+        let card = geo.card;
+        if damage.right() <= card.x || damage.x >= card.right()
+            || damage.bottom() <= card.y || damage.y >= card.bottom() { return; }
+        if damage.x > card.x || damage.y > card.y || damage.right() < card.right() || damage.bottom() < card.bottom() {
+            self.drawn = Some(PreviewDraw::Partial);
+        } else {
+            // A background automation window can be covered by another window.
+            let sample = (!background).then(|| FrameSample::paint(p, geo, scale, pal.field));
+            self.drawn = Some(PreviewDraw::Whole(sample));
+        }
+    }
+
+    pub fn frame_done(&mut self, report: &Presented, window: &winit::window::Window, pointer: Option<(f32, f32)>) -> bool {
+        if report.repeat { return false; }
+        // The host reports immediately after this draw, before drawing another frame.
+        let verified = self.drawn.take().map(|draw| report.ok && report.on_screen
+            && matches!(draw, PreviewDraw::Whole(sample) if sample.as_ref().is_none_or(|sample| sample.verified(window))));
+        match self.observe_frame(report.frame, report.ok, report.on_screen, report.repeat, verified) {
+            FrameAction::Wait => return false,
+            FrameAction::Redraw => return true,
+            FrameAction::Confirm => {}
+        }
         #[cfg(windows)]
         let (tick, double_click_ms) = unsafe {
             use windows::Win32::{System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::GetDoubleClickTime};
@@ -182,46 +215,54 @@ impl CodeDialog {
         };
         #[cfg(not(windows))]
         let (tick, double_click_ms) = (None, 0);
-        self.confirm_frame(stamp, InputTime::new(now, tick), double_click_ms, verified, pointer)
+        self.confirm_frame(InputTime::new(Instant::now(), tick), double_click_ms, pointer);
+        false
     }
 
-    pub fn wait_for_frame(&mut self, stamp: Instant) {
-        if self.pending_frame.is_some() { self.invalidate_frames(); }
-        self.pending_frame = Some(stamp);
-    }
+    pub fn wait_for_frame(&mut self, frame: u64) { self.pending_frame = Some(frame); }
 
-    pub fn invalidate_frames(&mut self) {
-        self.pending_frame = None;
+    pub fn invalidate_frames(&mut self, next_frame: u64) {
+        self.wait_for_frame(next_frame);
         self.verified_frame = false;
         self.presented = None;
         self.copy_focus_at = None;
         self.focus = Hit::Cancel;
         self.pointer_was_outside = false;
         self.pointer_entered_copy = false;
-        self.lose_press();
+        if self.pressed == Some(Hit::Copy) { self.pressed = None; }
     }
 
-    /// True requests the next frame of the verification pair.
-    fn confirm_frame(&mut self, stamp: Instant, at: InputTime, double_click_ms: u32, verified: bool, pointer: Option<(f32, f32)>) -> bool {
-        if self.pending_frame != Some(stamp) { return false; }
-        self.pending_frame = None;
-        if !verified {
-            self.invalidate_frames();
-            return false;
+    fn confirmation_failed(&self) -> bool { self.failed_checks >= PRESENT_FAILURE_LIMIT }
+
+    fn observe_frame(&mut self, frame: u64, ok: bool, on_screen: bool, repeat: bool, verified: Option<bool>) -> FrameAction {
+        if self.confirmation_failed() || repeat || self.pending_frame.is_some_and(|want| frame < want)
+            || (self.pending_frame.is_none() && verified.is_none()) { return FrameAction::Wait; }
+        let next = frame.saturating_add(1);
+        if !ok || !on_screen || verified != Some(true) {
+            self.invalidate_frames(next);
+            self.failed_checks += 1;
+            // The last redraw paints the disabled Copy button and the error.
+            return FrameAction::Redraw;
         }
         if !self.verified_frame {
             self.verified_frame = true;
-            return true;
+            self.wait_for_frame(next);
+            return FrameAction::Redraw;
         }
+        self.failed_checks = 0;
+        FrameAction::Confirm
+    }
+
+    fn confirm_frame(&mut self, at: InputTime, double_click_ms: u32, pointer: Option<(f32, f32)>) {
+        self.pending_frame = None;
         if self.presented.is_none() {
-            self.presented = Some(Presented { at, delay: answer_delay(double_click_ms) });
+            self.presented = Some(CopyReady { at, delay: answer_delay(double_click_ms) });
             self.pointer_was_outside = self.geo.zip(pointer).is_some_and(|(g, (x, y))| !g.copy.contains(x, y));
         }
         if self.focus == Hit::Copy && self.copy_focus_at.is_none() { self.copy_focus_at = Some(at); }
-        false
     }
 
-    pub fn fresh(&self, input: InputTime) -> bool {
+    fn fresh(&self, input: InputTime) -> bool {
         self.pending_frame.is_none() && self.presented.as_ref().is_some_and(|frame| input.after(frame.at))
     }
 
@@ -239,21 +280,22 @@ impl CodeDialog {
 
     /// The owner is the native window's keyboard focus, or the opt-in automation channel.
     pub fn key(&mut self, name: &KeyName, mods: Mods, repeat: bool, input: InputTime, owns_keyboard: bool) -> Option<Answer> {
-        if !owns_keyboard || !self.fresh(input) { return None; }
         match name {
             KeyName::Escape => return Some(Answer::Cancel),
             KeyName::Enter | KeyName::Space if !repeat && !mods.ctrl && !mods.alt => {
                 return match self.focus {
                     Hit::Cancel => Some(Answer::Cancel),
-                    Hit::Copy if self.copy_focus_at.is_some_and(|at| input.after(at)) => self.copy(input),
+                    Hit::Copy if owns_keyboard && self.copy_focus_at.is_some_and(|at| input.after(at)) => self.copy(input),
                     Hit::Copy => None,
                 };
             }
+            _ if !owns_keyboard => return None,
             KeyName::Enter | KeyName::Space => {}
             KeyName::Char(c) if mods.ctrl && !mods.alt && c.eq_ignore_ascii_case(&'c') && !repeat => {
                 return self.copy(input);
             }
             KeyName::Tab if !repeat && !mods.ctrl && !mods.alt => {
+                if self.focus == Hit::Cancel && !self.fresh(input) { return None; }
                 self.focus = if self.focus == Hit::Copy { Hit::Cancel } else { Hit::Copy };
                 self.copy_focus_at = None;
             }
@@ -271,7 +313,6 @@ impl CodeDialog {
 
     /// The pointer moved: the button under it lights, a dragged thumb follows. True: redraw.
     pub fn pointer(&mut self, x: f32, y: f32, input: InputTime) -> bool {
-        if !self.fresh(input) { return false; }
         let Some(g) = self.geo else { return false };
         if let Some(d) = self.drag {
             let (down, across) = self.scroll.bars(g.code);
@@ -290,22 +331,23 @@ impl CodeDialog {
             return false;
         }
         let h = hit(&g, x, y);
-        self.pointer_was_outside |= h != Some(Hit::Copy);
-        self.pointer_entered_copy = h == Some(Hit::Copy) && self.pointer_was_outside;
+        if self.fresh(input) {
+            self.pointer_was_outside |= h != Some(Hit::Copy);
+            self.pointer_entered_copy = h == Some(Hit::Copy) && self.pointer_was_outside;
+        }
         let changed = h != self.hover;
         self.hover = h;
         changed
     }
 
-    /// A press of the left button: on a button it is held until the release (if `settled`, else
-    /// it is not a press of the button at all); on a scrollbar it takes the thumb (on the track
+    /// A left press holds Cancel or a verified Copy until release. On a scrollbar it takes the thumb (on the track
     /// it moves the thumb there first). Other buttons do nothing.
     pub fn press(&mut self, x: f32, y: f32, button: Button, clicks: u32, input: InputTime) {
-        if button != Button::Left || !self.fresh(input) { return; }
+        if button != Button::Left { return; }
         self.lose_press();
         let Some(g) = self.geo else { return };
         if let Some(h) = hit(&g, x, y) {
-            if self.settled(input, clicks) && (h != Hit::Copy || self.pointer_entered_copy) { self.pressed = Some(h); }
+            if h == Hit::Cancel || (self.settled(input, clicks) && self.pointer_entered_copy) { self.pressed = Some(h); }
             return;
         }
         let (down, across) = self.scroll.bars(g.code);
@@ -332,11 +374,12 @@ impl CodeDialog {
 
     /// A release: the button it was pressed on, if it is still over it, answers.
     pub fn release(&mut self, x: f32, y: f32, button: Button, input: InputTime) -> Option<Answer> {
-        if button != Button::Left || !self.fresh(input) { return None; }
+        if button != Button::Left { return None; }
         self.drag = None;
         let p = self.pressed.take()?;
         let g = self.geo?;
-        (hit(&g, x, y) == Some(p)).then_some(if p == Hit::Copy { Answer::Copy } else { Answer::Cancel })
+        if hit(&g, x, y) != Some(p) { return None; }
+        if p == Hit::Cancel { Some(Answer::Cancel) } else { self.copy(input) }
     }
 
     pub fn lose_press(&mut self) {
@@ -362,9 +405,11 @@ impl CodeDialog {
         let x = card.x + pad;
         let w = card.w - 2.0 * pad;
         p.text(Face::Semibold, 17.0, x, card.y + 34.0, TITLE, pal.text, w);
+        let failed = self.confirmation_failed();
         let summary = self.preview.summary();
+        let summary = if failed { format!("{PRESENT_FAILURE}\n{summary}") } else { summary };
         let summary_h = p.paragraph_height(Face::Ui, 13.0, w, &summary);
-        p.paragraph(Face::Ui, 13.0, x, card.y + 60.0 - 8.0, w, &summary, muted);
+        p.paragraph(Face::Ui, 13.0, x, card.y + 60.0 - 8.0, w, &summary, if failed { pal.text } else { muted });
         let mut y = card.y + 76.0 + (summary_h - 16.0).max(0.0);
         if let Some(text) = &warning {
             // wrapped, never cut: the band grows with it
@@ -483,9 +528,13 @@ impl CodeDialog {
         let copy = Rect::new(foot.right() - pad - copy_w, by, copy_w, 32.0);
         let cancel_w = overlay::dialog_button_w(p, "Cancel");
         let cancel = Rect::new(copy.x - 8.0 - cancel_w, by, cancel_w, 32.0);
-        p.text(Face::Ui, 12.0, x, foot.y + overlay::DIALOG_FOOTER / 2.0, "Copy puts exactly this text on the clipboard.", muted, (cancel.x - 12.0 - x).max(0.0));
+        if !failed {
+            p.text(Face::Ui, 12.0, x, foot.y + overlay::DIALOG_FOOTER / 2.0,
+                "Copy puts exactly this text on the clipboard.", muted, (cancel.x - 12.0 - x).max(0.0));
+        }
         overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::Cancel), self.pressed == Some(Hit::Cancel));
-        overlay::draw_dialog_button(p, pal, copy, "Copy", true, self.hover == Some(Hit::Copy), self.pressed == Some(Hit::Copy));
+        if failed { overlay::draw_dialog_button_disabled(p, pal, copy, "Copy", true); }
+        else { overlay::draw_dialog_button(p, pal, copy, "Copy", true, self.hover == Some(Hit::Copy), self.pressed == Some(Hit::Copy)); }
         focus::draw_ring(p, pal, if self.focus == Hit::Copy { copy } else { cancel }, 6.0);
         self.geo = Some(Geo { card, frame, gutter, code, cancel, copy });
     }
@@ -518,9 +567,9 @@ pub fn native_pointer(window: &winit::window::Window, scale: f32) -> Option<(f32
     { let _ = (window, scale); None }
 }
 
-/// The toolkit has no present result. On the Win32 GDI backend, a small changing sample inside
-/// the opaque code box lets us recheck that the current blit reached the client surface.
-pub struct FrameSample {
+/// Softbuffer may report success without checking BitBlt. A changing sample in the opaque
+/// code box verifies that the current blit reached the Win32 client surface.
+struct FrameSample {
     #[cfg(windows)]
     pixel: (i32, i32),
     #[cfg(windows)]
@@ -528,7 +577,7 @@ pub struct FrameSample {
 }
 
 impl FrameSample {
-    pub fn paint(p: &mut Painter, geo: Geo, scale: f32, field: [u8; 3]) -> Self {
+    fn paint(p: &mut Painter, geo: Geo, scale: f32, field: [u8; 3]) -> Self {
         #[cfg(windows)]
         {
             use std::sync::atomic::{AtomicU32, Ordering};
@@ -545,7 +594,7 @@ impl FrameSample {
         { let _ = (p, geo, scale, field); Self {} }
     }
 
-    pub fn verified(&self, window: &winit::window::Window) -> bool {
+    fn verified(&self, window: &winit::window::Window) -> bool {
         #[cfg(windows)]
         {
             use windows::Win32::{Graphics::Gdi::{GetDC, GetPixel, ReleaseDC}, UI::WindowsAndMessaging::{IsIconic, IsWindowVisible}};
@@ -573,15 +622,11 @@ fn hit(g: &Geo, x: f32, y: f32) -> Option<Hit> {
 mod tests {
     use super::*;
     use crate::code_preview::preview;
-    fn frame(d: &mut CodeDialog, at: InputTime, double_click_ms: u32, verified: bool, cursor: (f32, f32)) -> bool {
-        d.wait_for_frame(at.now);
-        d.confirm_frame(at.now, at, double_click_ms, verified, Some(cursor))
-    }
-
     fn arm(d: &mut CodeDialog, at: InputTime, double_click_ms: u32, cursor: (f32, f32)) {
-        let first = InputTime::new(at.now - Duration::from_millis(20), at.tick.map(|ms| ms.wrapping_sub(20)));
-        assert!(frame(d, first, double_click_ms, true, cursor));
-        assert!(!frame(d, at, double_click_ms, true, cursor));
+        d.wait_for_frame(1);
+        assert_eq!(d.observe_frame(1, true, true, false, Some(true)), FrameAction::Redraw);
+        assert_eq!(d.observe_frame(2, true, true, false, Some(true)), FrameAction::Confirm);
+        d.confirm_frame(at, double_click_ms, Some(cursor));
     }
 
     fn dialog(text: &str) -> CodeDialog {
@@ -608,7 +653,9 @@ mod tests {
         assert_eq!(d.focus, Hit::Copy);
         assert_eq!(d.key(&KeyName::Enter, none, false, t, true), None);
         let drawn = InputTime::new(t.now + Duration::from_millis(20), Some(5000));
-        assert!(!frame(&mut d, drawn, 500, true, (0.0, 0.0)));
+        d.wait_for_frame(3);
+        assert_eq!(d.observe_frame(3, true, true, false, Some(true)), FrameAction::Confirm);
+        d.confirm_frame(drawn, 500, Some((0.0, 0.0)));
         let next = drawn.now + Duration::from_millis(20);
         let queued = InputTime::new(next, Some(4999));
         let fresh = InputTime::new(next, Some(5020));
@@ -654,28 +701,60 @@ mod tests {
     }
 
     #[test]
-    fn arming_needs_two_verified_frames_and_a_failed_repaint_clears_it() {
+    fn copy_needs_two_current_frames_with_both_a_good_report_and_a_verified_blit() {
         let mut d = CodeDialog::new(preview("x".into()).unwrap(), false, None);
         let now = Instant::now();
         let t = |ms| InputTime::new(now + Duration::from_millis(ms), None);
-        let cursor = (0.0, 0.0);
-        assert!(frame(&mut d, t(0), 500, true, cursor));
-        assert_eq!(d.copy(t(1000)), None);
-        assert!(!frame(&mut d, t(1), 500, false, cursor));
-        assert!(frame(&mut d, t(2), 500, true, cursor));
-        assert_eq!(d.copy(t(1000)), None);
-        assert!(!frame(&mut d, t(3), 500, true, cursor));
-        assert_eq!(d.copy(t(1000)), Some(Answer::Copy));
-        d.wait_for_frame(t(4).now);
-        assert_eq!(d.copy(t(1000)), None);
-        assert!(!d.confirm_frame(t(3).now, t(4), 500, true, Some(cursor)), "an old callback");
-        assert_eq!(d.copy(t(1000)), None);
-        assert!(!d.confirm_frame(t(4).now, t(4), 500, false, Some(cursor)));
-        assert!(frame(&mut d, t(5), 500, true, cursor));
-        assert_eq!(d.copy(t(1000)), None);
-        assert!(!frame(&mut d, t(6), 500, true, cursor));
-        assert_eq!(d.copy(t(655)), None, "repainting restarts the clock");
-        assert_eq!(d.copy(t(656)), Some(Answer::Copy));
+        d.wait_for_frame(2);
+        assert_eq!(d.observe_frame(1, true, true, false, Some(true)), FrameAction::Wait);
+        assert_eq!(d.observe_frame(2, true, true, true, Some(true)), FrameAction::Wait);
+        assert_eq!(d.observe_frame(2, false, true, false, Some(true)), FrameAction::Redraw);
+        assert_eq!(d.observe_frame(3, true, true, false, Some(false)), FrameAction::Redraw);
+        assert_eq!(d.copy(t(1000)), None, "a successful report cannot replace the pixel check");
+        assert_eq!(d.observe_frame(4, true, true, false, Some(true)), FrameAction::Redraw);
+        assert_eq!(d.copy(t(1000)), None, "one good frame cannot arm Copy");
+        assert_eq!(d.observe_frame(5, true, true, false, Some(true)), FrameAction::Confirm);
+        d.confirm_frame(t(5), 450, Some((0.0, 0.0)));
+        assert_eq!(d.copy(t(604)), None);
+        assert_eq!(d.copy(t(605)), Some(Answer::Copy));
+        assert_eq!(d.observe_frame(6, true, false, false, Some(true)), FrameAction::Redraw);
+        assert_eq!(d.copy(t(1000)), None, "an invisible repaint disarms Copy");
+    }
+
+    #[test]
+    fn persistent_failures_stop_redraws_and_disable_copy_but_keep_cancel_available() {
+        let mut d = CodeDialog::new(preview("x".into()).unwrap(), false, None);
+        let input = InputTime::new(Instant::now(), None);
+        let mods = Mods::default();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let normal = draw(&mut d, &mut gfx, false);
+        let g = d.geo.unwrap();
+        let (x, y) = (g.cancel.cx(), g.cancel.cy());
+        d.wait_for_frame(1);
+        assert_eq!(d.key(&KeyName::Escape, mods, false, input, true), Some(Answer::Cancel));
+        assert_eq!(d.key(&KeyName::Enter, mods, false, input, true), Some(Answer::Cancel));
+        d.press(x, y, Button::Left, 1, input);
+        for i in 0..PRESENT_FAILURE_LIMIT {
+            let frame = u64::from(i) * 2 + 1;
+            assert_eq!(d.observe_frame(frame, true, true, false, Some(true)), FrameAction::Redraw);
+            assert_eq!(d.observe_frame(frame + 1, false, true, false, None), FrameAction::Redraw);
+        }
+        assert!(d.confirmation_failed());
+        for (ok, visible, verified) in [(false, true, None), (true, false, Some(true)), (true, true, Some(true))] {
+            assert_eq!(d.observe_frame(99, ok, visible, false, verified), FrameAction::Wait);
+        }
+        assert_eq!(d.key(&KeyName::Escape, mods, false, input, false), Some(Answer::Cancel));
+        assert_eq!(d.release(x, y, Button::Left, input), Some(Answer::Cancel), "failed presents preserve a Cancel press");
+        d.press(x, y, Button::Left, 1, input);
+        assert_eq!(d.release(x, y, Button::Left, input), Some(Answer::Cancel));
+        d.press(g.copy.cx(), g.copy.cy(), Button::Left, 1, input);
+        assert_eq!(d.release(g.copy.cx(), g.copy.cy(), Button::Left, input), None);
+        assert_eq!(d.key(&KeyName::Char('c'), Mods { ctrl: true, ..mods }, false, input, true), None);
+        let failed = draw(&mut d, &mut gfx, false);
+        let (px, py) = ((g.copy.x + 10.0) as u32, g.copy.cy() as u32);
+        assert_eq!(at(&normal, px, py), mdshared_ui::theme::LIGHT.accent);
+        assert_ne!(at(&normal, px, py), at(&failed, px, py));
+        assert!(d.geo.unwrap().frame.y > g.frame.y, "the error takes a line above the code");
     }
 
     #[test]

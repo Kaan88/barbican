@@ -1470,6 +1470,11 @@ impl Shell {
         if self.menu.is_some() || self.view != RailItem::Mail { return false; }
         let Some(c) = self.composer.as_mut() else { return false };
         let Some(popup) = c.writing.as_mut() else { return false };
+        if matches!(event, Event::Focus(false) | Event::PressLost { .. } | Event::PointerLeave) {
+            popup.event(cx, event);
+            cx.request_redraw_all();
+            return false;
+        }
         if !matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }
             | Event::Release { .. } | Event::PointerMove { .. } | Event::Wheel { .. }) {
             return false;

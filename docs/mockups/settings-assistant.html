@@ -10,6 +10,7 @@
 .ai-sections p { margin: 0 0 8px; }
 .ai-sections .set-card { background: var(--popup); }
 .ai-sections .field { width: 236px; justify-content: space-between; }
+.ai-sections.show-model-combo::after { content: ""; display: block; height: 390px; }
 .ai-sections input { accent-color: var(--accent); }
 .ai-save { position: absolute; inset: auto 0 0; height: 52px; padding: 9px 28px; border-top: 1px solid var(--line); background: var(--page); }
 .ai-save .btn { width: 72px; height: 32px; justify-content: center; }
@@ -59,7 +60,17 @@
       <p class="muted small">Uses the installed Claude Code app and its login. No API key is needed.</p>
       <div class="set-card">
         <label class="set-row"><span class="lbl">Use Claude on this computer</span><input type="checkbox"></label>
-        <div class="set-row"><span class="lbl">Model</span><span class="field">claude-sonnet-5-5 <i class="ic ic-down s12"></i></span></div>
+        <div class="set-row"><span class="lbl"><span>Model</span><span class="help">Any model Claude Code accepts. Down shows suggestions.</span></span>
+          <span class="field editable-combo" id="claude-model">claude-sonnet-5-5 <i class="ic ic-down s12"></i>
+            <span class="menu" hidden>
+          <span class="mi"><span class="lead"></span>Fable 5.1<span class="hint">claude-fable-5-1</span></span>
+          <span class="mi"><span class="lead"></span>Opus 5.5<span class="hint">claude-opus-5-5</span></span>
+          <span class="mi hot"><span class="lead"><i class="ic ic-check s12"></i></span>Sonnet 5.5<span class="hint">claude-sonnet-5-5</span></span>
+          <span class="mi"><span class="lead"></span>Haiku 5.5<span class="hint">claude-haiku-5-5</span></span>
+          <span class="mi"><span class="lead"></span>Claude Code default<span class="hint">default</span></span>
+            </span>
+          </span>
+        </div>
         <div class="set-row"><span class="lbl">Path to claude.exe</span><span class="field muted">Found automatically</span></div>
         <div class="set-row"><span class="lbl">Claude Code connection</span><span class="btn std sm">Test</span></div>
       </div>
@@ -68,4 +79,15 @@
   <footer class="ai-save"><span class="btn accent">Save</span></footer>
 </div>
 </main></div></div></div>
-<script>document.documentElement.dataset.theme = location.hash.includes("dark") ? "dark" : "light"; if (location.search.includes("models")) document.querySelector(".ai-sections").scrollTop = 475;</script>
+<script>
+document.documentElement.dataset.theme = location.hash.includes("dark") ? "dark" : "light";
+const sections = document.querySelector(".ai-sections");
+if (location.search.includes("models")) sections.scrollTop = 475;
+if (location.search.includes("model-combo")) {
+  const field = document.querySelector("#claude-model");
+  sections.classList.add("show-model-combo");
+  field.querySelector(".menu").hidden = false;
+  field.querySelector(".ic-down").classList.replace("ic-down", "ic-up");
+  sections.scrollTop = field.getBoundingClientRect().top - document.querySelector(".win").getBoundingClientRect().top - 252;
+}
+</script>

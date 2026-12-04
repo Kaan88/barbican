@@ -16,7 +16,6 @@ use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
 use crate::reader::{Banner, Step};
 use mdshared_ui::controls::button;
 use mdshared_ui::infobar::Severity;
-use std::time::Instant;
 
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,7 +27,6 @@ pub enum Pick {
     Spelling(std::ops::Range<usize>, String, crate::ui::composer::SpellAction),
     Writing(crate::ui::composer_writing::Entry),
     WritingChoice(crate::ui::composer_writing::Choice, usize),
-    AssistantSettingsModel(usize),
     File(crate::ui::files_page::Tool),
     FileSelection(crate::ui::files_page::Tool, Arc<crate::ui::files_page::MenuSelection>),
     /// An entry of a Contacts menu (an index into the page's menu).
@@ -1655,28 +1653,7 @@ impl Shell {
         let hc = cx.high_contrast() || crate::a11y::A11y::load().more_contrast;
         if let Some(d) = self.rx.code.as_mut() {
             d.draw(p, &pal, Rect::new(0.0, 0.0, w, h), hc);
-            let Some(geo) = d.geo else { return };
-            let card = geo.card;
-            if damage.right() <= card.x || damage.x >= card.right()
-                || damage.bottom() <= card.y || damage.y >= card.bottom() { return; }
-            if damage.x > card.x || damage.y > card.y || damage.right() < card.right() || damage.bottom() < card.bottom() {
-                d.invalidate_frames();
-                cx.request_redraw_all();
-                return;
-            }
-            // Present runs synchronously after draw. The proxy turn follows it. Normal Win32
-            // windows verify their own blit; automation windows can be completely covered.
-            let stamp = Instant::now();
-            let sample = (!self.background).then(|| crate::ui::code_dialog::FrameSample::paint(p, geo, cx.scale(), pal.field));
-            d.wait_for_frame(stamp);
-            cx.proxy().send(Msg::Run(Box::new(move |shell, cx| {
-                let Some(d) = shell.rx.code.as_mut() else { return };
-                let verified = !cx.hidden() && !cx.window().is_minimized().unwrap_or(false)
-                    && sample.is_none_or(|sample| sample.verified(cx.window()));
-                let pointer = if shell.background { Some(shell.pointer) }
-                    else { crate::ui::code_dialog::native_pointer(cx.window(), cx.scale()) };
-                if d.frame_done(stamp, cx.now(), verified, pointer) { cx.request_redraw_all(); }
-            })));
+            d.record_draw(p, damage, cx.scale(), &pal, self.background);
         }
     }
 
