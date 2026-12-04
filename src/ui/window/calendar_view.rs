@@ -99,10 +99,10 @@ fn plan_save(master: &Value, rid: &str, data: &serde_json::Map<String, Value>, s
     match cal_editor::effective_scope(master, rid, scope) {
         0 => { let ov = cal_editor::occurrence_override(master, rid, data, new_start); (vec![Step::Update(mid, cal_editor::override_patch(master, rid, ov))], 0) }
         1 => {
-            let (trunc, _) = cal_editor::truncate_patch(master, rid);
+            let trunc = cal_editor::truncate_patch(master, rid);
             let (mut next, dropped) = cal_editor::following_series(master, rid, data, me);
             next.insert("start".into(), json!(recurrence::fmt_local(form_start)));
-            (vec![Step::Update(mid, trunc), Step::Create(Value::Object(next))], dropped)
+            (vec![Step::Create(Value::Object(next)), Step::Update(mid, trunc)], dropped)
         }
         _ => {
             let mut d = data.clone();
@@ -379,6 +379,7 @@ impl Shell {
                     let view = crate::livesync::View::Calendar;
                     let gen = crate::livesync::begin_load(view);
                     std::thread::spawn(move || {
+                        let split_error = cal_editor::reconcile_split(&c).err();
                         let res = calendar::fetch_all(&c);
                         let recs = cal_extra::subscriptions(&c);
                         let subs = cal_extra::subscription_calendars(&recs);
@@ -410,6 +411,7 @@ impl Shell {
                             sh.cal_sync();
                             sh.cal_open_pending_file();
                             if sh.status == REREAD { sh.status.clear(); }
+                            if let Some(error) = split_error { sh.status = error; }
                             if std::mem::take(&mut sh.cal.again) { sh.cal_load(true); }
                             // the feeds whose interval has passed are read again (Bulwark on opening the calendar)
                             else { sh.cal_feeds(None); }
@@ -446,7 +448,7 @@ impl Shell {
     }
 
     /// The page takes the held calendars and events: the sidebar's list and the occurrences.
-    fn cal_sync(&mut self) {
+    pub(super) fn cal_sync(&mut self) {
         self.check_contact_preview_grant();
         let note = if self.cal.contact_preview.is_some() { None }
             else if self.cal.no_calendar { Some("This server has no calendar. Calendar needs a server with JMAP calendars, such as Stalwart.".to_string()) }
@@ -460,7 +462,7 @@ impl Shell {
         let Some(page) = self.cal.page.as_mut() else { return };
         page.note = note;
         page.loading = loading;
-        page.apply_prefs(&prefs, mock);
+        let pending = page.apply_prefs(&prefs, mock);
         page.fmt = crate::cal_fmt::DateFmt::new(crate::cal_fmt::Region::of(&crate::settings::date_locale()), prefs.h12);
         if page.frozen { page.today = today; page.now = now; }
         let mut cals: Vec<CalInfo> = self.cal.cals.iter().map(|c| {
@@ -479,6 +481,9 @@ impl Shell {
         page.cals = cals;
         self.cal_expand();
         self.select_global_event();
+        if let Act::TaskPatch(id, patch) = pending {
+            self.cal_write(Op::TaskPatch(id, patch), String::new());
+        }
     }
 
     /// The occurrences of the range on screen, the agenda and the task list.
@@ -676,7 +681,7 @@ impl Shell {
             Act::Shown(id, shown) => {
                 let pos = self.cal.cals.iter().position(|c| c["id"] == id.as_str());
                 match pos {
-                    Some(i) => { self.cal.cals[i]["isVisible"] = json!(shown); self.cal_write(cx, Op::Visible(id, shown), String::new()); }
+                    Some(i) => { self.cal.cals[i]["isVisible"] = json!(shown); self.cal_write(Op::Visible(id, shown), String::new()); }
                     None => { if shown { self.cal.hidden_extra.remove(&id); } else { self.cal.hidden_extra.insert(id); } }
                 }
                 self.cal_expand();
@@ -687,18 +692,18 @@ impl Shell {
                 let d = if id.is_empty() { None } else { self.cal_details(&id) };
                 if let Some(p) = self.cal.page.as_mut() { p.details = d; }
             }
-            Act::Save(req) => { let SaveReq { out, scope } = *req; let msg = if out.event.is_some() { "Event saved." } else { "Event created." }; self.cal_write(cx, Op::Save(Box::new(out), scope), msg.into()); }
-            Act::Delete(id, scope) => self.cal_write(cx, Op::Delete { id, scope }, "Event deleted.".into()),
-            Act::Move(id, to, all_day, scope) => self.cal_write(cx, Op::Move { id, to, all_day, scope }, "Event moved.".into()),
-            Act::Resize(id, start, end, scope) => self.cal_write(cx, Op::Resize { id, start, end, scope }, "Event changed.".into()),
+            Act::Save(req) => { let SaveReq { out, scope } = *req; let msg = if out.event.is_some() { "Event saved." } else { "Event created." }; self.cal_write(Op::Save(Box::new(out), scope), msg.into()); }
+            Act::Delete(id, scope) => self.cal_write(Op::Delete { id, scope }, "Event deleted.".into()),
+            Act::Move(id, to, all_day, scope) => self.cal_write(Op::Move { id, to, all_day, scope }, "Event moved.".into()),
+            Act::Resize(id, start, end, scope) => self.cal_write(Op::Resize { id, start, end, scope }, "Event changed.".into()),
             Act::TaskDone(..) | Act::TaskPatch(..) | Act::TaskPatchAndTab(..) | Act::NewTask(..) | Act::NewTaskButton
                 if !self.cal.page.as_ref().is_some_and(|p| p.tasks_enabled) => {}
-            Act::TaskDone(id, done) => self.cal_write(cx, Op::TaskDone(id, done), String::new()),
-            Act::TaskPatch(id, patch) | Act::TaskPatchAndTab(id, patch) => self.cal_write(cx, Op::TaskPatch(id, patch), String::new()),
+            Act::TaskDone(id, done) => self.cal_write(Op::TaskDone(id, done), String::new()),
+            Act::TaskPatch(id, patch) | Act::TaskPatchAndTab(id, patch) => self.cal_write(Op::TaskPatch(id, patch), String::new()),
             Act::Seq(acts) => { for a in acts { self.cal_act(cx, a); } }
             Act::NewTask(text) => {
                 let today = self.cal.page.as_ref().map_or_else(|| Local::now().date_naive(), |p| p.today);
-                match cal_extra::quick_task(&text, today) { Some((t, d)) => self.cal_write(cx, Op::NewTask(t, d), "Task added.".into()), None => {} }
+                match cal_extra::quick_task(&text, today) { Some((t, d)) => self.cal_write(Op::NewTask(t, d), "Task added.".into()), None => {} }
             }
             Act::NewTaskButton => {
                 self.focus.focus(Fid::Calendar);
@@ -714,21 +719,25 @@ impl Shell {
                         calendar::rsvp_local(&mut self.cal.events, &base, &pid, &status, note.as_deref());
                         self.cal_expand();
                         let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
-                        self.cal_write(cx, Op::Rsvp { id: base, pid, status, note }, format!("{said} The organiser is told."));
+                        self.cal_write(Op::Rsvp { id: base, pid, status, note }, format!("{said} The organiser is told."));
                     }
                     None => self.status = "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into(),
                 }
             }
             Act::Duplicate(id) => if let Err(t) = self.cal_open_duplicate(&id) { self.status = t; },
             Act::SetCalendar(id, cal) => {
-                let mut m = serde_json::Map::new();
-                m.insert("calendarIds".into(), json!({ cal: true }));
-                self.cal_write(cx, Op::EventPatch(calendar::base_id(&id).to_string(), m), "Event moved to another calendar.".into());
+                let id = calendar::base_id(&id);
+                if let Some(event) = self.cal.events.iter().find(|event| event["id"] == id) {
+                    let patch = cal_editor::calendar_move_patch(&calendar::first_calendar(event), &cal);
+                    if !patch.is_empty() {
+                        self.cal_write(Op::EventPatch(id.to_string(), patch), "Event moved to another calendar.".into());
+                    }
+                }
             }
             Act::SetColor(id, c) => {
                 let mut m = serde_json::Map::new();
                 m.insert("color".into(), c.map_or(Value::Null, |c| json!(c)));
-                self.cal_write(cx, Op::EventPatch(calendar::base_id(&id).to_string(), m), "Colour changed.".into());
+                self.cal_write(Op::EventPatch(calendar::base_id(&id).to_string(), m), "Colour changed.".into());
             }
         }
         self.cal_remember_view();
@@ -744,7 +753,12 @@ impl Shell {
 
     /// Runs a change: on the server through the write queue, or on the demo's events. The page
     /// shows "Saving..." until it is done; `ok` is the status line after it.
-    fn cal_write(&mut self, cx: &mut Cx<'_, Msg>, op: Op, ok: String) {
+    fn cal_write(&mut self, op: Op, ok: String) {
+        let note = match (&op, self.cal.page.as_mut()) {
+            (Op::TaskPatch(id, patch), Some(page)) => patch.get("description").and_then(Value::as_str)
+                .map(|text| (id.clone(), text.to_string(), page.note_submitted(id, text))),
+            _ => None,
+        };
         // only the editor's own save closes the editor (an answer, a colour or a move landing
         // while it is open leaves it alone)
         let save = matches!(op, Op::Save(..));
@@ -768,7 +782,8 @@ impl Shell {
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
-                        sh.cal_written(cx, res, message, save);
+                        sh.cal_written(res, message, save, note);
+                        cx.request_redraw_all();
                     });
                 };
                 writeq::global().push(&key, writeq::Write::new(run, done));
@@ -776,14 +791,25 @@ impl Shell {
             _ => {
                 let res = self.cal_run_demo(op, &me);
                 let message = save_confirmation(ok, res.as_ref().copied().unwrap_or_default());
-                self.cal_written(cx, res.map(|_| ()), message, save);
+                self.cal_written(res.map(|_| ()), message, save, note);
             }
         }
     }
 
     /// A write is done (or failed): the editor closes or says why not after its own save
     /// (`save`), the data is read again.
-    fn cal_written(&mut self, cx: &mut Cx<'_, Msg>, res: Result<(), String>, ok: String, save: bool) {
+    fn cal_written(&mut self, res: Result<(), String>, ok: String, save: bool, note: Option<(String, String, u64)>) {
+        if let Some((id, text, ticket)) = note {
+            let event = self.cal.events.iter_mut().find(|event| event["id"] == id);
+            let mut server_note = String::new();
+            if let Some(event) = event {
+                if res.is_ok() { event["description"] = json!(text); }
+                server_note = event["description"].as_str().unwrap_or("").to_owned();
+            }
+            if let Some(page) = self.cal.page.as_mut() {
+                page.note_finished(&id, ticket, res.is_ok(), &server_note);
+            }
+        }
         if let Some(p) = self.cal.page.as_mut() {
             p.busy = None;
             if save { p.editor_done(res.clone()); }
@@ -793,7 +819,6 @@ impl Shell {
             Err(e) => self.status = format!("Could not save the change: {e}"),
         }
         if matches!(self.session, Session::Live { .. }) { self.cal_load(true); } else { self.cal_sync(); }
-        cx.request_redraw_all();
     }
 
     fn cal_run_live(c: &jmap::Client, op: Op, events: &[Value], cals: &[Value], subs: &[String], today: NaiveDate, me: &[String]) -> Result<usize, String> {
@@ -827,11 +852,7 @@ impl Shell {
             }
             Op::Visible(id, shown) => calendar::set_call(c, "Calendar/set", json!({"update": {id: {"isVisible": shown}}})),
             Op::TaskDone(id, done) => calendar::set_call(c, "CalendarEvent/set", json!({"update": {id: {"progress": if done { "completed" } else { "needs-action" }}}})),
-            Op::TaskPatch(id, mut patch) => {
-                // a moved task: the server's calendar id (no account prefix)
-                if let Some(ids) = patch.get("calendarIds").cloned() { patch.insert("calendarIds".into(), calendar::server_calendar_ids(&ids)); }
-                calendar::set_call(c, "CalendarEvent/set", json!({"update": {id: Value::Object(patch)}}))
-            }
+            Op::TaskPatch(id, patch) => cal_editor::update(c, &id, patch, false),
             Op::NewTask(title, due) => {
                 let list = calendar::default_task_list(cals, subs).ok_or("There is no calendar to put the task in.")?;
                 let t = calendar::new_task(&title, &due).ok_or("The task has no title.")?;
@@ -1212,7 +1233,7 @@ impl Shell {
                 match calendar::rid_of(&id) {
                     Some(r) => match cal_editor::effective_scope(&master, r, scope) {
                         0 => self.cal_steps(vec![Step::Update(master["id"].as_str().unwrap_or("").into(), cal_editor::override_patch(&master, r, json!({"excluded": true})))]),
-                        1 => self.cal_steps(vec![Step::Update(master["id"].as_str().unwrap_or("").into(), cal_editor::truncate_patch(&master, r).0)]),
+                        1 => self.cal_steps(vec![Step::Update(master["id"].as_str().unwrap_or("").into(), cal_editor::truncate_patch(&master, r))]),
                         _ => { self.cal.events.remove(at); }
                     },
                     None => { self.cal.events.remove(at); }
@@ -1465,6 +1486,11 @@ impl Shell {
                 v["status"] = json!(self.status);
                 v["events"] = json!(self.cal.events.len());
                 return v.to_string();
+            }
+            "task-preference" if demo::mockups() && matches!(arg, "on" | "off") => {
+                settings::set_pref("enableCalendarTasks", json!(arg == "on"));
+                self.cal_sync();
+                Act::Redraw
             }
             "events" => {
                 let page = self.cal.page.as_ref().unwrap();
@@ -2042,7 +2068,7 @@ mod tests {
         let this = plan_save(&master, rid, &data, 0, recurrence::parse_local(rid), &[]);
         assert!(matches!(&this.0[..], [Step::Update(id, p)] if id == "s1" && p.contains_key("recurrenceOverrides")));
         let following = plan_save(&master, rid, &data, 1, recurrence::parse_local(rid), &[]);
-        assert!(matches!(&following.0[..], [Step::Update(..), Step::Create(n)] if n["title"] == "Daily" && n["start"] == "2026-11-16T09:00:00"));
+        assert!(matches!(&following.0[..], [Step::Create(n), Step::Update(..)] if n["title"] == "Daily" && n["start"] == "2026-11-16T09:00:00"));
         let all = plan_save(&master, rid, &data, 2, recurrence::parse_local(rid), &[]);
         assert!(matches!(&all.0[..], [Step::Update(id, p)] if id == "s1" && p["title"] == "Daily"));
         // a series' first occurrence: "this and following" is all of it

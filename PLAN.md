@@ -2516,3 +2516,13 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Calendar can open a read-only shared event preview while the full calendar is loading. It refreshes the Tasks preference when opening Calendar and clears the recurrence notice when a revoked preview leaves no events.
 - The merged suite passed 2,256 unit tests and 2 integration tests, with 42 ignored. The release built with zero warnings. All 34 probes passed across 12 light and dark background captures. Composites are under `review/img/v33-calendar/contacts-merge/`.
+
+## v34-datasafe
+
+- Calendar journals a successor UID and the intended split under the login’s profile before creating the successor. Recovery checks the UID at sign-in and on a calendar reload. The original is truncated only after the successor is confirmed and under the calendar state precondition. A concurrent edit to the original’s schedule leaves the split pending for review.
+- Ordinary event edits keep calendar links unless the calendar is changed. Moves and import links patch individual memberships. Splits with an unchanged schedule carry future extra dates and exclusion rules.
+- A preference refresh that disables Tasks submits the open panel’s edits first. Notes remain available in the calendar session until the corresponding write is acknowledged. Reopening a task with a failed write restores its draft for retry.
+- Contact updates compare every patch path with the opening card and retry a state mismatch only while those paths still match. vCards preserve the seven address components and escaped delimiters.
+- Settings import merges account-keyed maps. Sync persists each last shared value, applies unrelated changes independently, and keeps the state precondition on every retry.
+- On loopback Stalwart, Alice recovered a split whose successor already existed, preserved a concurrently added calendar membership and kept the future RDATE, EXDATE and exclusion rule. Alice and Bob’s original calendar and event IDs were restored.
+- Windows passed 2,296 unit and two integration tests, with 43 ignored in the full run. The release built with zero warnings. Background light and dark Tasks-off and event editor captures passed all 12 probes. Composites are under `../review/img/v34-datasafe/`.

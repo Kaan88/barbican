@@ -18,8 +18,8 @@
 //! * The owner logic is Bulwark's loadFromServer: the local settings mirror one account's server
 //!   copy; another account's pull starts from defaults (never pushes the first account's state
 //!   under its name), and a push goes only to the account whose pull settled.
-//! * Last writer wins on the blob (its `updatedAt`), except that a local change the server has not
-//!   got yet is kept over an older server copy (Bulwark lib/settings-sync-stamps).
+//! * Each preference merges against the last shared value. The manifest timestamp resolves
+//!   edits to the same preference on both devices.
 //! * `settingsSyncDisabled` (Bulwark's key) switches it off: no pull, no push.
 use crate::jmap::Client;
 use serde_json::{json, Map, Value};
@@ -217,16 +217,32 @@ fn blob_for(prefs: &Map<String, Value>, acct: &str, owner: &str) -> Map<String, 
     out
 }
 
-/// Put a server copy over `prefs`. A key changed here after `server_ms` (and not pushed yet) keeps
-/// the local value; one the server changed later wins and is no longer pending. A per-account
-/// map takes only `acct`'s entry; with several logins the cross-account views stay as they are.
-/// Returns the keys whose value changed.
-fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &mut Map<String, Value>, server_ms: i64, acct: &str, owner: &str, keep_cross: bool) -> Vec<String> {
+/// Merge against the last server values shared with this login. The manifest timestamp
+/// breaks ties only when both sides changed the same key.
+fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &mut Map<String, Value>, common: &mut Map<String, Value>, server_ms: i64, acct: &str, owner: &str, keep_cross: bool) -> Vec<String> {
     let mut changed = vec![];
     for (k, v) in incoming {
         if denied(k) || !is_synced(k) { continue; }
         if keep_cross && CROSS_ACCOUNT.contains(&k.as_str()) { continue; }
-        if dirty.get(k).and_then(Value::as_i64).is_some_and(|t| t > server_ms) { continue; }
+        let (local, remote) = if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
+            (crate::folders::appearance_map(prefs.get(k), owner), Some(v).filter(|v| v.is_object()))
+        } else if PER_ACCOUNT.contains(&k.as_str()) {
+            let Some(entry) = v.get(acct) else { continue };
+            (prefs.get(k).and_then(|m| m.get(acct)), Some(entry))
+        } else {
+            (prefs.get(k), Some(v).filter(|v| !v.is_null()))
+        };
+        let remote_value = remote.unwrap_or(&Value::Null);
+        let previous = common.insert(k.clone(), remote_value.clone());
+        if let Some(edited) = dirty.get(k).and_then(Value::as_i64) {
+            // Older clients saved no baseline. Keep their pending changes until we
+            // can compare this key, unless both devices already agree.
+            let local_value = local.unwrap_or(&Value::Null);
+            if local != remote && previous.as_ref() != Some(local_value)
+                && (previous.as_ref().is_none_or(|base| base == remote_value) || edited > server_ms) {
+                continue;
+            }
+        }
         dirty.remove(k);
         if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) {
             if crate::folders::appearance_map(prefs.get(k), owner) != Some(v).filter(|v| v.is_object()) {
@@ -359,6 +375,9 @@ pub struct DeviceState {
     pub blocked: bool,
     /// The `updatedAt` of the owner's server copy last applied or written here.
     pub base: Option<String>,
+    /// Last observed remote values, projected to this login, including explicit clears.
+    common: Map<String, Value>,
+    base_generation: Option<String>,
     /// Synced keys changed here that the server has not taken yet: key -> when (ms).
     pub dirty: Map<String, Value>,
     /// The account signed in now (in memory only).
@@ -390,12 +409,34 @@ impl DeviceState {
     pub fn from_json(v: &Value) -> DeviceState {
         DeviceState {
             owner: v["owner"].as_str().map(String::from), blocked: v["blocked"] == true, base: v["base"].as_str().map(String::from),
+            common: v["common"].as_object().cloned().unwrap_or_default(),
+            base_generation: v["baseGeneration"].as_str().map(String::from),
             dirty: v["dirty"].as_object().map(|d| d.iter().filter(|(k, t)| is_synced(k) && t.is_i64()).map(|(k, t)| (k.clone(), t.clone())).collect()).unwrap_or_default(),
             ..Default::default()
         }
     }
 
-    pub fn to_json(&self) -> Value { json!({"owner": self.owner, "blocked": self.blocked, "base": self.base, "dirty": self.dirty}) }
+    pub fn to_json(&self) -> Value {
+        json!({"owner": self.owner, "blocked": self.blocked, "base": self.base,
+            "baseGeneration": self.base_generation, "common": self.common, "dirty": self.dirty})
+    }
+
+    fn reset_base(&mut self) {
+        self.base = None;
+        self.base_generation = None;
+        self.common.clear();
+    }
+
+    fn merge_remote(&mut self, prefs: &mut Map<String, Value>, manifest: &Manifest, settings: &Map<String, Value>,
+        acct: &str, owner: &str, keep_cross: bool) -> bool {
+        if self.base.as_deref() == Some(&manifest.updated) && self.base_generation.as_deref() == Some(&manifest.gen) {
+            return false;
+        }
+        let changed = !merge(prefs, settings, &mut self.dirty, &mut self.common, manifest.updated_ms, acct, owner, keep_cross).is_empty();
+        self.base = Some(manifest.updated.clone());
+        self.base_generation = Some(manifest.gen.clone());
+        changed
+    }
 
     /// The values the device starts with (no change is recorded for them).
     pub fn start(&mut self, prefs: &Map<String, Value>) {
@@ -425,17 +466,20 @@ impl DeviceState {
         self.disabled = Some(disabled);
         let now = view(prefs, self.owner.as_deref().or(self.active.as_deref()));
         let Some(seen) = self.seen.replace(now.clone()) else { return out };
-        let changed: Vec<String> = seen.keys().chain(now.keys()).filter(|k| seen.get(*k) != now.get(*k)).cloned().collect();
+        let changed: std::collections::HashSet<_> = seen.keys().chain(now.keys()).filter(|k| seen.get(*k) != now.get(*k)).cloned().collect();
         if changed.is_empty() { return out; }
         if self.tracking() {
-            for k in changed { self.dirty.insert(k, json!(now_ms)); }
+            for k in changed {
+                let stamp = self.dirty.get(&k).and_then(Value::as_i64).map_or(now_ms, |last| now_ms.max(last.saturating_add(1)));
+                self.dirty.insert(k, json!(stamp));
+            }
             out.dirty = true;
             return out;
         }
         match self.active.clone() {
             Some(a) if self.owner.as_deref() != Some(a.as_str()) => {
                 self.owner = Some(a);
-                self.base = None;
+                self.reset_base();
                 self.dirty.clear();
             }
             Some(_) => return out, // already blocked for this account
@@ -460,7 +504,7 @@ impl DeviceState {
         if foreign {
             out.changed |= reset_synced(prefs, keep_cross);
             self.dirty.clear();
-            self.base = None;
+            self.reset_base();
         }
         self.owner = Some(owner.to_string());
         match remote {
@@ -470,16 +514,12 @@ impl DeviceState {
             Ok(Remote::Nothing) => {
                 // a new account starts from defaults, not from what another left here (#1185)
                 self.blocked = false;
-                self.base = None;
+                self.reset_base();
                 out.push = !foreign;
             }
             Ok(Remote::Blob { manifest, settings }) => {
                 self.blocked = false;
-                let newer = self.base.as_deref().and_then(ms_of).is_none_or(|b| b < manifest.updated_ms);
-                if newer {
-                    out.changed |= !merge(prefs, &settings, &mut self.dirty, manifest.updated_ms, acct, owner, keep_cross).is_empty();
-                    self.base = Some(manifest.updated);
-                }
+                out.changed |= self.merge_remote(prefs, &manifest, &settings, acct, owner, keep_cross);
                 out.push = !self.dirty.is_empty();
             }
         }
@@ -496,10 +536,7 @@ impl DeviceState {
         let mut changed = self.migrate_folder_appearance(prefs, owner);
         let mut floor = self.base.as_deref().and_then(ms_of).unwrap_or(0);
         if let Remote::Blob { manifest, settings } = remote {
-            if self.base.as_deref().and_then(ms_of).is_none_or(|b| b < manifest.updated_ms) {
-                changed |= !merge(prefs, settings, &mut self.dirty, manifest.updated_ms, acct, owner, keep_cross).is_empty();
-                self.base = Some(manifest.updated.clone());
-            }
+            changed |= self.merge_remote(prefs, manifest, settings, acct, owner, keep_cross);
             floor = floor.max(manifest.updated_ms);
         }
         self.seen = Some(view(prefs, Some(owner)));
@@ -508,9 +545,15 @@ impl DeviceState {
     }
 
     /// The server took a push: its changes are no longer only here (Bulwark acknowledgeChanges).
-    pub fn pushed(&mut self, owner: &str, p: &Push) {
+    pub fn pushed(&mut self, owner: &str, acct: &str, p: &Push) {
         if self.owner.as_deref() != Some(owner) || self.blocked { return; }
         self.base = Some(p.updated.clone());
+        self.base_generation = None;
+        self.common = p.blob.iter().map(|(k, v)| {
+            let value = if PER_ACCOUNT.contains(&k.as_str()) { v[acct].clone() } else { v.clone() };
+            (k.clone(), value)
+        }).collect();
+        for key in PER_ACCOUNT { self.common.entry(*key).or_insert(Value::Null); }
         for (k, t) in &p.sent { if self.dirty.get(k) == Some(t) { self.dirty.remove(k); } }
     }
 
@@ -577,11 +620,11 @@ fn set_answer(r: &[Value], inbox: &str) -> Result<(), StoreError> {
 /// is all or nothing (RFC 8620 §5.3), so only one generation is ever left. `guard`: the Mailbox
 /// state the Inbox was read at (ifInState), so a write from another computer since is not
 /// overwritten unseen.
-fn store(c: &Client, settings: &Map<String, Value>, updated: &str, old: &[String], guard: Option<&str>) -> Result<(), StoreError> {
+fn store(c: &Client, settings: &Map<String, Value>, updated: &str, old: &[String], guard: &str) -> Result<(), StoreError> {
     store_gen(c, settings, updated, old, &new_gen(), guard)
 }
 
-fn store_gen(c: &Client, settings: &Map<String, Value>, updated: &str, old: &[String], gen: &str, guard: Option<&str>) -> Result<(), StoreError> {
+fn store_gen(c: &Client, settings: &Map<String, Value>, updated: &str, old: &[String], gen: &str, guard: &str) -> Result<(), StoreError> {
     let (parts, manifest) = encode(settings, updated, gen).map_err(StoreError::Failed)?;
     let inbox = inbox(c).map_err(StoreError::Failed)?;
     let mut patch = Map::new();
@@ -590,13 +633,13 @@ fn store_gen(c: &Client, settings: &Map<String, Value>, updated: &str, old: &[St
     for (k, v) in &parts { patch.insert(format!("metadata/{k}"), v.clone()); }
     patch.insert(format!("metadata/{}", manifest_key()), manifest);
     let mut args = json!({"accountId": c.account, "update": { inbox.clone(): patch }});
-    if let Some(s) = guard { args["ifInState"] = json!(s); }
+    args["ifInState"] = json!(guard);
     let r = c.request(json!([["Mailbox/set", args, "s"]])).map_err(StoreError::Failed)?;
     set_answer(&r, &inbox)
 }
 
 const NEWER: &str = "Another computer synced these settings with a newer mdmail. Update mdmail here to sync again.";
-/// Writes made only in the state that was read; the one after them goes regardless.
+/// Maximum guarded writes in one push.
 const GUARDED_TRIES: usize = 4;
 
 /// Run `f` on the settings and this device's sync state under their locks; `f` says whether it
@@ -605,22 +648,22 @@ type Access<'a> = dyn FnMut(&mut dyn FnMut(&mut Map<String, Value>, &mut DeviceS
 
 /// One push for `owner`: read the server's copy (a newer format is never overwritten), merge a
 /// newer one in, write in the state it was read at, and acknowledge what was sent. On a
-/// stateMismatch it reads, merges and tries again, up to 3 more times; then it writes without
-/// the guard (last writer wins). Ok(false): nothing to push for `owner` (its settings are not here).
+/// stateMismatch it reads, merges and tries again. Exhaustion leaves edits queued.
+/// Ok(false) means the local settings belong to a different owner.
 fn push_core(c: &Client, owner: &str, acct: &str, keep_cross: bool, now: &dyn Fn() -> i64, access: &mut Access) -> Result<bool, String> {
-    for attempt in 0..=GUARDED_TRIES {
+    for _ in 0..GUARDED_TRIES {
         let f = fetch(c)?;
         if f.remote == Remote::Newer { return Err(NEWER.into()); }
+        let guard = f.state.as_deref().ok_or("The server did not return the Inbox state.")?;
         let mut job = None;
         access(&mut |prefs, st| {
             job = st.prepare(prefs, owner, acct, &f.remote, now(), keep_cross);
             job.as_ref().is_some_and(|p| p.changed)
         });
         let Some(p) = job else { return Ok(false) };
-        let guard = if attempt < GUARDED_TRIES { f.state.as_deref() } else { None };
         match store(c, &p.blob, &p.updated, &f.parts, guard) {
             Ok(()) => {
-                access(&mut |_, st| { st.pushed(owner, &p); false });
+                access(&mut |_, st| { st.pushed(owner, acct, &p); false });
                 return Ok(true);
             }
             Err(StoreError::Changed) => continue,
@@ -887,8 +930,10 @@ fn pull(a: Active) {
         if !current(a.gen) { return; }
         let r = with_state(|st| {
             let old = st.base.clone();
+            let was_blocked = st.blocked;
             let r = st.settle(&mut s.prefs, &a.owner, &a.acct, remote, keep);
-            if r.owner_changed || r.changed { persist_interim(old); } else { persist(st); }
+            if r.owner_changed || (!was_blocked && st.blocked) { persist_interim(old); }
+            else if !r.changed { persist(st); }
             r
         });
         if r.changed { s.save(); }
@@ -941,9 +986,8 @@ fn push_as(a: &Active, check_gen: bool) {
         crate::settings::with_live(|s| {
             if check_gen && !current(gen) { return; }
             changed = with_state(|st| {
-                let old = st.base.clone();
                 let c = f(&mut s.prefs, st);
-                if c { persist_interim(old); } else { persist(st); }
+                if !c { persist(st); }
                 c
             });
             if changed { s.save(); }
@@ -1127,7 +1171,7 @@ mod tests {
         assert_eq!(prefs["enabledPlugins"], json!([]));
         assert!(!prefs.contains_key("pluginBindings") && !prefs.contains_key("pluginGrants"));
         let mut d = Map::new();
-        assert!(merge(&mut prefs, &obj(json!({"enabledPlugins": ["evil"], "settingsSyncDisabled": true, "deleteAction": "permanent"})), &mut d, 0, "a", "owner-a", false).is_empty());
+        assert!(merge(&mut prefs, &obj(json!({"enabledPlugins": ["evil"], "settingsSyncDisabled": true, "deleteAction": "permanent"})), &mut d, &mut Map::new(), 0, "a", "owner-a", false).is_empty());
     }
 
     #[test]
@@ -1178,18 +1222,18 @@ mod tests {
         let mut prefs = obj(json!({KEY_ICONS: {"a": "legacy"}}));
         let settings = obj(json!({KEY_ICONS: {"a": "Star"}, KEY_COUNT_MODES: {"a": "none"}}));
         let mut dirty = Map::new();
-        merge(&mut prefs, &settings, &mut dirty, 0, "A", "owner-a", false);
+        merge(&mut prefs, &settings, &mut dirty, &mut Map::new(), 0, "A", "owner-a", false);
         assert!(appearance_map(prefs.get(KEY_ICONS), "owner-b").is_none());
         assert_eq!(blob_for(&prefs, "B", "owner-b")[KEY_ICONS], Value::Null);
 
         reset_synced(&mut prefs, false);
         let other = obj(json!({KEY_ICONS: {"a": "Heart"}, KEY_COUNT_MODES: {"a": "all"}}));
-        merge(&mut prefs, &other, &mut dirty, 0, "B", "owner-b", false);
+        merge(&mut prefs, &other, &mut dirty, &mut Map::new(), 0, "B", "owner-b", false);
         for key in [KEY_ICONS, KEY_COUNT_MODES] {
             assert_eq!(blob_for(&prefs, "A", "owner-a")[key], settings[key]);
             assert_eq!(blob_for(&prefs, "B", "owner-b")[key], other[key]);
         }
-        merge(&mut prefs, &obj(json!({KEY_ICONS: null})), &mut dirty, 1, "B", "owner-b", false);
+        merge(&mut prefs, &obj(json!({KEY_ICONS: null})), &mut dirty, &mut Map::new(), 1, "B", "owner-b", false);
         assert_eq!(blob_for(&prefs, "A", "owner-a")[KEY_ICONS], settings[KEY_ICONS]);
         assert_eq!(blob_for(&prefs, "B", "owner-b")[KEY_ICONS], Value::Null);
     }
@@ -1330,6 +1374,7 @@ mod tests {
     fn the_newest_copy_wins_but_an_unsent_local_change_is_kept() {
         let mut st = state(Some("A"), Some("2026-11-20T00:00:00.000Z"));
         let mut prefs = obj(json!({"theme": "light", "density": "compact", "showPreview": false}));
+        st.common = prefs.clone();
         st.start(&prefs);
         prefs.insert("density".into(), json!("regular"));
         let late = ms_of("2026-11-24T00:00:00.000Z").unwrap();
@@ -1351,9 +1396,30 @@ mod tests {
         assert_eq!(p.updated, "2026-11-22T00:00:00.001Z");
         prefs.insert("density".into(), json!("compact"));
         st.saved(&prefs, late + 1);
-        st.pushed("A", &p);
+        st.pushed("A", "a", &p);
         assert_eq!(st.dirty.keys().collect::<Vec<_>>(), vec!["density"]);
         assert_eq!(st.base.as_deref(), Some("2026-11-22T00:00:00.001Z"));
+    }
+
+    #[test]
+    fn a_remote_edit_of_another_key_keeps_an_older_pending_edit_after_restart() {
+        let early = "2026-11-24T09:00:00.000Z";
+        let mut st = state(Some("A"), None);
+        let mut prefs = Map::new();
+        st.settle(&mut prefs, "A", "a", Ok(blob(json!({"theme":"light","density":"compact","showPreview":false}), early)), false);
+        prefs.remove("theme");
+        st.saved(&prefs, ms_of("2026-11-24T10:00:00.000Z").unwrap());
+        let mut st = DeviceState::from_json(&st.to_json());
+        st.activate(Some("A"));
+        st.start(&prefs);
+        let remote = blob(json!({"theme":"light","density":"regular","showPreview":false}), "2026-11-24T11:00:00.000Z");
+        let p = st.prepare(&mut prefs, "A", "a", &remote, ms_of(early).unwrap(), false).unwrap();
+        assert!(!prefs.contains_key("theme"));
+        assert_eq!(p.blob["theme"], Value::Null);
+        assert_eq!(p.blob["density"], "regular");
+        assert!(p.sent.contains_key("theme"));
+        st.pushed("A", "a", &p);
+        assert!(st.dirty.is_empty());
     }
 
     #[test]
@@ -1499,7 +1565,7 @@ mod tests {
         s.insert("theme".into(), json!("light"));
         s.insert("emailKeywords".into(), json!((0..160).map(|i| json!({"id": format!("k{i}"), "label": "x".repeat(40)})).collect::<Vec<_>>()));
         log.lock().unwrap().clear();
-        store_gen(&c, &s, "2026-11-25T10:00:00.000Z", &f.parts, "beef", f.state.as_deref()).unwrap();
+        store_gen(&c, &s, "2026-11-25T10:00:00.000Z", &f.parts, "beef", f.state.as_deref().unwrap()).unwrap();
         let calls = sets(&log);
         assert_eq!(calls.len(), 1, "one update of the Inbox");
         assert_eq!(calls[0][1]["accountId"], "A1");
@@ -1518,10 +1584,6 @@ mod tests {
         assert_eq!(manifest.updated, "2026-11-25T10:00:00.000Z");
         assert!(f.parts.iter().all(|k| k.contains(".beef.")));
         assert!(srv.lock().unwrap().meta["org.bulwarkmail.template.t"].is_object());
-        // written without a guard when there is none
-        log.lock().unwrap().clear();
-        store_gen(&c, &s, "2026-11-25T10:00:00.000Z", &f.parts, "cafe", None).unwrap();
-        assert!(sets(&log)[0][1].get("ifInState").is_none());
         let (c, _) = fake(&["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"], Srv::default(), &log);
         assert!(!supported(&c));
     }
@@ -1625,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn after_three_retries_the_last_writer_wins() {
+    fn every_retry_is_guarded_and_exhaustion_keeps_the_edit_pending() {
         let log: Log = Default::default();
         // another computer writes after every one of our reads
         let others = (0..10).map(|i| other_copy(json!({"density": "compact"}), &format!("2026-11-25T10:00:0{i}.000Z"), &format!("a{i}"))).collect();
@@ -1633,16 +1695,14 @@ mod tests {
         let mut st = state(Some("A"), None);
         st.dirty.insert("theme".into(), json!(ms_of("2026-11-25T11:00:00.000Z").unwrap()));
         let pair = Mutex::new((obj(json!({"theme": "light"})), st));
-        assert_eq!(run(&c, "A", &pair), Ok(true));
+        assert!(run(&c, "A", &pair).is_err());
         let calls = sets(&log);
-        assert_eq!(calls.len(), 5, "four guarded tries, then one without");
-        assert!(calls[..4].iter().all(|c| c[1]["ifInState"].is_string()));
-        assert!(calls[4][1].get("ifInState").is_none());
-        assert!(pair.lock().unwrap().1.dirty.is_empty());
-        // ours is the copy left (the other computer's copy came in before it: newest wins)
+        assert_eq!(calls.len(), GUARDED_TRIES);
+        assert!(calls.iter().all(|c| c[1]["ifInState"].is_string()));
+        assert!(pair.lock().unwrap().1.dirty.contains_key("theme"));
         let m = srv.lock().unwrap().meta.clone();
         let Remote::Blob { settings, .. } = decode(&m) else { panic!("{m}") };
-        assert_eq!((settings["theme"].as_str(), settings["density"].as_str()), (Some("light"), Some("compact")));
+        assert_eq!(settings, obj(json!({"density": "compact"})));
     }
 
     #[test]

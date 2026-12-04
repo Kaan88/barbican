@@ -1055,6 +1055,19 @@ impl Shell {
         self.shared_refresh(false);
         self.load_sender_identities();
         self.contacts_load(false);
+        if client.has(crate::calendar::CAL) {
+            let source = client.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = crate::cal_editor::reconcile_split(&source) {
+                    post::hop(move |shell, cx| {
+                        if shell.is_live(&source) {
+                            shell.status = error;
+                            cx.request_redraw_all();
+                        }
+                    });
+                }
+            });
+        }
         // the rail's Admin: an admin key kept for this server and account
         self.admin_recheck();
         self.storage = None;
@@ -3931,7 +3944,19 @@ impl App for Shell {
         crate::instance::listen(|url| { post::hop(move |sh, cx| sh.mailto_arrived(cx, url)); });
         self.start_desktop();
         self.start_hidden(cx);
-        if self.demo { self.start_demo(cx); } else { self.start_real(); }
+        if self.demo {
+            self.start_demo(cx);
+        } else {
+            let prefs = settings::Settings::load();
+            crate::settings_sync::init(&prefs.prefs, Box::new(|| {
+                post::hop(|shell, cx| {
+                    shell.cal_sync();
+                    cx.request_redraw_all();
+                });
+            }));
+            settings::register_live(Arc::new(std::sync::Mutex::new(prefs)));
+            self.start_real();
+        }
         // the taskbar button is not there before the window shows: the overlay again after it
         self.timers.arm(Timer::Badge, cx.now());
         self.after(cx);

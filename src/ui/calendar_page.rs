@@ -294,6 +294,12 @@ struct MenuState { anchor: Rect, items: Vec<(String, MenuAct)>, at: usize }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MenuAct { Refresh, GoToday, Prev, Next, View(View), Import, ImportUrl, Subscribe }
 
+struct TaskNoteDraft {
+    ticket: u64,
+    text: String,
+    failed: bool,
+}
+
 pub struct Page {
     pub view: View,
     pub anchor: NaiveDate,
@@ -353,6 +359,8 @@ pub struct Page {
     pub task_sel: Option<String>,
     /// The panel of that task (its fields).
     pub task_panel: Option<TaskPanel>,
+    task_notes: std::collections::HashMap<String, TaskNoteDraft>,
+    task_notes_seq: u64,
     /// The task list the Tasks view is narrowed to (a calendar id).
     pub task_list: Option<String>,
     /// The task lists of the sidebar: id, name, colour, open tasks.
@@ -540,7 +548,7 @@ impl Page {
             cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, recurrence_limited: false, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
-            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
+            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_notes: Default::default(), task_notes_seq: 0, task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
@@ -551,7 +559,8 @@ impl Page {
 
     /// Takes the calendar settings (`calendar::cal_prefs`); `mock`: the mockups' demo, whose
     /// month shows the times. A change of the hours opens the grid where the new hours say.
-    pub fn apply_prefs(&mut self, cp: &CalPrefs, mock: bool) {
+    pub fn apply_prefs(&mut self, cp: &CalPrefs, mock: bool) -> Act {
+        let mut pending = Act::None;
         self.first_dow = cp.first_dow;
         self.h12 = cp.h12;
         self.week_numbers = cp.week_numbers;
@@ -574,6 +583,7 @@ impl Page {
         self.hover_delay = cp.hover_delay;
         if self.hover_delay < 0 { self.unpeek(); }
         if self.tasks_enabled && !cp.tasks {
+            pending = self.select_task(None);
             self.task_focus = false;
             self.task_sel = None;
             self.task_panel = None;
@@ -592,6 +602,7 @@ impl Page {
             let saved = View::parse(&cp.view_mode).filter(|v| *v != View::Tasks).unwrap_or(View::Month);
             self.set_view(saved);
         }
+        pending
     }
 
     /// The view picked here is what the calendar opens in next time (Bulwark persists one
@@ -800,7 +811,31 @@ impl Page {
             let mut tp = TaskPanel::new(&item, lists, self.today, self.first_dow);
             if let Some(s) = scroll { tp.set_scroll(s); }
             tp.set_locked(locked);
+            if let Some(draft) = self.task_notes.get(&id) {
+                tp.set_notes(&draft.text);
+                if !draft.failed { tp.set_notes_base(&draft.text); }
+            }
             self.task_panel = Some(tp);
+        }
+    }
+
+    /// Keep the submitted note available even when Tasks hides or replaces its panel.
+    pub(super) fn note_submitted(&mut self, id: &str, note: &str) -> u64 {
+        self.task_notes_seq += 1;
+        self.task_notes.insert(id.into(), TaskNoteDraft { ticket: self.task_notes_seq, text: note.into(), failed: false });
+        self.task_notes_seq
+    }
+
+    pub(super) fn note_finished(&mut self, id: &str, ticket: u64, acknowledged: bool, server_note: &str) {
+        let Some(draft) = self.task_notes.get_mut(id) else { return };
+        if draft.ticket != ticket { return; }
+        if acknowledged {
+            self.task_notes.remove(id);
+        } else {
+            draft.failed = true;
+            if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) {
+                panel.set_notes_base(server_note);
+            }
         }
     }
 
@@ -3103,6 +3138,44 @@ mod tests {
         // the head keeps its switcher in Tasks: d goes back
         assert!(matches!(p.key(&KeyName::Char('d'), Mods::default(), None), Act::Range));
         assert_eq!(p.view, View::Day);
+    }
+
+    #[test]
+    fn a_tasks_preference_refresh_flushes_focused_notes_and_reopens_a_refused_draft() {
+        let mut page = page();
+        let mut preferences = prefs();
+        preferences.tasks = true;
+        page.apply_prefs(&preferences, false);
+        page.set_view(View::Tasks);
+        let mut item = TaskItem { id: "task".into(), ..Default::default() };
+        item.form.title = "A task".into();
+        item.form.notes = "Server notes".into();
+        page.tasks.push(item.clone());
+        page.select_task(Some("task".into()));
+        let panel = page.task_panel.as_mut().unwrap();
+        panel.focus_notes();
+        panel.set_notes("Unsaved text");
+
+        preferences.tasks = false;
+        let Act::TaskPatch(id, patch) = page.apply_prefs(&preferences, false) else { panic!("expected a write") };
+        assert_eq!(patch["description"], "Unsaved text");
+        assert!(page.task_panel.is_none() && !page.tasks_enabled);
+        let first = page.note_submitted(&id, "Unsaved text");
+        page.note_finished(&id, first, false, "Server notes");
+        assert_eq!(page.task_notes[&id].text, "Unsaved text");
+
+        preferences.tasks = true;
+        page.apply_prefs(&preferences, false);
+        page.tasks.push(item);
+        page.select_task(Some(id.clone()));
+        assert_eq!(page.panel_summary().unwrap()["notes"], "Unsaved text");
+        let Act::TaskPatch(_, retry) = page.close_task_panel() else { panic!("expected the retained note to be retried") };
+        assert_eq!(retry["description"], "Unsaved text");
+        let second = page.note_submitted(&id, "Unsaved text");
+        page.note_finished(&id, first, true, "Unsaved text");
+        assert!(page.task_notes.contains_key(&id));
+        page.note_finished(&id, second, true, "Unsaved text");
+        assert!(!page.task_notes.contains_key(&id));
     }
 
     #[test]

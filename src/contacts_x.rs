@@ -492,25 +492,15 @@ pub fn patch_contact(orig: &Value, card: &mut Map<String, Value>) {
     }
 }
 
-fn contains_array(v: &Value) -> bool {
-    v.is_array() || v.as_object().is_some_and(|m| m.values().any(contains_array))
-}
-
 pub(crate) const CONTACT_CHANGED: &str = "This contact was changed elsewhere. Reload to see the changes, then edit again.";
 
 fn update_contact(c: &Client, account: &str, id: &str, orig: &Value, patch: Map<String, Value>) -> Result<Vec<Value>, String> {
-    let paths: Vec<_> = patch.iter().filter_map(|(path, edited)| {
-        let ptr = format!("/{path}");
-        (contains_array(edited) || orig.pointer(&ptr).is_some_and(contains_array)).then_some(ptr)
-    }).collect();
-    if paths.is_empty() {
-        return c.call(json!([["ContactCard/set", {"accountId": account, "update": { id: patch }}, "s"]]));
-    }
+    let paths: Vec<_> = patch.keys().map(|path| format!("/{path}")).collect();
     for attempt in 0..2 {
         let (live, state) = crate::contacts::read_card(c, account, id)?;
         let live = live.ok_or("That contact is gone.")?;
-        // The patch was built against the editor's arrays. Reuse it only while those
-        // properties still match, including after a stateMismatch.
+        // An absent key is part of the opening snapshot too. A concurrent add can
+        // pick the same map key, even if both editors started with no entries.
         if paths.iter().any(|ptr| orig.pointer(ptr) != live.pointer(ptr)) {
             return Err(CONTACT_CHANGED.into());
         }
@@ -1314,6 +1304,40 @@ mod tests {
     }
 
     #[test]
+    fn a_concurrent_first_phone_add_conflicts_even_when_the_path_was_absent() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let original = json!({"id":"card","name":{"full":"Ada"}});
+        let (form, mut fields) = editor_of(Some(&original));
+        fields.push(Field { section: "phone".into(), a: "5550100".into(), ..Default::default() });
+        let steps = Arc::new(AtomicUsize::new(0));
+        let count = steps.clone();
+        let opening = original.clone();
+        let client = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
+            let call = &calls[0];
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(vec![json!(["ContactCard/get", {"accountId":"A","state":"s0","list":[opening]}, "g"])]),
+                1 => {
+                    assert_eq!(call[0], "ContactCard/set");
+                    assert_eq!(call[1]["ifInState"], "s0");
+                    let added = call[1]["update"]["card"]["phones"].as_object().unwrap();
+                    let key = added.keys().next().unwrap();
+                    assert_eq!(added[key]["number"], "5550100");
+                    Ok(vec![json!(["error", {"type":"stateMismatch"}, "s"])])
+                }
+                2 => {
+                    assert_eq!(call[0], "ContactCard/get");
+                    let mut concurrent = opening.clone();
+                    concurrent["phones"] = json!({"p0":{"number":"5550199"}});
+                    Ok(vec![json!(["ContactCard/get", {"accountId":"A","state":"s1","list":[concurrent]}, "g"])])
+                }
+                _ => panic!("the concurrent phone must survive"),
+            }
+        });
+        assert_eq!(save_contact(&client, Some(&original), &form, &fields, &PhotoEdit::Unchanged, None).unwrap_err(), CONTACT_CHANGED);
+        assert_eq!(steps.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
     fn structured_save_retries_once_when_the_array_is_unchanged() {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
         let orig = json!({"id":"card","name":{"full":"Ada Lovelace","components":[
@@ -1400,7 +1424,12 @@ mod tests {
         });
         let (form, mut fields) = editor_of(Some(&original));
         fields.iter_mut().find(|f| f.section == "related").unwrap().a = "Renamed".into();
-        let c = Client::fake("https://mail.example.test", "A", &[CAP], |calls| {
+        let before = original.clone();
+        let c = Client::fake("https://mail.example.test", "A", &[CAP], move |calls| {
+            if calls[0][0] == "ContactCard/get" {
+                return Ok(vec![json!(["ContactCard/get", {"accountId":"A","state":"opening","list":[before]}, "g"])]);
+            }
+            assert_eq!(calls[0][1]["ifInState"], "opening");
             let patch = &calls[0][1]["update"]["existing"];
             assert_eq!(patch, &json!({"relatedTo/Colleague":null,"relatedTo/Renamed":{"relation":{"friend":true}}}));
             Ok(vec![json!(["ContactCard/set", {"accountId":"A","updated":{"existing":null}}, "s"])])

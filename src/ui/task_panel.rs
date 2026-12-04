@@ -189,7 +189,11 @@ impl TaskPanel {
     pub fn remove_step(&mut self, i: usize) { if i < self.steps.len() { self.steps.remove(i); } }
     pub fn set_list(&mut self, id: &str) { if self.lists.iter().any(|l| l.0 == id) { self.list = id.to_string(); } }
 
-    /// The changes since the last write, as a write; the panel then counts them written.
+    /// The last submitted notes advance the form's comparison point. The page retains
+    /// their text until acknowledgement and restores this baseline if the write fails.
+    pub(super) fn set_notes_base(&mut self, notes: &str) { self.base.notes = notes.into(); }
+
+    /// The changes since the last submission.
     pub fn flush(&mut self) -> TAct {
         if self.locked { return TAct::None; }
         let cur = self.form();

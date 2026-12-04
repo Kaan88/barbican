@@ -272,6 +272,7 @@ impl Shell {
             }
             "toolbarPosition" => self.toolbar = ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             "spam.showClean" => self.refresh_banners(),
+            "enableCalendarTasks" => self.cal_sync(),
             "sidebarAccountHead" => self.show_head = settings::Settings::load().bool("sidebarAccountHead", false),
             "disableThreading" => {
                 self.close_reader(cx);
@@ -303,7 +304,7 @@ impl Shell {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
             if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e; }
         }
-        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition", "showSharedMailAccounts"] { self.settings_applied(cx, key); }
+        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition", "showSharedMailAccounts", "enableCalendarTasks"] { self.settings_applied(cx, key); }
         if !mail::list_filter().is_null() && mail::list_collapsed() != mail::collapse_threads(&mail::list_filter()) {
             self.settings_applied(cx, "disableThreading");
         }
