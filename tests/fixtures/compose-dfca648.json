@@ -130,10 +130,10 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn Fri 02 Jan 2026, 06:04, Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On Fri 02 Jan 2026, 06:04, Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
         }
       },
       "bodyStructure": {
@@ -185,10 +185,10 @@
       "header:X-Mdmail-Draft-Signature:asText": "5-6",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn Fri 02 Jan 2026, 06:04, Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On Fri 02 Jan 2026, 06:04, Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
         }
       },
       "bodyStructure": {
@@ -242,10 +242,10 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn Fri 02 Jan 2026, 06:04, Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><!--bb-open:00112233445566778899aabbccddeeff--><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On Fri 02 Jan 2026, 06:04, Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><!--bb-open:00112233445566778899aabbccddeeff--><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
         }
       },
       "bodyStructure": {
@@ -297,10 +297,10 @@
       "header:X-Mdmail-Draft-Signature:asText": "3-5",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn Fri 02 Jan 2026, 06:04, Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><!--bb-open:00112233445566778899aabbccddeeff--><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On Fri 02 Jan 2026, 06:04, Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><!--bb-open:00112233445566778899aabbccddeeff--><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
         }
       },
       "bodyStructure": {
@@ -331,6 +331,474 @@
     }
   },
   {
+    "case": "signed reply line-break join",
+    "plain_text_only": false,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "type": "multipart/related",
+            "subParts": [
+              {
+                "partId": "h",
+                "type": "text/html"
+              },
+              {
+                "blobId": "quoted-blob",
+                "type": "image/png",
+                "name": "Quoted.png",
+                "disposition": "inline",
+                "cid": "quoted-image"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "header:X-Mdmail-Draft-Signature:asText": "5-6",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "type": "multipart/related",
+            "subParts": [
+              {
+                "partId": "h",
+                "type": "text/html"
+              },
+              {
+                "blobId": "quoted-blob",
+                "type": "image/png",
+                "name": "Quoted.png",
+                "disposition": "inline",
+                "cid": "quoted-image"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "signed reply line-break join undo",
+    "plain_text_only": false,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "Hi\nthere\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi</p><p style=\"margin:4px 0;\">there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "type": "multipart/related",
+            "subParts": [
+              {
+                "partId": "h",
+                "type": "text/html"
+              },
+              {
+                "blobId": "quoted-blob",
+                "type": "image/png",
+                "name": "Quoted.png",
+                "disposition": "inline",
+                "cid": "quoted-image"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "header:X-Mdmail-Draft-Signature:asText": "6-7",
+      "bodyValues": {
+        "t": {
+          "value": "Hi\nthere\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi</p><p style=\"margin:4px 0;\">there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "type": "multipart/related",
+            "subParts": [
+              {
+                "partId": "h",
+                "type": "text/html"
+              },
+              {
+                "blobId": "quoted-blob",
+                "type": "image/png",
+                "name": "Quoted.png",
+                "disposition": "inline",
+                "cid": "quoted-image"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "signed reply line-break join redo",
+    "plain_text_only": false,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "type": "multipart/related",
+            "subParts": [
+              {
+                "partId": "h",
+                "type": "text/html"
+              },
+              {
+                "blobId": "quoted-blob",
+                "type": "image/png",
+                "name": "Quoted.png",
+                "disposition": "inline",
+                "cid": "quoted-image"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "header:X-Mdmail-Draft-Signature:asText": "5-6",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "type": "multipart/related",
+            "subParts": [
+              {
+                "partId": "h",
+                "type": "text/html"
+              },
+              {
+                "blobId": "quoted-blob",
+                "type": "image/png",
+                "name": "Quoted.png",
+                "disposition": "inline",
+                "cid": "quoted-image"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "formatted reopened reply",
+    "plain_text_only": false,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "subject": "Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n> [Photo]\n\n\nRobin Info <https://example.test/info> Phone Card"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\"><strong>Hi</strong><strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <span style=\"color:#2563eb;\"><u>Phone</u></span> <span style=\"color:#2563eb;\"><u>Card</u></span></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/mixed",
+        "subParts": [
+          {
+            "type": "multipart/alternative",
+            "subParts": [
+              {
+                "partId": "t",
+                "type": "text/plain"
+              },
+              {
+                "type": "multipart/related",
+                "subParts": [
+                  {
+                    "partId": "h",
+                    "type": "text/html"
+                  },
+                  {
+                    "blobId": "quoted-blob",
+                    "type": "image/png",
+                    "name": "Quoted.png",
+                    "disposition": "inline",
+                    "cid": "quoted-image"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "blobId": "pdf-blob",
+            "type": "application/pdf",
+            "name": "Agenda.pdf",
+            "disposition": "attachment"
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "subject": "Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n> [Photo]\n\n\nRobin Info <https://example.test/info> Phone Card"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\"><strong>Hi</strong><strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <span style=\"color:#2563eb;\"><u>Phone</u></span> <span style=\"color:#2563eb;\"><u>Card</u></span></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/mixed",
+        "subParts": [
+          {
+            "type": "multipart/alternative",
+            "subParts": [
+              {
+                "partId": "t",
+                "type": "text/plain"
+              },
+              {
+                "type": "multipart/related",
+                "subParts": [
+                  {
+                    "partId": "h",
+                    "type": "text/html"
+                  },
+                  {
+                    "blobId": "quoted-blob",
+                    "type": "image/png",
+                    "name": "Quoted.png",
+                    "disposition": "inline",
+                    "cid": "quoted-image"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "blobId": "pdf-blob",
+            "type": "application/pdf",
+            "name": "Agenda.pdf",
+            "disposition": "attachment"
+          }
+        ]
+      }
+    },
+    "reopens": false
+  },
+  {
     "case": "forward with regular and related parts",
     "plain_text_only": false,
     "send": {
@@ -349,10 +817,10 @@
       "subject": "Fwd: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "Forwarding\n---------- Forwarded message ----------\nFrom: Fixture Sender <sender@example.test>\nDate: Fri 02 Jan 2026, 06:04\nSubject: Fixture subject\nOriginal text"
+          "value": "Forwarding\n---------- Forwarded message ----------\nFrom: Fixture Sender <sender@example.test>\nDate: \nSubject: Fixture subject\nOriginal text"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Forwarding</p><p style=\"margin:4px 0;\">---------- Forwarded message ----------</p><p style=\"margin:4px 0;\">From: Fixture Sender &lt;sender@example.test&gt;<br>Date: Fri 02 Jan 2026, 06:04<br>Subject: Fixture subject</p><!--bb-fwd:00112233445566778899aabbccddeeff--><div><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></div><!--/bb-fwd:00112233445566778899aabbccddeeff--><p style=\"margin:4px 0;\"><br></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Forwarding</p><p style=\"margin:4px 0;\">---------- Forwarded message ----------</p><p style=\"margin:4px 0;\">From: Fixture Sender &lt;sender@example.test&gt;<br>Date: <br>Subject: Fixture subject</p><!--bb-fwd:00112233445566778899aabbccddeeff--><div><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></div><!--/bb-fwd:00112233445566778899aabbccddeeff--><p style=\"margin:4px 0;\"><br></p></div>"
         }
       },
       "bodyStructure": {
@@ -409,10 +877,10 @@
       "subject": "Fwd: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "Forwarding\n---------- Forwarded message ----------\nFrom: Fixture Sender <sender@example.test>\nDate: Fri 02 Jan 2026, 06:04\nSubject: Fixture subject\nOriginal text"
+          "value": "Forwarding\n---------- Forwarded message ----------\nFrom: Fixture Sender <sender@example.test>\nDate: \nSubject: Fixture subject\nOriginal text"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Forwarding</p><p style=\"margin:4px 0;\">---------- Forwarded message ----------</p><p style=\"margin:4px 0;\">From: Fixture Sender &lt;sender@example.test&gt;<br>Date: Fri 02 Jan 2026, 06:04<br>Subject: Fixture subject</p><!--bb-fwd:00112233445566778899aabbccddeeff--><div><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></div><!--/bb-fwd:00112233445566778899aabbccddeeff--><p style=\"margin:4px 0;\"><br></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Forwarding</p><p style=\"margin:4px 0;\">---------- Forwarded message ----------</p><p style=\"margin:4px 0;\">From: Fixture Sender &lt;sender@example.test&gt;<br>Date: <br>Subject: Fixture subject</p><!--bb-fwd:00112233445566778899aabbccddeeff--><div><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></div><!--/bb-fwd:00112233445566778899aabbccddeeff--><p style=\"margin:4px 0;\"><br></p></div>"
         }
       },
       "bodyStructure": {
@@ -792,6 +1260,240 @@
             }
           ]
         }
+      }
+    }
+  },
+  {
+    "case": "recovered HTML line-break join",
+    "plain_text_only": false,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha, Beta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "header:X-Mdmail-Draft-Signature:asText": "1-2",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha, Beta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "recovered HTML line-break join undo",
+    "plain_text_only": false,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha\nBeta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha</p><p style=\"margin:4px 0;\">Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "header:X-Mdmail-Draft-Signature:asText": "2-3",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha\nBeta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha</p><p style=\"margin:4px 0;\">Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "recovered HTML line-break join redo",
+    "plain_text_only": false,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha, Beta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "header:X-Mdmail-Draft-Signature:asText": "1-2",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha, Beta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
       }
     }
   },
@@ -926,7 +1628,7 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn Fri 02 Jan 2026, 06:04, Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -957,7 +1659,7 @@
       "header:X-Mdmail-Draft-Signature:asText": "5-6",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn Fri 02 Jan 2026, 06:04, Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -990,7 +1692,7 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn Fri 02 Jan 2026, 06:04, Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1021,7 +1723,7 @@
       "header:X-Mdmail-Draft-Signature:asText": "3-5",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn Fri 02 Jan 2026, 06:04, Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1029,6 +1731,330 @@
         "type": "text/plain"
       }
     }
+  },
+  {
+    "case": "signed reply line-break join",
+    "plain_text_only": true,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        }
+      },
+      "bodyStructure": {
+        "partId": "t",
+        "type": "text/plain"
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "header:X-Mdmail-Draft-Signature:asText": "5-6",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        }
+      },
+      "bodyStructure": {
+        "partId": "t",
+        "type": "text/plain"
+      }
+    }
+  },
+  {
+    "case": "signed reply line-break join undo",
+    "plain_text_only": true,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "Hi\nthere\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        }
+      },
+      "bodyStructure": {
+        "partId": "t",
+        "type": "text/plain"
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "header:X-Mdmail-Draft-Signature:asText": "6-7",
+      "bodyValues": {
+        "t": {
+          "value": "Hi\nthere\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        }
+      },
+      "bodyStructure": {
+        "partId": "t",
+        "type": "text/plain"
+      }
+    }
+  },
+  {
+    "case": "signed reply line-break join redo",
+    "plain_text_only": true,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        }
+      },
+      "bodyStructure": {
+        "partId": "t",
+        "type": "text/plain"
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "name": "Fixture Sender",
+          "email": "sender@example.test"
+        }
+      ],
+      "subject": "Re: Fixture subject",
+      "header:X-Mdmail-Draft-Signature:asText": "5-6",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+        }
+      },
+      "bodyStructure": {
+        "partId": "t",
+        "type": "text/plain"
+      }
+    }
+  },
+  {
+    "case": "formatted reopened reply",
+    "plain_text_only": true,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "subject": "Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n> [Photo]\n\n\nRobin Info <https://example.test/info> Phone Card"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\"><strong>Hi</strong><strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <span style=\"color:#2563eb;\"><u>Phone</u></span> <span style=\"color:#2563eb;\"><u>Card</u></span></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/mixed",
+        "subParts": [
+          {
+            "type": "multipart/alternative",
+            "subParts": [
+              {
+                "partId": "t",
+                "type": "text/plain"
+              },
+              {
+                "type": "multipart/related",
+                "subParts": [
+                  {
+                    "partId": "h",
+                    "type": "text/html"
+                  },
+                  {
+                    "blobId": "quoted-blob",
+                    "type": "image/png",
+                    "name": "Quoted.png",
+                    "disposition": "inline",
+                    "cid": "quoted-image"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "blobId": "pdf-blob",
+            "type": "application/pdf",
+            "name": "Agenda.pdf",
+            "disposition": "attachment"
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "subject": "Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n> [Photo]\n\n\nRobin Info <https://example.test/info> Phone Card"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\"><strong>Hi</strong><strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <span style=\"color:#2563eb;\"><u>Phone</u></span> <span style=\"color:#2563eb;\"><u>Card</u></span></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/mixed",
+        "subParts": [
+          {
+            "type": "multipart/alternative",
+            "subParts": [
+              {
+                "partId": "t",
+                "type": "text/plain"
+              },
+              {
+                "type": "multipart/related",
+                "subParts": [
+                  {
+                    "partId": "h",
+                    "type": "text/html"
+                  },
+                  {
+                    "blobId": "quoted-blob",
+                    "type": "image/png",
+                    "name": "Quoted.png",
+                    "disposition": "inline",
+                    "cid": "quoted-image"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "blobId": "pdf-blob",
+            "type": "application/pdf",
+            "name": "Agenda.pdf",
+            "disposition": "attachment"
+          }
+        ]
+      }
+    },
+    "reopens": false
   },
   {
     "case": "forward with regular and related parts",
@@ -1049,7 +2075,7 @@
       "subject": "Fwd: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "Forwarding\n---------- Forwarded message ----------\nFrom: Fixture Sender <sender@example.test>\nDate: Fri 02 Jan 2026, 06:04\nSubject: Fixture subject\nOriginal text"
+          "value": "Forwarding\n---------- Forwarded message ----------\nFrom: Fixture Sender <sender@example.test>\nDate: \nSubject: Fixture subject\nOriginal text"
         }
       },
       "bodyStructure": {
@@ -1085,7 +2111,7 @@
       "subject": "Fwd: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "Forwarding\n---------- Forwarded message ----------\nFrom: Fixture Sender <sender@example.test>\nDate: Fri 02 Jan 2026, 06:04\nSubject: Fixture subject\nOriginal text"
+          "value": "Forwarding\n---------- Forwarded message ----------\nFrom: Fixture Sender <sender@example.test>\nDate: \nSubject: Fixture subject\nOriginal text"
         }
       },
       "bodyStructure": {
@@ -1444,6 +2470,240 @@
             }
           ]
         }
+      }
+    }
+  },
+  {
+    "case": "recovered HTML line-break join",
+    "plain_text_only": true,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha, Beta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "header:X-Mdmail-Draft-Signature:asText": "1-2",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha, Beta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "recovered HTML line-break join undo",
+    "plain_text_only": true,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha\nBeta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha</p><p style=\"margin:4px 0;\">Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "header:X-Mdmail-Draft-Signature:asText": "2-3",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha\nBeta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha</p><p style=\"margin:4px 0;\">Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "recovered HTML line-break join redo",
+    "plain_text_only": true,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha, Beta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "header:X-Mdmail-Draft-Signature:asText": "1-2",
+      "bodyValues": {
+        "t": {
+          "value": "Alpha, Beta\nRobin"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Alpha<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>Beta</p><p style=\"margin:4px 0;\"><strong>Robin</strong></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "partId": "h",
+            "type": "text/html"
+          }
+        ]
       }
     }
   }

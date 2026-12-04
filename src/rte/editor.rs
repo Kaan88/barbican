@@ -212,7 +212,8 @@ impl Editor {
                 }
             }
         }
-        let Some(mut m) = first else { return Marks::default() };
+        if first.is_none() && crate::compose::rich_editor_enabled() { return Marks::default(); }
+        let mut m = first.unwrap_or_default();
         for (k, mk) in [Mark::Bold, Mark::Italic, Mark::Underline, Mark::Strike, Mark::Code].into_iter().enumerate() { mk.set(&mut m, all[k]); }
         m
     }

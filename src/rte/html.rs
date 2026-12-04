@@ -1269,6 +1269,31 @@ pub fn cid_references(html: &str) -> Vec<String> {
     cid_pattern().captures_iter(&decoded).map(|m| m[1].to_string()).collect()
 }
 
+/// MIME URLs in HTML attributes or inline CSS, excluding displayed text.
+pub(crate) fn cid_attribute_references(html: &str) -> Vec<String> {
+    static CSS_URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:^|[\s:,(])url\s*\(\s*("[^"]*"|'[^']*'|[^)\s]+)\s*\)"#).unwrap()
+    });
+    let mut ids = Vec::new();
+    for token in tokenize(html) {
+        let Tok::Open { attrs, .. } = token else { continue; };
+        for (name, value) in attrs {
+            match name.as_str() {
+                "src" | "href" | "background" | "poster" | "xlink:href" => {
+                    ids.extend(cid_url(value.trim()).map(str::to_owned));
+                }
+                "style" => {
+                    ids.extend(CSS_URL.captures_iter(&value).filter_map(|m| {
+                        cid_url(m.get(1)?.as_str().trim_matches(['\'', '"']).trim()).map(str::to_owned)
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    ids
+}
+
 pub fn replace_cid(html: &str, cid: &str, replacement: &str) -> String {
     cid_pattern().replace_all(html, |m: &regex::Captures<'_>| {
         if m[1] == *cid { replacement.to_string() } else { m[0].to_string() }

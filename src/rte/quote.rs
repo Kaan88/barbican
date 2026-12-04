@@ -49,6 +49,17 @@ struct Snap {
     hidden: String,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FoldAnchor {
+    pub open: bool,
+    at: usize,
+    end: usize,
+}
+
+fn comparable_quote_lines(text: &str) -> impl Iterator<Item = (bool, &str)> {
+    text.split('\n').map(|line| (line.starts_with('>'), strip_level(line)))
+}
+
 use super::html::is_attribution;
 
 /// Text as the text area keeps it (toolkit `clean`): every line break (`\r\n`, `\r`, U+2028,
@@ -101,7 +112,9 @@ fn exact_blocks_text(blocks: &[Block]) -> String {
 /// forward.
 fn render(o: &Origin) -> String {
     if o.cite {
-        let lines: Vec<String> = o.text.lines().map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") }).collect();
+        let line = |l: &str| if l.is_empty() { ">".to_string() } else { format!("> {l}") };
+        let lines: Vec<String> = if crate::compose::rich_editor_enabled() { o.text.split('\n').map(line).collect() }
+            else { o.text.lines().map(line).collect() };
         if lines.is_empty() { ">".to_string() } else { lines.join("\n") }
     } else {
         o.text.clone()
@@ -332,6 +345,17 @@ impl QuoteView {
                 text.remove(view.at);
                 view.last.clone_from(&text);
             }
+            if view.open && view.origin.cite && text != body {
+                let after = &text[view.end..];
+                if let Some(actual) = body.strip_prefix(&text[..view.at]).and_then(|rest| rest.strip_suffix(after)) {
+                    if comparable_quote_lines(actual).eq(comparable_quote_lines(&text[view.at..view.end])) {
+                        view.end = view.at + actual.len();
+                        text.clear();
+                        text.push_str(body);
+                        view.last.clone_from(&text);
+                    }
+                }
+            }
         }
         (text, quote)
     }
@@ -392,6 +416,24 @@ impl QuoteView {
     pub fn span(&self, text: &str) -> (usize, usize) {
         let (a, s, _) = self.parts(text);
         (a.len(), if self.open { a.len() + s.len() } else { a.len() })
+    }
+
+    pub(crate) fn fold_anchor(&self, text: &str) -> FoldAnchor {
+        let (at, end) = self.span(text);
+        FoldAnchor { open: self.open, at, end }
+    }
+
+    pub(crate) fn restore_anchor(&mut self, anchor: FoldAnchor, text: &str) {
+        if anchor.open {
+            self.hidden.clear();
+        } else if self.hidden.is_empty() {
+            self.hidden = expected(&self.origin);
+        }
+        self.open = anchor.open;
+        self.at = floor(text, anchor.at);
+        self.end = floor(text, anchor.end).max(self.at);
+        self.last = text.into();
+        self.toggled = None;
     }
 
     /// Whether the reply's quote can be folded behind the pill (a forward's is not).

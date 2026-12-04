@@ -16,12 +16,10 @@ fn record(rows: &mut Vec<Value>, name: &str, plain: bool, c: &mut Composer) {
 }
 
 fn message() -> Value {
-    // The composer formats attribution in local time. Keep that visible value
-    // fixed across test machines while exercising the production date path.
-    use chrono::{Local, TimeZone};
-    let received = Local.with_ymd_and_hms(2026, 1, 2, 6, 4, 0).single().unwrap().to_rfc3339();
+    // No receivedAt: the protocol fixtures exercise attribution without baking
+    // the machine's local offset or timezone rules into the golden.
     json!({
-        "id": "original", "subject": "Fixture subject", "receivedAt": received,
+        "id": "original", "subject": "Fixture subject",
         "from": [{"email":"sender@example.test","name":"Fixture Sender"}],
         "to": [{"email":"self@example.test"}],
         "htmlBody": [{"partId":"h","type":"text/html"}],
@@ -42,6 +40,40 @@ fn signed(opening: &compose::Opening) -> Composer {
     })], &opening.reply);
     assert!(compose::apply_signature(sender as i32));
     Composer::new("Fixture", "", opening)
+}
+
+fn native_join(rows: &mut Vec<Value>, c: &mut Composer, name: &str, plain: bool, first: &str) {
+    use mdshared_ui::{gfx::Gfx, keys::{KeyName, Mods}, textarea::Outcome};
+    let mut gfx = Gfx::new();
+    let area = Area::new(Rect::new(0.0, 0.0, 360.0, 160.0), Face::Ui, 14.0, 1.0);
+    let at = c.body.text().find(first).unwrap() + first.len();
+    assert_eq!(c.body.text().as_bytes()[at], b'\n');
+    c.body.select_range(at..at + 1);
+    assert_eq!(c.body.key(&mut gfx, area, &KeyName::Char(','), Mods::default(), Some(", ")), Outcome::Edited);
+    c.body_dirty = true;
+    c.track_quote();
+    record(rows, name, plain, c);
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    for (suffix, key) in [("undo", 'z'), ("redo", 'y')] {
+        assert_eq!(c.body.key(&mut gfx, area, &KeyName::Char(key), ctrl, None), Outcome::Edited);
+        c.body_dirty = true;
+        c.track_quote();
+        record(rows, &format!("{name} {suffix}"), plain, c);
+    }
+}
+
+fn recovery_composer(saved: &jmap::Outgoing) -> (Composer, Value) {
+    let entry = Entry::from_outgoing("entry", "fixture", "Recovered", "", 0, saved);
+    let (doc, quoted_inline, complete) = entry.document();
+    let restored = entry.to_outgoing();
+    compose::set_recovered(compose::Recovered {
+        in_reply_to: vec![], references: vec![], answering: None, forwarding: false,
+        attachments: entry.attachments(), draft_id: restored.replaces_draft.clone(), draft_account: None, quoted_inline,
+    });
+    rte::set_doc(doc);
+    let mut c = Composer::new("Recovered", "", &compose::Opening::default());
+    c.recovered_html = entry.html.is_some();
+    (c, json!({"complete":complete,"wire":wire(&restored, true)}))
 }
 
 #[test]
@@ -82,6 +114,24 @@ fn flag_off_matches_dfca648_outgoing() {
         }
 
         let m = message();
+        let opening = compose::start(Reply, Some(&m), "self@example.test", &[]);
+        let mut c = signed(&opening);
+        assert!(c.replace_body_range(0..0, "Hi\nthere"));
+        c.sync_body();
+        native_join(&mut rows, &mut c, "signed reply line-break join", plain, "Hi");
+
+        let mut reopened = m.clone();
+        let mut doc = rte::doc();
+        doc.blocks[0].runs[0].marks.bold = true;
+        reopened["id"] = json!("formatted-reply");
+        reopened["bodyValues"]["h"]["value"] = json!(html::export(&doc));
+        let opens = compose::composer_draft(&reopened);
+        let (opening, _) = compose::start_draft(&reopened);
+        let mut c = Composer::new("Reopened reply", "", &opening);
+        record(&mut rows, "formatted reopened reply", plain, &mut c);
+        rows.last_mut().unwrap()["reopens"] = json!(opens);
+
+        let m = message();
         let opening = compose::start(Forward, Some(&m), "self@example.test", &[]);
         let mut c = Composer::new("Forward", "", &opening);
         assert!(c.replace_body_range(0..0, "Forwarding"));
@@ -113,18 +163,17 @@ fn flag_off_matches_dfca648_outgoing() {
             attachments: vec![jmap::Attachment { blob_id: "recover-pdf".into(), mime: "application/pdf".into(), name: "Paper.pdf".into(), size: 70 }],
             replaces_draft: Some("recovered-draft".into()), ..Default::default()
         };
-        let entry = Entry::from_outgoing("entry", "fixture", "Recovered", "", 0, &saved);
-        let (doc, quoted_inline, complete) = entry.document();
-        let restored = entry.to_outgoing();
-        compose::set_recovered(compose::Recovered {
-            in_reply_to: vec![], references: vec![], answering: None, forwarding: false,
-            attachments: entry.attachments(), draft_id: restored.replaces_draft.clone(), draft_account: None, quoted_inline,
-        });
-        rte::set_doc(doc);
-        let mut c = Composer::new("Recovered", "", &compose::Opening::default());
-        c.recovered_html = entry.html.is_some();
+        let (mut c, recovery) = recovery_composer(&saved);
         record(&mut rows, "crash recovery", plain, &mut c);
-        rows.last_mut().unwrap()["recovery"] = json!({"complete":complete,"wire":wire(&restored, true)});
+        rows.last_mut().unwrap()["recovery"] = recovery;
+
+        let saved = jmap::Outgoing {
+            text: "Alpha\nBeta\nRobin".into(),
+            html: Some(html::export(&Doc { blocks: html::import("<p>Alpha</p><p>Beta</p><p><b>Robin</b></p>") })),
+            draft_signature: Some((2, 3)), replaces_draft: Some("recovered-signature".into()), ..Default::default()
+        };
+        let (mut c, _) = recovery_composer(&saved);
+        native_join(&mut rows, &mut c, "recovered HTML line-break join", plain, "Alpha");
     }
     let actual = serde_json::to_string_pretty(&rows).unwrap() + "\n";
     if let Some(path) = std::env::var_os("MDMAIL_EQUIVALENCE_OUTPUT") {

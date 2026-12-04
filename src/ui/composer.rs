@@ -51,6 +51,12 @@ fn legacy_signature_start(text: &str, signatures: &[String; 2]) -> Option<usize>
 // The snapshot is the state immediately after its step, or the starting state before step 1.
 type RichSnapshot = (Option<StepId>, crate::rte::model::Doc, Option<crate::rte::quote::QuoteView>, usize);
 
+struct QuoteFoldStep {
+    id: StepId,
+    before: crate::rte::quote::FoldAnchor,
+    after: crate::rte::quote::FoldAnchor,
+}
+
 fn snapshot_bytes(doc: &crate::rte::model::Doc, quote: Option<&crate::rte::quote::QuoteView>) -> usize {
     use crate::rte::model::Kind;
     std::mem::size_of::<RichSnapshot>() + std::mem::size_of_val(doc.blocks.as_slice())
@@ -131,7 +137,8 @@ fn lift_body(mut doc: crate::rte::model::Doc) -> (String, Option<crate::rte::quo
 
 fn has_draft_formatting(doc: &crate::rte::model::Doc) -> bool {
     if !compose::rich_editor_enabled() { return legacy_has_draft_formatting(doc); }
-    has_body_formatting(doc) || doc.blocks.iter().any(|b| b.signature)
+    use crate::rte::model::Kind;
+    has_body_formatting(doc) || doc.blocks.iter().any(|b| b.signature || matches!(b.kind, Kind::Quoted { .. } | Kind::Image(_)))
 }
 
 fn has_body_formatting(doc: &crate::rte::model::Doc) -> bool {
@@ -287,6 +294,8 @@ pub struct Composer {
     writing_edits: Vec<RichSnapshot>,
     body_doc_step: Option<StepId>,
     body_step_before: Option<RichSnapshot>,
+    quote_folds: Vec<QuoteFoldStep>,
+    pending_quote_fold: Option<crate::rte::quote::FoldAnchor>,
     rich_body_text: Option<String>,
     /// The reply's or forward's original, taken out of the body's text while it is folded (the
     /// "•••" pill under the body opens it).
@@ -446,6 +455,8 @@ impl Composer {
             writing_base: None,
             body_doc_step: None,
             body_step_before: None,
+            quote_folds: Vec::new(),
+            pending_quote_fold: None,
             rich_body_text: rich.then_some(text),
             quote,
             from_index: 0,
@@ -717,21 +728,30 @@ impl Composer {
         for event in self.body.take_undo_events() {
             match event {
                 UndoEvent::Started(id) => started = Some(id),
-                // Undo and Redo select the snapshot through undo_head. Sealing keeps the same ID.
-                UndoEvent::Undone(_) | UndoEvent::Redone(_) | UndoEvent::Sealed(_) => {}
+                // Formatting snapshots use undo_head. Fold steps store their own anchors.
+                UndoEvent::Undone(id) | UndoEvent::Redone(id) => {
+                    if let Some(fold) = self.quote_folds.iter().find(|fold| fold.id == id) {
+                        self.pending_quote_fold = Some(if matches!(event, UndoEvent::Undone(_)) { fold.before } else { fold.after });
+                    }
+                }
+                UndoEvent::Sealed(_) => {}
                 UndoEvent::Dropped(id, DropReason::StepCap | DropReason::ByteCap) => {
                     // The new oldest step can still undo to the state after the one just trimmed.
                     let old = self.writing_base.replace(id);
                     self.writing_edits.retain(|(key, ..)| *key != old);
+                    self.quote_folds.retain(|fold| fold.id != id);
                 }
                 UndoEvent::Dropped(id, DropReason::NewEdit) => {
                     self.writing_edits.retain(|(key, ..)| *key != Some(id));
+                    self.quote_folds.retain(|fold| fold.id != id);
                 }
                 UndoEvent::Dropped(_, DropReason::Cleared) => {
                     self.writing_base = None;
                     self.writing_edits.clear();
                     self.body_doc_step = None;
                     self.body_step_before = None;
+                    self.quote_folds.clear();
+                    self.pending_quote_fold = None;
                 }
                 _ => {}
             }
@@ -1020,6 +1040,10 @@ impl Composer {
         let step = self.writing_state();
         let before_step = std::mem::replace(&mut self.body_doc_step, step);
         if step != before_step { self.body_step_before = None; }
+        if let Some(anchor) = self.pending_quote_fold.take() {
+            self.sync_quote_fold(anchor);
+            return;
+        }
         let mut invalid_restore = false;
         if let Some((_, doc, quote, _)) = self.writing_edits.iter().rev().find(|(id, ..)| *id == step) {
             let body = self.body.text();
@@ -1073,12 +1097,8 @@ impl Composer {
             unmapped = Some((before, projected, old, (start, end, after)));
         }
         if self.quote.as_ref().is_some_and(|q| !q.alive(self.body.text())) { self.quote = None; }
-        let mut doc = match &self.quote {
-            Some(q) => q.doc(self.body.text()),
-            None => crate::rte::model::Doc::from_text(self.body.text()),
-        };
         self.images_dirty.set(true);
-        self.restore_inline_blocks(&mut doc);
+        let mut doc = self.rebuild_rich_doc();
         if let Some((before, old_projection, old, edit)) = unmapped {
             let body = self.body.text();
             let projected = self.writing_projection(&doc, body);
@@ -1094,16 +1114,14 @@ impl Composer {
                 lost_formatting |= formatted_content_removed(&before, &doc);
             }
             if !self.body_projection_matches(&doc) {
-                // If an edited visible quote cannot round-trip (for example its
-                // user-typed quote prefixes), keep those exact lines in the body.
-                doc = crate::rte::model::Doc::from_text(self.body.text());
-                self.quote = None;
-                lost_formatting |= before.blocks.iter().any(|b| b.has_formatting());
+                doc = self.rebuild_rich_doc();
+                lost_formatting |= formatted_content_removed(&before, &doc);
             }
+            self.note = if lost_formatting { "Your text was kept. Formatting was removed from the edited part of the draft." }
+                else if invalid_restore { "Your text was kept. The saved formatting snapshot did not match." }
+                else { "Your text was kept while the draft was rebuilt." }.into();
+            self.note_error = true;
             if lost_formatting || invalid_restore {
-                self.note = if lost_formatting { "Your text was kept. Formatting was removed from the edited part of the draft." }
-                    else { "Your text was kept. The saved formatting snapshot did not match." }.into();
-                self.note_error = true;
                 if let Some(step) = step {
                     if Some(step) != before_step {
                         let old_quote = QuoteView::project_for_textarea(&old_projection, &old).1;
@@ -1117,8 +1135,11 @@ impl Composer {
             self.rich_body_text = has_draft_formatting(&doc).then(|| self.body.text().into());
         }
         if !self.body_projection_matches(&doc) {
-            doc = crate::rte::model::Doc::from_text(self.body.text());
-            self.quote = None;
+            doc = self.rebuild_rich_doc();
+            if self.note.is_empty() {
+                self.note = "Your text was kept while the draft was rebuilt.".into();
+                self.note_error = true;
+            }
         }
         compose::commit_rich_document(doc);
         if let Some(q) = self.quote.as_mut() { q.track(self.body.text()); }
@@ -1127,7 +1148,60 @@ impl Composer {
 
     fn body_projection_matches(&self, doc: &crate::rte::model::Doc) -> bool {
         let body = self.body.text();
-        crate::rte::quote::QuoteView::project_for_textarea(&self.writing_projection(doc, body), body).0 == body
+        let displayed = self.image_boundary_text(body);
+        crate::rte::quote::QuoteView::project_for_textarea(&self.writing_projection(doc, body), &displayed).0 == displayed
+    }
+
+    fn sync_quote_fold(&mut self, anchor: crate::rte::quote::FoldAnchor) {
+        use crate::rte::{model::Kind, quote::QuoteView};
+        let mut doc = crate::rte::doc();
+        if let Some(open) = doc.blocks.iter_mut().find_map(|block| {
+            if let Kind::Quoted { open, .. } = &mut block.kind { Some(open) } else { None }
+        }) { *open = anchor.open; }
+        let body = self.body.text();
+        let projected = self.writing_projection(&doc, body);
+        let (_, quote) = QuoteView::project_for_textarea(&projected, body);
+        self.quote = quote.or_else(|| self.quote.take());
+        if let Some(q) = &mut self.quote { q.restore_anchor(anchor, body); }
+        if !self.body_projection_matches(&doc) {
+            doc = self.rebuild_rich_doc();
+            self.note = "Your text was kept while the draft was rebuilt.".into();
+            self.note_error = true;
+        }
+        self.rich_body_text = Some(self.body.text().into());
+        self.images_dirty.set(true);
+        self.body_dirty = false;
+        compose::commit_rich_document(doc);
+    }
+
+    /// Image markers are atomic paragraphs in MIME, including when a textarea edit
+    /// has joined a marker to adjacent text. Compare their structural line breaks
+    /// without resetting the native textarea or its undo history.
+    fn image_boundary_text<'a>(&self, body: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.images.is_empty() { return body.into(); }
+        let mut fixed = String::new();
+        let mut start = 0;
+        for token in crate::rte::image_markers().find_iter(body) {
+            if !self.images.iter().any(|image| image.marker == token.as_str()) { continue; }
+            fixed.push_str(&body[start..token.start()]);
+            if !fixed.is_empty() && !fixed.ends_with('\n') { fixed.push('\n'); }
+            fixed.push_str(token.as_str());
+            if token.end() < body.len() && body.as_bytes()[token.end()] != b'\n' { fixed.push('\n'); }
+            start = token.end();
+        }
+        if start == 0 { return body.into(); }
+        fixed.push_str(&body[start..]);
+        fixed.into()
+    }
+
+    fn rebuild_rich_doc(&self) -> crate::rte::model::Doc {
+        let body = self.body.text();
+        let mut doc = match &self.quote {
+            Some(q) => q.doc(body),
+            None => crate::rte::model::Doc::from_text(body),
+        };
+        self.restore_inline_blocks(&mut doc);
+        doc
     }
 
     fn finish_formatting_undo(&mut self, step: StepId, doc: &crate::rte::model::Doc) {
@@ -1150,6 +1224,7 @@ impl Composer {
     // between autosaves. Ordinary unformatted input still syncs at the usual boundaries.
     pub(super) fn sync_formatted_body(&mut self) {
         if !compose::rich_editor_enabled() || !self.body_dirty { return; }
+        if self.pending_quote_fold.is_some() { self.sync_body(); return; }
         if self.rich_body.is_some() {
             if compose::has_linked_files() { self.sync_body(); }
             return;
@@ -1549,9 +1624,9 @@ impl Composer {
         self.sync_body();
         let before = crate::rte::doc();
         let old_quote = self.quote.clone();
-        let old_step = self.writing_state();
         let Some(q) = self.quote.as_mut() else { return; };
         let text = self.body.text().to_owned();
+        let before_anchor = q.fold_anchor(&text);
         let caret = self.body.caret().0;
         let (new, caret) = if q.open { q.fold(&text, caret) } else { q.unfold(&text, caret) };
         if new == text { return; }
@@ -1581,10 +1656,10 @@ impl Composer {
                 return;
             }
         }
-        self.keep_body_snapshot(old_step, &before, old_quote.as_ref());
-        let quote = self.quote.clone();
         let step = self.writing_state();
-        self.keep_body_snapshot(step, &doc, quote.as_ref());
+        if let (Some(id), Some(q)) = (step, &self.quote) {
+            self.quote_folds.push(QuoteFoldStep { id, before: before_anchor, after: q.fold_anchor(&new) });
+        }
         self.body_doc_step = step;
         self.rich_body_text = Some(new);
         self.body_dirty = false;
@@ -2935,6 +3010,135 @@ mod tests {
     }
 
     #[test]
+    fn backspace_below_an_inline_image_keeps_it_and_the_folded_reply() {
+        use crate::rte::{html, model::{Block, Doc, Kind}};
+        use mdshared_ui::{gfx::Gfx, keys::{KeyName, Mods}, textarea::{MenuAction, Outcome}};
+        use serde_json::json;
+        let _feature = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let mut blocks = html::import(r#"<p>Above</p><img src="cid:photo" alt="Photo"><p>Below</p>"#);
+        blocks.push(Block::new(Kind::Quoted {
+            html: "<p>Hidden original</p>".into(), text: "Hidden original".into(), cite: true, open: false,
+        }));
+        let draft = json!({"id":"draft", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":html::export(&Doc { blocks })}},
+            "attachments":[{"cid":"photo","blobId":"photo-blob","type":"image/png","name":"Photo.png"}]});
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new("Reply", "", &opening);
+        attach_test_pdf();
+        let original = c.body.text().to_owned();
+        let at = original.find("Below").unwrap();
+        c.body.set_caret(at);
+        let mut gfx = Gfx::new();
+        let area = Area::new(Rect::new(0.0, 0.0, 360.0, 160.0), Face::Ui, 14.0, 1.0);
+        assert_eq!(c.body.key(&mut gfx, area, &KeyName::Backspace, Mods::default(), None), Outcome::Edited);
+        c.body_dirty = true;
+        c.track_quote();
+        for undo in [false, true] {
+            if undo {
+                assert!(c.body_menu_action(MenuAction::Undo));
+                c.body_dirty = true;
+                c.track_quote();
+            }
+            c.sync_body();
+            assert!(!c.quote.as_ref().unwrap().open);
+            let out = compose::outgoing(&c.form());
+            let html = out.html.as_deref().unwrap();
+            assert!(html.contains("src=\"cid:photo\"") && html.contains("<p>Hidden original</p>"));
+            assert_eq!(out.text.matches("Hidden original").count(), 1);
+            assert!(out.text.contains("Below") && !out.text.contains('▧'));
+            assert_eq!(out.inline[0].1.blob_id, "photo-blob");
+            assert_test_pdf(&out);
+        }
+        assert_eq!(c.body.text(), original);
+    }
+
+    #[test]
+    fn native_fold_undo_and_redo_work_when_full_snapshots_do_not_fit() {
+        use crate::rte::{self, model::{Block, Doc, Kind}};
+        use mdshared_ui::textarea::{MenuAction, MAX_UNDO_BYTES};
+        let _feature = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        compose::reset();
+        rte::set_doc(Doc { blocks: vec![Block::para("Reply"), Block::new(Kind::Quoted {
+            html: "<p><b>One original</b></p>".into(), text: "One original".into(), open: true, cite: true,
+        })] });
+        let mut c = Composer::new("Reply", "", &compose::Opening::default());
+        attach_test_pdf();
+        c.writing_edits.push((None, Doc::default(), None, 2 * MAX_UNDO_BYTES));
+        c.toggle_quote(); // fold
+        c.toggle_quote(); // unfold
+        for (action, open) in [(MenuAction::Undo, false), (MenuAction::Undo, true), (MenuAction::Redo, false), (MenuAction::Redo, true)] {
+            assert!(c.body_menu_action(action));
+            c.body_dirty = true;
+            c.track_quote();
+            c.sync_body();
+            assert_eq!(c.quote.as_ref().unwrap().open, open);
+            assert_eq!(c.writing_edits.len(), 1);
+            let out = compose::outgoing(&c.form());
+            let html = out.html.as_deref().unwrap();
+            assert!(html.contains("<b>One original</b>"));
+            assert_eq!(html.matches("One original").count(), 1);
+            assert_eq!(out.text.matches("One original").count(), 1);
+            assert_test_pdf(&out);
+        }
+    }
+
+    #[test]
+    fn plain_text_only_drops_original_inline_parts_of_new_replies_and_forwards() {
+        use serde_json::json;
+        let _feature = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(true));
+        let original = json!({
+            "id":"original", "subject":"Original", "from":[{"email":"sender@example.test"}],
+            "htmlBody":[{"partId":"h","type":"text/html"}], "bodyValues":{"h":{"value":"<p>Original <img src=\"cid:photo\"></p>"}},
+            "attachments":[
+                {"cid":"photo","blobId":"photo-blob","type":"image/png","name":"Photo.png"},
+                {"blobId":"extra-pdf","type":"application/pdf","name":"Extra.pdf"}
+            ]
+        });
+        for kind in [compose::ComposeKind::Reply, compose::ComposeKind::Forward] {
+            let opening = compose::start(kind, Some(&original), "self@example.test", &[]);
+            let mut c = Composer::new("Compose", "", &opening);
+            assert!(c.replace_body_range(0..0, "My text"));
+            c.sync_body();
+            let out = compose::outgoing(&c.form());
+            assert!(out.html.is_none() && out.inline.is_empty());
+            assert!(out.text.contains("My text") && out.text.contains("Original"));
+            assert_eq!(out.attachments.len(), usize::from(matches!(kind, compose::ComposeKind::Forward)));
+        }
+    }
+
+    #[test]
+    fn open_quote_keeps_unspaced_and_empty_quote_lines_after_rebuild() {
+        use crate::rte::{self, model::{Block, Doc, Kind}};
+        let _feature = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        for (typed, fragment, text) in [(">x", "<div>x</div>", "> x\n> Second"), ("> ", "<div><br></div>", ">\n> Second")] {
+            compose::reset();
+            rte::set_doc(Doc { blocks: vec![Block::para("Reply"), Block::new(Kind::Quoted {
+                html: "<p>Original</p><p>Second</p>".into(), text: "Original\nSecond".into(), open: true, cite: true,
+            })] });
+            let mut c = Composer::new("Reply", "", &compose::Opening::default());
+            attach_test_pdf();
+            let at = c.body.text().find("> Original").unwrap();
+            assert!(c.replace_body_range(at..at + "> Original".len(), typed));
+            c.sync_body();
+            assert!(c.quote.as_ref().unwrap().open);
+            assert!(c.note.contains("rebuilt"), "{}", c.note);
+            let sent = compose::outgoing(&c.form());
+            let html = sent.html.as_deref().unwrap();
+            assert!(html.contains("<blockquote") && html.contains(fragment), "{html}");
+            assert!(sent.text.contains(text), "{}", sent.text);
+            assert_test_pdf(&sent);
+        }
+    }
+
+    #[test]
     fn mapped_link_deletion_promotes_the_file_and_undo_rebinds_it() {
         use crate::rte::html;
         use serde_json::json;
@@ -2968,6 +3172,11 @@ mod tests {
             assert!(unlinked.html.as_deref().is_none_or(|h| !h.contains("cid:plan")));
             assert_eq!(unlinked.attachments[0].blob_id, "plan-blob");
             assert!(unlinked.inline.is_empty());
+            if plain {
+                compose::remove_attachment(0);
+                assert!(compose::attachment_rows().is_empty());
+                assert!(compose::outgoing(&c.form()).attachments.is_empty());
+            }
             assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Undo));
             c.body_dirty = true;
             c.sync_body();
@@ -2975,8 +3184,38 @@ mod tests {
             assert!(undone.text.contains("Plan <cid:plan>"));
             assert!(undone.html.unwrap().contains("href=\"cid:plan\""));
             assert_eq!(undone.inline[0].1.blob_id, "plan-blob");
-            assert!(undone.attachments.is_empty() && compose::attachment_rows().is_empty());
+            assert!(undone.attachments.is_empty());
+            assert_eq!(compose::attachment_rows().len(), usize::from(plain));
+            if plain { assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf"); }
         }
+    }
+
+    #[test]
+    fn flattening_a_cell_promotes_its_cid_file_without_losing_other_links() {
+        use crate::rte::{html, model::Doc};
+        use serde_json::json;
+        let _feature = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let source = html::export(&Doc { blocks: html::import(r#"<p><a href="cid:outside">Outside</a></p><table><tr><td>Cell <a href="cid:inside">Inside</a></td><td>Other</td></tr></table>"#) });
+        let draft = json!({"id":"saved","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":source}},
+            "attachments":[
+                {"cid":"outside","blobId":"outer-blob","name":"Outside.pdf","type":"application/pdf"},
+                {"cid":"inside","blobId":"inner-blob","name":"Inside.pdf","type":"application/pdf"}
+            ]});
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new("Draft", "", &opening);
+        let at = c.body.text().find("Cell").unwrap();
+        assert!(c.replace_body_range(at..at + 4, "Changed"));
+        c.sync_body();
+        let out = compose::outgoing(&c.form());
+        let html = out.html.as_deref().unwrap();
+        assert!(html.contains("href=\"cid:outside\"") && !html.contains("href=\"cid:inside\""));
+        assert!(out.text.contains("Changed Inside") && out.text.contains("Other"));
+        assert_eq!(out.inline.len(), 1);
+        assert_eq!(out.inline[0].1.blob_id, "outer-blob");
+        assert_eq!(out.attachments.len(), 1);
+        assert_eq!(out.attachments[0].blob_id, "inner-blob");
     }
 
     #[test]
@@ -2987,19 +3226,22 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", json!(true));
         let source = html::export(&Doc { blocks: vec![Block::para("Reply"), Block::new(Kind::Quoted {
-            html: r#"<table background="cid:bg"><tr><td>Original</td></tr></table>"#.into(),
-            text: "Original".into(), open: false, cite: true,
+            html: r#"<table background="cid:bg"><tr><td style="background-image:url(cid:css)">Original says cid:example</td></tr></table>"#.into(),
+            text: "Original says cid:example".into(), open: false, cite: true,
         })] });
         let mut draft = json!({"id":"draft", "htmlBody":[{"partId":"h","type":"text/html"}], "bodyValues":{"h":{"value":source}}});
         assert!(!compose::composer_draft(&draft));
         draft["attachments"] = json!([{"cid":"bg","blobId":"background-blob","type":"image/png","name":"Background.png"}]);
+        assert!(!compose::composer_draft(&draft));
+        draft["attachments"].as_array_mut().unwrap().push(json!({"cid":"css","blobId":"css-blob","type":"image/png","name":"Css.png"}));
         assert!(compose::composer_draft(&draft));
         let (opening, _) = compose::start_draft(&draft);
         let c = Composer::new("Reply", "", &opening);
         let out = compose::outgoing(&c.form());
-        assert!(out.text.contains("Original"));
+        assert!(out.text.contains("Original says cid:example"));
         assert!(out.html.unwrap().contains("background=\"cid:bg\""));
         assert_eq!(out.inline[0].1.blob_id, "background-blob");
+        assert_eq!(out.inline[1].1.blob_id, "css-blob");
         assert!(out.attachments.is_empty());
     }
 

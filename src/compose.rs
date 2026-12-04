@@ -32,6 +32,8 @@ struct State {
     quoted_inline: Vec<(String, Attachment)>,
     linked_parts: Vec<String>,
     promoted_links: Vec<(String, usize)>,
+    removed_promoted_links: Vec<String>,
+    rebound_link_rows: Vec<String>,
     reopened: bool,
     /// Bulwark's sub-address tag: From goes out as `user{delimiter}tag@domain` of the identity.
     sub_tag: String,
@@ -204,7 +206,7 @@ fn cid_html(m: &Value) -> String {
 
 /// The cid parts of `m` that `html` references (Bulwark collectInlineImageCids).
 fn inline_parts(m: &Value, html: &str) -> Vec<(String, Attachment)> {
-    let cids = rte::html::cid_references(html);
+    let cids = if rich_editor_enabled() { rte::html::cid_attribute_references(html) } else { rte::html::cid_references(html) };
     m["attachments"].as_array().map(|a| a.iter().filter_map(|a| {
         let cid = a["cid"].as_str()?.trim_matches(['<', '>']).to_string();
         cids.contains(&cid).then(|| (cid, Attachment {
@@ -835,7 +837,7 @@ pub(crate) fn composer_draft_with_editor(m: &Value, rich: bool) -> bool {
         || !(retained.iter().any(|(id, _)| id == cid) || owns_inline_image(&doc, cid)))
         || body_link_cids(&doc).any(|cid| !seen.contains(cid))
         || doc.blocks.iter().any(|block| matches!(&block.kind, Kind::Quoted { html, .. }
-            if rte::html::cid_references(html).iter().any(|cid| !seen.contains(cid.as_str())))) {
+            if rte::html::cid_attribute_references(html).iter().any(|cid| !seen.contains(cid.as_str())))) {
         return false;
     }
     // Accept the text formatting this writer can round-trip. Raw HTML equality also catches
@@ -917,7 +919,7 @@ fn retained_inline_of(doc: &Doc, inline: &[(String, Attachment)]) -> Vec<(String
     if inline.is_empty() { return Vec::new(); }
     let quoted: std::collections::HashSet<_> = doc.blocks.iter().filter_map(|b| {
         let Kind::Quoted { html, .. } = &b.kind else { return None; };
-        Some(rte::html::cid_references(html))
+        Some(rte::html::cid_attribute_references(html))
     }).flatten().collect();
     let linked: std::collections::HashSet<_> = body_link_cids(doc).collect();
     inline.iter().filter(|(cid, _)| quoted.contains(cid) || linked.contains(cid.as_str())).cloned().collect()
@@ -1009,7 +1011,8 @@ pub fn reopened() -> bool { ST.with(|s| s.borrow().reopened) }
 pub(crate) fn draft_has_retained_inline(doc: &Doc) -> bool {
     ST.with(|s| {
         let s = s.borrow();
-        !retained_inline_of(doc, &s.quoted_inline).is_empty()
+        if s.reopened { return !retained_inline_of(doc, &s.quoted_inline).is_empty(); }
+        body_link_cids(doc).any(|cid| s.quoted_inline.iter().any(|(id, _)| id == cid))
     })
 }
 
@@ -1033,12 +1036,19 @@ pub(crate) fn commit_rich_document(doc: Doc) {
             for cid in s.linked_parts.clone() {
                 let used = retained.iter().any(|(id, _)| *id == cid) || owns_inline_image(&doc, &cid);
                 let promoted = s.promoted_links.iter().position(|(id, _)| *id == cid);
-                match (used, promoted) {
-                    (true, Some(i)) => {
+                if used {
+                    if let Some(i) = s.removed_promoted_links.iter().position(|id| *id == cid) {
+                        s.removed_promoted_links.remove(i);
+                        s.rebound_link_rows.push(cid.clone());
+                    }
+                }
+                let display = (!used && !s.removed_promoted_links.contains(&cid)) || s.rebound_link_rows.contains(&cid);
+                match (display, promoted) {
+                    (false, Some(i)) => {
                         let (_, row) = s.promoted_links.remove(i);
                         remove_attachment_row(&mut s, row);
                     }
-                    (false, None) => {
+                    (true, None) => {
                         if let Some((_, part)) = s.quoted_inline.iter().find(|(id, _)| *id == cid).cloned() {
                             let row = s.attachments.len();
                             s.attachments.push(part);
@@ -1084,6 +1094,16 @@ pub fn outgoing(f: &Fields) -> Outgoing {
         let (missing_attachments, missing_files) = crate::recovery::draft_missing(
             f.missing_attachments.as_deref(), &f.missing_files, &s.attachments[s.saved_attachment_count..],
         );
+        let inline = if f.plain { vec![] } else {
+            let doc = rte::doc();
+            let parts = if rich_editor_enabled() { retained_inline_of(&doc, &s.quoted_inline) }
+                else { quoted_inline_of(&doc, &s.quoted_inline) };
+            outgoing_inline(rte::inline_images(), &parts)
+        };
+        let attachments = s.attachments.iter().enumerate().filter_map(|(row, part)| {
+            let inline_row = s.promoted_links.iter().any(|(cid, i)| *i == row && inline.iter().any(|(id, _)| id == cid));
+            (!inline_row).then(|| part.clone())
+        }).collect();
         Outgoing {
             operation_scope: None,
             mail_account: s.draft_account.clone(),
@@ -1096,13 +1116,8 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             text: rte::to_text(),
             html: (!f.plain).then(rte::to_html),
             // the quote's own images go with it only while the quote is in the message
-            inline: if f.plain { vec![] } else {
-                let doc = rte::doc();
-                let parts = if rich_editor_enabled() { retained_inline_of(&doc, &s.quoted_inline) }
-                    else { quoted_inline_of(&doc, &s.quoted_inline) };
-                outgoing_inline(rte::inline_images(), &parts)
-            },
-            attachments: s.attachments.clone(),
+            inline,
+            attachments,
             in_reply_to: s.in_reply_to.clone(),
             references: s.references.clone(),
             answering: s.answering.clone(),
@@ -1292,8 +1307,11 @@ pub fn remove_attachment(i: usize) {
         if i < s.attachments.len() {
             if let Some(n) = s.promoted_links.iter().position(|(_, row)| *row == i) {
                 let (cid, _) = s.promoted_links.remove(n);
-                s.linked_parts.retain(|id| *id != cid);
-                s.quoted_inline.retain(|(id, _)| *id != cid);
+                if s.rebound_link_rows.contains(&cid) {
+                    s.rebound_link_rows.retain(|id| *id != cid);
+                } else {
+                    s.removed_promoted_links.push(cid);
+                }
             }
             remove_attachment_row(&mut s, i);
         }
