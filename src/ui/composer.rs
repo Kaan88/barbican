@@ -268,6 +268,7 @@ pub struct Composer {
     /// A line under the buttons: a warning to confirm, what is wrong, "Draft saved".
     pub note: String,
     pub note_error: bool,
+    pub recovery_failed: bool,
     /// The body changed since it was last copied into `rte` (`sync_body`).
     pub body_dirty: bool,
     /// From as a name and an address of its own (a catch-all reply, a draft's sender).
@@ -406,6 +407,7 @@ impl Composer {
             draft_sender: o.reply.draft_sender().map(str::to_owned),
             busy: None,
             note: String::new(),
+            recovery_failed: false,
             note_error: false,
             body_dirty: false,
             from_override: None,
@@ -2399,11 +2401,12 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     button::draw(p, pal, dbr, "", button::Kind::Subtle, lk(Part::Discard));
     p.icon(icons::DELETE, 16.0, dbr.cx(), dbr.cy(), tool_ink);
     c.parts.push((Part::Discard, dbr));
-    if !c.note.is_empty() && c.warn.is_none() {
-        let ink = if c.note_error { pal.danger } else { pal.muted };
+    let note = if c.recovery_failed { crate::recovery::WRITE_FAILED } else { &c.note };
+    if !note.is_empty() && c.warn.is_none() {
+        let ink = if c.note_error || c.recovery_failed { pal.danger } else { pal.muted };
         let room = (dbr.x - 8.0 - bx - 8.0).max(0.0);
-        let nw = p.measure(Face::Ui, m.text_small, &c.note).min(room);
-        p.text(Face::Ui, m.text_small, dbr.x - 8.0 - nw, dbr.cy(), &c.note, ink, room);
+        let nw = p.measure(Face::Ui, m.text_small, note).min(room);
+        p.text(Face::Ui, m.text_small, dbr.x - 8.0 - nw, dbr.cy(), note, ink, room);
     }
     // ---- the suggestions, over the body
     if let (Some(anchor), Some(s)) = (sugg_anchor, c.sugg.clone()) {

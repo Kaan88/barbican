@@ -1,0 +1,12 @@
+mock = "shell-dialog-confirm"
+theme = "dark"
+demo = "mockups"
+steps = ["fask preview-empty-trash", 'drag-state ?? Empty Trash?', "sleep 0.5"]
+
+[[probe]]
+id = "mailsafe.empty-danger-button"
+kind = "present"
+rect = [300, 200, 980, 700]
+token = "--danger"
+ctol = 4
+min = 200

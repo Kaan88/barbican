@@ -10,12 +10,17 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Align the Claude Code model and composer language suggestions with their fields, keep formatting aligned with Undo after AI Replace, wait for the Copy code preview to present, and add track paging to calendar import review.
 - Keep Copy code cancellable when presentation cannot be verified, support keyboard shortcuts in the Claude Code model combo, and dismiss the calendar destination menu before scrolling.
 
+- Send anyway keeps the approval for the current message. Recovery recognizes sent messages with receipt and sender options, and explicit submission refusals can be retried.
+
+- Permanent deletion checks the exact folders confirmed. Ambiguous sends stay in checking, recovered edits remain available as drafts, and Undo Send retries independently in the correct account.
+
+- Permanent deletion and conversation Undo recheck changes from other clients. Undo Send keeps recoverable mail on the server and offers Retry. Draft saves preserve folders and keywords, detect attachment replacements, and reconcile lost write replies.
+
 - Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.
 
 - Keep spelling underlines aligned when scrolling a short composer.
 
 - Retain the existing reader and conversation-card priming and still handling with the updated toolkit.
-
 
 - The Assistant drawer keeps its place in the full-width reader as other actions move into More. Both Assistant buttons stay selected when space is tight, and pending approvals wait until the window is wide enough.
 
@@ -26,6 +31,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Toggle the Assistant drawer from the top-right of the reader, including when no message is selected. The button stays in place as the drawer opens, and crowded message actions move into More.
 
 - Open the Assistant from the sidebar when an AI provider is configured. The button opens Mail when needed and uses the same focus and close behavior as Ctrl+Shift+Y.
+
 - Open popups and the focused assistant get keyboard input before Mail shortcuts, so a shortcut typed in the assistant cannot change the message or dismiss a pending approval.
 
 - Popups receive input before the assistant. Covered approval buttons wait until visible again, and scrolling a pressed card out of view cancels the press. Escape stays with the focused assistant during resize, and F6 reaches it as soon as it returns.
