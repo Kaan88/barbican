@@ -984,6 +984,10 @@ mod imp {
             let _ = cx.place_child(self.id, slot, vis);
         }
 
+        pub fn keep_order_this_frame(&self, cx: &mut Cx<'_, Msg>) {
+            let _ = cx.keep_child_order_this_frame(self.id);
+        }
+
         /// The page's picture as it is on screen now (before a popup covers it): RGBA, or None
         /// when the host's capture gave nothing usable (then [`Self::preview`]).
         pub fn capture(&self, cx: &Cx<'_, Msg>) -> Option<(u32, u32, Vec<u8>)> {
@@ -1153,6 +1157,7 @@ impl MailWeb {
     pub fn seq(&self) -> u64 { 0 }
     pub fn script(&self, _js: &str) {}
     pub fn place(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _slot: Rect, _place: Place) {}
+    pub fn keep_order_this_frame(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}
     pub fn capture(&self, _cx: &mdshared_ui::host::Cx<'_, super::Msg>) -> Option<(u32, u32, Vec<u8>)> { None }
     pub fn prime(&self, _still: &(u32, u32, Vec<u8>)) {}
     pub fn prime_show(&self, _slot: Rect, _scale: f32, _bmp: &mdshared_text::Bitmap) {}

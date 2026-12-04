@@ -1,6 +1,7 @@
 //! Editing commands, input rules and undo/redo on top of the document model.
 //! Layout-independent; cursor movement that needs line geometry lives in `layout`.
 use super::model::*;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -11,8 +12,10 @@ pub struct Editor {
     pub sel: Sel,
     /// Marks toggled at a collapsed caret, applied to the next typed text.
     pub stored: Option<Marks>,
-    undo: Vec<(Doc, Sel)>,
+    undo: VecDeque<(Doc, Sel, usize)>,
     redo: Vec<(Doc, Sel)>,
+    undo_bytes: usize,
+    history_budget: Option<usize>,
     last: Option<(EditKind, Instant)>,
     /// Preferred x for vertical caret movement.
     pub goal_x: Option<f32>,
@@ -32,12 +35,20 @@ impl Editor {
     pub fn new(doc: Doc) -> Self {
         let mut d = doc;
         d.fix();
-        Editor { doc: d, sel: Sel::default(), stored: None, undo: vec![], redo: vec![], last: None, goal_x: None, version: 1, plain: false }
+        Editor { doc: d, sel: Sel::default(), stored: None, undo: VecDeque::new(), redo: vec![],
+            undo_bytes: 0, history_budget: None, last: None, goal_x: None, version: 1, plain: false }
+    }
+
+    pub(crate) fn with_history_budget(mut self, bytes: usize) -> Self {
+        self.history_budget = Some(bytes);
+        self
     }
 
     /// Replace the whole document (opening the composer); clears history.
     pub fn load(&mut self, doc: Doc) {
+        let budget = self.history_budget;
         *self = Editor::new(doc);
+        self.history_budget = budget;
     }
 
     // ------------------------------------------------------------ history
@@ -47,8 +58,7 @@ impl Editor {
         let merge = matches!(k, EditKind::Typing | EditKind::Delete)
             && self.last.is_some_and(|(lk, t)| lk == k && now.duration_since(t) < Duration::from_millis(1200));
         if !merge {
-            self.undo.push((self.doc.clone(), self.sel));
-            if self.undo.len() > HISTORY { self.undo.remove(0); }
+            self.push_undo(self.doc.clone(), self.sel);
         }
         self.redo.clear();
         self.last = Some((k, now));
@@ -62,7 +72,8 @@ impl Editor {
     pub fn can_redo(&self) -> bool { !self.redo.is_empty() }
 
     pub fn undo(&mut self) -> bool {
-        let Some((d, s)) = self.undo.pop() else { return false };
+        let Some((d, s, bytes)) = self.undo.pop_back() else { return false };
+        self.undo_bytes -= bytes;
         self.redo.push((std::mem::replace(&mut self.doc, d), self.sel));
         self.sel = s;
         self.after_change();
@@ -71,10 +82,35 @@ impl Editor {
 
     pub fn redo(&mut self) -> bool {
         let Some((d, s)) = self.redo.pop() else { return false };
-        self.undo.push((std::mem::replace(&mut self.doc, d), self.sel));
+        let old = std::mem::replace(&mut self.doc, d);
+        self.push_undo(old, self.sel);
         self.sel = s;
         self.after_change();
         true
+    }
+
+    fn push_undo(&mut self, doc: Doc, selection: Sel) {
+        // Bytes shared by Arc (image payloads) are not copied into each snapshot.
+        let bytes = self.history_budget.map_or(0, |_| {
+            std::mem::size_of_val(doc.blocks.as_slice()) + doc.blocks.iter().map(|block| {
+                let content = match &block.kind {
+                    Kind::Quoted { html, text, .. } => html.len() + text.len(),
+                    Kind::Image(i) => i.src.len() + i.alt.len() + i.name.len() + i.mime.len()
+                        + i.cid.as_ref().map_or(0, String::len) + i.blob_id.as_ref().map_or(0, String::len),
+                    _ => 0,
+                };
+                content + std::mem::size_of_val(block.runs.as_slice()) + block.runs.iter().map(|r| {
+                    r.text.len() + [&r.marks.link, &r.marks.color, &r.marks.highlight]
+                        .into_iter().flatten().map(String::len).sum::<usize>()
+                }).sum::<usize>()
+            }).sum::<usize>()
+        });
+        self.undo.push_back((doc, selection, bytes));
+        self.undo_bytes += bytes;
+        while self.undo.len() > HISTORY || (self.undo.len() > 1
+            && self.history_budget.is_some_and(|budget| self.undo_bytes > budget)) {
+            if let Some((_, _, old)) = self.undo.pop_front() { self.undo_bytes -= old; }
+        }
     }
 
     fn after_change(&mut self) {
@@ -213,7 +249,7 @@ impl Editor {
                 _ => None,
             };
             if let Some(k) = kind {
-                self.undo.push((self.doc.clone(), self.sel));
+                self.push_undo(self.doc.clone(), self.sel);
                 let b = &mut self.doc.blocks[p.b];
                 b.cut(0, p.o);
                 b.kind = k;
@@ -233,7 +269,7 @@ impl Editor {
             if inner.is_empty() || inner.starts_with(' ') || inner.ends_with(' ') { continue; }
             if d == "*" && (inner.contains('*') || before[..open].ends_with('*')) { continue; }
             if d == "`" && inner.contains('`') { continue; }
-            self.undo.push((self.doc.clone(), self.sel));
+            self.push_undo(self.doc.clone(), self.sel);
             let b = &mut self.doc.blocks[p.b];
             b.cut(close, close + d.len());
             b.cut(open, open + d.len());
@@ -707,8 +743,17 @@ impl Editor {
     /// shortcuts. Preserve the surrounding runs, the first block's style, and common marks.
     pub(crate) fn replace_suggestion(&mut self, a: Pos, b: Pos, text: &str) {
         self.select(a, b);
+        self.edit_text(self.sel, text, EditKind::Other);
+    }
+
+    /// Apply plain input (typing, deletion, paste or an IME commit) as one document edit.
+    /// The history records the real selection, including when a deletion supplies a larger range.
+    pub(crate) fn edit_text(&mut self, range: Sel, text: &str, kind: EditKind) {
+        let before = std::mem::replace(&mut self.sel, range);
         let marks = self.current_marks();
-        self.checkpoint(EditKind::Other);
+        self.sel = before;
+        self.checkpoint(kind);
+        self.sel = range;
         self.delete_selection();
         let mut at = self.sel.focus;
         let kind = self.doc.blocks[at.b].kind.clone();
@@ -722,7 +767,9 @@ impl Editor {
                 at = self.doc.insert_text(at, line, &marks);
             }
         }
-        self.set_caret(at);
+        self.sel = Sel::caret(at);
+        self.stored = None;
+        self.goal_x = None;
     }
 
     pub fn toggle_quoted(&mut self, b: usize) {

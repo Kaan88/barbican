@@ -158,7 +158,8 @@ impl Shell {
         out.operation_scope = Some(k.recovery.clone());
         let doc = crate::rte::doc();
         self.suspend_writing(cx);
-        let Some(comp) = self.composer.take() else { return true };
+        let Some(mut comp) = self.composer.take() else { return true };
+        comp.cancel_body_ime(cx);
         self.dock.seq += 1;
         let id = self.dock.seq;
         let unsaved = save == Save::Unsaved;

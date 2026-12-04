@@ -1,0 +1,1140 @@
+//! The opt-in compose body. The RTE editor owns the document and its history. Toolkit
+//! layouts map its per-block UTF-8 positions to what is drawn in the viewport.
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    ops::Range,
+    rc::Rc,
+};
+
+use mdshared_ui::{
+    gfx::{Gfx, Painter, Rect, Rgb},
+    host::{Button, Cx, Event, KeyPress},
+    keys::{KeyName, types_text},
+    richtext::{
+        block::{
+            self, Affinity, BlockColors, BlockStyle, BlockText, Caret, Ink, RichBlock, RichLayouts, RunStyle,
+            Span, Step,
+        },
+        ime::{self, ImeOutcome},
+    },
+    textarea::{Area, AreaColors, MenuAction, Outcome},
+    theme::Palette,
+};
+
+use crate::rte::{
+    editor::{EditKind, Editor},
+    model::{Align, Doc, Kind, Pos, Sel},
+    quote::clean,
+};
+
+#[derive(Default)]
+struct Projection {
+    text: String,
+    starts: Vec<usize>,
+    revisions: Vec<u64>,
+}
+
+impl Projection {
+    fn new(doc: &Doc) -> Self {
+        let mut out = Self::default();
+        for (i, block) in doc.blocks.iter().enumerate() {
+            if i != 0 {
+                out.text.push('\n');
+            }
+            out.starts.push(out.text.len());
+            for run in &block.runs {
+                out.text.push_str(&run.text);
+            }
+            let mut hash = DefaultHasher::new();
+            block.hash(&mut hash);
+            out.revisions.push(hash.finish());
+        }
+        out
+    }
+
+    fn offset(&self, pos: Pos) -> usize {
+        self.starts[pos.b] + pos.o
+    }
+
+    fn position(&self, offset: usize) -> Pos {
+        let mut offset = offset.min(self.text.len());
+        while !self.text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let b = self.starts.partition_point(|&start| start <= offset) - 1;
+        Pos::new(b, offset - self.starts[b])
+    }
+
+    fn range(&self, block: usize) -> Range<usize> {
+        self.starts[block]..self.starts.get(block + 1).map_or(self.text.len(), |start| start - 1)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Style {
+    area: Area,
+    colors: AreaColors,
+    link: Rgb,
+}
+
+struct Row {
+    range: Range<usize>,
+    y: f32,
+    layout: Rc<RichBlock>,
+}
+
+pub(super) struct Frame {
+    rows: Vec<Row>,
+    pub(super) caret: Rect,
+    pub(super) line: Rect,
+    pub(super) candidate: Option<Rect>,
+}
+
+impl Frame {
+    pub(super) fn visible(&self) -> Range<usize> {
+        match (self.rows.first(), self.rows.last()) {
+            (Some(first), Some(last)) => first.range.start..last.range.end,
+            _ => 0..0,
+        }
+    }
+
+    pub(super) fn rects(&self, x: f32, ranges: &[Range<usize>]) -> Vec<Vec<Rect>> {
+        let mut result = vec![Vec::new(); ranges.len()];
+        for row in &self.rows {
+            let first = ranges.partition_point(|range| range.end <= row.range.start);
+            let end = ranges.partition_point(|range| range.start < row.range.end).max(first);
+            let local: Vec<_> = ranges[first..end].iter().map(|range| local(range, &row.range)).collect();
+            for (rects, output) in row.layout.range_rects(&local).into_iter().zip(&mut result[first..end]) {
+                output.extend(rects.into_iter().map(|r| translate(r.rect, x, row.y)));
+            }
+        }
+        result
+    }
+}
+
+fn local(range: &Range<usize>, row: &Range<usize>) -> Range<usize> {
+    range.start.saturating_sub(row.start)..range.end.min(row.end).saturating_sub(row.start)
+}
+
+fn translate(r: Rect, x: f32, y: f32) -> Rect {
+    Rect::new(r.x + x, r.y + y, r.w, r.h)
+}
+
+fn position(offset: usize, affinity: Affinity) -> Caret {
+    Caret { offset, affinity }
+}
+
+fn rgb(hex: &str) -> Option<Rgb> {
+    crate::rte::layout::parse_rgb(hex).map(|value| {
+        let [_, r, g, b] = value.to_be_bytes();
+        [r, g, b]
+    })
+}
+
+enum Drag {
+    Characters,
+    Units { origin: Range<Pos>, unit: SelectionUnit },
+    Thumb { grab: f32 },
+}
+
+#[derive(Clone, Copy)]
+enum SelectionUnit {
+    Word,
+    Paragraph,
+}
+
+impl SelectionUnit {
+    fn range(self, index: usize, row: &RichBlock, at: Caret) -> Range<Pos> {
+        let bytes = match self {
+            Self::Word => row.word_at(at.offset),
+            Self::Paragraph => 0..row.text_len(),
+        };
+        Pos::new(index, bytes.start)..Pos::new(index, bytes.end)
+    }
+}
+
+pub(super) struct RichBody {
+    pub(super) editor: Editor,
+    projected: Projection,
+    layouts: RichLayouts,
+    ime: ime::Composer,
+    ime_cancel_pending: bool,
+    oversized_paste: bool,
+    affinity: Affinity,
+    heights: Vec<Option<f32>>,
+    tops: Vec<f32>,
+    geometry: Option<(f32, f32, f32)>,
+    style: Option<Style>,
+    scroll: f32,
+    reveal: bool,
+    last_pointer: Option<(f32, f32)>,
+    drag: Option<Drag>,
+}
+
+impl RichBody {
+    // The current stable composer handles atomic images, reply/forward islands, and signature
+    // boundaries. Enable this surface only where every displayed block has direct RTE offsets.
+    pub(super) fn supported(doc: &Doc) -> bool {
+        !doc.blocks.is_empty()
+            && doc.blocks.iter().all(|b| {
+                b.kind == Kind::Para
+                    && !b.signature
+                    && b.runs.iter().all(|run| {
+                        !run.text.chars().any(|c| {
+                            matches!(c, '\u{2028}' | '\u{2029}') || (c.is_control() && !matches!(c, '\n' | '\t'))
+                        })
+                    })
+            })
+    }
+
+    pub(super) fn new(doc: Doc) -> Self {
+        let editor = Editor::new(doc).with_history_budget(mdshared_ui::textarea::MAX_UNDO_BYTES);
+        let projected = Projection::new(&editor.doc);
+        Self {
+            heights: vec![None; projected.starts.len()],
+            editor,
+            projected,
+            layouts: RichLayouts::new(),
+            ime: ime::Composer::new(),
+            ime_cancel_pending: false,
+            oversized_paste: false,
+            affinity: Affinity::Downstream,
+            tops: Vec::new(),
+            geometry: None,
+            style: None,
+            scroll: 0.0,
+            reveal: true,
+            last_pointer: None,
+            drag: None,
+        }
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.projected.text
+    }
+
+    pub(super) fn selection(&self) -> Range<usize> {
+        self.projected.offset(self.editor.sel.start())..self.projected.offset(self.editor.sel.end())
+    }
+
+    pub(super) fn select(&mut self, range: Range<usize>) {
+        self.editor.select(self.projected.position(range.start), self.projected.position(range.end));
+        self.affinity = Affinity::Downstream;
+        self.reveal = true;
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        self.ime.composition().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_test_ime(&mut self) {
+        let preedit = mdshared_ui::textfield::Preedit::new("かな".into(), None);
+        let outcome = self.ime.preedit(preedit, self.ime_site());
+        assert_eq!(self.ime_outcome(outcome), Outcome::Redraw);
+    }
+
+    pub(super) fn discard_ime(&mut self) {
+        if self.composing() {
+            self.ime.cancel();
+            self.layouts.end_composition();
+            self.ime_cancel_pending = true;
+        }
+    }
+
+    pub(super) fn take_ime_cancel(&mut self) -> bool {
+        std::mem::take(&mut self.ime_cancel_pending)
+    }
+
+    fn cancel_ime<M: 'static>(&mut self, cx: &mut Cx<'_, M>) {
+        self.discard_ime();
+        if self.take_ime_cancel() {
+            cx.cancel_ime_composition();
+            cx.request_redraw_all();
+        }
+    }
+
+    fn changed(&mut self) {
+        self.discard_ime();
+        let next = Projection::new(&self.editor.doc);
+        self.heights.resize(next.starts.len(), None);
+        for (i, (height, revision)) in self.heights.iter_mut().zip(&next.revisions).enumerate() {
+            if self.projected.revisions.get(i) != Some(revision) {
+                *height = None;
+            }
+        }
+        self.projected = next;
+        self.affinity = Affinity::Downstream;
+        self.reveal = true;
+    }
+
+    pub(super) fn replace(&mut self, range: Range<usize>, text: &str) -> bool {
+        self.edit(range, text, EditKind::Other, true)
+    }
+
+    fn edit(&mut self, range: Range<usize>, text: &str, kind: EditKind, allow_empty: bool) -> bool {
+        let text = clean(text);
+        if (!allow_empty && text.is_empty()) || (range.is_empty() && text.is_empty()) {
+            return false;
+        }
+        let range =
+            Sel { anchor: self.projected.position(range.start), focus: self.projected.position(range.end) };
+        self.editor.edit_text(range, &text, kind);
+        self.changed();
+        true
+    }
+
+    fn ime_site(&self) -> (u64, Range<usize>) {
+        let block = self.editor.sel.start().b;
+        let base = self.projected.starts[block];
+        let selected = self.selection();
+        (block as u64, selected.start - base..selected.end - base)
+    }
+
+    fn ime_outcome(&mut self, outcome: ImeOutcome) -> Outcome {
+        match outcome {
+            ImeOutcome::Composing => {
+                self.reveal = true;
+                Outcome::Redraw
+            }
+            ImeOutcome::Ended { .. } => {
+                self.layouts.end_composition();
+                Outcome::Redraw
+            }
+            ImeOutcome::Committed { block, replace, text } => {
+                self.layouts.end_composition();
+                let base = self.projected.starts[block as usize];
+                if self.edit(base + replace.start..base + replace.end, &text, EditKind::Other, false) {
+                    Outcome::Edited
+                } else {
+                    Outcome::Redraw
+                }
+            }
+            _ => Outcome::Unused,
+        }
+    }
+
+    /// When the selection spans paragraphs, compose in one temporary row over the selected
+    /// bytes. The model and its history are unchanged until the input method commits.
+    fn composition_rows(&self) -> Option<(usize, usize)> {
+        let comp = self.ime.composition()?;
+        let first = comp.block as usize;
+        let end = self.projected.position(self.projected.starts[first] + comp.replace.end).b;
+        Some((first, end))
+    }
+
+    fn layout_row(&mut self, gfx: &mut Gfx, style: Style, index: usize) -> (Rc<RichBlock>, Range<usize>) {
+        let comp = self.ime.composition().filter(|c| c.block == index as u64);
+        let end = comp.map_or(index, |c| self.projected.position(self.projected.starts[index] + c.replace.end).b);
+        let range = self.projected.starts[index]..self.projected.range(end).end;
+        let paragraph = &self.editor.doc.blocks[index];
+        let align = match paragraph.align {
+            Align::Left => block::Align::Start,
+            Align::Center => block::Align::Center,
+            Align::Right => block::Align::End,
+            Align::Justify => block::Align::Justify,
+        };
+        let base = BlockStyle::new(style.area.size, style.colors.text, style.link)
+            .line_height(super::composer::BODY_LINE)
+            .align(align);
+        let mut spans = Vec::new();
+        let mut stamp = DefaultHasher::new();
+        for b in index..=end {
+            self.projected.revisions[b].hash(&mut stamp);
+            let mut at = self.projected.starts[b] - range.start;
+            for run in &self.editor.doc.blocks[b].runs {
+                let next = at + run.text.len();
+                let m = &run.marks;
+                if !m.is_plain() {
+                    let mut style = RunStyle::default();
+                    if m.bold {
+                        style = style.bold();
+                    }
+                    if m.italic {
+                        style = style.italic();
+                    }
+                    if m.underline {
+                        style = style.underline();
+                    }
+                    if m.strike {
+                        style = style.strike();
+                    }
+                    if m.code {
+                        style = style.mono();
+                    }
+                    if let Some(size) = m.size {
+                        style = style.size(f32::from(size));
+                    }
+                    if m.link.is_some() {
+                        style = style.link(1).ink(Ink::Link);
+                    }
+                    if let Some(color) = m.color.as_deref().and_then(rgb) {
+                        style = style.ink(Ink::Rgb(color));
+                    }
+                    if let Some(highlight) = m.highlight.as_deref().and_then(rgb) {
+                        style = style.highlight(highlight);
+                    }
+                    spans.push(Span::new(at..next, style));
+                }
+                at = next;
+            }
+        }
+        let width = (style.area.rect.w - 8.0).max(1.0);
+        let text = BlockText::new(&self.projected.text[range.clone()], base).spans(&spans);
+        let layout = if let Some(comp) = comp {
+            self.layouts.compose(gfx, index as u64, stamp.finish(), width, style.area.scale, &text, comp)
+        } else {
+            self.layouts.layout(gfx, index as u64, stamp.finish(), width, style.area.scale, &text)
+        };
+        (layout, range)
+    }
+
+    fn height(&self, style: Style, i: usize) -> f32 {
+        self.heights[i].unwrap_or_else(|| {
+            let text = &self.projected.text[self.projected.range(i)];
+            let chars_per_line = ((style.area.rect.w - 8.0) / (style.area.size * 0.55)).max(1.0);
+            let lines =
+                text.split('\n').map(|line| (line.len() as f32 / chars_per_line).ceil().max(1.0)).sum::<f32>();
+            lines * style.area.size * super::composer::BODY_LINE
+        })
+    }
+
+    fn update_tops(&mut self, style: Style, composition: Option<(usize, usize, f32)>) {
+        let mut tops = std::mem::take(&mut self.tops);
+        tops.clear();
+        tops.push(0.0);
+        let mut y = 0.0;
+        for i in 0..self.heights.len() {
+            y += match composition {
+                Some((start, _, h)) if i == start => h,
+                Some((start, end, _)) if i > start && i <= end => 0.0,
+                _ => self.height(style, i),
+            };
+            tops.push(y);
+        }
+        self.tops = tops;
+    }
+
+    fn row_at(&self, y: f32) -> usize {
+        self.tops[1..].partition_point(|&bottom| bottom <= y).min(self.heights.len() - 1)
+    }
+
+    fn content_height(&self) -> f32 {
+        self.tops.last().copied().unwrap_or_default()
+    }
+
+    fn scroll_to(&mut self, y: f32, area: Rect) {
+        self.scroll = y.clamp(0.0, (self.content_height() - area.h).max(0.0));
+    }
+
+    fn caret(&self) -> (usize, Caret) {
+        if let Some(comp) = self.ime.composition() {
+            return (comp.block as usize, Caret::at(comp.replace.start));
+        }
+        let pos = self.editor.sel.focus;
+        (pos.b, position(pos.o, self.affinity))
+    }
+
+    fn reveal_line(&mut self, index: usize, line: Rect, area: Rect) {
+        let top = self.tops[index] + line.y;
+        if top < self.scroll {
+            self.scroll = top;
+        } else if top + line.h > self.scroll + area.h {
+            self.scroll = top + line.h - area.h;
+        }
+    }
+
+    fn prepare(&mut self, gfx: &mut Gfx, style: Style) {
+        let area = style.area.rect;
+        let key = (area.w, style.area.size, style.area.scale);
+        if self.geometry != Some(key) {
+            self.geometry = Some(key);
+            self.heights.fill(None);
+            self.reveal = true;
+        }
+        let composition = self.composition_rows().map(|(start, end)| {
+            let height = self.layout_row(gfx, style, start).0.height();
+            (start, end, height)
+        });
+        let (index, caret) = self.caret();
+        let caret_layout = self.layout_row(gfx, style, index).0;
+        if composition.is_none() {
+            self.heights[index] = Some(caret_layout.height());
+        }
+        self.update_tops(style, composition);
+        let line = caret_layout.caret_line_box(caret);
+        let reveal = std::mem::take(&mut self.reveal);
+        if reveal {
+            self.reveal_line(index, line, area);
+        }
+        self.scroll_to(self.scroll, area);
+        let first = self.row_at(self.scroll);
+        let mut y = self.tops[first];
+        for i in first..self.heights.len() {
+            if y >= self.scroll + area.h {
+                break;
+            }
+            match composition {
+                Some((start, _, h)) if i == start => y += h,
+                Some((start, end, _)) if i > start && i <= end => {}
+                _ => {
+                    let h = self.layout_row(gfx, style, i).0.height();
+                    self.heights[i] = Some(h);
+                    y += h;
+                }
+            }
+        }
+        self.update_tops(style, composition);
+        if reveal {
+            self.reveal_line(index, line, area);
+        }
+        self.scroll_to(self.scroll, area);
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        p: &mut Painter,
+        area: Area,
+        palette: &Palette,
+        focused: bool,
+        on: bool,
+        hot: bool,
+        find: &[Range<usize>],
+    ) -> Frame {
+        let style = Style { area, colors: AreaColors::from_palette(palette), link: palette.accent };
+        self.style = Some(style);
+        self.prepare(p.gfx, style);
+        let view = area.rect;
+        let clip = p.clip(view);
+        let selected = self.selection();
+        let (index, caret) = self.caret();
+        let active = self.layout_row(p.gfx, style, index).0;
+        let y = view.y + self.tops[index] - self.scroll;
+        let rect = translate(active.caret_rect(caret), view.x, y);
+        let line = translate(active.caret_line_box(caret), view.x, y);
+        let candidate = ime::candidate_area(active.ime_area().map_or(rect, |r| translate(r, view.x, y)), view);
+        let mut rows = Vec::new();
+        let colors = BlockColors::from_palette(palette);
+        for i in self.row_at(self.scroll)..self.heights.len() {
+            let y = view.y + self.tops[i] - self.scroll;
+            if y >= view.bottom() {
+                break;
+            }
+            if self.tops[i] == self.tops[i + 1] {
+                continue;
+            }
+            let (layout, range) = self.layout_row(p.gfx, style, i);
+            if !self.composing() {
+                let first = find.partition_point(|r| r.end <= range.start);
+                let last = find.partition_point(|r| r.start < range.end).max(first);
+                let ranges: Vec<_> = find[first..last].iter().map(|r| local(r, &range)).collect();
+                for (j, rects) in layout.range_rects(&ranges).into_iter().enumerate() {
+                    let ink =
+                        if find[first + j] == selected { style.colors.found_current } else { style.colors.found };
+                    for r in rects {
+                        p.fill(translate(r.rect, view.x, y), ink);
+                    }
+                }
+            }
+            let selection = [local(&selected, &range)];
+            let selected = if self.composing() || selection[0].is_empty() { &[][..] } else { &selection[..] };
+            if self.text().is_empty() && !self.composing() {
+                p.text(
+                    area.face,
+                    area.size,
+                    view.x,
+                    y + layout.height() / 2.0,
+                    "Write your message",
+                    style.colors.placeholder,
+                    view.w,
+                );
+            }
+            block::draw(p, &layout, view.x, y, &colors, selected, (focused && i == index).then_some((caret, on)));
+            rows.push(Row { range, y, layout });
+        }
+        if let Some((track, thumb)) = self.bars(view) {
+            mdshared_ui::scroll::draw_scrollbar(p, palette, track, thumb, hot || self.drag.is_some());
+        }
+        p.restore(clip);
+        Frame { rows, caret: rect, line, candidate }
+    }
+
+    fn bars(&self, view: Rect) -> Option<(Rect, Rect)> {
+        mdshared_ui::scroll::scrollbar(view, self.content_height(), view.h, self.scroll)
+    }
+
+    fn hit(&mut self, gfx: &mut Gfx, style: Style, x: f32, y: f32) -> (usize, Rc<RichBlock>, Caret) {
+        self.prepare(gfx, style);
+        let view = style.area.rect;
+        let dy = y.clamp(view.y, view.bottom()) - view.y + self.scroll;
+        let index = self.row_at(dy);
+        let block = self.layout_row(gfx, style, index).0;
+        let at = block.hit_test(x - view.x, dy - self.tops[index]);
+        (index, block, at)
+    }
+
+    pub(super) fn secondary_press(&mut self, gfx: &mut Gfx, area: Area, x: f32, y: f32) {
+        let Some(style) = self.style.map(|style| Style { area, ..style }) else {
+            return;
+        };
+        let (i, _, at) = self.hit(gfx, style, x, y);
+        let point = self.projected.offset(Pos::new(i, at.offset));
+        if !self.selection().contains(&point) {
+            self.move_to(i, at, false, None);
+        }
+    }
+
+    fn move_to(&mut self, index: usize, at: Caret, extend: bool, goal: Option<f32>) {
+        let pos = Pos::new(index, at.offset);
+        let anchor = if extend { self.editor.sel.anchor } else { pos };
+        self.editor.select(anchor, pos);
+        self.editor.goal_x = goal;
+        self.affinity = at.affinity;
+        self.reveal = true;
+    }
+
+    fn neighbor(&self, index: usize, step: Step) -> Option<(usize, Caret)> {
+        match step {
+            Step::To(caret) => Some((index, caret)),
+            Step::Before if index > 0 => {
+                Some((index - 1, position(self.editor.doc.blocks[index - 1].len(), Affinity::Upstream)))
+            }
+            Step::After if index + 1 < self.editor.doc.blocks.len() => Some((index + 1, Caret::at(0))),
+            _ => None,
+        }
+    }
+
+    fn navigate(&mut self, gfx: &mut Gfx, style: Style, name: &KeyName, ctrl: bool, shift: bool) -> Outcome {
+        let (index, caret) = self.caret();
+        let layout = self.layout_row(gfx, style, index).0;
+        let mut goal = None;
+        let target = match name {
+            KeyName::Left | KeyName::Right => {
+                let forward = (*name == KeyName::Right) != layout.base_rtl();
+                if !shift && !self.editor.sel.is_collapsed() {
+                    let edge = if forward { self.editor.sel.end() } else { self.editor.sel.start() };
+                    Some((edge.b, Caret::at(edge.o)))
+                } else {
+                    let step = match (ctrl, forward, name) {
+                        (true, true, _) => layout.word_after(caret.offset),
+                        (true, false, _) => layout.word_before(caret.offset),
+                        (_, _, KeyName::Left) => layout.left(caret),
+                        _ => layout.right(caret),
+                    };
+                    self.neighbor(index, step)
+                }
+            }
+            KeyName::Home if ctrl => Some((0, Caret::at(0))),
+            KeyName::End if ctrl => {
+                let end = self.editor.doc.end();
+                Some((end.b, position(end.o, Affinity::Upstream)))
+            }
+            KeyName::Home => Some((index, layout.line_start(caret))),
+            KeyName::End => Some((index, layout.line_end(caret))),
+            KeyName::Up | KeyName::Down => {
+                let x = self.editor.goal_x.unwrap_or_else(|| layout.caret_rect(caret).x);
+                goal = Some(x);
+                let down = *name == KeyName::Down;
+                let step = if down { layout.line_down(caret, x) } else { layout.line_up(caret, x) };
+                self.neighbor(index, step).map(|(other, at)| {
+                    if other == index {
+                        (index, at)
+                    } else {
+                        let next = self.layout_row(gfx, style, other).0;
+                        let line = if down { 0 } else { next.lines().len().saturating_sub(1) };
+                        (other, next.caret_on_line(line, x))
+                    }
+                })
+            }
+            KeyName::PageUp | KeyName::PageDown => {
+                self.prepare(gfx, style);
+                let x = layout.caret_rect(caret).x;
+                goal = Some(x);
+                let y = self.tops[index] + layout.caret_rect(caret).y;
+                let dy = if *name == KeyName::PageUp { -style.area.rect.h } else { style.area.rect.h };
+                let y = (y + dy).clamp(0.0, self.content_height());
+                let other = self.row_at(y);
+                let hit = self.layout_row(gfx, style, other).0.hit_test(x, y - self.tops[other]);
+                Some((other, hit))
+            }
+            _ => None,
+        };
+        if let Some((index, caret)) = target {
+            self.move_to(index, caret, shift, goal);
+        }
+        Outcome::Redraw
+    }
+
+    fn delete(&mut self, gfx: &mut Gfx, style: Style, backward: bool, word: bool) -> bool {
+        let mut range = self.selection();
+        if range.is_empty() {
+            let (index, at) = self.caret();
+            let block = self.layout_row(gfx, style, index).0;
+            let step = match (backward, word) {
+                (true, true) => block.word_before(at.offset),
+                (false, true) => block.word_after(at.offset),
+                (true, false) if at.offset == 0 => Step::Before,
+                (false, false) if at.offset == block.text_len() => Step::After,
+                (true, false) => Step::To(Caret::at(block.grapheme_before(at.offset))),
+                (false, false) => Step::To(Caret::at(block.grapheme_after(at.offset))),
+            };
+            let Some((i, edge)) = self.neighbor(index, step) else {
+                return false;
+            };
+            let offset = self.projected.offset(Pos::new(i, edge.offset));
+            if backward {
+                range.start = offset;
+            } else {
+                range.end = offset;
+            }
+        }
+        self.edit(range, "", EditKind::Delete, true)
+    }
+
+    pub(super) fn menu(&mut self, action: MenuAction) -> Outcome {
+        use mdshared_ui::platform;
+        match action {
+            MenuAction::Undo | MenuAction::Redo => {
+                let changed = if action == MenuAction::Undo { self.editor.undo() } else { self.editor.redo() };
+                if changed {
+                    self.changed();
+                }
+                edit_outcome(changed)
+            }
+            MenuAction::SelectAll => {
+                self.select(0..self.text().len());
+                Outcome::Redraw
+            }
+            MenuAction::Copy | MenuAction::Cut => {
+                let range = self.selection();
+                if range.is_empty() || !platform::set_clipboard_text(&self.text()[range.clone()]) {
+                    return Outcome::Taken;
+                }
+                edit_outcome(action == MenuAction::Cut && self.replace(range, ""))
+            }
+            MenuAction::Paste => platform::clipboard_text().map_or(Outcome::Taken, |text| self.paste_plain(&text)),
+        }
+    }
+
+    pub(super) fn take_oversized_paste(&mut self) -> bool {
+        std::mem::take(&mut self.oversized_paste)
+    }
+
+    pub(super) fn paste_plain(&mut self, text: &str) -> Outcome {
+        if text.len() > mdshared_ui::textarea::MAX_PASTE_BYTES {
+            self.oversized_paste = true;
+            return Outcome::Redraw;
+        }
+        edit_outcome(self.edit(self.selection(), text, EditKind::Other, false))
+    }
+
+    fn key(&mut self, gfx: &mut Gfx, style: Style, key: &KeyPress) -> Outcome {
+        use KeyName::*;
+        let mods = key.mods;
+        if let Some(action) = editing_shortcut(key) {
+            return self.menu(action);
+        }
+        if mods.ctrl && !mods.alt {
+            if let Some(Char(ch)) = key.name {
+                if !mods.shift && ch.eq_ignore_ascii_case(&'f') {
+                    return Outcome::Find;
+                }
+            }
+        }
+        match key.name.as_ref() {
+            Some(name @ (Left | Right | Up | Down | Home | End | PageUp | PageDown)) if !mods.alt => {
+                self.navigate(gfx, style, name, mods.ctrl, mods.shift)
+            }
+            Some(Backspace | Delete) if !mods.alt => {
+                edit_outcome(self.delete(gfx, style, key.name == Some(Backspace), mods.ctrl))
+            }
+            Some(Enter) if !mods.ctrl && !mods.alt => edit_outcome(self.replace(self.selection(), "\n")),
+            _ if types_text(mods) => key
+                .text
+                .as_deref()
+                .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+                .map_or(Outcome::Unused, |text| {
+                    let kind = if self.editor.sel.is_collapsed() { EditKind::Typing } else { EditKind::Other };
+                    edit_outcome(self.edit(self.selection(), text, kind, false))
+                }),
+            _ => Outcome::Unused,
+        }
+    }
+
+    fn start_selection(&mut self, index: usize, row: &RichBlock, at: Caret, extend: bool, clicks: u32) {
+        self.move_to(index, at, extend, None);
+        self.drag = match (extend, clicks) {
+            (false, 2..) => {
+                let unit = if clicks == 2 { SelectionUnit::Word } else { SelectionUnit::Paragraph };
+                let origin = unit.range(index, row, at);
+                self.editor.select(origin.start, origin.end);
+                self.affinity = Affinity::Downstream;
+                Some(Drag::Units { origin, unit })
+            }
+            _ => Some(Drag::Characters),
+        };
+    }
+
+    fn extend_selection(&mut self, index: usize, row: &RichBlock, at: Caret) {
+        if let Some(Drag::Units { origin, unit }) = &self.drag {
+            let target = unit.range(index, row, at);
+            let (anchor, focus) = if target.start < origin.start {
+                (origin.end, target.start)
+            } else {
+                (origin.start, origin.end.max(target.end))
+            };
+            self.editor.select(anchor, focus);
+            self.affinity = Affinity::Downstream;
+        } else {
+            self.move_to(index, at, true, None);
+        }
+        self.reveal = false;
+    }
+
+    pub(super) fn event<M: 'static>(
+        &mut self,
+        cx: &mut Cx<'_, M>,
+        area: Area,
+        focused: bool,
+        event: &Event,
+    ) -> Outcome {
+        let focused = focused && !matches!(event, Event::Focus(false));
+        let ime_at = self.ime_site();
+        let ime = self.ime.on_event(cx, focused, event, ime_at);
+        let ime = self.ime_outcome(ime);
+        if ime.taken() {
+            cx.request_redraw(area.rect);
+            if focused || matches!(event, Event::Text(_) | Event::Preedit(_) | Event::ImeDisabled) {
+                return ime;
+            }
+        }
+        if self.composing() {
+            match event {
+                Event::Key(key) if key.name == Some(KeyName::Escape) => {
+                    self.cancel_ime(cx);
+                    return Outcome::Redraw;
+                }
+                Event::Key(_) => return Outcome::Taken,
+                Event::Press { button: Button::Left, .. } => self.cancel_ime(cx),
+                _ => {}
+            }
+        }
+        let Some(style) = self.style.map(|style| Style { area, ..style }) else {
+            return Outcome::Unused;
+        };
+        let mods = cx.mods();
+        let Some(gfx) = cx.gfx() else {
+            return Outcome::Unused;
+        };
+        let view = area.rect;
+        let out = match *event {
+            Event::Key(ref key) if focused => self.key(gfx, style, key),
+            Event::Press { x, y, button: Button::Left, clicks } if view.contains(x, y) => {
+                self.last_pointer = Some((x, y));
+                self.prepare(gfx, style);
+                if let Some((track, thumb)) = self.bars(view).filter(|(track, _)| track.contains(x, y)) {
+                    let grab = if thumb.contains(x, y) { y - thumb.y } else { thumb.h / 2.0 };
+                    self.scroll_to(
+                        mdshared_ui::scroll::offset_for_thumb(
+                            track,
+                            thumb.h,
+                            y - grab,
+                            self.content_height(),
+                            view.h,
+                        ),
+                        view,
+                    );
+                    self.drag = Some(Drag::Thumb { grab });
+                    Outcome::Redraw
+                } else {
+                    let (index, row, at) = self.hit(gfx, style, x, y);
+                    self.start_selection(index, &row, at, mods.shift, clicks);
+                    Outcome::Focus
+                }
+            }
+            Event::PointerMove { x, y } => {
+                self.last_pointer = Some((x, y));
+                match self.drag {
+                    Some(Drag::Characters | Drag::Units { .. }) => {
+                        let dy = y - y.clamp(view.y, view.bottom());
+                        self.scroll_to(self.scroll + dy.clamp(-48.0, 48.0), view);
+                        let (index, row, at) = self.hit(gfx, style, x, y);
+                        self.extend_selection(index, &row, at);
+                        Outcome::Redraw
+                    }
+                    Some(Drag::Thumb { grab }) => {
+                        if let Some((track, thumb)) = self.bars(view) {
+                            self.scroll_to(
+                                mdshared_ui::scroll::offset_for_thumb(
+                                    track,
+                                    thumb.h,
+                                    y - grab,
+                                    self.content_height(),
+                                    view.h,
+                                ),
+                                view,
+                            );
+                        }
+                        Outcome::Redraw
+                    }
+                    None => Outcome::Unused,
+                }
+            }
+            Event::Release { button: Button::Left, .. } if self.drag.take().is_some() => Outcome::Redraw,
+            Event::Focus(false) | Event::PressLost { .. } => {
+                self.drag = None;
+                self.last_pointer = None;
+                Outcome::Unused
+            }
+            Event::PointerLeave => {
+                self.last_pointer = None;
+                Outcome::Unused
+            }
+            Event::Wheel { dy, .. } if self.last_pointer.is_some_and(|(x, y)| view.contains(x, y)) => {
+                self.scroll_to(self.scroll - dy, view);
+                self.reveal = false;
+                Outcome::Redraw
+            }
+            _ => Outcome::Unused,
+        };
+        if out.redraw() {
+            cx.request_redraw(view);
+        }
+        out
+    }
+}
+
+fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
+    use KeyName::*;
+    let mods = key.mods;
+    if mods.alt {
+        return None;
+    }
+    match (key.name.as_ref()?, mods.ctrl, mods.shift) {
+        (Delete, false, true) => Some(MenuAction::Cut),
+        (Char(ch), true, shift) => match (ch.to_ascii_lowercase(), shift) {
+            ('z', false) => Some(MenuAction::Undo),
+            ('z', true) | ('y', false) => Some(MenuAction::Redo),
+            ('a', false) => Some(MenuAction::SelectAll),
+            ('x', false) => Some(MenuAction::Cut),
+            ('c', false) => Some(MenuAction::Copy),
+            ('v', _) => Some(MenuAction::Paste),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// This toolkit pin omits Insert from KeyName. Route its two clipboard chords as their
+/// regular equivalents through the same composer keyboard path.
+pub(super) fn insert_shortcut(
+    logical: &winit::keyboard::Key,
+    mods: mdshared_ui::keys::Mods,
+    repeat: bool,
+) -> Option<KeyPress> {
+    use winit::keyboard::{Key, NamedKey};
+    if *logical != Key::Named(NamedKey::Insert) || mods.alt || mods.control {
+        return None;
+    }
+    let name = match (mods.ctrl, mods.shift) {
+        (true, false) => 'c',
+        (false, true) => 'v',
+        _ => return None,
+    };
+    Some(KeyPress {
+        name: Some(KeyName::Char(name)),
+        mods: mdshared_ui::keys::Mods { ctrl: true, ..Default::default() },
+        text: None,
+        repeat,
+    })
+}
+
+fn edit_outcome(changed: bool) -> Outcome {
+    if changed { Outcome::Edited } else { Outcome::Taken }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdshared_ui::{gfx::Face, textfield::Preedit};
+
+    #[test]
+    fn unit_drag_keeps_the_initial_click_selection_and_extends_in_both_directions() {
+        let mut body = RichBody::new(Doc::from_text("alpha beta gamma\nsecond row"));
+        let mut gfx = Gfx::new();
+        let style = style();
+        let first = body.layout_row(&mut gfx, style, 0).0;
+        let second = body.layout_row(&mut gfx, style, 1).0;
+        let at = Caret::at(8);
+        let caret = first.caret_rect(at);
+        let jitter = first.hit_test(caret.x + 1.0, caret.cy());
+
+        body.start_selection(0, &first, at, false, 2);
+        assert_eq!(&body.text()[body.selection()], "beta");
+        body.extend_selection(0, &first, jitter);
+        assert_eq!(&body.text()[body.selection()], "beta");
+        body.extend_selection(0, &first, Caret::at(12));
+        assert_eq!(&body.text()[body.selection()], "beta gamma");
+        body.extend_selection(0, &first, Caret::at(1));
+        assert_eq!(&body.text()[body.selection()], "alpha beta");
+
+        body.start_selection(0, &first, at, false, 3);
+        body.extend_selection(0, &first, jitter);
+        assert_eq!(&body.text()[body.selection()], "alpha beta gamma");
+        body.extend_selection(1, &second, Caret::at(2));
+        assert_eq!(body.selection(), 0..body.text().len());
+        body.start_selection(1, &second, Caret::at(2), false, 3);
+        body.extend_selection(0, &first, at);
+        assert_eq!(body.selection(), 0..body.text().len());
+    }
+
+    #[test]
+    fn a_programmatic_edit_requests_native_ime_cancel_once() {
+        let mut body = RichBody::new(Doc::from_text("original"));
+        let composing = body.ime.preedit(Preedit::new("かな".into(), None), body.ime_site());
+        body.ime_outcome(composing);
+        assert!(body.composing());
+        assert!(!body.take_ime_cancel());
+        assert!(body.replace(0..8, "replacement"));
+        assert!(!body.composing());
+        assert!(body.take_ime_cancel());
+        assert!(!body.take_ime_cancel());
+        assert_eq!(body.text(), "replacement");
+    }
+
+    #[test]
+    fn measuring_a_paragraph_above_the_caret_reveals_the_corrected_line() {
+        let text = format!("{}\nlast line", "wide words ".repeat(25));
+        let mut body = RichBody::new(Doc::from_text(&text));
+        let mut gfx = Gfx::new();
+        let style = style();
+        let area = style.area.rect;
+        body.geometry = Some((area.w, style.area.size, style.area.scale));
+        body.heights[0] = Some(12.0); // A one-line estimate before the first paragraph wraps.
+        body.select(text.len()..text.len());
+        body.prepare(&mut gfx, style);
+        let (index, at) = body.caret();
+        let line = body.layout_row(&mut gfx, style, index).0.caret_line_box(at);
+        let top = body.tops[index] + line.y - body.scroll;
+        assert!(body.tops[index] > area.h);
+        assert!(top >= 0.0 && top + line.h <= area.h + 0.01, "{top}, {line:?}");
+    }
+
+    #[test]
+    fn insert_and_delete_clipboard_chords_use_the_regular_menu_actions() {
+        use mdshared_ui::keys::Mods;
+        use winit::keyboard::{Key, NamedKey};
+        let insert = Key::Named(NamedKey::Insert);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert_eq!(
+            insert_shortcut(&insert, ctrl, false).as_ref().and_then(editing_shortcut),
+            Some(MenuAction::Copy)
+        );
+        assert_eq!(
+            insert_shortcut(&insert, shift, false).as_ref().and_then(editing_shortcut),
+            Some(MenuAction::Paste)
+        );
+        assert!(insert_shortcut(&insert, Mods::default(), false).is_none());
+        let delete = KeyPress { name: Some(KeyName::Delete), mods: shift, text: None, repeat: false };
+        assert_eq!(editing_shortcut(&delete), Some(MenuAction::Cut));
+        assert_eq!(editing_shortcut(&KeyPress { mods: Mods::default(), ..delete }), None);
+    }
+
+    #[test]
+    fn projection_round_trips_paragraph_separators_soft_breaks_and_utf8() {
+        use crate::rte::model::Block;
+        let doc = Doc { blocks: vec![Block::para("a\né"), Block::para(""), Block::para("👩‍🔬z")] };
+        let p = Projection::new(&doc);
+        assert_eq!(p.text, "a\né\n\n👩‍🔬z");
+        for (byte, _) in p.text.char_indices().chain([(p.text.len(), '\0')]) {
+            assert_eq!(p.offset(p.position(byte)), byte);
+        }
+        assert_eq!(p.position(3), Pos::new(0, 2));
+        assert_eq!(p.position(5), Pos::new(1, 0));
+    }
+
+    #[test]
+    fn ime_cancel_preserves_a_multiblock_selection_and_commit_is_one_undo() {
+        let mut body = RichBody::new(Doc::from_text("abc\ndef\nghi"));
+        body.select(1..6);
+        let composing = body.ime.preedit(Preedit::new("かな".into(), Some((0, 3))), body.ime_site());
+        assert_eq!(body.ime_outcome(composing), Outcome::Redraw);
+        assert_eq!(body.composition_rows(), Some((0, 1)));
+        assert_eq!(body.text(), "abc\ndef\nghi");
+        assert!(!body.editor.can_undo());
+        let style = style();
+        let mut gfx = Gfx::new();
+        let (layout, range) = body.layout_row(&mut gfx, style, 0);
+        assert_eq!(range, 0..7);
+        assert!(layout.is_composed());
+        assert!(layout.ime_area().is_some());
+        let canceled = body.ime.cancel();
+        assert_eq!(body.ime_outcome(canceled), Outcome::Redraw);
+        assert_eq!(body.selection(), 1..6);
+        assert!(!body.editor.can_undo());
+
+        let composing = body.ime.preedit(Preedit::new("かな".into(), None), body.ime_site());
+        body.ime_outcome(composing);
+        let ended = body.ime.preedit(None, body.ime_site());
+        body.ime_outcome(ended);
+        let committed = body.ime.commit("仮名", body.ime_site());
+        assert_eq!(body.ime_outcome(committed), Outcome::Edited);
+        assert_eq!(body.text(), "a仮名f\nghi");
+        assert_eq!(body.menu(MenuAction::Undo), Outcome::Edited);
+        assert_eq!(body.text(), "abc\ndef\nghi");
+        assert_eq!(body.selection(), 1..6);
+        assert!(!body.editor.can_undo());
+        assert_eq!(body.menu(MenuAction::Redo), Outcome::Edited);
+        assert_eq!(body.text(), "a仮名f\nghi");
+    }
+
+    fn style() -> Style {
+        Style {
+            area: Area::new(Rect::new(10.0, 10.0, 140.0, 100.0), Face::Ui, 14.0, 1.0),
+            colors: AreaColors::from_palette(&mdshared_ui::theme::LIGHT),
+            link: [0, 0, 0],
+        }
+    }
+
+    #[test]
+    fn block_movement_extends_selection_and_deletion_uses_graphemes() {
+        let mut body = RichBody::new(Doc::from_text("aé\n👩‍🔬z"));
+        let mut gfx = Gfx::new();
+        let style = style();
+        body.select(3..3);
+        body.navigate(&mut gfx, style, &KeyName::Right, false, true);
+        assert_eq!(body.selection(), 3..4);
+        body.navigate(&mut gfx, style, &KeyName::Right, false, true);
+        assert_eq!(body.selection(), 3..15);
+        body.select(15..15);
+        assert!(body.delete(&mut gfx, style, true, false));
+        assert_eq!(body.text(), "aé\nz");
+        body.menu(MenuAction::Undo);
+        assert_eq!(body.selection(), 15..15);
+        assert_eq!(body.text(), "aé\n👩‍🔬z");
+    }
+
+    #[test]
+    fn undo_groups_typing_and_retains_only_the_configured_history() {
+        let mut body = RichBody::new(Doc::from_text(""));
+        for c in ["a", "b"] {
+            assert!(body.edit(body.selection(), c, EditKind::Typing, false));
+        }
+        assert_eq!(body.text(), "ab");
+        assert!(body.replace(body.selection(), " pasted"));
+        body.menu(MenuAction::Undo);
+        assert_eq!(body.text(), "ab");
+        body.menu(MenuAction::Undo);
+        assert_eq!(body.text(), "");
+
+        body.editor = Editor::new(Doc::from_text("abc")).with_history_budget(1);
+        body.changed();
+        assert!(body.replace(0..0, "1"));
+        assert!(body.replace(0..0, "2"));
+        body.menu(MenuAction::Undo);
+        assert_eq!(body.text(), "1abc");
+        assert!(!body.editor.can_undo());
+    }
+}

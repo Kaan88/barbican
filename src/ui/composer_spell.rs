@@ -1,5 +1,5 @@
 //! The composer's spelling snapshot. Only the worker talks to the dictionary.
-use mdshared_ui::{gfx::{Painter, Rect, Rgb}, textarea::{Area, TextArea}};
+use mdshared_ui::{gfx::{Gfx, Painter, Rect, Rgb}, textarea::{Area, TextArea}};
 use std::{ops::Range, sync::{Arc, Condvar, Mutex, OnceLock}};
 
 pub const TIMER: &str = "mdmail.compose.spelling";
@@ -107,9 +107,18 @@ impl Spelling {
     }
 
     pub fn draw(&mut self, p: &mut Painter, body: &mut TextArea, area: Area, caret: Option<Rect>, ink: Rgb) {
-        if body.preedit().is_some() || self.issues().is_empty() { return; }
+        if body.preedit().is_some() { return; }
+        self.draw_mapped(p, area, caret.map(|rect| (body.caret().0, rect)), ink, |gfx, issues| {
+            let range = visible_issues(issues, body.visible_range(gfx, area));
+            (range.start, body.range_rects_many(gfx, area, &issues[range]))
+        });
+    }
+
+    pub(super) fn draw_mapped(&mut self, p: &mut Painter, area: Area, caret: Option<(usize, Rect)>, ink: Rgb,
+        geometry: impl FnOnce(&mut Gfx, &[Range<usize>]) -> (usize, Vec<Vec<Rect>>)) {
+        if self.issues().is_empty() { return; }
         let Some(caret) = caret else { self.invalidate(); return; };
-        let view = View { area: area.rect, size: area.size, scale: p.scale, caret: (body.caret().0, caret) };
+        let view = View { area: area.rect, size: area.size, scale: p.scale, caret };
         let existing = self.views.iter().position(|(key, _)| *key == view);
         match existing {
             Some(0) => {}
@@ -118,17 +127,9 @@ impl Spelling {
             }
             None => {
                 let mut marks = Vec::new();
-                let issues = self.checked.issues.as_ref();
-                let visible = body.visible_range(p.gfx, area);
-                if !visible.is_empty() {
-                    let first = issues.partition_point(|issue| issue.end <= visible.start);
-                    let end = issues.partition_point(|issue| issue.start < visible.end);
-                    if first < end {
-                        let rects = body.range_rects_many(p.gfx, area, &issues[first..end]);
-                        for (i, word) in rects.into_iter().enumerate() {
-                            collect_word(p.px(), area, first + i, word, &mut marks);
-                        }
-                    }
+                let (first, rects) = geometry(p.gfx, &self.checked.issues);
+                for (i, word) in rects.into_iter().enumerate() {
+                    collect_word(p.px(), area, first + i, word, &mut marks);
                 }
                 self.views.push_front((view, marks));
                 self.views.truncate(4);
@@ -143,6 +144,13 @@ impl Spelling {
         }
         p.restore(clip);
     }
+}
+
+pub(super) fn visible_issues(issues: &[Range<usize>], visible: Range<usize>) -> Range<usize> {
+    if visible.is_empty() { return 0..0; }
+    let first = issues.partition_point(|issue| issue.end <= visible.start);
+    let end = issues.partition_point(|issue| issue.start < visible.end);
+    first..end
 }
 
 fn collect_word(px: f32, area: Area, issue: usize, rects: Vec<Rect>, out: &mut Vec<Mark>) {
