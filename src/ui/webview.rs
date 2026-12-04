@@ -315,7 +315,7 @@ mod imp {
         file: bool,
         visible: Cell<bool>,
         bounds: Cell<Option<DeviceBounds>>,
-        resize_prime: RefCell<Option<(DeviceBounds, Vec<PrimePiece>)>>,
+        move_prime: RefCell<Option<(DeviceBounds, Vec<PrimePiece>)>>,
     }
 
     struct PrimePiece {
@@ -340,7 +340,7 @@ mod imp {
 
     impl SetBounds for WryBounds {
         fn set_device_bounds(&self, b: DeviceBounds) -> bool {
-            let pending = self.resize_prime.take();
+            let pending = self.move_prime.take();
             let Some(w) = self.webview.upgrade() else { return false; };
             if w.set_bounds(wry::Rect { position: PhysicalPosition::new(b.x, b.y).into(), size: PhysicalSize::new(b.width as u32, b.height as u32).into() }).is_err() {
                 return false;
@@ -778,7 +778,7 @@ mod imp {
             if let Some(file) = &file { lock_file(&view, file, locked.clone()).map_err(refused)?; }
             let adapter = Rc::new(WryBounds {
                 webview: Rc::downgrade(&view), file: file.is_some(), visible: Cell::new(false),
-                bounds: Cell::new(None), resize_prime: RefCell::new(None),
+                bounds: Cell::new(None), move_prime: RefCell::new(None),
             });
             let hwnd = view.hwnd();
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
@@ -918,13 +918,13 @@ mod imp {
 
         /// Places the view for this frame (draw only).
         pub fn place(&self, cx: &mut Cx<'_, Msg>, slot: Rect, place: super::Place) {
-            self._adapter.resize_prime.take();
+            self._adapter.move_prime.take();
             let vis = match place { super::Place::Shown => Visibility::Shown, super::Place::Parked => Visibility::Parked, super::Place::Hidden => Visibility::Hidden };
             let _ = cx.place_child(self.id, slot, vis);
         }
 
         /// Retain the parent pixels exposed by a shown-to-shown resize for the placement adapter.
-        pub fn prime_exposed_after_move(&self, slot: Rect, scale: f32, bmp: &mdshared_text::Bitmap) {
+        pub fn prime_exposed_after_move(&self, slot: Rect, scale: f32, bmp: &mdshared_text::Bitmap, damage: Rect) {
             let Some(old) = self._adapter.bounds.get() else { return; };
             let edge = |v: f32| (v * scale).round() as i32;
             let (l, t, r, b) = (edge(slot.x), edge(slot.y), edge(slot.right()), edge(slot.bottom()));
@@ -940,8 +940,12 @@ mod imp {
                 (x0, middle_top, l.clamp(x0, x1), middle_bottom),
                 (r.clamp(x0, x1), middle_top, x1, middle_bottom),
             ];
-            let pieces: Vec<_> = strips.into_iter().filter_map(|rect| PrimePiece::from_bitmap(rect, bmp)).collect();
-            if !pieces.is_empty() { self._adapter.resize_prime.replace(Some((target, pieces))); }
+            let (dx0, dy0) = (edge(damage.x), edge(damage.y));
+            let (dx1, dy1) = (edge(damage.right()), edge(damage.bottom()));
+            let pieces: Vec<_> = strips.into_iter().filter_map(|(x0, y0, x1, y1)| {
+                PrimePiece::from_bitmap((x0.max(dx0), y0.max(dy0), x1.min(dx1), y1.min(dy1)), bmp)
+            }).collect();
+            if !pieces.is_empty() { self._adapter.move_prime.replace(Some((target, pieces))); }
         }
 
         /// The page's picture as it is on screen now (before a popup covers it): RGBA, or None
@@ -1100,7 +1104,7 @@ impl MailWeb {
     pub fn capture(&self, _cx: &mdshared_ui::host::Cx<'_, super::Msg>) -> Option<(u32, u32, Vec<u8>)> { None }
     pub fn prime(&self, _still: &(u32, u32, Vec<u8>)) {}
     pub fn prime_show(&self, _slot: Rect, _scale: f32, _bmp: &mdshared_text::Bitmap) {}
-    pub fn prime_exposed_after_move(&self, _slot: Rect, _scale: f32, _bmp: &mdshared_text::Bitmap) {}
+    pub fn prime_exposed_after_move(&self, _slot: Rect, _scale: f32, _bmp: &mdshared_text::Bitmap, _damage: Rect) {}
     pub fn preview(&mut self) -> Result<u64, String> { Err("no HTML view".into()) }
     pub fn focus(&self, _into: bool) {}
     pub fn forget(self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}

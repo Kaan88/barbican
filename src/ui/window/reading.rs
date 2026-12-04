@@ -136,6 +136,7 @@ pub struct Rx {
     /// that shows the native children again. The host reveals the bitmap before moving them.
     return_stills: Option<Instant>,
     assistant_width: f32,
+    conversation_scroll: f64,
     /// How the last still was made.
     pub capture: String,
     pub preview: Option<(u64, Purpose)>,
@@ -349,7 +350,7 @@ impl Shell {
     }
 
     /// After the frame: the view goes in its slot (shown, parked under a popup, or hidden).
-    pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame, full_frame: Option<&mdshared_text::Bitmap>) {
+    pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame, bmp: &mdshared_text::Bitmap, damage: Rect) {
         // parked after its popup closed (`web_before_draw`): the next frame brings the pages (the
         // reader's, the cards', the Files preview's) back once nothing fades over them any more
         if self.rx.covered && !self.rx.open_last && !self.popup_fading() {
@@ -359,8 +360,11 @@ impl Shell {
         let shown = self.reader_shown() && self.view == RailItem::Mail;
         let width = f.assistant.w;
         let previous = std::mem::replace(&mut self.rx.assistant_width, width);
-        let resize_prime = full_frame.filter(|_| width > 0.0 && width != previous);
-        self.place_card_webs(cx, shown, resize_prime);
+        let scroll = self.reader.scroll.offset().1;
+        let previous_scroll = std::mem::replace(&mut self.rx.conversation_scroll, scroll);
+        let conversation_moved = self.reader.conv.is_some() && scroll != previous_scroll;
+        let prime = (width != previous || self.side.dragging() || conversation_moved).then_some((bmp, damage));
+        self.place_card_webs(cx, shown, prime);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
         let on = shown && self.reader.html && self.reader.is_ready();
@@ -372,8 +376,8 @@ impl Shell {
         }
         let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), self.rx.covered);
         w.place(cx, slot.unwrap_or_default(), place);
-        if let (Some(slot), Some(bmp), Some(Place::Shown), Place::Shown) = (slot, resize_prime, self.rx.place, place) {
-            w.prime_exposed_after_move(slot, cx.scale(), bmp);
+        if let (Some(slot), Some((bmp, damage)), Some(Place::Shown), Place::Shown) = (slot, prime, self.rx.place, place) {
+            w.prime_exposed_after_move(slot, cx.scale(), bmp, damage);
         }
         self.rx.place = Some(place);
     }

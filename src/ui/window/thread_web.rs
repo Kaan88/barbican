@@ -1061,7 +1061,7 @@ impl Shell {
     /// After the frame: each card page in its slot (scrolled to the part that shows), parked under
     /// a popup or when its card is off screen, hidden when it shows nothing; and the open
     /// message's page told whether it is in a conversation and how far it is scrolled.
-    pub(super) fn place_card_webs(&mut self, cx: &mut Cx<'_, Msg>, on: bool, resize_prime: Option<&mdshared_text::Bitmap>) {
+    pub(super) fn place_card_webs(&mut self, cx: &mut Cx<'_, Msg>, on: bool, prime: Option<(&mdshared_text::Bitmap, Rect)>) {
         let conv = self.reader.conv.is_some();
         if !conv { self.rx.cards.marks.clear(); self.rx.cards.queue.clear(); self.rx.cards.unseen.clear(); self.rx.cards.to_mark.clear(); }
         else { self.conv_seen_now(cx); self.conv_marks_in_view(cx); }
@@ -1083,8 +1083,8 @@ impl Shell {
                     if (s.top - w.at).abs() >= 0.5 { w.web.at(s.top); w.at = s.top; }
                     let p = webview::placement(s.slot, true, covered);
                     w.web.place(cx, s.slot, p);
-                    if let (Some(bmp), Some(Place::Shown), Place::Shown) = (resize_prime, w.place, p) {
-                        w.web.prime_exposed_after_move(s.slot, cx.scale(), bmp);
+                    if let (Some((bmp, damage)), Some(Place::Shown), Place::Shown) = (prime, w.place, p) {
+                        w.web.prime_exposed_after_move(s.slot, cx.scale(), bmp, damage);
                     }
                     p
                 }

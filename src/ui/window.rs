@@ -4614,8 +4614,7 @@ impl App for Shell {
             }
         }
         // the HTML view in its slot (shown, parked under a popup, hidden)
-        let whole = damage.x <= 0.5 && damage.y <= 0.5 && damage.w >= w - 0.5 && damage.h >= h - 0.5;
-        self.place_web(cx, &f, whole.then_some(&*p.bmp));
+        self.place_web(cx, &f, p.bmp, damage);
         self.files_place_preview(cx, p.bmp, damage);
         // the frame recorder (`rec start`, automation only): the bitmap as this call leaves it
         if super::framerec::recording() {
