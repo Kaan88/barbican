@@ -637,7 +637,7 @@ impl Shell {
                 "This removes the previous saved sign-ins from this device. Your current accounts and backed-up data are kept.".into(), "Remove"),
             Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
             Ask::ClaudeExecutable(path) => ("Approve this Claude executable?".into(),
-                format!("{path}\nThe test sends a short prompt. Future assistant requests can use the approved version of this executable."), "Run executable"),
+                format!("{path}\nThe test sends a short prompt. mdmail remembers approval for this program until it changes."), "Run executable"),
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
             Ask::OpenLink(url) => {

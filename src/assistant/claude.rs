@@ -9,7 +9,7 @@ use super::{Cancel, ProviderError, ToolCall};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{atomic::Ordering, mpsc, Arc, Mutex, OnceLock, Weak};
@@ -20,6 +20,7 @@ const SCRATCH_PREFIX: &str = "mdmail-claude-";
 const LEASE: &str = ".lease";
 const SWEEP_LOCK: &str = "mdmail-claude-sweep.lock";
 const PROJECT_OWNER: &str = ".mdmail-owned-project";
+const LEGACY_PROJECT_SWEEP: &str = "claude-legacy-projects-v1";
 const UNLEASED_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 const NOT_FOUND: &str = "Claude Code wasn't found. Set its executable path in the assistant settings.";
 
@@ -79,8 +80,17 @@ fn user_home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
-fn scratch_guard(temp: &Path) -> io::Result<fs::File> {
-    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(temp.join(SWEEP_LOCK))?;
+#[cfg(not(test))]
+fn sweep_root(_: &Path) -> PathBuf { crate::platform::data_dir() }
+
+#[cfg(test)]
+fn sweep_root(temp: &Path) -> PathBuf { temp.to_path_buf() }
+
+fn scratch_guard(temp: &Path) -> io::Result<fs::File> { lock_sweep_root(&sweep_root(temp)) }
+
+fn lock_sweep_root(root: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(root)?;
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(root.join(SWEEP_LOCK))?;
     file.lock()?;
     Ok(file)
 }
@@ -182,6 +192,8 @@ cat "$dir/ok.jsonl"
         let path = self.path().join(file);
         #[cfg(windows)]
         let script = script.replace('\n', "\r\n");
+        #[cfg(unix)]
+        let script = script.replace("dir=\"$(dirname \"$0\")\"", &format!("dir='{}'", self.path().to_string_lossy().replace('\'', "'\\''")));
         fs::write(&path, script).unwrap();
         #[cfg(unix)]
         {
@@ -299,6 +311,34 @@ fn claim_project(cwd: &Path, home: &Path) -> Option<PathBuf> {
     Some(project)
 }
 
+fn legacy_project(path: &Path, cwd: &Path) -> bool {
+    if !plain_dir(path) { return false; }
+    let Ok(entries) = fs::read_dir(path) else { return false; };
+    let mut transcripts = 0;
+    for entry in entries {
+        let Ok(entry) = entry else { return false; };
+        let file = entry.path();
+        let uuid = file.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+            s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if [8,13,18,23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
+        });
+        if !uuid || file.extension().is_none_or(|e| e != "jsonl") || transcripts >= 32
+            || !fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file() && meta.len() <= 16_000_000) { return false; }
+        let Ok(input) = fs::File::open(&file) else { return false; };
+        let mut matches = false;
+        for line in BufReader::new(input).lines() {
+            let Ok(line) = line else { return false; };
+            let Ok(value) = serde_json::from_str::<Value>(&line) else { return false; };
+            if let Some(dir) = value["cwd"].as_str() {
+                if Path::new(dir) != cwd { return false; }
+                matches |= matches!(value["type"].as_str(), Some("user" | "assistant"));
+            }
+        }
+        if !matches { return false; }
+        transcripts += 1;
+    }
+    transcripts != 0
+}
+
 /// Remove abandoned work sent to Claude on a previous launch. A locked scratch
 /// lease belongs to another live instance, even if it uses a different profile.
 pub(crate) fn sweep_startup() {
@@ -309,6 +349,11 @@ pub(crate) fn sweep_startup() {
 fn sweep(temp: &Path, home: Option<&Path>) {
     let Ok(temp) = temp.canonicalize().map(ordinary_path) else { return };
     let Ok(_claim) = scratch_guard(&temp) else { return };
+    use sha2::{Digest, Sha256};
+    let scope = Sha256::digest(temp.as_os_str().as_encoded_bytes());
+    let migration = sweep_root(&temp).join(format!("{LEGACY_PROJECT_SWEEP}-{scope:x}"));
+    let migrate = !migration.exists();
+    let mut deferred = false;
     let mut names = std::collections::HashSet::new();
     if let Ok(entries) = fs::read_dir(&temp) {
         names.extend(entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).filter(|name| scratch_name(name)));
@@ -324,8 +369,9 @@ fn sweep(temp: &Path, home: Option<&Path>) {
                     let Some((_, key)) = slug.rsplit_once(SCRATCH_PREFIX) else { continue };
                     let Some(key) = key.strip_suffix("-cwd") else { continue };
                     let name = format!("{SCRATCH_PREFIX}{key}");
-                    if scratch_name(&name) && project_path(&temp.join(&name).join("cwd"), home).as_deref() == Some(entry.path().as_path())
-                        && owned_project(&entry.path(), &name) {
+                    let cwd = temp.join(&name).join("cwd");
+                    if scratch_name(&name) && project_path(&cwd, home).as_deref() == Some(entry.path().as_path())
+                        && (owned_project(&entry.path(), &name) || (migrate && legacy_project(&entry.path(), &cwd))) {
                         names.insert(name);
                     }
                 }
@@ -341,24 +387,31 @@ fn sweep(temp: &Path, home: Option<&Path>) {
                 match fs::symlink_metadata(&lease_path) {
                     Ok(meta) if meta.is_file() => {
                         let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(lease_path) else { continue };
-                        if file.try_lock().is_err() { continue; }
+                        if file.try_lock().is_err() { deferred = true; continue; }
                         Some(file)
                     }
                     // Old installations left no lease. Allow a grace period for their scratch
                     // and for a second instance that is still creating its lease.
                     Err(e) if e.kind() == io::ErrorKind::NotFound
                         && info.modified().ok().and_then(|time| time.elapsed().ok()).is_some_and(|age| age >= UNLEASED_GRACE) => None,
-                    _ => continue,
+                    _ => { deferred = true; continue; },
                 }
             }
             _ => continue,
         };
-        if let Some(project) = home.and_then(|home| project_path(&scratch.join("cwd"), home)).filter(|p| owned_project(p, &name)) {
-            let _ = fs::remove_dir_all(project);
+        let cwd = scratch.join("cwd");
+        if let Some(project) = home.and_then(|home| project_path(&cwd, home)) {
+            if migrate && !owned_project(&project, &name) && legacy_project(&project, &cwd) {
+                let result = fs::OpenOptions::new().write(true).create_new(true).open(project.join(PROJECT_OWNER))
+                    .and_then(|mut file| file.write_all(name.as_bytes()));
+                deferred |= result.is_err();
+            }
+            if owned_project(&project, &name) { let _ = fs::remove_dir_all(project); }
         }
         drop(lease);
         if plain_dir(&scratch) { let _ = fs::remove_dir_all(scratch); }
     }
+    if migrate && !deferred && home.is_some() { let _ = fs::OpenOptions::new().write(true).create_new(true).open(migration); }
 }
 
 impl Workspace {
@@ -397,6 +450,69 @@ impl Drop for Workspace {
     fn drop(&mut self) { self.cleanup(); }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    volume: u64,
+    id: u64,
+}
+
+fn file_stamp(file: &fs::File) -> io::Result<FileStamp> {
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    let (volume, id) = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 { return Err(io::Error::last_os_error()); }
+        (u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+    };
+    #[cfg(unix)]
+    let (volume, id) = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    Ok(FileStamp { len: metadata.len(), modified: metadata.modified()?, volume, id })
+}
+
+fn lock_executable(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        // Deny write and delete on this file even while a command shim is starting.
+        options.share_mode(FILE_SHARE_READ);
+    }
+    options.open(path)
+}
+
+fn digest(file: &mut fs::File) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    io::copy(file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn cached_digest(path: &Path, file: &mut fs::File) -> io::Result<String> {
+    type Hashes = std::collections::HashMap<PathBuf, (FileStamp, String)>;
+    static HASHES: OnceLock<Mutex<Hashes>> = OnceLock::new();
+    let stamp = file_stamp(file)?;
+    let mut hashes = HASHES.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, value)) = hashes.get(path).filter(|(cached, _)| *cached == stamp) {
+        return Ok(value.clone());
+    }
+    let value = digest(file)?;
+    if file_stamp(file)? != stamp { return Err(io::Error::other("The executable changed while being read.")); }
+    if hashes.len() >= 64 { hashes.clear(); }
+    hashes.insert(path.to_path_buf(), (stamp, value.clone()));
+    Ok(value)
+}
+
+struct LaunchFile { path: PathBuf, _file: fs::File }
+
 pub(super) struct Executable {
     path: PathBuf,
     digest: String,
@@ -404,16 +520,45 @@ pub(super) struct Executable {
 
 impl Executable {
     fn read(path: PathBuf) -> Result<Self, ProviderError> {
-        use sha2::{Digest, Sha256};
-        let mut contents = fs::File::open(&path).map_err(io_error)?;
-        let mut hash = Sha256::new();
-        io::copy(&mut contents, &mut hash).map_err(io_error)?;
-        Ok(Self { path, digest: format!("{:x}", hash.finalize()) })
+        let mut file = lock_executable(&path).map_err(io_error)?;
+        let digest = cached_digest(&path, &mut file).map_err(io_error)?;
+        Ok(Self { path, digest })
     }
 
-    fn verify(&self) -> Result<(), ProviderError> {
-        if Self::read(self.path.clone())?.digest == self.digest { return Ok(()); }
-        Err(ProviderError::new("The Claude executable changed. Approve the new version in Assistant settings."))
+    fn checked_file(&self) -> Result<fs::File, ProviderError> {
+        let mut file = lock_executable(&self.path).map_err(io_error)?;
+        if cached_digest(&self.path, &mut file).map_err(io_error)? != self.digest { return Err(Self::changed()); }
+        Ok(file)
+    }
+
+    fn changed() -> ProviderError {
+        ProviderError::new("The Claude executable changed. Approve the new version in Assistant settings.")
+    }
+
+    fn launch_file(&self, scratch: &Path) -> Result<LaunchFile, ProviderError> {
+        let file = self.checked_file()?;
+        #[cfg(windows)]
+        {
+            let _ = scratch;
+            Ok(LaunchFile { path: self.path.clone(), _file: file })
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Seek;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = file;
+            file.rewind().map_err(io_error)?;
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = scratch.join(format!("verified-claude-{seq}"));
+            let mut copy = fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&path).map_err(io_error)?;
+            io::copy(&mut file, &mut copy).map_err(io_error)?;
+            copy.set_permissions(fs::Permissions::from_mode(0o500)).map_err(io_error)?;
+            drop(copy);
+            let mut copy = fs::File::open(&path).map_err(io_error)?;
+            if digest(&mut copy).map_err(io_error)? != self.digest { return Err(Self::changed()); }
+            Ok(LaunchFile { path, _file: copy })
+        }
     }
 
     fn marker(&self, root: &Path) -> PathBuf {
@@ -429,6 +574,7 @@ fn approval_dir(_: &Path) -> PathBuf { crate::config_dir().join("claude-approval
 #[cfg(test)]
 fn approval_dir(path: &Path) -> PathBuf { path.parent().expect("test fixture path").join("claude-approvals") }
 
+const CLAUDE_APPROVAL_TEXT: &str = "Run this Claude executable on your computer? It will receive this conversation. mdmail remembers approval for this program until it changes.";
 const NEED_APPROVAL: &str = "Approve the Claude executable with Test connection in Assistant settings.";
 
 fn authorize_in(executable: Executable, root: &Path, cancel: &Cancel, approval: Option<&mut dyn FnMut(&Path) -> bool>) -> Result<Executable, ProviderError> {
@@ -438,7 +584,7 @@ fn authorize_in(executable: Executable, root: &Path, cancel: &Cancel, approval: 
     let approve = approval.ok_or_else(|| ProviderError::new(NEED_APPROVAL))?;
     if !approve(&executable.path) { return Err(ProviderError::new("The Claude executable was not approved.")); }
     if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
-    executable.verify()?;
+    let _file = executable.checked_file()?;
     fs::create_dir_all(root).map_err(io_error)?;
     match fs::OpenOptions::new().write(true).create_new(true).open(marker) {
         Ok(_) => {}
@@ -456,7 +602,7 @@ impl Session {
         if ctx.is_none() { return Ok(executable); } // find() accepts only explicit test fixtures in this build
         let root = approval_dir(&executable.path);
         let Some(ctx) = ctx else { return authorize_in(executable, &root, cancel, None); };
-        let mut ask = |path: &Path| ctx.host.approve("Run this Claude executable on your computer? It will receive this conversation.",
+        let mut ask = |path: &Path| ctx.host.approve(CLAUDE_APPROVAL_TEXT,
             Approve { report_after: false, html_links: None, name: "Claude executable", details: Some(path.to_string_lossy().into_owned()),
                 confirm_label: Some("Run executable".into()), always: true, danger: true }, cancel);
         authorize_in(executable, &root, cancel, Some(&mut ask))
@@ -465,7 +611,6 @@ impl Session {
     pub(super) fn run_authorized(&mut self, executable: &Executable, settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
         ctx: Option<&Ctx>, cancel: &Cancel, sink: &mut dyn Sink) -> Result<ChatOutcome, ProviderError> {
         if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
-        executable.verify()?;
         if self.workspace.is_none() {
             #[cfg(test)]
             let home: Option<PathBuf> = None;
@@ -479,7 +624,7 @@ impl Session {
         let _finished = workspace.finished.lock().unwrap_or_else(|e| e.into_inner());
         *workspace.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
         drop(live);
-        let result = run_with_path(&executable.path, workspace, settings, provider, system, history, ctx, cancel, sink);
+        let result = run_with_path(executable, workspace, settings, provider, system, history, ctx, cancel, sink);
         *workspace.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
         result
     }
@@ -503,17 +648,17 @@ pub fn ping(settings: &Settings, cancel: &Cancel, approval: Option<&mut dyn FnMu
     if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
     let executable = Executable::read(find(&settings.claude_path)?)?;
     #[cfg(test)]
-    if approval.is_none() { return Ok((ping_path(&executable.path, cancel)?, executable.path)); }
+    if approval.is_none() { return Ok((ping_path(&executable, cancel)?, executable.path)); }
     let root = approval_dir(&executable.path);
     let executable = authorize_in(executable, &root, cancel, approval)?;
-    executable.verify()?;
-    Ok((ping_path(&executable.path, cancel)?, executable.path))
+    Ok((ping_path(&executable, cancel)?, executable.path))
 }
 
-fn ping_path(path: &Path, cancel: &Cancel) -> Result<String, ProviderError> {
+fn ping_path(executable: &Executable, cancel: &Cancel) -> Result<String, ProviderError> {
     let scratch = Scratch::new().map_err(io_error)?;
     let cwd = canonical_cwd(&scratch).map_err(io_error)?;
-    let mut cmd = base_command(path, &cwd);
+    let launch = executable.launch_file(&scratch.0)?;
+    let mut cmd = base_command(&launch.path, &cwd);
     cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut process = Process::start(&mut cmd).map_err(io_error)?;
     let stdout = tail(process.child.stdout.take().ok_or_else(|| ProviderError::new("Claude Code stdout was not available."))?, 4000)?;
@@ -770,7 +915,7 @@ impl Sink for Observed<'_> {
     fn step(&mut self, call: &ToolCall, result: &Outcome) { self.sink.step(call, result); }
 }
 
-fn run_with_path(path: &Path, workspace: &Workspace, settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
+fn run_with_path(executable: &Executable, workspace: &Workspace, settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
     tools_ctx: Option<&Ctx>, cancel: &Cancel, sink: &mut dyn Sink) -> Result<ChatOutcome, ProviderError> {
     let redactor = settings.provider_redactor();
     settings.validate_provider(provider, &redactor)?;
@@ -789,7 +934,8 @@ fn run_with_path(path: &Path, workspace: &Workspace, settings: &Settings, provid
             Some(ctx) => Some(Server::start(ctx, &defs, tx).map_err(io_error)?),
             None => None,
         };
-        let mut cmd = command(path, workspace, &system, &provider.model, &settings.effort, resume.as_deref(), server.as_ref())?;
+        let launch = executable.launch_file(&workspace.scratch.0)?;
+        let mut cmd = command(&launch.path, workspace, &system, &provider.model, &settings.effort, resume.as_deref(), server.as_ref())?;
         if !persistence { cmd.arg("--no-session-persistence"); }
         #[cfg(test)]
         if let Some(home) = &workspace.home { cmd.env("HOME", home).env("USERPROFILE", home); }
@@ -881,6 +1027,64 @@ fn startup_sweep_waits_for_new_scratch_to_finish_locking_its_lease() {
     assert!(scratch.is_dir());
 }
 
+#[cfg(windows)]
+#[test]
+fn launch_denies_replacement_and_rechecks_a_new_file_even_with_the_same_size_and_mtime() {
+    let scratch = TestScratch::new();
+    let path = scratch.path().join("claude.cmd");
+    fs::write(&path, b"old").unwrap();
+    let cli = Executable::read(path.clone()).unwrap();
+    let guard = cli.launch_file(scratch.path()).unwrap();
+    assert!(fs::write(&path, b"new").is_err());
+    assert!(fs::rename(&path, scratch.path().join("other.cmd")).is_err());
+    drop(guard);
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let replacement = scratch.path().join("new.cmd");
+    fs::write(&replacement, b"new").unwrap();
+    fs::OpenOptions::new().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
+    fs::rename(&path, scratch.path().join("other.cmd")).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert!(cli.launch_file(scratch.path()).is_err());
+    assert!(CLAUDE_APPROVAL_TEXT.contains("remembers approval for this program until it changes"));
+}
+
+#[test]
+fn sweep_locks_serialize_profiles_using_the_same_user_directory() {
+    let fixture = TestScratch::new();
+    let alice = fixture.path().join("alice");
+    let bob = fixture.path().join("bob");
+    let lease = lock_sweep_root(&alice).unwrap();
+    let other_profile = fs::OpenOptions::new().read(true).write(true).open(alice.join(SWEEP_LOCK)).unwrap();
+    assert!(other_profile.try_lock().is_err());
+    let _other_user = lock_sweep_root(&bob).unwrap();
+    drop(lease);
+    assert!(other_profile.try_lock().is_ok());
+}
+
+#[test]
+fn legacy_sweep_requires_the_exact_slug_and_only_matching_transcripts() {
+    let fixture = TestScratch::new();
+    let temp = fixture.path().join("temp");
+    let home = fixture.path().join("home");
+    fs::create_dir(&temp).unwrap();
+    let temp = ordinary_path(temp.canonicalize().unwrap());
+    let dir = |letter: &str| {
+        let cwd = temp.join(format!("{SCRATCH_PREFIX}{}", letter.repeat(32))).join("cwd");
+        let project = project_path(&cwd, &home).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("9aebf59b-846e-42a3-b26a-dac99fc8c5c7.jsonl"), json!({"type":"user","cwd":cwd}).to_string()).unwrap();
+        project
+    };
+    let safe = dir("a");
+    let mixed = dir("b");
+    fs::write(mixed.join("own-notes.txt"), "keep").unwrap();
+    sweep(&temp, Some(&home));
+    assert!(!safe.exists() && mixed.exists());
+    let late = dir("c");
+    sweep(&temp, Some(&home));
+    assert!(late.exists(), "the unmarked legacy migration is one-time");
+}
+
 #[test]
 fn claude_confirmation_persists_for_one_shot_calls_and_expires_after_an_executable_change() {
     let fixture = TestScratch::new();
@@ -897,7 +1101,7 @@ fn claude_confirmation_persists_for_one_shot_calls_and_expires_after_an_executab
     fs::copy(&path, &moved).unwrap();
     assert!(authorize_in(Executable::read(moved).unwrap(), &root, &cancel, None).is_err());
     fs::write(&path, "second version").unwrap();
-    assert!(first.verify().is_err());
+    assert!(first.checked_file().is_err());
     assert!(authorize_in(executable(), &root, &cancel, None).is_err());
 }
 
