@@ -2,7 +2,7 @@
 use serde_json::{json, Map, Value};
 
 pub const KEY: &str = "myOtherAddresses";
-const MAX_ADDRESSES: usize = 20;
+pub(crate) const MAX_ADDRESSES: usize = 20;
 
 fn plain_address(input: &str) -> Option<String> {
     let address = input.trim();
@@ -16,12 +16,12 @@ fn plain_address(input: &str) -> Option<String> {
 pub fn checked(value: &Value) -> Option<Value> {
     if value.is_null() { return Some(Value::Null); }
     let entries = value.as_array()?;
-    if entries.len() > MAX_ADDRESSES { return None; }
     let mut list = Vec::new();
     for v in entries {
         let address = plain_address(v.as_str()?)?;
         if !list.contains(&address) { list.push(address); }
     }
+    list.truncate(MAX_ADDRESSES);
     Some(if list.is_empty() { Value::Null } else { json!(list) })
 }
 
