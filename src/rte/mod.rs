@@ -58,6 +58,7 @@ pub fn set_doc(doc: Doc) {
 
 pub fn doc() -> Doc { with(|e| e.doc.clone()) }
 pub fn is_empty() -> bool { with(|e| e.doc.is_empty()) }
+#[cfg(test)]
 pub fn to_html() -> String { with(|e| html::export(&e.doc)) }
 pub fn to_text() -> String { with(|e| html::to_text(&e.doc)) }
 
@@ -199,10 +200,14 @@ pub fn image_pixels(img: &ImageData) -> Option<Raster> {
 
 /// Inline images of the document as (cid, blob id, mime, name, size); images still uploading have no blob id.
 pub fn inline_images() -> Vec<(String, Option<String>, String, String, usize)> {
-    with(|e| e.doc.blocks.iter().filter_map(|b| match &b.kind {
+    with(|e| inline_images_of(&e.doc))
+}
+
+pub(crate) fn inline_images_of(doc: &Doc) -> Vec<(String, Option<String>, String, String, usize)> {
+    doc.blocks.iter().filter_map(|b| match &b.kind {
         Kind::Image(i) if i.cid.is_some() => Some((i.cid.clone().unwrap(), i.blob_id.clone(), i.mime.clone(), i.name.clone(), i.bytes.as_ref().map(|b| b.len()).unwrap_or(i.size))),
         _ => None,
-    }).collect())
+    }).collect()
 }
 
 /// Record the uploaded blob of an inline image (undo history keeps the old value harmlessly).

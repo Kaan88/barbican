@@ -850,6 +850,7 @@ fn inline_raster_candidates(m: &Value) -> impl Iterator<Item = &Value> {
 
 #[test]
 fn reader_replaces_an_apostrophe_cid_for_an_octet_stream_image() {
+    let _rich = compose::RichEditorScope::enabled();
     let source = r#"<img src="CiD:team&#39;s-chart@example.test"><p>cid:team's-chart@example.test</p>"#;
     let message = json!({"attachments":[
         {"cid":"<team's-chart@example.test>","blobId":"chart","type":"application/octet-stream"}
@@ -863,6 +864,17 @@ fn reader_replaces_an_apostrophe_cid_for_an_octet_stream_image() {
     let cid = rte::html::content_id(part["cid"].as_str().unwrap());
     let replaced = rte::html::replace_cid(source, cid, "data:image/png;base64,AA==");
     assert_eq!(replaced, r#"<img src="data:image/png;base64,AA=="><p>cid:team's-chart@example.test</p>"#);
+}
+
+#[test]
+fn reader_rewrites_cids_in_srcset_and_in_the_stylesheet_in_head() {
+    let _rich = compose::RichEditorScope::enabled();
+    let source = r#"<html><head><style>.logo{background:url(CID:logo%2Fsmall)}</style></head><body><img srcset="cid:logo%2Fsmall 1x, CID:logo%2Fbig 2x"></body></html>"#;
+    assert_eq!(rte::html::cid_references(source), ["logo/small", "logo/small", "logo/big"]);
+    let small = rte::html::replace_cid(source, "logo/small", "data:image/png;base64,AA==");
+    let both = rte::html::replace_cid(&small, "logo/big", "data:image/png;base64,BB==");
+    assert!(both.contains(r#"background:url("data:image/png;base64,AA==")"#));
+    assert!(both.contains(r#"srcset="data:image/png;base64,AA== 1x, data:image/png;base64,BB== 2x""#));
 }
 
 fn parse_time(v: &Value) -> Option<DateTime<Local>> {

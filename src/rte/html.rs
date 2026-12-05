@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 #[derive(Debug)]
 enum Tok {
-    Open { name: String, attrs: Vec<(String, String)>, self_close: bool, span: std::ops::Range<usize> },
+    Open { name: String, attrs: Vec<(String, String)>, self_close: bool, span: std::ops::Range<usize>,
+        raw_style: Option<std::ops::Range<usize>> },
     Close(String),
     Text(String),
 }
@@ -49,6 +50,10 @@ pub fn decode_entities(s: &str) -> String {
 fn tokenize(h: &str) -> Vec<Tok> { tokenize_with_raw_tags(h, false) }
 
 fn tokenize_with_raw_tags(h: &str, preserve_raw_tags: bool) -> Vec<Tok> {
+    tokenize_html(h, preserve_raw_tags, false)
+}
+
+fn tokenize_html(h: &str, preserve_raw_tags: bool, scan_head: bool) -> Vec<Tok> {
     let mut out = vec![];
     let b = h.as_bytes();
     let mut i = 0;
@@ -92,17 +97,23 @@ fn tokenize_with_raw_tags(h: &str, preserve_raw_tags: bool) -> Vec<Tok> {
             let name_end = inner.find(|c: char| c.is_whitespace()).unwrap_or(inner.len());
             let name = inner[..name_end].to_ascii_lowercase();
             let attrs = parse_attrs(&inner[name_end..]);
+            let mut raw_style = None;
             // raw text elements
-            if matches!(name.as_str(), "style" | "script" | "head" | "title" | "xml") && !self_close {
+            if (matches!(name.as_str(), "style" | "script" | "title" | "xml") || (name == "head" && !scan_head))
+                && !self_close {
                 let close = format!("</{name}");
                 let lower = h[i.min(b.len())..].to_ascii_lowercase();
                 match lower.find(&close) {
-                    Some(e) => { i += e; i = h[i..].find('>').map(|x| i + x + 1).unwrap_or(b.len()); }
+                    Some(e) => {
+                        if name == "style" && preserve_raw_tags { raw_style = Some(i..i + e); }
+                        i += e;
+                        i = h[i..].find('>').map(|x| i + x + 1).unwrap_or(b.len());
+                    }
                     None => i = b.len(),
                 }
                 if !preserve_raw_tags { continue; }
             }
-            out.push(Tok::Open { name, attrs, self_close, span: start..(j + 1).min(h.len()) });
+            out.push(Tok::Open { name, attrs, self_close, span: start..(j + 1).min(h.len()), raw_style });
         } else {
             let next = h[i..].find('<').map(|e| i + e).unwrap_or(b.len());
             out.push(Tok::Text(decode_entities(&h[i..next])));
@@ -304,8 +315,9 @@ impl Builder {
     }
 
     fn text(&mut self, t: &str) {
-        if self.pre > 0 || self.verbatim_spans.iter().any(|preserve| *preserve) {
-            self.keep_trailing_space = true;
+        let verbatim = self.verbatim_spans.iter().any(|preserve| *preserve);
+        if self.pre > 0 || verbatim {
+            self.keep_trailing_space = verbatim || crate::compose::rich_editor_enabled();
             let m = self.marks();
             let b = self.ensure();
             let l = b.len();
@@ -410,7 +422,7 @@ fn image_from(attrs: &[(String, String)]) -> Option<ImageData> {
         height: attr(attrs, "height").and_then(|w| w.trim_end_matches("px").parse().ok()).unwrap_or(0),
         ..Default::default()
     };
-    img.cid = cid_url(&src).map(std::borrow::Cow::into_owned);
+    img.cid = image_cid(&src).map(std::borrow::Cow::into_owned);
     if let Some(data) = src.strip_prefix("data:") {
         if let Some((meta, b64)) = data.split_once(',') {
             if meta.ends_with(";base64") {
@@ -682,7 +694,7 @@ fn runs_html_with_whitespace(runs: &[Run], in_code: bool, exact_whitespace: bool
     for r in runs {
         let m = &r.marks;
         let significant_space = rich && exact_whitespace && !in_code
-            && (r.text.ends_with(' ') || r.text.contains(['\t', '\u{a0}']));
+            && (r.text.ends_with(' ') || r.text.contains(|c: char| c.is_whitespace() && c != ' ' && c != '\n'));
         let mut t = if significant_space {
             prev_space = r.text.ends_with(' ');
             let escaped = r.text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -725,6 +737,7 @@ fn block_html(block: &Block, empty_break: bool, exact_whitespace: bool) -> Strin
 
 pub fn image_src(img: &ImageData) -> String {
     let Some(id) = &img.cid else { return img.src.clone(); };
+    if !crate::compose::rich_editor_enabled() { return format!("cid:{id}"); }
     let mut url = String::from("cid:");
     for c in id.chars() {
         if c.is_ascii() && (c.is_ascii_whitespace() || matches!(c, '%' | '/' | '?' | '#' | '<' | '>' | '"')) {
@@ -879,7 +892,7 @@ pub(crate) fn restore_draft_whitespace(source: &str, plain: &str, doc: &Doc) -> 
     let lines: Vec<_> = plain.split('\n').collect();
     if lines.len() != parts.len() { return None; }
     let mut restored = doc.clone();
-    let space = [' ', '\t', '\u{a0}'];
+    let space = |c: char| c.is_whitespace() && c != '\n';
     for ((index, projected), line) in parts.into_iter().zip(lines) {
         if projected == line { continue; }
         let expected = projected.trim_end_matches(space);
@@ -997,8 +1010,11 @@ pub(crate) fn partial_link_suffix(doc: &Doc, body: &str, edit: std::ops::Range<u
         let mut inside_suffix = false;
         block_text(doc, index, None, |suffix| {
             let (start, end) = (block.start + suffix.start, block.start + suffix.end);
-            inside_suffix |= edit.start >= start && edit.end <= end
-                && (edit.start > start + 1 || edit.end < end);
+            inside_suffix |= if edit.is_empty() {
+                edit.start > start + 1 && edit.start < end
+            } else {
+                edit.start < end && edit.end > start + 1 && (edit.start > start + 1 || edit.end < end)
+            };
         });
         inside_suffix
     })
@@ -1301,14 +1317,17 @@ pub fn plain_quote_draft(html: &str) -> bool {
 pub fn plain_image_draft(html: &str) -> bool {
     tokenize_with_raw_tags(html, true).into_iter().all(|token| match token {
         Tok::Text(_) => true,
-        Tok::Close(name) => matches!(name.as_str(), "p" | "div" | "br" | "img" | "html" | "body"),
+        Tok::Close(name) => matches!(name.as_str(), "p" | "div" | "br" | "img" | "html" | "body")
+            || (crate::compose::rich_editor_enabled() && name == "span"),
         Tok::Open { name, attrs, .. } => match name.as_str() {
             "html" | "body" | "br" => attrs.is_empty(),
+            "span" if crate::compose::rich_editor_enabled() => attrs.len() == 1
+                && attr(&attrs, "style") == Some("white-space:pre-wrap"),
             "p" | "div" => attrs.iter().all(|(key, value)| key == "style" && (
                 value.is_empty() || value == "margin:4px 0;"
                 || (name == "div" && value == "font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5")
             )),
-            "img" => attr(&attrs, "src").and_then(cid_url).is_some()
+            "img" => attr(&attrs, "src").and_then(image_cid).is_some()
                 && attrs.iter().all(|(key, value)| match key.as_str() {
                     "src" | "alt" => true,
                     "width" => value.parse::<u32>().is_ok(),
@@ -1327,6 +1346,22 @@ pub fn plain_image_draft(html: &str) -> bool {
 /// Decode an RFC 2392 URL for matching against a MIME Content-ID.
 /// The scheme is case-insensitive. The ID is compared verbatim after decoding.
 pub fn cid_url(url: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if !crate::compose::rich_editor_enabled() {
+        let prefix = url.get(..4)?;
+        let id = &url[4..];
+        return (prefix.eq_ignore_ascii_case("cid:") && !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"@_+.-%!=~".contains(&b)))
+            .then_some(std::borrow::Cow::Borrowed(id));
+    }
+    rich_cid_url(url)
+}
+
+fn image_cid(url: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if crate::compose::rich_editor_enabled() { rich_cid_url(url) }
+    else { url.strip_prefix("cid:").map(std::borrow::Cow::Borrowed) }
+}
+
+pub(crate) fn rich_cid_url(url: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     let (scheme, id) = url.trim().split_once(':')?;
     if !scheme.eq_ignore_ascii_case("cid") || id.is_empty()
@@ -1353,43 +1388,72 @@ pub fn cid_url(url: &str) -> Option<std::borrow::Cow<'_, str>> {
 }
 
 pub(crate) fn content_id(header: &str) -> &str {
+    if !crate::compose::rich_editor_enabled() { return header.trim_matches(['<', '>']); }
     let header = header.trim();
     header.strip_prefix('<').and_then(|id| id.strip_suffix('>')).unwrap_or(header)
 }
 
-/// Inspect CID URLs in attributes and CSS. A replacement rewrites only the
-/// affected tags, so other markup, text, and draft markers stay byte intact.
-fn rewrite_cid_urls(html: &str, mut visit: impl FnMut(&str) -> Option<String>) -> std::borrow::Cow<'_, str> {
+// The flag-off reader and composer use dfca648's exact matching, including
+// stylesheets, conditional comments and raw percent escapes.
+fn legacy_cid_pattern() -> &'static regex::Regex {
+    static CID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\bcid:([^\s"'<>();,]+)"#).unwrap()
+    });
+    &CID
+}
+
+fn rewrite_cid_css(css: &str, visit: &mut impl FnMut(&str) -> Option<String>) -> Option<String> {
     static CSS_URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?i)(?:^|[\s:,(])url\s*\(\s*("[^"]*"|'[^']*'|[^)\s]+)\s*\)"#).unwrap()
     });
     let mut output = String::new();
+    let mut at = 0;
+    for matched in CSS_URL.captures_iter(css).filter_map(|m| m.get(1)) {
+        let argument = matched.as_str();
+        let url = argument.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+            .or_else(|| argument.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(argument);
+        if let Some(replacement) = rich_cid_url(url).and_then(|id| visit(&id)) {
+            output.push_str(&css[at..matched.start()]);
+            output.push('"');
+            output.push_str(&replacement);
+            output.push('"');
+            at = matched.end();
+        }
+    }
+    if at == 0 { return None; }
+    output.push_str(&css[at..]);
+    Some(output)
+}
+
+fn rewrite_cid_srcset(value: &str, visit: &mut impl FnMut(&str) -> Option<String>) -> Option<String> {
+    let mut changed = false;
+    let items = value.split(',').map(|item| {
+        let trimmed = item.trim_start();
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        if let Some(replacement) = rich_cid_url(&trimmed[..end]).and_then(|id| visit(&id)) {
+            changed = true;
+            format!("{}{replacement}{}", &item[..item.len() - trimmed.len()], &trimmed[end..])
+        } else {
+            item.to_owned()
+        }
+    }).collect::<Vec<_>>();
+    changed.then(|| items.join(","))
+}
+
+/// Inspect CID URLs in attributes and CSS. Preserve unaffected markup, text,
+/// and draft markers byte for byte.
+fn rewrite_cid_urls(html: &str, mut visit: impl FnMut(&str) -> Option<String>) -> std::borrow::Cow<'_, str> {
+    let mut output = String::new();
     let mut written = 0;
-    for token in tokenize(html) {
-        let Tok::Open { name, mut attrs, self_close, span } = token else { continue; };
+    for token in tokenize_html(html, true, true) {
+        let Tok::Open { name, mut attrs, self_close, span, raw_style } = token else { continue; };
+        if matches!(name.as_str(), "script" | "title" | "xml") { continue; }
         let mut changed = false;
         for (key, value) in &mut attrs {
             let replacement = match key.as_str() {
-                "src" | "href" | "background" | "poster" | "xlink:href" => {
-                    cid_url(value).and_then(|id| visit(&id))
-                }
-                "style" => {
-                    let mut css = String::new();
-                    let mut at = 0;
-                    for matched in CSS_URL.captures_iter(value).filter_map(|m| m.get(1)) {
-                        let argument = matched.as_str();
-                        let url = argument.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
-                            .or_else(|| argument.strip_prefix('\'').and_then(|v| v.strip_suffix('\''))).unwrap_or(argument);
-                        if let Some(replacement) = cid_url(url).and_then(|id| visit(&id)) {
-                            css.push_str(&value[at..matched.start()]);
-                            css.push('"');
-                            css.push_str(&replacement);
-                            css.push('"');
-                            at = matched.end();
-                        }
-                    }
-                    if at == 0 { None } else { css.push_str(&value[at..]); Some(css) }
-                }
+                "src" | "href" | "background" | "poster" | "xlink:href" => rich_cid_url(value).and_then(|id| visit(&id)),
+                "style" => rewrite_cid_css(value, &mut visit),
+                "srcset" => rewrite_cid_srcset(value, &mut visit),
                 _ => None,
             };
             if let Some(replacement) = replacement {
@@ -1397,16 +1461,24 @@ fn rewrite_cid_urls(html: &str, mut visit: impl FnMut(&str) -> Option<String>) -
                 changed = true;
             }
         }
-        if !changed { continue; }
-        output.push_str(&html[written..span.start]);
-        output.push('<');
-        output.push_str(&name);
-        for (key, value) in attrs {
-            output.push_str(&format!(" {key}=\"{}\"", esc_attr(&value)));
+        if changed {
+            output.push_str(&html[written..span.start]);
+            output.push('<');
+            output.push_str(&name);
+            for (key, value) in attrs {
+                output.push_str(&format!(" {key}=\"{}\"", esc_attr(&value)));
+            }
+            if self_close { output.push('/'); }
+            output.push('>');
+            written = span.end;
         }
-        if self_close { output.push('/'); }
-        output.push('>');
-        written = span.end;
+        if let Some(style) = raw_style {
+            if let Some(replacement) = rewrite_cid_css(&html[style.clone()], &mut visit) {
+                output.push_str(&html[written..style.start]);
+                output.push_str(&replacement);
+                written = style.end;
+            }
+        }
     }
     if written == 0 { return std::borrow::Cow::Borrowed(html); }
     output.push_str(&html[written..]);
@@ -1414,12 +1486,24 @@ fn rewrite_cid_urls(html: &str, mut visit: impl FnMut(&str) -> Option<String>) -
 }
 
 pub fn cid_references(html: &str) -> Vec<String> {
+    if !crate::compose::rich_editor_enabled() {
+        return legacy_cid_pattern().captures_iter(&decode_entities(html)).map(|m| m[1].to_owned()).collect();
+    }
+    rich_cid_references(html)
+}
+
+pub(crate) fn rich_cid_references(html: &str) -> Vec<String> {
     let mut ids = Vec::new();
     rewrite_cid_urls(html, |cid| { ids.push(cid.to_owned()); None });
     ids
 }
 
 pub fn replace_cid(html: &str, cid: &str, replacement: &str) -> String {
+    if !crate::compose::rich_editor_enabled() {
+        return legacy_cid_pattern().replace_all(html, |m: &regex::Captures<'_>| {
+            if m[1] == *cid { replacement.to_owned() } else { m[0].to_owned() }
+        }).into_owned();
+    }
     rewrite_cid_urls(html, |id| (id == cid).then(|| replacement.to_owned())).into_owned()
 }
 
@@ -1440,7 +1524,7 @@ pub(crate) fn remove_cid_uses(doc: &mut Doc, removed: impl Fn(&str) -> bool) {
             _ => {}
         }
         for run in &mut block.runs {
-            if run.marks.link.as_deref().and_then(cid_url).is_some_and(|id| removed(&id)) {
+            if run.marks.link.as_deref().and_then(rich_cid_url).is_some_and(|id| removed(&id)) {
                 run.marks.link = None;
             }
         }
@@ -1451,7 +1535,7 @@ pub fn image_cids(html: &str) -> Vec<String> {
     tokenize(html).into_iter().filter_map(|token| {
         let Tok::Open { name, attrs, .. } = token else { return None };
         if name != "img" { return None; }
-        cid_url(attr(&attrs, "src")?).map(std::borrow::Cow::into_owned)
+        image_cid(attr(&attrs, "src")?).map(std::borrow::Cow::into_owned)
     }).collect()
 }
 

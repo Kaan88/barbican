@@ -76,6 +76,45 @@ fn recovery_composer(saved: &jmap::Outgoing) -> (Composer, Value) {
     (c, json!({"complete":complete,"wire":wire(&restored, true)}))
 }
 
+fn compatibility_edges(rows: &mut Vec<Value>) {
+    crate::settings::set_pref("plainTextMode", json!(false));
+    let mut source = message();
+    source["attachments"][0]["disposition"] = json!("attachment");
+    source["attachments"].as_array_mut().unwrap().push(json!({
+        "blobId":"quoted-blob","name":"Separate.png","type":"image/png","disposition":"attachment"
+    }));
+    let opening = compose::start(compose::ComposeKind::Forward, Some(&source), "self@example.test", &[]);
+    record(rows, "forward attachment disposition and shared blob", false, &mut Composer::new("Forward", "", &opening));
+
+    let html_source = "<style>.logo{background:url(cid:logo)}</style><!--[if mso]><img src=\"cid:logo\"><![endif]-->";
+    rows.push(json!({"case":"reader stylesheet and conditional CID", "refs":html::cid_references(html_source),
+        "reader":html::replace_cid(html_source, "logo", "data:image/png;base64,AA==")}));
+
+    let img = "<p>Pictures</p><img src=\"cid:dir/image%25.png\"><img src=\"CID:dir%2Fimage.png\">";
+    rows.push(json!({"case":"CID URL punctuation and case", "refs":html::cid_references(img), "gate":html::plain_image_draft(img),
+        "images":html::image_cids(img), "html":html::export(&Doc { blocks:html::import(img) })}));
+    let draft = json!({"id":"punctuation","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":img}},
+        "attachments":[{"cid":"dir/image%25.png","blobId":"raw-image","name":"Raw.png","type":"image/png"},
+            {"cid":"dir%2Fimage.png","blobId":"escaped-image","name":"Escaped.png","type":"image/png"}]});
+    let (opening, _) = compose::start_draft(&draft);
+    record(rows, "CID URL punctuation draft MIME", false, &mut Composer::new("Draft", "", &opening));
+
+    let source = "<table><tr><td><pre>Code  \t</pre></td><td>Next</td></tr></table>";
+    let doc = Doc { blocks: html::import(source) };
+    rows.push(json!({"case":"preformatted table cell","html":html::export(&doc),"text":html::to_text(&doc)}));
+
+    let saved = jmap::Outgoing {
+        html: Some("<p><strong>Draft</strong></p><img src=\"cid:good\"><img src=\"cid:bad\">".into()),
+        text: "Draft".into(), replaces_draft: Some("original".into()),
+        inline: [("good", "good-blob"), ("bad", "")].into_iter().map(|(cid, blob)| {
+            (cid.into(), jmap::Attachment { blob_id: blob.into(), name: format!("{cid}.png"), mime: "image/png".into(), size: 5 })
+        }).collect(),
+        ..Default::default()
+    };
+    let (_, recovered) = recovery_composer(&saved);
+    rows.push(json!({"case":"recovery with one invalid inline part","recovery":recovered}));
+}
+
 #[test]
 fn flag_off_matches_dfca648_outgoing() {
     use compose::ComposeKind::{Forward, New, Reply};
@@ -178,6 +217,7 @@ fn flag_off_matches_dfca648_outgoing() {
         let (mut c, _) = recovery_composer(&saved);
         native_join(&mut rows, &mut c, "recovered HTML line-break join", plain, "Alpha");
     }
+    compatibility_edges(&mut rows);
     let actual = serde_json::to_string_pretty(&rows).unwrap() + "\n";
     if let Some(path) = std::env::var_os("MDMAIL_EQUIVALENCE_OUTPUT") {
         std::fs::write(path, &actual).unwrap();

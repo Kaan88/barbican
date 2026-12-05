@@ -3099,7 +3099,7 @@ fn empty_trash_uses_only_the_snapshot_and_rechecks_after_a_state_mismatch() {
 // Helpers and constants
 // ----------------------------------------------------------------------
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct Attachment {
     pub blob_id: String,
     pub name: String,

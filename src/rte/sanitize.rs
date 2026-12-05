@@ -319,7 +319,11 @@ fn safe_url(v: &str, tag: &str, draft: bool) -> bool {
     let l: String = v.chars().filter(|c| !c.is_control() && !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
     match tag {
         "a" => l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:") || l.starts_with('#'),
-        _ => super::html::cid_url(v).is_some() || (l.starts_with("data:image/") && !l.starts_with("data:image/svg")),
+        _ => {
+            let cid = if crate::compose::rich_editor_enabled() { super::html::cid_url(v).is_some() }
+                else { l.starts_with("cid:") };
+            cid || (l.starts_with("data:image/") && !l.starts_with("data:image/svg"))
+        }
     }
 }
 

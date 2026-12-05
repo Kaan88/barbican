@@ -2706,5 +2706,285 @@
         ]
       }
     }
+  },
+  {
+    "case": "forward attachment disposition and shared blob",
+    "plain_text_only": false,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "Fwd: Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "\n---------- Forwarded message ----------\nFrom: Fixture Sender <sender@example.test>\nDate: \nSubject: Fixture subject\nOriginal text"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">---------- Forwarded message ----------</p><p style=\"margin:4px 0;\">From: Fixture Sender &lt;sender@example.test&gt;<br>Date: <br>Subject: Fixture subject</p><!--bb-fwd:00112233445566778899aabbccddeeff--><div><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></div><!--/bb-fwd:00112233445566778899aabbccddeeff--><p style=\"margin:4px 0;\"><br></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/mixed",
+        "subParts": [
+          {
+            "type": "multipart/alternative",
+            "subParts": [
+              {
+                "partId": "t",
+                "type": "text/plain"
+              },
+              {
+                "type": "multipart/related",
+                "subParts": [
+                  {
+                    "partId": "h",
+                    "type": "text/html"
+                  },
+                  {
+                    "blobId": "quoted-blob",
+                    "type": "image/png",
+                    "name": "Quoted.png",
+                    "disposition": "inline",
+                    "cid": "quoted-image"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "blobId": "pdf-blob",
+            "type": "application/pdf",
+            "name": "Agenda.pdf",
+            "disposition": "attachment"
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "Fwd: Fixture subject",
+      "bodyValues": {
+        "t": {
+          "value": "\n---------- Forwarded message ----------\nFrom: Fixture Sender <sender@example.test>\nDate: \nSubject: Fixture subject\nOriginal text"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">---------- Forwarded message ----------</p><p style=\"margin:4px 0;\">From: Fixture Sender &lt;sender@example.test&gt;<br>Date: <br>Subject: Fixture subject</p><!--bb-fwd:00112233445566778899aabbccddeeff--><div><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></div><!--/bb-fwd:00112233445566778899aabbccddeeff--><p style=\"margin:4px 0;\"><br></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/mixed",
+        "subParts": [
+          {
+            "type": "multipart/alternative",
+            "subParts": [
+              {
+                "partId": "t",
+                "type": "text/plain"
+              },
+              {
+                "type": "multipart/related",
+                "subParts": [
+                  {
+                    "partId": "h",
+                    "type": "text/html"
+                  },
+                  {
+                    "blobId": "quoted-blob",
+                    "type": "image/png",
+                    "name": "Quoted.png",
+                    "disposition": "inline",
+                    "cid": "quoted-image"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "blobId": "pdf-blob",
+            "type": "application/pdf",
+            "name": "Agenda.pdf",
+            "disposition": "attachment"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "reader stylesheet and conditional CID",
+    "refs": [
+      "logo",
+      "logo"
+    ],
+    "reader": "<style>.logo{background:url(data:image/png;base64,AA==)}</style><!--[if mso]><img src=\"data:image/png;base64,AA==\"><![endif]-->"
+  },
+  {
+    "case": "CID URL punctuation and case",
+    "refs": [
+      "dir/image%25.png",
+      "dir%2Fimage.png"
+    ],
+    "gate": false,
+    "images": [
+      "dir/image%25.png"
+    ],
+    "html": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Pictures</p><div style=\"\"><img src=\"cid:dir/image%25.png\" alt=\"\" style=\"max-width:100%;height:auto\"></div><div style=\"\"><img src=\"CID:dir%2Fimage.png\" alt=\"\" style=\"max-width:100%;height:auto\"></div></div>"
+  },
+  {
+    "case": "CID URL punctuation draft MIME",
+    "plain_text_only": false,
+    "send": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "bodyValues": {
+        "t": {
+          "value": "Pictures\n[Raw.png]\n[image]"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Pictures</p><div style=\"\"><img src=\"cid:dir/image%25.png\" alt=\"\" style=\"max-width:100%;height:auto\"></div><div style=\"\"><img src=\"CID:dir%2Fimage.png\" alt=\"\" style=\"max-width:100%;height:auto\"></div><p style=\"margin:4px 0;\"><br></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "type": "multipart/related",
+            "subParts": [
+              {
+                "partId": "h",
+                "type": "text/html"
+              },
+              {
+                "blobId": "raw-image",
+                "type": "image/png",
+                "name": "Raw.png",
+                "disposition": "inline",
+                "cid": "dir/image%25.png"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draft": {
+      "mailboxIds": {
+        "fixture-box": true
+      },
+      "keywords": {
+        "$seen": true,
+        "$draft": true
+      },
+      "from": [
+        {
+          "email": "self@example.test"
+        }
+      ],
+      "to": [],
+      "subject": "",
+      "bodyValues": {
+        "t": {
+          "value": "Pictures\n[Raw.png]\n[image]"
+        },
+        "h": {
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Pictures</p><div style=\"\"><img src=\"cid:dir/image%25.png\" alt=\"\" style=\"max-width:100%;height:auto\"></div><div style=\"\"><img src=\"CID:dir%2Fimage.png\" alt=\"\" style=\"max-width:100%;height:auto\"></div><p style=\"margin:4px 0;\"><br></p></div>"
+        }
+      },
+      "bodyStructure": {
+        "type": "multipart/alternative",
+        "subParts": [
+          {
+            "partId": "t",
+            "type": "text/plain"
+          },
+          {
+            "type": "multipart/related",
+            "subParts": [
+              {
+                "partId": "h",
+                "type": "text/html"
+              },
+              {
+                "blobId": "raw-image",
+                "type": "image/png",
+                "name": "Raw.png",
+                "disposition": "inline",
+                "cid": "dir/image%25.png"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "preformatted table cell",
+    "html": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><table style=\"border-collapse:collapse;margin:6px 0\" cellpadding=\"0\" cellspacing=\"0\"><tr><td style=\"border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;text-align:left;\">Code</td><td style=\"border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;text-align:left;\">Next</td></tr></table></div>",
+    "text": "Code | Next"
+  },
+  {
+    "case": "recovery with one invalid inline part",
+    "recovery": {
+      "complete": false,
+      "wire": {
+        "mailboxIds": {
+          "fixture-box": true
+        },
+        "keywords": {
+          "$seen": true,
+          "$draft": true
+        },
+        "from": [
+          {
+            "email": "self@example.test"
+          }
+        ],
+        "to": [],
+        "subject": "",
+        "bodyValues": {
+          "t": {
+            "value": "Draft"
+          }
+        },
+        "bodyStructure": {
+          "partId": "t",
+          "type": "text/plain"
+        }
+      }
+    }
   }
 ]

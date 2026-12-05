@@ -235,8 +235,12 @@ pub(super) fn visible_blocks(doc: &Doc, text: &str) -> Vec<(usize, std::ops::Ran
     };
     if let Some((lead, quote)) = quote_blocks(&doc.blocks) {
         append(&doc.blocks[..lead], 0, 0);
-        let (_, _, tail_at) = QuoteView::lift_parts(doc, true);
-        append(&doc.blocks[quote + 1..], quote + 1, tail_at);
+        let tail = &doc.blocks[quote + 1..];
+        if !tail.is_empty() {
+            let tail_text = exact_blocks_text(tail);
+            let tail_at = text.strip_suffix(&tail_text).map_or_else(|| QuoteView::lift_parts(doc, true).2, str::len);
+            append(tail, quote + 1, tail_at);
+        }
     } else {
         append(&doc.blocks, 0, 0);
     }
