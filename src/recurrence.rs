@@ -475,7 +475,7 @@ fn collect_occurrences(e: &Value, from: NaiveDateTime, to: NaiveDateTime, limit:
     let mut limited = rules.len() + excluded.len() > MAX_RULES;
     let mut overrides = HashMap::new();
     if let Some(raw) = e["recurrenceOverrides"].as_object() {
-        limited |= raw.len() > MAX_OVERRIDES;
+        limited |= !reminders && raw.len() > MAX_OVERRIDES;
         let limit = if reminders { raw.len() } else { MAX_OVERRIDES };
         for (key, value) in raw.iter().take(limit) {
             if let Some(date) = parse_local(key) { overrides.entry(date).or_insert(value); }
@@ -509,16 +509,20 @@ fn collect_occurrences(e: &Value, from: NaiveDateTime, to: NaiveDateTime, limit:
     }
     if reminders && exclusions_limited { return (vec![], true); }
     limited |= exclusions_limited;
-    starts.retain(|s| !excl.contains(s));
+    if !reminders { starts.retain(|s| !excl.contains(s)); }
     // An override can add an occurrence or move one into the window from a distant date.
     starts.extend(overrides.keys().copied());
     let mut out: Vec<_> = starts.into_iter().filter_map(|rid| {
         let patch = overrides.get(&rid).copied();
-        if patch.is_some_and(|p| p["excluded"] == true) { return None; }
+        if !reminders && patch.is_some_and(|p| p["excluded"] == true) { return None; }
+        // Keep confirmed cancellations in the reminder timeline so an absolute alert for one
+        // cannot be reassigned to the next event. The displayed calendar omits them as usual.
+        let excluded = reminders && patch.is_none() && excl.contains(&rid);
         let s = patch.and_then(|p| p["start"].as_str()).and_then(parse_local).unwrap_or(rid);
         let d = patch.and_then(|p| p["duration"].as_str()).and_then(duration_secs).and_then(Duration::try_seconds).unwrap_or(dur).max(Duration::zero());
         let end = s.checked_add_signed(d)?;
-        overlap(s, end).then(|| Occurrence { start: s, end, rid: Some(fmt_local(rid)), patch: patch.cloned() })
+        overlap(s, end).then(|| Occurrence { start: s, end, rid: Some(fmt_local(rid)),
+            patch: if excluded { Some(json!({"excluded":true})) } else { patch.cloned() } })
     }).collect();
     out.sort_by_key(|o| o.start);
     (out, limited)

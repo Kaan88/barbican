@@ -356,6 +356,8 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
         let wall = |ms: i64| recurrence::local_to_zone(Local.from_utc_datetime(&utc(ms)).naive_local(), zone);
         let series = is_series(e);
         let shown = |a: &Value| a["action"].as_str().unwrap_or("display") == "display" && !a["acknowledged"].is_string();
+        let cancelled = |occurrence: &recurrence::Occurrence| occurrence.patch.as_ref()
+            .is_some_and(|patch| patch["excluded"] == true || patch["status"] == "cancelled");
         // `o` None: an absolute alert whose event has no occurrence left to name
         let mut push = |o: Option<&recurrence::Occurrence>, aid: &str, fire: i64| {
             let occ_title = o.and_then(|o| o.patch.as_ref()).and_then(|p| p["title"].as_str()).map(String::from).unwrap_or_else(|| title.clone());
@@ -373,7 +375,7 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
             } else { (NaiveDateTime::MIN, NaiveDateTime::MAX) };
             let (occurrences, _) = recurrence::occurrences_for_reminders(e, zf, zt);
             for o in occurrences {
-                if o.patch.as_ref().is_some_and(|p| p["status"] == "cancelled") { continue; }
+                if cancelled(&o) { continue; }
                 let (s, en) = (instant(e, o.start), instant(e, o.end));
                 for (aid, a) in &alerts {
                     if !shown(a) || a["trigger"]["@type"] == "AbsoluteTrigger" { continue; }
@@ -392,7 +394,7 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
             let (occ, limited) = recurrence::occurrences_for_reminders(e, zf, zt);
             let next = occ.iter().find(|o| instant(e, o.end) > fire);
             if limited && next.is_none_or(|o| instant(e, o.start) > fire) { continue; }
-            if next.is_some_and(|o| o.patch.as_ref().is_some_and(|p| p["status"] == "cancelled")) { continue; }
+            if next.is_some_and(cancelled) { continue; }
             push(next, aid, fire);
         }
     }
@@ -971,9 +973,14 @@ mod tests {
         assert!(due(e.clone()).is_empty());
         let later = "2026-12-15T09:00:00";
         e["alerts"]["absolute"] = abs("2026-12-15T09:00:00Z");
-        let known = due_between(&[e], &[], ms(later) - 1, ms(later) + 1, true);
+        let known = due_between(&[e.clone()], &[], ms(later) - 1, ms(later) + 1, true);
         assert_eq!(known.len(), 2);
         assert!(known.iter().all(|alert| alert.event.ends_with(later)));
+        let before = "2026-12-15T08:55:00";
+        e["alerts"]["absolute"] = abs("2026-12-15T08:55:00Z");
+        let early = due_between(&[e], &[], ms(before) - 1, ms(before) + 1, true);
+        assert_eq!(early.len(), 1);
+        assert!(early[0].event.ends_with(later));
     }
 
     #[test]
