@@ -625,15 +625,15 @@ impl RichBody {
         (index, block, at)
     }
 
-    pub(super) fn secondary_press(&mut self, gfx: &mut Gfx, area: Area, x: f32, y: f32) {
-        let Some(style) = self.style.map(|style| Style { area, ..style }) else {
-            return;
-        };
+    pub(super) fn secondary_press(&mut self, gfx: &mut Gfx, area: Area, (x, y): (f32, f32)) -> Option<usize> {
+        let style = Style { area, ..self.style? };
         let (i, _, at) = self.hit(gfx, style, x, y);
         let point = self.projected.offset(Pos::new(i, at.offset));
-        if !self.selection().contains(&point) {
+        let selection = self.selection();
+        if selection.is_empty() || !(selection.start..=selection.end).contains(&point) {
             self.move_to(i, at, false, None);
         }
+        Some(point)
     }
 
     fn move_to(&mut self, index: usize, at: Caret, extend: bool, goal: Option<f32>) {

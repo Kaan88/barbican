@@ -858,15 +858,6 @@ impl Shell {
         if let Event::Key(kp) = event {
             if !busy && self.composer_field_key(cx, focused, kp) { return true; }
         }
-        if let Event::Press { x, y, button: Button::Right, .. } = *event {
-            if !busy && self.composer.as_ref().is_some_and(|c| !c.any_menu_open())
-                && self.composer_body_menu(cx, x, y, true) { return true; }
-        }
-        if !busy && focused == Some(CPart::Body) && (matches!(event, Event::MenuKey { .. })
-            || matches!(event, Event::Key(key) if key.name == Some(KeyName::F(10)) && key.mods.shift)) {
-            let r = self.composer.as_ref().unwrap().parts_rect(CPart::Body);
-            if self.composer_body_menu(cx, r.x + 16.0, r.y + 16.0, false) { return true; }
-        }
         // a pointer over the open suggestion list is the list's, not the field or body under it
         let over_sugg = match *event {
             Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } =>
@@ -933,11 +924,23 @@ impl Shell {
             }.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
             let replacement = typed.filter(|_| !k.rich_body_active() && focused == Some(CPart::Body) && !k.body.menu_open() && !k.body_composing())
                 .map(|text| (k.body_replacement(k.body.selection()), text));
-            let body_edit = if focused == Some(CPart::Body) && k.marker_text_input(event) {
+            let on_body = focused == Some(CPart::Body);
+            let pointer = match *event {
+                Event::Press { x, y, button: Button::Right, .. } if area.rect.contains(x, y) => Some((x, y)),
+                _ => None,
+            };
+            let keyboard = on_body && matches!(event, Event::Key(key) if super::is_shift_f10(key));
+            let opening = (keyboard || pointer.is_some()) && !k.any_menu_open();
+            let body_edit = if opening && !on_pill && !k.body_composing() {
+                k.configure_body_menu(pointer.and_then(|at| cx.gfx().map(|gfx| (gfx, area, at))));
+                k.body_event(cx, area, on_body, event, true)
+            } else if keyboard || pointer.is_some() || on_pill {
+                AreaOutcome::Unused
+            } else if on_body && k.marker_text_input(event) {
                 AreaOutcome::Edited
-            } else if !on_pill {
-                k.body_event(cx, area, focused == Some(CPart::Body), event)
-            } else { AreaOutcome::Unused };
+            } else {
+                k.body_event(cx, area, on_body, event, false)
+            };
             match body_edit {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                 AreaOutcome::Edited => {
@@ -1017,6 +1020,10 @@ impl Shell {
         if self.menu.take().is_some() { cx.request_redraw_all(); }
         self.go_armed = None;
         let Some(k) = self.composer.as_mut() else { return false };
+        if k.body.menu_open() {
+            k.body.close_menu();
+            cx.request_redraw_all();
+        }
         if let Some(link) = k.link_dialog.as_mut() {
             if matches!(event, Event::Focus(_) | Event::Resize { .. } | Event::Scale(_)) { return false; }
             match link.event(cx, event) {
@@ -1317,66 +1324,60 @@ impl Shell {
         }
     }
 
-    fn composer_body_menu(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32, pointer: bool) -> bool {
-        use composer::SpellAction;
-        use mdshared_ui::submenu::MarkedNode;
-        let Some(composer) = self.composer.as_mut() else { return false };
-        if !composer.parts_rect(CPart::Body).contains(x, y) || composer.body_composing() { return false; }
-        let spelling = pointer.then(|| composer.spelling_at(x, y)).flatten();
-        let has_spelling = spelling.is_some();
-        let (range, word) = spelling.unwrap_or_default();
-        let area = composer.body_area(&self.m, cx.scale());
-        composer.prepare_body_menu(cx.gfx().filter(|_| pointer).map(|gfx| (gfx, area, (x, y))));
-        let item = |action, label: &str| Item::new(Pick::Spelling(range.clone(), word.clone(), action), menu::escape_access(label)).into();
-        let mut items: Vec<MarkedItem<Pick>> = Vec::new();
-        if has_spelling {
-            items.extend(crate::rte::spell::suggestions(&word).into_iter()
-                .take(6).map(|s| item(SpellAction::Replace(s.clone()), &s)));
-            items.extend([item(SpellAction::Add, "Add to dictionary"), item(SpellAction::Ignore, "Ignore")]);
-        }
-        items.extend(composer.body.context_menu().into_iter().enumerate().map(|(i, row)| {
-            let mut item = Item::new(Pick::Spelling(range.clone(), word.clone(), SpellAction::Edit(row.id)), row.label)
-                .enabled(composer.body_menu_enabled(row.id, row.enabled));
-            item.separator_before = (i == 0 && has_spelling) || row.separator_before;
-            item.into()
-        }));
-        if composer.writing_enabled {
-            let mut nodes: Vec<_> = items.into_iter().map(MarkedNode::new).collect();
-            let writing = writing::CONTEXT.iter().map(|(label, entry)| MarkedNode::new(Item::new(Pick::Writing(*entry), *label))).collect();
-            nodes.push(MarkedNode::submenu(Item::new(Pick::Writing(writing::Entry::Open), "AI writing help").sep(), writing));
-            self.menu = Some(super::winmenu::WinMenu::tree(nodes, (x, y), 180.0, cx.high_contrast()));
-        } else {
-            let mut m = Menu::new_marked(items, x, y, false).min_width(180.0);
-            m.set_high_contrast(cx.high_contrast());
-            self.menu = Some(m.into());
-        }
-        self.focus.focus(Fid::Comp(CPart::Body));
-        cx.request_redraw_all();
-        true
-    }
-
-    pub(super) fn composer_spelling(&mut self, cx: &mut Cx<'_, Msg>, range: std::ops::Range<usize>, word: &str, action: composer::SpellAction) {
-        use composer::SpellAction;
-        let Some(c) = self.composer.as_mut() else { return };
-        if c.busy.is_some() || c.body.text().get(range.clone()) != Some(word) { return; }
-        match action {
-            SpellAction::Replace(text) => {
-                c.replace_body_range(range, &text);
-                c.note.clear();
+    pub(super) fn composer_body_menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(c) = self.composer.as_mut() else { return false };
+        if !c.body.menu_open() { return false; }
+        let area = c.body_area(&self.m, cx.scale());
+        let focused = self.focus.is_focused(Fid::Comp(CPart::Body));
+        let outcome = c.body_event(cx, area, focused, event, false);
+        // The toolkit can distinguish a right press in the existing popup from one that
+        // reopened it on the body. Replace the new popup's rows once that press is accepted.
+        if outcome == AreaOutcome::Focus {
+            if let Event::Press { x, y, button: Button::Right, .. } = *event {
+                c.configure_body_menu(cx.gfx().map(|gfx| (gfx, area, (x, y))));
+                c.body.open_context_menu_at((x, y));
+                cx.request_redraw_all();
             }
-            SpellAction::Add => crate::rte::spell::add(word),
-            SpellAction::Ignore => crate::rte::spell::ignore(word),
-            SpellAction::Edit(action) => {
-                use mdshared_ui::textarea::MenuAction;
-                let changed = c.body_menu_action(action);
-                if changed && !matches!(action, MenuAction::Copy | MenuAction::SelectAll) {
-                    c.body_dirty = true;
-                    c.track_quote();
-                    c.note.clear();
+        }
+        match outcome {
+            AreaOutcome::AppMenu(id) => {
+                c.body_menu_choice_key = match event {
+                    Event::Key(key) => key.name.clone(),
+                    _ => None,
+                };
+                match c.body_menu_command(id) {
+                    Some(composer::BodyMenuAction::Edit(action)) => {
+                        if c.body_menu_action(action) {
+                            c.body_dirty = true;
+                            c.track_quote();
+                            c.note.clear();
+                            c.discard_armed = None;
+                            self.ghost_refresh();
+                        }
+                    }
+                    Some(composer::BodyMenuAction::Spelling(range, word, action)) => {
+                        c.apply_spelling(range, &word, action);
+                        self.ghost_refresh();
+                    }
+                    Some(composer::BodyMenuAction::Writing(entry)) => self.open_writing(cx, entry, false),
+                    None => {}
                 }
+                cx.request_redraw_all();
             }
+            AreaOutcome::Edited => {
+                c.body_dirty = true;
+                c.track_quote();
+                c.note.clear();
+                c.discard_armed = None;
+                self.ghost_refresh();
+            }
+            AreaOutcome::Focus => {
+                self.focus.focus(Fid::Comp(CPart::Body));
+                self.focus.pointer_used();
+            }
+            _ => {}
         }
-        cx.request_redraw_all();
+        outcome.taken()
     }
 
     pub(super) fn open_writing(&mut self, cx: &mut Cx<'_, Msg>, entry: writing::Entry, fixture: bool) {
@@ -1386,7 +1387,8 @@ impl Shell {
         if !live && !fixture { return; }
         if !c.writing_enabled && !fixture { return; }
         c.writing_enabled = true;
-        c.prepare_body_menu(None);
+        c.body.close_menu();
+        c.seal_body_edit();
         c.ghost = None;
         c.sugg = None;
         let settings = if live { crate::assistant::config::Settings::load() } else { Default::default() };
@@ -2388,8 +2390,11 @@ impl Shell {
                 let Some(c) = self.composer.as_mut() else { return "error no composer".into() };
                 c.writing_enabled = true;
                 let rect = c.parts_rect(CPart::Body);
-                if self.composer_body_menu(cx, rect.x + 183.0, rect.y + 55.0, false) { "ok".into() }
-                else { "error no composer body menu".into() }
+                c.configure_body_menu(None);
+                c.body.open_context_menu_at((rect.x + 183.0, rect.y + 55.0));
+                self.focus.focus(Fid::Comp(CPart::Body));
+                cx.request_redraw_all();
+                "ok".into()
             }
             "ai" if self.demo && demo::mockups() => {
                 let entry = match arg {

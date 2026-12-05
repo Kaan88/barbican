@@ -23,8 +23,6 @@ pub enum Pick {
     Do(Cmd),
     From(usize),
     ComposeFormat(crate::ui::composer_format::Format),
-    Spelling(std::ops::Range<usize>, String, crate::ui::composer::SpellAction),
-    Writing(crate::ui::composer_writing::Entry),
     WritingChoice(crate::ui::composer_writing::Choice, usize),
     File(crate::ui::files_page::Tool),
     FileSelection(crate::ui::files_page::Tool, Arc<crate::ui::files_page::MenuSelection>),

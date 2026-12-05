@@ -2674,8 +2674,6 @@ impl Shell {
             Pick::Do(c) => return self.mail_cmd(cx, c),
             Pick::From(i) => return self.compose_from(cx, i),
             Pick::ComposeFormat(command) => return self.composer_act(cx, super::composer::Part::Format(command)),
-            Pick::Spelling(range, word, action) => return self.composer_spelling(cx, range, &word, action),
-            Pick::Writing(entry) => return self.open_writing(cx, entry, false),
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
             Pick::File(t) => return self.files_tool(cx, t),
             Pick::FileSelection(t, selection) => return self.files_selection_tool(cx, t, &selection),
@@ -4555,6 +4553,19 @@ impl App for Shell {
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
+        if let Some(c) = self.composer.as_mut() {
+            match &event {
+                Event::Key(key) if !key.repeat => c.body_menu_choice_key = None,
+                Event::Key(key) if c.body_menu_choice_key.as_ref().is_some_and(|name| key.name.as_ref() == Some(name)) => return,
+                Event::Focus(false) => c.body_menu_choice_key = None,
+                _ => {}
+            }
+        }
+        if let Some(page) = self.cal.page.as_mut() {
+            if let Some(dialog) = page.dlg.as_mut() { dialog.observe_dropdown(&event); }
+            if let Some(editor) = page.editor.as_mut() { editor.observe_dropdown(&event); }
+            if let Some(panel) = page.task_panel.as_mut() { panel.observe_dropdown(&event); }
+        }
         self.settings_dismiss_external_popup(cx, &event);
         if matches!(event, Event::Focus(false)) {
             if !self.conv_seen(cx) { self.rx.cards.clear_read_visibility(); }
@@ -4636,6 +4647,12 @@ impl App for Shell {
             return;
         }
         if !composer_modal && self.menu_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
+        if self.menu.is_none() && !composer_modal && self.view == RailItem::Mail
+            && self.composer_body_menu_event(cx, &event)
+        {
             self.after(cx);
             return;
         }

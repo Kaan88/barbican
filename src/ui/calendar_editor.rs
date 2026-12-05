@@ -24,7 +24,7 @@ use crate::reminders::{self, EdRow, Row};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
-use super::calendar_dropdown::{self, Drop, Stop};
+use super::calendar_dropdown::{self, Drop, Route, Stop};
 use mdshared_ui::dropdown::InputOutcome;
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::datepicker::{self, CalendarHit, Date, DatePicker, Labels, Outcome, Time, TimeList};
@@ -223,6 +223,7 @@ pub struct Editor {
     first_weekday: u8,
     focus: Foc,
     drop: Option<Drop<DropKind>>,
+    dismissed_drop: Option<Drop<DropKind>>,
     hits: Vec<(EHit, Rect)>,
     hover: Option<EHit>,
     pressed: Option<EHit>,
@@ -277,7 +278,7 @@ impl Editor {
             cals: list, cal: 0, all_day: Toggle::new(false),
             start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()).with_time_list(time_list()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()).with_time_list(time_list()),
             tz: None, repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None,
-            me, first_weekday: 0, focus: Foc::Title, drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(), until_r: Rect::default(),
+            me, first_weekday: 0, focus: Foc::Title, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(), until_r: Rect::default(),
             area: Rect::default(), ptr: (0.0, 0.0), error: None, busy: false, grant_revoked: false, pending: None,
             today: NaiveDate::default(), act: EdAct::None,
         }
@@ -635,20 +636,7 @@ impl Editor {
             KeyName::Escape => { self.close_cust(false); return Act::Redraw; }
             KeyName::Enter => { if c.focus == CFoc::Until { c.until.key(name, mods, ur, area, date_of(today), &labels); } else { self.close_cust(true); } return Act::Redraw; }
             KeyName::Tab if calendar_dropdown::tab_key(name, mods) => {
-                let mut order = vec![Stop::Field(CFoc::N), Stop::Dropdown(DropKind::CUnit)];
-                if c.unit == 2 { order.push(Stop::Dropdown(DropKind::CMonth)); }
-                order.push(Stop::Dropdown(DropKind::CEnds));
-                match c.ends {
-                    1 => order.push(Stop::Field(CFoc::Until)),
-                    2 => order.push(Stop::Field(CFoc::Count)),
-                    _ => {}
-                }
-                let current = self.drop.as_ref().map_or(Stop::Field(c.focus), |d| Stop::Dropdown(d.kind));
-                let kind = match calendar_dropdown::next_stop(&order, current, mods.shift) {
-                    Stop::Field(focus) => { c.focus = focus; None }
-                    Stop::Dropdown(kind) => { c.focus = CFoc::None; Some(kind) }
-                };
-                self.drop = kind.and_then(|kind| self.dropdown_stop(kind));
+                self.cust_tab(self.drop.as_ref().map(|d| d.kind), mods.shift);
                 return Act::Redraw;
             }
             _ => {}
@@ -661,6 +649,24 @@ impl Editor {
             CFoc::None => {}
         }
         Act::Redraw
+    }
+
+    fn cust_tab(&mut self, from: Option<DropKind>, back: bool) {
+        let Some(c) = self.cust.as_mut() else { return };
+        let mut order = vec![Stop::Field(CFoc::N), Stop::Dropdown(DropKind::CUnit)];
+        if c.unit == 2 { order.push(Stop::Dropdown(DropKind::CMonth)); }
+        order.push(Stop::Dropdown(DropKind::CEnds));
+        match c.ends {
+            1 => order.push(Stop::Field(CFoc::Until)),
+            2 => order.push(Stop::Field(CFoc::Count)),
+            _ => {}
+        }
+        let current = from.map_or(Stop::Field(c.focus), Stop::Dropdown);
+        let kind = match calendar_dropdown::next_stop(&order, current, back) {
+            Stop::Field(focus) => { c.focus = focus; None }
+            Stop::Dropdown(kind) => { c.focus = CFoc::None; Some(kind) }
+        };
+        self.drop = kind.and_then(|kind| self.dropdown_stop(kind));
     }
 
     /// The custom dialog, over the editor.
@@ -947,6 +953,10 @@ impl Editor {
         (self.cust.is_some() == custom).then_some((kind, *anchor))
     }
 
+    pub(super) fn observe_dropdown(&mut self, event: &Event) {
+        Drop::observe(&mut self.drop, &mut self.dismissed_drop, event);
+    }
+
     pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> bool {
         if self.busy || self.start.is_open() || self.end.is_open() || self.cust.as_ref().is_some_and(|c| c.until.is_open()) {
             return false;
@@ -956,12 +966,20 @@ impl Editor {
             cx.request_redraw_all();
         }
         if self.drop.is_none() {
-            let Some((x, y)) = calendar_dropdown::press_point(event) else { return false };
-            let Some((kind, anchor)) = self.dropdown_at(x, y) else { return false };
-            self.drop = Some(self.dropdown_for(kind, anchor));
-            self.sug.clear();
+            if let Some((kind, anchor)) = calendar_dropdown::press_point(event).and_then(|(x, y)| self.dropdown_at(x, y)) {
+                self.drop = Some(self.dropdown_for(kind, anchor));
+                self.sug.clear();
+            }
         }
-        let Some((kind, out)) = Drop::route(&mut self.drop, cx, keyed, event) else { return false };
+        let (kind, out) = match Drop::route(&mut self.drop, &mut self.dismissed_drop, cx, keyed, event) {
+            Some(Route::Input(kind, out)) => (kind, out),
+            Some(Route::Traverse(kind, back)) => {
+                if self.cust.is_some() { self.cust_tab(Some(kind), back); }
+                else { self.tab_from(Some(kind), back); }
+                return true;
+            }
+            None => return false,
+        };
         if out == InputOutcome::Focus {
             self.pressed = None;
             if let Some(cust) = self.cust.as_mut() { cust.focus = CFoc::None; }
@@ -1104,8 +1122,12 @@ impl Editor {
     }
 
     fn tab(&mut self, back: bool) {
+        self.tab_from(self.drop.as_ref().map(|d| d.kind), back);
+    }
+
+    fn tab_from(&mut self, from: Option<DropKind>, back: bool) {
         if self.focus == Foc::Guests && !self.guest_tf.text().trim().is_empty() { self.add_guest(); }
-        let current = self.drop.as_ref().map_or(Stop::Field(self.focus), |d| Stop::Dropdown(d.kind));
+        let current = from.map_or(Stop::Field(self.focus), Stop::Dropdown);
         match calendar_dropdown::next_stop(&self.stops(), current, back) {
             Stop::Field(focus) => { self.focus = focus; self.drop = None; }
             Stop::Dropdown(kind) => { self.focus = Foc::None; self.drop = self.dropdown_stop(kind); }
