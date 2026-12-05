@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_millis(25);
 const SCRATCH_PREFIX: &str = "mdmail-claude-";
 const LEASE: &str = ".lease";
+const SWEEP_LOCK: &str = "mdmail-claude-sweep.lock";
+const PROJECT_OWNER: &str = ".mdmail-owned-project";
 const UNLEASED_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 const NOT_FOUND: &str = "Claude Code wasn't found. Set its executable path in the assistant settings.";
 
@@ -77,12 +79,19 @@ fn user_home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
+fn scratch_guard(temp: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(temp.join(SWEEP_LOCK))?;
+    file.lock()?;
+    Ok(file)
+}
+
 struct Scratch(PathBuf, Mutex<Option<fs::File>>);
 
 impl Scratch {
     fn new() -> io::Result<Self> { Self::new_in(&std::env::temp_dir()) }
 
     fn new_in(temp: &Path) -> io::Result<Self> {
+        let _claim = scratch_guard(temp)?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -98,11 +107,15 @@ impl Scratch {
             let path = temp.join(format!("{SCRATCH_PREFIX}{key}"));
             match builder.create(&path) {
                 Ok(()) => {
-                    let mut scratch = Self(path, Mutex::new(None));
-                    let lease = fs::OpenOptions::new().read(true).write(true).create_new(true).open(scratch.0.join(LEASE))?;
-                    lease.lock()?;
-                    *scratch.1.get_mut().unwrap() = Some(lease);
-                    return Ok(scratch);
+                    let lease = fs::OpenOptions::new().read(true).write(true).create_new(true).open(path.join(LEASE))
+                        .and_then(|lease| { lease.lock()?; Ok(lease) });
+                    match lease {
+                        Ok(lease) => return Ok(Self(path, Mutex::new(Some(lease)))),
+                        Err(error) => {
+                            let _ = fs::remove_dir_all(path);
+                            return Err(error);
+                        }
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -182,7 +195,6 @@ cat "$dir/ok.jsonl"
 #[derive(Default)]
 pub(super) struct Session {
     workspace: Option<Arc<Workspace>>,
-    approved_cli: Option<PathBuf>,
 }
 
 struct Workspace {
@@ -265,6 +277,28 @@ fn plain_dir(path: &Path) -> bool {
     true
 }
 
+fn owned_project(path: &Path, scratch_name: &str) -> bool {
+    if !plain_dir(path) { return false; }
+    let marker = path.join(PROJECT_OWNER);
+    fs::symlink_metadata(&marker).is_ok_and(|info| info.is_file() && info.len() == scratch_name.len() as u64)
+        && fs::read_to_string(marker).is_ok_and(|contents| contents == scratch_name)
+}
+
+fn claim_project(cwd: &Path, home: &Path) -> Option<PathBuf> {
+    let project = project_path(cwd, home)?;
+    let nonce = cwd.parent()?.file_name()?.to_str()?;
+    let projects = project.parent()?;
+    fs::create_dir_all(projects).ok()?;
+    if !plain_dir(projects) || !plain_dir(projects.parent()?) { return None; }
+    fs::create_dir(&project).ok()?; // An existing project belongs to someone else.
+    let marker = project.join(PROJECT_OWNER);
+    use std::io::Write;
+    if fs::OpenOptions::new().write(true).create_new(true).open(marker).and_then(|mut file| file.write_all(nonce.as_bytes())).is_err() {
+        return None;
+    }
+    Some(project)
+}
+
 /// Remove abandoned work sent to Claude on a previous launch. A locked scratch
 /// lease belongs to another live instance, even if it uses a different profile.
 pub(crate) fn sweep_startup() {
@@ -274,6 +308,7 @@ pub(crate) fn sweep_startup() {
 
 fn sweep(temp: &Path, home: Option<&Path>) {
     let Ok(temp) = temp.canonicalize().map(ordinary_path) else { return };
+    let Ok(_claim) = scratch_guard(&temp) else { return };
     let mut names = std::collections::HashSet::new();
     if let Ok(entries) = fs::read_dir(&temp) {
         names.extend(entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).filter(|name| scratch_name(name)));
@@ -289,7 +324,8 @@ fn sweep(temp: &Path, home: Option<&Path>) {
                     let Some((_, key)) = slug.rsplit_once(SCRATCH_PREFIX) else { continue };
                     let Some(key) = key.strip_suffix("-cwd") else { continue };
                     let name = format!("{SCRATCH_PREFIX}{key}");
-                    if scratch_name(&name) && project_path(&temp.join(&name).join("cwd"), home).as_deref() == Some(entry.path().as_path()) {
+                    if scratch_name(&name) && project_path(&temp.join(&name).join("cwd"), home).as_deref() == Some(entry.path().as_path())
+                        && owned_project(&entry.path(), &name) {
                         names.insert(name);
                     }
                 }
@@ -297,7 +333,7 @@ fn sweep(temp: &Path, home: Option<&Path>) {
         }
     }
     for name in names {
-        let scratch = temp.join(name);
+        let scratch = temp.join(&name);
         let lease = match fs::symlink_metadata(&scratch) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Ok(info) if plain_dir(&scratch) => {
@@ -317,7 +353,7 @@ fn sweep(temp: &Path, home: Option<&Path>) {
             }
             _ => continue,
         };
-        if let Some(project) = home.and_then(|home| project_path(&scratch.join("cwd"), home)).filter(|p| plain_dir(p)) {
+        if let Some(project) = home.and_then(|home| project_path(&scratch.join("cwd"), home)).filter(|p| owned_project(p, &name)) {
             let _ = fs::remove_dir_all(project);
         }
         drop(lease);
@@ -329,9 +365,7 @@ impl Workspace {
     fn new(home: Option<&Path>) -> io::Result<Arc<Self>> {
         let scratch = Scratch::new()?;
         let cwd = canonical_cwd(&scratch)?;
-        let project = home.and_then(|home| project_path(&cwd, home))
-            // Never take ownership of a preexisting transcript entry.
-            .filter(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+        let project = home.and_then(|home| claim_project(&cwd, home));
         let workspace = Arc::new(Self { scratch, cwd, project, active: Mutex::new(None), finished: Mutex::new(()),
             #[cfg(test)]
             home: home.map(Path::to_path_buf),
@@ -348,7 +382,8 @@ impl Workspace {
             if let Some(projects) = project.parent() {
                 if let Some(config) = projects.parent() {
                     if config.file_name().is_some_and(|s| s == ".claude") && projects.file_name().is_some_and(|s| s == "projects")
-                        && plain_dir(config) && plain_dir(projects) && plain_dir(project) {
+                        && plain_dir(config) && plain_dir(projects)
+                        && self.scratch.0.file_name().and_then(|name| name.to_str()).is_some_and(|name| owned_project(project, name)) {
                         let _ = fs::remove_dir_all(project);
                     }
                 }
@@ -362,32 +397,70 @@ impl Drop for Workspace {
     fn drop(&mut self) { self.cleanup(); }
 }
 
+pub(super) struct Executable {
+    path: PathBuf,
+    digest: String,
+}
+
+impl Executable {
+    fn read(path: PathBuf) -> Result<Self, ProviderError> {
+        use sha2::{Digest, Sha256};
+        let mut contents = fs::File::open(&path).map_err(io_error)?;
+        let mut hash = Sha256::new();
+        io::copy(&mut contents, &mut hash).map_err(io_error)?;
+        Ok(Self { path, digest: format!("{:x}", hash.finalize()) })
+    }
+
+    fn verify(&self) -> Result<(), ProviderError> {
+        if Self::read(self.path.clone())?.digest == self.digest { return Ok(()); }
+        Err(ProviderError::new("The Claude executable changed. Approve the new version in Assistant settings."))
+    }
+
+    fn marker(&self, root: &Path) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let path = Sha256::digest(self.path.as_os_str().as_encoded_bytes());
+        root.join(format!("{path:x}-{}", self.digest))
+    }
+}
+
+fn approval_dir() -> PathBuf { crate::config_dir().join("claude-approvals") }
+
+const NEED_APPROVAL: &str = "Approve the Claude executable with Test connection in Assistant settings.";
+
+fn authorize_in(executable: Executable, root: &Path, cancel: &Cancel, approval: Option<&mut dyn FnMut(&Path) -> bool>) -> Result<Executable, ProviderError> {
+    if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
+    let marker = executable.marker(root);
+    if fs::symlink_metadata(&marker).is_ok_and(|info| info.is_file()) { return Ok(executable); }
+    let approve = approval.ok_or_else(|| ProviderError::new(NEED_APPROVAL))?;
+    if !approve(&executable.path) { return Err(ProviderError::new("The Claude executable was not approved.")); }
+    if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
+    executable.verify()?;
+    fs::create_dir_all(root).map_err(io_error)?;
+    match fs::OpenOptions::new().write(true).create_new(true).open(marker) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(io_error(error)),
+    }
+    Ok(executable)
+}
+
 impl Session {
-    pub(super) fn authorize(&mut self, settings: &Settings, ctx: Option<&Ctx>, cancel: &Cancel) -> Result<PathBuf, ProviderError> {
-        self.authorize_with(settings, ctx, cancel, find)
+    pub(super) fn authorize(&mut self, settings: &Settings, ctx: Option<&Ctx>, cancel: &Cancel) -> Result<Executable, ProviderError> {
+        if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
+        let executable = Executable::read(find(&settings.claude_path)?)?;
+        #[cfg(test)]
+        if ctx.is_none() { return Ok(executable); } // find() accepts only explicit test fixtures in this build
+        let Some(ctx) = ctx else { return authorize_in(executable, &approval_dir(), cancel, None); };
+        let mut ask = |path: &Path| ctx.host.approve("Run this Claude executable on your computer? It will receive this conversation.",
+            Approve { report_after: false, html_links: None, name: "Claude executable", details: Some(path.to_string_lossy().into_owned()),
+                confirm_label: Some("Run executable".into()), always: true, danger: true }, cancel);
+        authorize_in(executable, &approval_dir(), cancel, Some(&mut ask))
     }
 
-    fn authorize_with(&mut self, settings: &Settings, ctx: Option<&Ctx>, cancel: &Cancel,
-        locate: impl FnOnce(&str) -> Result<PathBuf, ProviderError>) -> Result<PathBuf, ProviderError>
-    {
-        if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
-        let path = locate(&settings.claude_path)?;
-        if (!cfg!(test) || ctx.is_some()) && self.approved_cli.as_ref() != Some(&path) {
-            let ctx = ctx.ok_or_else(|| ProviderError::new("Confirm the Claude executable in an assistant chat."))?;
-            let location = path.to_string_lossy();
-            if !ctx.host.approve("Run this Claude executable on your computer? It will receive this conversation.",
-                Approve { report_after: false, html_links: None, name: "Claude executable", details: Some(location.into_owned()), confirm_label: Some("Run executable".into()), always: true, danger: true }, cancel) {
-                return Err(ProviderError::new("The Claude executable was not approved."));
-            }
-            self.approved_cli = Some(path.clone());
-        }
-        if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
-        Ok(path)
-    }
-
-    pub(super) fn run_authorized(&mut self, path: &Path, settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
+    pub(super) fn run_authorized(&mut self, executable: &Executable, settings: &Settings, provider: &Provider, system: &str, history: &[Entry],
         ctx: Option<&Ctx>, cancel: &Cancel, sink: &mut dyn Sink) -> Result<ChatOutcome, ProviderError> {
         if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
+        executable.verify()?;
         if self.workspace.is_none() {
             #[cfg(test)]
             let home: Option<PathBuf> = None;
@@ -401,7 +474,7 @@ impl Session {
         let _finished = workspace.finished.lock().unwrap_or_else(|e| e.into_inner());
         *workspace.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
         drop(live);
-        let result = run_with_path(path, workspace, settings, provider, system, history, ctx, cancel, sink);
+        let result = run_with_path(&executable.path, workspace, settings, provider, system, history, ctx, cancel, sink);
         *workspace.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
         result
     }
@@ -421,22 +494,16 @@ fn base_command(path: &Path, cwd: &Path) -> Command {
     c
 }
 
-pub fn ping(settings: &Settings, cancel: &Cancel) -> Result<(String, PathBuf), ProviderError> {
+pub fn ping(settings: &Settings, cancel: &Cancel, approval: Option<&mut dyn FnMut(&Path) -> bool>) -> Result<(String, PathBuf), ProviderError> {
     if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
-    let path = find(&settings.claude_path)?;
-    #[cfg(not(test))]
-    {
-        let _ = path;
-        Err(ProviderError::new("Confirm the Claude executable in an assistant chat before running it."))
-    }
+    let executable = Executable::read(find(&settings.claude_path)?)?;
     #[cfg(test)]
-    {
-        let version = ping_path(&path, cancel)?;
-        Ok((version, path))
-    }
+    if approval.is_none() { return Ok((ping_path(&executable.path, cancel)?, executable.path)); }
+    let executable = authorize_in(executable, &approval_dir(), cancel, approval)?;
+    executable.verify()?;
+    Ok((ping_path(&executable.path, cancel)?, executable.path))
 }
 
-#[cfg(test)]
 fn ping_path(path: &Path, cancel: &Cancel) -> Result<String, ProviderError> {
     let scratch = Scratch::new().map_err(io_error)?;
     let cwd = canonical_cwd(&scratch).map_err(io_error)?;
@@ -766,46 +833,66 @@ fn startup_sweeps_crashed_claude_files_and_preserves_live_and_unrelated_projects
     fs::create_dir_all(&temp).unwrap();
     let temp = ordinary_path(temp.canonicalize().unwrap());
     let live = Scratch::new_in(&temp).unwrap();
-    let live_project = project_path(&canonical_cwd(&live).unwrap(), &home).unwrap();
-    fs::create_dir_all(&live_project).unwrap();
+    let live_cwd = canonical_cwd(&live).unwrap();
+    let live_project = project_path(&live_cwd, &home).unwrap();
+    assert_eq!(claim_project(&live_cwd, &home), Some(live_project.clone()));
     let mut crashed = Scratch::new_in(&temp).unwrap();
-    let crashed_project = project_path(&canonical_cwd(&crashed).unwrap(), &home).unwrap();
-    fs::create_dir_all(&crashed_project).unwrap();
+    let crashed_cwd = canonical_cwd(&crashed).unwrap();
+    let crashed_project = project_path(&crashed_cwd, &home).unwrap();
+    assert_eq!(claim_project(&crashed_cwd, &home), Some(crashed_project.clone()));
     fs::write(crashed_project.join("transcript.jsonl"), "fixture").unwrap();
     fs::write(crashed.0.join("system.txt"), "fixture").unwrap();
     drop(crashed.1.get_mut().unwrap().take()); // the OS releases the lock when a process dies
     let orphan = temp.join(format!("{SCRATCH_PREFIX}{}", "a".repeat(32))).join("cwd");
-    let orphan = project_path(&orphan, &home).unwrap();
-    fs::create_dir_all(&orphan).unwrap();
+    let orphan = claim_project(&orphan, &home).unwrap();
+    let unmarked = project_path(&temp.join(format!("{SCRATCH_PREFIX}{}", "c".repeat(32))).join("cwd"), &home).unwrap();
+    fs::create_dir_all(&unmarked).unwrap();
     let unrelated = crashed_project.parent().unwrap().join(format!("unrelated-mdmail-claude-{}-cwd", "b".repeat(32)));
     fs::create_dir_all(&unrelated).unwrap();
 
     sweep(&temp, Some(&home));
     assert!(!crashed.0.exists() && !crashed_project.exists() && !orphan.exists());
-    assert!(live.0.exists() && live_project.exists() && unrelated.exists());
+    assert!(live.0.exists() && live_project.exists() && unrelated.exists() && unmarked.exists());
 }
 
 #[test]
-#[cfg(test)]
-fn a_path_discovered_claude_executable_requires_the_same_approval() {
-    use crate::assistant::tools::fake;
-    let store = fake::store();
-    let settings = Settings::default();
-    let path = PathBuf::from("path-discovered-claude");
-    let locate = |configured: &str| { assert!(configured.is_empty()); Ok(path.clone()) };
+fn startup_sweep_waits_for_new_scratch_to_finish_locking_its_lease() {
+    let fixture = TestScratch::new();
+    let temp = fixture.path().join("temp");
+    fs::create_dir(&temp).unwrap();
+    let guard = scratch_guard(&temp).unwrap();
+    let scratch = temp.join(format!("{SCRATCH_PREFIX}{}", "d".repeat(32)));
+    fs::create_dir(&scratch).unwrap();
+    let lease = fs::OpenOptions::new().read(true).write(true).create_new(true).open(scratch.join(LEASE)).unwrap();
+    let copy = temp.clone();
+    let (ping, done) = mpsc::channel();
+    let sweeper = std::thread::spawn(move || { sweep(&copy, None); ping.send(()).unwrap(); });
+    assert!(done.recv_timeout(Duration::from_millis(50)).is_err());
+    lease.lock().unwrap();
+    drop(guard);
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    sweeper.join().unwrap();
+    assert!(scratch.is_dir());
+}
+
+#[test]
+fn claude_confirmation_persists_for_one_shot_calls_and_expires_after_an_executable_change() {
+    let fixture = TestScratch::new();
+    let root = fixture.path().join("approvals");
+    let path = fixture.path().join("claude.cmd");
+    fs::write(&path, "first version").unwrap();
+    let executable = || Executable::read(path.clone()).unwrap();
     let cancel = Cancel::new();
-    let mut session = Session::default();
-
-    let denied = Arc::new(fake::TestHost::new(false));
-    let ctx = Ctx::new(&settings, denied.clone(), Arc::new(fake::mail(&store, vec![])), cancel.clone());
-    assert!(session.authorize_with(&settings, Some(&ctx), &cancel, locate).unwrap_err().message.contains("not approved"));
-    assert!(denied.asked()[0].always && denied.asked()[0].danger);
-
-    let approved = Arc::new(fake::TestHost::new(true));
-    let ctx = Ctx::new(&settings, approved.clone(), Arc::new(fake::mail(&store, vec![])), cancel.clone());
-    for _ in 0..2 { assert_eq!(session.authorize_with(&settings, Some(&ctx), &cancel, locate).unwrap(), path); }
-    assert_eq!(approved.asked().len(), 1);
-    assert_eq!(approved.asked()[0].details.as_deref(), path.to_str());
+    assert!(authorize_in(executable(), &root, &cancel, None).is_err());
+    assert!(authorize_in(executable(), &root, &cancel, Some(&mut |_| false)).is_err());
+    let first = authorize_in(executable(), &root, &cancel, Some(&mut |asked| asked == path)).unwrap();
+    assert!(authorize_in(executable(), &root, &Cancel::new(), None).is_ok());
+    let moved = fixture.path().join("moved.cmd");
+    fs::copy(&path, &moved).unwrap();
+    assert!(authorize_in(Executable::read(moved).unwrap(), &root, &cancel, None).is_err());
+    fs::write(&path, "second version").unwrap();
+    assert!(first.verify().is_err());
+    assert!(authorize_in(executable(), &root, &cancel, None).is_err());
 }
 
 #[cfg(all(test, windows))]
@@ -843,7 +930,7 @@ if (!($args -contains '--model=fixture')) { exit 9 }
     let scratch = workspace.scratch.0.clone();
     let cwd = workspace.cwd.clone();
     let project = workspace.project.clone().unwrap();
-    let mut session = Session { workspace: Some(workspace), approved_cli: None };
+    let mut session = Session { workspace: Some(workspace) };
     let settings = Settings { claude_path: cli.to_string_lossy().into_owned(), ..Settings::default() };
     let provider = Provider { id: "fixture".into(), kind: super::config::Kind::Claude, label: "Claude".into(),
         title: None, model: "fixture".into(), base_url: String::new() };

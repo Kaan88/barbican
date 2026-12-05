@@ -44,7 +44,7 @@ fn fake_cli_ping_resume_fallback_and_stdin_transcript() {
         Entry::Assistant(AssistantTurn { text: format!("earlier response {active}"), tool_calls: vec![], raw: Raw::Claude { session: Some("bad-test-session".into()) } }),
         Entry::User { text: format!("follow-up {other}") }];
     let cancel = Cancel::new();
-    assert_eq!(claude::ping(&s, &cancel).unwrap().0, "test-cli 1.0");
+    assert_eq!(claude::ping(&s, &cancel, None).unwrap().0, "test-cli 1.0");
     let mut sink = Record::default();
     let output = claude::run(&s, &p, "system", &h, None, &cancel, &mut sink).unwrap();
     assert_eq!(output.turn.text, "One\n\nTwo");
@@ -73,7 +73,7 @@ fn settings_tests_the_fake_cli_and_reports_its_version() {
     };
     let check = crate::ui::assistant_settings::Check::Connection(Kind::Claude);
     let mut progress = Vec::new();
-    let result = check.run(&mut settings, &Cancel::new(), &mut |m| progress.push(m));
+    let result = check.run(&mut settings, &Cancel::new(), &mut |m| progress.push(m), None);
     assert_eq!(progress, ["Found test-cli 1.0. Asking default…"]);
     assert_eq!(result, ("Works: test-cli 1.0, default said “OK”.".into(), true));
     assert!(std::fs::read_to_string(dir.path().join("stdin.txt")).unwrap().contains("Reply with the single word OK."));

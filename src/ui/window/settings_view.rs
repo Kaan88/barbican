@@ -837,10 +837,31 @@ impl Shell {
         page.load();
         cx.request_redraw_all();
         std::thread::spawn(move || {
+            let redact = form.clone();
+            let mut approve = |path: &std::path::Path| {
+                let shown = redact.redact(&path.to_string_lossy());
+                let (reply, answer) = std::sync::mpsc::channel();
+                let token = token.clone();
+                post::hop(move |sh, cx| {
+                    if sh.fm.ask.is_some() || !sh.settings_page.as_ref().and_then(|p| p.ai_check.as_ref())
+                        .is_some_and(|(_, cancel, current)| Arc::ptr_eq(current, &token) && !cancel.is_cancelled()) { return; }
+                    sh.ask_open(super::folder_menu::Ask::ClaudeExecutable(shown));
+                    sh.fm.claude_reply = Some(reply);
+                    cx.request_redraw_all();
+                });
+                while !cancel.is_cancelled() {
+                    match answer.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok(yes) => return yes,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                false
+            };
             let (message, ok) = check.run(&mut form, &cancel, &mut |status| {
                 let (key, token) = (key.clone(), token.clone());
                 post::hop(move |sh, cx| sh.finish_assistant_check(cx, key, &token, status, None, None));
-            });
+            }, Some(&mut approve));
             let models = (ok && check == ai_setup::Check::Models).then_some(form.anthropic_model_list);
             post::hop(move |sh, cx| sh.finish_assistant_check(cx, key, &token, message, Some(ok), models));
         });
@@ -853,7 +874,13 @@ impl Shell {
         let Some(page) = self.settings_page.as_mut() else { return };
         page.flush();
         if !page.ai_check.as_ref().is_some_and(|(_, _, t)| Arc::ptr_eq(t, token)) { return; }
-        if ok.is_some() { page.ai_check = None; }
+        if ok.is_some() {
+            page.ai_check = None;
+            if matches!(self.fm.ask, Some(super::folder_menu::Ask::ClaudeExecutable(_))) {
+                self.fm.ask = None;
+                self.fm.claude_reply = None;
+            }
+        }
         if let (Some(form), Some(models)) = (&mut page.ai_form, models) {
             form.anthropic_model_list = models;
             if let Err(e) = form.save_model_menu() {

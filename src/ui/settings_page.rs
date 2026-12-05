@@ -1916,7 +1916,7 @@ mod tests {
         assert!(button.w > 0.0);
         page.press(button.cx(), button.cy(), Mods::default(), 1);
         assert_eq!(page.release(button.cx(), button.cy()), Act::Button(test.into()));
-        let (message, ok) = ai::Check::of(test).unwrap().run(page.ai_form.as_mut().unwrap(), &Cancel::new(), &mut |_| {});
+        let (message, ok) = ai::Check::of(test).unwrap().run(page.ai_form.as_mut().unwrap(), &Cancel::new(), &mut |_| {}, None);
         page.set_ai_feedback(test.into(), &message, Some(ok));
         assert_eq!(page.ai_feedback.get(test), Some(&("401: ••• denied".into(), Some(false))));
         assert_eq!(server.requests().len(), 1);

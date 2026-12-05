@@ -990,11 +990,12 @@ pub const TEST_PROMPT: &str = "Reply with the single word OK.";
 /// `Test connection` for the OpenAI-compatible service or Anthropic, over the form's unsaved
 /// values: the text to show and whether it worked.
 pub fn test_connection(s: &Settings, kind: Kind, cancel: &Cancel) -> (String, bool) {
-    test_connection_progress(s, kind, cancel, &mut |_| {})
+    test_connection_progress(s, kind, cancel, &mut |_| {}, None)
 }
 
 pub(crate) fn test_connection_progress(
     s: &Settings, kind: Kind, cancel: &Cancel, progress: &mut dyn FnMut(String),
+    approval: Option<&mut dyn FnMut(&std::path::Path) -> bool>,
 ) -> (String, bool) {
     if let Err(message) = s.validate_provider_fields(&s.provider_redactor()) {
         return (message, false);
@@ -1009,7 +1010,7 @@ pub(crate) fn test_connection_progress(
         return (s.redact(text), false);
     };
     let version = if kind == Kind::Claude {
-        match super::claude::ping(s, cancel) {
+        match super::claude::ping(s, cancel, approval) {
             Ok((version, _)) => {
                 let version = s.redact(&version);
                 progress(s.redact(&format!("Found {version}. Asking {}…", provider.model)));
