@@ -578,7 +578,9 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
         let (st, loc, reg, pc, co) = crate::vcard::address_detail_parts(&a);
         let city = [pc.as_str(), loc.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let mut text = [st.as_str(), city.as_str(), reg.as_str(), co.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("\n");
-        if text.is_empty() { text = a["full"].as_str().or(a["fullAddress"].as_str()).unwrap_or("").to_string(); }
+        if st.trim().is_empty() {
+            if let Some(full) = crate::vcard::formatted_address(&a) { text = full.to_owned(); }
+        }
         v.push(line("ADDRESS", &lab(&a, "Address"), &text, "", ""));
     }
     for (_, u) in entries(c, "links") { v.push(line("WEB", &lab(&u, "Website"), u["uri"].as_str().unwrap_or(""), "url", "")); }
@@ -1262,6 +1264,15 @@ mod tests {
         assert_eq!(Value::Object(patch), json!({
             "addresses/postal/street":"New Road","addresses/postal/full":null,"addresses/postal/fullAddress":null
         }));
+    }
+
+    #[test]
+    fn details_and_vcard_keep_formatted_street_with_structured_city() {
+        let contact = json!({"addresses":{"a":{"full":"18 Old Road, Paris", "locality":"Paris"}}});
+        let rows = detail_lines(&contact, chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap());
+        assert_eq!(rows.iter().find(|r| r.section == "ADDRESS").unwrap().value, "18 Old Road, Paris");
+        let card = crate::vcard::generate(&[contact]);
+        assert!(card.contains("18 Old Road\\, Paris;Paris"), "{card}");
     }
 
     #[test]

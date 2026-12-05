@@ -102,11 +102,17 @@ impl ListCache {
     pub fn len(&self) -> usize { self.entries.len() }
 
     /// Rows in the selected login's cached pages, including its shared mailboxes.
-    pub fn each_login_row(&self, login: &str, mut f: impl FnMut(&Value)) {
+    pub fn each_login_row(&self, login: &str, mut f: impl FnMut(&str, &Value)) {
         for entry in &self.entries {
             let Some((scope, _)) = entry.key.split_once('\u{1}') else { continue; };
             if !crate::smart_compose::owns_cache_scope(scope, login) { continue; }
-            for row in &entry.page.emails { f(row); }
+            for row in &entry.page.emails {
+                match row["id"].as_str().and_then(crate::unified::parse_row) {
+                    Some((owner, _, _)) if owner != login => continue,
+                    Some((owner, Some(shared), _)) => f(&crate::login_store::account_scope(owner, shared), row),
+                    _ => f(scope, row),
+                }
+            }
         }
     }
     pub fn bytes(&self) -> usize { self.bytes }
@@ -190,10 +196,26 @@ mod tests {
             cache.put(key(&c.account_scope(), &filter, None, true), page(n), 0);
         }
         let mut rows = 0;
-        cache.each_login_row(client.login_key(), |_| rows += 1);
+        cache.each_login_row(client.login_key(), |_, _| rows += 1);
         assert_eq!(rows, 3);
         assert!(crate::smart_compose::owns_cache_scope(&client.account_scope(), client.login_key()));
         assert!(!crate::smart_compose::owns_cache_scope(&other.account_scope(), client.login_key()));
+    }
+
+    #[test]
+    fn unified_rows_use_their_own_scope_for_style_learning() {
+        let login = "unified-style";
+        let own = crate::login_store::account_scope(login, "primary");
+        let shared = crate::login_store::account_scope(login, "shared");
+        let mut page = page(3);
+        page.emails[0]["id"] = json!(crate::unified::row_id(login, None, "same"));
+        page.emails[1]["id"] = json!(crate::unified::row_id(login, Some("shared"), "same"));
+        page.emails[2]["id"] = json!(crate::unified::row_id("another-login", None, "same"));
+        let mut cache = ListCache::new(4, usize::MAX);
+        cache.put(key(&own, &json!({"unified":true}), None, true), page, 0);
+        let mut scopes = Vec::new();
+        cache.each_login_row(login, |scope, _| scopes.push(scope.to_owned()));
+        assert_eq!(scopes, [own, shared]);
     }
 
     #[test]
