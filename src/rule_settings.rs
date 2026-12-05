@@ -173,6 +173,30 @@ fn indexed(key: &str) -> Option<(&str, &str, usize)> {
     Some((group, field, i.parse().ok()?))
 }
 
+fn folder_action(e: &Editor, key: &str) -> Option<usize> {
+    let ("action", "folder", i) = indexed(key.strip_prefix(PREFIX)?)? else { return None };
+    let action = e.actions.get(i)?;
+    (!e.pending && matches!(action.kind.as_str(), "move" | "copy")).then_some(i)
+}
+
+pub(crate) fn folder_choices(k: &Cache, key: &str) -> Option<(Arc<()>, Vec<(String, String)>)> {
+    let e = k.rule_editor.as_ref().filter(|_| !k.rules_locked)?;
+    let i = folder_action(e, key)?;
+    let mut choices = e.folders.clone();
+    if !e.actions[i].mailbox.is_empty() { choices.push((String::new(), "Clear folder".into())); }
+    Some((e.token.clone(), choices))
+}
+
+pub(crate) fn choose_folder(k: &mut Cache, key: &str, token: &Arc<()>, folder: &str) -> bool {
+    let Some(e) = k.rule_editor.as_mut().filter(|e| !k.rules_locked && Arc::ptr_eq(&e.token, token)) else { return false };
+    let Some(i) = folder_action(e, key) else { return false };
+    if !folder.is_empty() && !e.folders.iter().any(|(id, _)| id == folder) { return false; }
+    e.actions[i].mailbox = folder.to_owned();
+    e.message.clear();
+    e.scan = None;
+    true
+}
+
 fn button(key: &str, label: &str, help: &str, text: &str) -> SettingRow {
     row("button", &format!("{PREFIX}{key}"), label, help, text, false)
 }
@@ -252,10 +276,8 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
         out.push(choice(&format!("action.kind:{i}"), "Action", &options, selected));
         match offered.get(selected).map(|&n| fx::ACTS[n].2).unwrap_or_default() {
             "folder" => {
-                let mut options = vec!["Choose a folder"];
-                options.extend(e.folders.iter().map(|f| f.1.as_str()));
-                let selected = e.folders.iter().position(|f| f.0 == a.mailbox).map_or(0, |n| n + 1);
-                out.push(choice(&format!("action.folder:{i}"), "Folder", &options, selected));
+                let caption = e.folders.iter().find(|f| f.0 == a.mailbox).map_or("Choose a folder", |f| f.1.as_str());
+                out.push(button(&format!("action.folder:{i}"), "Folder", "", caption));
             }
             "tag" => {
                 let mut options = vec!["Choose a tag"];

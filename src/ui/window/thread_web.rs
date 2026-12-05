@@ -541,7 +541,10 @@ impl Shell {
             Item::new(d(Cmd::Thread(false)), "&Collapse all").hint(":"),
         ];
         let copies = self.copy_rows(std::slice::from_ref(&id));
-        let mut nodes: Vec<_> = items.into_iter().map(mdshared_ui::submenu::MarkedNode::new).collect();
+        let mut nodes: Vec<_> = items.into_iter().map(|item| {
+            if item.id == d(Cmd::Move) { self.move_picker_node(item, std::slice::from_ref(&id)) }
+            else { mdshared_ui::submenu::MarkedNode::new(item) }
+        }).collect();
         if !copies.is_empty() {
             nodes.push(mdshared_ui::submenu::MarkedNode::submenu(
                 Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep(), copies,

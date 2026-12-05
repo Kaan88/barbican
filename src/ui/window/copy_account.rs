@@ -3,7 +3,7 @@ use super::*;
 use super::winmenu::WinMenu;
 use super::mail_transfer::{progress_for, JobKind};
 use super::reading::Cmd;
-use mdshared_ui::submenu::{ChildrenWanted, MarkedNode};
+use mdshared_ui::submenu::{ChildrenWanted, FolderRow, MarkedNode};
 use crate::{copymsg, unified};
 use std::sync::atomic::Ordering;
 
@@ -50,10 +50,15 @@ impl Shell {
     }
 
     pub(super) fn load_copy_children(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some((generation, wanted)) = self.menu.as_mut().and_then(WinMenu::take_wanted) else { return };
+        let Some((generation, wanted)) = self.menu.as_mut().and_then(WinMenu::take_wanted) else {
+            return self.install_copy_picker(cx);
+        };
         for request in wanted {
             let Pick::Do(Cmd::CopyFolders(place)) = &request.id else { continue };
             let place = place.clone();
+            let Some(WinMenu::Tree(_, state)) = self.menu.as_mut() else { return };
+            if state.copy_loads.contains_key(&place) { continue; }
+            state.copy_loads.insert(place.clone(), None);
             if self.demo {
                 let result = demo::accounts().iter().position(|a| a.id == place.account)
                     .map(|i| copymsg::folder_choices(&demo::mailboxes(i))).ok_or("Account unavailable".into());
@@ -68,20 +73,49 @@ impl Shell {
                 self.copy_folder_choices(cx, &generation, &request, place, Err("Account unavailable".into()));
             }
         }
+        self.install_copy_picker(cx);
     }
 
     fn copy_folder_choices(&mut self, cx: &mut Cx<'_, Msg>, generation: &Arc<()>, request: &ChildrenWanted<Pick>, place: copymsg::Place, result: Result<copymsg::Choices, String>) {
         let Some(WinMenu::Tree(cascade, current)) = self.menu.as_mut() else { return };
-        if !Arc::ptr_eq(current, generation) { return; }
-        let changed = match result {
-            Ok(choices) => cascade.set_children_for(&request.path, &request.id, choices.into_iter().map(|(mailbox, name, depth)| {
-                let dest = copymsg::Dest { place: place.clone(), mailbox };
-                let label = format!("{}{name}", "\u{2002}".repeat(depth));
-                MarkedNode::new(Item::new(Pick::Do(Cmd::CopyTo(dest)), menu::escape_access(&label)).icon(icons::FOLDER))
-            })),
-            Err(_) => cascade.set_failed_for(&request.path, &request.id, "Could not load folders"),
-        };
-        if changed { cx.request_redraw_all(); }
+        if !Arc::ptr_eq(&current.generation, generation) { return; }
+        match result {
+            Ok(choices) => { current.copy_loads.insert(place, Some(choices)); }
+            Err(_) => {
+                current.copy_loads.remove(&place);
+                if cascade.set_failed_for(&request.path, &request.id, "Could not load folders") {
+                    cx.request_redraw_all();
+                }
+            }
+        }
+        self.install_copy_picker(cx);
+    }
+
+    /// Lazy rows accept ordinary children only. Replace the account rows once the open
+    /// account's folders arrive, then reopen that account as a picker at the same level.
+    fn install_copy_picker(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(WinMenu::Tree(cascade, state)) = self.menu.as_mut() else { return };
+        let &[copy_index, account_index] = cascade.path() else { return };
+        if cascade.folder_picker_level().is_some() { return; }
+        let Some(accounts) = cascade.menu(1) else { return };
+        let Some(Item { id: Pick::Do(Cmd::CopyFolders(place)), .. }) = accounts.items.get(account_index) else { return };
+        if !state.copy_loads.get(place).is_some_and(Option::is_some) { return; }
+        let children: Vec<_> = accounts.items.iter().cloned().map(|item| {
+            let Pick::Do(Cmd::CopyFolders(place)) = &item.id else { return MarkedNode::new(item) };
+            let Some(Some(choices)) = state.copy_loads.get(place) else {
+                return MarkedNode::lazy(item, "Loading…").when_empty("No writable folders");
+            };
+            let rows = choices.iter().map(|(mailbox, name, depth)| {
+                let dest = copymsg::Dest { place: place.clone(), mailbox: mailbox.clone() };
+                FolderRow::new(Pick::Do(Cmd::CopyTo(dest)), name.clone(), *depth).with_icon(icons::FOLDER)
+            });
+            MarkedNode::folder_picker(item.clone(), super::reading::folder_picker(rows, None).when_empty("No writable folders"))
+        }).collect();
+        if cascade.set_children_for(&[copy_index], &Pick::Do(Cmd::CopyAccount), children) {
+            cascade.highlight(1, account_index);
+            cascade.key(&KeyName::Right);
+            cx.request_redraw_all();
+        }
     }
 
     pub(super) fn ask_copy_messages(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, dest: copymsg::Dest, expand: bool) {

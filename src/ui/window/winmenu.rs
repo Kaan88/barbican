@@ -10,9 +10,9 @@
 use super::reading::Pick;
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::menu::{Look, Menu};
+use mdshared_ui::menu::{Item, Look, Menu};
 use mdshared_ui::popup::PointerOutcome;
-use mdshared_ui::submenu::{Cascade, MarkedNode, Outcome};
+use mdshared_ui::submenu::{Cascade, FolderPicker, MarkedNode, Outcome};
 use mdshared_ui::theme::Palette;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -23,7 +23,24 @@ pub(super) const TIMER: &str = "mdmail.menu.cascade";
 
 pub(super) enum WinMenu {
     Flat(Menu<Pick>),
-    Tree(Box<Cascade<Pick>>, Arc<()>),
+    Tree(Box<Cascade<Pick>>, TreeState),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PickerOwner { Reader, Other }
+
+pub(super) struct TreeState {
+    pub generation: Arc<()>,
+    pub copy_loads: std::collections::HashMap<crate::copymsg::Place, Option<crate::copymsg::Choices>>,
+    pub standalone: Option<PickerOwner>,
+    picker_path: Option<Vec<usize>>,
+    queries: std::collections::HashMap<Vec<usize>, String>,
+}
+
+impl Default for TreeState {
+    fn default() -> Self {
+        Self { generation: Arc::new(()), copy_loads: Default::default(), standalone: None, picker_path: None, queries: Default::default() }
+    }
 }
 
 /// What a key did to the open menu.
@@ -45,13 +62,48 @@ impl WinMenu {
     /// `min_width` wide, with access keys, in high contrast or not.
     pub fn tree(nodes: Vec<MarkedNode<Pick>>, at: (f32, f32), min_width: f32, high_contrast: bool) -> WinMenu {
         let cascade = Self::cascade(nodes, Rect::new(at.0, at.1, 0.0, 0.0), min_width, high_contrast).slide_to_fit();
-        WinMenu::Tree(Box::new(cascade), Arc::new(()))
+        WinMenu::Tree(Box::new(cascade), TreeState::default())
     }
 
     /// A cascade under a toolbar button, with its right edge aligned to the button.
     pub fn tree_right(nodes: Vec<MarkedNode<Pick>>, anchor: Rect, min_width: f32, high_contrast: bool) -> WinMenu {
         let cascade = Self::cascade(nodes, anchor, min_width, high_contrast).align_right();
-        WinMenu::Tree(Box::new(cascade), Arc::new(()))
+        WinMenu::Tree(Box::new(cascade), TreeState::default())
+    }
+
+    pub fn picker(item: Item<Pick>, picker: FolderPicker<Pick>, anchor: Rect, owner: PickerOwner, high_contrast: bool) -> Self {
+        let mut cascade = Self::cascade(vec![MarkedNode::folder_picker(item, picker)], anchor, 0.0, high_contrast).align_right();
+        cascade.highlight(0, 0);
+        cascade.key(&KeyName::Right);
+        WinMenu::Tree(Box::new(cascade), TreeState { standalone: Some(owner), ..Default::default() })
+    }
+
+    pub fn picker_owner(&self) -> Option<PickerOwner> {
+        match self { Self::Tree(_, state) => state.standalone, _ => None }
+    }
+
+    pub fn folder_level(&self) -> Option<(usize, &Menu<Pick>)> {
+        let Self::Tree(c, _) = self else { return None };
+        let level = c.folder_picker_level()?;
+        Some((level, c.menu(level)?))
+    }
+
+    /// The toolkit creates a fresh field on opening a level. Restore the last query for that
+    /// opener in this cascade, keeping other folder pickers and the next popup independent.
+    pub fn sync_picker_query(&mut self) {
+        let Self::Tree(c, state) = self else { return };
+        let Some(level) = c.folder_picker_level() else {
+            state.picker_path = None;
+            return;
+        };
+        let path = c.path()[..level].to_vec();
+        let menu = c.menu_mut(level).expect("open folder picker");
+        if state.picker_path.as_ref() == Some(&path) {
+            state.queries.insert(path, menu.query().to_owned());
+        } else {
+            if let Some(query) = state.queries.get(&path) { menu.set_query(query); }
+            state.picker_path = Some(path);
+        }
     }
 
     fn cascade(nodes: Vec<MarkedNode<Pick>>, anchor: Rect, min_width: f32, high_contrast: bool) -> Cascade<Pick> {
@@ -61,7 +113,7 @@ impl WinMenu {
     pub fn take_wanted(&mut self) -> Option<(Arc<()>, Vec<mdshared_ui::submenu::ChildrenWanted<Pick>>)> {
         let WinMenu::Tree(c, generation) = self else { return None };
         let wanted = c.take_wanted();
-        (!wanted.is_empty()).then(|| (generation.clone(), wanted))
+        (!wanted.is_empty()).then(|| (generation.generation.clone(), wanted))
     }
 
     /// The first level: the menu that was opened.
@@ -227,24 +279,24 @@ impl WinMenu {
         }
     }
 
-    /// The automation's `menu-pick LABEL` on a cascade: the row of an open level whose label
-    /// starts with `label` (access marks and case left out), the innermost first. A row that
-    /// opens a submenu is rested on until it opens (`None`, and the submenu is open); any other
-    /// row is the choice.
-    /// `None`: no open row has that label; `Some(None)`: a submenu opened; `Some(Some(id))`: the
-    /// row to choose.
-    pub fn pick_label(&mut self, label: &str, now: Instant) -> Option<Option<Pick>> {
+    /// Chooses the first available row with this label prefix, starting at the innermost
+    /// open level. An opener expands its submenu even before the first layout.
+    pub fn pick_label(&mut self, label: &str) -> Option<Option<Pick>> {
         let WinMenu::Tree(c, _) = self else { return None };
         let want = label.trim().to_lowercase();
-        let found = (0..c.depth()).rev().find_map(|k| {
-            let m = c.menu(k)?;
-            m.items.iter().enumerate().position(|(i, it)| m.is_shown(i) && it.enabled && it.label.replace('&', "").to_lowercase().starts_with(&want))
-                .map(|i| (k, i, m.row_rect(i), m.items[i].id.clone()))
-        });
-        let (level, index, r, id) = found?;
-        c.pointer(r.cx(), r.cy(), now);
-        c.tick(now + std::time::Duration::from_secs(5));
-        Some(if c.path().get(level) == Some(&index) { None } else { Some(id) })
+        let (level, index) = (0..c.depth()).rev().find_map(|level| {
+            let m = c.menu(level)?;
+            m.items.iter().enumerate().position(|(i, it)| {
+                m.is_shown(i) && it.enabled && it.label.replace('&', "").to_lowercase().starts_with(&want)
+            }).map(|i| (level, i))
+        })?;
+        if c.path().get(level) == Some(&index) { return Some(None); }
+        if !c.highlight(level, index) { return None; }
+        match c.key(&KeyName::Enter) {
+            Outcome::Chosen(id) => Some(Some(id)),
+            _ if c.path().get(level) == Some(&index) => Some(None),
+            _ => None,
+        }
     }
 }
 
@@ -280,13 +332,10 @@ fn union(a: Rect, b: Rect) -> Rect {
 mod tests {
     use super::*;
     use crate::ui::window::reading::Cmd;
-    use mdshared_ui::menu::Item;
+    use mdshared_ui::submenu::FolderRow;
 
     fn tag(t: &str) -> Pick { Pick::Do(Cmd::Mail(format!("tag:{t}"))) }
 
-    /// The message menu's shape: a plain row, then Tag opening its multi-check rows beside it.
-    /// Down, Down, Right opens the tags; Enter on one keeps the menu open (and flips its mark);
-    /// Escape closes the submenu, then the menu.
     #[test]
     fn a_loading_account_gets_its_folders_inside_the_same_cascade() {
         let copy = Pick::Do(Cmd::CopyAccount);
@@ -307,11 +356,59 @@ mod tests {
         assert!(menu.take_wanted().is_none());
         menu.key(&KeyName::Left);
         let WinMenu::Tree(cascade, current) = &mut menu else { panic!("expected cascade") };
-        assert!(Arc::ptr_eq(&generation, current));
+        assert!(Arc::ptr_eq(&generation, &current.generation));
         assert!(cascade.set_children(&wanted[0].path, [MarkedNode::new(Item::new(inbox.clone(), "Inbox"))]));
         menu.key(&KeyName::Right);
         assert_eq!(menu.depth_open(), 3);
         assert!(matches!(menu.key(&KeyName::Enter), KeyOut::Chose(id, false) if id == inbox));
+    }
+
+    #[test]
+    fn a_move_level_reopens_with_its_own_query_and_live_destinations() {
+        use crate::ui::window::reading::folder_picker;
+
+        let dest = |id: &str| Pick::Do(Cmd::MoveTo { source: "work".into(), mailbox: id.into() });
+        let picker = folder_picker([
+            FolderRow::new(dest("old"), "Current", 0),
+            FolderRow::new(dest("apple"), "Café A", 1),
+            FolderRow::new(dest("coffee"), "Café Z", 0),
+            FolderRow::new(dest("other"), "Elsewhere", 0),
+        ], Some(&dest("old")));
+        let make_menu = || WinMenu::tree(vec![
+            MarkedNode::folder_picker(Item::new(Pick::Do(Cmd::Move), "&Move to"), picker.clone()),
+            MarkedNode::submenu(Item::new(Pick::Do(Cmd::Tag), "&Tag"), vec![
+                MarkedNode::new(Item::new(tag("tag"), "Tag")),
+            ]),
+        ], (0.0, 0.0), 220.0, false);
+
+        let mut m = make_menu();
+        m.key(&KeyName::Char('m'));
+        m.sync_picker_query();
+        let (_, level) = m.folder_level().expect("Move opens by access key");
+        assert!(level.items.iter().all(|it| it.id != dest("old")));
+        assert!(level.items.iter().any(|it| it.id == dest("apple")), "the current folder's child stays");
+        let key = KeyName::Char('c');
+        m.key_typed(&key, Mods::default(), Some("cafe"), false);
+        m.sync_picker_query();
+        // Navigation out of an active picker is done by the parent menu.
+        if let WinMenu::Tree(c, _) = &mut m {
+            c.highlight(0, 1);
+            c.key(&KeyName::Right);
+        }
+        m.sync_picker_query();
+        assert!(m.folder_level().is_none());
+        m.key(&KeyName::Escape);
+        m.key(&KeyName::Char('m'));
+        m.sync_picker_query();
+        let (_, level) = m.folder_level().expect("Move reopened");
+        assert_eq!(level.query(), "cafe");
+        assert_eq!(level.items.len(), 2);
+        m.key(&KeyName::End);
+        assert!(matches!(m.key(&KeyName::Enter), KeyOut::Chose(p, false) if p == dest("coffee")));
+        let mut next = make_menu();
+        next.key(&KeyName::Char('m'));
+        next.sync_picker_query();
+        assert_eq!(next.folder_level().unwrap().1.query(), "");
     }
 
     #[test]

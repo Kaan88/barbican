@@ -1016,34 +1016,38 @@ impl Shell {
         (!subject.senders.is_empty()).then_some(subject)
     }
 
-    pub(super) fn reader_rules(&mut self, cx: &mut Cx<'_, Msg>, id: &str, folders_for: Option<&str>) {
+    pub(super) fn reader_rules(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        use mdshared_ui::submenu::{FolderRow, MarkedNode};
         use quick_rules::Preset;
         let Some(subject) = self.rules_subject(id) else { self.status = "No rules are available for this sender.".into(); return; };
         let apply = |p| Pick::Do(Cmd::SaveRule(quick_rules::preset_rule(&p, &subject, &quick_rules::new_id())));
-        let items = if let Some(kind) = folders_for {
-            let folders = reader::folder_rows();
-            folders.iter().filter(|(key, _, _, role)| !key.is_empty() && !matches!(role.as_str(), "trash" | "junk" | "drafts" | "sent"))
+        let folders = reader::folder_rows();
+        let move_rule = |kind, label| {
+            let rows = folders.iter()
+                .filter(|(key, _, _, role)| !key.is_empty() && !matches!(role.as_str(), "trash" | "junk" | "drafts" | "sent"))
                 .map(|(key, name, _, _)| {
                     let path = quick_rules::sieve_path(&folders, key);
                     let folder = quick_rules::Folder { id: key.clone(), path: path.clone(), name: name.clone() };
                     let preset = match kind { "domain" => Preset::MoveDomain(folder), "list" => Preset::MoveList(folder), _ => Preset::MoveSender(folder) };
-                    Item::new(apply(preset), menu::escape_access(&path)).icon(icons::FOLDER)
-                }).collect()
-        } else {
-            let mut items = vec![
-                Item::new(Pick::Do(Cmd::RuleFolders("sender")), "Always move from sender…").icon(icons::MOVE_TO),
-                Item::new(apply(Preset::MarkRead), "Always mark as read").icon(icons::UNREAD),
-            ];
-            if subject.domain.is_some() { items.push(Item::new(Pick::Do(Cmd::RuleFolders("domain")), "Always move from sender’s domain…").icon(icons::MOVE_TO)); }
-            if subject.list_id.is_some() { items.push(Item::new(Pick::Do(Cmd::RuleFolders("list")), "Always move this mailing list…").icon(icons::MOVE_TO)); }
-            let login = mail::owner(id).unwrap_or_else(mail::view_login);
-            items.extend(crate::tags::defs_for(&login).into_iter().map(|t| {
-                let label = menu::escape_access(&format!("Always tag with {}", t.label));
-                Item::new(apply(Preset::Tag { id: t.id, name: t.label }), label).icon(icons::TAG)
-            }));
-            items
+                    FolderRow::new(apply(preset), path, 0).with_icon(icons::FOLDER)
+                });
+            MarkedNode::folder_picker(Item::new(Pick::Do(Cmd::RuleFolders(kind)), label).icon(icons::MOVE_TO),
+                super::reading::folder_picker(rows, None))
         };
-        self.mail_menu_w(cx, self.pointer, vec![id.into()], items, 265.0, false);
+        let mut nodes = vec![
+            move_rule("sender", "Always move from sender…"),
+            MarkedNode::new(Item::new(apply(Preset::MarkRead), "Always mark as read").icon(icons::UNREAD)),
+        ];
+        if subject.domain.is_some() { nodes.push(move_rule("domain", "Always move from sender’s domain…")); }
+        if subject.list_id.is_some() { nodes.push(move_rule("list", "Always move this mailing list…")); }
+        let login = mail::owner(id).unwrap_or_else(mail::view_login);
+        nodes.extend(crate::tags::defs_for(&login).into_iter().map(|t| {
+            let label = menu::escape_access(&format!("Always tag with {}", t.label));
+            MarkedNode::new(Item::new(apply(Preset::Tag { id: t.id, name: t.label }), label).icon(icons::TAG))
+        }));
+        self.set_menu_targets(vec![id.into()], false);
+        self.menu = Some(super::winmenu::WinMenu::tree(nodes, self.pointer, 265.0, cx.high_contrast()));
+        cx.request_redraw_all();
     }
 
     pub(super) fn ask_block_sender(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {

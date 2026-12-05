@@ -49,13 +49,13 @@ fn native_join(rows: &mut Vec<Value>, c: &mut Composer, name: &str, plain: bool,
     let at = c.body.text().find(first).unwrap() + first.len();
     assert_eq!(c.body.text().as_bytes()[at], b'\n');
     c.body.select_range(at..at + 1);
-    assert_eq!(c.body.key(&mut gfx, area, &KeyName::Char(','), Mods::default(), Some(", ")), Outcome::Edited);
+    assert_eq!(c.body.key_with_repeat(&mut gfx, area, &KeyName::Char(','), Mods::default(), Some(", "), false), Outcome::Edited);
     c.body_dirty = true;
     c.track_quote();
     record(rows, name, plain, c);
     let ctrl = Mods { ctrl: true, ..Mods::default() };
     for (suffix, key) in [("undo", 'z'), ("redo", 'y')] {
-        assert_eq!(c.body.key(&mut gfx, area, &KeyName::Char(key), ctrl, None), Outcome::Edited);
+        assert_eq!(c.body.key_with_repeat(&mut gfx, area, &KeyName::Char(key), ctrl, None, false), Outcome::Edited);
         c.body_dirty = true;
         c.track_quote();
         record(rows, &format!("{name} {suffix}"), plain, c);

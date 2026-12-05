@@ -3224,7 +3224,7 @@ mod tests {
         c.body.set_caret(at);
         let mut gfx = Gfx::new();
         let area = Area::new(Rect::new(0.0, 0.0, 360.0, 160.0), Face::Ui, 14.0, 1.0);
-        assert_eq!(c.body.key(&mut gfx, area, &KeyName::Backspace, Mods::default(), None), Outcome::Edited);
+        assert_eq!(c.body.key_with_repeat(&mut gfx, area, &KeyName::Backspace, Mods::default(), None, false), Outcome::Edited);
         c.body_dirty = true;
         c.track_quote();
         for undo in [false, true] {
@@ -4013,7 +4013,7 @@ mod tests {
         // Exercise the underlying editor's grouped word erase, bypassing the
         // composer guard to cover recovery from an already-applied edit.
         for _ in 0..2 {
-            assert_eq!(c.body.key(&mut gfx, area, &KeyName::Backspace, ctrl, None), Outcome::Edited);
+            assert_eq!(c.body.key_with_repeat(&mut gfx, area, &KeyName::Backspace, ctrl, None, false), Outcome::Edited);
         }
         c.body_dirty = true;
         c.track_quote();
@@ -4200,7 +4200,7 @@ mod tests {
         let area = Area::new(Rect::new(0.0, 0.0, 300.0, 100.0), Face::Ui, 14.0, 1.0);
         let key = KeyName::Delete;
         for expected in ["X\nNext", "XNext"] {
-            assert_eq!(c.body.key(&mut gfx, area, &key, Mods::default(), None), Outcome::Edited);
+            assert_eq!(c.body.key_with_repeat(&mut gfx, area, &key, Mods::default(), None, false), Outcome::Edited);
             c.body_dirty = true;
             c.sync_body();
             assert_eq!(compose::outgoing(&c.saved_form()).text, expected);
@@ -5070,7 +5070,7 @@ mod tests {
         let area = Area::new(Rect::new(0.0, 0.0, 400.0, 240.0), Face::Ui, 14.0, 1.0);
         for _ in 0..160 {
             assert!(c.edit_body(|body| {
-                body.key(&mut gfx, area, &KeyName::Char('x'), Mods::default(), Some("x")) == Outcome::Edited
+                body.key_with_repeat(&mut gfx, area, &KeyName::Char('x'), Mods::default(), Some("x"), false) == Outcome::Edited
             }));
         }
         assert_eq!(c.writing_edits.len(), 2);
@@ -5131,7 +5131,7 @@ mod tests {
         let area = Area::new(Rect::new(0.0, 0.0, 400.0, 240.0), Face::Ui, 14.0, 1.0);
         for ch in "one two".chars() {
             assert!(c.edit_body(|body| {
-                body.key(&mut gfx, area, &KeyName::Char(ch), Mods::default(), Some(&ch.to_string())) == Outcome::Edited
+                body.key_with_repeat(&mut gfx, area, &KeyName::Char(ch), Mods::default(), Some(&ch.to_string()), false) == Outcome::Edited
             }));
             assert_eq!(c.body.undo_steps(), MAX_UNDO_STEPS);
         }
@@ -5164,7 +5164,7 @@ mod tests {
         let type_word = |c: &mut Composer, gfx: &mut mdshared_ui::gfx::Gfx, word: &str| {
             for ch in word.chars() {
                 assert!(c.edit_body(|body| {
-                    body.key(gfx, area, &KeyName::Char(ch), Mods::default(), Some(&ch.to_string())) == Outcome::Edited
+                    body.key_with_repeat(gfx, area, &KeyName::Char(ch), Mods::default(), Some(&ch.to_string()), false) == Outcome::Edited
                 }));
             }
             c.body_dirty = true;
@@ -5184,7 +5184,7 @@ mod tests {
         assert_ne!(c.body.open_undo_step(), Some(first_word));
         assert_eq!(c.body.text(), format!("{leading}onetwo"));
         assert!(c.edit_body(|body| {
-            body.key(&mut gfx, area, &KeyName::Char('z'), Mods { ctrl: true, ..Mods::default() }, None) == Outcome::Edited
+            body.key_with_repeat(&mut gfx, area, &KeyName::Char('z'), Mods { ctrl: true, ..Mods::default() }, None, false) == Outcome::Edited
         }));
         c.body_dirty = true;
         assert_eq!(c.body.text(), format!("{leading}one"));
@@ -5332,7 +5332,7 @@ mod tests {
         c.body.set_caret(at + 3);
         assert!([at, at + marker.len()].contains(&c.body.caret().0));
         c.body.set_caret(at + marker.len());
-        assert_eq!(c.body.key(&mut gfx, area, &mdshared_ui::keys::KeyName::Backspace, Default::default(), None), mdshared_ui::textarea::Outcome::Edited);
+        assert_eq!(c.body.key_with_repeat(&mut gfx, area, &mdshared_ui::keys::KeyName::Backspace, Default::default(), None, false), mdshared_ui::textarea::Outcome::Edited);
         c.body_dirty = true;
         c.sync_body();
         assert!(compose::outgoing(&c.form()).inline.is_empty());
