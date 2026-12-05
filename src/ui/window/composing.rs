@@ -454,10 +454,11 @@ impl Shell {
     /// its recipients, subject, text, attachments, threading and sender; it is what the server
     /// has, so it counts as saved until edited.
     pub(super) fn compose_draft(&mut self, cx: &mut Cx<'_, Msg>, m: &serde_json::Value) {
-        if !compose::composer_draft(m) { return; }
         // already parked: it comes back from its slot (one composer per draft)
+        if let Some(id) = self.parked_rich_draft(m) { return self.resume(cx, id); }
+        if !compose::composer_draft(m) { return; }
+        if let Some(id) = self.parked_draft_message(m) { return self.resume(cx, id); }
         let account = m["__draftAccount"].as_str();
-        if let Some(id) = m["id"].as_str().and_then(|d| self.parked_with_draft(d, account)) { return self.resume(cx, id); }
         if self.composer.is_some() && compose::snapshot().draft_id() == m["id"].as_str()
             && self.same_draft_account(compose::draft_account().as_deref(), account) { return cx.request_redraw_all(); }
         if self.composer_busy(cx) { return; }
@@ -783,6 +784,7 @@ impl Shell {
                 self.recovery_done(&k.recovery, compose::draft_account().as_deref());
             }
         }
+        compose::clear_recovery_mode();
         self.refresh_protected_drafts();
         if !self.recovery_slots_pending() { self.timers.cancel(Timer::Autosave); }
         self.timers.cancel(Timer::SendWait);

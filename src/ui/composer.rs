@@ -3333,6 +3333,114 @@ mod tests {
     }
 
     #[test]
+    fn saved_rich_formatting_reopens_and_sends_with_the_flag_off() {
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let ident = json!({"email":"self@example.test"});
+        let out = crate::jmap::Outgoing {
+            rich_compose: Some(true),
+            text: "Report".into(),
+            html: Some(crate::rte::html::export(&crate::rte::model::Doc {
+                blocks: crate::rte::html::import("<h2>Report</h2>"),
+            })),
+            ..Default::default()
+        };
+        let mut draft = crate::jmap::build_email_object(&out, &ident, "drafts", true, "self@example.test").unwrap();
+        draft["id"] = json!("rich-report");
+        draft["htmlBody"] = json!([{"partId":"h","type":"text/html"}]);
+        draft["textBody"] = json!([{"partId":"t","type":"text/plain"}]);
+        let opening = {
+            let _flag_off = compose::RichEditorScope::for_mode(false);
+            let mut unmarked = draft.clone();
+            unmarked.as_object_mut().unwrap().remove(&format!("header:{}:asText", crate::jmap::RICH_DRAFT_HEADER));
+            assert!(!compose::composer_draft(&unmarked));
+            assert!(compose::composer_draft(&draft));
+            compose::start_draft(&draft).0
+        };
+        let c = Composer::new("Draft", "", &opening);
+        assert!(c.format_editor().is_some(), "saved origin enables the rich surface");
+        let sent = compose::outgoing(&c.form());
+        let wire = crate::jmap::build_email_object(&sent, &ident, "sent", false, "self@example.test").unwrap();
+        assert_eq!(wire["bodyValues"]["t"]["value"], "Report");
+        assert_eq!(wire["bodyValues"]["h"]["value"].as_str(), out.html.as_deref());
+        assert!(wire.get(format!("header:{}:asText", crate::jmap::RICH_DRAFT_HEADER)).is_none());
+        compose::reset();
+    }
+
+    #[test]
+    fn saved_html_forward_retains_the_explicit_file_after_its_quote_is_deleted() {
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let ident = json!({"email":"self@example.test"});
+        let (saved, mut draft) = {
+            let _rich = compose::RichEditorScope::enabled();
+            let source = json!({
+                "id":"original", "subject":"Chart", "from":[{"email":"sender@example.test"}],
+                "htmlBody":[{"partId":"h","type":"text/html"}],
+                "bodyValues":{"h":{"value":r#"<p>Original chart</p><img src="cid:chart">"#}},
+                "attachments":[{"cid":"chart","blobId":"chart-blob","type":"image/png","name":"Chart.png","disposition":"attachment","size":19}]
+            });
+            let opening = compose::start(compose::ComposeKind::Forward, Some(&source), "self@example.test", &[]);
+            let mut c = Composer::new("Forward", "", &opening);
+            assert!(c.replace_body_range(0..0, "Here is the chart."));
+            c.sync_body();
+            let form = c.saved_form();
+            let key = compose::content_key(&form);
+            compose::rename_attachment(0, "Renamed.png");
+            assert_ne!(compose::content_key(&form), key, "renaming an inline attachment triggers autosave");
+            let saved = compose::outgoing(&form);
+            assert_eq!(saved.forward_cid_attachments, ["chart"]);
+            assert!(saved.attachments.is_empty());
+            let draft = crate::jmap::build_email_object(&saved, &ident, "drafts", true, "self@example.test").unwrap();
+            (saved, draft)
+        };
+        let part = &draft["bodyStructure"]["subParts"][1]["subParts"][1];
+        assert_eq!(part["name"], "Renamed.png");
+        assert_eq!(part["blobId"], "chart-blob");
+        let mut part = part.clone();
+        part["size"] = json!(19);
+        draft["attachments"] = json!([part]);
+        draft["id"] = json!("saved-forward");
+        draft["htmlBody"] = json!([{"partId":"h","type":"text/html"}]);
+        draft["textBody"] = json!([{"partId":"t","type":"text/plain"}]);
+        draft["keywords"]["$draft"] = json!(true);
+        let header = crate::jmap::RICH_DRAFT_HEADER;
+        let value = draft.as_object_mut().unwrap().remove(&format!("header:{header}:asText")).unwrap();
+        draft["headers"] = json!([{"name":header, "value":value}]);
+
+        let opening = {
+            let _flag_off = compose::RichEditorScope::for_mode(false);
+            assert!(compose::composer_draft(&draft), "reopen saved origin with the flag off: {draft}");
+            compose::start_draft(&draft).0
+        };
+        assert!(compose::rich_editor_enabled());
+        assert_eq!(compose::attachment_name(0).as_deref(), Some("Renamed.png"));
+        let mut c = Composer::new("Draft", "", &opening);
+        let body = c.body.text();
+        let quote = body.find("Original chart").unwrap();
+        assert!(c.replace_body_range(quote..body.len(), ""));
+        c.sync_body();
+        let sent = compose::outgoing(&c.form());
+        let wire = crate::jmap::build_email_object(&sent, &ident, "sent", false, "self@example.test").unwrap();
+        assert!(wire.get(format!("header:{header}:asText")).is_none());
+        assert!(wire["bodyValues"]["t"]["value"].as_str().unwrap().starts_with("Here is the chart."));
+        assert!(!wire["bodyValues"]["h"]["value"].as_str().unwrap().contains("cid:chart"));
+        let parts = wire["bodyStructure"]["subParts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["disposition"], "attachment");
+        assert_eq!(parts[1]["name"], "Renamed.png");
+        assert_eq!(parts[1]["blobId"], "chart-blob");
+
+        let recovered = crate::recovery::Entry::from_outgoing("forward", "login", "Forward", "", 0, &saved).to_outgoing();
+        assert_eq!(recovered.forward_cid_attachments, ["chart"]);
+        let recovery_wire = crate::jmap::build_email_object(&recovered, &ident, "drafts", true, "self@example.test").unwrap();
+        assert_eq!(crate::jmap::rich_draft_attachments(&recovery_wire).unwrap(), ["chart"]);
+        compose::reset();
+    }
+
+    #[test]
     fn last_empty_quote_line_matches_preview_and_sent_plain_text() {
         use crate::rte::{self, model::{Block, Doc, Kind}};
         use serde_json::json;
@@ -3903,6 +4011,26 @@ mod tests {
         let html = sent.html.unwrap();
         assert!(!html.contains("href=\"https://example.test/report\""));
         assert!(html.contains("href=\"https://example.test/cell\""));
+    }
+
+    #[test]
+    fn typing_at_a_link_label_end_keeps_the_link_and_protects_the_address() {
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        compose::reset();
+        crate::rte::set_doc(crate::rte::model::Doc { blocks: crate::rte::html::import(
+            r#"<p><a href="https://example.test/report">Report</a></p><table><tr><td>Keep</td></tr></table>"#) });
+        let mut c = Composer::new("Draft", "", &compose::Opening::default());
+        let at = c.body.text().find(" <https://").unwrap();
+        assert!(!c.replace_body_range(at + 1..at + 1, "X"));
+        assert!(c.replace_body_range(at..at, "s"));
+        c.sync_body();
+        let sent = compose::outgoing(&c.form());
+        assert!(sent.text.starts_with("Reports <https://example.test/report>"), "{}", sent.text);
+        let html = sent.html.unwrap();
+        assert!(html.contains(r#"<a href="https://example.test/report""#) && html.contains(">Reports</a>"), "{html}");
+        assert!(html.contains("<td ") && html.contains(">Keep</td>"), "{html}");
     }
 
     #[test]

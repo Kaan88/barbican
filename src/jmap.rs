@@ -3111,6 +3111,8 @@ pub struct Attachment {
 pub struct Outgoing {
     /// The CID semantics used to build this draft, including recovered drafts.
     pub rich_compose: Option<bool>,
+    /// Related parts that also have an explicit attachment row in this draft.
+    pub forward_cid_attachments: Vec<String>,
     /// The recovery entry that identifies this edit across retries and restarts.
     pub operation_scope: Option<String>,
     /// The mail account holding this draft and its attachment blobs, if scoped.
@@ -3168,6 +3170,15 @@ pub(crate) fn unique_inline(parts: impl Iterator<Item = (String, Attachment)>) -
 /// back by `compose::missing_mark`). Only drafts get it: a send builds its message afresh.
 pub const MISSING_HEADER: &str = "X-Mdmail-Missing-Attachments";
 pub(crate) const SIGNATURE_HEADER: &str = "X-Mdmail-Draft-Signature";
+pub(crate) const RICH_DRAFT_HEADER: &str = "X-Mdmail-Rich-Draft";
+
+pub(crate) fn rich_draft_attachments(message: &Value) -> Option<Vec<String>> {
+    let header = message[format!("header:{RICH_DRAFT_HEADER}:asText")].as_str().map(str::to_owned)
+        .or_else(|| crate::reader::header(message["headers"].as_array()?, RICH_DRAFT_HEADER))?;
+    let encoded: String = header.trim().strip_prefix("v1:")?.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 /// The Email/set create object for a message (a draft or a message to send).
 pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, draft: bool, username: &str) -> R<Value> {
@@ -3188,6 +3199,12 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
     if !o.in_reply_to.is_empty() { email["inReplyTo"] = json!(o.in_reply_to); }
     if !o.references.is_empty() { email["references"] = json!(o.references); }
     if draft {
+        if o.rich_compose == Some(true) {
+            let bytes = serde_json::to_vec(&o.forward_cid_attachments).map_err(|err| err.to_string())?;
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            let chunks = encoded.as_bytes().chunks(60).map(|chunk| std::str::from_utf8(chunk).unwrap()).collect::<Vec<_>>();
+            email[format!("header:{RICH_DRAFT_HEADER}:asText")] = json!(format!("v1:{}", chunks.join(" ")));
+        }
         if let Some((start, end)) = o.draft_signature {
             email[format!("header:{SIGNATURE_HEADER}:asText")] = json!(format!("{start}-{end}"));
         }

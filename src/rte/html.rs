@@ -1014,7 +1014,7 @@ pub(crate) fn partial_link_suffix(doc: &Doc, body: &str, edit: std::ops::Range<u
             let link = block.start + link;
             let (start, end) = (block.start + suffix.start, block.start + suffix.end);
             inside_suffix |= if edit.is_empty() {
-                (start..end).contains(&edit.start)
+                start < edit.start && edit.start < end
             } else {
                 // An entire displayed link may be removed in one action.
                 edit.start < end && edit.end > start && !(edit.start <= link && edit.end >= end)
@@ -1534,9 +1534,15 @@ pub(crate) fn remove_cid_uses(doc: &mut Doc, removed: impl Fn(&str) -> bool) {
                 *block = Block::para(label);
                 block.signature = signature;
             }
-            Kind::Quoted { html, .. } => {
-                if let std::borrow::Cow::Owned(rewritten) = rewrite_cid_urls(html, |cid| removed(cid).then(String::new)) {
+            Kind::Quoted { html, text, .. } => {
+                let mut dangling = std::collections::HashSet::new();
+                let rewritten = rewrite_cid_urls(html, |cid| removed(cid).then(|| {
+                    dangling.insert(cid.to_owned());
+                    String::new()
+                }));
+                if let std::borrow::Cow::Owned(rewritten) = rewritten {
                     *html = rewritten;
+                    *text = remove_cid_suffixes(text, &dangling);
                 }
             }
             _ => {}
@@ -1547,6 +1553,16 @@ pub(crate) fn remove_cid_uses(doc: &mut Doc, removed: impl Fn(&str) -> bool) {
             }
         }
     }
+}
+
+/// Strip only derived address suffixes for removed references, leaving authored CID text alone.
+pub(crate) fn remove_cid_suffixes(text: &str, removed: &std::collections::HashSet<String>) -> String {
+    static SUFFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    SUFFIX.get_or_init(|| regex::Regex::new(r" <([^<>\r\n]+)>").unwrap())
+        .replace_all(text, |m: &regex::Captures<'_>| {
+            if rich_cid_url(&m[1]).is_some_and(|cid| removed.contains(cid.as_ref())) { String::new() }
+            else { m[0].to_owned() }
+        }).into_owned()
 }
 
 pub fn image_cids(html: &str) -> Vec<String> {

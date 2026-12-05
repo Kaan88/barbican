@@ -789,6 +789,7 @@ impl Shell {
                 draft_id: out.replaces_draft.clone(), draft_account: out.mail_account.clone(), quoted_inline,
             });
             compose::set_recovery_mode(e.rich_origin);
+            if e.rich_origin { compose::restore_inline_attachment_rows(&out.forward_cid_attachments); }
             compose::restore_sub_address(e.sub_address.clone());
             compose::commit_rich_document(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
@@ -857,6 +858,15 @@ impl Shell {
     pub(super) fn parked_with_draft(&self, draft: &str, account: Option<&str>) -> Option<u64> {
         self.dock.slots.iter().find(|s| s.state.draft_id() == Some(draft)
             && self.same_draft_account(s.state.draft_account(), account)).map(|s| s.id)
+    }
+
+    pub(super) fn parked_draft_message(&self, message: &Value) -> Option<u64> {
+        self.parked_with_draft(message["id"].as_str()?, message["__draftAccount"].as_str())
+    }
+
+    pub(super) fn parked_rich_draft(&self, message: &Value) -> Option<u64> {
+        let id = self.parked_draft_message(message)?;
+        self.dock.slots.iter().any(|s| s.id == id && s.out.rich_compose == Some(true)).then_some(id)
     }
 
     /// Quitting: every parked draft the server lacks is saved (true when any must be waited for).
@@ -1044,6 +1054,35 @@ fn toast_bottom(h: f32, dock_top: Option<f32>, footer_top: Option<f32>, least: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_rich_draft_prefers_its_live_parked_state_scoped_to_the_draft_account() {
+        let _default = compose::RichEditorScope::for_mode(false);
+        let mut shell = Shell::new(true);
+        let id = "parked-rich";
+        let account = "drafts-account";
+        let mut message = json!({"id": id, "__draftAccount": account, "keywords":{"$draft":true},
+            "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p><strong>Rich content</strong></p>"}}});
+        assert!(!compose::composer_draft(&message));
+        let comp = Composer::new("Draft", "", &compose::Opening::default());
+        compose::set_recovered(compose::Recovered { in_reply_to: vec![], references: vec![], answering: None,
+            forwarding: false, attachments: vec![], draft_id: Some(id.into()), draft_account: Some(account.into()), quoted_inline: vec![] });
+        compose::set_recovery_mode(true);
+        shell.dock.slots.push(Slot { id: 6, comp, state: compose::snapshot(), doc: crate::rte::doc(), key: 0,
+            out: jmap::Outgoing { rich_compose: Some(true), ..Default::default() },
+            save: Save::Saved, then: Then::Stay, reply: None });
+        compose::clear_recovery_mode();
+        assert_eq!(shell.parked_rich_draft(&message), Some(6));
+        message["__draftAccount"] = json!("other-account");
+        assert_eq!(shell.parked_rich_draft(&message), None);
+        drop(_default);
+        assert_eq!(compose::rich_editor_enabled(), compose::configured_editor_mode(),
+            "closing the active composer releases its restored mode");
+        compose::restore(shell.dock.slots.pop().unwrap().state);
+        assert!(compose::rich_editor_enabled(), "the parked composer still owns its origin");
+        compose::reset();
+    }
 
     #[test]
     fn upload_landing_before_parked_save_does_not_count_an_inline_file_as_replaced() {

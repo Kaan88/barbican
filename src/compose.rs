@@ -68,6 +68,12 @@ impl State {
         }
     }
 
+    fn inline_attachment_rows(&self, inline: &[(String, Attachment)]) -> Vec<String> {
+        inline.iter().filter(|(cid, _)| self.forward_cid_attachments.contains(cid)
+            && self.promoted_links.iter().any(|(id, _)| id == cid))
+            .map(|(cid, _)| cid.clone()).collect()
+    }
+
     fn retained_inline(&self, doc: &Doc) -> Vec<(String, Attachment)> {
         retained_inline_of(doc, &self.quoted_inline).into_iter()
             .filter(|(cid, part)| self.removed_link_parts.get(cid) != Some(part)).collect()
@@ -890,7 +896,7 @@ pub fn is_plain_draft(m: &Value) -> bool {
 /// from a reply (its quote is the blockquote `rte::html::export` writes: the composer takes it
 /// out of the text, and the text it shows is the rest).
 pub fn composer_draft(m: &Value) -> bool {
-    let rich = configured_editor_mode();
+    let rich = crate::jmap::rich_draft_attachments(m).is_some() || configured_editor_mode();
     let _mode = RichEditorScope::for_mode(rich);
     composer_draft_with_editor(m, rich)
 }
@@ -1068,6 +1074,9 @@ pub fn draft_priority(m: &Value) -> i8 {
 /// (`rte::set_image_bytes`).
 pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     reset();
+    let rich_attachments = crate::jmap::rich_draft_attachments(m);
+    if rich_attachments.is_some() { set_recovery_mode(true); }
+    let _mode = rich_attachments.as_ref().map(|_| RichEditorScope::for_mode(true));
     ST.with(|s| s.borrow_mut().sig_done = true);
     let from = &m["from"][0];
     let draft_from = from["email"].as_str().map(|e| (from["name"].as_str().unwrap_or("").to_string(), e.to_string()));
@@ -1105,8 +1114,12 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.attachments = plan.attachments;
-        s.saved_attachment_count = s.attachments.len();
         s.quoted_inline = retained;
+        if let Some(cids) = rich_attachments {
+            s.forward_cid_attachments.extend(cids);
+            s.add_forward_attachment_rows();
+        }
+        s.saved_attachment_count = s.attachments.len();
         s.reopened = true;
         s.draft_id = m["id"].as_str().map(String::from);
         s.draft_account = m["__draftAccount"].as_str().map(String::from);
@@ -1205,6 +1218,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
         Outgoing {
             operation_scope: None,
             rich_compose: Some(rich_editor_enabled()),
+            forward_cid_attachments: s.inline_attachment_rows(&inline),
             mail_account: s.draft_account.clone(),
             from: from_email,
             // contact groups go out as their members, IDN domains in ASCII form
@@ -1276,6 +1290,10 @@ pub fn content_key(f: &Fields) -> u64 {
     (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
     for attachment in &o.attachments { (&attachment.name, &attachment.mime, attachment.size, &attachment.blob_id).hash(&mut h); }
     for (cid, attachment) in &o.inline { (cid, &attachment.blob_id).hash(&mut h); }
+    if o.rich_compose == Some(true) {
+        for (_, attachment) in &o.inline { (&attachment.name, &attachment.mime, attachment.size).hash(&mut h); }
+        o.forward_cid_attachments.hash(&mut h);
+    }
     (&o.keywords, o.read_receipt, o.priority, o.classification, &o.missing_attachments, &o.missing_files, o.draft_signature).hash(&mut h);
     h.finish()
 }
@@ -2413,6 +2431,7 @@ impl Snapshot {
             out.html = Some(rte::html::export(&body));
             out.inline = self.0.message_inline(&body);
         }
+        out.forward_cid_attachments = self.0.inline_attachment_rows(&out.inline);
         out.attachments = self.0.regular_attachments(&out.inline).map(|(_, part)| part.clone()).collect();
     }
     pub fn attachment_count(&self) -> usize { self.0.attachments.len() }
@@ -2466,6 +2485,20 @@ pub fn set_recovered(r: Recovered) {
 pub(crate) fn set_recovery_mode(rich: bool) {
     ST.with(|state| state.borrow_mut().recovery_mode = Some(rich));
     RECOVERY_MODE.with(|mode| mode.set(Some(rich)));
+}
+
+pub(crate) fn clear_recovery_mode() {
+    ST.with(|state| state.borrow_mut().recovery_mode = None);
+    RECOVERY_MODE.with(|mode| mode.set(None));
+}
+
+pub(crate) fn restore_inline_attachment_rows(cids: &[String]) {
+    ST.with(|state| {
+        let mut state = state.borrow_mut();
+        state.forward_cid_attachments.extend(cids.iter().cloned());
+        state.add_forward_attachment_rows();
+        state.saved_attachment_count = state.attachments.len();
+    });
 }
 
 /// Forget the identity list (another account's, or one about to be read again).

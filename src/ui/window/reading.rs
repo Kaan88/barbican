@@ -386,7 +386,7 @@ impl Shell {
     pub(super) fn message_is_draft(&self, id: &str) -> bool {
         if !self.draft_is_ours(id) { return false; }
         match self.rx.msg.as_deref().filter(|m| m["id"] == id) {
-            Some(message) => activates_draft(OpenMode::Activate, message),
+            Some(message) => activates_draft(OpenMode::Activate, message, || self.parked_rich_draft(message).is_some()),
             None => mail::email(id).is_some_and(|m| m["keywords"]["$draft"] == true),
         }
     }
@@ -404,7 +404,8 @@ impl Shell {
             // login's own account (a unified row of another login or a shared account would be
             // saved and sent through this one). Rich drafts stay in the reader so their formatting
             // and inline images are preserved.
-            Ok((m, _, _)) if activates_draft(mode, &m) && self.composer.is_none() && self.view == RailItem::Mail
+            Ok((m, _, _)) if activates_draft(mode, &m, || self.parked_rich_draft(&m).is_some())
+                && self.composer.is_none() && self.view == RailItem::Mail
                 && self.draft_is_ours(id) => {
                 self.reader_closed();
                 self.compose_draft(cx, &m);
@@ -2380,8 +2381,8 @@ fn tag_of(id: &Pick) -> Option<String> {
 /// Whether the message `m` has tag `tag` (its `$label:` keyword).
 fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| m["keywords"][format!("$label:{tag}").as_str()].as_bool() == Some(true)) }
 
-fn activates_draft(mode: OpenMode, message: &Value) -> bool {
-    mode == OpenMode::Activate && message["keywords"]["$draft"] == true && crate::compose::composer_draft(message)
+fn activates_draft(mode: OpenMode, message: &Value, parked: impl FnOnce() -> bool) -> bool {
+    mode == OpenMode::Activate && message["keywords"]["$draft"] == true && (parked() || crate::compose::composer_draft(message))
 }
 
 fn reader_seen_action(seen: bool) -> (&'static str, &'static str) {
@@ -2399,8 +2400,8 @@ fn update_reader_seen_row(items: &mut [Item<Pick>], seen: bool) {
 #[test]
 fn layout_preview_keeps_an_editable_draft_in_the_reader() {
     let draft = json!({"keywords": {"$draft":true}, "textBody":[{"partId":"1","type":"text/plain"}]});
-    assert!(activates_draft(OpenMode::Activate, &draft));
-    assert!(!activates_draft(OpenMode::LayoutPreview, &draft));
+    assert!(activates_draft(OpenMode::Activate, &draft, || false));
+    assert!(!activates_draft(OpenMode::LayoutPreview, &draft, || false));
 }
 
 #[cfg(test)]
