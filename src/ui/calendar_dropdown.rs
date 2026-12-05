@@ -1,7 +1,7 @@
 //! The calendar forms' dropdown fields. The surrounding form owns the chosen value and layout.
-use mdshared_ui::dropdown::{self, Dropdown, InputOutcome, Look};
+use mdshared_ui::dropdown::{self, Dropdown, FocusAfter, InputOutcome, Look, Outcome};
 use mdshared_ui::gfx::{Painter, Rect, Rgb};
-use mdshared_ui::host::{Button, Cx, Event};
+use mdshared_ui::host::{Button, Cx, Event, KeyPress};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::Palette;
 
@@ -9,6 +9,11 @@ pub(super) struct Drop<K> {
     pub kind: K,
     anchor: Rect,
     widget: Dropdown<usize>,
+}
+
+pub(super) enum Route<K> {
+    Input(K, InputOutcome<usize>),
+    Traverse(K, bool),
 }
 
 impl<K> Drop<K> {
@@ -36,23 +41,56 @@ impl<K> Drop<K> {
         self.widget.set_field(anchor);
     }
 
-    /// The toolkit may change a closed dropdown's selection while navigating it. These fields
-    /// require a visible list before a key can choose, since choosing can save or remove data.
+    /// A Tab dismissal can move focus away from this ephemeral field. Keep its widget
+    /// until the toolkit's dismissal latch clears, so the next field cannot take the repeat.
+    pub fn observe(active: &mut Option<Self>, dismissed: &mut Option<Self>, event: &Event) {
+        if let Some(drop) = active.as_mut().filter(|d| d.widget.has_pending_dismissal()) {
+            drop.widget.observe_key_event(event);
+        }
+        if let Some(drop) = dismissed {
+            drop.widget.observe_key_event(event);
+            if !drop.widget.has_pending_dismissal() { *dismissed = None; }
+        }
+    }
+
     pub fn route<M: 'static>(
-        active: &mut Option<Self>, cx: &mut Cx<'_, M>, keyed: bool, event: &Event,
-    ) -> Option<(K, InputOutcome<usize>)>
-    where K: Clone {
+        active: &mut Option<Self>, dismissed: &mut Option<Self>, cx: &mut Cx<'_, M>,
+        keyed: bool, event: &Event,
+    ) -> Option<Route<K>>
+    where K: Clone + PartialEq {
+        if let (Some(drop), Event::Key(k)) = (dismissed.as_mut(), event) {
+            if k.name == Some(KeyName::Tab) {
+                let result = drop.widget.key_with_repeat(drop.anchor, &KeyName::Tab, k.mods, k.repeat);
+                if result.outcome == Outcome::None {
+                    return Some(Route::Input(drop.kind.clone(), InputOutcome::Taken));
+                }
+            }
+        }
         let drop = active.as_mut()?;
         let was_open = drop.is_open();
-        let outcome = match key_gate(was_open, keyed, event) {
-            Some(outcome) => outcome,
-            None => drop.widget.input_event(cx, drop.anchor, keyed, event),
-        };
         let kind = drop.kind.clone();
-        // The toolkit closes an open list on Tab. The form still needs the current stop to
-        // continue its own traversal from that field.
-        if keyed && is_tab(event) {
-            return Some((kind, InputOutcome::Unused));
+        let outcome = match event {
+            Event::Key(KeyPress { name: Some(name), mods, repeat, .. })
+                if was_open || *name == KeyName::Escape && drop.widget.has_pending_dismissal() =>
+            {
+                let result = drop.widget.key_with_repeat(drop.anchor, name, *mods, *repeat);
+                if matches!(result.after, FocusAfter::Next | FocusAfter::Previous) {
+                    *dismissed = active.take();
+                    cx.request_redraw_all();
+                    return Some(Route::Traverse(kind, result.after == FocusAfter::Previous));
+                }
+                match result.outcome {
+                    Outcome::Unused => InputOutcome::Unused,
+                    Outcome::None => InputOutcome::Taken,
+                    Outcome::Changed(index) => InputOutcome::Chosen(index),
+                    _ => InputOutcome::Redraw,
+                }
+            }
+            _ => key_gate(was_open, keyed, event)
+                .unwrap_or_else(|| drop.widget.input_event(cx, drop.anchor, keyed, event)),
+        };
+        if outcome == InputOutcome::Focus && dismissed.as_ref().is_some_and(|d| d.kind == kind) {
+            *dismissed = None;
         }
         if finished(was_open, drop.is_open(), keyed, event, &outcome) {
             *active = None;
@@ -60,7 +98,7 @@ impl<K> Drop<K> {
         } else if let Some(menu) = drop.widget.menu_mut() {
             menu.set_high_contrast(cx.high_contrast());
         }
-        Some((kind, outcome))
+        Some(Route::Input(kind, outcome))
     }
 
     pub fn draw_menu(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
@@ -71,10 +109,6 @@ impl<K> Drop<K> {
 
 pub(super) fn tab_key(name: &KeyName, mods: Mods) -> bool {
     *name == KeyName::Tab && !mods.ctrl && !mods.control && !mods.alt
-}
-
-fn is_tab(event: &Event) -> bool {
-    matches!(event, Event::Key(k) if k.name.as_ref().is_some_and(|name| tab_key(name, k.mods)))
 }
 
 fn opens_on(key: &KeyName, mods: Mods) -> bool {
@@ -102,11 +136,11 @@ fn key_gate(open: bool, keyed: bool, event: &Event) -> Option<InputOutcome<usize
 
 fn finished(was_open: bool, open: bool, keyed: bool, event: &Event, out: &InputOutcome<usize>) -> bool {
     // A key can close the menu by committing even when the selection is unchanged.
-    if was_open && keyed && matches!(event, Event::Key(k) if !matches!(k.name, Some(KeyName::Tab))) {
+    if was_open && keyed && matches!(event, Event::Key(_)) {
         return false;
     }
     !open && (was_open
-        || keyed && matches!(event, Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::F(6))))
+        || keyed && matches!(event, Event::Key(k) if !k.repeat && matches!(k.name, Some(KeyName::Escape | KeyName::F(6))))
         || matches!(event, Event::Release { button: Button::Left, .. }) && *out == InputOutcome::Redraw
         || matches!(event, Event::PressLost { button: Button::Left }))
 }
@@ -152,7 +186,6 @@ pub(super) fn draw_placeholder(p: &mut Painter, pal: &Palette, r: Rect, text: &s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdshared_ui::host::KeyPress;
 
     fn key(name: KeyName, mods: Mods, repeat: bool) -> Event {
         Event::Key(KeyPress { name: Some(name), mods, text: None, repeat })
@@ -195,6 +228,8 @@ mod tests {
         assert_eq!(key_gate(false, true, &key(KeyName::Char('w'), Mods::default(), false)), Some(InputOutcome::Taken));
         assert_eq!(key_gate(false, true, &enter), None, "Enter reaches the dropdown to reopen it");
         assert!(finished(false, false, true, &escape, &redraw));
+        let held = key(KeyName::Escape, Mods::default(), true);
+        assert!(!finished(false, false, true, &held, &InputOutcome::Taken));
         assert!(!finished(false, true, true, &enter, &redraw));
     }
 
@@ -240,7 +275,7 @@ mod tests {
             assert!(drop.widget.open_menu(rect).is_some());
             drop.widget.key(rect, &KeyName::Down, Mods::default());
             assert_eq!(drop.widget.menu().unwrap().hover, Some(1));
-            assert!(matches!(drop.widget.key(rect, &KeyName::Tab, mods), dropdown::Outcome::Closed));
+            assert!(matches!(drop.widget.key_with_repeat(rect, &KeyName::Tab, mods, false).outcome, dropdown::Outcome::Closed));
             assert_eq!(drop.widget.selected(), Some(0));
             assert!(!drop.is_open());
         }

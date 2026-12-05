@@ -17,7 +17,7 @@ use crate::cal_fmt::DateFmt;
 use mdshared_ui::controls::checkbox::{self, State};
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::ChoiceLook;
-use super::calendar_dropdown::{self, Drop};
+use super::calendar_dropdown::{self, Drop, Route};
 use mdshared_ui::dropdown::InputOutcome;
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
@@ -305,6 +305,7 @@ pub struct Dlg {
     pub hover: Option<DHit>,
     pressed: Option<DHit>,
     drop: Option<Drop<DHit>>,
+    dismissed_drop: Option<Drop<DHit>>,
     card: Rect,
 }
 
@@ -335,7 +336,7 @@ fn wrap(p: &mut Painter, size: f32, text: &str, w: f32) -> Vec<String> {
 fn swatch(hex: &str) -> Rgb { crate::calendar::hex_color(hex).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or([0x3b, 0x82, 0xf6]) }
 
 impl Dlg {
-    pub fn new(d: Dialog) -> Dlg { Dlg { d, hits: vec![], hover: None, pressed: None, drop: None, card: Rect::default() } }
+    pub fn new(d: Dialog) -> Dlg { Dlg { d, hits: vec![], hover: None, pressed: None, drop: None, dismissed_drop: None, card: Rect::default() } }
 
     fn hit(&self, x: f32, y: f32) -> Option<DHit> { self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone()) }
 
@@ -472,6 +473,10 @@ impl Dlg {
             .and_then(|(_, r)| self.dropdown_for(&hit, *r));
     }
 
+    pub(super) fn observe_dropdown(&mut self, event: &Event) {
+        Drop::observe(&mut self.drop, &mut self.dismissed_drop, event);
+    }
+
     pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> bool {
         if self.busy() { return false; }
         if self.drop.as_ref().is_some_and(|d| calendar_dropdown::leaves(d, event)) {
@@ -479,11 +484,17 @@ impl Dlg {
             cx.request_redraw_all();
         }
         if self.drop.is_none() {
-            let Some((x, y)) = calendar_dropdown::press_point(event) else { return false };
-            let Some((kind, anchor)) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)) else { return false };
-            self.drop = self.dropdown_for(kind, *anchor);
+            if let Some((kind, anchor)) = calendar_dropdown::press_point(event)
+                .and_then(|(x, y)| self.hits.iter().rev().find(|(_, r)| r.contains(x, y)))
+            {
+                self.drop = self.dropdown_for(kind, *anchor);
+            }
         }
-        let Some((kind, out)) = Drop::route(&mut self.drop, cx, keyed, event) else { return false };
+        let (kind, out) = match Drop::route(&mut self.drop, &mut self.dismissed_drop, cx, keyed, event) {
+            Some(Route::Input(kind, out)) => (kind, out),
+            Some(Route::Traverse(_, back)) => { self.tab(true, back); return true; }
+            None => return false,
+        };
         if out == InputOutcome::Focus {
             self.pressed = None;
             if let Dialog::Subscribe(s) = &mut self.d { s.focus = 2; }
@@ -500,6 +511,18 @@ impl Dlg {
 
     fn submit(&mut self) -> DAct {
         match &mut self.d { Dialog::Import(d) => d.submit(), Dialog::Url(u) => u.submit(), Dialog::Subscribe(s) => s.submit() }
+    }
+
+    fn tab(&mut self, from_dropdown: bool, back: bool) {
+        match &mut self.d {
+            Dialog::Subscribe(s) => {
+                s.focus = (s.focus + if back { 2 } else { 1 }) % 3;
+                if s.focus == 2 { self.focus_dropdown(DHit::Interval); } else { self.drop = None; }
+            }
+            Dialog::Import(_) if from_dropdown => self.drop = None,
+            Dialog::Import(_) => self.focus_dropdown(DHit::Target),
+            Dialog::Url(_) => {}
+        }
     }
 
     /// A key. `repeat`: a held key, which never presses Import or Subscribe a second time.
@@ -519,15 +542,7 @@ impl Dlg {
             return self.submit();
         }
         if calendar_dropdown::tab_key(name, mods) && !busy {
-            match &mut self.d {
-                Dialog::Subscribe(s) => {
-                    s.focus = (s.focus + if mods.shift { 2 } else { 1 }) % 3;
-                    if s.focus == 2 { self.focus_dropdown(DHit::Interval); } else { self.drop = None; }
-                }
-                Dialog::Import(_) if self.drop.is_some() => self.drop = None,
-                Dialog::Import(_) => self.focus_dropdown(DHit::Target),
-                Dialog::Url(_) => {}
-            }
+            self.tab(self.drop.is_some(), mods.shift);
             return DAct::Redraw;
         }
         match &mut self.d {

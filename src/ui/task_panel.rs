@@ -12,7 +12,7 @@ use chrono::{Datelike, NaiveDate};
 use mdshared_ui::controls::checkbox::{self, State};
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::ChoiceLook;
-use super::calendar_dropdown::{self, Drop, Stop};
+use super::calendar_dropdown::{self, Drop, Route, Stop};
 use mdshared_ui::dropdown::InputOutcome;
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::datepicker::{self, CalendarHit, Date, DatePicker, Labels, Outcome, Time, TimeList};
@@ -82,6 +82,7 @@ pub struct TaskPanel {
     progress: i32,
     focus: PFoc,
     drop: Option<Drop<DropKind>>,
+    dismissed_drop: Option<Drop<DropKind>>,
     hits: Vec<(PHit, Rect)>,
     hover: Option<PHit>,
     pressed: Option<PHit>,
@@ -120,7 +121,7 @@ impl TaskPanel {
         TaskPanel {
             id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
             repeat_text: t.repeat_text.clone(), steps: f.steps.clone(), adding: false, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
-            focus: PFoc::None, drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
+            focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
         }
     }
@@ -340,6 +341,10 @@ impl TaskPanel {
         Drop::new(kind, anchor, items, selected)
     }
 
+    pub(super) fn observe_dropdown(&mut self, event: &Event) {
+        Drop::observe(&mut self.drop, &mut self.dismissed_drop, event);
+    }
+
     pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> Option<TAct> {
         if self.due.is_open() { return None; }
         if self.drop.as_ref().is_some_and(|d| calendar_dropdown::leaves(d, event)) {
@@ -347,12 +352,18 @@ impl TaskPanel {
             cx.request_redraw_all();
         }
         if self.drop.is_none() {
-            let (x, y) = calendar_dropdown::press_point(event)?;
-            let kind = Self::drop_kind(&self.hit_at(x, y)?)?;
-            let anchor = self.hits.iter().find(|(hit, _)| Self::drop_kind(hit) == Some(kind))?.1;
-            self.drop = Some(self.dropdown_for(kind, anchor));
+            let kind = calendar_dropdown::press_point(event)
+                .and_then(|(x, y)| self.hit_at(x, y)).as_ref().and_then(Self::drop_kind);
+            if let Some(kind) = kind {
+                if let Some((_, anchor)) = self.hits.iter().find(|(hit, _)| Self::drop_kind(hit) == Some(kind)) {
+                    self.drop = Some(self.dropdown_for(kind, *anchor));
+                }
+            }
         }
-        let (kind, out) = Drop::route(&mut self.drop, cx, keyed, event)?;
+        let (kind, out) = match Drop::route(&mut self.drop, &mut self.dismissed_drop, cx, keyed, event)? {
+            Route::Input(kind, out) => (kind, out),
+            Route::Traverse(kind, back) => return Some(self.tab_from(Some(kind), back)),
+        };
         match out {
             InputOutcome::Focus => {
                 self.pressed = None;
@@ -378,6 +389,10 @@ impl TaskPanel {
     }
 
     fn tab(&mut self, back: bool) -> TAct {
+        self.tab_from(self.drop.as_ref().map(|d| d.kind), back)
+    }
+
+    fn tab_from(&mut self, from: Option<DropKind>, back: bool) -> TAct {
         use Stop::{Dropdown, Field};
         let mut order = vec![(Field(PFoc::Title), PHit::Title), (Field(PFoc::Due), PHit::Due)];
         if self.due.time().is_some() { order.push((Field(PFoc::DueTime), PHit::Due)); }
@@ -385,7 +400,7 @@ impl TaskPanel {
         if self.adding { order.push((Field(PFoc::Step), PHit::StepField)); }
         order.push((Field(PFoc::Notes), PHit::Notes));
         if self.notes_failed && !self.locked { order.push((Field(PFoc::RetryNotes), PHit::RetryNotes)); }
-        let current = self.drop.as_ref().map_or(Field(self.focus), |d| Dropdown(d.kind));
+        let current = from.map_or(Field(self.focus), Dropdown);
         let at = order.iter().position(|(stop, _)| *stop == current);
         let next = match (at, back) {
             (Some(i), true) => i.checked_sub(1),

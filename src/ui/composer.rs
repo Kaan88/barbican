@@ -27,7 +27,14 @@ use super::composer_rich::RichBody;
 use super::composer_format::{self, Format, LinkDialog};
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum SpellAction { Replace(String), Add, Ignore, Edit(mdshared_ui::textarea::MenuAction) }
+pub(super) enum SpellAction { Replace(String), Add, Ignore }
+
+#[derive(Clone)]
+pub(super) enum BodyMenuAction {
+    Spelling(std::ops::Range<usize>, String, SpellAction),
+    Edit(mdshared_ui::textarea::MenuAction),
+    Writing(super::composer_writing::Entry),
+}
 
 fn signature_separator(text: &str) -> Option<usize> {
     let mut at = 0;
@@ -287,6 +294,10 @@ pub struct Composer {
     // A plain projection remains available to find, spelling, and existing compose commands.
     // With this opt-in surface, only the RTE editor mutates the document or owns undo.
     rich_body: Option<Box<RichBody>>,
+    body_menu_actions: Vec<BodyMenuAction>,
+    // A delegated choice can return directly to the rich editor or move into a writing
+    // popover, where TextArea cannot consume repeats of that key.
+    pub(super) body_menu_choice_key: Option<mdshared_ui::keys::KeyName>,
     body_ime_cancel_pending: bool,
     pub(crate) writing: Option<super::composer_writing::Popup>,
     pub(crate) writing_enabled: bool,
@@ -447,6 +458,8 @@ impl Composer {
             fields,
             body,
             rich_body,
+            body_menu_actions: Vec::new(),
+            body_menu_choice_key: None,
             body_ime_cancel_pending: false,
             writing: None,
             writing_enabled: !crate::automation::enabled() && !crate::ui::demo::enabled()
@@ -767,18 +780,86 @@ impl Composer {
         self.take_body_undo_events();
     }
 
-    pub(super) fn prepare_body_menu(&mut self, pointer: Option<(&mut mdshared_ui::gfx::Gfx, Area, (f32, f32))>) {
+    /// Snapshot the rows for this opening before TextArea handles the right press.
+    pub(super) fn configure_body_menu(&mut self,
+        pointer: Option<(&mut mdshared_ui::gfx::Gfx, Area, (f32, f32))>,
+    ) {
+        use mdshared_ui::{menu::{escape_access, Item}, textarea::{ContextMenu, ContextSection, MenuAction}};
+
+        let mut spelling = ContextSection::new();
+        let mut writing = ContextSection::new();
+        let mut actions = Vec::new();
+        let mut command = |action| {
+            let id = actions.len() as u32;
+            actions.push(action);
+            id
+        };
         if let Some((gfx, area, at)) = pointer {
-            // Keep the text area's right-click selection and paste position.
-            if let Some(rich) = &mut self.rich_body {
-                rich.secondary_press(gfx, area, at.0, at.1);
-                self.sync_rich_preview();
+            let offset = if let Some(rich) = &mut self.rich_body {
+                rich.secondary_press(gfx, area, at)
             } else {
-                self.body.secondary_press(gfx, area, at);
+                self.body.hit_test(gfx, area, at)
+            };
+            // Hit testing snaps to the nearest insertion point. The painted word bounds
+            // distinguish a press on the last glyph from a press in adjacent whitespace.
+            if let Some((range, word)) = self.spelling_at(at.0, at.1)
+                .filter(|(range, _)| offset.is_some_and(|at| range.start <= at && at <= range.end))
+            {
+                let mut row = |action, label| Item::new(
+                    command(BodyMenuAction::Spelling(range.clone(), word.clone(), action)), label,
+                );
+                for suggestion in crate::rte::spell::suggestions(&word).into_iter().take(6) {
+                    let label = escape_access(&suggestion);
+                    spelling = spelling.item(row(SpellAction::Replace(suggestion), label));
+                }
+                spelling = spelling.item(row(SpellAction::Add, "&Add to dictionary".into()))
+                    .item(row(SpellAction::Ignore, "&Ignore".into()));
             }
         }
-        self.body.close_menu();
+        if self.writing_enabled {
+            let children = super::composer_writing::CONTEXT.iter().map(|(label, entry)| {
+                Item::new(command(BodyMenuAction::Writing(*entry)), *label)
+            }).collect();
+            writing = writing.submenu(Item::new(u32::MAX, "AI &writing help"), children);
+        }
+        let mut menu = ContextMenu::new(vec![spelling], vec![writing]);
+        if let Some(rich) = &self.rich_body {
+            let selected = !rich.selection().is_empty();
+            for (action, enabled) in [
+                (MenuAction::Undo, Some(rich.editor.can_undo())),
+                (MenuAction::Redo, Some(rich.editor.can_redo())),
+                (MenuAction::Cut, Some(selected)),
+                (MenuAction::Copy, Some(selected)),
+                (MenuAction::Paste, None),
+                (MenuAction::SelectAll, Some(!rich.text().is_empty())),
+            ] {
+                menu = menu.report_edit(action, command(BodyMenuAction::Edit(action)), enabled);
+            }
+        } else if compose::rich_editor_enabled() {
+            // The legacy rich projection still guards partial edits of generated link suffixes.
+            for action in [MenuAction::Cut, MenuAction::Paste] {
+                menu = menu.report_edit(action, command(BodyMenuAction::Edit(action)), None);
+            }
+        }
+        self.body_menu_actions = actions;
+        self.body.set_context_menu(Some(menu));
+        self.sync_rich_preview();
         self.seal_body_edit();
+    }
+
+    pub(super) fn body_menu_command(&self, id: u32) -> Option<BodyMenuAction> {
+        self.body_menu_actions.get(id as usize).cloned()
+    }
+
+    pub(super) fn apply_spelling(&mut self, range: std::ops::Range<usize>, word: &str, action: SpellAction) {
+        if self.body.text().get(range.clone()) != Some(word) { return; }
+        match action {
+            SpellAction::Replace(text) => {
+                if self.replace_body_range(range, &text) { self.note.clear(); }
+            }
+            SpellAction::Add => crate::rte::spell::add(word),
+            SpellAction::Ignore => crate::rte::spell::ignore(word),
+        }
     }
 
     fn replace_preview(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
@@ -836,15 +917,6 @@ impl Composer {
         if matches!(action, MenuAction::Cut | MenuAction::Paste)
             && self.reject_partial_link_edit(self.body.selection()) { return false; }
         self.edit_body(|body| body.apply_menu(action))
-    }
-
-    pub(super) fn body_menu_enabled(&self, action: mdshared_ui::textarea::MenuAction, plain: bool) -> bool {
-        use mdshared_ui::textarea::MenuAction;
-        match (self.rich_body.as_ref(), action) {
-            (Some(rich), MenuAction::Undo) => rich.editor.can_undo(),
-            (Some(rich), MenuAction::Redo) => rich.editor.can_redo(),
-            _ => plain,
-        }
     }
 
     pub(super) fn body_composing(&self) -> bool {
@@ -943,9 +1015,10 @@ impl Composer {
         }
     }
 
-    pub(super) fn body_event<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>, area: Area,
-        focused: bool, event: &mdshared_ui::host::Event) -> mdshared_ui::textarea::Outcome {
-        if let Some(rich) = &mut self.rich_body {
+    pub(super) fn body_event<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>,
+        area: Area, focused: bool, event: &mdshared_ui::host::Event, opening_menu: bool,
+    ) -> mdshared_ui::textarea::Outcome {
+        if let Some(rich) = self.rich_body.as_mut().filter(|_| !opening_menu && !self.body.menu_open()) {
             let outcome = rich.event(cx, area, focused, event);
             if outcome.redraw() { self.sync_rich_preview(); }
             self.show_rich_body_note();
@@ -997,6 +1070,7 @@ impl Composer {
         }
         let outcome = self.body.on_event(cx, area, focused, event);
         if self.body.menu_open() { self.body.end_undo_step(); }
+        self.sync_rich_preview();
         self.take_body_undo_events();
         outcome
     }
@@ -5099,9 +5173,11 @@ mod tests {
         type_word(&mut c, &mut gfx, "one");
         let first_word = c.body.open_undo_step().unwrap();
         let caret = c.body.caret_rect(&mut gfx, area).unwrap();
-        c.prepare_body_menu(Some((&mut gfx, area, (caret.x + 4.0, caret.y + caret.h / 2.0))));
-        // The app owns the visible menu after prepare_body_menu. Dismissing it leaves the editor untouched.
-        assert!(!c.body.menu_open());
+        let at = (caret.x + 4.0, caret.y + caret.h / 2.0);
+        c.configure_body_menu(Some((&mut gfx, area, at)));
+        c.body.secondary_press(&mut gfx, area, at);
+        assert!(c.body.menu_open());
+        c.body.close_menu();
         assert_eq!(c.body.open_undo_step(), None);
         assert_eq!(c.body.caret().0, c.body.text().len());
         type_word(&mut c, &mut gfx, "two");
