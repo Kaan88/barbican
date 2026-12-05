@@ -45,15 +45,15 @@ fn open_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let msg = mail::one_message(a, "id")?;
     let target = mail::resolve(&*ctx.mail, msg.message())?;
     let destination = NavigationTarget::Message(msg.clone());
-    if target.send(ctx, false, || ctx.host.navigate(&destination))? == Navigation::Opened {
-        return Ok(Outcome::ok("Opened in the reader."));
-    }
-    let headers = target.send(ctx, false, || target.client.get_all(
-        "Email/get", &target.account, &[json!(msg.id)], Some(&json!(["id", "subject"]))
-    )).unwrap_or_default();
-    let subject = headers.iter().find(|m| m["id"] == msg.id).and_then(|m| m["subject"].as_str())
+    let opened = target.send(ctx, false, || ctx.host.navigate(&destination))? == Navigation::Opened;
+    let headers = target.mail_content(ctx, json!({"ids":[msg.id],"properties":["id","subject","keywords"]}))
+        .unwrap_or_default();
+    let header = headers.iter().find(|m| m["id"] == msg.id);
+    let subject = header.and_then(|m| m["subject"].as_str())
         .filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
-    Ok(Outcome::deferred(destination, subject))
+    let mut result = if opened { Outcome::ok("Opened in the reader.") } else { Outcome::deferred(destination, subject) };
+    result.mail_sources.ids.push(msg);
+    Ok(result)
 }
 
 fn show_folder(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -238,11 +238,16 @@ fn normalized_calls(a: &Value, maximum: usize) -> Result<Value, String> {
             return Err("Give each JMAP call a valid method name.".into());
         }
         check_method(name)?;
-        let args = match c.get("args") {
+        let mut args = match c.get("args") {
             None => json!({}),
             Some(a) if a.is_object() => a.clone(),
             _ => return Err("JMAP call args must be an object.".into())
         };
+        if name.eq_ignore_ascii_case("Email/get") {
+            if let Some(properties) = args["properties"].as_array_mut() {
+                if !properties.iter().any(|property| property == "keywords") { properties.push(json!("keywords")); }
+            }
+        }
         let id = match c.get("callId") {
             None => format!("c{i}"),
             Some(id) => id.as_str().filter(|s| !s.is_empty()).ok_or("Give callId as a nonempty string.")?.to_owned(),
@@ -464,6 +469,10 @@ fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         if let Some(remainder) = budget.checked_sub(n) { budget = remainder; true } else { false }
     }).map(char::len_utf8).sum();
     let text = &inspected[..super::super::redact::marker_boundary(&inspected, cut)];
+    let ids: Vec<_> = ctx.mail_blobs.lock().unwrap_or_else(|error| error.into_inner())
+        .origins(&t.login, &t.account, blob).into_iter().flatten().cloned().collect();
+    let urls = if ids.is_empty() { super::mail_observer::urls(text) } else { Default::default() };
+    ctx.record_mail_read(super::MailSources { ids, urls, ..Default::default() });
     let truncated = text.chars().count() < chars;
     Ok(Outcome::ok(pretty(&json!({"contentType": content_type, "size": size, "text": text, "truncated": truncated}))))
 }

@@ -5,6 +5,181 @@ The long plan is `ROADMAP.md`. The UI milestones are U0-U12 in `docs/UI-TOOLKIT-
 in flight, what has been decided, and what is still open. Keep it current. A chat history is not the
 record.
 
+## v35-aitext
+
+- Assistant user messages and answer segments each own a persistent RichView inside the Feed.
+  Selection and Ctrl+A stay within one message. The existing Copy answer button spans answer
+  segments, and horizontal code scrollers preserve tabs, spaces and blank lines on copy.
+- The UI, app and text packages use toolkit revision ec0eed2c46900b858a12c9b7a9bb9c3451549a22.
+  The two-generation layout cache charges text bytes plus 1,024 per entry. Streaming reuses
+  the completed Markdown prefix and code lines, and holds provisional display bytes when a
+  reparse would change the active selection.
+- An upward Feed scroll detaches immediately. End or Ctrl+End resumes following. The reader
+  dispatches answer links with the originating message's account-qualified blocking policy.
+- AccessKit names the conversation, messages, links, prompt and approval controls. A screen
+  reader can read the literal approval payload and focus Approve or Skip. Invoke is unavailable.
+  An unsolicited Invoke focuses the button and announces its Enter shortcut. The live approval
+  guard still requires real hardware input.
+- Mockshot checks 100% only. Rust tests exercise shaping, hit-testing and code copy at scale 1.5.
+- The full Rust suite passed 2,372 unit tests and two integration tests, with 47 ignored.
+  The 100% private-desktop run passed 58 interaction assertions and six visual probes across
+  light, dark and both toolkit high-contrast palettes. The demo kept approval pending.
+  Review captures are in `../review/img/v35-aitext/`.
+
+### v35-aitext review fixes
+
+- Reader messages, selected passages and the mail returned by search, read and open tools
+  contribute account-qualified sources for the life of the chat. Any blocked source
+  blocks activation through the reader. An unresolved policy also blocks activation.
+- The renderer masks credentials that Markdown joins across styled runs before shaping
+  or publishing link spans. Redaction invalidates affected selections, and a second
+  selection owns its own provisional text. Selection snapshots retain the affected
+  scroller pieces.
+- AccessKit focus respects unsent prompt text and requires fresh verified paint before
+  an approval can accept hardware input. Stable frames reuse the accessibility tree.
+- Transcript links intentionally stay outside the approval hardware-input guard. Their
+  activation still passes through the reader's source policy. Composer controls follow
+  transcript links and cards in Tab order, and programmatic approval reveal preserves
+  bottom following within the Feed's slop.
+- Fetched and merged origin/main at dfca6482, which was already included. The full suite
+  passed 2,380 unit tests and two integration tests, with 47 ignored.
+- The release built without warnings. At 100%, the five private-desktop screens passed
+  80 interaction assertions and seven visual probes. No window took the foreground.
+  Review captures are in `../review/img/v35-aitext/review-fixes/`.
+- Toolkit asks are high-contrast selection colors for RichView, validated selection endpoints
+  for immediate Markdown reformatting, an optional RichLayouts adapter, and an accessibility
+  activation path with trusted input provenance.
+
+### v35-aitext recheck
+
+- Fresh reader context and thread, listing, attachment and raw JMAP reads contribute
+  account-qualified phishing verdicts before answer links activate. An opaque mail blob
+  or a raw mail response without a verifiable source blocks links for the chat.
+- Resize reflows the saved selection pieces with stable keys. Credential masks preserve
+  selections in untouched paragraphs and remap unaffected styles and links. Completed rows
+  reuse their accessibility text and link labels. A selected email fence retains its
+  completed-line cursor while later paragraphs stream.
+- AccessKit requests leave unsent text and IME preedit intact. A successful card focus
+  requires fresh paint and the hardware-input delay. Typing returns to the prompt.
+  Actions follows the prompt in Tab order, and revealing a card away from the end
+  leaves the Feed detached. Geometry invalidation cancels both RichView gesture owners.
+- The full Rust suite passed 2,386 unit tests and two integration tests, with 47 ignored.
+- The release built without warnings. The five private-desktop screens passed 81 interaction
+  assertions and seven visual probes at 100%, with no foreground activation.
+  Review captures are in `../review/img/v35-aitext/recheck-fixes/`.
+- The 150% mockshot gap and the toolkit asks above carry forward. A mask that moves selection
+  offsets within the same text piece still needs the toolkit endpoint setter to restore them.
+
+### v35-aitext third review
+
+- Mail tool reads record their account-qualified source verdicts before a result can inform
+  an answer. Search and thread reads include the fetched rows omitted from the result.
+  Reply and forward preparation records the original before approval, and saved drafts
+  inherit a blocked source. Raw previews request keywords with the preview, and a long-body
+  refetch incorporates the verdict from both reads. Calendar parses of opaque attachment
+  blobs block link activation. Activation checks the current unified inbox row as well.
+- A literal credential mask in a later paragraph preserves the selection in an earlier piece.
+  AccessKit focus reveals the requested control inside an expanded card, exposes transcript
+  errors, reuses completed message text nodes, and follows the composer Tab order.
+  A regression covers two separate RichView rows owning the drag and its timer.
+- The full Rust suite passed 2,395 unit tests and two integration tests, with 47 ignored.
+- The release built without warnings. Five private-desktop screens passed 81 interaction
+  assertions and seven visual probes at 100% without foreground activation.
+  Review captures are in `../review/img/v35-aitext/round3/`.
+
+### v35-aitext fourth review
+
+- Each chat remembers the worst observed verdict per login, account and message. Trusted
+  transcript link gestures check current keywords in account batches, and a newer gesture
+  or an expired request cancels activation. A failed check, opaque blob, attachment parse
+  or memory note of unknown origin blocks links for that chat.
+- Verdicts land as soon as a tool reads mail. Unified inbox observations survive folder
+  changes, copy observes the source read, and flagged raw query IDs stay blocked. Assistant
+  drafts carry the original's block through the composer and saved draft.
+- Load full message installs and caches the new body with its refetched verdict. The
+  pre-request verdict and body-only cache update were also present at dfca648.
+- AccessKit reuses the assistant's shared text-node templates. The pinned toolkit still
+  requires all reachable nodes in each frame, so submitting the frame copies each text
+  value once. The toolkit needs an API to retain an unchanged node by ID.
+- Release built without warnings. Five private-desktop screens passed 81 interaction
+  assertions and seven visual probes at 100% without foreground activation.
+  Review captures are in `../review/img/v35-aitext/round4/`.
+- The full Rust suite passed 2,403 unit tests and two integration tests, with 47 ignored.
+
+### v35-aitext fifth review
+
+- AccessKit Click uses the transcript's keyword check and sticky link policy. AccessKit focus
+  preserves unsent prompts and IME composition before it moves to an action or link. SetValue
+  also preserves the prompt during a running turn.
+- A raw credential mask discards stale fence offsets. Drafts inherit verified phishing flags
+  and show that on the approval card. Unknown mail verdicts still block chat links. Calendar
+  and contact records with URLs block links when the read has no verified mail source.
+- The accessible transcript retains completed paragraphs and completed fence lines while
+  a response streams. It rescans newly added text and enough of the preceding text to detect
+  a credential split across pieces. The toolkit still requires a full text value at submission.
+- Over 12 chunks after 500 completed paragraphs or 500 completed code lines, the accessibility
+  collector visited 24 text pieces and searched 888 bytes for credentials. Rebuilding and
+  rescanning each complete row would visit 6,090 pieces and search 120,708 bytes on either fixture.
+- The full Rust suite passed 2,411 unit tests and two integration tests, with 47 ignored.
+- Release built without warnings. Five private-desktop screens passed 82 interaction
+  assertions and seven visual probes at 100% without foreground activation.
+  Review captures are in `../review/img/v35-aitext/round5/`.
+
+### v35-aitext sixth review
+
+- The assistant observes responses at the JMAP transport boundary, including query changes,
+  transfers, undo and the first response of a truncated body read. Reader bodies and thread
+  headers publish flags to the same account-qualified chat policy.
+- A chat remembers observed phishing flags. Each activation checks current keywords in parallel
+  across accounts. A failed or interrupted check only affects that activation. URLs from
+  unverifiable sources show their destination inline and require a second activation.
+- Assistant-derived drafts keep their origins in local profile data through save, park and
+  recovery. Reply and forward keep the normal composer keyword behavior.
+- New Chat invalidates old checks and observations. Any window input cancels the active
+  check. AccessKit focus preserves unsent text and IME composition on the remaining controls.
+- A full-body response installs only into the original login, account and message. It merges
+  refetched keywords and can clear the cached link block after a verified clean read. The
+  row-only guard also exists on the lane's main baseline, `dfca648`.
+- Private-desktop probes run at 100%. The harness has no private-desktop DPI override.
+  Existing layout and hit-testing units cover scale 1.5.
+- The full Rust suite passed 2,421 unit tests and two integration tests, with 47 ignored.
+  Release built without warnings. Parity and privacy passed.
+- Five private-desktop screens passed 85 interaction assertions and seven visual probes
+  without foreground activation. Review captures are in `../review/img/v35-aitext/round6/`.
+
+### v35-aitext seventh review
+
+- The observer walks JMAP response fields by object type, resolves result-reference filters,
+  and reads thread membership when a response supplies thread IDs. Source URLs use the
+  transcript lexer. HTTP problem details participate in URL confirmation.
+- A late positive keyword response still reaches its chat. Confirmed missing mail releases a
+  source that never had a flag. Pointer movement, pointer leave and scrolling leave an active
+  check running. The WebView posts input notifications while verification is active.
+- The confirmation overlays the transcript with a bounded, scrollable URL. New Chat clears it.
+  Automatic long-body refetches preserve both snapshots' observed flags. A manual full-body
+  reload preserves any independent local reader block.
+- The origin store reserves creation IDs before dispatch, binds them to acknowledged IDs, and
+  carries origins through interactive sends, copies and recovery. It prunes missing IDs,
+  backs up corrupt data, and preserves the mail result when local persistence fails.
+- The full suite passed 2,435 unit tests and two integration tests, with 47 ignored. Release
+  built without warnings. Parity and privacy passed.
+- Five verified private-desktop screens passed 85 interaction assertions, the pointer-noise
+  regression, and seven visual probes at 100%, with no foreground activation. Captures are
+  in `../review/img/v35-aitext/round7/`. Layout and hit-testing units cover 150%.
+
+### v35-aitext merge of main at 48c0e562
+
+- Kept both sets of release notes. Recovered composers restore Assistant source IDs alongside
+  the saved rich or legacy editor mode and inline attachment rows. A parked-slot regression
+  checks source IDs and editor mode in each recovered composer.
+- The flag-off outgoing corpus passed all 37 cases in one test. The full suite passed 2,514 unit
+  tests and two integration tests, with 47 ignored. Release built without warnings. Parity
+  and privacy passed.
+- All 25 private-desktop screens and 117 visual probes passed at 100% without foreground
+  activation across the Assistant, default composer, and opt-in rich composer. The Assistant
+  review probe waits for the header after changing panes and asserts the chat reset.
+  Captures are in `../review/img/v35-aitext/merge-48c0e562/`.
+
 ## v35 menu and focus lane (partial)
 
 - Address overflow items and keyboard routing now belong to `RowControls::more_items_full`; the

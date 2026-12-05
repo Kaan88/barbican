@@ -18,6 +18,7 @@ struct State {
     draft_account: Option<String>,
     answering: Option<String>,
     forwarding: bool,
+    assistant_origins: Vec<crate::assistant::tools::mail::MessageId>,
     in_reply_to: Vec<String>,
     references: Vec<String>,
     identities: Vec<String>,
@@ -1204,6 +1205,10 @@ pub fn bind_inline(doc: &mut Doc, inline: &[(String, Attachment)]) -> Vec<(Strin
 }
 
 /// The message the composer would send (or save) now.
+pub(crate) fn assistant_origins(origins: Vec<crate::assistant::tools::mail::MessageId>) {
+    ST.with(|s| s.borrow_mut().assistant_origins = origins);
+}
+
 pub fn outgoing(f: &Fields) -> Outgoing {
     ST.with(|s| {
         let s = s.borrow();
@@ -1249,7 +1254,9 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             priority: f.priority.clamp(-1, 1),
             classification: f.classification,
             // the composer's tag menu lists the sidebar's tags, in that order
-            keywords: f.tag_ids.iter().zip(&f.tag_on).filter(|(_, on)| **on).map(|(id, _)| format!("$label:{id}")).collect(),
+            keywords: f.tag_ids.iter().zip(&f.tag_on).filter(|(_, on)| **on).map(|(id, _)| format!("$label:{id}"))
+                .collect(),
+            assistant_origins: s.assistant_origins.clone(),
             from_override: (f.from_custom && f.from_email.contains('@'))
                 .then(|| (f.from_name.trim().to_string(), f.from_email.trim().to_string())),
             // a typed sender replaces the tag (Bulwark: the helper is hidden with the override)

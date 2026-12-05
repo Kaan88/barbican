@@ -182,8 +182,24 @@ impl BodyCache {
         let k = body_key(account, id);
         let Some((v, old)) = self.bodies.get_mut(&k) else { return };
         let m = Arc::make_mut(v);
-        for key in ["bodyValues", "__cidBodyValues", "__bodyLimit"] {
-            if !full[key].is_null() { m[key] = full[key].clone(); }
+        for key in ["bodyValues", "__cidBodyValues", "__bodyLimit", "__unknownBodyPolicy", "__bodyLinksOff"] {
+            if let Some(value) = full.get(key) { m[key] = value.clone(); }
+            else if matches!(key, "__unknownBodyPolicy" | "__bodyLinksOff") {
+                if let Some(message) = m.as_object_mut() { message.remove(key); }
+            }
+        }
+        // The full-body read owns the link policy. Unrelated keywords may have
+        // changed locally while that read was in flight.
+        if let Some(fresh) = full["keywords"].as_object() {
+            if let Some(cached) = m["keywords"].as_object_mut() {
+                if let Some(flag) = fresh.get("$phishing") {
+                    cached.insert("$phishing".into(), flag.clone());
+                } else {
+                    cached.remove("$phishing");
+                }
+            } else {
+                m["keywords"] = full["keywords"].clone();
+            }
         }
         let w = weight(m);
         self.bytes = self.bytes + w - *old;
@@ -336,6 +352,36 @@ mod tests {
         // a message that is not cached is not added
         c.set_bodies("a", "2", &whole);
         assert!(!c.contains("a", "2"));
+    }
+
+    #[test]
+    fn full_body_policy_refresh_preserves_local_keywords_for_a_qualified_row() {
+        let mut cache = BodyCache::default();
+        let account = crate::login_store::account_scope("login", "shared");
+        let other = crate::login_store::account_scope("other", "shared");
+        let row = crate::unified::row_id("login", Some("shared"), "1");
+        cache.put(&account, "1", msg("1", "cut"));
+        cache.put(&other, "1", msg("1", "other login"));
+        cache.patch_local(std::slice::from_ref(&row), |_| Some(account.clone()), &|m| {
+            m["keywords"] = json!({"$flagged":true, "review":true});
+        });
+        cache.set_bodies(&account, &row, &json!({
+            "bodyValues":{"1":{"value":"whole"}}, "keywords":{"$phishing":true, "removed-tag":true},
+            "__bodyLinksOff":true,
+        }));
+        let reopened = cache.get(&account, "1").unwrap();
+        assert_eq!(reopened["bodyValues"]["1"]["value"], "whole");
+        assert_eq!(reopened["keywords"], json!({"$flagged":true,"review":true,"$phishing":true}));
+        assert!(crate::ui::actions::links_off_at_open(&reopened, false));
+
+        cache.set_bodies(&account, "1", &json!({"keywords":{}}));
+        let clean = cache.get(&account, &row).unwrap();
+        assert_eq!(clean["keywords"], json!({"$flagged":true,"review":true}));
+        assert!(!crate::ui::actions::links_off_at_open(&clean, false));
+
+        cache.remove_local(&[row], |_| Some(account.clone()));
+        assert!(!cache.contains(&account, "1"));
+        assert_eq!(cache.get(&other, "1").unwrap()["bodyValues"]["1"]["value"], "other login");
     }
 
     #[test]

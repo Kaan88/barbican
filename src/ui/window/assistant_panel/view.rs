@@ -1,8 +1,10 @@
 //! Dock chrome, native input and hit geometry. Transcript layouts are cached per row.
+mod accessibility;
+mod probes;
 use super::*;
 use crate::ui::icons::SPARKLE;
 use mdshared_ui::{cursor::Cursor, menu, scroll, textarea::AreaColors, tooltip::Over};
-use parley_panel::{Affinity, Cursor as TextCursor, Selection};
+use mdshared_ui::seltext::{self, rich::{self, Outcome, RichView}};
 use std::time::Instant;
 use crate::ui::code_dialog::{self, FrameSample, InputTime};
 
@@ -22,41 +24,18 @@ pub(super) const CHEVRON: &str = "M4 6l4 4 4-4";
 const SEND: &str = "M8 13V3M3.5 7.5L8 3l4.5 4.5";
 const STOP: &str = "M4 4h8v8H4z";
 const TICK: &str = "mdmail.assistant.tick";
+const LINK_CHECK_STATUS: &str = "Checking assistant link…";
 pub(super) const EFFORT: [(&str, &str); 5] = [("", "Auto"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("max", "Max")];
 
 #[derive(Clone)]
-pub(super) enum Choice { Prompt(MenuItem), Provider(String), Effort(&'static str), Heading }
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
-pub(super) struct Piece(usize, usize, usize);
-
-impl Piece {
-    pub(super) fn row(self) -> usize { self.0 }
-}
+pub(super) enum Choice { Prompt(MenuItem), Provider(String), Effort(&'static str), Heading, SelectionCopy, SelectionAll }
 
 #[derive(Clone, Copy)]
-struct TextSelection {
-    anchor: (Piece, usize),
-    end: (Piece, usize),
-}
-
-impl TextSelection {
-    fn range(self, piece: Piece, len: usize) -> Option<std::ops::Range<usize>> {
-        let (first, start) = self.anchor.min(self.end);
-        let (last, end) = self.anchor.max(self.end);
-        if piece.0 != first.0 || piece.1 != first.1 || piece < first || piece > last { return None; }
-        Some((if piece == first { start.min(len) } else { 0 })..(if piece == last { end.min(len) } else { len }))
-    }
-
-    fn copy<'a>(self, mut text: impl FnMut(Piece) -> Option<&'a str>) -> String {
-        let first = self.anchor.min(self.end).0;
-        let last = self.anchor.max(self.end).0;
-        (first.2..=last.2).filter_map(|i| {
-            let piece = Piece(first.0, first.1, i);
-            let text = text(piece)?;
-            text.get(self.range(piece, text.len())?)
-        }).collect::<Vec<_>>().join("\n")
-    }
+struct PresentedRow {
+    index: usize,
+    id: u64,
+    rect: Rect,
+    scale: f32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -94,9 +73,32 @@ pub(super) struct View {
     context: Option<(String, Rect)>,
     selection_tip: Option<(String, Rect)>,
     links: Vec<(Hit, String)>,
-    text: Vec<(Piece, Rect, Rect)>,
-    selected: Option<TextSelection>,
-    selecting: bool,
+    rich_rows: Vec<PresentedRow>,
+    drawn_rows: std::ops::Range<usize>,
+    active_row: Option<u64>,
+    drag_row: Option<u64>,
+    hover_row: Option<u64>,
+    timer_row: Option<u64>,
+    link_check: Option<(Arc<()>, Instant, Cancel)>,
+    link_confirmation: Option<(u64, rich::Target, String)>,
+    confirmation_rect: Option<Rect>,
+    confirmation_scroll: f32,
+    confirmation_max: f32,
+    menu_row: Option<u64>,
+    accessible_card_focus: Option<Hit>,
+    armed_link: Option<(u64, rich::Target, String)>,
+    pub(super) demo_copy: Option<String>,
+    demo_anchor: Option<(usize, f64)>,
+    demo_contrast: bool,
+    accessible: HashMap<mdshared_ui::a11y::accesskit::NodeId, (Hit, Option<u64>)>,
+    a11y_stamp: Option<accessibility::Stamp>,
+    a11y_nodes: Option<accessibility::Nodes>,
+    #[cfg(test)]
+    a11y_builds: usize,
+    #[cfg(test)]
+    a11y_text_builds: HashMap<u64, usize>,
+    #[cfg(test)]
+    a11y_text_clones: usize,
     bars: Vec<Scrollbar>,
     offsets: HashMap<ScrollId, f32>,
     bar_drag: Option<(ScrollId, f32)>,
@@ -105,7 +107,6 @@ pub(super) struct View {
     body: Rect,
     grip: Option<Grip>,
     ime: bool,
-    style: Option<(f32, f32, f32, Palette, bool)>,
     copied: Option<(Hit, Instant)>,
     draft_failure: Option<(usize, usize, DraftAction, String)>,
     draft_load: Option<Arc<()>>,
@@ -113,14 +114,44 @@ pub(super) struct View {
 }
 
 impl View {
-    pub fn blur(&mut self) {
+    fn begin_link_check(&mut self, now: Instant) -> Arc<()> {
+        let token = Arc::new(());
+        self.cancel_link_check();
+        self.link_check = Some((token.clone(), now, Cancel::new()));
+        token
+    }
+
+    fn finish_link_check(&mut self, token: &Arc<()>, now: Instant) -> Option<bool> {
+        if !self.link_check.as_ref().is_some_and(|(pending, _, _)| Arc::ptr_eq(pending, token)) { return None; }
+        let (_, press, _) = self.link_check.take().unwrap();
+        Some(now.saturating_duration_since(press) <= Duration::from_secs(5))
+    }
+
+    fn cancel_link_check(&mut self) {
+        if let Some((_, _, cancel)) = self.link_check.take() { cancel.cancel(); }
+    }
+
+    fn cancel_rich(&mut self, log: &mut Log) {
+        self.armed_link = None;
+        let drag = self.drag_row.take();
+        let timer = self.timer_row.take().filter(|id| Some(*id) != drag);
+        for id in [drag, timer].into_iter().flatten() {
+            if let Some(view) = log.rows.iter_mut().find(|entry| entry.id == id).and_then(|entry| entry.rich.as_mut()) {
+                view.cancel();
+            }
+        }
+    }
+
+    pub fn blur(&mut self, log: &mut Log) {
+        self.cancel_rich(log);
+        self.cancel_link_check();
         self.focus = None;
+        self.accessible_card_focus = None;
         self.reveal_pending = false;
         self.close_confirmation = None;
         self.pressed = None;
         self.menu = None;
         if let Some(popup) = self.settings_popover.as_mut() { popup.close(); }
-        self.selecting = false;
         self.bar_drag = None;
         self.ime = false;
         self.caret = None;
@@ -156,37 +187,42 @@ impl View {
 
     pub fn cancel_draft_load(&mut self) { self.draft_load = None; }
 
-    pub fn invalidate_geometry(&mut self) {
+    pub fn invalidate_geometry(&mut self, log: &mut Log) {
+        self.cancel_rich(log);
         self.pressed = None;
         self.hit_rects.clear();
         self.card_painted.clear();
         self.card_samples.clear();
+        self.accessible_card_focus = None;
         self.links.clear();
-        self.text.clear();
+        self.accessible.clear();
+        self.a11y_nodes = None;
+        self.rich_rows.clear();
         self.bars.clear();
         self.input = None;
         self.caret = None;
         self.context = None;
         self.selection_tip = None;
-        self.selecting = false;
+        self.hover_row = None;
         self.bar_drag = None;
         self.menu = None;
+        self.menu_row = None;
     }
 
-    pub fn hide(&mut self) {
+    pub fn hide(&mut self, log: &mut Log) {
         self.presented = None;
         self.covered.clear();
         self.focus_after_draw = false;
-        self.blur();
-        self.invalidate_geometry();
+        self.blur(log);
+        self.invalidate_geometry(log);
         self.cancel_draft_load();
         self.grip = None;
     }
 
-    pub(super) fn forget_unplaced_panel(&mut self, panel: Rect) -> bool {
+    pub(super) fn forget_unplaced_panel(&mut self, panel: Rect, log: &mut Log) -> bool {
         if panel.w > 0.0 && panel.h > 0.0 { return false; }
         let had_panel = self.is_presented() || self.focus.is_some() || self.focus_after_draw;
-        if had_panel { self.hide(); }
+        if had_panel { self.hide(log); }
         had_panel
     }
 
@@ -215,14 +251,17 @@ impl View {
         let mut samples = Vec::new();
         if !self.is_presented() { return (true, samples); }
         let transcript_menu = self.menu.is_some() || prompt_menu;
-        let visible = |r| covers(panel, r) && !self.covered.iter().any(|overlay| meets(*overlay, r));
-        self.card_painted.retain(|hit, frame| !transcript_menu && visible(frame.rect)
+        let confirmation = self.confirmation_rect;
+        let visible = |hit, r| covers(panel, r) && !self.covered.iter().any(|overlay| meets(*overlay, r))
+            && (matches!(hit, Hit::ConfirmLink | Hit::CancelLink)
+                || !confirmation.is_some_and(|overlay| meets(overlay, r)));
+        self.card_painted.retain(|hit, frame| !transcript_menu && visible(*hit, frame.rect)
             && self.hit_rects.contains(&(*hit, frame.rect)));
-        self.pressed = self.pressed.filter(|hit| self.rect(*hit).is_some_and(visible)
+        self.pressed = self.pressed.filter(|hit| self.rect(*hit).is_some_and(|rect| visible(*hit, rect))
             && (!card_action(*hit) || self.card_painted.contains_key(hit)));
         let mut repaint = false;
         for &(hit, rect) in &self.hit_rects {
-            if transcript_menu || !card_action(hit) || !visible(rect) { continue; }
+            if transcript_menu || !card_action(hit) || !visible(hit, rect) { continue; }
             let frame = self.card_painted.entry(hit).or_insert(CardFrame { rect, first: false, since: None });
             if covers(damage, rect) { samples.push((hit, rect)); }
             else if frame.since.is_none() { repaint = true; }
@@ -263,7 +302,9 @@ impl View {
     }
 
     fn control_visible(&self, hit: Hit) -> bool {
-        self.is_presented() && self.rect(hit).is_some_and(|r| !self.covered.iter().any(|overlay| meets(*overlay, r)))
+        self.is_presented() && self.rect(hit).is_some_and(|r| !self.covered.iter().any(|overlay| meets(*overlay, r))
+            && (matches!(hit, Hit::ConfirmLink | Hit::CancelLink)
+                || !self.confirmation_rect.is_some_and(|overlay| meets(overlay, r))))
     }
 
     fn action_ready(&self, hit: Hit, input: Option<InputTime>, guard_time: Duration) -> bool {
@@ -285,23 +326,27 @@ impl View {
 
     fn release_hit(&mut self, x: f32, y: f32, input: Option<InputTime>, guard_time: Duration) -> Option<Hit> {
         let pressed = self.pressed.take()?;
-        let selected = self.selected.is_some_and(|s| s.anchor != s.end);
-        (!selected && self.hit(x, y) == Some(pressed) && self.action_ready(pressed, input, guard_time)).then_some(pressed)
+        (self.hit(x, y) == Some(pressed) && self.action_ready(pressed, input, guard_time)).then_some(pressed)
     }
 
-    pub fn clear_log(&mut self) {
-        self.blur();
-        self.invalidate_geometry();
+    pub fn clear_log(&mut self, log: &mut Log) {
+        self.blur(log);
+        self.invalidate_geometry(log);
         self.grip = None;
-        self.selected = None;
+        self.active_row = None;
+        self.timer_row = None;
         self.offsets.clear();
         self.copied = None;
         self.draft_failure = None;
         self.draft_load = None;
+        self.link_confirmation = None;
+        self.confirmation_rect = None;
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        self.hit_rects.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
+        let inside = self.confirmation_rect.is_some_and(|rect| rect.contains(x, y));
+        self.hit_rects.iter().rev().find(|(hit, r)| !matches!(hit, Hit::Link(..)) && r.contains(x, y)
+            && (!inside || matches!(hit, Hit::ConfirmLink | Hit::CancelLink))).map(|(h, _)| *h)
     }
 
     pub(super) fn rect(&self, hit: Hit) -> Option<Rect> {
@@ -326,7 +371,7 @@ fn assistant_escape(focus: Option<Fid>, event: &Event) -> Option<bool> {
 
 fn card_action(hit: Hit) -> bool {
     matches!(hit, Hit::Approve(_) | Hit::Skip(_) | Hit::Step(_) | Hit::Found(..)
-        | Hit::Navigate(_) | Hit::Copy(_) | Hit::HtmlLinks(_) | Hit::Undo(_) | Hit::DismissUndo(_) | Hit::Draft(..) | Hit::Link(..))
+        | Hit::Navigate(_) | Hit::Copy(_) | Hit::HtmlLinks(_) | Hit::Undo(_) | Hit::DismissUndo(_) | Hit::Draft(..))
 }
 
 fn covers(outer: Rect, inner: Rect) -> bool {
@@ -366,6 +411,7 @@ fn intersection(a: Rect, b: Rect) -> Rect {
 }
 
 fn translated(r: Rect, x: f32, y: f32) -> Rect { Rect::new(x + r.x, y + r.y, r.w, r.h) }
+
 
 pub(super) fn provider_label(provider: &config::Provider) -> &str {
     provider.title.as_deref().unwrap_or(provider.label)
@@ -490,6 +536,30 @@ impl Paint<'_, '_> {
         y + height
     }
 
+    fn link_question(&mut self, body: Rect, href: &str) {
+        let width = (body.w - 24.0).max(1.0);
+        let measured = self.p.paragraph_height(Face::Ui, self.size, width, href);
+        let height = (measured + 64.0).clamp(80.0, 116.0).min(body.h);
+        let overlay = Rect::new(body.x, body.y, body.w, height);
+        self.view.confirmation_rect = Some(overlay);
+        let clip = self.p.clip(overlay);
+        self.p.fill(overlay, self.pal.bar);
+        self.label(Rect::new(body.x + 12.0, body.y + 4.0, width, 20.0),
+            "Confirm this URL before opening it.", Face::Ui, self.small, self.pal.text);
+        let url = Rect::new(body.x + 12.0, body.y + 26.0, width, (height - 62.0).max(0.0));
+        self.view.confirmation_max = (measured - url.h).max(0.0);
+        self.view.confirmation_scroll = self.view.confirmation_scroll.min(self.view.confirmation_max);
+        let url_clip = self.p.clip(url);
+        self.p.paragraph(Face::Ui, self.size, url.x, url.y - self.view.confirmation_scroll, width, href, self.pal.text);
+        self.p.restore(url_clip);
+        let buttons = overlay.bottom() - 34.0;
+        self.frame_button(Hit::ConfirmLink, Rect::new(body.x + 12.0, buttons, 80.0, 26.0),
+            "Open URL", button::Kind::Primary, height >= 80.0);
+        self.frame_button(Hit::CancelLink, Rect::new(body.x + 100.0, buttons, 72.0, 26.0),
+            "Cancel", button::Kind::Secondary, height >= 80.0);
+        self.p.restore(clip);
+    }
+
     fn composer(&mut self, panel: Rect, prompt: &mut TextArea, passage: Option<&str>, about: bool, usable: bool, hc: bool, active: bool) -> f32 {
         let pal = self.pal;
         let width = panel.w - 16.0;
@@ -579,7 +649,8 @@ impl Paint<'_, '_> {
         }
     }
 
-    fn items(&mut self, items: &[render::Item], row: usize, region: usize, origin: (f32, f32), viewport: Rect, failed: bool, ordered_lines: bool) {
+    fn items(&mut self, items: &[render::Item], row: usize, origin: (f32, f32), viewport: Rect,
+        failed: bool, ordered_lines: bool, rich_view: Option<&RichView>) {
         use render::Shape::*;
         let first = if ordered_lines { items.partition_point(|i| origin.1 + i.rect.bottom() <= viewport.y) } else { 0 };
         for (i, item) in items.iter().enumerate().skip(first) {
@@ -601,28 +672,9 @@ impl Paint<'_, '_> {
                 }
                 Frame { radius, fill, line } => self.p.frame(r, *radius, *fill, *line),
                 Text(text) => {
-                    let piece = Piece(row, region, i);
-                    self.view.text.push((piece, r, visible));
-                    let selection = |a: usize, b: usize| Selection::from_byte_index(&text.layout, a, Affinity::Downstream)
-                        .extend(TextCursor::from_byte_index(&text.layout, b, Affinity::Upstream));
-                    let scale = self.p.scale;
-                    let rect = |b: parley_panel::BoundingBox| Rect::new(r.x + b.x0 as f32 / scale, r.y + b.y0 as f32 / scale,
-                        (b.x1 - b.x0) as f32 / scale, (b.y1 - b.y0) as f32 / scale);
-                    if let Some(range) = self.view.selected.and_then(|s| s.range(piece, text.text.len())) {
-                        for (box_, _) in selection(range.start, range.end).geometry(&text.layout) {
-                            self.p.fill(rect(box_), self.pal.selection);
-                        }
-                    }
-                    self.p.rich_text(&text.layout, r.x, r.y);
-                    for (range, href) in &text.links {
-                        if !safe_link(href) { continue; }
-                        for (index, (box_, _)) in selection(range.start, range.end).geometry(&text.layout).into_iter().enumerate() {
-                            let part = intersection(rect(box_), viewport);
-                            let hit = Hit::Link(piece, range.start, index);
-                            self.view.links.push((hit, href.clone()));
-                            self.view.add(hit, part, true);
-                            self.view.ring(self.p, &self.pal, hit, part);
-                        }
+                    if let Some(layout) = text.layout.as_deref().filter(|_| rich_view.is_none() || text.key.is_none()) {
+                        self.p.rich_text(layout, r.x, r.y);
+                        mdshared_ui::richtext::draw_decorations(self.p, layout, r.x, r.y);
                     }
                 }
                 Control { hit, label, kind, enabled } => {
@@ -645,27 +697,25 @@ impl Paint<'_, '_> {
                         if clickable { if let Some(last) = self.view.hit_rects.last_mut() { last.1 = visible; } }
                     }
                 }
-                Scroll { children, extent, horizontal, ordered_lines } => {
+                Scroll { children, extent, horizontal, ordered_lines, key } => {
                     let id = ScrollId::Item(row, i);
                     let view = if *horizontal { r.w } else { r.h };
-                    let offset = self.view.offsets.get(&id).copied().unwrap_or(0.0).clamp(0.0, (*extent - view).max(0.0));
-                    let area = if *horizontal && *extent > r.w { Rect::new(r.x, r.y, r.w, r.h - 9.0) } else { r };
+                    let scroller = key.zip(rich_view);
+                    let offset = scroller.map_or_else(|| self.view.offsets.get(&id).copied().unwrap_or(0.0),
+                        |(key, rich)| rich.offset(key)).clamp(0.0, (*extent - view).max(0.0));
+                    let area = if *horizontal && *extent > r.w + 0.5 { Rect::new(r.x, r.y, r.w, r.h - rich::BAR_BAND) } else { r };
                     let clip = intersection(area, viewport);
                     let save = self.p.clip(clip);
                     let origin = if *horizontal { (r.x - offset, r.y) } else { (r.x, r.y - offset) };
-                    self.items(children, row, i + 1, origin, clip, failed, *ordered_lines);
+                    self.items(children, row, origin, clip, failed, *ordered_lines, rich_view);
                     self.p.restore(save);
                     let save = self.p.clip(viewport);
-                    self.scrollbar(r, *extent, offset, *horizontal, id);
+                    if scroller.is_none() { self.scrollbar(r, *extent, offset, *horizontal, id); }
                     self.p.restore(save);
                 }
             }
         }
     }
-}
-
-fn safe_link(s: &str) -> bool {
-    reqwest::Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
 }
 
 
@@ -685,8 +735,11 @@ impl Shell {
         if panel.w <= 0.0 { return; }
         let row = self.reader.guard.current();
         let subject = row.map(|_| self.reader.head.as_ref().map_or("", |h| h.subject.as_str()));
-        let pal = self.col.pal;
-        let hc = cx.high_contrast();
+        let fixture_contrast = self.demo && self.background && self.ai.view.demo_contrast;
+        let pal = if fixture_contrast {
+            if self.dark() { mdshared_ui::tokens::HIGH_CONTRAST_DARK } else { mdshared_ui::tokens::HIGH_CONTRAST_LIGHT }
+        } else { self.col.pal };
+        let hc = cx.high_contrast() || fixture_contrast;
         let pointer = if self.ai_settings_popover_open() { popup::AWAY } else { self.content_pointer() };
         let busy = self.ai.run.is_some();
         let size = self.m.text;
@@ -700,9 +753,10 @@ impl Shell {
         let log = &mut ai.log;
         let view = &mut ai.view;
         view.hit_rects.clear();
-        view.text.clear();
         view.links.clear();
         view.bars.clear();
+        let previous_rich = std::mem::take(&mut view.rich_rows);
+        let previous_drawn = std::mem::take(&mut view.drawn_rows);
         if !view.is_presented() && log.pending.is_some() { view.reveal_pending = true; }
 
         p.fill(panel, pal.page);
@@ -715,6 +769,7 @@ impl Shell {
         if log.pending.is_some() && paint.view.close_confirmation == log.pending {
             log_top = paint.close_question(panel, log_top);
         }
+        paint.view.confirmation_rect = None;
         let log_bottom = paint.composer(panel, &mut ai.prompt, selection.as_deref(), subject.is_some(), provider.is_some(), hc,
             cx.focused() || self.background);
         let body = Rect::new(panel.x, log_top, panel.w, (log_bottom - log_top).max(0.0));
@@ -729,33 +784,100 @@ impl Shell {
             paint.empty(body, subject.is_some(), provider.is_some(), ai.settings.lookups);
         } else {
             let width = body.w - 24.0;
-            let style = (width, size, paint.p.scale, pal, hc);
-            if paint.view.style != Some(style) {
-                paint.view.style = Some(style);
-                for entry in &mut log.rows { entry.page = None; }
-                log.dirty = Some(0);
-            }
+            let failure = paint.view.draft_failure.as_ref().map(|(i, n, action, message)| (*i, *n, *action, message.as_str()));
+            let mut measured = std::collections::BTreeSet::new();
+            let mut masked_rows = Vec::new();
+            let drag_row = paint.view.drag_row;
+            let mut measure = |i: usize, log: &mut Log, p: &mut Painter| {
+                if !measured.insert(i) { return; }
+                let failure = failure.filter(|(row, ..)| *row == i).map(|(_, n, action, message)| (n, action, message));
+                let dragging = drag_row == Some(log.rows[i].id);
+                let (height, masked) = render::measure(p, pal, i, &mut log.rows[i], &log.layouts, &log.redactor, width, size, hc,
+                    log.streaming == Some(i), dragging, failure);
+                if masked {
+                    masked_rows.push(log.rows[i].id);
+                    log.accessibility_revision += 1;
+                }
+                if log.feed.set_height(i, height) { log.accessibility_revision += 1; }
+            };
             if let Some(first) = log.dirty.take() {
-                for (i, entry) in log.rows.iter_mut().enumerate().skip(first) {
-                    let failure = paint.view.draft_failure.as_ref().filter(|(row, ..)| *row == i)
-                        .map(|(_, n, action, message)| (*n, *action, message.as_str()));
-                    let page = if matches!(entry.row, Row::Answer { .. }) {
-                        let page = entry.page.get_or_insert_with(render::Page::new);
-                        render::update_answer(paint.p, pal, i, page, &entry.row, width, size, hc, log.streaming == Some(i), failure);
-                        page
-                    } else {
-                        entry.page.get_or_insert_with(|| render::row(paint.p, pal, i, &entry.row, width, size, hc, failure))
-                    };
-                    log.feed.set_height(i, page.height);
+                for i in first..log.rows.len() {
+                    if log.rows[i].page.is_none() || log.rows[i].rich.is_some()
+                        && log.rows[i].page.as_ref().is_some_and(|page| page.needs_update(log.rows[i].revision,
+                            log.streaming == Some(i), log.rows[i].rich.as_ref().is_some_and(RichView::has_selection)))
+                    {
+                        measure(i, log, paint.p);
+                    }
                 }
             }
             if std::mem::take(&mut paint.view.reveal_pending) { log.reveal_pending(); }
+            let kept = [paint.view.active_row, paint.view.drag_row, paint.view.timer_row];
+            let mut retained = Vec::new();
+            for id in kept.into_iter().flatten() {
+                if let Some(i) = log.rows.iter().position(|entry| entry.id == id) { retained.push(i); }
+            }
+            for &i in &retained { measure(i, log, paint.p); }
+            loop {
+                let visible = log.feed.visible();
+                for i in visible.clone() { measure(i, log, paint.p); }
+                if visible == log.feed.visible() { break; }
+            }
+            if paint.view.menu_row.is_some_and(|id| masked_rows.contains(&id)) {
+                paint.view.menu = None;
+                paint.view.menu_row = None;
+            }
+            if paint.view.drag_row.is_some_and(|id| masked_rows.contains(&id)) {
+                paint.view.cancel_rich(log);
+            }
             for i in log.feed.visible() {
-                let entry = &log.rows[i];
-                let y = log.feed.rect(body, i).y;
+                let entry = &mut log.rows[i];
+                let rect = log.feed.rect(body, i);
                 let failed = matches!(&entry.row, Row::Step { result, .. } if result.is_error);
                 if let Some(page) = &entry.page {
-                    paint.items(&page.items, i, 0, (body.x + 12.0, y), body, failed, false);
+                    let origin = (rect.x + 12.0, rect.y);
+                    if let Some(view) = &mut entry.rich {
+                        let geometry = transcript::RowFlow::new(page.shown(), origin.0, origin.1);
+                        let flow = geometry.flow(paint.p.scale);
+                        view.relayout(&flow);
+                        let focus = match paint.view.focus {
+                            Some(Hit::Link(row, piece, id)) if row == i && has_keyboard => Some(rich::Target::Link { piece, id }),
+                            _ => None,
+                        };
+                        view.set_focused(focus);
+                        paint.items(page.shown(), i, origin, body, failed, false, Some(view));
+                        for target in view.targets(&flow) {
+                            let rich::Target::Link { piece, id } = target.target else { continue; };
+                            let Some((_, href)) = geometry.link(target.target) else { continue; };
+                            let rect = intersection(body, target.bounds);
+                            let hit = Hit::Link(i, piece, id);
+                            if rect.w > 0.0 && rect.h > 0.0 {
+                                paint.view.links.push((hit, href.into()));
+                                paint.view.add(hit, rect, true);
+                            }
+                        }
+                        rich::draw(paint.p, &pal, &flow, view, rich::Look::default().rings(has_keyboard && self.focus.ring_visible(Fid::Assistant)));
+                        paint.view.rich_rows.push(PresentedRow { index: i, id: entry.id, rect, scale: paint.p.scale });
+                    } else {
+                        paint.items(page.shown(), i, origin, body, failed, false, None);
+                    }
+                }
+            }
+            let visible = log.feed.visible();
+            paint.view.drawn_rows = visible.clone();
+            for i in retained.iter().copied().filter(|i| !visible.contains(i)) {
+                let entry = &log.rows[i];
+                if !paint.view.rich_rows.iter().any(|row| row.id == entry.id) {
+                    paint.view.rich_rows.push(PresentedRow { index: i, id: entry.id, rect: log.feed.rect(body, i), scale: paint.p.scale });
+                }
+            }
+            let release = previous_rich.into_iter().map(|row| row.index)
+                .chain(previous_drawn)
+                .chain(measured)
+                .filter(|i| !visible.contains(i) && !retained.contains(i) && log.streaming != Some(*i))
+                .collect::<Vec<_>>();
+            for i in release {
+                if let Some(page) = log.rows.get_mut(i).and_then(|entry| entry.page.as_mut()) {
+                    page.keep_layouts(&log.layouts, false);
                 }
             }
             if typing && (paint.view.typing_visible || self.background || !cx.anim().animates()) {
@@ -764,11 +886,16 @@ impl Shell {
             paint.scrollbar(body, log.feed.content() as f32, log.feed.scroll() as f32, false, ScrollId::Log);
 
         }
+        if paint.view.menu_row.is_some_and(|id| !log.rows.iter().any(|entry| entry.id == id)) {
+            paint.view.menu_row = None;
+            paint.view.menu = None;
+        }
         paint.p.restore(log_clip);
         if self.background || cx.focused() {
             let ring = Rect::new(body.x + 4.0, body.y + 4.0, (body.w - 8.0).max(0.0), (body.h - 8.0).max(0.0));
             paint.view.ring(paint.p, &pal, Hit::Transcript, ring);
         }
+        if let Some((_, _, href)) = paint.view.link_confirmation.clone() { paint.link_question(body, &href); }
         paint.p.restore(clip);
         if let Some(anchor) = paint.view.rect(Hit::Settings) {
             if let Some(settings) = paint.view.settings_popover.as_mut() {
@@ -831,7 +958,10 @@ impl Shell {
         if self.ai.open { self.ai_redraw(cx); }
     }
 
-    pub(in crate::ui::window) fn ai_cancel_press(&mut self) { self.ai.view.pressed = None; }
+    pub(in crate::ui::window) fn ai_cancel_press(&mut self) {
+        self.ai.view.pressed = None;
+        self.ai.view.cancel_rich(&mut self.ai.log);
+    }
 
     pub(in crate::ui::window) fn ai_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
         if !self.ai.view.is_presented() || self.ai_settings_popover_open() { return None; }
@@ -842,7 +972,6 @@ impl Shell {
                 Hit::Close => "Close", Hit::Settings => "Settings", Hit::Reset => "New chat",
                 Hit::Provider => "AI service and model", Hit::Effort => "Effort: how long the model may think",
                 Hit::Stop => "Stop", Hit::Send => "Send (Enter)", Hit::ClearSelection => "Don't use the highlighted passage",
-                Hit::Link(..) => v.links.iter().find(|(key, _)| *key == hit)?.1.as_str(),
                 Hit::Navigate(i) => {
                     let Row::Step { result, .. } = &self.ai.log.rows.get(i)?.row else { return None; };
                     result.navigation.as_ref()?.1.as_str()
@@ -858,6 +987,16 @@ impl Shell {
                 let date = context::short_date(header["receivedAt"].as_str().unwrap_or(""));
                 let text = [author, &date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
                 if !text.is_empty() { return Some(Over { key: format!("assistant:{hit:?}"), text, anchor: v.rect(hit)? }); }
+            }
+        }
+        if let Some(row) = self.ai_rich_at(x, y) {
+            let entry = &self.ai.log.rows[row.index];
+            if let Some(target @ rich::Target::Link { .. }) = entry.rich.as_ref()?.hovered() {
+                let geometry = transcript::RowFlow::new(entry.page.as_ref()?.shown(), row.rect.x + 12.0, row.rect.y);
+                let (_, href) = geometry.link(target)?;
+                let at = entry.rich.as_ref()?.targets(&geometry.flow(row.scale)).into_iter()
+                    .find(|at| at.target == target && at.rects.iter().any(|rect| rect.contains(x, y)))?;
+                return Some(Over { key: format!("assistant:{}:{target:?}", row.id), text: href.into(), anchor: at.bounds });
             }
         }
         for (key, tip) in [("context", &v.context), ("selection", &v.selection_tip)] {
@@ -877,6 +1016,19 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn ai_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name == transcript::TIMER {
+            if let Some(row) = self.ai.view.timer_row.and_then(|id| self.ai_rich_row(id)) {
+                let entry = &mut self.ai.log.rows[row.index];
+                let page = entry.page.as_ref().unwrap();
+                let geometry = transcript::RowFlow::new(page.shown(), row.rect.x + 12.0, row.rect.y);
+                let view = entry.rich.as_mut().unwrap();
+                view.on_timer(cx, &geometry.flow(row.scale), name);
+                self.ai.view.timer_row = view.deadline().map(|_| row.id);
+            } else {
+                self.ai.view.timer_row = None;
+            }
+            return true;
+        }
         if name == TICK {
             let active = self.ai.run.is_some() && self.ai.log.pending.is_none();
             let copied = self.ai.view.copied.is_some_and(|(_, until)| cx.now() < until);
@@ -934,6 +1086,7 @@ impl Shell {
         if above { menu = menu.above(); }
         menu.step(true);
         self.ai.view.menu = Some(menu);
+        self.ai.view.menu_row = None;
         self.ai.view.menu_press = false;
         self.ai.view.focus = Some(hit);
         self.ai_redraw(cx);
@@ -964,13 +1117,20 @@ impl Shell {
             Event::Text(_) | Event::Preedit(_) | Event::Key(_) | Event::Release { .. } => None,
             _ => return false,
         };
-        if close || choice.is_some() { self.ai.view.menu = None; }
+        let menu_row = self.ai.view.menu_row;
+        if close || choice.is_some() { self.ai.view.menu = None; self.ai.view.menu_row = None; }
         match choice {
             Some(Choice::Prompt(item)) => self.ai_quick(cx, item),
             Some(Choice::Provider(id)) => self.ai.preferred = Some(id),
             Some(Choice::Effort(effort)) => {
                 if self.demo { self.ai.settings.effort = effort.into(); }
                 else if let Err(error) = self.ai.settings.save_effort(effort) { self.status = format!("Could not save effort: {error}"); }
+            }
+            Some(Choice::SelectionCopy) => {
+                if let Some(row) = menu_row.and_then(|id| self.ai_rich_row(id)) { self.ai_copy_selection(row); }
+            }
+            Some(Choice::SelectionAll) => {
+                if let Some(row) = menu_row.and_then(|id| self.ai_rich_row(id)) { self.ai_select_all(row); }
             }
             Some(Choice::Heading) | None => {}
         }
@@ -997,13 +1157,18 @@ impl Shell {
         }
         let Some(mail) = mail else { return; };
         let Some(attempt) = self.ai.log.undo_attempt(i) else { return; };
+        let generation = app::session_gen();
+        let chat = self.ai.log.chat_id.clone();
         self.ai_redraw(cx);
         std::thread::spawn(move || {
-            struct UndoHost;
+            struct UndoHost(Arc<()>, u64);
             impl Host for UndoHost {
                 fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { false }
+                fn mail_prepared(&self, sources: tools::MailSources) {
+                    super::post_chat_observations(self.0.clone(), self.1, sources);
+                }
             }
-            let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(UndoHost), mail, Cancel::new());
+            let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(UndoHost(chat, generation)), mail, Cancel::new());
             let result = change.undo(&ctx);
             post::hop(move |sh, cx| {
                 if sh.ai.log.finish_attempt(&attempt, change, result) {
@@ -1027,7 +1192,10 @@ impl Shell {
             }
             Hit::Close | Hit::ConfirmClose => self.ai_request_close(cx),
             Hit::Reset => self.ai.new_chat(),
-            Hit::Settings => self.ai_open_settings_popover(cx),
+            Hit::CancelLink => { self.ai.view.link_confirmation = None; }
+            Hit::ConfirmLink => {
+                if self.ai.input.is_some() { self.ai_confirm_link(cx, None); }
+            }            Hit::Settings => self.ai_open_settings_popover(cx),
             Hit::OpenAiSettings => self.ai_open_full_settings(cx),
             Hit::ClearSelection => {
                 self.ai.selection = None;
@@ -1060,23 +1228,35 @@ impl Shell {
                 if let Some(text) = self.ai.log.copy_answer(i) { self.ai_copy(cx, hit, text.trim()); }
             }
             Hit::Draft(row, n, action) => self.ai_draft(cx, row, n, action),
-            Hit::Link(..) => if let Some((_, href)) = self.ai.view.links.iter().find(|(key, s)| *key == hit && safe_link(s)) {
-                crate::platform::open_url(href);
-            },
+            Hit::Link(..) => {}
         }
         self.ai_redraw(cx);
     }
 
     fn ai_copy(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit, text: &str) {
-        if mail::copy_to_clipboard(text) {
+        if self.ai_write_clipboard(text) {
             self.ai.view.copied = Some((hit, cx.now() + Duration::from_millis(1500)));
             self.ai_wake(cx);
         }
     }
 
+    fn ai_write_clipboard(&mut self, text: &str) -> bool {
+        let safe;
+        let text = if self.ai.log.redactor.contains_key(text) {
+            safe = self.ai.log.safe_text(text);
+            &safe
+        } else { text };
+        if self.demo && self.background {
+            self.ai.view.demo_copy = Some(text.into());
+            true
+        } else {
+            mail::copy_to_clipboard(text)
+        }
+    }
+
     fn ai_draft(&mut self, cx: &mut Cx<'_, Msg>, row: usize, n: usize, action: DraftAction) {
         let Some(log::Entry { row: Row::Answer { text, reply }, .. }) = self.ai.log.rows.get(row) else { return; };
-        let Some(text) = render::draft_text(text, n) else { return; };
+        let Some(text) = render::draft_text(text, n).map(|text| self.ai.log.safe_text(&text)) else { return; };
         let reply = reply.clone();
         if action == DraftAction::Copy {
             self.ai_copy(cx, Hit::Draft(row, n, action), &text);
@@ -1089,9 +1269,12 @@ impl Shell {
             _ => crate::ui::actions::Kind::Reply,
         };
         let result = match (action, reply) {
-            (DraftAction::New, _) => self.assistant_draft_card(cx, &text, None, kind),
+            (DraftAction::New, _) => self.assistant_draft_card(cx, &text, None, kind).map(|()| {
+                crate::compose::assistant_origins(self.ai.log.sources.members.iter().cloned().collect());
+            }),
             (_, Some(target)) => {
                 let id = target.message;
+                self.ai.log.sources.track(id.clone());
                 let sources = self.ai_sources();
                 let Some((login, client)) = sources.iter().find(|(login, _)| *login == id.login) else {
                     return self.ai_draft_error(row, n, action, "The original account is unavailable.".into());
@@ -1104,18 +1287,27 @@ impl Shell {
                 };
                 let (login, client) = (login.clone(), client.clone());
                 let generation = app::session_gen();
+                let chat = self.ai.log.chat_id.clone();
                 let token = Arc::new(());
                 self.ai.view.draft_load = Some(token.clone());
+                let observe = self.ai_reader_observer();
                 std::thread::spawn(move || {
-                    let message = client.scoped(&id.account).email_body(&id.id).and_then(|m| {
+                    let scoped = client.scoped(&id.account);
+                    let message = fetch_draft_original(&scoped, &id.id, observe).and_then(|m| {
                         if m["id"] == id.id { Ok(m) } else { Err("The original message is unavailable.".into()) }
                     });
                     post::hop(move |sh, cx| {
+                        if !app::is_current(generation) || !Arc::ptr_eq(&sh.ai.log.chat_id, &chat) { return; }
+                        sh.ai.log.sources.observe(id.clone(), message.as_ref().ok().and_then(message_links_off));
                         if !sh.ai.view.draft_load.as_ref().is_some_and(|current| Arc::ptr_eq(current, &token)) { return; }
                         sh.ai.view.draft_load = None;
                         if !sh.ai_input_visible(cx) || !app::is_current(generation) { return; }
                         let result = if crate::unified::cached_client(&login).is_some_and(|current| Arc::ptr_eq(&client, &current)) {
-                            message.and_then(|m| sh.assistant_draft_card(cx, &text, Some((&source_row, &m)), kind))
+                            message.and_then(|m| {
+                                sh.assistant_draft_card(cx, &text, Some((&source_row, &m)), kind)?;
+                                crate::compose::assistant_origins(sh.ai.log.sources.members.iter().cloned().collect());
+                                Ok(())
+                            })
                         } else {
                             Err("The original account is unavailable.".into())
                         };
@@ -1157,54 +1349,191 @@ impl Shell {
         self.ai_scroll_to(bar.id, offset);
     }
 
-    fn ai_text(&self, piece: Piece) -> Option<&render::Text> {
-        let items = &self.ai.log.rows.get(piece.0)?.page.as_ref()?.items;
-        let items = if piece.1 == 0 { items } else {
-            let render::Shape::Scroll { children, .. } = &items.get(piece.1 - 1)?.shape else { return None; };
-            children
-        };
-        if let render::Shape::Text(text) = &items.get(piece.2)?.shape { Some(text) } else { None }
+    fn ai_rich_row(&self, id: u64) -> Option<PresentedRow> {
+        self.ai.view.rich_rows.iter().copied().find(|row| row.id == id
+            && self.ai.log.rows.get(row.index).is_some_and(|entry| entry.id == id && entry.page.is_some()))
     }
 
-    fn ai_select(&mut self, x: f32, y: f32, clicks: u32) {
-        let existing = self.ai.view.selected.filter(|_| clicks == 0);
-        let view = &self.ai.view;
-        let found = if let Some(selection) = existing {
-            let (anchor, _) = selection.anchor;
-            let across_lines = anchor.1.checked_sub(1).and_then(|i| {
-                self.ai.log.rows.get(anchor.0)?.page.as_ref()?.items.get(i)
-            }).is_some_and(|i| matches!(i.shape, render::Shape::Scroll { ordered_lines: true, .. }));
-            if across_lines {
-                view.text.iter().filter(|(piece, _, _)| (piece.0, piece.1) == (anchor.0, anchor.1))
-                    .min_by(|(_, _, a), (_, _, b)| {
-                        let distance = |r: &Rect| (r.y - y).max(y - r.bottom()).max(0.0);
-                        distance(a).total_cmp(&distance(b))
-                    })
-            } else {
-                view.text.iter().find(|(piece, _, _)| *piece == anchor)
-            }
-        } else {
-            view.text.iter().rev().find(|(_, _, visible)| visible.contains(x, y))
+    fn ai_rich_at(&self, x: f32, y: f32) -> Option<PresentedRow> {
+        if self.ai.view.confirmation_rect.is_some_and(|rect| rect.contains(x, y)) { return None; }
+        let index = self.ai.log.feed.item_at(self.ai.view.body, x, y)?;
+        let row = self.ai_rich_row(self.ai.log.rows.get(index)?.id)?;
+        row.rect.contains(x, y).then_some(row)
+    }
+
+    fn ai_active_row(&self) -> Option<PresentedRow> {
+        let link_row = match self.ai.view.focus {
+            Some(Hit::Link(index, ..)) => self.ai.log.rows.get(index).map(|entry| entry.id),
+            _ => None,
         };
-        let Some((piece, rect, _)) = found.copied() else { return; };
-        let Some(text) = self.ai_text(piece) else { return; };
-        let scale = view.style.map_or(1.0, |(_, _, scale, _, _)| scale);
-        let (x, y) = ((x - rect.x) * scale, (y - rect.y) * scale);
-        let cursor = TextCursor::from_point(&text.layout, x, y).index();
-        let (a, b) = match clicks {
-            0 => (cursor, cursor),
-            2 => {
-                let range = Selection::word_from_point(&text.layout, x, y).text_range();
-                (range.start, range.end)
+        link_row.into_iter().chain(self.ai.view.active_row)
+            .chain(self.ai.view.rich_rows.iter().filter(|row| intersection(self.ai.view.body, row.rect).h > 0.0).map(|row| row.id))
+            .find_map(|id| self.ai_rich_row(id))
+    }
+
+    fn ai_use_row(&mut self, id: u64) {
+        if let Some(old) = self.ai.view.active_row.replace(id).filter(|old| *old != id) {
+            if let Some((index, view)) = self.ai.log.rows.iter_mut().enumerate().find(|(_, entry)| entry.id == old)
+                .and_then(|(index, entry)| Some((index, entry.rich.as_mut()?))) {
+                view.clear_selection();
+                self.ai.log.mark_dirty(index);
             }
-            3 => (0, text.text.len()),
-            _ => (cursor, cursor),
-        };
-        if clicks > 0 { self.ai.view.selecting = true; }
-        self.ai.view.selected = Some(TextSelection {
-            anchor: existing.map_or((piece, a), |s| s.anchor), end: (piece, b),
+        }
+    }
+
+    fn ai_enter_transcript(&mut self) {
+        let visible = |row: &PresentedRow| intersection(self.ai.view.body, row.rect).h > 0.0;
+        let next = self.ai.view.active_row.and_then(|id| self.ai_rich_row(id)).filter(visible)
+            .or_else(|| self.ai.view.rich_rows.iter().filter(|row| visible(row)).find_map(|row| self.ai_rich_row(row.id)));
+        if let Some(row) = next { self.ai_use_row(row.id); }
+    }
+
+    fn ai_row_event(&mut self, cx: &mut Cx<'_, Msg>, row: PresentedRow, event: &Event) -> Outcome {
+        let entry = &mut self.ai.log.rows[row.index];
+        let page = entry.page.as_mut().unwrap();
+        let watching = page.has_frozen_selection();
+        let geometry = transcript::RowFlow::new(page.shown(), row.rect.x + 12.0, row.rect.y);
+        let flow = geometry.flow(row.scale);
+        let view = entry.rich.as_mut().unwrap();
+        let before = watching.then(|| view.selection(&flow));
+        let outcome = view.on_event(cx, &flow, event);
+        self.ai.view.timer_row = view.deadline().map(|_| row.id);
+        if before.is_some_and(|old| old != view.selection(&flow)) && page.selection_changed() {
+            self.ai.log.mark_dirty(row.index);
+        }
+        outcome
+    }
+
+    fn ai_copy_selection(&mut self, row: PresentedRow) {
+        let entry = &self.ai.log.rows[row.index];
+        let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
+        let text = entry.rich.as_ref().unwrap().selected_text(&geometry.flow(row.scale));
+        if !text.is_empty() { self.ai_write_clipboard(&text); }
+    }
+
+    fn ai_rich_link(&mut self, cx: &mut Cx<'_, Msg>, row: PresentedRow, target: rich::Target, expected: &str) {
+        if self.ai.input.is_none() { return; }
+        self.ai_activate_link(cx, row, target, expected, None);
+    }
+
+    fn ai_activate_link(&mut self, cx: &mut Cx<'_, Msg>, row: PresentedRow, target: rich::Target, expected: &str,
+        accessible: Option<mdshared_ui::a11y::accesskit::NodeId>) {
+        if !self.ai_input_visible(cx) { return; }
+        let Some(href) = self.ai_presented_link(row.index, target, expected) else { return; };
+        if let rich::Target::Link { piece, id } = target {
+            let hit = Hit::Link(row.index, piece, id);
+            if accessible.is_none() || self.ai.accessible_focus_allowed(hit) {
+                self.ai.view.focus = Some(hit);
+                if accessible.is_some() { self.ai.view.accessible_card_focus = Some(hit); }
+            }
+        }
+        self.ai.view.link_confirmation = None;
+        self.ai_check_link(cx, row.id, target, href, accessible, false);
+    }
+
+    fn ai_confirm_link(&mut self, cx: &mut Cx<'_, Msg>, accessible: Option<mdshared_ui::a11y::accesskit::NodeId>) {
+        let Some((row, target, href)) = self.ai.view.link_confirmation.clone() else { return; };
+        let Some(index) = self.ai.log.rows.iter().position(|entry| entry.id == row) else { return; };
+        if self.ai_presented_link(index, target, &href).is_some() {
+            self.ai_check_link(cx, row, target, href, accessible, true);
+        }
+    }
+
+    fn ai_check_link(&mut self, cx: &mut Cx<'_, Msg>, row: u64, target: rich::Target, href: String,
+        accessible: Option<mdshared_ui::a11y::accesskit::NodeId>, confirmed: bool) {
+        self.ai_cancel_link_check();
+        self.ai_note_list_policy();
+        let messages: Vec<_> = self.ai.log.sources.check_members().cloned().collect();
+        let threads = self.ai.log.sources.threads.clone();
+        if self.demo || (messages.is_empty() && threads.is_empty()) {
+            return self.ai_link_disposition(cx, row, target, &href, self.ai.log.sources.blocked(), confirmed);
+        }
+
+        let generation = app::session_gen();
+        let mail = Arc::new(AppMail::new(generation, self.ai_sources()));
+        let chat = self.ai.log.chat_id.clone();
+        let token = self.ai.view.begin_link_check(cx.now());
+        let cancel = self.ai.view.link_check.as_ref().unwrap().2.clone();
+        self.status = LINK_CHECK_STATUS.into();
+        self.ai_redraw(cx);
+        std::thread::spawn(move || {
+            let late_chat = chat.clone();
+            let checked = tools::check_link_sources_observed(mail, messages, threads, cancel,
+                move |sources| super::post_chat_observations(late_chat.clone(), generation, sources));
+            post::hop(move |shell, cx| {
+                if !app::is_current(generation) || !Arc::ptr_eq(&shell.ai.log.chat_id, &chat) { return; }
+                shell.ai_note_list_policy();
+                let Some(fresh) = shell.ai.view.finish_link_check(&token, cx.now()) else { return; };
+                let off = shell.ai.log.sources.finish_check(checked);
+                if shell.status == LINK_CHECK_STATUS { shell.status.clear(); }
+                let presented = shell.ai.log.rows.iter().position(|entry| entry.id == row)
+                    .and_then(|index| shell.ai_presented_link(index, target, &href));
+                let accepts_origin = accessible.map_or_else(|| cx.focused(), |id| cx.accessibility_accepts(id));
+                if fresh && presented.is_some() && shell.ai_input_visible(cx) && accepts_origin && !shell.ai_accessibility_disabled() {
+                    shell.ai_link_disposition(cx, row, target, &href, off, confirmed);
+                }
+                shell.ai_redraw(cx);
+            });
         });
     }
+
+    fn ai_link_disposition(&mut self, cx: &mut Cx<'_, Msg>, row: u64, target: rich::Target, href: &str,
+        off: bool, confirmed: bool) {
+        if confirmed { self.ai.view.link_confirmation = None; }
+        match self.ai.log.sources.disposition(href, off, confirmed) {
+            super::LinkDecision::Open => self.follow_assistant_link(cx, href, false),
+            super::LinkDecision::Flagged => self.follow_assistant_link(cx, href, true),
+            super::LinkDecision::Unavailable => {
+                self.follow_assistant_link(cx, href, true);
+                self.status = "Could not verify the mail for this link. Try again.".into();
+            }
+            super::LinkDecision::Confirm => {
+                self.ai.view.confirmation_scroll = 0.0;
+                self.ai.view.link_confirmation = Some((row, target, href.into()));
+                self.ai_redraw(cx);
+            }
+        }
+    }
+
+    pub(super) fn ai_presented_link(&self, index: usize, target: rich::Target, expected: &str) -> Option<String> {
+        let page = self.ai.log.rows.get(index)?.page.as_ref()?;
+        let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+        geometry.presented_href(target, expected).map(str::to_owned)
+    }
+
+    fn ai_rich_menu(&mut self, cx: &mut Cx<'_, Msg>, row: PresentedRow, x: f32, y: f32) {
+        self.ai_use_row(row.id);
+        let entry = &self.ai.log.rows[row.index];
+        let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
+        let items: Vec<_> = entry.rich.as_ref().unwrap().context_menu_items(&geometry.flow(row.scale)).into_iter().map(|item| {
+            let choice = match item.id {
+                seltext::Action::Copy(_) => Choice::SelectionCopy,
+                seltext::Action::SelectAll => Choice::SelectionAll,
+            };
+            menu::Item::new(choice, item.label).hint(item.hint).enabled(item.enabled).into()
+        }).collect();
+        let mut menu = menu::Menu::new_marked(items, x, y, false)
+            .min_width(145.0).with_look(crate::ui::elevation::menu_look()).access_keys(false);
+        menu.step(true);
+        self.ai.view.menu = Some(menu);
+        self.ai.view.menu_row = Some(row.id);
+        self.ai.view.menu_press = false;
+        self.focus.focus(Fid::Assistant);
+        self.ai.view.focus = Some(Hit::Transcript);
+        self.ai_redraw(cx);
+    }
+
+    fn ai_select_all(&mut self, row: PresentedRow) {
+        self.ai_use_row(row.id);
+        let entry = &mut self.ai.log.rows[row.index];
+        let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
+        if entry.rich.as_mut().unwrap().select_all(&geometry.flow(row.scale))
+            && entry.page.as_mut().unwrap().selection_changed()
+        {
+            self.ai.log.mark_dirty(row.index);
+        }
+    }
+
 
     fn ai_transcript_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         let Some(name) = k.name.as_ref() else { return false; };
@@ -1216,42 +1545,76 @@ impl Shell {
                 return true;
             }
             let guard_time = card_delay();
-            let mut order = v.hit_rects.iter().map(|(h, _)| *h)
-                .filter(|h| v.action_ready(*h, self.ai.input, guard_time)).collect::<Vec<_>>();
-            // Header and transcript are drawn around the composer; tab in reading order.
-            order.sort_by(|a, b| {
-                let ar = v.rect(*a).unwrap_or_default();
-                let br = v.rect(*b).unwrap_or_default();
-                ar.y.total_cmp(&br.y).then_with(|| ar.x.total_cmp(&br.x))
+            let mut order = v.hit_rects.iter().map(|(hit, r)| (*hit, *r))
+                .filter(|(hit, _)| v.action_ready(*hit, self.ai.input, guard_time)).collect::<Vec<_>>();
+            order.push((Hit::Transcript, Rect::new(v.body.x, v.body.y, 0.0, 0.0)));
+            order.sort_by(|(a, ar), (b, br)| {
+                let section = |hit: Hit, rect: &Rect| match hit {
+                    Hit::Transcript => 1,
+                    Hit::ClearSelection => 3,
+                    Hit::Prompt => 4,
+                    Hit::Actions => 5,
+                    Hit::Send | Hit::Stop => 6,
+                    _ if hit.feed_row().is_some() || rect.y >= v.body.y => 2,
+                    _ => 0,
+                };
+                section(*a, ar).cmp(&section(*b, br))
+                    .then_with(|| ar.y.total_cmp(&br.y)).then_with(|| ar.x.total_cmp(&br.x))
             });
-            let next = v.focus.and_then(|hit| order.iter().position(|h| *h == hit))
+            let next = v.focus.and_then(|hit| order.iter().position(|(h, _)| *h == hit))
                 .and_then(|i| if k.mods.shift { i.checked_sub(1) } else { Some(i + 1) });
-            v.focus = next.and_then(|i| order.get(i)).copied().or_else(|| {
-                (v.focus == Some(Hit::Transcript)).then(|| if k.mods.shift { Hit::Close } else { Hit::Prompt })
-            });
-            return v.focus.is_some();
-        }
-        if k.mods.ctrl && matches!(name, KeyName::Char('c' | 'C')) {
-            if let Some(selection) = self.ai.view.selected {
-                let text = selection.copy(|piece| Some(self.ai_text(piece)?.text.as_str()));
-                if !text.is_empty() { let _ = mail::copy_to_clipboard(&text); }
-                return true;
+            let old = v.focus;
+            v.focus = next.and_then(|i| order.get(i)).map(|(hit, _)| *hit);
+            if v.focus == Some(Hit::Transcript) && old != v.focus {
+                self.ai_enter_transcript();
             }
+            return self.ai.view.focus.is_some();
         }
-        if let Some(hit) = self.ai.view.keyboard_action(k, self.ai.input, card_delay()) {
+        if self.ai.view.focus == Some(Hit::Prompt) { return false; }
+        if k.mods.shift && !k.mods.ctrl && !k.mods.alt && *name == KeyName::F(10) {
+            if let Some(row) = self.ai_active_row() {
+                let body = self.ai.view.body;
+                self.ai_rich_menu(cx, row, row.rect.x + 12.0, row.rect.y.clamp(body.y, body.bottom()));
+            }
+            return true;
+        }
+        let target = if let Some(Hit::Link(index, piece, id)) = self.ai.view.focus {
+            self.ai.log.rows.get(index).and_then(|entry| self.ai_rich_row(entry.id))
+                .map(|row| (row, rich::Target::Link { piece, id }))
+        } else { None };
+        if k.mods.ctrl && !k.mods.alt && matches!(name, KeyName::Char('a' | 'A' | 'c' | 'C')) {
+            if let Some(row) = self.ai_active_row() {
+                self.ai_use_row(row.id);
+                let name = if matches!(name, KeyName::Char('a' | 'A')) { KeyName::Char('a') } else { KeyName::Char('c') };
+                let key = Event::Key(KeyPress { name: Some(name), ..k.clone() });
+                if let Outcome::Copy(text) = self.ai_row_event(cx, row, &key) { self.ai_write_clipboard(&text); }
+            }
+            return true;
+        }
+        if let Some((row, target)) = target {
+            let Hit::Link(_, piece, id) = self.ai.view.focus.unwrap() else { unreachable!(); };
+            let expected = self.ai.view.links.iter().find_map(|(hit, href)| (*hit == Hit::Link(row.index, piece, id)).then(|| href.clone()));
+            self.ai.log.rows[row.index].rich.as_mut().unwrap().set_focused(Some(target));
+            let outcome = self.ai_row_event(cx, row, &Event::Key(k.clone()));
+            if let (false, Outcome::Activated(target), Some(expected)) = (k.repeat, &outcome, expected) {
+                self.ai_rich_link(cx, row, *target, &expected);
+            }
+            if outcome.taken() { return true; }
+        } else if let Some(hit) = self.ai.view.keyboard_action(k, self.ai.input, card_delay()) {
             self.ai_click(cx, hit);
             return true;
         }
-        if self.ai.view.focus == Some(Hit::Prompt) { return false; }
         let delta = match name {
             KeyName::PageDown => self.ai.view.body.h * 0.9, KeyName::PageUp => -self.ai.view.body.h * 0.9,
             KeyName::Down => 32.0, KeyName::Up => -32.0,
-            KeyName::End => f32::INFINITY, KeyName::Home => f32::NEG_INFINITY,
+            KeyName::End => { self.ai.log.feed.jump_to_latest(); return true; }
+            KeyName::Home => f32::NEG_INFINITY,
             _ => return false,
         };
         self.ai.log.feed.scroll_by(f64::from(delta));
         true
     }
+
 
     fn ai_finish_grip(&mut self, cx: &mut Cx<'_, Msg>, released: bool) {
         if let Some(width) = self.ai.view.finish_drag(released) {
@@ -1262,6 +1625,15 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn ai_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if matches!(event, Event::Focus(false) | Event::PressLost { button: Button::Left } | Event::Scale(_)) {
+            self.ai_cancel_press();
+            cx.cancel_timer(transcript::TIMER);
+        }
+        if matches!(event, Event::PointerLeave) {
+            if let Some(row) = self.ai.view.hover_row.take().and_then(|id| self.ai_rich_row(id)) {
+                self.ai_row_event(cx, row, event);
+            }
+        }
         if cx.hidden() || self.modal_open() || self.menu.is_some() || self.cal_modal() { return false; }
         // Escape does not hit-test. An assistant that still owns the keyboard keeps its
         // Escape rules while a resize is waiting for its new geometry to be painted.
@@ -1277,6 +1649,7 @@ impl Shell {
                     self.ai_hide(cx);
                     cx.request_redraw_all();
                 } else {
+                    self.ai_enter_transcript();
                     crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
                     cx.set_ime_focus(None);
                     self.ai_redraw(cx);
@@ -1317,6 +1690,15 @@ impl Shell {
                 || matches!(event, Event::Press { x, y, .. } | Event::Release { x, y, .. } if f.assistant.contains(*x, *y));
         }
         let pointer = self.pointer;
+        if let Event::Wheel { dy, .. } = event {
+            let view = &mut self.ai.view;
+            if view.confirmation_rect.is_some_and(|rect| rect.contains(pointer.0, pointer.1)) {
+                view.confirmation_scroll = (view.confirmation_scroll - dy).clamp(0.0, view.confirmation_max);
+                self.ai_redraw(cx);
+                return true;
+            }
+        }
+        if has_keyboard { self.ai.return_card_typing_to_prompt(event); }
         let command_focus = has_keyboard && self.ai.view.focus == Some(Hit::Prompt);
         let resizing = self.ai.view.grip.is_some();
         let area = self.ai.view.input;
@@ -1381,6 +1763,15 @@ impl Shell {
                     return self.ai.view.focus.is_some();
                 }
             }
+            Event::MenuKey { repeat: false, .. } if has_keyboard && !command_focus => {
+                if let Some(row) = self.ai_active_row() {
+                    let body = self.ai.view.body;
+                    self.ai_rich_menu(cx, row, row.rect.x + 12.0, row.rect.y.clamp(body.y, body.bottom()));
+                }
+            }
+            Event::Press { x, y, button: Button::Right, .. } if self.ai.view.body.contains(x, y) => {
+                if let Some(row) = self.ai_rich_at(x, y) { self.ai_rich_menu(cx, row, x, y); }
+            }
             Event::Press { x, y, button: Button::Left, clicks, .. } if f.assistant.contains(x, y) => {
                 if let Some(bar) = self.ai.view.bars.iter().rev()
                     .find(|b| self.ai.view.body.contains(x, y) && b.track.contains(x, y)).copied() {
@@ -1392,8 +1783,18 @@ impl Shell {
                     let hit = self.ai.view.hit(x, y);
                     self.ai.view.press_hit(hit, clicks, self.ai.input, card_delay());
                     if self.ai.view.focus.is_some() { self.focus.focus(Fid::Assistant); }
-                    self.ai.view.selected = None;
-                    if hit.is_none() || matches!(hit, Some(Hit::Link(..))) { self.ai_select(x, y, clicks); }
+                    self.ai.view.armed_link = None;
+                    if let Some(row) = self.ai_rich_at(x, y).filter(|_| hit.is_none()) {
+                        self.ai_use_row(row.id);
+                        let entry = &self.ai.log.rows[row.index];
+                        let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
+                        let target = entry.rich.as_ref().unwrap().targets(&geometry.flow(row.scale)).into_iter()
+                            .find(|at| at.rects.iter().any(|rect| rect.contains(x, y)));
+                        if let Some(at) = target.filter(|_| self.ai.input.is_some() && clicks == 1) {
+                            self.ai.view.armed_link = geometry.link(at.target).map(|(_, href)| (row.id, at.target, href.into()));
+                        }
+                        if self.ai_row_event(cx, row, event).taken() { self.ai.view.drag_row = Some(row.id); }
+                    }
                 }
             }
             Event::PointerMove { x, y } if self.ai.view.bar_drag.is_some() => {
@@ -1402,26 +1803,52 @@ impl Shell {
                     self.ai_drag_bar(bar, (if bar.horizontal { x } else { y }) - grab);
                 }
             }
-            Event::PointerMove { x, y } if self.ai.view.selecting => {
-                self.ai_select(x, y, 0);
+            Event::PointerMove { .. } if self.ai.view.drag_row.is_some() => {
+                if let Some(row) = self.ai.view.drag_row.and_then(|id| self.ai_rich_row(id)) {
+                    self.ai_row_event(cx, row, event);
+                }
                 cx.set_cursor(Cursor::Text);
             }
             Event::PointerMove { x, y } if f.assistant.contains(x, y) => {
                 if self.hover.is_some() { self.drop_hover(cx); }
-                let cursor = if self.ai.view.hit(x, y).is_some() { Cursor::Hand }
-                    else if self.ai.view.text.iter().any(|(_, _, r)| r.contains(x, y)) { Cursor::Text }
-                    else { Cursor::Default };
+                let row = self.ai_rich_at(x, y);
+                let previous = std::mem::replace(&mut self.ai.view.hover_row, row.map(|row| row.id));
+                if let Some(previous) = previous.filter(|previous| Some(*previous) != self.ai.view.hover_row)
+                    .and_then(|id| self.ai_rich_row(id)) {
+                    self.ai_row_event(cx, previous, &Event::PointerLeave);
+                }
+                let mut cursor = if self.ai.view.hit(x, y).is_some() { Cursor::Hand } else { Cursor::Default };
+                if let Some(row) = row.filter(|_| cursor == Cursor::Default) {
+                    self.ai_row_event(cx, row, event);
+                    cursor = if self.ai.log.rows[row.index].rich.as_ref().unwrap().hovered().is_some() { Cursor::Hand } else { Cursor::Text };
+                }
                 cx.set_cursor(cursor);
             }
             Event::Release { x, y, button: Button::Left } if f.assistant.contains(x, y) || self.ai.view.pressed.is_some()
-                || self.ai.view.selecting || self.ai.view.bar_drag.is_some() => {
-                if let Some(hit) = self.ai.view.release_hit(x, y, self.ai.input, card_delay()) {
+                || self.ai.view.drag_row.is_some() || self.ai.view.bar_drag.is_some() => {
+                let owner = self.ai.view.drag_row.take();
+                let armed = self.ai.view.armed_link.take();
+                if let Some(row) = owner.and_then(|id| self.ai_rich_row(id)) {
+                    if let Outcome::Activated(target) = self.ai_row_event(cx, row, event) {
+                        if let Some((_, _, href)) = armed.filter(|(id, expected, _)| *id == row.id && *expected == target) {
+                            self.ai_rich_link(cx, row, target, &href);
+                        }
+                    }
+                } else if let Some(hit) = self.ai.view.release_hit(x, y, self.ai.input, card_delay()) {
                     self.ai_click(cx, hit);
                 }
-                self.ai.view.selecting = false;
                 self.ai.view.bar_drag = None;
             }
             Event::Wheel { dx, dy, .. } if f.assistant.contains(pointer.0, pointer.1) => {
+                if let Some(row) = self.ai_rich_at(pointer.0, pointer.1) {
+                    let entry = &mut self.ai.log.rows[row.index];
+                    let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
+                    let wheeled = entry.rich.as_mut().unwrap().wheel(&geometry.flow(row.scale), pointer.0, pointer.1,
+                        dx, dy, cx.mods().shift);
+                    let moved = self.ai.log.feed.scroll_by(-f64::from(wheeled.rest.1));
+                    if moved || wheeled.moved { self.ai_redraw(cx); }
+                    return true;
+                }
                 let bar = self.ai.view.bars.iter().rev().find(|b| b.id != ScrollId::Log && b.area.contains(pointer.0, pointer.1)
                     && if b.horizontal { dx != 0.0 } else { dy != 0.0 }).copied();
                 let mut used = false;
@@ -1448,7 +1875,6 @@ impl Shell {
             Event::Focus(false) | Event::PressLost { .. } => {
                 if self.ai.view.grip.take().is_some() { cx.request_redraw_all(); }
                 self.ai.view.pressed = None;
-                self.ai.view.selecting = false;
                 self.ai.view.bar_drag = None;
                 return false;
             }
@@ -1457,21 +1883,430 @@ impl Shell {
         self.ai_redraw(cx);
         true
     }
+
+    pub(in crate::ui::window) fn ai_link_check_pending(&self) -> bool {
+        self.ai.view.link_check.is_some()
+    }
+
+    pub(in crate::ui::window) fn ai_cancel_link_check(&mut self) -> bool {
+        self.ai.view.cancel_link_check();
+        if self.status != LINK_CHECK_STATUS { return false; }
+        self.status.clear();
+        true
+    }
+}
+
+fn fetch_draft_original(client: &jmap::Client, id: &str, observe: impl Fn(tools::MailSources) + 'static) -> Result<Value, String> {
+    tools::mail_observer::reader(client, observe, || client.email_body(id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn copy_joins_selected_code_lines_without_losing_line_breaks() {
-        let selection = TextSelection { anchor: (Piece(1, 2, 3), 2), end: (Piece(1, 2, 1), 4) };
-        let lines = ["language", "one two", "", "three"];
-        assert_eq!(selection.copy(|piece| lines.get(piece.2).copied()), "two\n\nth");
-    }
-
     fn activation_key(name: KeyName) -> KeyPress {
         KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: false }
+    }
+
+    #[test]
+    fn reply_forward_reads_both_responses_and_keeps_the_first_phishing_flag() {
+        let fixture = tools::fake::store();
+        fixture.override_call(|calls| {
+            let call = &calls[0];
+            let full = call[1]["maxBodyValueBytes"] == jmap::TRUNCATED_BODY_REFETCH_MAX_BYTES;
+            Some(Ok(vec![json!([call[0], {"accountId":"a","list":[{
+                "id":"origin", "keywords":{"$phishing":!full}, "textBody":[{"partId":"1"}],
+                "bodyValues":{"1":{"value": if full { "full body" } else { "cut" }, "isTruncated":!full}}
+            }]},call[2]])]))
+        });
+        let client = fixture.client("a");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let message = fetch_draft_original(&client, "origin", move |sources| tx.send(sources).unwrap()).unwrap();
+        let observations: Vec<_> = rx.try_iter().flat_map(|sources| sources.messages).map(|(_, flag)| flag).collect();
+        assert_eq!(observations, vec![Some(true), Some(false)]);
+        assert_eq!(message_links_off(&message), Some(true));
+        assert_eq!(message["bodyValues"]["1"]["value"], "full body");
+    }
+
+    #[test]
+    fn new_chat_clears_confirmation_and_the_bounded_overlay_keeps_its_own_area() {
+        let mut panel = Panel::default();
+        let href = format!("https://example.test/{}", "fragment ".repeat(300));
+        let target = rich::Target::Link { piece: 1, id: 1 };
+        panel.view.link_confirmation = Some((1, target, href.clone()));
+        let body = Rect::new(10.0, 20.0, 300.0, 400.0);
+        panel.view.body = body;
+        let mut bitmap = mdshared_text::Bitmap::new(360, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let mut paint = Paint { p:&mut painter, pal:mdshared_ui::theme::LIGHT, view:&mut panel.view,
+            pointer:(0.0, 0.0), size:13.0, small:12.0, busy:false, high_contrast:false, now:Instant::now() };
+        paint.link_question(body, &href);
+        assert_eq!(panel.view.body, body);
+        assert!(panel.view.confirmation_rect.unwrap().h <= 116.0);
+        assert!(panel.view.confirmation_max > 0.0);
+        panel.new_chat();
+        assert!(panel.view.link_confirmation.is_none());
+        assert!(panel.view.confirmation_rect.is_none());
+    }
+
+    #[test]
+    fn a_link_check_can_finish_only_once_for_the_current_fresh_gesture() {
+        let mut view = View::default();
+        let now = Instant::now();
+        let first = view.begin_link_check(now);
+        let second = view.begin_link_check(now + Duration::from_millis(1));
+        assert_eq!(view.finish_link_check(&first, now + Duration::from_millis(2)), None);
+        assert_eq!(view.finish_link_check(&second, now + Duration::from_millis(3)), Some(true));
+        assert_eq!(view.finish_link_check(&second, now + Duration::from_millis(4)), None);
+        let expired = view.begin_link_check(now);
+        assert_eq!(view.finish_link_check(&expired, now + Duration::from_secs(6)), Some(false));
+    }
+
+    #[test]
+    fn accessible_focus_keeps_the_prompt_when_text_or_preedit_is_pending() {
+        let mut panel = Panel::default();
+        panel.event(AnswerEvent::Text("[Transcript link](https://example.test)".into()));
+        let targets = [Hit::Link(0, 0, 0), Hit::Reset, Hit::Close, Hit::Send, Hit::ConfirmClose,
+            Hit::Actions, Hit::Settings, Hit::ClearSelection, Hit::Stop];
+        for target in targets {
+            panel.view.focus = Some(Hit::Prompt);
+            panel.prompt.set_text("kept draft");
+            assert!(!panel.accessible_move_focus(target), "{target:?}");
+            assert_eq!(panel.view.focus, Some(Hit::Prompt));
+            assert_eq!(panel.prompt.text(), "kept draft");
+            panel.prompt.set_text("");
+            panel.prompt.set_preedit(mdshared_ui::textfield::Preedit::new("か".into(), Some((0, 3))));
+            assert!(!panel.accessible_move_focus(target), "{target:?}");
+            assert_eq!(panel.view.focus, Some(Hit::Prompt));
+            assert!(panel.prompt.preedit().is_some());
+            panel.prompt.set_preedit(None);
+            assert!(panel.accessible_move_focus(target));
+            assert_eq!(panel.view.focus, Some(target));
+        }
+    }
+
+    #[test]
+    fn accessible_set_value_leaves_the_prompt_alone_during_a_turn_or_composition() {
+        let mut panel = Panel::default();
+        panel.accessible_set_prompt("initial text");
+        assert_eq!(panel.prompt.text(), "initial text");
+        panel.run = Some(Run::new(None, None));
+        panel.accessible_set_prompt("replace while running");
+        assert_eq!(panel.prompt.text(), "initial text");
+        panel.run = None;
+        panel.prompt.set_preedit(mdshared_ui::textfield::Preedit::new("か".into(), Some((0, 3))));
+        panel.accessible_set_prompt("replace while composing");
+        assert_eq!(panel.prompt.text(), "initial text");
+        assert!(panel.prompt.preedit().is_some());
+        panel.prompt.set_preedit(None);
+        panel.accessible_set_prompt("replacement");
+        assert_eq!(panel.prompt.text(), "replacement");
+    }
+
+    #[test]
+    fn accessible_approval_focus_can_request_a_real_key_but_cannot_approve() {
+        use mdshared_ui::a11y::{self, accesskit::Action};
+        let mut panel = Panel::default();
+        panel.open = true;
+        let (event, response) = approval_event("Send a message", tools::Approve {
+            report_after: false, html_links: None, name: "send_message", details: Some("Literal draft\n**not markup**".into()),
+            confirm_label: Some("Send email".into()), always: true, danger: true,
+        });
+        panel.event(event);
+        let response = response.unwrap();
+        let area = Rect::new(0.0, 0.0, 300.0, 400.0);
+        let mut tree = a11y::Tree::new(a11y::id("test"));
+        let (region, _) = panel.accessibility_tree(area, 1.0, true, false, &mut tree);
+        tree.add(tree.root(), a11y::window("Test", 1.0, vec![region]));
+        let node = a11y::id(&format!("assistant.row.{}.approve", panel.log.rows[0].id));
+        let update = tree.end(tree.root());
+        let approve = &update.nodes.iter().find(|(id, _)| *id == node).unwrap().1;
+        assert!(approve.supports_action(Action::Focus));
+        assert!(!approve.supports_action(Action::Click));
+        assert_eq!(approve.label(), Some("Send email"));
+        assert!(update.nodes.iter().any(|(_, node)| node.value() == Some("Literal draft\n**not markup**")));
+        assert!(panel.accessible_card_focus(Hit::Approve(0), true));
+        assert_eq!(panel.view.focus, Some(Hit::Approve(0)));
+        assert_eq!(panel.announcements.back().unwrap().1, "Press Enter to approve");
+        assert_eq!(panel.log.pending, Some(0));
+        assert_eq!(response.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(panel.view.keyboard_action(&activation_key(KeyName::Enter), None, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn accesskit_approval_focus_respects_the_prompt_and_requires_a_new_painted_delay() {
+        let mut panel = Panel::default();
+        panel.open = true;
+        let (event, reply) = approval_event("Approve the review", tools::Approve {
+            report_after: false, html_links: None, name: "send_message", details: None,
+            confirm_label: None, always: true, danger: true,
+        });
+        panel.event(event);
+        let hit = Hit::Approve(0);
+        let panel_rect = Rect::new(0.0, 0.0, 300.0, 300.0);
+        let rect = Rect::new(10.0, 10.0, 70.0, 25.0);
+        let start = Instant::now();
+        let guard = Duration::from_millis(500);
+        let enter = activation_key(KeyName::Enter);
+        panel.view.hit_rects.push((hit, rect));
+        panel.view.record_draw(panel_rect, panel_rect, start, vec![], false);
+        panel.view.focus = Some(Hit::Prompt);
+        panel.prompt.set_text("unsent text");
+        assert!(!panel.accessible_card_focus(hit, false));
+        assert_eq!(panel.view.focus, Some(Hit::Prompt));
+        panel.prompt.set_text("");
+        panel.prompt.set_preedit(mdshared_ui::textfield::Preedit::new("か".into(), Some((0, 3))));
+        panel.view.ime = true;
+        for click in [false, true] {
+            assert!(!panel.accessible_card_focus(hit, click));
+            assert_eq!(panel.view.focus, Some(Hit::Prompt));
+            assert!(panel.prompt.preedit().is_some());
+            assert!(panel.view.ime);
+        }
+        panel.prompt.set_preedit(None);
+        panel.view.ime = false;
+        assert!(panel.accessible_card_focus(hit, false));
+        let queued = Some(InputTime::new(start + 2 * guard, None));
+        assert_eq!(panel.view.keyboard_action(&enter, queued, guard), None);
+        panel.view.record_draw(panel_rect, panel_rect, start + 2 * guard, vec![], false);
+        assert_eq!(panel.view.keyboard_action(&enter, queued, guard), None);
+        let deliberate = Some(InputTime::new(start + 3 * guard, None));
+        assert_eq!(panel.view.keyboard_action(&enter, deliberate, guard), Some(hit));
+        assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn accesskit_step_focus_and_returning_text_input_use_the_card_guard() {
+        let mut panel = Panel::default();
+        let call = ai::ToolCall { name: "read_thread".into(), args: json!({}), id: "example".into(), invalid: false };
+        panel.event(AnswerEvent::Step { call, result: tools::Outcome::ok("Details") });
+        let hit = Hit::Step(0);
+        let area = Rect::new(0.0, 0.0, 300.0, 300.0);
+        let start = Instant::now();
+        let delay = Duration::from_millis(500);
+        let enter = activation_key(KeyName::Enter);
+        panel.view.hit_rects.push((hit, Rect::new(10.0, 10.0, 70.0, 25.0)));
+        panel.view.record_draw(area, area, start, vec![], false);
+        panel.view.focus = Some(Hit::Prompt);
+        panel.prompt.set_text("Unsent");
+        assert!(!panel.accessible_card_focus(hit, false));
+        panel.prompt.set_text("");
+        panel.prompt.set_preedit(mdshared_ui::textfield::Preedit::new("か".into(), Some((0, 3))));
+        assert!(!panel.accessible_card_focus(hit, false));
+        assert_eq!(panel.view.focus, Some(Hit::Prompt));
+        assert!(panel.prompt.preedit().is_some());
+        panel.prompt.set_preedit(None);
+        assert!(panel.accessible_card_focus(hit, false));
+        let now = start + 2 * delay;
+        let time = Some(InputTime::new(now, None));
+        assert_eq!(panel.view.keyboard_action(&enter, time, delay), None);
+        panel.view.record_draw(area, area, now, vec![], false);
+        assert_eq!(panel.view.keyboard_action(&enter, time, delay), None);
+        let time = Some(InputTime::new(now + delay, None));
+        assert_eq!(panel.view.keyboard_action(&enter, time, delay), Some(hit));
+        for event in [Event::Text("continued".into()),
+            Event::Preedit(mdshared_ui::textfield::Preedit::new("か".into(), Some((0, 3))))] {
+            assert!(panel.accessible_card_focus(hit, false));
+            panel.return_card_typing_to_prompt(&event);
+            assert_eq!(panel.view.focus, Some(Hit::Prompt));
+            assert!(!panel.view.card_painted.contains_key(&hit));
+            assert_eq!(panel.view.keyboard_action(&enter, time, delay), None);
+        }
+    }
+
+    #[test]
+    fn streaming_last_row_reuses_completed_accesskit_text_and_link_semantics() {
+        use mdshared_ui::a11y;
+        let mut panel = Panel::default();
+        for i in 0..4 {
+            panel.event(AnswerEvent::Text(format!("Completed {i} [link](https://example.test)")));
+            panel.event(AnswerEvent::Done);
+        }
+        panel.event(AnswerEvent::Text("Streaming start".into()));
+        let mut bitmap = mdshared_text::Bitmap::new(400, 400);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let rect = Rect::new(0.0, 0.0, 400.0, 400.0);
+        panel.view.body = rect;
+        panel.log.feed.set_view(400.0);
+        let mut tree = a11y::Tree::new(a11y::id("assistant.semantics.test"));
+        let mut draw = |panel: &mut Panel| {
+            let log = &mut panel.log;
+            for (i, row) in log.rows.iter_mut().enumerate().filter(|(_, row)| row.rich.is_some()) {
+                let (height, _) = render::measure(&mut painter, mdshared_ui::theme::LIGHT, i, row, &log.layouts, &log.redactor,
+                    350.0, 13.0, false, log.streaming == Some(i), false, None);
+                log.feed.set_height(i, height);
+            }
+            let (region, _) = panel.accessibility_tree(rect, 1.0, true, false, &mut tree);
+            tree.add(tree.root(), a11y::window("Test", 1.0, vec![region]));
+            tree.end(tree.root())
+        };
+        draw(&mut panel);
+        let counts = |panel: &Panel| panel.log.rows.iter().filter_map(|entry| entry.page.as_ref())
+            .map(|page| page.semantic_builds.get()).collect::<Vec<_>>();
+        let node_counts = |panel: &Panel| panel.log.rows.iter().filter(|entry| entry.rich.is_some())
+            .map(|entry| panel.view.a11y_text_builds[&entry.id]).collect::<Vec<_>>();
+        assert_eq!(counts(&panel), [1; 5]);
+        assert_eq!(node_counts(&panel), [1; 5]);
+        assert_eq!(panel.view.a11y_text_clones, 5);
+        panel.event(AnswerEvent::Text(" and later text".into()));
+        let update = draw(&mut panel);
+        assert_eq!(counts(&panel), [1, 1, 1, 1, 2]);
+        assert_eq!(node_counts(&panel), [1, 1, 1, 1, 2]);
+        assert_eq!(panel.view.a11y_text_clones, 10);
+        assert!(update.nodes.iter().any(|(_, node)| node.value() == Some("Streaming start and later text")));
+    }
+
+    #[test]
+    fn accesskit_focus_reveals_the_result_at_the_bottom_of_a_tall_card() {
+        let mut panel = Panel::default();
+        let call = ai::ToolCall { name: "search_mail".into(), args: json!({}), id: "search".into(), invalid: false };
+        let mut result = tools::Outcome::ok("results");
+        result.found = (0..20).map(|i| tools::mail::FoundMessage {
+            message: MessageId { login: "login".into(), account: "account".into(), id: i.to_string() },
+            header: json!({"subject":format!("Result {i}")}),
+        }).collect();
+        panel.event(AnswerEvent::Step { call, result });
+        panel.log.toggle(0);
+        let mut bitmap = mdshared_text::Bitmap::new(350, 180);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let body = Rect::new(0.0, 0.0, 350.0, 180.0);
+        panel.view.body = body;
+        panel.log.feed.set_view(body.h);
+        let log = &mut panel.log;
+        let (height, _) = render::measure(&mut painter, mdshared_ui::theme::LIGHT, 0, &mut log.rows[0],
+            &log.layouts, &log.redactor, 320.0, 13.0, false, false, false, None);
+        log.feed.set_height(0, height);
+        log.feed.scroll_to(0.0);
+        let hit = Hit::Found(0, 19);
+        let rect = log.rows[0].page.as_ref().unwrap().shown().iter().find_map(|item| match item.shape {
+            render::Shape::Control { hit: found, .. } if found == hit => Some(item.rect),
+            _ => None,
+        }).unwrap();
+        assert!(rect.y > body.bottom());
+        assert!(panel.accessible_card_focus(hit, false));
+        assert_eq!(panel.view.focus, Some(hit));
+        let row = panel.log.feed.rect(body, 0);
+        assert!(row.y + rect.y >= body.y && row.y + rect.bottom() <= body.bottom());
+        assert!(!panel.view.action_ready(hit, None, Duration::ZERO));
+    }
+
+    #[test]
+    fn accesskit_exposes_errors_and_follows_the_composer_tab_order() {
+        use mdshared_ui::a11y;
+        let mut panel = Panel::default();
+        let rect = Rect::new(0.0, 0.0, 300.0, 400.0);
+        panel.view.body = rect;
+        panel.view.input = Some(Area::new(rect, Face::Ui, 13.0, 1.0));
+        panel.event(AnswerEvent::Error("The mail server closed the connection.".into()));
+        for sending in [false, true] {
+            let button = if sending { Hit::Stop } else { Hit::Send };
+            panel.view.hit_rects = vec![(button, rect), (Hit::Actions, rect)];
+            let mut tree = a11y::Tree::new(a11y::id("test"));
+            let (region, _) = panel.accessibility_tree(rect, 1.0, true, false, &mut tree);
+            tree.add(tree.root(), a11y::window("Test", 1.0, vec![region]));
+            let update = tree.end(tree.root());
+            let region = &update.nodes.iter().find(|(id, _)| *id == region).unwrap().1;
+            let expected = [a11y::id("assistant.prompt"), a11y::id("assistant.Actions"), a11y::id(&format!("assistant.{button:?}"))];
+            assert!(region.children().windows(3).any(|window| window == expected));
+            assert!(update.nodes.iter().any(|(_, node)| node.label() == Some("Assistant error")));
+            assert!(update.nodes.iter().any(|(_, node)| node.value() == Some("The mail server closed the connection.")));
+        }
+    }
+
+    #[test]
+    fn cancelling_rich_gestures_releases_two_distinct_row_owners() {
+        let mut panel = Panel::default();
+        panel.event(AnswerEvent::Text("[Drag](https://example.test)".into()));
+        panel.event(AnswerEvent::TurnStart);
+        panel.event(AnswerEvent::Text(format!("~~~\n{}\n~~~", "a long code line ".repeat(90))));
+        let mut bitmap = mdshared_text::Bitmap::new(350, 180);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let pages: Vec<_> = panel.log.rows.iter().enumerate().map(|(i, entry)|
+            render::row(&mut painter, mdshared_ui::theme::LIGHT, i, &entry.row, 320.0, 13.0, false, None)).collect();
+        let flows: Vec<_> = pages.iter().map(|page| transcript::RowFlow::new(page.shown(), 0.0, 0.0)).collect();
+        let now = Instant::now();
+        let link = panel.log.rows[0].rich.as_mut().unwrap();
+        let link_flow = flows[0].flow(1.0);
+        let rect = link.targets(&link_flow)[0].rects[0];
+        let link_at = (rect.cx(), rect.cy());
+        link.press(&link_flow, link_at.0, link_at.1, Mods::default(), 1, now);
+        let scroll = pages[1].shown().iter().find_map(|item| match &item.shape {
+            render::Shape::Scroll { children, .. } => Some((item.rect, children[0].rect)),
+            _ => None,
+        }).unwrap();
+        let code_at = (scroll.0.x + scroll.1.x + 12.0, scroll.0.y + scroll.1.cy());
+        let code = panel.log.rows[1].rich.as_mut().unwrap();
+        let code_flow = flows[1].flow(1.0);
+        code.press(&code_flow, code_at.0, code_at.1, Mods::default(), 1, now);
+        code.pointer_move(&code_flow, scroll.0.right() + 30.0, code_at.1, now);
+        assert!(code.deadline().is_some());
+        panel.view.drag_row = Some(panel.log.rows[0].id);
+        panel.view.timer_row = Some(panel.log.rows[1].id);
+        panel.view.cancel_rich(&mut panel.log);
+        assert_eq!((panel.view.drag_row, panel.view.timer_row), (None, None));
+        for ((entry, flow), (x, y)) in panel.log.rows.iter_mut().zip(&flows).zip([link_at, code_at]) {
+            let view = entry.rich.as_mut().unwrap();
+            assert!(view.deadline().is_none());
+            assert!(!view.release(&flow.flow(1.0), x, y).taken());
+        }
+    }
+
+    #[test]
+    fn unchanged_frames_rebuild_no_accesskit_nodes() {
+        use mdshared_ui::a11y;
+        let mut panel = Panel::default();
+        let rect = Rect::new(0.0, 0.0, 300.0, 400.0);
+        let mut tree = a11y::Tree::new(a11y::id("assistant.test"));
+        let rebuild = |panel: &mut Panel, tree: &mut a11y::Tree, area, focused| {
+            let changed = panel.accessibility_dirty(Some(area), 1.0, focused, false);
+            tree.begin();
+            let (region, focus) = panel.accessibility_tree(area, 1.0, focused, false, tree);
+            tree.add(tree.root(), a11y::window("Test", 1.0, vec![region]));
+            tree.end(focus.unwrap_or(tree.root()));
+            changed
+        };
+        assert!(rebuild(&mut panel, &mut tree, rect, true));
+        for _ in 0..60 { assert!(!rebuild(&mut panel, &mut tree, rect, true)); }
+        assert_eq!(panel.view.a11y_builds, 1);
+        panel.event(AnswerEvent::Text("A streamed answer".into()));
+        assert!(rebuild(&mut panel, &mut tree, rect, true));
+        panel.view.focus = Some(Hit::Transcript);
+        assert!(rebuild(&mut panel, &mut tree, rect, true));
+        panel.view.body = rect;
+        assert!(rebuild(&mut panel, &mut tree, rect, true));
+        assert_eq!(panel.view.a11y_builds, 4);
+    }
+
+    #[test]
+    fn invalidating_or_blurring_cancels_an_armed_richview_drag() {
+        for (blur, timer_only) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut panel = Panel::default();
+            panel.event(AnswerEvent::Text("[Target](https://example.test)".into()));
+            let mut bitmap = mdshared_text::Bitmap::new(400, 400);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+            let entry = &mut panel.log.rows[0];
+            let page = render::row(&mut painter, mdshared_ui::theme::LIGHT, 0, &entry.row, 300.0, 13.0, false, None);
+            let geometry = transcript::RowFlow::new(page.shown(), 12.0, 20.0);
+            let flow = geometry.flow(1.0);
+            let rich = entry.rich.as_mut().unwrap();
+            let rect = rich.targets(&flow)[0].rects[0];
+            let (x, y) = (rect.cx(), rect.cy());
+            let now = Instant::now();
+            rich.press(&flow, x, y, Mods::default(), 1, now);
+            if timer_only { panel.view.timer_row = Some(entry.id); }
+            else { panel.view.drag_row = Some(entry.id); }
+            if blur { panel.view.blur(&mut panel.log); } else { panel.view.invalidate_geometry(&mut panel.log); }
+            assert!(panel.view.drag_row.is_none() && panel.view.timer_row.is_none());
+            let rich = panel.log.rows[0].rich.as_mut().unwrap();
+            assert!(!rich.release(&flow, x, y).taken());
+            rich.pointer_move(&flow, x + 80.0, y, now);
+            assert!(!rich.has_selection());
+        }
     }
 
     #[test]
@@ -1699,7 +2534,7 @@ mod tests {
             assert_eq!(sh.ai.width_hidden, !dpi_settling);
             assert!(!sh.ai_fits_layout(narrow_room));
             assert!(!sh.ai.view.presented_in(Rect::default()));
-            sh.ai.view.forget_unplaced_panel(Rect::default());
+            sh.ai.view.forget_unplaced_panel(Rect::default(), &mut sh.ai.log);
             assert!(sh.ai.view.focus.is_none());
 
             for key in [KeyName::Enter, KeyName::Space] {
@@ -1815,7 +2650,7 @@ mod tests {
     fn hiding_or_losing_a_splitter_grab_cannot_commit_the_trial_width() {
         let mut view = View { grip: Some(Grip { offset: 2.0, width: Some(525.0) }), ..View::default() };
         view.add(Hit::Send, Rect::new(0.0, 0.0, 40.0, 20.0), true);
-        view.hide();
+        view.hide(&mut Log::default());
         assert_eq!(view.hit(3.0, 3.0), None);
         assert_eq!(view.drag_width(), None);
         assert_eq!(view.finish_drag(true), None);

@@ -62,6 +62,10 @@ impl Redactor {
         self.keys.iter().any(|key| text.contains(key))
     }
 
+    pub(crate) fn max_key_bytes(&self) -> usize {
+        self.keys.iter().map(String::len).max().unwrap_or(0)
+    }
+
     pub(super) fn contains_key_bytes(&self, bytes: &[u8]) -> bool {
         self.keys.iter().any(|key| bytes.windows(key.len()).any(|window| window == key.as_bytes()))
     }
@@ -239,6 +243,36 @@ impl Redactor {
     /// Text may itself contain a JSON tool result or serialized tool arguments.
     pub(crate) fn outgoing_text(&self, text: &str) -> String {
         self.publish(Value::String(text.into())).unwrap_or_else(|_| "[redacted key]".into())
+    }
+
+    /// Mask credentials in already assembled display text and retain the source and
+    /// replacement byte ranges so callers can carry unaffected formatting across edits.
+    pub(crate) fn display_edits(&self, text: &str) -> Option<(String, Vec<(Range<usize>, Range<usize>)>)> {
+        let mut hits = self.hits(text, false);
+        if hits.is_empty() { return None; }
+        hits.sort_unstable_by_key(|hit| hit.start);
+        let mut merged: Vec<Range<usize>> = Vec::new();
+        for hit in hits {
+            if let Some(last) = merged.last_mut().filter(|last| last.end >= hit.start) {
+                last.end = last.end.max(hit.end);
+            } else {
+                merged.push(hit);
+            }
+        }
+        let mask = self.mask(MASKS[0]);
+        let mut out = String::new();
+        let mut edits = Vec::new();
+        let mut end = 0;
+        for hit in merged {
+            out.push_str(&text[end..hit.start]);
+            let start = out.len();
+            out.push_str(mask);
+            end = hit.end;
+            edits.push((hit, start..out.len()));
+        }
+        out.push_str(&text[end..]);
+        if self.contains_key(&out) { return Some((mask.into(), vec![(0..text.len(), 0..mask.len())])); }
+        Some((out, edits))
     }
 
     /// Retain numeric data for the provider boundary to reject during replay.

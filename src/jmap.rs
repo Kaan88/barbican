@@ -663,6 +663,21 @@ impl Client {
     }
 
     fn post_full_tracked(&self, using: &Value, calls: &Value, status: &mut Option<u16>, attempted: &mut bool) -> R<Value> {
+        let result = self.post_transport(using, calls, status, attempted).inspect_err(|error| {
+            crate::assistant::tools::mail_observer::problem(self, &Value::String(error.clone()));
+        })?;
+        crate::assistant::tools::mail_observer::received(self, calls, &result["methodResponses"]);
+        if !crate::assistant::tools::mail_observer::active(self) {
+            crate::assistant::draft_origins::observe_missing(self, calls, &result["methodResponses"]);
+        }
+        let known = self.live.read().unwrap()["state"].as_str().map(String::from);
+        if let (Some(now), Some(known)) = (result["sessionState"].as_str(), known) {
+            if now != known { let _ = self.refresh_session_as(false); }
+        }
+        Ok(result)
+    }
+
+    fn post_transport(&self, using: &Value, calls: &Value, status: &mut Option<u16>, attempted: &mut bool) -> R<Value> {
         let mut local_events;
         let calls = if calls.as_array().is_some_and(|list| list.iter().any(|call| call[0] == "CalendarEvent/set")) {
             local_events = calls.clone();
@@ -716,6 +731,7 @@ impl Client {
                 let text = resp.text().map_err(e)?;
                 let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
                 if value["methodResponses"].is_array() { return Ok(value); }
+                crate::assistant::tools::mail_observer::problem(self, &value);
                 let problem = value["type"].as_str().and_then(|ty| ty.strip_prefix("urn:ietf:params:jmap:error:"));
                 if s == 429 || matches!(problem, Some("limit" | "rateLimit" | "serverUnavailable")) {
                     *status = Some(s);
@@ -726,6 +742,7 @@ impl Client {
             s if s >= 400 => {
                 *status = Some(s);
                 let v: Value = resp.json().unwrap_or(json!({}));
+                crate::assistant::tools::mail_observer::problem(self, &v);
                 return Err(problem_message(s, &v));
             }
             _ => {}
@@ -735,10 +752,6 @@ impl Client {
         }
         let v: Value = resp.json().map_err(e)?;
         trace(calls, &v);
-        let known = self.live.read().unwrap()["state"].as_str().map(String::from);
-        if let (Some(now), Some(known)) = (v["sessionState"].as_str(), known) {
-            if now != known { let _ = self.refresh_session_as(false); }
-        }
         if !v["methodResponses"].is_array() { return Err("Bad JMAP response".into()); }
         Ok(v)
     }
@@ -1576,7 +1589,9 @@ impl Client {
         // (lib/jmap/client.ts refetchTruncatedBodyValues). A failure keeps the cut body; the reader's
         // notice then offers "Load full message".
         if crate::reader::displayed_truncated(&m) {
-            if let Ok(values) = self.refetch_body_values(id) { apply_refetched_bodies(&mut m, values); }
+            if let Ok((values, keywords)) = self.refetch_body_values(id) {
+                apply_refetched_bodies(&mut m, values, keywords);
+            }
         }
         self.annotate_sender(&mut m, true);
         Ok(m)
@@ -1607,11 +1622,17 @@ impl Client {
     }
 
     /// The body values of a message again, up to TRUNCATED_BODY_REFETCH_MAX_BYTES (Bulwark
-    /// refetchTruncatedBodyValues: properties id and bodyValues only, text and HTML parts).
-    pub fn refetch_body_values(&self, id: &str) -> R<Map<String, Value>> {
+    /// refetchTruncatedBodyValues), with the keyword policy observed alongside those values.
+    pub fn refetch_body_values(&self, id: &str) -> R<(Map<String, Value>, Value)> {
         let r = self.call(refetch_body_request(&self.account, id))?;
         if r[0][0] == "error" { return Err(method_error(&r[0][1])); }
-        r[0][1]["list"][0]["bodyValues"].as_object().cloned().ok_or_else(|| "Message not found.".to_string())
+        let message = &r[0][1]["list"][0];
+        let values = message["bodyValues"].as_object().cloned().ok_or_else(|| "Message not found.".to_string())?;
+        if message["id"] != id || r[0][1]["accountId"].as_str().is_some_and(|account| account != self.account) {
+            return Err("The server returned another message for the full body.".into());
+        }
+        let keywords = message["keywords"].clone();
+        Ok((values, keywords))
     }
 
     /// Folders a message is in now; Ok(None) when the server no longer has it.
@@ -2155,7 +2176,10 @@ impl Client {
 
     fn resolve_create(&self, op: &mut Operation, unknown: &str, replay: bool) -> R<Option<String>> {
         let state = self.operation_state("Email/get", &self.account).ok();
-        if let Some(id) = self.operation_email_lookup(&op.message_id, true).map_err(|_| unknown)? { return Ok(Some(id)); }
+        if let Some(id) = self.operation_email_lookup(&op.message_id, true).map_err(|_| unknown)? {
+            self.bind_operation_origins(op, &id);
+            return Ok(Some(id));
+        }
         // Never substitute a later observation for the create's actual write condition.
         let Some((baseline, now)) = op.dispatch_state.as_ref().zip(state.as_ref()) else { return Err(unknown.into()); };
         if baseline != now {
@@ -2165,9 +2189,13 @@ impl Client {
         if replay {
             if let Some(email) = &op.create_payload {
                 match self.request_email_create(email, baseline) {
-                    Ok(CreateReply::Created(id, _)) => return Ok(Some(id)),
+                    Ok(CreateReply::Created(id, _)) => {
+                        self.bind_operation_origins(op, &id);
+                        return Ok(Some(id));
+                    }
                     Ok(CreateReply::StateMismatch) => {
                         if let Some(id) = self.operation_email_lookup(&op.message_id, true).map_err(|_| unknown)? {
+                            self.bind_operation_origins(op, &id);
                             return Ok(Some(id));
                         }
                     }
@@ -2386,7 +2414,8 @@ impl Client {
     }
 
     /// None is an explicit state mismatch. A missing reply is looked up by Message-ID.
-    fn create_operation_email(&self, op: &mut Operation, mut email: Value, state: Option<&str>, unknown: &str)
+    fn create_operation_email(&self, op: &mut Operation, mut email: Value, state: Option<&str>, unknown: &str,
+        origins: &[crate::assistant::tools::mail::MessageId])
         -> R<Option<(String, Option<String>)>>
     {
         email["messageId"] = json!([op.message_id]);
@@ -2396,8 +2425,12 @@ impl Client {
         };
         op.create_payload = Some(email.clone());
         op.begin(Phase::Create, Some(baseline.clone()))?;
+        crate::assistant::draft_origins::prepare(self.login_key(), &self.account, &op.message_id, "d", origins);
         match self.request_email_create(&email, &baseline) {
-            Ok(CreateReply::Created(id, state)) => Ok(Some((id, state))),
+            Ok(CreateReply::Created(id, state)) => {
+                self.bind_operation_origins(op, &id);
+                Ok(Some((id, state)))
+            }
             Ok(CreateReply::StateMismatch) => { op.clear(); Ok(None) }
             Ok(CreateReply::Unknown) => self.resolve_create(op, unknown, false)?
                 .map(|id| Some((id, None))).ok_or_else(|| "The server did not create the draft. Try again.".into()),
@@ -2482,7 +2515,8 @@ impl Client {
                 email[format!("header:{MISSING_HEADER}:asText")] = json!("1");
             }
             op.original = old_draft.as_ref().map(|(_, version)| version.clone());
-            let Some((id, created_state)) = self.create_operation_email(&mut op, email, state.as_deref(), DRAFT_UNKNOWN)? else { continue };
+            let origins = crate::assistant::draft_origins::outgoing(self.login_key(), &self.account, replace, &o.assistant_origins);
+            let Some((id, created_state)) = self.create_operation_email(&mut op, email, state.as_deref(), DRAFT_UNKNOWN, &origins)? else { continue };
             self.record_saved_draft(&mut op, o, &id)?;
             if let (Some((old, expected)), Some(state)) = (old_draft.filter(|(old, _)| *old != id), created_state) {
                 if !self.destroy_draft_in_state(old, &state) { self.queue_retirement(old, Instant::now(), expected); }
@@ -2497,7 +2531,12 @@ impl Client {
         }
         Err("The original draft kept changing. Try saving again.".into())
     }
+    fn bind_operation_origins(&self, op: &Operation, id: &str) {
+        crate::assistant::draft_origins::bind(self.login_key(), &self.account, &op.message_id, "d", id);
+    }
+
     fn record_saved_draft(&self, op: &mut Operation, o: &Outgoing, id: &str) -> R<()> {
+        self.bind_operation_origins(op, id);
         if let Some(scope) = o.operation_scope.as_deref() {
             op.record(Phase::Saved(id.into()))?;
             crate::mail_operations::remember_unconfirmed_draft(self, scope, id)?;
@@ -2708,7 +2747,9 @@ impl Client {
                 // Retry definite state conflicts only, using the fresh state for each create.
                 let mut created = None;
                 for _ in 0..4 {
-                    created = self.create_operation_email(&mut op, email.clone(), None, SEND_UNKNOWN)?;
+                    let origins = crate::assistant::draft_origins::outgoing(self.login_key(), &self.account,
+                        o.replaces_draft.as_deref(), &o.assistant_origins);
+                    created = self.create_operation_email(&mut op, email.clone(), None, SEND_UNKNOWN, &origins)?;
                     if created.is_some() { break; }
                 }
                 created.ok_or("The mail kept changing before creating the send copy.")?.0
@@ -3020,12 +3061,25 @@ pub const TRUNCATED_BODY_REFETCH_MAX_BYTES: u64 = 8_000_000;
 
 /// The Email/get that fetches the body values of one message again with the larger limit.
 pub fn refetch_body_request(account: &str, id: &str) -> Value {
-    json!([["Email/get", {"accountId": account, "ids": [id], "properties": ["id", "bodyValues"],
+    json!([["Email/get", {"accountId": account, "ids": [id], "properties": ["id", "bodyValues", "keywords"],
         "fetchTextBodyValues": true, "fetchHTMLBodyValues": true, "maxBodyValueBytes": TRUNCATED_BODY_REFETCH_MAX_BYTES}, "g"]])
 }
 
 /// Replace a message's body values with the refetched ones and note the limit they were fetched at.
-pub fn apply_refetched_bodies(m: &mut Value, values: Map<String, Value>) {
+pub fn apply_refetched_bodies(m: &mut Value, values: Map<String, Value>, keywords: Value) {
+    if let Some(message) = m.as_object_mut() {
+        message.remove("__bodyLinksOff");
+        message.remove("__unknownBodyPolicy");
+    }
+    if let Some(fresh) = keywords.as_object().filter(|map| map.get("$phishing").is_none_or(Value::is_boolean)) {
+        let mut merged = m["keywords"].as_object().cloned().unwrap_or_default();
+        let flagged = merged.get("$phishing").is_some_and(|flag| *flag == true);
+        merged.extend(fresh.clone());
+        if flagged { merged.insert("$phishing".into(), json!(true)); }
+        m["keywords"] = Value::Object(merged);
+    } else {
+        m["__unknownBodyPolicy"] = json!(true);
+    }
     m["bodyValues"] = Value::Object(values);
     m["__bodyLimit"] = json!(TRUNCATED_BODY_REFETCH_MAX_BYTES);
 }
@@ -3145,6 +3199,7 @@ pub struct Outgoing {
     pub classification: Option<crate::classification::Label>,
     /// Extra keywords (tags) to set on the message.
     pub keywords: Vec<String>,
+    pub(crate) assistant_origins: Vec<crate::assistant::tools::mail::MessageId>,
     /// Bulwark's From override ("Edit sender…", or the catch-all reply rewrite): the header
     /// From as (name, email), sent through the identity `from`. Also asked for as MAIL FROM.
     pub from_override: Option<(String, String)>,
@@ -4489,6 +4544,8 @@ mod tests {
         let sent = Arc::new(AtomicUsize::new(0));
         let submissions = sent.clone();
         let created = AtomicUsize::new(0);
+        let origin = crate::assistant::tools::mail::MessageId { login:"assistant-origin".into(), account:"a".into(), id:"quoted".into() };
+        let observed = origin.clone();
         let client = Client::fake("https://refused-unscoped.example.test", "a", &[], move |calls| {
             let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
             Ok(vec![match method {
@@ -4498,6 +4555,8 @@ mod tests {
                     json!([method, {"state":"fresh","list":[{"id":id,"mailboxIds":{"drafts":true},"keywords":{"$draft":true}}]}, tag])
                 }
                 "Email/set" if args["create"].is_object() => {
+                    let request = args["create"]["d"]["messageId"][0].as_str().unwrap();
+                    assert!(crate::assistant::draft_origins::pending_origin(request, &observed));
                     let id = format!("copy-{}", created.fetch_add(1, Ordering::Relaxed));
                     json!([method, {"created":{"d":{"id":id}}}, tag])
                 }
@@ -4511,14 +4570,16 @@ mod tests {
                 _ => composition_reply(method, tag).unwrap(),
             }])
         });
-        let outgoing = Outgoing { to: "list@example.test".into(), subject: "unsubscribe".into(), ..Default::default() };
+        let outgoing = Outgoing { to: "list@example.test".into(), subject: "unsubscribe".into(), assistant_origins: vec![origin.clone()], ..Default::default() };
         let mut op = Operation::open(&client, "send", &outgoing, None).unwrap();
         op.record(Phase::Saved("deleted".into())).unwrap();
         drop(op);
         assert!(client.send_message(&outgoing).is_err());
         assert!(Operation::open(&client, "send", &outgoing, None).unwrap().phase.is_none());
-        assert_eq!(client.send_message(&outgoing).unwrap(), None);
+        assert_eq!(crate::assistant::draft_origins::with_write_fault(|| client.send_message(&outgoing)).unwrap(), None);
         assert_eq!(sent.load(Ordering::Relaxed), 2);
+        let sent = crate::assistant::tools::mail::MessageId { login:client.login_key().into(), account:"a".into(), id:"copy-1".into() };
+        assert_eq!(crate::assistant::draft_origins::cached(&sent), vec![origin]);
     }
 
     #[test]
@@ -5154,7 +5215,7 @@ mod tests {
         let g = &r[0][1];
         assert_eq!(r[0][0], "Email/get");
         assert_eq!(g["ids"], json!(["e9"]));
-        assert_eq!(g["properties"], json!(["id", "bodyValues"]));
+        assert_eq!(g["properties"], json!(["id", "bodyValues", "keywords"]));
         assert_eq!(g["maxBodyValueBytes"], 8_000_000);
         assert!(g["maxBodyValueBytes"].as_u64().unwrap() > OPEN_BODY_MAX_BYTES);
         assert_eq!(g["fetchTextBodyValues"], true);
@@ -5169,7 +5230,7 @@ mod tests {
             "bodyValues": {"1": {"value": "<p>cut", "isTruncated": true, "isEncodingProblem": false}}});
         assert!(crate::reader::displayed_truncated(&m));
         let whole = json!({"1": {"value": "<p>cut and the rest</p>", "isTruncated": false, "isEncodingProblem": false}});
-        apply_refetched_bodies(&mut m, whole.as_object().unwrap().clone());
+        apply_refetched_bodies(&mut m, whole.as_object().unwrap().clone(), json!({}));
         assert!(!crate::reader::displayed_truncated(&m));
         assert_eq!(m["bodyValues"]["1"]["value"], "<p>cut and the rest</p>");
         assert_eq!(m["__bodyLimit"], TRUNCATED_BODY_REFETCH_MAX_BYTES);

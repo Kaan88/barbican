@@ -788,6 +788,7 @@ impl Shell {
                 forwarding: e.forwarding, attachments: out.attachments.clone(),
                 draft_id: out.replaces_draft.clone(), draft_account: out.mail_account.clone(), quoted_inline,
             });
+            compose::assistant_origins(out.assistant_origins.clone());
             compose::set_recovery_mode(e.rich_origin);
             if e.rich_origin { compose::restore_inline_attachment_rows(&out.forward_cid_attachments); }
             compose::restore_sub_address(e.sub_address.clone());
@@ -1280,6 +1281,33 @@ mod tests {
         assert!(!kept_original);
         assert_eq!(*protected.lock().unwrap(), HashSet::from(["one".into(), "two".into()]));
         assert!(shell.dock.slots.iter().all(|slot| slot.save == Save::Unsaved));
+    }
+
+    #[test]
+    fn recovered_slots_keep_assistant_origins_and_their_saving_mode() {
+        let mut shell = Shell::new(true);
+        let origin = crate::assistant::tools::mail::MessageId {
+            login: "source-login".into(), account: "mail".into(), id: "quoted-message".into(),
+        };
+        shell.dock.recovered = [false, true].into_iter().map(|rich| {
+            crate::recovery::Entry::from_outgoing(if rich { "rich" } else { "plain" }, "test", "Reply", "", 0, &jmap::Outgoing {
+                rich_compose: Some(rich), assistant_origins: vec![origin.clone()],
+                text: "Recovered assistant reply".into(), ..Default::default()
+            })
+        }).collect();
+        let (ids, _) = shell.recover_slots();
+        assert_eq!(ids.len(), 2);
+        let (initial, initial_doc) = (compose::snapshot(), crate::rte::doc());
+        for (slot, rich) in shell.dock.slots.iter().zip([false, true]) {
+            assert_eq!(slot.out.assistant_origins, vec![origin.clone()]);
+            assert_eq!(slot.out.rich_compose, Some(rich));
+            compose::restore(slot.state.clone());
+            crate::rte::set_doc(slot.doc.clone());
+            assert_eq!(compose::rich_editor_enabled(), rich);
+            assert_eq!(compose::outgoing(&slot.comp.saved_form()).assistant_origins, vec![origin.clone()]);
+        }
+        compose::restore(initial);
+        crate::rte::set_doc(initial_doc);
     }
 
     /// The toasts stand on the foot of their page: it ends above Send and the dock, so no toast

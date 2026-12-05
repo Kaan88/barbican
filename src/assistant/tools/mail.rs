@@ -373,11 +373,20 @@ pub fn folder_of<'a>(m: &Value, folders: &'a [Folder], login: &str, account: &st
 // ---------------------------------------------------------------- resolving a message
 
 /// One message as a tool works on it: the three ids of its `<email>` tag.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct MessageId {
     pub login: String,
     pub account: String,
     pub id: String,
+}
+
+pub(crate) fn message_links_off(message: &Value) -> Option<bool> {
+    if message["keywords"]["$phishing"] == true { return Some(true); }
+    if message["__unknownBodyPolicy"] == true { return None; }
+    match message["keywords"].as_object()?.get("$phishing") {
+        None | Some(Value::Bool(false)) => Some(false),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -441,7 +450,9 @@ impl Target {
             return Err(LOGGED_OUT.into());
         }
         ctx.begin(write)?;
-        let out = f();
+        let out = super::mail_observer::scoped(ctx, self, || f().inspect_err(|error| {
+            super::mail_observer::problem(&self.client, &Value::String(error.clone()));
+        }));
         drop(turn);
         let out = out?;
         if !write {
@@ -453,10 +464,10 @@ impl Target {
     /// A shared writer with several requests, each observed by the same stop and login guard.
     pub(super) fn guarded<T>(&self, ctx: &Ctx, work: impl FnOnce(&dyn Fn(bool) -> Result<(), String>) -> Result<T, String>) -> Result<T, String> {
         let _turn = self.source.queue.enter(ctx)?;
-        work(&|write| {
+        super::mail_observer::scoped(ctx, self, || work(&|write| {
             if !ctx.mail.is_live(&self.source) { return Err(LOGGED_OUT.into()); }
             ctx.begin(write)
-        })
+        }))
     }
 
     /// One JMAP method per dispatch, with a checkpoint between requests. Do not put a multi-call
@@ -464,13 +475,25 @@ impl Target {
     pub(super) fn request(&self, ctx: &Ctx, method: &str, mut args: Value) -> Result<Value, String> {
         args["accountId"] = json!(self.account);
         let r = self.send(ctx, method.ends_with("/set"), || self.client.call(json!([[method, args, "m"]])))?;
-        r.into_iter().next().filter(|v| v[0] == method).map(|v| v[1].clone())
-            .ok_or_else(|| "The server returned no result for the mail request.".into())
+        let result = r.into_iter().next().filter(|v| v[0] == method).map(|v| v[1].clone())
+            .ok_or("The server returned no result for the mail request.")?;
+        Ok(result)
     }
 
     pub(super) fn get(&self, ctx: &Ctx, method: &str, args: Value) -> Result<Vec<Value>, String> {
         self.request(ctx, method, args)?["list"].as_array().cloned()
             .ok_or_else(|| "The server returned no list for the mail request.".into())
+    }
+
+    pub(super) fn mail_content(&self, ctx: &Ctx, mut args: Value) -> Result<Vec<Value>, String> {
+        if let Some(properties) = args["properties"].as_array_mut() {
+            if !properties.iter().any(|property| property == "keywords") { properties.push(json!("keywords")); }
+        }
+        self.get(ctx, "Email/get", args)
+    }
+
+    pub(super) fn email_body(&self, ctx: &Ctx, id: &str) -> Result<Value, String> {
+        self.send(ctx, false, || self.client.email_body(id))
     }
 
 }
@@ -505,11 +528,87 @@ pub fn gone(r: MessageRef<'_>) -> String {
 
 pub(super) fn open_context(ctx: &Ctx, id: &MessageId) -> Result<String, String> {
     let target = resolve(&*ctx.mail, id.message())?;
-    let raw = target.send(ctx, false, || target.client.email_body(&id.id))?;
+    let raw = target.email_body(ctx, &id.id)?;
     let boxes = target.send(ctx, false, || target.client.mailboxes())?;
     let path = raw["mailboxIds"].as_object().into_iter().flat_map(|m| m.keys())
         .find_map(|key| context::mailbox_path(&boxes, key));
     Ok(context::message_for_model(&raw, id.message(), path.as_deref(), &ctx.settings.provider_redactor()))
+}
+
+pub(super) fn link_verdicts(ctx: &Ctx, messages: Vec<MessageId>, threads: std::collections::HashSet<MessageId>) -> super::MailSources {
+    let mut groups = std::collections::BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
+    for message in messages {
+        groups.entry((message.login, message.account)).or_default().0.push(message.id);
+    }
+    for thread in threads {
+        groups.entry((thread.login, thread.account)).or_default().1.push(thread.id);
+    }
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = groups.into_iter().map(|((login, account), (mut ids, threads))| {
+            scope.spawn(move || {
+                let target = target_of(ctx.mail.as_ref(), &login, &account).ok();
+                let identity = |id: &str| MessageId { login: login.clone(), account: account.clone(), id: id.into() };
+                let read = |method, ids: &[String], properties: &[&str]| {
+                    let target = target.as_ref()?;
+                    if !ctx.mail.is_live(&target.source) { return None; }
+                    let responses = target.client.call(json!([[method, {
+                        "accountId": account, "ids": ids, "properties": properties
+                    }, "verify"]])).ok()?;
+                    if !ctx.mail.is_live(&target.source) { return None; }
+                    responses.into_iter().find(|r| r[0] == method && r[2] == "verify" && r[1]["accountId"] == account)
+                };
+                let batch_size = target.as_ref().map_or(1, |target| target.client.max_get().max(1));
+                let missing = |response: &Value, id: &str| response[1]["notFound"].as_array()
+                    .is_some_and(|missing| missing.iter().any(|entry| entry == id));
+                for batch in threads.chunks(batch_size) {
+                    if ctx.checkpoint().is_err() { break; }
+                    let Some(response) = read("Thread/get", batch, &["id", "emailIds"]) else { continue; };
+                    let mut resolved = super::MailSources::default();
+                    for id in batch {
+                        if let Some(members) = response[1]["list"].as_array().into_iter().flatten()
+                            .find(|thread| thread["id"] == *id).and_then(|thread| thread["emailIds"].as_array()) {
+                            for member in members.iter().filter_map(Value::as_str) {
+                                ids.push(member.to_owned());
+                                resolved.ids.push(identity(member));
+                            }
+                            resolved.threads.insert(identity(id));
+                        } else if missing(&response, id) {
+                            resolved.threads.insert(identity(id));
+                        }
+                    }
+                    ctx.record_mail_read(resolved);
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                for batch in ids.chunks(batch_size) {
+                    if ctx.checkpoint().is_err() { break; }
+                    let response = read("Email/get", batch, &["keywords"]);
+                    let list = response.as_ref().and_then(|response| response[1]["list"].as_array());
+                    let mut absent = std::collections::HashSet::new();
+                    let observations = batch.iter().filter_map(|id| {
+                        let mut found = list.into_iter().flatten().filter(|message| message["id"] == *id);
+                        let first = found.next();
+                        if first.is_none() && response.as_ref().is_some_and(|response| missing(response, id)) {
+                            absent.insert(identity(id));
+                            return None;
+                        }
+                        let first = first.and_then(message_links_off);
+                        let verdict = match found.next() {
+                            None => first,
+                            Some(next) if first == Some(true) || message_links_off(next) == Some(true)
+                                || found.any(|message| message_links_off(message) == Some(true)) => Some(true),
+                            Some(_) => None,
+                        };
+                        Some((identity(id), verdict))
+                    }).collect();
+                    crate::assistant::draft_origins::prune(&absent);
+                    ctx.record_mail_read(super::MailSources { messages: observations, absent, ..Default::default() });
+                }
+            })
+        }).collect();
+        for job in jobs { let _ = job.join(); }
+    });
+    ctx.mail_reads.lock().unwrap_or_else(|error| error.into_inner()).clone()
 }
 
 pub(super) fn target_of(mail: &dyn Mail, login: &str, account: &str) -> Result<Target, String> {
@@ -791,7 +890,7 @@ fn subjects(ids: &[MessageId], ctx: &Ctx) -> Result<String, String> {
 
 fn subject_of(m: &MessageId, ctx: &Ctx) -> Result<String, String> {
     let t = resolve(ctx.mail.as_ref(), m.message())?;
-    let r = t.get(ctx, "Email/get", json!({"ids": [m.id], "properties": ["id", "subject"]}))?;
+    let r = t.mail_content(ctx, json!({"ids": [m.id], "properties": ["id", "subject"]}))?;
     r.iter().find(|row| row["id"] == m.id).map(|x| context::one_line(x["subject"].as_str().unwrap_or("")))
         .ok_or_else(|| gone(m.message()))
 }
@@ -995,7 +1094,7 @@ fn list_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         return Ok(Outcome::ok(format!("No messages in {}.", folder.path)));
     }
     let rows = summaries_of(ctx, &t, &ids, &folders, &ctx.mail.tags_for(&t.login))?;
-    Ok(Outcome::ok(json(&Value::Array(rows.into_iter().map(|r| r.summary).collect()))))
+    Ok(Outcome::ok(json(&Value::Array(rows.into_iter().map(|row| row.summary).collect()))))
 }
 
 fn query_ids(r: &Value) -> Result<&[Value], String> {
@@ -1012,7 +1111,7 @@ struct SummaryRow {
 fn summaries_of(ctx: &Ctx, t: &Target, ids: &[Value], folders: &[Folder], tags: &[TagDef]) -> Result<Vec<SummaryRow>, String> {
     let mut rows = Vec::new();
     for chunk in ids.chunks(t.client.max_get()) {
-        let list = t.get(ctx, "Email/get", json!({"ids": chunk, "properties": SUMMARY_PROPERTIES}))?;
+        let list = t.mail_content(ctx, json!({"ids": chunk, "properties": SUMMARY_PROPERTIES}))?;
         let mut by_id: std::collections::HashMap<_, _> = list.into_iter().filter_map(|m| Some((m["id"].as_str()?.to_owned(), m))).collect();
         for id in chunk.iter().filter_map(Value::as_str) {
             let Some(header) = by_id.remove(id) else { continue };
@@ -1067,7 +1166,7 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let raw = bool_arg(a, "raw") == Some(true);
     let headers = bool_arg(a, "headers") == Some(true);
     if raw {
-        let m = message_get(ctx, &t, &id, json!({"properties": ["id", "blobId", "subject", "from"]}))?;
+        let m = message_content(ctx, &t, &id, json!({"properties": ["id", "blobId", "subject", "from", "keywords"]}))?;
         let blob = m["blobId"].as_str().filter(|s| !s.is_empty()).ok_or("This message has no source to download.")?;
         let (_, _, source) = super::jmap::inspect_blob(&t, ctx, blob, "message.eml", "message/rfc822", None, super::jmap::BlobRead::Message)?;
         let mut result = Outcome::ok(truncate_blob(source, MAX_RESULT));
@@ -1075,11 +1174,11 @@ fn read_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         return Ok(result);
     }
     let mut props: Vec<&str> = context::EMAIL_PROPERTIES.to_vec();
-    props.push("mailboxIds");
+    props.extend(["mailboxIds", "keywords"]);
     if headers {
         props.push("headers");
     }
-    let m = message_get(ctx, &t, &id, json!({
+    let m = message_content(ctx, &t, &id, json!({
         "properties": props,
         "fetchTextBodyValues": true,
         "fetchHTMLBodyValues": true,
@@ -1108,10 +1207,10 @@ pub(super) fn read_thread(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let folders = ctx.folders.get(ctx)?;
     let redactor = ctx.settings.provider_redactor();
     let mut properties = context::EMAIL_PROPERTIES.to_vec();
-    properties.push("mailboxIds");
-    let mut out = String::new();
+    properties.extend(["mailboxIds", "keywords"]);
+    let mut result = Outcome::ok("");
     for batch in ids.iter().take(MAX_IDS).cloned().collect::<Vec<_>>().chunks(t.client.max_get().max(1).min(10)) {
-        let mut got = t.get(ctx, "Email/get", json!({"ids": batch, "properties": properties,
+        let mut got = t.mail_content(ctx, json!({"ids": batch, "properties": properties,
             "fetchTextBodyValues": true, "fetchHTMLBodyValues": true, "maxBodyValueBytes": crate::jmap::OPEN_BODY_MAX_BYTES}))?;
         for id in batch {
             let Some(index) = got.iter().position(|m| m["id"] == *id) else { continue; };
@@ -1119,21 +1218,28 @@ pub(super) fn read_thread(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
             let r = MessageRef { login: &t.login, account: &t.account, id: id.as_str().unwrap_or_default() };
             let folder = folder_of(&m, &folders, &t.login, &t.account);
             let block = context::message_for_model(&m, r, folder.map(|f| f.path.as_str()), &redactor);
-            if out.chars().count() + block.chars().count() + 2 > MAX_RESULT - 100 {
-                out.push_str("More messages in this thread were omitted.\n");
-                return Ok(Outcome::ok(out));
+            if result.content.chars().count() + block.chars().count() + 2 > MAX_RESULT - 100 {
+                result.content.push_str("More messages in this thread were omitted.\n");
+                return Ok(result);
             }
-            out.push_str(&block);
-            out.push_str("\n\n");
+            result.content.push_str(&block);
+            result.content.push_str("\n\n");
         }
     }
-    if ids.len() > MAX_IDS { out.push_str("More messages in this thread were omitted."); }
-    Ok(Outcome::ok(out))
+    if ids.len() > MAX_IDS {
+        result.content.push_str("More messages in this thread were omitted.");
+    }
+    Ok(result)
 }
 
 fn message_get(ctx: &Ctx, t: &Target, id: &MessageId, mut args: Value) -> Result<Value, String> {
     args["ids"] = json!([id.id]);
     t.get(ctx, "Email/get", args)?.into_iter().find(|m| m["id"] == id.id).ok_or_else(|| gone(id.message()))
+}
+
+fn message_content(ctx: &Ctx, t: &Target, id: &MessageId, mut args: Value) -> Result<Value, String> {
+    args["ids"] = json!([id.id]);
+    t.mail_content(ctx, args)?.into_iter().find(|m| m["id"] == id.id).ok_or_else(|| gone(id.message()))
 }
 
 /// `<all-headers>`: every header, repeated names joined with ` | `, cut at 20000.
@@ -1186,7 +1292,7 @@ fn read_attachment(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         return Err("Give the attachment's name or part id.".into());
     }
     let t = resolve(ctx.mail.as_ref(), id.message())?;
-    let m = message_get(ctx, &t, &id, json!({"properties": ["id", "attachments"]}))?;
+    let m = message_content(ctx, &t, &id, json!({"properties": ["id", "attachments", "keywords"]}))?;
     let atts = m["attachments"].as_array().cloned().unwrap_or_default();
     let find = |pick: &dyn Fn(&Value) -> bool| atts.iter().find(|x| pick(x)).cloned();
     let want = name.to_lowercase();
@@ -1715,7 +1821,7 @@ fn describe_transfer(a: &mut Value, ctx: &Ctx, verb: &str) -> Result<String, Str
             context::one_line(&folder.account_name), context::one_line(&dest.account),
             context::one_line(&folder.path), context::one_line(&folder.id));
         for chunk in pinned_ids.chunks(source.client.max_get()) {
-            let rows = source.get(ctx, "Email/get", json!({"ids":chunk,"properties":["id","subject"]}))?;
+            let rows = source.mail_content(ctx, json!({"ids":chunk,"properties":["id","subject"]}))?;
             for id in chunk {
                 let row = rows.iter().find(|row| row["id"] == *id)
                     .ok_or_else(|| gone(MessageRef { login: &source.login, account: &source.account, id }))?;
@@ -2232,7 +2338,8 @@ mod tests {
         assert_eq!(o.content, "Return-Path: <ann@example.test>\r\nSubject: Lunch on Thursday\r\n\r\nHi,\r\nlunch on Thursday?\r\n");
         assert!(!o.content.contains("<email"));
         assert_eq!(f.call("read_message", json!({"id": fake::message("M1"), "raw": true, "headers": true})), o);
-        assert_eq!(f.store.calls("Email/get").last().unwrap()["properties"], json!(["id", "blobId", "subject", "from"]));
+        assert_eq!(f.store.calls("Email/get").last().unwrap()["properties"], json!(["id", "blobId", "subject", "from", "keywords"]));
+        assert_eq!(o.mail_sources.messages[0].1, Some(false));
         let target = o.draft_target.unwrap();
         assert_eq!(target.message.id, "M1");
         assert_eq!(target.subject, "Lunch on Thursday");
@@ -2268,21 +2375,17 @@ mod tests {
     #[test]
     fn read_attachment_text_or_just_its_shape() {
         let f = Fixture::new();
-        let o = f.call("read_attachment", json!({"id": fake::message("M2"), "name": "notes.txt"}));
-        assert_eq!(o, Outcome::ok("<attachment name=\"notes.txt\" type=\"text/plain\">\nthe notes\n</attachment>"));
-        let o = f.call("read_attachment", json!({"id": fake::message("M2"), "name": "scan.pdf"}));
-        assert_eq!(o, Outcome::ok("scan.pdf: application/pdf, 2048 bytes. Not a text file, so it can't be read here."));
+        let check = |id: &str, name: &str, mut expected: Outcome| {
+            expected.mail_sources.messages.push((MessageId { login: fake::LOGIN.into(), account: "a".into(), id: id.into() }, Some(false)));
+            assert_eq!(f.call("read_attachment", json!({"id": fake::message(id), "name": name})), expected);
+        };
+        check("M2", "notes.txt", Outcome::ok("<attachment name=\"notes.txt\" type=\"text/plain\">\nthe notes\n</attachment>"));
+        check("M2", "scan.pdf", Outcome::ok("scan.pdf: application/pdf, 2048 bytes. Not a text file, so it can't be read here."));
         // by part id, or part of the name, in any case
         assert!(f.call("read_attachment", json!({"id": fake::message("M2"), "name": "3"})).content.contains("the notes"));
         assert!(f.call("read_attachment", json!({"id": fake::message("M2"), "name": "NOTES"})).content.contains("the notes"));
-        assert_eq!(
-            f.call("read_attachment", json!({"id": fake::message("M2"), "name": "x.pdf"})),
-            Outcome::error("No attachment \"x.pdf\". It has: notes.txt, scan.pdf.")
-        );
-        assert_eq!(
-            f.call("read_attachment", json!({"id": fake::message("M1"), "name": "x"})),
-            Outcome::error("No attachment \"x\". It has: none.")
-        );
+        check("M2", "x.pdf", Outcome::error("No attachment \"x.pdf\". It has: notes.txt, scan.pdf."));
+        check("M1", "x", Outcome::error("No attachment \"x\". It has: none."));
         // what counts as text (5.4)
         assert!(is_textish("text/plain", "x"));
         assert!(is_textish("application/json", "x"));
@@ -2395,7 +2498,7 @@ mod tests {
         // several messages, described by up to four subjects
         assert_eq!(
             f.call("mark_messages", json!({"ids": [fake::message("M1"), fake::message("M2"), fake::message("M3"), fake::message("M2"), fake::message("M3")], "read": true})),
-            Outcome::ok("Done.")
+            fake::with_clean_sources(Outcome::ok("Done."), &["M1", "M2", "M3", "M2"])
         );
         assert_eq!(f.host.asked()[3].description, "Mark “Lunch on Thursday”, “Invoice 42”, “Re: Invoice 42”, “Invoice 42”, and 1 more as read");
         // no ids at all
@@ -2548,7 +2651,8 @@ mod tests {
             "Failed: No tag called \"Nope\". Use list_tags or create_tag."
         );
         // a description with nothing to change still says something, and nothing is written
-        assert_eq!(f.call("mark_messages", json!({"ids": [fake::message("M2")]})), Outcome::ok("Done."));
+        assert_eq!(f.call("mark_messages", json!({"ids": [fake::message("M2")]})),
+            fake::with_clean_sources(Outcome::ok("Done."), &["M2"]));
         assert_eq!(f.host.asked().last().unwrap().description, "Mark “Invoice 42” as …");
     }
 
@@ -2575,11 +2679,13 @@ mod tests {
     #[test]
     fn delete_messages_to_trash_or_for_ever() {
         let f = Fixture::new();
-        assert_eq!(f.call("delete_messages", json!({"ids": [fake::message("M1")]})), Outcome::ok("Moved to the Trash."));
+        assert_eq!(f.call("delete_messages", json!({"ids": [fake::message("M1")]})),
+            fake::with_clean_sources(Outcome::ok("Moved to the Trash."), &["M1"]));
         assert_eq!(f.store.email_of("a", "M1")["mailboxIds"], json!({"trash": true}));
         assert_eq!(f.host.asked()[0].danger, true);
         assert_eq!(f.host.asked()[0].confirm_label.as_deref(), Some("Move to Trash"));
-        assert_eq!(f.call("delete_messages", json!({"ids": [fake::message("M2")], "permanent": true})), Outcome::ok("Deleted permanently."));
+        assert_eq!(f.call("delete_messages", json!({"ids": [fake::message("M2")], "permanent": true})),
+            fake::with_deleted_source("M2"));
         assert_eq!(f.store.email_of("a", "M2"), Value::Null);
         assert_eq!(f.store.emails("a").len(), 2);
         assert_eq!(f.host.asked()[1].confirm_label.as_deref(), Some("Delete permanently"));

@@ -1,0 +1,26 @@
+mock = "mail-assistant"
+theme = "light"
+demo = "mockups"
+steps = [
+  "assistant open",
+  "sleep 0.3",
+  "assistant text-fixture hc",
+  "sleep 0.25",
+  "key Escape",
+  "key Home",
+  "sleep 0.25",
+  "assistant text-probe select",
+  "key Ctrl+C",
+  "assistant text-state ?? \"copy\":\"Review is on ",
+  "assistant text-state ?? \"Assistant conversation\"",
+]
+
+[[probe]]
+id = "assistant.text"
+pkg = "M13"
+kind = "present"
+rect = [916, 146, 1259, 480]
+hex = "#000000"
+ctol = 75
+min = 12
+on_mock = { ctol = 125 }

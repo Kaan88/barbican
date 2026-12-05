@@ -43,6 +43,8 @@ fn bridge_subcommand_speaks_json_rpc_on_piped_stdio() {
                 Err(e) => panic!("The executable did not connect to its MCP server: {e}"),
             }
         };
+        // Windows can inherit the listener's nonblocking mode on accept.
+        s.set_nonblocking(false).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).unwrap();

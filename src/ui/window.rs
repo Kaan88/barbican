@@ -1526,6 +1526,7 @@ impl Shell {
     /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
     /// first page comes from the demo at once or from the server on a worker.
     fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
+        self.ai_note_list_policy();
         self.store_left_list();
         let load = mail::start_list(filter);
         crate::search_ui::highlight_query(self.searching.as_deref().unwrap_or_default());
@@ -1541,6 +1542,7 @@ impl Shell {
 
     /// A new list's first page is in the list state: the rows from the top.
     fn list_landed(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai_note_list_policy();
         self.mlist.replace(mail::list_rows());
         self.want_search_snippets();
         if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
@@ -1549,6 +1551,7 @@ impl Shell {
 
     /// The same list changed (a page, a sync, a mark): the rows again, the place kept.
     fn list_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai_note_list_policy();
         if self.tab != Tab::All { if let Some(id) = self.reader.guard.current() { mail::keep_listed(id); } }
         self.mlist.rebuild(mail::list_rows());
         self.want_search_snippets();
@@ -1937,8 +1940,11 @@ impl Shell {
                 let id = id.to_string();
                 // the HTML, its inline pictures and the conversation (U5: no longer text only)
                 let want_thread = crate::msgload::threading(&settings::snapshot());
+                let observe = self.ai_reader_observer();
                 std::thread::spawn(move || {
-                    let res = crate::msgload::fetch_for_open(&c, &id, want_thread).map(|(m, t)| {
+                    let res = crate::assistant::tools::mail_observer::reader(&c, observe, || {
+                        crate::msgload::fetch_for_open(&c, &id, want_thread)
+                    }).map(|(m, t)| {
                         let prepared = crate::msgload::prepared_body(&c, &id, &m);
                         (m, t.map(|t| t.as_ref().clone()).unwrap_or_default(), Some(prepared))
                     });
@@ -3111,6 +3117,9 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        let monitor = self.ai_link_check_pending();
+        if let Some(web) = self.web.as_mut() { web.monitor_link_check(monitor); }
+        self.monitor_card_link_checks(monitor);
         self.drain_launches(cx);
         if self.ai.open && !self.ai_available_view() {
             if self.view != RailItem::Mail && self.composer.is_none() && !self.signed_out() {
@@ -4425,6 +4434,10 @@ impl App for Shell {
             children.push(id);
             if self.focus.is_focused(fid) { focus = id; }
         }
+        if let Some((region, actual)) = self.ai_accessibility(cx, tree) {
+            children.push(region);
+            if let Some(actual) = actual { focus = actual; }
+        }
         tree.add(root, a11y::window(cx.title(), cx.scale(), children));
         focus
     }
@@ -4471,6 +4484,9 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        if interrupts_assistant_link_check(&event) && self.ai_cancel_link_check() {
+            cx.request_redraw_all();
+        }
         // The recorder must never see paths dragged in from the desktop.
         match event {
             Event::FilesDropped(drop) => {
@@ -4504,6 +4520,7 @@ impl App for Shell {
         self.ai.input = self.approval_input_time(cx.now(), native);
         if let Event::Action(action) = &event {
             use mdshared_ui::a11y::{self, accesskit::Action};
+            if self.ai_access_action(cx, action) { self.after(cx); return; }
             let control = if action.target_node == a11y::id("reader.assistant") && self.reader_drawer_on() {
                 Some((Fid::AssistantDrawer, Target::AssistantDrawer))
             } else if action.target_node == a11y::id("rail.assistant") && self.assistant_rail_on() {
@@ -5234,6 +5251,7 @@ impl App for Shell {
             };
             self.finish_ai_frame(cx, p, &f, damage, covered);
         }
+        self.ai_sync_accessibility(cx, &f);
         if self.signed_out() {
             for (_, input) in self.signin.fields.iter_mut() { input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         }
@@ -5258,6 +5276,11 @@ impl App for Shell {
 }
 
 /// The hex of the light page for these colours (a dark theme uses Light's).
+fn interrupts_assistant_link_check(event: &Event) -> bool {
+    matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::MenuKey { .. }
+        | Event::Action(_) | Event::Press { .. } | Event::FilesDropped(_) | Event::Focus(false))
+}
+
 /// The keyboard's Menu key (`Event::MenuKey`, toolkit #192) as the Shift+F10 it stands for: every
 /// keyboard menu mdmail opens on Shift+F10 opens on it too, held keys alike (`repeat` is kept).
 fn menu_key_as_shift_f10(event: Event) -> Event {
