@@ -318,7 +318,10 @@ impl Entry {
     fn from_json(v: &Value) -> Option<Entry> {
         let origin = v.get("richOrigin").and_then(Value::as_bool);
         let entry = Self::decode(v, origin == Some(true))?;
-        if origin.is_some() || entry.reassigned || !entry.needs_partial_recovery(v) { return Some(entry); }
+        if origin.is_some() || !crate::compose::configured_editor_mode() || entry.reassigned
+            || !entry.needs_partial_recovery(v) {
+            return Some(entry);
+        }
         Self::decode(v, true)
     }
 
@@ -947,21 +950,24 @@ mod tests {
     }
 
     #[test]
-    fn default_origin_and_intact_old_records_take_the_legacy_recovery_path() {
-        let _rich = crate::compose::RichEditorScope::enabled();
+    fn default_origin_and_unmarked_records_take_the_legacy_recovery_path_with_the_flag_off() {
+        let _default = crate::compose::RichEditorScope::for_mode(false);
         let mut out = sample("default-origin", "account").to_outgoing();
         out.rich_compose = Some(false);
         out.html = Some(r#"<p>Literal cid:unused</p><p><a href="cid:signature-file">Card</a></p>"#.into());
         out.inline.push(("signature-file".into(), Attachment { blob_id:"signature-blob".into(),
             name:"Card.pdf".into(), mime:"application/pdf".into(), size:5 }));
         let entry = Entry::from_outgoing("default-origin", "account", "Draft", "", 0, &out);
-        let stored = entry.to_json();
+        let mut stored = entry.to_json();
         assert_eq!(stored["richOrigin"], false);
-        let recovered = Entry::from_json(&stored).unwrap().to_outgoing();
-        assert_eq!(recovered.rich_compose, Some(false));
-        assert!(recovered.html.is_none() && recovered.inline.is_empty());
-        assert!(recovered.missing_files.is_empty() && recovered.replaces_draft.is_none());
-        assert_eq!(recovered.attachments[0].blob_id, "b1");
+        for explicit in [true, false] {
+            if !explicit { stored.as_object_mut().unwrap().remove("richOrigin"); }
+            let recovered = Entry::from_json(&stored).unwrap().to_outgoing();
+            assert_eq!(recovered.rich_compose, Some(false));
+            assert!(recovered.html.is_none() && recovered.inline.is_empty());
+            assert!(recovered.missing_files.is_empty() && recovered.replaces_draft.is_none());
+            assert_eq!(recovered.attachments[0].blob_id, "b1");
+        }
 
         let mut intact = sample("old-intact", "account").to_json();
         intact.as_object_mut().unwrap().remove("richOrigin");
@@ -972,8 +978,34 @@ mod tests {
     }
 
     #[test]
-    fn unmarked_recovery_retains_usable_linked_files_and_reports_unbound_references() {
+    fn flag_off_unmarked_reply_keeps_a_percent_escaped_cid_verbatim() {
+        use crate::rte::{html, model::{Block, Doc, Kind}};
         let _default = crate::compose::RichEditorScope::for_mode(false);
+        let doc = Doc { blocks: vec![Block::para("Thanks"), Block::new(Kind::Quoted {
+            html: r#"<p>Original <img src="cid:a%2Fb"></p>"#.into(), text: "Original".into(), open: false, cite: true,
+        })] };
+        let out = Outgoing {
+            html: Some(html::export(&doc)), text: html::to_text(&doc), replaces_draft: Some("saved-reply".into()),
+            inline: vec![("a%2Fb".into(), Attachment { blob_id: "chart-blob".into(), name: "Chart.png".into(),
+                mime: "image/png".into(), size: 16 })], ..Default::default()
+        };
+        let mut record = Entry::from_outgoing("old-reply", "account", "Reply", "", 0, &out).to_json();
+        record.as_object_mut().unwrap().remove("richOrigin");
+        let recovered = Entry::from_json(&record).unwrap().to_outgoing();
+        assert_eq!(recovered.rich_compose, Some(false));
+        assert_eq!(recovered.replaces_draft.as_deref(), Some("saved-reply"));
+        assert!(recovered.missing_files.is_empty());
+        let wire = crate::jmap::build_email_object(&recovered, &json!({"email":"self@example.test"}), "drafts", true, "self@example.test").unwrap();
+        assert!(wire["bodyValues"]["h"]["value"].as_str().unwrap().contains("cid:a%2Fb"));
+        assert_eq!(wire["bodyValues"]["t"]["value"], out.text);
+        let part = &wire["bodyStructure"]["subParts"][1]["subParts"][1];
+        assert_eq!(part["cid"], "a%2Fb");
+        assert_eq!(part["blobId"], "chart-blob");
+    }
+
+    #[test]
+    fn flag_on_unmarked_recovery_retains_usable_linked_files_and_reports_unbound_references() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let out = Outgoing { html: Some(r#"<p><a href="CID:contract%2FQ1">Read Contract.pdf</a> <a href="cid:missing">Other file</a></p>"#.into()),
             text: "Read Contract.pdf <CID:contract%2FQ1> Other file <cid:missing>".into(), replaces_draft: Some("older-draft".into()),
             inline: vec![("contract/Q1".into(), Attachment { blob_id: "contract-blob".into(),
