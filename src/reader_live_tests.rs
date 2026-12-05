@@ -1952,8 +1952,9 @@ fn live_reader_parity() {
     eprintln!("PASS source preserves MIME bytes; forwarding saves a real message/rfc822 attachment");
 
     let filter = json!({"subject": tag});
-    let hits = gsearch::search_mail(&alice, &gsearch::parse(&tag), &roles, &[], |_| "Inbox".into()).unwrap();
-    assert!(hits.iter().any(|h| h.id == id));
+    let query = gsearch::parse(&format!("in:inbox subject:{tag}"));
+    let hits = gsearch::search_mail(&alice, &query, &roles, &[], |_| "Inbox".into()).unwrap();
+    assert!(hits.iter().any(|h| h.id == id), "search hits: {hits:?}");
     let snippets = crate::search_ui::fetch_snippets(&alice, &filter, std::slice::from_ref(&id)).unwrap();
     assert!(snippets.iter().any(|(key, subject, _)| key == &id && gsearch::has_marked(subject)));
     assert_eq!(alice.set_keyword(std::slice::from_ref(&id), "$pinned", true).unwrap().0, 1);
@@ -2140,8 +2141,8 @@ fn live_outlook_html_cards() {
             assert!(prepared.sanitized.contains("data:image/png;base64,"));
             assert!(prepared.text.contains("automatically generated"));
             let (fallback, from_html) = crate::ui::reader_pane::body_of(&m);
-            assert!(from_html && fallback.contains("Latest news | LinkedIn"));
-            assert!(!fallback.contains("automatically generated") && !fallback.contains("https://"));
+            assert!(from_html && fallback.contains("Latest news (https://example.test/latest) | LinkedIn (https://example.test/network)"), "{fallback}");
+            assert!(!fallback.contains("automatically generated"));
             let mut demo = m.as_ref().clone();
             demo["id"] = json!(format!("htmlcard-{i}"));
             demo["threadId"] = json!("htmlcard-checklist");
