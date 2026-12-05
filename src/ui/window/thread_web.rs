@@ -504,7 +504,7 @@ impl Shell {
                 Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep(), copies,
             ));
         }
-        self.rx.menu_for = vec![id];
+        self.set_menu_targets(vec![id], false);
         self.menu = Some(WinMenu::tree(nodes, (r.x, r.bottom()), 220.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
@@ -593,7 +593,7 @@ impl Shell {
                         list.sort_by_key(|x| x["receivedAt"].as_str().unwrap_or("").to_string());
                         // the next open of this conversation reads it from the cache: the new list
                         if let Some(tid) = list.first().and_then(|m| m["threadId"].as_str()).map(String::from) {
-                            let (gen, acct) = (crate::bodycache::generation(), c.state_key());
+                            let (gen, acct) = (crate::bodycache::generation(), c.account_scope());
                             crate::bodycache::with(|b| { b.put_thread_gen(gen, &acct, &tid, list.clone()); });
                         }
                         list

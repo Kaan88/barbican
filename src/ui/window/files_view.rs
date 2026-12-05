@@ -235,7 +235,7 @@ impl Shell {
                             });
                             sh.files_refresh();
                             if std::mem::take(&mut sh.files.again) { sh.files_load(true); }
-                            sh.retry_pim_after_load(cx, view);
+                            sh.retry_pim_after_load(view);
                             cx.request_redraw_all();
                         });
                     });

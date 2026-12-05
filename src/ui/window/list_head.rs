@@ -245,8 +245,7 @@ impl Shell {
             HeadPart::Sel(a) => {
                 let ids = self.targets(true);
                 let c = self.sel_cmd(a, &ids);
-                self.rx.menu_for = ids;
-                self.rx.menu_expand = true;
+                self.set_menu_targets(ids, true);
                 self.mail_cmd(cx, c);
             }
         }

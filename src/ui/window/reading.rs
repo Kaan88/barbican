@@ -138,6 +138,7 @@ pub struct Rx {
     /// The messages the open mail menu acts on.
     pub menu_for: Vec<String>,
     pub menu_expand: bool,
+    menu_threads: std::collections::HashMap<String, String>,
     pub open_auto_read: Vec<String>,
     pub pressed_row: Option<String>,
     pub reader_fixture: bool,
@@ -1089,6 +1090,16 @@ impl Shell {
 
     // ---------------- menus ----------------
 
+    pub(super) fn set_menu_targets(&mut self, ids: Vec<String>, from_list: bool) {
+        self.rx.menu_threads = if from_list { mail::menu_threads(&ids) } else { Default::default() };
+        self.rx.menu_for = ids;
+        self.rx.menu_expand = from_list;
+    }
+
+    fn current_menu_targets(&self) -> Vec<String> {
+        mail::menu_row_ids(&self.rx.menu_for, &self.rx.menu_threads)
+    }
+
     pub(super) fn mail_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>, from_list: bool) {
         self.mail_menu_w(cx, at, ids, items, 220.0, from_list);
     }
@@ -1097,8 +1108,7 @@ impl Shell {
     pub(super) fn mail_menu_w(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), ids: Vec<String>, items: Vec<Item<Pick>>, width: f32, from_list: bool) {
         let mut m = Menu::new(items, at.0, at.1, false).access_keys(true).min_width(width);
         m.set_high_contrast(cx.high_contrast());
-        self.rx.menu_for = ids;
-        self.rx.menu_expand = from_list;
+        self.set_menu_targets(ids, from_list);
         self.menu = Some(m.into());
         cx.request_redraw_all();
     }
@@ -1107,8 +1117,7 @@ impl Shell {
     pub(super) fn context_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), from_list: bool) {
         let ids = self.targets(from_list);
         let Some(nodes) = self.message_menu_items(&ids, from_list) else { return };
-        self.rx.menu_for = ids;
-        self.rx.menu_expand = from_list;
+        self.set_menu_targets(ids, from_list);
         self.menu = Some(WinMenu::tree(nodes, at, 240.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
@@ -1251,8 +1260,7 @@ impl Shell {
             if tag { node.with_filter("Tag as…") } else { node }
         }).collect();
         // the menu hangs from the button, kept on screen (right-aligned at the window's edge)
-        self.rx.menu_for = ids;
-        self.rx.menu_expand = false;
+        self.set_menu_targets(ids, false);
         let anchor = self.focus_rect(cx, Fid::ReaderTool(Tool::More))
             .unwrap_or(Rect::new(at.0 - 1.0, at.1 - 1.0, 1.0, 1.0));
         self.menu = Some(WinMenu::tree_right(nodes, anchor, 220.0, cx.high_contrast()));
@@ -1293,8 +1301,7 @@ impl Shell {
         let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0)
             .with_filter("Tag as…").with_filter_undo();
         m.set_high_contrast(cx.high_contrast());
-        self.rx.menu_for = ids;
-        self.rx.menu_expand = from_list;
+        self.set_menu_targets(ids, from_list);
         self.menu = Some(m.into());
         cx.request_redraw_all();
     }
@@ -1322,7 +1329,7 @@ impl Shell {
     /// A tick row that keeps the menu open (the tag flyout): the action runs, the menu stays. The
     /// row's tick is what the press made of it (the menu turned it over): tagged when ticked.
     pub(super) fn menu_keep(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
-        let ids = self.rx.menu_for.clone();
+        let ids = self.current_menu_targets();
         let mut ticked = None;
         if let Some(m) = self.menu.as_mut() {
             m.each_level(|lv| if ticked.is_none() { ticked = lv.items.iter().find(|it| it.id == a).map(|it| it.checked); });
@@ -1332,7 +1339,6 @@ impl Shell {
                 self.act(cx, ids.clone(), &format!("{}:{tag}", if on { "tag" } else { "untag" }), self.rx.menu_expand);
             }
         }
-        self.rx.menu_for = ids;
         self.sync_tag_rows();
         cx.request_redraw_all();
     }
@@ -1365,7 +1371,7 @@ impl Shell {
     /// ticked where the first one has the tag, and the row's id the press that turns it over. A
     /// Tag submenu opened again (it is made afresh from the menu's tree) shows the state too.
     pub(super) fn sync_tag_rows(&mut self) {
-        let first = menu_message(&self.rx.menu_for, |i| mail::email(i), self.rx.msg.as_deref());
+        let first = menu_message(&self.current_menu_targets(), |i| mail::email(i), self.rx.msg.as_deref());
         let Some(m) = self.menu.as_mut() else { return };
         let from_list = self.rx.menu_expand;
         m.each_level(|lv| tick_tag_rows(lv, &|tag: &str| menu_has_tag(first.as_ref(), tag, from_list)));
@@ -1373,7 +1379,9 @@ impl Shell {
 
     /// A mail command chosen from a menu.
     pub(super) fn mail_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: Cmd) {
-        let ids = std::mem::take(&mut self.rx.menu_for);
+        let ids = self.current_menu_targets();
+        self.rx.menu_for.clear();
+        self.rx.menu_threads.clear();
         let expand = self.rx.menu_expand;
         // the messages the menu was opened for, as far as they are still here (the open message
         // counts): a row that went while the menu was up is not replaced by the selection
@@ -1401,7 +1409,7 @@ impl Shell {
             Cmd::Assistant => self.ai_toggle(cx),
             Cmd::Move => {
                 if let Some(ids) = live {
-                    self.rx.menu_for = ids.clone();
+                    self.set_menu_targets(ids.clone(), expand);
                     self.open_picker_for(cx, ids, expand);
                 }
             }

@@ -97,7 +97,7 @@ fn inline_bytes(m: &Value) -> u64 {
 /// with threading on, its conversation. Both land in the cache (unless the account signed
 /// out meanwhile). A prefetch leaves messages with large inline images to the open itself.
 pub fn fetch(c: &jmap::Client, id: &str, shared: Option<&String>, want_thread: bool, prefetch: bool) -> Result<(Arc<Value>, Option<Arc<Vec<Value>>>), String> {
-    let acct = c.state_key();
+    let acct = c.account_scope();
     let gen = bodycache::generation();
     let cached = bodycache::with(|b| b.get(&acct, id));
     let m = match cached {
@@ -147,7 +147,7 @@ pub fn fetch_for_open(c: &jmap::Client, id: &str, want_thread: bool) -> Result<(
 /// the body as the server has it. No inline images are fetched and no HTML is prepared, and
 /// nothing half-made goes into the cache for the HTML view to find later (blocking: a worker).
 pub fn fetch_plain(c: &jmap::Client, id: &str) -> Result<Arc<Value>, String> {
-    let acct = c.state_key();
+    let acct = c.account_scope();
     if let Some(m) = bodycache::with(|b| b.get(&acct, id)) { return Ok(m); }
     c.email_body(unified::real_id(id)).map(Arc::new)
 }
@@ -186,7 +186,7 @@ pub fn thread_rows(id: &str, list: &[Value]) -> Vec<ThreadMsg> {
 /// Whether a message was unread when it was opened (see [`was_unseen`]): taken before the row is
 /// marked read locally, so that the server is told too.
 pub fn unseen_at_open(c: &jmap::Client, id: &str) -> Option<bool> {
-    let cached = bodycache::with(|b| b.get(&c.state_key(), id));
+    let cached = bodycache::with(|b| b.get(&c.account_scope(), id));
     was_unseen(mail::email(id).map(|m| m["keywords"].clone()).as_ref(), cached.as_ref().map(|m| &m["keywords"]))
 }
 
@@ -269,7 +269,7 @@ pub fn header_of(c: &jmap::Client, id: &str, m: &Value, thread: Option<&[Value]>
 /// The prepared body of a loaded message: the copy the fetch thread cached with it, or one
 /// prepared here (see [`body_for`]).
 pub fn prepared_body(c: &jmap::Client, id: &str, m: &Value) -> crate::Prepared {
-    let (prepared, _prepared_here) = bodycache::with(|b| body_for(b, &c.state_key(), id, m));
+    let (prepared, _prepared_here) = bodycache::with(|b| body_for(b, &c.account_scope(), id, m));
     (*prepared).clone()
 }
 
@@ -319,7 +319,7 @@ fn fetch_ahead(ids: Vec<String>, want_thread: bool) {
     let mut jobs = vec![];
     for rid in ids {
         let Some(c) = client_for(&st, &rid) else { continue };
-        if bodycache::with(|b| b.contains(&c.state_key(), &rid)) { continue; }
+        if bodycache::with(|b| b.contains(&c.account_scope(), &rid)) { continue; }
         if !PREFETCHING.lock().unwrap().get_or_insert_with(Default::default).insert(rid.clone()) { continue; }
         jobs.push((rid, c));
     }
@@ -357,11 +357,11 @@ mod tests {
         });
         assert!(fetch(&c, "T1", None, false, true).is_err());
         assert_eq!(downloads.load(Ordering::SeqCst), 0);
-        assert!(!bodycache::with(|b| b.contains(&c.state_key(), "T1")), "nothing half-made is cached");
+        assert!(!bodycache::with(|b| b.contains(&c.account_scope(), "T1")), "nothing half-made is cached");
         let (m, _) = fetch(&c, "T1", None, false, false).unwrap();
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
         assert_eq!(m["attachments"][0]["blobId"], "BW");
-        bodycache::with(|b| b.remove(&c.state_key(), "T1"));
+        bodycache::with(|b| b.remove(&c.account_scope(), "T1"));
     }
 
     #[test]

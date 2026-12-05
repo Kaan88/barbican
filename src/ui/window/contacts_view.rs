@@ -144,7 +144,7 @@ impl Shell {
                             sh.contacts_refresh();
                             sh.contacts_read_saved();
                             if std::mem::take(&mut sh.contacts.again) { sh.contacts_load(true); }
-                            sh.retry_pim_after_load(cx, view);
+                            sh.retry_pim_after_load(view);
                             cx.request_redraw_all();
                         });
                     });

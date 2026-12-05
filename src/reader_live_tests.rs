@@ -464,7 +464,7 @@ fn live_conversation_rows() {
     assert_eq!(total, page.total);
     eprintln!("PASS SSE Email push plus collapsed Email/queryChanges replaced the representative without adding a row");
 
-    mail::install_mailboxes(&alice.account, &alice.state_key(), alice.mailboxes().unwrap());
+    mail::install_mailboxes(&alice.account, &alice.account_scope(), alice.mailboxes().unwrap());
     let load = mail::start_list(filter.clone());
     let before = read(&[root.clone(), second.clone(), reply.clone(), sent_id.clone(), different.clone()]);
     for action in ["star".to_string(), format!("move:{sent}"), "delete".into()] {
@@ -1306,7 +1306,7 @@ fn live_conversation_round_three() {
     let read = |ids: &[String]| alice.get_all("Email/get", &alice.account, &ids.iter().cloned().map(Value::from).collect::<Vec<_>>(),
         Some(&json!(["id", "threadId", "mailboxIds", "keywords"]))).unwrap();
     let tid = read(std::slice::from_ref(root))[0]["threadId"].as_str().unwrap().to_string();
-    mail::install_mailboxes(&alice.account, &alice.state_key(), alice.mailboxes().unwrap());
+    mail::install_mailboxes(&alice.account, &alice.account_scope(), alice.mailboxes().unwrap());
     let server_thread = alice.thread_emails(latest).unwrap();
     let (shown, _, hidden_spam) = mail::conversation_visibility(latest, &server_thread, false);
     assert_eq!(hidden_spam, 1);
@@ -1419,7 +1419,7 @@ fn live_conversation_action_ten_thousand() {
             review_message(&tag, i, true, json!({folder.clone(): true}), true, "2026-11-02T10:00:00Z")
         }).collect());
     }
-    mail::install_mailboxes(&alice.account, &alice.state_key(), alice.mailboxes().unwrap());
+    mail::install_mailboxes(&alice.account, &alice.account_scope(), alice.mailboxes().unwrap());
     let filter = json!({"inMailbox": folder});
     let page = alice.list_page(filter.clone(), 0, None, 10, true).unwrap();
     assert_eq!((page.total, page.emails.len()), (1, 1));

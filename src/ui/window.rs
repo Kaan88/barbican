@@ -291,7 +291,6 @@ pub struct Shell {
     popup_watch: popup::Watch,
     timers: Timers,
     push_types: HashSet<String>,
-    pim_full_catch_up: std::collections::HashMap<crate::livesync::View, std::time::Instant>,
     pim_reconnect_pending: HashSet<crate::livesync::View>,
     sender_identities_loading: bool,
     sender_identities_again: bool,
@@ -509,7 +508,6 @@ impl Shell {
             popup_watch: Default::default(),
             timers: Timers::new(),
             push_types: HashSet::new(),
-            pim_full_catch_up: Default::default(),
             pim_reconnect_pending: HashSet::new(),
             sender_identities_loading: false,
             sender_identities_again: false,
@@ -702,7 +700,7 @@ impl Shell {
                     }
                     Err(_) => { crate::livesync::load_failed(view, &client.state_key(), gen); }
                 }
-                if again { sh.catch_up_pim(cx, view); }
+                if again { sh.catch_up_pim(view); }
             });
         }));
     }
@@ -1402,7 +1400,6 @@ impl Shell {
         crate::unified::set_active(client.clone());
         crate::settings_sync::begin(client.clone());
         if let Some(notice) = s.notice { self.status = notice; }
-        self.pim_full_catch_up.clear();
         self.pim_reconnect_pending.clear();
         self.load_sender_identities();
         self.contacts_load(false);
@@ -1574,7 +1571,7 @@ impl Shell {
                     DemoList::Folder(id) => demo::page(*account, id, m.pos(), n, self.demo_now, mail::list_collapsed()),
                     DemoList::Search(hits) => demo::search_page(*account, hits, m.pos(), n, self.demo_now, mail::list_collapsed()),
                 };
-                self.more_landed(cx, &m, Ok(page));
+                self.more_landed(cx, &m, Ok((page, Default::default())));
             }
             (Session::Live { client, .. }, _) => {
                 let c = client.clone();
@@ -1587,8 +1584,9 @@ impl Shell {
         }
     }
 
-    fn more_landed(&mut self, cx: &mut Cx<'_, Msg>, m: &mail::MoreLoad, res: mail::Page) {
-        match mail::more_loaded(m, res).0 {
+    fn more_landed(&mut self, cx: &mut Cx<'_, Msg>, m: &mail::MoreLoad, res: mail::MorePage) {
+        let (landed, error) = mail::more_loaded(m, res);
+        match landed {
             mail::MoreLanded::Dropped => {}
             mail::MoreLanded::Append(start) => {
                 // the rows are taken, not copied; the ones there keep their places
@@ -1597,6 +1595,10 @@ impl Shell {
                 cx.request_redraw_all();
             }
             mail::MoreLanded::Rebuild => self.list_changed(cx),
+        }
+        if let Some(error) = error {
+            self.status = error;
+            cx.request_redraw_all();
         }
     }
 
@@ -2091,7 +2093,7 @@ impl Shell {
 
     /// On reopening the stream, read each loaded view's changes. The full-load fallback
     /// is limited separately for each collection and doesn't slow down successful deltas.
-    fn catch_up_pim(&mut self, cx: &mut Cx<'_, Msg>, view: crate::livesync::View) {
+    fn catch_up_pim(&mut self, view: crate::livesync::View) {
         use crate::livesync::{self as sync, Outcome, View::*};
         let Session::Live { client, .. } = &self.session else { return };
         let client = client.clone();
@@ -2112,18 +2114,11 @@ impl Shell {
             self.pim_reconnect_pending.insert(view);
             return;
         }
-        if sync::owner(view) != owner {
-            if self.allow_full_pim_catch_up(view, cx.now()) { self.full_pim_catch_up(cx, view); }
-            return;
-        }
         let contacts_refresh = (view == Contacts).then(crate::contacts::begin_refresh);
         std::thread::spawn(move || {
             let Some(result) = sync::run_deltas(view, &client) else { return };
             post::hop(move |sh, cx| {
                 if !sh.is_live(&client) { return; }
-                let result = if matches!(result, Outcome::Full) && !sh.allow_full_pim_catch_up(view, cx.now()) {
-                    Outcome::Nothing
-                } else { result };
                 let next = sync::settle(view, &owner, &result);
                 if next.full { sh.full_pim_catch_up(cx, view); }
                 if let Outcome::Apply(ds) = result {
@@ -2139,22 +2134,13 @@ impl Shell {
                         cx.request_redraw_all();
                     }
                 }
-                if next.rerun { sh.catch_up_pim(cx, view); }
+                if next.rerun { sh.catch_up_pim(view); }
             });
         });
     }
 
-    fn retry_pim_after_load(&mut self, cx: &mut Cx<'_, Msg>, view: crate::livesync::View) {
-        if self.pim_reconnect_pending.remove(&view) { self.catch_up_pim(cx, view); }
-    }
-
-    fn allow_full_pim_catch_up(&mut self, view: crate::livesync::View, now: std::time::Instant) -> bool {
-        if view == crate::livesync::View::Identities { return true; }
-        if self.pim_full_catch_up.get(&view).is_some_and(|last| now.saturating_duration_since(*last) < Duration::from_secs(15 * 60)) {
-            return false;
-        }
-        self.pim_full_catch_up.insert(view, now);
-        true
+    fn retry_pim_after_load(&mut self, view: crate::livesync::View) {
+        if self.pim_reconnect_pending.remove(&view) { self.catch_up_pim(view); }
     }
 
     fn push_fired(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -2162,11 +2148,11 @@ impl Shell {
         let r = refresh_for(types.iter().map(|s| s.as_str()));
         use crate::livesync::View;
         let reconnect = types.contains("Reconnect");
-        if r.identities { self.catch_up_pim(cx, View::Identities); }
+        if r.identities { self.catch_up_pim(View::Identities); }
         if reconnect {
-            if r.contacts { self.catch_up_pim(cx, View::Contacts); }
-            if r.files { self.catch_up_pim(cx, View::Files); }
-            if r.calendar { self.catch_up_pim(cx, View::Calendar); }
+            if r.contacts { self.catch_up_pim(View::Contacts); }
+            if r.files { self.catch_up_pim(View::Files); }
+            if r.calendar { self.catch_up_pim(View::Calendar); }
         } else {
             if r.contacts { self.contacts_load(true); }
             if r.files { self.files_pushed(); }

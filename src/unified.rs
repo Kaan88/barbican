@@ -418,6 +418,11 @@ fn all_mail_scope(boxes: &[Value], configured: Option<Vec<String>>) -> Option<Va
     (!conditions.is_empty()).then(|| json!({"operator": "OR", "conditions": conditions}))
 }
 
+fn configured_all_folders(prefs: &crate::settings::Settings, src: &Source) -> Option<Vec<String>> {
+    if src.shared { return None; }
+    crate::shared_mail::ids(prefs, crate::shared_mail::ALL_FOLDERS, &src.client.account_scope())
+}
+
 /// One page of a source's inbox (optionally narrowed by a text search).
 fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, collapse: bool, all_mail: bool) -> Result<SourcePage, String> {
     let boxes = mailboxes_of(&src.client, &src.account)?;
@@ -426,7 +431,7 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, 
     let filter = if all_mail {
         let mut conditions = Vec::new();
         let prefs = crate::settings::Settings::load();
-        let configured = (!src.shared).then(|| crate::shared_mail::ids(&prefs, crate::shared_mail::ALL_FOLDERS, &src.client.state_key())).flatten();
+        let configured = configured_all_folders(&prefs, src);
         let Some(scope) = all_mail_scope(&boxes, configured) else { return Ok((vec![], 0, HashMap::new(), unread)); };
         conditions.push(scope);
         if let Some(t) = text {
@@ -571,27 +576,44 @@ pub type Page = (Vec<Value>, usize, HashMap<String, usize>);
 /// One merged page: each source from `pos[key]` (0 when absent), `limit[key]` messages
 /// (`default_limit` when absent). Returns (emails, summed total, thread sizes).
 pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, all_mail: bool) -> Result<Page, String> {
+    let (page, failures) = fetch_partial(text, pos, limit, default_limit, collapse, all_mail)?;
+    if page.0.is_empty() && !failures.is_empty() { Err(source_errors(&failures)) } else { Ok(page) }
+}
+
+/// The paging caller needs to distinguish a source that failed from one that returned no rows.
+pub type SourceFailures = HashMap<String, String>;
+
+pub fn source_errors(failures: &SourceFailures) -> String {
+    let mut messages: Vec<_> = failures.values().map(String::as_str).collect();
+    messages.sort_unstable();
+    messages.join("; ")
+}
+
+pub fn fetch_partial(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, all_mail: bool)
+    -> Result<(Page, SourceFailures), String>
+{
     let srcs = sources();
     if srcs.is_empty() { return Err("No account is connected.".into()); }
     let handles: Vec<_> = srcs.into_iter().map(|s| {
-        let p = pos.get(&s.key()).copied().unwrap_or(0);
-        let l = limit.get(&s.key()).copied().unwrap_or(default_limit).max(1);
+        let key = s.key();
+        let p = pos.get(&key).copied().unwrap_or(0);
+        let l = limit.get(&key).copied().unwrap_or(default_limit).max(1);
         let text = text.clone();
-        std::thread::spawn(move || (s.key(), source_page(&s, text.as_deref(), p, l, collapse, all_mail)))
+        let name = if s.shared { format!("{} ({})", s.client.username, s.account) } else { s.client.username.clone() };
+        let job = std::thread::spawn(move || source_page(&s, text.as_deref(), p, l, collapse, all_mail));
+        (key, name, job)
     }).collect();
-    let (mut all, mut total, mut threads, mut errs) = (vec![], 0, HashMap::new(), vec![]);
+    let (mut all, mut total, mut threads, mut failures) = (vec![], 0, HashMap::new(), HashMap::new());
     let mut counts = HashMap::new();
-    for h in handles {
-        let Ok((key, res)) = h.join() else { errs.push("thread panicked".to_string()); continue };
-        match res {
+    for (key, name, job) in handles {
+        match job.join().unwrap_or_else(|_| Err("Could not read mail.".into())) {
             Ok((e, t, th, unread)) => { all.extend(e); total += t; threads.extend(th); counts.insert(key, unread); }
-            Err(e) => errs.push(e),
+            Err(e) => { failures.insert(key, format!("{name}: {e}")); }
         }
     }
-    if all.is_empty() && !errs.is_empty() { return Err(errs.join("; ")); }
     UNREAD.lock().unwrap().get_or_insert_with(HashMap::new).extend(counts);
     merge_sorted(&mut all);
-    Ok((all, total, threads))
+    Ok(((all, total, threads), failures))
 }
 
 /// Refresh the inbox unread count of every source (for the folder badge).
@@ -729,6 +751,20 @@ pub fn shared_apply(c: &Client, account: &str, ids: &[String], action: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_mail_queries_use_the_folder_settings_scope() {
+        let c = Arc::new(Client::fake("https://mail.example.test", "own", &[], |_| unreachable!()));
+        let mut settings = crate::settings::Settings::with_prefs(Default::default());
+        settings.prefs.insert(crate::shared_mail::ALL_FOLDERS.into(), json!({(c.account_scope()): ["archive"]}));
+        let src = Source { user: c.login_key().into(), client: c, account: "own".into(), shared: false };
+        let boxes = [json!({"id":"inbox","role":"inbox"}), json!({"id":"archive","role":"archive"})];
+        assert_eq!(all_mail_scope(&boxes, configured_all_folders(&settings, &src)),
+            Some(json!({"operator":"OR","conditions":[{"inMailbox":"archive"}]})));
+        let src = Source { shared: true, ..src };
+        assert_eq!(all_mail_scope(&boxes, configured_all_folders(&settings, &src)),
+            Some(json!({"operator":"OR","conditions":[{"inMailbox":"inbox"}]})));
+    }
 
     #[test]
     fn a_shared_folder_groups_locally_and_stamps_every_action_member() {

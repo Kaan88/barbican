@@ -767,8 +767,7 @@ impl Shell {
             let Some(items) = self.message_menu_items(std::slice::from_ref(&id), true) else { return };
             // the message menu as a cascade (Tag and Copy to account open beside their rows)
             self.mlist.set_ctx(Some(id.clone()));
-            self.rx.menu_for = vec![id];
-            self.rx.menu_expand = true;
+            self.set_menu_targets(vec![id], true);
             self.menu = Some(super::winmenu::WinMenu::tree(items, at, 240.0, cx.high_contrast()));
         } else if action == Tag {
             self.tag_menu_ids(cx, vec![id], true, at);

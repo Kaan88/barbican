@@ -370,7 +370,7 @@ impl Shell {
                             if std::mem::take(&mut sh.cal.again) { sh.cal_load(true); }
                             // the feeds whose interval has passed are read again (Bulwark on opening the calendar)
                             else { sh.cal_feeds(None); }
-                            sh.retry_pim_after_load(cx, view);
+                            sh.retry_pim_after_load(view);
                             cx.request_redraw_all();
                         });
                     });

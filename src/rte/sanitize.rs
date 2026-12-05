@@ -277,6 +277,10 @@ fn font_shorthand(v: &str) -> Vec<String> {
 /// A `style` value reduced to the allowed declarations. Entities are decoded first, whatever
 /// is written out is the decoded value; a declaration that still has an escape is dropped.
 pub fn safe_style(v: &str, inline: bool) -> String {
+    safe_style_with_cids(v, inline, &|_| true)
+}
+
+fn safe_style_with_cids(v: &str, inline: bool, keep_cid: &impl Fn(&str) -> bool) -> String {
     let d = decode_entities(v);
     let decls: Vec<&str> = split_decls(&d);
     // an element set to display:inline paints like an inline one, whatever its tag
@@ -297,7 +301,7 @@ pub fn safe_style(v: &str, inline: bool) -> String {
             let url = url.trim();
             let url = url.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
                 .or_else(|| url.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))).unwrap_or(url);
-            if super::html::cid_url(url).is_some() { keep.push((*x).to_string()); }
+            if super::html::cid_url(url).is_some_and(keep_cid) { keep.push((*x).to_string()); }
         } else if property_ok(&prop) && style_value_ok(&prop, val.trim(), inline) {
             keep.push((*x).to_string());
         }
@@ -340,6 +344,10 @@ pub fn quoted(h: &str) -> String { quoted_with(h, &[]) }
 /// As [`quoted`], but the comments in `keep` (the draft's marks, which carry the composer's own
 /// secret) stay.
 pub fn quoted_with(h: &str, keep: &[String]) -> String {
+    quoted_with_cids(h, keep, &|_| true)
+}
+
+pub(super) fn quoted_with_cids(h: &str, keep: &[String], keep_cid: &impl Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(h.len());
     let mut skip: Option<(String, usize)> = None;
     let mut i = 0;
@@ -404,7 +412,7 @@ pub fn quoted_with(h: &str, keep: &[String]) -> String {
             if !VOID.contains(&name.as_str()) { out.push_str(&format!("</{name}>")); }
             continue;
         }
-        let kept = attributes(&name, attrs);
+        let kept = attributes(&name, attrs, keep_cid);
         if name == "img" {
             match kept.iter().find(|(k, _)| k == "src") {
                 Some(_) => {}
@@ -458,7 +466,7 @@ fn attributes_raw(attrs: &str) -> Vec<(String, String)> {
 }
 
 /// The attributes of `tag` that stay, in their order.
-fn attributes(tag: &str, attrs: &str) -> Vec<(String, String)> {
+fn attributes(tag: &str, attrs: &str, keep_cid: &impl Fn(&str) -> bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
     for (k, v) in attributes_raw(attrs) {
         let keep = match k.as_str() {
@@ -475,12 +483,13 @@ fn attributes(tag: &str, attrs: &str) -> Vec<(String, String)> {
             "cite" => tag == "blockquote" && v.starts_with("mid:") && !v.contains(['"', '<', '>']),
             "href" | "src" => {
                 let ok = if k == "href" { tag == "a" && safe_url(&v, "a") } else { tag == "img" && safe_url(&v, "img") };
-                if ok { out.push((k, decode_entities(&v).chars().filter(|c| !c.is_control()).collect())); }
+                let url: String = decode_entities(&v).chars().filter(|c| !c.is_control()).collect();
+                if ok && super::html::cid_url(&url).is_none_or(keep_cid) { out.push((k, url)); }
                 continue;
             }
             "background" if matches!(tag, "table" | "tr" | "td" | "th" | "div" | "body") => {
                 let url = decode_entities(&v);
-                if super::html::cid_url(&url).is_some() { out.push((k, url)); }
+                if super::html::cid_url(&url).is_some_and(keep_cid) { out.push((k, url)); }
                 continue;
             }
             "alt" | "title" => { out.push((k, decode_entities(&v))); continue; }
@@ -490,7 +499,7 @@ fn attributes(tag: &str, attrs: &str) -> Vec<(String, String)> {
             "size" => matches!(v.trim(), "1" | "2" | "3" | "4" | "5" | "6" | "7"),
             "bgcolor" | "color" | "face" => !v.to_ascii_lowercase().contains("transparent") && (token_ok(&v) || (v.starts_with('#') && v.len() <= 7)),
             "style" => {
-                let s = safe_style(&v, !BLOCK_TAGS.contains(&tag));
+                let s = safe_style_with_cids(&v, !BLOCK_TAGS.contains(&tag), keep_cid);
                 if s.is_empty() { continue; }
                 out.push((k, s));
                 continue;

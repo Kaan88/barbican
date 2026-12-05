@@ -1223,7 +1223,11 @@ fn fwd_close() -> String { format!("<!--/bb-fwd:{}-->", mark_token()) }
 
 /// A saved draft's HTML cleaned (as [`clean_quoted_html`]) with this installation's marks kept.
 pub fn clean_draft_html(h: &str) -> String {
-    super::sanitize::quoted_with(h, &[open_mark(), fwd_open(), fwd_close()]).trim().to_string()
+    clean_draft_html_with_cids(h, |_| true)
+}
+
+pub fn clean_draft_html_with_cids(h: &str, keep_cid: impl Fn(&str) -> bool) -> String {
+    super::sanitize::quoted_with_cids(h, &[open_mark(), fwd_open(), fwd_close()], &keep_cid).trim().to_string()
 }
 
 /// `h` without the marks only a draft carries (a sent message has no use for them): every

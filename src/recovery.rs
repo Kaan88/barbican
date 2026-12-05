@@ -115,18 +115,16 @@ impl Entry {
             return (plain(), Vec::new(), parts.is_empty());
         };
         let cids = html::cid_references(source);
-        if cids.iter().any(|id| !parts.iter().any(|(cid, ..)| cid == id)) {
-            return fallback();
-        }
         let mut ids = std::collections::HashSet::new();
         if parts.iter().any(|(cid, blob, _, mime, _)| {
             cid.is_empty() || blob.is_empty() || mime.is_empty()
-                || !cids.contains(cid) || !ids.insert(cid)
+                || !cids.contains(cid) || !ids.insert(cid.as_str())
         }) { return fallback(); }
         let inline: Vec<_> = parts.iter().map(|(cid, blob, name, mime, size)| (
             cid.clone(), Attachment { blob_id: blob.clone(), name: name.clone(), mime: mime.clone(), size: *size }
         )).collect();
-        let mut doc = Doc { blocks: html::import_with_quotes(&html::clean_draft_html(source)) };
+        let cleaned = html::clean_draft_html_with_cids(source, |cid| ids.contains(cid));
+        let mut doc = Doc { blocks: html::import_with_quotes(&cleaned) };
         if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
         let quoted = crate::compose::bind_inline(&mut doc, &inline);
         if inline.iter().any(|(cid, _)| !quoted.iter().any(|(q, _)| q == cid)
@@ -660,6 +658,31 @@ mod tests {
         std::fs::remove_file(dir).unwrap();
         put_at(&path, entry.clone()).unwrap();
         assert_eq!(read_at(&path)[0].id, entry.id);
+    }
+
+    #[test]
+    fn a_missing_quoted_picture_keeps_rich_html_and_replaces_the_same_draft() {
+        let mut out = sample("img", "a").to_outgoing();
+        out.html = Some(concat!(
+            "<p><strong>Edited</strong></p><blockquote type=\"cite\">",
+            "<div background=\"cid:missing\" style=\"color:red;background-image:url(cid:missing)\">Quoted</div>",
+            "<img src=\"cid:missing\"><img src=\"cid:keep\"></blockquote>"
+        ).into());
+        out.inline = vec![("keep".into(), Attachment {
+            blob_id: "image-blob".into(), name: "logo.png".into(), mime: "image/png".into(), size: 123,
+        })];
+        let path = tmp("missing-quote-image");
+        let entry = Entry::from_outgoing("img", "a", "Reply", "e1", 0, &out);
+        put_at(&path, entry).unwrap();
+        let recovered = read_at(&path)[0].to_outgoing();
+        assert_eq!(recovered.replaces_draft.as_deref(), Some("d7"));
+        let html = recovered.html.unwrap();
+        assert!(html.contains("<strong>Edited</strong>"));
+        assert!(html.contains("color:red") && html.contains("Quoted"));
+        assert!(html.contains("cid:keep") && !html.contains("cid:missing"));
+        assert_eq!(recovered.inline.len(), 1);
+        assert_eq!(recovered.inline[0].0, "keep");
+        assert_eq!(recovered.inline[0].1.blob_id, "image-blob");
     }
 
     #[test]

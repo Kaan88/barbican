@@ -277,8 +277,7 @@ impl Shell {
         // the line above the message's own rows (kept when the menu slides up: `winmenu::Refit`)
         if let Some(it) = m.items.get_mut(first_msg) { it.separator_before = true; }
         self.body.rows = m.items.iter().map(|i| (i.label.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&"), i.enabled)).collect();
-        self.rx.menu_for = ids;
-        self.rx.menu_expand = false;
+        self.set_menu_targets(ids, false);
         self.menu = Some(m.into());
         self.body.open = Some((page.clone(), hit));
         self.body.at = Some((seq, id));
