@@ -32,8 +32,9 @@ fn redirect_policy(idempotent: bool) -> reqwest::redirect::Policy {
 pub(crate) fn client(idempotent: bool, url: &str) -> Result<reqwest::Client, ProviderError> {
     let url = check_url(url)?;
     let builder = reqwest::Client::builder().redirect(redirect_policy(idempotent));
-    let builder = if url.scheme() == "http" { builder.no_proxy() } else { builder };
-    let builder = if url.scheme() == "http" && url.host_str() == Some("localhost") {
+    let localhost = url.host_str() == Some("localhost");
+    let builder = if url.scheme() == "http" || localhost { builder.no_proxy() } else { builder };
+    let builder = if localhost {
         let addresses = loopback_resolution(url.port_or_known_default().unwrap_or(80), |port| ("localhost", port).to_socket_addrs().map(Iterator::collect))?;
         builder.resolve_to_addrs("localhost", &addresses)
     } else { builder };
