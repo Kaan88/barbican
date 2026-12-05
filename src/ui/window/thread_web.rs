@@ -904,7 +904,7 @@ impl Shell {
                 self.update_card_page_intents();
                 if self.rx.cards.draft.as_deref() == Some(id) {
                     self.rx.cards.draft = None;
-                    if self.composer.is_none() && self.draft_is_ours(id) && crate::compose::composer_draft(&m) { self.compose_draft(cx, &m); }
+                    if self.composer.is_none() && self.draft_is_ours(id) { self.compose_draft(cx, &m); }
                     else { self.status = "This draft opens from the Drafts folder.".into(); }
                 }
                 if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) { self.compose_answer(cx, kind, id, &m); }

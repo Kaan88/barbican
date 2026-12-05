@@ -2048,7 +2048,7 @@ impl Client {
         let parts = saved.first().and_then(|m| m["attachments"].as_array()).map(Vec::as_slice).unwrap_or(&[]);
         for (cid, image) in &mut outgoing.inline {
             if let Some(blob) = parts.iter().find_map(|part| {
-                let stored_cid = part["cid"].as_str()?.trim_matches(['<', '>']);
+                let stored_cid = crate::rte::html::content_id(part["cid"].as_str()?);
                 let stored_blob = part["blobId"].as_str().filter(|blob| !blob.is_empty())?;
                 (stored_cid == cid && part["type"].as_str() == Some(image.mime.as_str())
                     && (image.size == 0 || part["size"].as_u64() == Some(image.size as u64))).then_some(stored_blob)
@@ -3153,7 +3153,7 @@ fn empty_trash_uses_only_the_snapshot_and_rechecks_after_a_state_mismatch() {
 // Helpers and constants
 // ----------------------------------------------------------------------
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct Attachment {
     pub blob_id: String,
     pub name: String,
@@ -3163,6 +3163,10 @@ pub struct Attachment {
 
 #[derive(Default, Clone)]
 pub struct Outgoing {
+    /// The CID semantics used to build this draft, including recovered drafts.
+    pub rich_compose: Option<bool>,
+    /// Related parts that also have an explicit attachment row in this draft.
+    pub forward_cid_attachments: Vec<String>,
     /// The recovery entry that identifies this edit across retries and restarts.
     pub operation_scope: Option<String>,
     /// The mail account holding this draft and its attachment blobs, if scoped.
@@ -3221,6 +3225,15 @@ pub(crate) fn unique_inline(parts: impl Iterator<Item = (String, Attachment)>) -
 /// back by `compose::missing_mark`). Only drafts get it: a send builds its message afresh.
 pub const MISSING_HEADER: &str = "X-Mdmail-Missing-Attachments";
 pub(crate) const SIGNATURE_HEADER: &str = "X-Mdmail-Draft-Signature";
+pub(crate) const RICH_DRAFT_HEADER: &str = "X-Mdmail-Rich-Draft";
+
+pub(crate) fn rich_draft_attachments(message: &Value) -> Option<Vec<String>> {
+    let header = message[format!("header:{RICH_DRAFT_HEADER}:asText")].as_str().map(str::to_owned)
+        .or_else(|| crate::reader::header(message["headers"].as_array()?, RICH_DRAFT_HEADER))?;
+    let encoded: String = header.trim().strip_prefix("v1:")?.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 /// The Email/set create object for a message (a draft or a message to send).
 pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, draft: bool, username: &str) -> R<Value> {
@@ -3241,6 +3254,12 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
     if !o.in_reply_to.is_empty() { email["inReplyTo"] = json!(o.in_reply_to); }
     if !o.references.is_empty() { email["references"] = json!(o.references); }
     if draft {
+        if o.rich_compose == Some(true) {
+            let bytes = serde_json::to_vec(&o.forward_cid_attachments).map_err(|err| err.to_string())?;
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+            let chunks = encoded.as_bytes().chunks(60).map(|chunk| std::str::from_utf8(chunk).unwrap()).collect::<Vec<_>>();
+            email[format!("header:{RICH_DRAFT_HEADER}:asText")] = json!(format!("v1:{}", chunks.join(" ")));
+        }
         if let Some((start, end)) = o.draft_signature {
             email[format!("header:{SIGNATURE_HEADER}:asText")] = json!(format!("{start}-{end}"));
         }
@@ -3254,7 +3273,10 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
     let body = if let Some(html) = &o.html {
         values["h"] = json!({"value": html});
         let html_part = json!({"partId": "h", "type": "text/html"});
-        let refs = crate::rte::html::cid_references(html);
+        let refs = {
+            let _mode = o.rich_compose.map(crate::compose::RichEditorScope::for_mode);
+            crate::rte::html::cid_references(html)
+        };
         let used: Vec<&(String, Attachment)> = o.inline.iter().filter(|(cid, _)| refs.contains(cid)).collect();
         let html_part = if used.is_empty() { html_part } else {
             let mut parts = vec![html_part];

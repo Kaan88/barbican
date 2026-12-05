@@ -60,6 +60,7 @@ fn draft_fields(o: &Outgoing) -> Value {
         "missing": o.missing_attachments, "signature": o.draft_signature
     });
     if !o.missing_files.is_empty() { fields["missingFiles"] = json!(o.missing_files); }
+    if o.rich_compose == Some(true) { fields["richDraft"] = json!(o.forward_cid_attachments); }
     fields
 }
 

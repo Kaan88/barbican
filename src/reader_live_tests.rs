@@ -1801,7 +1801,7 @@ fn live_composer_parity() {
     let restored_id = alice.save_draft(&restored, restored.replaces_draft.as_deref(), &Default::default()).unwrap();
     let recovered = alice.email_full(&restored_id, false).unwrap();
     let part = recovered["attachments"].as_array().unwrap().iter()
-        .find(|a| a["cid"].as_str().is_some_and(|c| c.trim_matches(['<', '>']) == cid)).unwrap();
+        .find(|a| a["cid"].as_str().is_some_and(|c| crate::rte::html::content_id(c) == cid)).unwrap();
     assert_eq!(alice.download(part["blobId"].as_str().unwrap(), "probe.png", "image/png").unwrap(), png);
     let mut invalid = restored.clone();
     invalid.inline[0].0 = "new-missing-image@barbican.test".into();
@@ -1830,7 +1830,7 @@ fn live_composer_parity() {
     assert_eq!(crate::reader::header(headers, "SIO-Label").as_deref(), Some("marking=\"CONFIDENTIAL\"; fgcolor=#000000; bgcolor=#d97706"));
     assert_eq!(crate::reader::header(headers, "Sensitivity").as_deref(), Some("Company-Confidential"));
     let part = received["attachments"].as_array().unwrap().iter()
-        .find(|a| a["cid"].as_str().is_some_and(|c| c.trim_matches(['<', '>']) == cid)).expect("received CID");
+        .find(|a| a["cid"].as_str().is_some_and(|c| crate::rte::html::content_id(c) == cid)).expect("received CID");
     assert_eq!(bob.download(part["blobId"].as_str().unwrap(), "probe.png", "image/png").unwrap(), png);
     assert!(crate::body_text(&received).0.contains("Edited"));
 

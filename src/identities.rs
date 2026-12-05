@@ -157,10 +157,11 @@ pub fn clean_signature_html(html: &str) -> String {
     if html.trim().is_empty() { return String::new(); }
     let first = crate::mailview::sanitize_mail_html_opts(html, false);
     let mut blocks = crate::rte::html::import(&first);
-    for b in &mut blocks {
+    if !crate::compose::rich_editor_enabled() { for b in &mut blocks {
         for r in &mut b.runs {
             if r.marks.link.as_deref().is_some_and(|l| !safe_link(l)) { r.marks.link = None; }
         }
+    }
     }
     crate::rte::html::export(&crate::rte::model::Doc { blocks })
 }
@@ -617,6 +618,17 @@ mod tests {
         // nothing changed: an empty patch (an empty list and null are the same)
         let old2 = json!({"name": "Ann", "replyTo": [], "bcc": null, "textSignature": "", "htmlSignature": ""});
         assert_eq!(update_patch(&old2, &form_of(Some(&old2), false), false), json!({}));
+    }
+
+    #[test]
+    fn a_formatted_signature_keeps_existing_phone_relative_and_cid_links() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        for href in ["tel:+15550100", "contact/card", "cid:card@example.test"] {
+            let html = format!(r#"<p><a href="{href}">Contact</a></p>"#);
+            let cleaned = clean_signature_html(&html);
+            assert!(cleaned.contains(&format!(r#"href="{href}""#)), "{cleaned}");
+            assert_eq!(clean_signature_html(&cleaned), cleaned);
+        }
     }
 
     #[test]
