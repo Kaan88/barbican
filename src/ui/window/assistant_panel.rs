@@ -2,6 +2,7 @@
 mod log;
 mod render;
 mod settings_popover;
+mod transcript;
 mod view;
 pub use settings_popover::Setting as AssistantSetting;
 #[cfg(test)]
@@ -10,7 +11,7 @@ use log::{UndoStatus, Log, ReplyTarget, Row};
 use super::*;
 use crate::assistant::{
     self as ai, config, context, conversation::{AnswerEvent, Approval, Conversation},
-    tools::{self, Host, Navigation, NavigationTarget, mail::{Login, Mail, MessageId}}, Cancel,
+    tools::{self, Host, Navigation, NavigationTarget, mail::{Login, Mail, MessageId, message_links_off}}, Cancel,
 };
 use mdshared_ui::{controls::button, textarea::{Area, TabKey, TextArea}, theme::Palette};
 use ai::prompts::{self, MenuItem};
@@ -24,7 +25,7 @@ enum DraftAction { Reply, ReplyAll, Forward, New, Copy }
 enum Hit {
     Prompt, Transcript, Send, Stop, Close, Reset, Settings, OpenAiSettings, Actions, Provider, Effort, ClearSelection, Chip(usize),
     Skip(usize), Approve(usize), Step(usize), Found(usize, usize), Draft(usize, usize, DraftAction),
-    Copy(usize), Link(view::Piece, usize, usize), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose,
+    Copy(usize), Link(usize, u64, u64), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose, ConfirmLink, CancelLink,
 }
 
 impl Hit {
@@ -32,7 +33,7 @@ impl Hit {
         match self {
             Self::Skip(i) | Self::Approve(i) | Self::Step(i) | Self::Found(i, _) | Self::Draft(i, ..)
             | Self::Copy(i) | Self::Navigate(i) | Self::HtmlLinks(i) | Self::Undo(i) | Self::DismissUndo(i) => Some(i),
-            Self::Link(piece, ..) => Some(piece.row()),
+            Self::Link(row, ..) => Some(row),
             _ => None,
         }
     }
@@ -88,6 +89,8 @@ pub(super) struct Panel {
     reply: Option<ReplyTarget>,
     selection: Option<Passage>,
     view: view::View,
+    announcements: std::collections::VecDeque<(u64, &'static str)>,
+    announcement_id: u64,
     pub(super) native_input: Option<crate::ui::code_dialog::InputTime>,
     pub(super) input: Option<crate::ui::code_dialog::InputTime>,
 }
@@ -101,6 +104,77 @@ struct Passage {
     identity: Option<MessageId>,
 }
 
+#[derive(Default)]
+struct LinkSources {
+    members: std::collections::HashSet<MessageId>,
+    flagged: std::collections::HashSet<MessageId>,
+    threads: std::collections::HashSet<MessageId>,
+    gone: std::collections::HashSet<MessageId>,
+    urls: std::collections::HashSet<String>,
+}
+
+fn combine_policy(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    a.into_iter().chain(b).reduce(|a, b| a || b)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkDecision { Open, Confirm, Flagged, Unavailable }
+
+impl LinkSources {
+    fn disposition(&self, href: &str, check_failed: bool, confirmed: bool) -> LinkDecision {
+        if self.blocked() { return LinkDecision::Flagged; }
+        if check_failed { return LinkDecision::Unavailable; }
+        if !confirmed && self.urls.contains(&tools::mail_observer::url_key(href)) {
+            return LinkDecision::Confirm;
+        }
+        LinkDecision::Open
+    }
+    fn track(&mut self, identity: MessageId) {
+        self.gone.remove(&identity);
+        self.members.insert(identity);
+    }
+
+    fn observe(&mut self, identity: MessageId, verdict: Option<bool>) {
+        if verdict != Some(true) { return; }
+        self.flagged.insert(identity);
+    }
+    fn record(&mut self, identity: MessageId, verdict: Option<bool>) {
+        self.track(identity.clone());
+        self.observe(identity, verdict);
+    }
+
+    fn merge(&mut self, sources: tools::MailSources) {
+        self.urls.extend(sources.urls);
+        self.threads.extend(sources.threads);
+        for identity in sources.ids { self.track(identity); }
+        for (identity, verdict) in sources.messages {
+            if verdict.is_some() { self.record(identity, verdict); }
+        }
+        for identity in sources.absent {
+            self.members.insert(identity.clone());
+            self.gone.insert(identity);
+        }
+    }
+
+    fn check_members(&self) -> impl Iterator<Item = &MessageId> {
+        self.members.difference(&self.gone)
+    }
+
+    fn blocked(&self) -> bool {
+        !self.members.is_disjoint(&self.flagged)
+    }
+
+    fn finish_check(&mut self, checked: tools::MailSources) -> bool {
+        let clean: std::collections::HashSet<_> = checked.messages.iter()
+            .filter_map(|(id, verdict)| (*verdict == Some(false)).then_some(id)).collect();
+        let complete = self.threads.is_subset(&checked.threads)
+            && self.check_members().chain(&checked.ids).all(|id| clean.contains(id) || checked.absent.contains(id))
+            && checked.messages.iter().all(|(_, verdict)| *verdict == Some(false));
+        self.merge(checked);
+        !complete || self.blocked()
+    }
+}
+
 impl Default for Panel {
     fn default() -> Self {
         Self {
@@ -110,17 +184,23 @@ impl Default for Panel {
                 .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.assistant"),
             settings: config::Settings::default(), providers: vec![], preferred: None,
             log: Log::default(), run: None, conversation: None, reply: None, selection: None,
-            view: view::View::default(), native_input: None, input: None,
+            view: view::View::default(), announcements: Default::default(), announcement_id: 0, native_input: None, input: None,
         }
     }
 }
 
 impl Panel {
+    fn announce(&mut self, text: &'static str) {
+        self.announcement_id += 1;
+        self.announcements.push_back((self.announcement_id, text));
+        if self.announcements.len() > 4 { self.announcements.pop_front(); }
+    }
+
     fn configure(&mut self, settings: config::Settings) {
         if self.settings.default_provider != settings.default_provider || self.settings.claude_model != settings.claude_model {
             self.preferred = None;
         }
-        self.log.set_redactor(settings.provider_redactor());
+        if self.log.set_redactor(settings.provider_redactor()) { self.view.invalidate_geometry(&mut self.log); }
         self.providers = config::available_providers(&settings);
         self.settings = settings;
     }
@@ -156,7 +236,7 @@ impl Panel {
         let hidden = self.open && room < layout::ASSISTANT_MIN + resume_margin;
         if self.width_hidden == hidden { return false; }
         self.width_hidden = hidden;
-        if hidden { self.view.hide(); }
+        if hidden { self.view.hide(&mut self.log); }
         else { self.view.reveal_pending = self.log.pending.is_some(); }
         true
     }
@@ -165,7 +245,7 @@ impl Panel {
         self.stop();
         self.open = false;
         self.width_hidden = false;
-        self.view.hide();
+        self.view.hide(&mut self.log);
     }
 
     pub(super) fn supersede_navigation(&mut self) {
@@ -190,14 +270,14 @@ impl Panel {
         self.supersede_navigation();
         if let Some(run) = self.run.as_mut() { run.passage_subject = None; }
         self.selection = None;
-        self.view.invalidate_geometry();
+        self.view.invalidate_geometry(&mut self.log);
     }
 
     fn suspend(&mut self) {
         self.context_changed();
         self.open = false;
         self.width_hidden = false;
-        self.view.hide();
+        self.view.hide(&mut self.log);
     }
 
     fn set_passage(&mut self, passage: Passage) {
@@ -226,10 +306,17 @@ impl Panel {
         self.conversation = None;
         self.reply = None;
         self.log.keep_undo_history();
+        self.announcements.clear();
         self.log.set_redactor(self.settings.provider_redactor());
         self.prompt.set_text("");
-        self.view.clear_log();
+        self.view.clear_log(&mut self.log);
         self.view.focus = Some(Hit::Prompt);
+    }
+
+    fn accept_chat_observations(&mut self, chat: &Arc<()>, sources: tools::MailSources) -> bool {
+        if !Arc::ptr_eq(&self.log.chat_id, chat) { return false; }
+        self.log.sources.merge(sources);
+        true
     }
 
     fn record_transfer(&mut self, log_id: &Arc<()>, change: tools::mail::MailChange, mail: Arc<AppMail>) -> bool {
@@ -241,6 +328,10 @@ impl Panel {
 
     fn event(&mut self, event: AnswerEvent) {
         let event = match event {
+            AnswerEvent::MailContext(sources) => {
+                self.log.sources.merge(sources);
+                return;
+            }
             AnswerEvent::Approval(mut card) if !self.accepts_approval() => {
                 if let Some(reply) = card.reply.take() { let _ = reply.send(false); }
                 return;
@@ -248,13 +339,21 @@ impl Panel {
             event => event,
         };
         if let AnswerEvent::Step { result, .. } = &event {
+            self.log.sources.merge(result.mail_sources.clone());
             if let Some(target) = &result.draft_target {
                 self.reply = Some(target.clone());
             }
         }
         let undo = matches!(&event, AnswerEvent::Step { result, .. }
             if result.mail_change.as_ref().is_some_and(tools::mail::MailChange::can_undo));
+        match &event {
+            AnswerEvent::Done => self.announce("Assistant answer complete"),
+            AnswerEvent::Approval(card) if card.reply.is_some() => self.announce("Assistant approval pending"),
+            _ => {}
+        }
+        let redactions = self.log.redactions;
         self.log.event(event, self.reply.as_ref());
+        if redactions != self.log.redactions { self.view.invalidate_geometry(&mut self.log); }
         if undo {
             if let Some(mail) = self.run.as_ref().and_then(|run| run.mail.clone()) {
                 self.log.undo_mail.insert(self.log.rows.len() - 1, mail);
@@ -307,6 +406,16 @@ fn row_identity<'a>(row: &str, sources: &'a Sources) -> Option<(MessageId, &'a j
     let (_, client) = sources.iter().find(|(id, _)| id == login)?;
     let id = MessageId { login: Login::id_for(client), account: shared.unwrap_or(&client.account).into(), id: email.into() };
     Some((id, client))
+}
+
+fn ai_message_row(message: &MessageId, sources: &Sources) -> Option<String> {
+    let (user, client) = sources.iter().find(|(_, c)| Login::id_for(c) == message.login)?;
+    let shared = (client.account != message.account).then_some(message.account.as_str());
+    Some(if shared.is_none() && sources.first().is_some_and(|(active, _)| active == user) {
+        message.id.clone()
+    } else {
+        crate::unified::row_id(user, shared, &message.id)
+    })
 }
 
 fn reader_draft_target(wanted: &MessageId, loaded: &MessageId, original: &Value, client: &jmap::Client) -> Option<ReplyTarget> {
@@ -421,6 +530,7 @@ struct UiHost {
     login: String,
     events: Arc<std::sync::Mutex<Vec<AnswerEvent>>>,
     log_id: Arc<()>,
+    chat_id: Arc<()>,
     undo_source: Option<Arc<AppMail>>,
 }
 
@@ -491,8 +601,22 @@ fn approval_event(description: &str, opts: tools::Approve<'_>) -> (AnswerEvent, 
     (event, opts.always.then_some(rx))
 }
 
+fn post_chat_observations(chat: Arc<()>, generation: u64, sources: tools::MailSources) {
+    post::hop(move |shell, _| {
+        if app::is_current(generation) { shell.ai.accept_chat_observations(&chat, sources); }
+    });
+}
+
 impl tools::Host for UiHost {
     fn refuse(&self, message: &str) { self.emit(AnswerEvent::Error(message.into())); }
+
+    fn mail_prepared(&self, sources: tools::MailSources) {
+        post_chat_observations(self.chat_id.clone(), self.generation, sources);
+    }
+
+    fn draft_origins(&self) -> Vec<MessageId> {
+        self.on_window(|shell, _| Ok(shell.ai.log.sources.members.iter().cloned().collect())).unwrap_or_default()
+    }
 
     fn mail_changed(&self, change: tools::mail::MailChange) {
         let Some(mail) = self.undo_source.clone() else { return; };
@@ -559,6 +683,9 @@ impl Shell {
     fn ai_dispatch_navigation(&mut self, cx: &mut Cx<'_, Msg>, target: &NavigationTarget) -> Result<Navigation, String> {
         if !self.ai.run.as_mut().is_some_and(Run::begin_navigation) { return Ok(Navigation::Deferred); }
         let result = self.ai_navigate(cx, target);
+        if let (Ok(()), NavigationTarget::Message(message)) = (&result, target) {
+            self.ai.log.sources.track(message.clone());
+        }
         if let Some(run) = &mut self.ai.run { run.end_navigation(); }
         result.map(|()| Navigation::Opened)
     }
@@ -566,12 +693,7 @@ impl Shell {
     fn ai_navigate(&mut self, cx: &mut Cx<'_, Msg>, target: &NavigationTarget) -> Result<(), String> {
         match target {
             NavigationTarget::Message(message) => {
-                let sources = self.ai_sources();
-                let (user, client) = sources.iter().find(|(_, c)| Login::id_for(c) == message.login)
-                    .ok_or(tools::LOGGED_OUT)?;
-                let shared = (client.account != message.account).then_some(message.account.as_str());
-                let row = if shared.is_none() && sources.first().is_some_and(|(active, _)| active == user) { message.id.clone() }
-                    else { crate::unified::row_id(user, shared, &message.id) };
+                let row = ai_message_row(message, &self.ai_sources()).ok_or(tools::LOGGED_OUT)?;
                 self.go_view(cx, RailItem::Mail);
                 if self.view != RailItem::Mail || self.composer.is_some() {
                     return Err("Close or park the composer to show that message.".into());
@@ -635,6 +757,7 @@ impl Shell {
     }
 
     fn ai_clear_focus(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai_cancel_link_check();
         self.ai_close_settings_popover();
         let owned_ime = self.ai_release_focus();
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
@@ -673,7 +796,8 @@ impl Shell {
 
     pub(super) fn ai_leave_keyboard(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai_close_settings_popover();
-        self.ai.view.blur();
+        self.ai_cancel_press();
+        self.ai.view.blur(&mut self.ai.log);
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
         self.ime = None;
         cx.set_ime_focus(None);
@@ -703,7 +827,7 @@ impl Shell {
         self.menu = None;
         self.ai.configure(settings);
         self.ai.open = true;
-        self.ai.view.invalidate_geometry();
+        self.ai.view.invalidate_geometry(&mut self.ai.log);
         self.ai_sync_width(cx);
         self.ai_reveal(cx);
     }
@@ -790,7 +914,7 @@ impl Shell {
 
     pub(super) fn ai_hide_unplaced(&mut self, cx: &mut Cx<'_, Msg>, frame: &Frame) {
         if frame.assistant.w > 0.0 && frame.assistant.h > 0.0 { return; }
-        if self.ai.view.forget_unplaced_panel(frame.assistant) || self.focus.is_focused(Fid::Assistant) {
+        if self.ai.view.forget_unplaced_panel(frame.assistant, &mut self.ai.log) || self.focus.is_focused(Fid::Assistant) {
             self.ai_clear_focus(cx);
         }
     }
@@ -820,6 +944,8 @@ impl Shell {
                 self.ai.prompt.set_text(text);
                 self.ai_send(cx);
             }
+            "text-fixture" | "text-chunk" | "text-finish" | "text-approval" | "text-probe" | "text-state" | "text-review"
+                if self.background => return self.ai_text_fixture(cx, verb, text),
             "state" => return json!({
                 "open": self.ai_panel_visible(&self.frame(cx)), "requested": self.ai.open, "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
                 "drawer": self.reader_drawer_on(), "controls_active": self.ai_open_intent(),
@@ -864,6 +990,116 @@ impl Shell {
         sources
     }
 
+    fn ai_link_identity(&self, row: &str, sources: &Sources) -> Option<MessageId> {
+        if let Session::Demo { account } = self.session {
+            return Some(match crate::unified::parse_row(row) {
+                Some((login, shared, id)) => MessageId { login: login.into(), account: shared.unwrap_or("").into(), id: id.into() },
+                None => MessageId { login: "demo".into(), account: account.to_string(), id: row.into() },
+            });
+        }
+        row_identity(row, sources).map(|(identity, _)| identity)
+    }
+
+    fn ai_message_policy(&self, row: &str) -> Option<bool> {
+        let on_reader = self.rx.shown_row.as_deref() == Some(row) && self.reader.guard.current() == Some(row);
+        let reader = on_reader.then(|| self.rx.msg.as_deref()).flatten().and_then(message_links_off);
+        let card = self.reader.cards.get(row).and_then(|card| card.msg.as_deref()).and_then(message_links_off);
+        let list = mail::email(row).as_ref().and_then(message_links_off);
+        [reader, card, list].into_iter().flatten().reduce(|a, b| a || b)
+    }
+
+    pub(super) fn ai_note_thread_policy(&mut self, open: &str, messages: &[Value]) {
+        let Some(mut identity) = self.ai_link_identity(open, &self.ai_sources()) else { return; };
+        for message in messages {
+            if let Some(id) = message["id"].as_str() {
+                identity.id = crate::unified::real_id(id).into();
+                self.ai.log.sources.observe(identity.clone(), message_links_off(message));
+            }
+        }
+    }
+
+    pub(super) fn ai_note_link_policy(&mut self, row: &str, verdict: Option<bool>) {
+        let Some(identity) = self.ai_link_identity(row, &self.ai_sources()) else { return; };
+        self.ai.log.sources.observe(identity, verdict);
+    }
+
+    pub(super) fn ai_link_refetch_origin(&self, row: &str) -> Option<(Arc<()>, MessageId)> {
+        Some((self.ai.log.chat_id.clone(), self.ai_link_identity(row, &self.ai_sources())?))
+    }
+
+    pub(super) fn ai_note_link_refetch(&mut self, origin: Option<(Arc<()>, MessageId)>, message: &Value) {
+        if let Some((_, id)) = origin.filter(|(chat, _)| Arc::ptr_eq(chat, &self.ai.log.chat_id)) {
+            self.ai.log.sources.observe(id, message_links_off(message));
+        }
+    }
+
+    pub(super) fn ai_reader_observer(&self) -> impl Fn(tools::MailSources) + Send + Sync + 'static {
+        let chat = self.ai.log.chat_id.clone();
+        let generation = app::session_gen();
+        move |sources| {
+            let flags: Vec<_> = sources.messages.into_iter().filter(|(_, verdict)| *verdict == Some(true)).collect();
+            if flags.is_empty() { return; }
+            let chat = chat.clone();
+            post::hop(move |shell, _| {
+                if app::is_current(generation) && Arc::ptr_eq(&shell.ai.log.chat_id, &chat) {
+                    for (identity, verdict) in flags { shell.ai.log.sources.observe(identity, verdict); }
+                }
+            });
+        }
+    }
+
+    pub(super) fn ai_current_origins(&self) -> Vec<MessageId> {
+        self.ai.log.sources.members.iter().cloned().collect()
+    }
+
+    pub(super) fn ai_copy_observer(&self) -> impl Fn(&jmap::Client, &crate::copymsg::Place, &str, &Value) + Send + Sync + 'static {
+        let chat = self.ai.log.chat_id.clone();
+        let generation = app::session_gen();
+        move |client, place, id, message| {
+            let verdict = message_links_off(message);
+            if verdict == Some(false) { return; }
+            let chat = chat.clone();
+            let id = MessageId { login: Login::id_for(client), account: place.account.clone(), id: id.into() };
+            post::hop(move |shell, _| {
+                if app::is_current(generation) && Arc::ptr_eq(&shell.ai.log.chat_id, &chat) {
+                    shell.ai.log.sources.observe(id, verdict);
+                }
+            });
+        }
+    }
+
+    pub(super) fn ai_note_list_policy(&mut self) {
+        if self.ai.run.is_none() && self.ai.conversation.is_none() && self.ai.log.sources.members.is_empty()
+            && !self.ai.log.rows.iter().any(|entry| matches!(entry.row, Row::User { .. })) { return; }
+        let sources = self.ai_sources();
+        let mut observations = Vec::new();
+        mail::visit_list_messages(|row, message| {
+            let verdict = message_links_off(message);
+            if verdict != Some(false) {
+                if let Some(identity) = self.ai_link_identity(row, &sources) {
+                    observations.push((identity, verdict));
+                }
+            }
+        });
+        for (identity, verdict) in observations { self.ai.log.sources.observe(identity, verdict); }
+    }
+
+    fn ai_record_turn_source(&mut self, sources: &Sources) {
+        let shown = self.reader.guard.current();
+        let passage = self.ai.passage(shown);
+        let Some(row) = passage.map(|p| p.source_row.as_str()).or(shown) else { return; };
+        let current = self.ai_link_identity(row, sources);
+        let Some(identity) = passage.and_then(|p| p.identity.clone()).or_else(|| current.clone()) else {
+            if let Some(text) = passage.map(|p| p.text.as_str()) {
+                self.ai.log.sources.urls.extend(tools::mail_observer::urls(text));
+            }
+            return;
+        };
+        let saved = passage.and_then(|p| p.message.as_deref().and_then(message_links_off));
+        let latest = (current.as_ref() == Some(&identity)).then(|| self.ai_message_policy(row)).flatten();
+        self.ai.log.sources.record(identity, combine_policy(latest, saved));
+    }
+
     fn ai_send(&mut self, cx: &mut Cx<'_, Msg>) {
         let text = self.ai.prompt.text().trim().to_owned();
         if text.is_empty() { return; }
@@ -881,6 +1117,7 @@ impl Shell {
         let settings = self.ai.settings.clone();
         let sources = self.ai_sources();
         if !self.demo && sources.is_empty() { return; }
+        self.ai_record_turn_source(&sources);
         let shown = self.reader.guard.current().map(str::to_owned);
         let passage = self.ai.passage(shown.as_deref());
         let visible = passage.map(|p| p.source_row.clone()).or(shown);
@@ -915,9 +1152,10 @@ impl Shell {
         self.ai_wake(cx);
         let demo = self.demo;
         let log_id = self.ai.log.id.clone();
+        let chat_id = self.ai.log.chat_id.clone();
         std::thread::spawn(move || {
             if demo {
-                let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope, login: String::new(), events: Default::default(), log_id, undo_source: None });
+                let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope, login: String::new(), events: Default::default(), log_id, chat_id, undo_source: None });
                 demo_answer(host, &text, &cancel);
                 ai_finished(id, generation, None);
                 return;
@@ -930,7 +1168,7 @@ impl Shell {
             let identity = &mail.list[0].1.username;
             let mut convo = conversation.unwrap_or_else(|| Conversation::new(identity));
             let host = Arc::new(UiHost { id: id.clone(), cancel: cancel.clone(), generation, approval_scope,
-                login: mail.list[0].2.id.clone(), events: Default::default(), log_id, undo_source: Some(mail.clone()) });
+                login: mail.list[0].2.id.clone(), events: Default::default(), log_id, chat_id, undo_source: Some(mail.clone()) });
             let ctx = tools::Ctx::new(&settings, host.clone(), mail, cancel);
             let open = opened.as_ref().map(|message| context::OpenMessage { message: message.message(), subject: &subject });
             let _ = convo.send(&provider, &ctx, &text, open, &selection, |event| { host.emit(event); });
@@ -959,7 +1197,13 @@ fn ai_finished(id: Arc<()>, generation: u64, conversation: Option<Conversation>)
 /// All state lives in the demo profile and no provider is contacted.
 fn demo_answer(host: Arc<UiHost>, text: &str, cancel: &Cancel) {
     let prompt = text.to_ascii_lowercase();
-    if prompt == "send the message with a key." {
+    if prompt == "review link." {
+        host.emit(AnswerEvent::Text("[Review fixture](https://example.test/policy)".into()));
+    } else if prompt == "review key." {
+        host.emit(AnswerEvent::Text("[**preview-key**-alpha-2026](https://example.test/hidden)\n\n[Other link](https://example.test/safe)".into()));
+    } else if prompt == "review lists." {
+        host.emit(AnswerEvent::Text("- [Read](https://a.test)\n+ [Pay](https://b.test)".into()));
+    } else if prompt == "send the message with a key." {
         host.refuse(tools::OUTGOING_KEY);
     } else if prompt == "send the message with an unreadable attachment." {
         host.refuse(tools::UNREADABLE_ATTACHMENT);

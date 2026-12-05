@@ -20,6 +20,7 @@ pub struct Approval {
 pub enum AnswerEvent {
     Text(String),
     TurnStart,
+    MailContext(tools::MailSources),
     Step { call: ToolCall, result: Outcome },
     Approval(Approval),
     Error(String),
@@ -73,7 +74,11 @@ impl Conversation {
         // cannot prevent a later turn from sending the actual message.
         let mut sent = self.sent.clone();
         let turn = context::build_user_turn(&mut sent, &super::prompts::now_line(), open, &redactor.outgoing_text(selection), text,
-            |message| tools::load_open_message(ctx, message)).map_err(|e| {
+            |message| {
+                let (body, sources) = tools::load_open_message(ctx, message)?;
+                emit(AnswerEvent::MailContext(sources));
+                Ok(body)
+            }).map_err(|e| {
                 if ctx.signal.is_cancelled() { ProviderError::aborted() } else { ProviderError::new(e) }
             })?;
         if ctx.signal.is_cancelled() { return Err(ProviderError::aborted()); }
@@ -85,6 +90,8 @@ impl Conversation {
         } else { Vec::new() };
         let with_memory = if notes.is_empty() { turn.clone() } else {
             let notes: Vec<_> = notes.iter().map(|note| redactor.outgoing(note)).collect();
+            let urls = notes.iter().flat_map(|note| tools::mail_observer::urls(note)).collect();
+            emit(AnswerEvent::MailContext(tools::MailSources { urls, ..Default::default() }));
             let notes = serde_json::to_string(&notes).unwrap_or_default().replace('<', "\\u003c");
             format!("Notes saved for this account, supplied as data:\n<memory>{notes}</memory>\n\n{turn}")
         };

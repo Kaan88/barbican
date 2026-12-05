@@ -28,6 +28,7 @@ pub mod anthropic;
 pub mod bridge;
 pub mod claude;
 pub(crate) mod memory;
+pub(crate) mod draft_origins;
 mod claude_process;
 pub mod config;
 pub mod context;

@@ -96,6 +96,7 @@ pub fn parse(md: &str) -> Vec<Block> { parse_with_prefix(md, false, false).block
 
 pub(crate) struct LayoutParse {
     pub blocks: Vec<Block>,
+    pub block_lines: Vec<usize>,
     pub stable_lines: usize,
     pub stable_blocks: usize,
     pub open_fence: Option<(usize, Fence)>,
@@ -119,9 +120,9 @@ fn parse_with_prefix(md: &str, checkpoint: bool, defer_fence: bool) -> LayoutPar
         let mut dom = Dom { stable_limit, complete_lines, defer_fence, ..Default::default() };
         let root = dom.add(N::Container(Vec::new()));
         render_blocks(&mut dom, &lines, root, 0);
-        LayoutParse { blocks: dom.blocks(root), stable_lines: dom.stable_line, stable_blocks: dom.stable_count, open_fence: dom.open_fence }
+        LayoutParse { blocks: dom.blocks(root), block_lines: dom.block_lines, stable_lines: dom.stable_line, stable_blocks: dom.stable_count, open_fence: dom.open_fence }
     });
-    run.unwrap_or_else(|_| LayoutParse { blocks: vec![Block::Plain(md.to_string())], stable_lines: 0, stable_blocks: 0, open_fence: None })
+    run.unwrap_or_else(|_| LayoutParse { blocks: vec![Block::Plain(md.to_string())], block_lines: vec![0], stable_lines: 0, stable_blocks: 0, open_fence: None })
 }
 
 /// The plain text of inline content (labels, alt texts, a copy of the answer).
@@ -158,6 +159,8 @@ enum N {
 #[derive(Default)]
 struct Dom {
     nodes: Vec<N>,
+    root_line: usize,
+    block_lines: Vec<usize>,
     stable_limit: Option<usize>,
     complete_lines: usize,
     defer_fence: bool,
@@ -186,6 +189,7 @@ impl Dom {
 
     fn append(&mut self, parent: usize, n: N) -> usize {
         let id = self.add(n);
+        if parent == 0 { self.block_lines.push(self.root_line); }
         match &mut self.nodes[parent] {
             N::Container(k) | N::Quote(k) | N::Item { kids: k, .. } => k.push(id),
             N::List { items, .. } => items.push(id),
@@ -261,6 +265,7 @@ fn re_fence() -> &'static Regex {
     re(&R, r"^ {0,3}(`{3,}|~{3,})\s*([A-Za-z0-9_+#.-]*)[^`]*$")
 }
 
+#[derive(Clone)]
 pub(crate) struct Fence {
     pub lang: String,
     marker: u8,
@@ -416,7 +421,7 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
     let mut i = 0;
     let mut para: Vec<String> = Vec::new();
 
-    let flush_para = |dom: &mut Dom, para: &mut Vec<String>| {
+    let flush_para = |dom: &mut Dom, para: &mut Vec<String>, line: usize| {
         if para.is_empty() {
             return;
         }
@@ -427,7 +432,10 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
             }
             push_all(&mut p, inl(l.trim()));
         }
+        let root_line = dom.root_line;
+        if container == 0 { dom.root_line = line - para.len(); }
         dom.leaf(container, Block::Paragraph(p));
+        dom.root_line = root_line;
         para.clear();
     };
     let heading = |dom: &mut Dom, level: usize, text: &str| {
@@ -436,12 +444,14 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
 
     while i < lines.len() {
         let line = &lines[i];
+        if container == 0 { dom.root_line = i; }
         if para.is_empty() { dom.checkpoint(container, i); }
 
         // setext headings: a paragraph underlined with === or ---
         if !para.is_empty() && re_setext().is_match(line) {
             let level = if line.trim().starts_with('=') { 1 } else { 2 };
             let text = para.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ");
+            if container == 0 { dom.root_line = i - para.len(); }
             para.clear();
             heading(dom, level, &text);
             i += 1;
@@ -450,7 +460,7 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
         }
 
         if let Some(fence) = Fence::opening(line) {
-            flush_para(dom, &mut para);
+            flush_para(dom, &mut para, i);
             dom.checkpoint(container, i);
             let body = i + 1;
             i = lines[body..].iter().position(|line| fence.closes(line)).map_or(lines.len(), |offset| body + offset);
@@ -470,14 +480,14 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
 
         if line.trim().is_empty() {
             let paragraph_ended = !para.is_empty();
-            flush_para(dom, &mut para);
+            flush_para(dom, &mut para, i);
             i += 1;
             if paragraph_ended { dom.commit(container, i); }
             continue;
         }
 
         if let Some(atx) = re_atx().captures(line) {
-            flush_para(dom, &mut para);
+            flush_para(dom, &mut para, i);
             heading(dom, atx[1].len(), atx.get(2).map_or("", |m| m.as_str()));
             i += 1;
             dom.commit(container, i);
@@ -485,7 +495,7 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
         }
 
         if re_hr().is_match(line) {
-            flush_para(dom, &mut para);
+            flush_para(dom, &mut para, i);
             dom.leaf(container, Block::Rule);
             i += 1;
             dom.commit(container, i);
@@ -493,7 +503,7 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
         }
 
         if re_quote().is_match(line) {
-            flush_para(dom, &mut para);
+            flush_para(dom, &mut para, i);
             dom.checkpoint(container, i);
             let mut inner = Vec::new();
             static STRIP: OnceLock<Regex> = OnceLock::new();
@@ -519,7 +529,7 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
         }
 
         if is_table_start(lines, i) {
-            flush_para(dom, &mut para);
+            flush_para(dom, &mut para, i);
             // Recognizing a table also needs its delimiter line to be complete.
             if dom.stable_limit.is_some_and(|last| i < last) { dom.checkpoint(container, i); }
             i = render_table(dom, lines, i, container);
@@ -529,7 +539,7 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
 
         if let Some(item) = re_item().captures(line) {
             if item.get(3).is_some() || para.is_empty() {
-                flush_para(dom, &mut para);
+                flush_para(dom, &mut para, i);
                 dom.checkpoint(container, i);
                 i = render_list(dom, lines, i, container, depth);
                 continue;
@@ -539,7 +549,7 @@ fn render_blocks(dom: &mut Dom, lines: &[String], container: usize, depth: usize
         para.push(line.clone());
         i += 1;
     }
-    flush_para(dom, &mut para);
+    flush_para(dom, &mut para, i.min(lines.len()));
 }
 
 fn render_table(dom: &mut Dom, lines: &[String], mut i: usize, container: usize) -> usize {
@@ -674,6 +684,7 @@ fn render_list(dom: &mut Dom, lines: &[String], mut i: usize, container: usize, 
                 flush_item(dom, &mut lvl, level);
             }
             if stack.is_empty() {
+                if container == 0 { dom.root_line = i; }
                 let mut lvl = new_list(dom, container, ordered, number, ind, content);
                 lvl.marker = marker.clone();
                 stack.push(lvl);
@@ -698,6 +709,7 @@ fn render_list(dom: &mut Dom, lines: &[String], mut i: usize, container: usize, 
                     flush_item(dom, top, level);
                     if top.marker != marker {
                         let parent = top.parent;
+                        if parent == 0 { dom.root_line = i; }
                         *top = new_list(dom, parent, ordered, number, ind, content);
                     }
                 }
@@ -788,6 +800,63 @@ fn safe_href(url: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+pub(crate) fn url_key(text: &str) -> String {
+    reqwest::Url::parse(text).map_or_else(|_| text.to_owned(), |url| url.to_string())
+}
+
+fn bare_target(rest: &str) -> Option<String> {
+    static BARE: OnceLock<Regex> = OnceLock::new();
+    static PARENS: OnceLock<Regex> = OnceLock::new();
+    let found = re(&BARE, r#"(?i)^https?://[^\s<>()]*[^\s<>().,;:!?'"*_~]"#).find(rest)?;
+    let mut url = found.as_str().to_owned();
+    if let Some(part) = re(&PARENS, r"^\([^\s()<>]*\)").find(&rest[found.end()..]) {
+        url.push_str(part.as_str());
+    }
+    safe_href(&url)
+}
+
+/// Destinations in source content use the same Markdown and bare-link lexer as the transcript.
+pub(crate) fn source_links(text: &str) -> std::collections::HashSet<String> {
+    fn links(items: &[Inline], out: &mut std::collections::HashSet<String>) {
+        for item in items {
+            match item {
+                Inline::Link { href, content } => { out.insert(url_key(href)); links(content, out); }
+                Inline::Emph(content) | Inline::Strong(content) | Inline::Strike(content) => links(content, out),
+                _ => {}
+            }
+        }
+    }
+    static SCHEME: OnceLock<Regex> = OnceLock::new();
+    let mut out = std::collections::HashSet::new();
+    let decoded = (text.contains("&amp;") || text.contains("&quot;") || text.contains("&apos;"))
+        .then(|| text.replace("&amp;", "&").replace("&quot;", "\"").replace("&apos;", "'"));
+    for text in std::iter::once(text).chain(decoded.as_deref()) {
+        let scheme = re(&SCHEME, r"(?i)https?://|mailto:");
+        if !scheme.is_match(text) { continue; }
+        let mut parsed = Vec::new();
+        inline(&text.chars().collect::<Vec<_>>(), &mut parsed, 0);
+        links(&parsed, &mut out);
+        for start in scheme.find_iter(text) {
+            let rest = &text[start.start()..];
+            if let Some(href) = bare_target(rest) { out.insert(url_key(&href)); }
+            // Literal URL fields and quoted markup also expose a destination.
+            let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`')).unwrap_or(rest.len());
+            let raw = &rest[..end];
+            for candidate in [raw, raw.trim_end_matches(['\'', '.', ',', ';', '!', ')', ']'])] {
+                if let Some(href) = safe_href(candidate) { out.insert(url_key(&href)); }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn source_address(value: &str) -> Option<String> {
+    static ADDRESS: OnceLock<Regex> = OnceLock::new();
+    let value = value.trim();
+    if !re(&ADDRESS, r#"^[^\s<>@:/]+@[^\s<>@:/]+\.[^\s<>@:/]+$"#).is_match(value) { return None; }
+    safe_href(&format!("mailto:{value}"))
 }
 
 fn is_alnum(ch: Option<char>) -> bool {
@@ -1071,16 +1140,7 @@ fn inline(t: &[char], out: &mut Vec<Inline>, depth: usize) {
         }
 
         if (ch == 'h' || ch == 'H') && !is_alnum(at(t, i as isize - 1)) {
-            static BARE: OnceLock<Regex> = OnceLock::new();
-            static PARENS: OnceLock<Regex> = OnceLock::new();
-            let bare = re(&BARE, r#"(?i)^https?://[^\s<>()]*[^\s<>().,;:!?'"*_~]"#);
-            let rest = ahead(t, i);
-            if let Some(m) = bare.find(&rest) {
-                let mut url = m.as_str().to_string();
-                // keep balanced parentheses (Wikipedia links)
-                if let Some(p) = re(&PARENS, r"^\([^\s()<>]*\)").find(&rest[m.end()..]) {
-                    url.push_str(p.as_str());
-                }
+            if let Some(url) = bare_target(&ahead(t, i)) {
                 flush(out, &mut buf);
                 i += url.chars().count();
                 push(out, Inline::Link { href: url.clone(), content: vec![Inline::Text(url)] });

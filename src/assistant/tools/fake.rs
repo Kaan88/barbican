@@ -332,6 +332,15 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                 let ids: Vec<_> = acc.mailboxes.iter().skip(position).take(limit).map(|m| m["id"].clone()).collect();
                 json!([name, {"accountId": account, "position": position, "total": acc.mailboxes.len(), "ids": ids}, id])
             }
+            "Thread/get" => {
+                let acc = state.accounts.iter().find(|a| a.id == account).cloned().unwrap_or_default();
+                let list: Vec<_> = args["ids"].as_array().into_iter().flatten().filter_map(|thread| {
+                    let ids: Vec<_> = acc.emails.iter().filter(|email| email["threadId"] == *thread)
+                        .map(|email| &email["id"]).collect();
+                    (!ids.is_empty()).then(|| json!({"id": thread, "emailIds": ids}))
+                }).collect();
+                json!([name, {"accountId": account, "state": "s1", "list": list}, id])
+            }
             "Email/get" | "Mailbox/get" | "Identity/get" => {
                 let kind = name.split('/').next().unwrap_or("");
                 let acc = state.accounts.iter().find(|a| a.id == account).cloned().unwrap_or_default();
@@ -632,5 +641,18 @@ pub fn mail(store: &Store, tags: Vec<TagDef>) -> TestMail {
 /// A [`MessageRef`](crate::assistant::context::MessageRef) as the model must send it.
 pub fn message(id: &str) -> Value {
     json!({"id": id, "account": "a", "login": LOGIN})
+}
+
+pub(super) fn with_deleted_source(id: &str) -> super::Outcome {
+    let mut outcome = with_clean_sources(super::Outcome::ok("Deleted permanently."), &[id]);
+    outcome.mail_sources.absent.insert(outcome.mail_sources.messages[0].0.clone());
+    outcome
+}
+
+pub fn with_clean_sources(mut outcome: super::Outcome, ids: &[&str]) -> super::Outcome {
+    outcome.mail_sources.messages.extend(ids.iter().map(|id| (
+        super::mail::MessageId { login: LOGIN.into(), account: "a".into(), id: (*id).into() }, Some(false)
+    )));
+    outcome
 }
 

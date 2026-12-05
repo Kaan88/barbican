@@ -95,39 +95,54 @@ impl Row {
 pub(super) struct Entry {
     pub row: Row,
     pub page: Option<super::render::Page>,
+    pub id: u64,
+    pub revision: u64,
+    pub rich: Option<mdshared_ui::seltext::rich::RichView>,
+    pub style: Option<(f32, f32, f32, Palette, bool)>,
+    pub raw_mask_at: Option<usize>,
 }
 
 pub(super) struct Log {
-    pub id: Arc<()>,
-    redactor: Redactor,
+    pub id: Arc<()>, pub(super) chat_id: Arc<()>,
+    pub(super) redactor: Redactor,
     pub rows: Vec<Entry>,
     pub streaming: Option<usize>,
     pub pending: Option<usize>,
     pub feed: Feed,
     pub dirty: Option<usize>,
+    pub layouts: std::cell::RefCell<transcript::Layouts>,
+    pub sources: LinkSources,
+    pub redactions: u64,
+    pub accessibility_revision: u64,
     pub undo_mail: std::collections::HashMap<usize, Arc<AppMail>>,
     undo_attempts: std::collections::HashMap<usize, Arc<()>>,
 }
 
 impl Default for Log {
     fn default() -> Self {
+        let mut feed = Feed::new(0.0).with_gap(12.0).with_padding(12.0, 12.0).with_stick_slop(120.0);
+        feed.set_unstick_on_any_user_scroll(true);
         Self {
-            id: Arc::new(()), redactor: Redactor::default(), rows: Vec::new(),
+            id: Arc::new(()), chat_id: Arc::new(()), redactor: Redactor::default(), rows: Vec::new(),
             streaming: None, pending: None, dirty: None, undo_mail: Default::default(), undo_attempts: Default::default(),
-            feed: Feed::new(0.0).with_gap(12.0).with_padding(12.0, 12.0).with_stick_slop(120.0),
+            feed, layouts: Default::default(), sources: Default::default(), redactions: 0, accessibility_revision: 0,
         }
     }
 }
 
 impl Log {
-    pub fn set_redactor(&mut self, redactor: Redactor) {
-        if self.redactor == redactor { return; }
+    pub fn set_redactor(&mut self, redactor: Redactor) -> bool {
+        if self.redactor == redactor { return false; }
         self.redactor = redactor;
         for entry in &mut self.rows {
             entry.row.redact(&self.redactor);
             entry.page = None;
+            entry.revision += 1;
+            if let Some(view) = &mut entry.rich { view.clear_selection(); view.cancel(); }
         }
+        self.layouts = Default::default();
         if !self.rows.is_empty() { self.mark_dirty(0); }
+        true
     }
 
     pub fn safe_text(&self, text: &str) -> String { self.redactor.outgoing_text(text) }
@@ -135,7 +150,12 @@ impl Log {
     pub fn push(&mut self, mut row: Row) -> usize {
         row.redact(&self.redactor);
         let index = self.rows.len();
-        self.rows.push(Entry { row, page: None });
+        static NEXT_ROW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ROW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rich = matches!(&row, Row::User { .. } | Row::Answer { .. }).then(|| {
+            mdshared_ui::seltext::rich::RichView::new().select_across(true).timer_name(transcript::TIMER)
+        });
+        self.rows.push(Entry { row, page: None, id, revision: 0, rich, style: None, raw_mask_at: None });
         self.feed.push(0.0);
         self.changed(index);
         index
@@ -143,21 +163,33 @@ impl Log {
 
     fn changed(&mut self, i: usize) {
         self.rows[i].page = None;
+        self.rows[i].revision += 1;
         self.mark_dirty(i);
     }
 
-    fn mark_dirty(&mut self, i: usize) {
+    pub(super) fn mark_dirty(&mut self, i: usize) {
+        self.accessibility_revision += 1;
         self.dirty = Some(self.dirty.map_or(i, |old| old.min(i)));
     }
 
     pub fn event(&mut self, event: AnswerEvent, reply: Option<&ReplyTarget>) {
         match event {
+            AnswerEvent::MailContext(_) => {}
             AnswerEvent::Text(text) if text.is_empty() => {}
             AnswerEvent::Text(text) => {
                 if let Some(i) = self.streaming {
-                    if let Row::Answer { text: old, .. } = &mut self.rows[i].row {
+                    let entry = &mut self.rows[i];
+                    if let Row::Answer { text: old, .. } = &mut entry.row {
                         old.push_str(&text);
-                        *old = self.redactor.outgoing_text(old);
+                        let safe = self.redactor.outgoing_text(old);
+                        if safe != *old {
+                            let at = old.bytes().zip(safe.bytes()).take_while(|(a, b)| a == b).count();
+                            entry.raw_mask_at = Some(entry.raw_mask_at.map_or(at, |first| first.min(at)));
+                            *old = safe;
+                            self.layouts.get_mut().forget(entry.id);
+                            self.redactions += 1;
+                        }
+                        entry.revision += 1;
                     }
                     self.mark_dirty(i);
                 } else {
@@ -198,6 +230,8 @@ impl Log {
         if matches!(&self.rows[i].row, Row::Answer { text, .. } if text.trim().is_empty()) {
             self.rows.pop();
             self.feed.pop();
+        } else {
+            self.rows[i].revision += 1;
         }
         self.mark_dirty(i);
     }
@@ -254,6 +288,7 @@ impl Log {
         let mut previous = std::mem::take(self);
         self.id = previous.id;
         self.redactor = previous.redactor;
+        self.accessibility_revision = previous.accessibility_revision + 1;
         for (index, entry) in previous.rows.into_iter().enumerate() {
             if !entry.row.transfer().is_some_and(|(change, _)| change.can_undo()) { continue; }
             if self.rows.is_empty() { self.push(Row::UndoHistory); }
@@ -284,27 +319,115 @@ impl Log {
 
     pub fn reveal_pending(&mut self) {
         let Some(i) = self.pending else { return };
+        self.reveal_approval(i);
+    }
+
+    pub fn reveal_approval(&mut self, i: usize) {
         let top = self.feed.top(i);
         let bottom = top + f64::from(self.feed.height(i));
         let view = f64::from(self.feed.view());
         if top < self.feed.scroll() || bottom > self.feed.scroll() + view {
             // Keep the approval controls at the foot of a preview within view.
-            self.feed.scroll_to(bottom + 4.0 - view);
+            self.scroll_for_focus(|feed| { feed.scroll_to(bottom + 4.0 - view); });
+        }
+    }
+
+    pub fn scroll_for_focus(&mut self, scroll: impl FnOnce(&mut Feed)) {
+        scroll(&mut self.feed);
+        // Establish the follow state from the placed viewport, even if it moved downward
+        // within the slop. The pinned Feed exposes the flag only through scroll movement.
+        let placed = self.feed.scroll();
+        if self.feed.max_scroll() - placed > 0.5 && self.feed.is_stuck() {
+            self.feed.jump_to_latest();
+            self.feed.scroll_to(placed);
         }
     }
 
     pub fn copy_answer(&self, i: usize) -> Option<String> {
         let Row::Copy { start } = self.rows.get(i)?.row else { return None; };
-        Some(self.rows[start..i].iter().filter_map(|entry| match &entry.row {
+        Some(self.safe_text(&self.rows[start..i].iter().filter_map(|entry| match &entry.row {
             Row::Answer { text, .. } => Some(super::visible_text(text)),
             _ => None,
-        }).collect::<Vec<_>>().join("\n\n"))
+        }).collect::<Vec<_>>().join("\n\n")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revealing_pending_approval_within_slop_detaches_the_feed() {
+        let mut log = Log::default();
+        log.feed.set_view(100.0);
+        let (approval, _) = approval_event("Review", tools::Approve {
+            report_after: false, html_links: None, name: "send_message", details: None,
+            confirm_label: None, always: true, danger: true,
+        });
+        log.event(approval, None);
+        log.feed.set_height(0, 115.0);
+        let next = log.push(Row::UndoHistory);
+        log.feed.set_height(next, 20.0);
+        let end = log.feed.scroll();
+        log.reveal_pending();
+        assert!(log.feed.scroll() < end);
+        assert!(!log.feed.is_stuck());
+        let revealed = log.feed.scroll();
+        log.feed.set_tail(32.0);
+        assert_eq!(log.feed.scroll(), revealed);
+        log.scroll_for_focus(|feed| { feed.scroll_to(revealed + 10.0); });
+        assert_eq!(log.feed.scroll(), revealed + 10.0);
+        assert!(!log.feed.is_stuck());
+    }
+
+    #[test]
+    fn wheel_key_and_thumb_detach_inside_the_old_slop_through_completion() {
+        for input in ["wheel", "key", "thumb"] {
+            let mut log = Log::default();
+            log.feed.set_view(125.0);
+            for _ in 0..4 {
+                let row = log.push(Row::User { text: "old".into(), passage: String::new() });
+                log.feed.set_height(row, 60.0);
+            }
+            log.event(AnswerEvent::Text("growing".into()), None);
+            let tail = log.streaming.unwrap();
+            log.feed.set_height(tail, 220.0);
+            log.feed.set_tail(20.0);
+            assert!(log.feed.is_stuck());
+            let last = log.feed.scroll();
+            match input {
+                "wheel" => {
+                    let mut view = mdshared_ui::seltext::rich::RichView::new();
+                    let wheel = view.wheel(&mdshared_ui::seltext::rich::Flow::new(1.0, &[]), 0.0, 0.0, 0.0, 10.0, false);
+                    log.feed.scroll_by(-f64::from(wheel.rest.1));
+                }
+                "key" => { log.feed.scroll_by(-32.0); }
+                _ => {
+                    let (track, thumb) = log.feed.thumb(Rect::new(0.0, 0.0, 350.0, 125.0)).unwrap();
+                    let y = thumb.y - (track.h - thumb.h) * 10.0 / log.feed.max_scroll() as f32;
+                    let to = mdshared_ui::scroll::offset_for_thumb(track, thumb.h, y, log.feed.content() as f32, log.feed.view());
+                    log.feed.scroll_to(f64::from(to));
+                }
+            }
+            assert!(last - log.feed.scroll() > 0.5 && last - log.feed.scroll() < 120.0, "{input}");
+            let anchor = log.feed.visible().start;
+            let offset = log.feed.scroll() - log.feed.top(anchor);
+            assert!(!log.feed.is_stuck(), "{input}");
+            log.event(AnswerEvent::Text(" another chunk".into()), None);
+            log.feed.set_height(tail, 268.0);
+            log.event(AnswerEvent::Done, None);
+            log.feed.set_height(log.rows.len() - 1, 23.0);
+            log.feed.set_tail(0.0);
+            assert_eq!(log.feed.visible().start, anchor);
+            assert!((log.feed.scroll() - log.feed.top(anchor) - offset).abs() <= 0.5, "{input}");
+            log.feed.jump_to_latest();
+            assert!(log.feed.is_stuck());
+            log.feed.scroll_by(-10.0);
+            assert!(!log.feed.is_stuck());
+            log.feed.set_view(2000.0);
+            assert!(log.feed.is_stuck());
+        }
+    }
 
     #[test]
     fn the_feed_follows_streaming_and_holds_a_focused_row_in_place() {

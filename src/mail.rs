@@ -1702,6 +1702,16 @@ pub fn list_ids() -> Vec<String> {
     LIST.with(|l| l.borrow().emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
 }
 
+pub(crate) fn visit_list_messages(mut visit: impl FnMut(&str, &Value)) {
+    LIST.with(|list| {
+        for row in &list.borrow().emails {
+            for message in crate::thread_rows::members(row) {
+                if let Some(id) = message["id"].as_str() { visit(id, message); }
+            }
+        }
+    });
+}
+
 /// Keep a checked conversation checked when a new reply becomes its list representative.
 fn retain_selection(st: &mut ListState, before: &[Value]) {
     let old: HashSet<_> = before.iter()

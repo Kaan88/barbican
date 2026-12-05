@@ -583,12 +583,49 @@ pub fn send_unsubscribe(c: &Client, m: &Value, to: String, subject: Option<Strin
 /// "Load full message" (blocking): the whole body of message `m` (row `id`), cid images inlined,
 /// prepared (joined once, sanitised) off the UI thread.
 pub fn fetch_full_body(c: &Client, id: &str, m: &Value) -> Result<(Value, crate::Prepared), String> {
-    let values = c.refetch_body_values(crate::unified::real_id(id))?;
+    let (values, keywords) = c.refetch_body_values(crate::unified::real_id(id))?;
     let mut m = m.clone();
-    crate::jmap::apply_refetched_bodies(&mut m, values);
+    // An explicit reload is a new read. Its authoritative policy may supersede
+    // the old server snapshot, while the window retains its own local block.
+    if keywords.as_object().is_some_and(|map| map.get("$phishing").is_none_or(Value::is_boolean)) {
+        if let Some(previous) = m["keywords"].as_object_mut() { previous.remove("$phishing"); }
+    }
+    crate::jmap::apply_refetched_bodies(&mut m, values, keywords);
     crate::inline_cid_images(c, &mut m);
     let prepared = crate::prepare_message_body(&m);
     Ok((m, prepared))
+}
+
+pub(crate) fn full_body_current(prepared: crate::Prepared, message: &Value, allow: bool, carried: bool) -> crate::Current {
+    crate::current_for(prepared, allow, crate::ui::actions::links_off_at_open(message, carried))
+}
+
+#[cfg(test)]
+#[test]
+fn load_full_message_uses_the_new_verdict_and_keeps_it_when_reopened() {
+    let original = serde_json::json!({"id":"long","keywords":{"$seen":true},"htmlBody":[{"partId":"1","type":"text/html"}],
+        "bodyValues":{"1":{"value":"cut","isTruncated":true}}});
+    let client = Client::fake("https://reader-policy.example.test", "a", &[], |calls| {
+        let call = &calls[0];
+        assert_eq!(call[0], "Email/get");
+        assert_eq!(call[1]["properties"], serde_json::json!(["id","bodyValues","keywords"]));
+        Ok(vec![serde_json::json!([call[0], {"accountId":"a","list":[{"id":"long","keywords":{"$phishing":true},
+            "bodyValues":{"1":{"value":"<a href=\"https://example.test\">Full body</a>"}}}]}, call[2]])])
+    });
+    assert!(!crate::ui::actions::links_off_at_open(&original, false));
+    let (full, prepared) = fetch_full_body(&client, "long", &original).unwrap();
+    let page = full_body_current(prepared, &full, false, false);
+    assert!(page.links_off && page.sanitized.is_none());
+    let rendered = crate::shown_body(&page, false);
+    assert!(rendered.contains("Full body") && !rendered.contains("href="), "{rendered}");
+    let mut cache = crate::bodycache::BodyCache::default();
+    cache.put("a", "long", original);
+    cache.set_bodies("a", "long", &full);
+    let reopened = cache.get("a", "long").unwrap();
+    assert_eq!(reopened["keywords"]["$phishing"], true);
+    assert!(reopened["bodyValues"]["1"]["value"].as_str().unwrap().contains("Full body"));
+    let page = full_body_current(crate::prepare_message_body(&reopened), &reopened, false, false);
+    assert!(page.links_off && page.sanitized.is_none());
 }
 
 /// The whole body of the open message arrived: a reopen from the cache gets it too, already
@@ -1232,4 +1269,24 @@ Connection: close
         assert!(is_message_attachment(&json!({"type": "application/octet-stream", "name": "Fwd.EML"})));
         assert!(!is_message_attachment(&json!({"type": "application/pdf", "name": "a.pdf"})));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn clean_full_refetch_reopens_the_links_without_dropping_other_keywords() {
+    use serde_json::json;
+    let prior = json!({"id":"long","keywords":{"$phishing":true,"$seen":true},"__bodyLinksOff":true,
+        "htmlBody":[{"partId":"1","type":"text/html"}],"bodyValues":{"1":{"value":"cut","isTruncated":true}}});
+    let client = Client::fake("https://reader-clean.example.test", "a", &[], |calls| {
+        Ok(vec![json!(["Email/get",{"accountId":"a","list":[{"id":"long","keywords":{"$flagged":true},
+            "bodyValues":{"1":{"value":"<a href=\"https://example.test\">Full body</a>"}}}]},calls[0][2]])])
+    });
+    let (fresh, prepared) = fetch_full_body(&client, "long", &prior).unwrap();
+    assert_eq!(fresh["keywords"], json!({"$seen":true,"$flagged":true}));
+    assert!(!full_body_current(prepared, &fresh, false, false).links_off);
+    let mut cache = crate::bodycache::BodyCache::default();
+    cache.put("a", "long", prior);
+    cache.set_bodies("a", "long", &fresh);
+    let reopened = cache.get("a", "long").unwrap();
+    assert!(!full_body_current(crate::prepare_message_body(&reopened), &reopened, false, false).links_off);
 }

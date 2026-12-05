@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+pub(crate) mod mail_observer;
 pub mod mail;
 mod folders;
 mod contacts;
@@ -126,6 +127,8 @@ pub struct Ctx {
     /// this worker's dispatch record, shared with the runner that waits for it
     run: Arc<RunState>,
     workers: Arc<Workers>,
+    mail_reads: Arc<Mutex<MailSources>>,
+    mail_blobs: Arc<Mutex<mail_observer::Blobs>>,
     #[cfg(test)]
     pub(super) tasks_override: Option<bool>,
 }
@@ -209,6 +212,8 @@ impl Ctx {
             valid: Arc::new(AtomicBool::new(true)),
             run: Arc::new(RunState::default()),
             workers: Workers::global(),
+            mail_reads: Default::default(),
+            mail_blobs: Default::default(),
             #[cfg(test)]
             tasks_override: None,
         }
@@ -218,6 +223,16 @@ impl Ctx {
         #[cfg(test)]
         if let Some(enabled) = self.tasks_override { return enabled; }
         calendar_tasks_enabled()
+    }
+
+    fn record_mail_read(&self, sources: MailSources) {
+        if sources.urls.is_empty() && sources.messages.is_empty() && sources.ids.is_empty() && sources.absent.is_empty() && sources.threads.is_empty() { return; }
+        self.host.mail_prepared(sources.clone());
+        self.mail_reads.lock().unwrap_or_else(|e| e.into_inner()).merge(sources);
+    }
+
+    fn take_mail_reads(&self) -> MailSources {
+        std::mem::take(&mut *self.mail_reads.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Tests: bound the workers of this context (and its clones) by their own limit.
@@ -270,6 +285,9 @@ pub trait Host: Send + Sync + 'static {
     fn approve(&self, description: &str, opts: Approve<'_>, signal: &Cancel) -> bool;
     /// A rejected action gets a transcript card with no approval controls.
     fn refuse(&self, message: &str) {}
+    /// Publish a mail observation as soon as the read lands, before later work or approval.
+    fn mail_prepared(&self, sources: MailSources) {}
+    fn draft_origins(&self) -> Vec<mail::MessageId> { Vec::new() }
     /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
     fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.
@@ -339,6 +357,30 @@ pub enum NavigationTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Navigation { Opened, Deferred }
 
+pub(crate) type MailVerdict = (mail::MessageId, Option<bool>);
+
+/// Mail exposed to the provider in this result, recorded by the host before later text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MailSources {
+    pub(crate) messages: Vec<MailVerdict>,
+    pub(crate) ids: Vec<mail::MessageId>,
+    pub(crate) urls: std::collections::HashSet<String>,
+    pub(crate) absent: std::collections::HashSet<mail::MessageId>,
+    pub(crate) threads: std::collections::HashSet<mail::MessageId>,
+}
+
+impl MailSources {
+    fn merge(&mut self, other: Self) {
+        self.urls.extend(other.urls);
+        self.absent.extend(other.absent);
+        self.threads.extend(other.threads);
+        self.messages.extend(other.messages);
+        self.ids.extend(other.ids);
+        let mut seen: std::collections::HashSet<_> = self.messages.iter().map(|(id, _)| id.clone()).collect();
+        self.ids.retain(|id| seen.insert(id.clone()));
+    }
+}
+
 /// A tool's answer for the model and its accompanying transcript data.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
@@ -346,6 +388,8 @@ pub struct Outcome {
     pub is_error: bool,
     /// Search step metadata for the host, never put into the provider's tool history.
     pub found: Vec<mail::FoundMessage>,
+    /// Mail context and its observed keyword policy, kept out of provider history.
+    pub mail_sources: MailSources,
     /// Verified compose context for the host, never serialized into provider history.
     pub draft_target: Option<mail::DraftTarget>,
     /// A verified destination to show as a link, never serialized into provider history.
@@ -356,7 +400,7 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn ok(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: false, found: Vec::new(), draft_target: None, navigation: None, mail_change: None }
+        Outcome { content: text.into(), is_error: false, found: Vec::new(), mail_sources: MailSources::default(), draft_target: None, navigation: None, mail_change: None }
     }
 
     fn deferred(target: NavigationTarget, label: &str) -> Outcome {
@@ -366,7 +410,7 @@ impl Outcome {
     }
 
     pub fn error(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: true, found: Vec::new(), draft_target: None, navigation: None, mail_change: None }
+        Outcome { is_error: true, ..Self::ok(text) }
     }
 }
 
@@ -516,9 +560,14 @@ pub fn find(name: &str) -> Option<&'static Tool> {
 
 /// Read the visible message for an explicit chat turn, using the same stop and login
 /// boundaries as the tools. Merely opening a message never calls this.
-pub fn load_open_message(ctx: &Ctx, m: crate::assistant::context::MessageRef<'_>) -> Result<String, String> {
+pub(crate) fn load_open_message(ctx: &Ctx, m: crate::assistant::context::MessageRef<'_>) -> Result<(String, MailSources), String> {
     let id = mail::MessageId { id: m.id.into(), login: m.login.into(), account: m.account.into() };
-    match wait_for_work(ctx, Some(3000), move |ctx| mail::open_context(ctx, &id))? {
+    let mut read = ctx.clone();
+    read.mail_reads = Default::default();
+    match wait_for_work(&read, Some(3000), move |ctx| {
+        let body = mail::open_context(ctx, &id)?;
+        Ok((body, ctx.take_mail_reads()))
+    })? {
         Wait::Done(result, _) => result,
         Wait::TimedOut { .. } => Err("The open message did not load within 3 seconds.".into()),
         Wait::Stopped { .. } => Err(STOPPED.into()),
@@ -570,7 +619,12 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
     if !args.is_object() {
         return Ok(Outcome::error(INVALID_JSON));
     }
-    run_registered(tool, args, ctx)
+    let mut call_ctx = ctx.clone();
+    call_ctx.mail_reads = Default::default();
+    run_registered(tool, args, &call_ctx).map(|mut outcome| {
+        outcome.mail_sources.merge(call_ctx.take_mail_reads());
+        outcome
+    })
 }
 
 fn discard_private_args(args: &mut Value) {
@@ -649,6 +703,45 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
     }
     let Some(run) = tool.run else { return Ok(Outcome::error(format!("Unknown tool {}.", tool.name))) };
     run_limited(tool, risk, run, args, ctx)
+}
+
+/// Recheck every source for one user activation. Only this activation can use the result.
+#[cfg(test)]
+pub(crate) fn check_link_sources(mail: Arc<dyn mail::Mail>, messages: Vec<mail::MessageId>, cancel: Cancel) -> MailSources {
+    check_link_sources_observed(mail, messages, Default::default(), cancel, |_| {})
+}
+
+pub(crate) fn check_link_sources_observed(mail: Arc<dyn mail::Mail>, messages: Vec<mail::MessageId>,
+    threads: std::collections::HashSet<mail::MessageId>, cancel: Cancel,
+    report: impl Fn(MailSources) + Send + Sync + 'static) -> MailSources {
+    struct LinkCheck<F>(F);
+    impl<F: Fn(MailSources) + Send + Sync + 'static> Host for LinkCheck<F> {
+        fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { false }
+        fn mail_prepared(&self, mut sources: MailSources) {
+            sources.messages.retain(|(_, flag)| *flag == Some(true));
+            if !sources.messages.is_empty() {
+                (self.0)(MailSources { messages: sources.messages, ..Default::default() });
+            }
+        }
+    }
+    let ctx = Ctx::new(&Settings::default(), Arc::new(LinkCheck(report)), mail, cancel);
+    let unavailable = MailSources { messages: messages.iter().cloned().map(|id| (id, None)).collect(), ..Default::default() };
+    match wait_for_work(&ctx, Some(4000), move |ctx| {
+        let mut messages = messages;
+        let count = messages.len();
+        crate::assistant::draft_origins::expand(&mut messages)?;
+        ctx.record_mail_read(MailSources { ids: messages[count..].to_vec(), ..Default::default() });
+        Ok::<_, std::io::Error>(mail::link_verdicts(ctx, messages, threads))
+    }) {
+        Ok(Wait::Done(Ok(verdicts), _)) => verdicts,
+        _ => {
+            let mut partial = ctx.take_mail_reads();
+            let reported: std::collections::HashSet<_> = partial.messages.iter().map(|(id, _)| id.clone())
+                .chain(partial.absent.iter().cloned()).collect();
+            partial.messages.extend(unavailable.messages.into_iter().filter(|(id, _)| !reported.contains(id)));
+            partial
+        }
+    }
 }
 
 /// Runs a tool's work with the limit of 5.2, and caps the result.
@@ -905,7 +998,7 @@ mod tests {
             let s = settings(true, actions);
             let h = Arc::new(TestHost::new(false));
             let o = run(&s, &h, "delete_messages", refs());
-            assert_eq!(o, Outcome::ok("The user skipped this action. Don't do it again unless asked."));
+            assert_eq!(o, fake::with_clean_sources(Outcome::ok("The user skipped this action. Don't do it again unless asked."), &["M1"]));
             let asked = h.asked();
             assert_eq!(asked[0].description, "Move to the Trash: “Lunch on Thursday”");
             assert!(asked[0].always && asked[0].danger, "{actions:?}");
@@ -925,7 +1018,7 @@ mod tests {
         let h = Arc::new(TestHost::new(false));
         assert_eq!(
             run(&s, &h, "mark_messages", json!({"ids": [fake::message("M2")], "read": true})),
-            Outcome::ok("The user skipped this action. Don't do it again unless asked.")
+            fake::with_clean_sources(Outcome::ok("The user skipped this action. Don't do it again unless asked."), &["M2"])
         );
         assert!(store.email_of("a", "M2")["keywords"]["$seen"].is_null());
     }
@@ -1056,7 +1149,8 @@ mod tests {
             host.cancel_on_approve = Some(cancel.clone());
             let store = fake::store();
             let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(host), Arc::new(fake::mail(&store, vec![])), cancel);
-            assert_eq!(run_tool(&call("delete_messages", refs()), &ctx).unwrap(), Outcome::error(STOPPED));
+            assert_eq!(run_tool(&call("delete_messages", refs()), &ctx).unwrap(),
+                fake::with_clean_sources(Outcome::error(STOPPED), &["M1"]));
             assert!(store.calls("Email/set").is_empty());
         }
     }
@@ -1236,7 +1330,7 @@ mod tests {
         });
         let out = run_tool(&delete_permanently(), &ctx).unwrap();
         stopper.join().unwrap();
-        assert_eq!(out, Outcome::error(OUTCOME_UNKNOWN));
+        assert_eq!(out, fake::with_clean_sources(Outcome::error(OUTCOME_UNKNOWN), &["M1"]));
         b.release.send(()).unwrap();
         // the transport call could not be taken back: it lands, and the answer said so
         eventually("the sent delete lands", || b.store.email_of("a", "M1").is_null());
@@ -1444,7 +1538,8 @@ mod tests {
         assert_eq!(r, Err(LOGGED_OUT.into()));
         assert!(store.calls("Email/set").is_empty());
         // a call that starts after the new sign-in uses it
-        assert_eq!(run_tool(&delete_permanently(), &ctx).unwrap(), Outcome::ok("Deleted permanently."));
+        assert_eq!(run_tool(&delete_permanently(), &ctx).unwrap(),
+            fake::with_deleted_source("M1"));
     }
 
     #[test]

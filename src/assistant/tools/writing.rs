@@ -231,7 +231,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         (Kind::New, None, "new message")
     };
     let (t, ids, mut ident) = sender(a, ctx, thread.as_ref())?;
-    let original = thread.as_ref().map(|m| t.send(ctx, false, || t.client.email_body(&m.id))).transpose()?;
+    let original = thread.as_ref().map(|m| t.email_body(ctx, &m.id)).transpose()?;
     let mine: Vec<String> = ids.iter().filter_map(|i| i["email"].as_str().map(str::to_owned)).collect();
 
     // These editor states are thread-local. The tool's prepare worker starts with a fresh
@@ -326,6 +326,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         "identity": message.identity_id, "from": message.from,
         "to": fields.to, "cc": fields.cc, "bcc": fields.bcc, "subject": fields.subject,
         "original": original, "details": details, "htmlLinks": links, "calls": calls,
+        "assistantOrigins": thread.into_iter().collect::<Vec<_>>(),
         "answering": message.answering, "forwarding": message.forwarding,
     });
     Ok(description)
@@ -404,7 +405,13 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
     check_outgoing(ctx, &t, calls, &p["original"], p["details"].as_str(), p["htmlLinks"].as_str())?;
     if t.client.max_calls() < count { return Err("The server cannot accept the complete mail request.".into()); }
     let using: Vec<&str> = t.client.caps.iter().map(String::as_str).collect();
-    let responses = t.send(ctx, true, || t.client.request_using(&using, p["calls"].clone()))
+    let mut origins: Vec<mail::MessageId> = serde_json::from_value(p["assistantOrigins"].clone()).unwrap_or_default();
+    origins.extend(ctx.host.draft_origins());
+    let reservation = crate::recovery::new_id();
+    let responses = t.send(ctx, true, || {
+        crate::assistant::draft_origins::prepare(&t.login, &t.account, &reservation, "d", &origins);
+        t.client.request_using(&using, p["calls"].clone())
+    })
         .map_err(|e| {
             if e == super::STOPPED || e == super::LOGGED_OUT { e }
             else { format!("The server did not confirm the mail request. Check the account before retrying. {e}") }
@@ -415,7 +422,8 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
         if r[0] != method { return Err("The server did not confirm the mail request. Check before retrying.".into()); }
         Ok(&r[1])
     };
-    jmap::created_id(response("e", "Email/set")?, "d")?;
+    let draft_id = jmap::created_id(response("e", "Email/set")?, "d")?;
+    crate::assistant::draft_origins::bind(&t.login, &t.account, &reservation, "d", &draft_id);
     if !send { return Ok(with_draft_target(Outcome::ok("Saved to Drafts."), a, &t)); }
     let result = response("s", "EmailSubmission/set").and_then(|r| jmap::created_id(r, "s"));
     if let Err(e) = result {

@@ -124,6 +124,7 @@ impl Shell {
         let plan = copymsg::plan(&items, &dest.place);
         let login = dest.place.login.clone();
         let Some(cancel) = self.start_transfer(JobKind::Copy) else { return cx.request_redraw_all() };
+        let observe = self.ai_copy_observer();
         cx.request_redraw_all();
         std::thread::spawn(move || {
             let res = (|| {
@@ -131,8 +132,11 @@ impl Shell {
                     unified::cached(login).is_some_and(|current| Arc::ptr_eq(&current, candidate) && !current.is_rejected())
                 };
                 if !connected(&dest.place.login, &dst) { return Err("The destination account is no longer connected."); }
-                let side = |login: &str| clients.get(login).filter(|client| connected(login, client))
-                    .map(|c| c.as_ref() as &dyn copymsg::Side);
+                let sides: std::collections::HashMap<_, _> = clients.iter()
+                    .filter(|(login, client)| connected(login, client))
+                    .map(|(login, client)| (login.as_str(), copymsg::ObservedSide { client, observe: &observe }))
+                    .collect();
+                let side = |login: &str| sides.get(login).map(|side| side as &dyn copymsg::Side);
                 let mut progress = progress_for(&cancel);
                 let mut cancelled = false;
                 let mut report = copymsg::run_with_progress(&plan, &dest, dst.as_ref(), &side, true, |done, total| {
