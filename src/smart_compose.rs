@@ -1355,8 +1355,8 @@ mod tests {
     #[test]
     fn cached_mail_is_read_once_and_credited_to_its_identity() {
         let id = format!("smart-test-{}", std::process::id());
-        let scope = "smart-login\nshared-account";
-        let other_scope = "smart-login-other\nshared-account";
+        let scope = "account:smart-login\nshared-account";
+        let other_scope = "account:smart-login-other\nshared-account";
         let m = json!({"id": id, "from": [{"name": "Deniz", "email": "deniz@work.example"}]});
         let prepared = std::sync::Arc::new(crate::Prepared { html: None, text: "Hi Anna,\n\nok\n\nCheers,\nDeniz".into(), remote: false, sanitized: String::new() });
         crate::bodycache::with(|b| { b.put(scope, &id, m.clone()); b.put_prepared(scope, &id, prepared);

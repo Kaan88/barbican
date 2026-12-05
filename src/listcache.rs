@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn smart_compose_sees_list_and_body_scopes_for_the_same_login_only() {
         let client = crate::jmap::Client::fake("https://mail.test", "own", &[], |_| unreachable!());
-        let other = crate::jmap::Client::fake("https://mail.test", "own", &[], |_| unreachable!());
+        let other = crate::jmap::Client::fake("https://other-mail.test", "own", &[], |_| unreachable!());
         let mut cache = ListCache::new(4, usize::MAX);
         let filter = json!({"inMailbox":"inbox"});
         let shared = client.scoped("shared");
