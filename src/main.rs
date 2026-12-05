@@ -123,6 +123,7 @@ mod icon;
 mod notify;
 mod platform;
 mod updater;
+#[cfg(test)]
 mod release_manifest;
 mod livesync;
 mod notices;
@@ -1020,11 +1021,9 @@ fn main() -> std::io::Result<()> {
     for (root, n) in platform::win::webview2_policy_overrides() {
         restore::log(&format!("webview2: {n} policy setting(s) under {root}\\Software\\Policies\\Microsoft\\Edge\\WebView2 apply to mdmail's message view"));
     }
-    // an update the user approved ("Install next time") installs before anything else (only when
-    // no other mdmail runs: the installer would replace it while it is open). first_instance()
-    // takes the instance mutex for the life of the process; only the default profile installs.
+    // The instance mutex lives for the process. Only the first default profile
+    // process schedules the previously approved setup.
     let first = platform::first_instance();
-    if first && profile::is_default(profile::current()) && updater::on_start() { return Ok(()); }
     // a mailto: link from the OS while mdmail already runs: hand it over and quit
     let link = instance::launch_arg(&args.iter().filter_map(|arg| arg.to_str().map(str::to_owned)).collect::<Vec<_>>());
     if link.as_deref().is_some_and(instance::forward) { return Ok(()); }
@@ -1037,6 +1036,7 @@ fn main() -> std::io::Result<()> {
             let root = config_dir();
             if let Err(error) = fresh_start::prepare(&root) { fresh_start::record_problem(&root, error); }
             let _ = recovery::prune_saved();
+            if first && updater::enabled() { updater::on_start(); }
             ui::run(demo)
         },
         Start::DemoRefused => {

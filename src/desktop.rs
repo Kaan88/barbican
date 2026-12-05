@@ -129,10 +129,6 @@ fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::Set
         later.text = s("Install next time");
         out.push(later);
     }
-    let mut ch = row("select", "desktop.updateChannel", "Update channel", "Beta versions come earlier and can have more problems.");
-    ch.options = vec![s("Stable"), s("Beta")];
-    ch.index = p.int("desktop.updateChannel", 0).clamp(0, 1) as i32;
-    out.push(ch);
     out.push(toggle("desktop.autoUpdate", "Check for updates automatically",
         "Checks every few hours and downloads new versions in the background. Nothing installs until you say so.", p.bool("desktop.autoUpdate", true)));
     out
@@ -145,10 +141,6 @@ pub fn setting_changed(key: &str, on: bool, by_user: bool) -> Result<(), String>
         "desktop.startAtLogin" => {
             let plan = platform::autostart_plan(on, &platform::launcher_path());
             platform::apply_autostart(&plan, by_user)?;
-        }
-        "desktop.updateChannel" if on => {
-            updater::channel_changed();
-            updater::check(false);
         }
         "desktop.autoUpdate" if on => updater::check(false),
         _ => {}
@@ -199,7 +191,7 @@ mod tests {
         let keys: Vec<String> = settings_rows("desktop", &p).iter().map(|r| r.key.to_string()).collect();
         assert_eq!(keys, ["", "desktop.startAtLogin", "desktop.startMinimized", "desktop.closeToTray"]);
         let about: Vec<String> = about_rows(true, &p).iter().map(|r| r.key.to_string()).collect();
-        assert_eq!(about, ["", "desktop.update.check", "desktop.updateChannel", "desktop.autoUpdate"]);
+        assert_eq!(about, ["", "desktop.update.check", "desktop.autoUpdate"]);
         // another profile does not update: a note, no buttons or toggles
         let about: Vec<String> = about_rows(false, &p).iter().map(|r| r.key.to_string()).collect();
         assert_eq!(about, [""]);
