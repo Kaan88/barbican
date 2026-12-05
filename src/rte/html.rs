@@ -943,18 +943,18 @@ pub(crate) fn restore_signature_lines(doc: &mut Doc, (start, end): (usize, usize
     }
 }
 
-fn visit_run_text(mut runs: &[Run], mut write: impl FnMut(&str, bool)) {
+fn visit_run_text(mut runs: &[Run], mut write: impl FnMut(&str, bool, bool)) {
     while let Some((first, rest)) = runs.split_first() {
         if let Some(link) = first.marks.link.as_ref().filter(|link| safe_html_link(link)) {
             let count = 1 + rest.iter().take_while(|r| r.marks.link.as_ref() == Some(link)).count();
-            for run in &runs[..count] { write(&run.text, false); }
+            for (index, run) in runs[..count].iter().enumerate() { write(&run.text, false, index == 0); }
             let visible = runs[..count].iter().map(|r| r.text.as_str()).collect::<String>();
             if !link.trim_start().starts_with('#') && link.trim_start_matches("mailto:") != visible.trim() && !visible.contains(link.as_str()) {
-                write(&format!(" <{link}>"), true);
+                write(&format!(" <{link}>"), true, false);
             }
             runs = &runs[count..];
         } else {
-            write(&first.text, false);
+            write(&first.text, false, false);
             runs = rest;
         }
     }
@@ -962,7 +962,7 @@ fn visit_run_text(mut runs: &[Run], mut write: impl FnMut(&str, bool)) {
 
 /// Share the projection with the offset mapper so link suffixes and padding after soft
 /// returns are counted as display text, never as bytes in the editor.
-fn block_text(doc: &Doc, index: usize, point: Option<usize>, mut suffix: impl FnMut(std::ops::Range<usize>))
+fn block_text(doc: &Doc, index: usize, point: Option<usize>, mut suffix: impl FnMut(usize, std::ops::Range<usize>))
     -> (String, Option<(usize, bool)>)
 {
     let block = &doc.blocks[index];
@@ -978,10 +978,12 @@ fn block_text(doc: &Doc, index: usize, point: Option<usize>, mut suffix: impl Fn
     let mut text = first;
     let mut raw = 0;
     let mut mapped = None;
-    visit_run_text(&block.runs, |run, link_suffix| {
+    let mut link_start = 0;
+    visit_run_text(&block.runs, |run, link_suffix, starts_link| {
+        if starts_link { link_start = text.len(); }
         for line in run.split_inclusive('\n') {
             let (start, end) = (text.len(), text.len() + line.len());
-            if link_suffix { suffix(start..end); }
+            if link_suffix { suffix(link_start, start..end); }
             if let Some(at) = point.filter(|p| (start..=end).contains(p)) {
                 if link_suffix && at > start {
                     mapped = Some((raw, true));
@@ -999,25 +1001,48 @@ fn block_text(doc: &Doc, index: usize, point: Option<usize>, mut suffix: impl Fn
 }
 
 pub(crate) fn projected_offset(doc: &Doc, index: usize, point: usize) -> Option<(usize, bool)> {
-    let (raw, offset) = block_text(doc, index, Some(point), |_| {});
+    let (raw, offset) = block_text(doc, index, Some(point), |_, _| {});
     if super::quote::clean(&raw) != raw { return None; }
     offset
 }
 
 pub(crate) fn partial_link_suffix(doc: &Doc, body: &str, edit: std::ops::Range<usize>) -> bool {
     super::quote::visible_blocks(doc, body).into_iter().any(|(index, block)| {
-        if edit.start < block.start || edit.end > block.end { return false; }
+        if edit.end < block.start || edit.start > block.end { return false; }
         let mut inside_suffix = false;
-        block_text(doc, index, None, |suffix| {
+        let check = |link, suffix: std::ops::Range<usize>| {
+            let link = block.start + link;
             let (start, end) = (block.start + suffix.start, block.start + suffix.end);
             inside_suffix |= if edit.is_empty() {
-                edit.start > start + 1 && edit.start < end
+                (start..end).contains(&edit.start)
             } else {
-                edit.start < end && edit.end > start + 1 && (edit.start > start + 1 || edit.end < end)
+                // An entire displayed link may be removed in one action.
+                edit.start < end && edit.end > start && !(edit.start <= link && edit.end >= end)
             };
-        });
+        };
+        if doc.blocks[index].kind.is_cell() { table_text(doc, index, check); }
+        else { block_text(doc, index, None, check); }
         inside_suffix
     })
+}
+
+fn table_text(doc: &Doc, start: usize, mut suffix: impl FnMut(usize, std::ops::Range<usize>)) -> (usize, String) {
+    let range = doc.table_range(start).unwrap_or(start..start + 1);
+    let mut text = String::new();
+    for (row, cells) in doc.table_grid(&range).into_iter().enumerate() {
+        if row != 0 { text.push('\n'); }
+        for (column, cell) in cells.into_iter().enumerate() {
+            if column != 0 { text.push_str(" | "); }
+            let mut link = 0;
+            visit_run_text(&cell.runs, |run, is_suffix, starts_link| {
+                let at = text.len();
+                if starts_link { link = at; }
+                if is_suffix { suffix(link, at..at + run.len()); }
+                text.push_str(&run.replace('\n', " "));
+            });
+        }
+    }
+    (range.end, text)
 }
 
 /// Text projected by each editable block or atomic group, indexed into the source document.
@@ -1030,18 +1055,11 @@ pub(crate) fn text_parts(doc: &Doc) -> Vec<(usize, String)> {
         let b = &bl[i];
         let part = match &b.kind {
             Kind::Para | Kind::Code | Kind::Heading(_) | Kind::Quote | Kind::Bullet | Kind::Ordered =>
-                block_text(doc, i, None, |_| {}).0,
+                block_text(doc, i, None, |_, _| {}).0,
             Kind::Cell { .. } => {
-                let r = doc.table_range(i).unwrap_or(i..i + 1);
-                let table = doc.table_grid(&r).into_iter().map(|row| {
-                    row.iter().map(|c| {
-                        let mut text = String::new();
-                        visit_run_text(&c.runs, |s, _| text.push_str(s));
-                        text.replace('\n', " ")
-                    }).collect::<Vec<_>>().join(" | ")
-                }).collect::<Vec<_>>().join("\n");
+                let (end, table) = table_text(doc, i, |_, _| {});
                 out.push((i, table));
-                i = r.end;
+                i = end;
                 continue;
             }
             Kind::Image(img) => format!("[{}]", if img.alt.is_empty() { if img.name.is_empty() { "image" } else { &img.name } } else { &img.alt }),

@@ -48,6 +48,7 @@ pub(super) struct Slot {
 
 impl Slot {
     fn land_attachments(&mut self, atts: Vec<jmap::Attachment>) {
+        let _mode = self.out.rich_compose.map(compose::RichEditorScope::for_mode);
         let blobs: Vec<_> = atts.iter().map(|a| a.blob_id.clone()).collect();
         self.state.add_attachments(atts.clone());
         if compose::rich_editor_enabled() {
@@ -778,6 +779,7 @@ impl Shell {
         let mut ids = vec![];
         let mut kept_original = false;
         for e in entries {
+            let _mode = compose::RichEditorScope::for_mode(e.rich_origin);
             let (doc, quoted_inline, complete) = e.document();
             kept_original |= (!complete || e.reassigned) && e.draft_id.is_some();
             let out = e.to_outgoing();
@@ -786,6 +788,7 @@ impl Shell {
                 forwarding: e.forwarding, attachments: out.attachments.clone(),
                 draft_id: out.replaces_draft.clone(), draft_account: out.mail_account.clone(), quoted_inline,
             });
+            compose::set_recovery_mode(e.rich_origin);
             compose::restore_sub_address(e.sub_address.clone());
             compose::commit_rich_document(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };

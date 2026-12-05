@@ -812,6 +812,7 @@ pub fn human_size(n: u64) -> String {
 /// Replace cid: references in the HTML body with data: URIs of the inline parts.
 fn inline_cid_images(c: &jmap::Client, m: &mut Value) {
     use base64::Engine;
+    let _mode = compose::RichEditorScope::for_mode(compose::configured_editor_mode());
     let parts: Vec<Value> = inline_raster_candidates(m).cloned().collect();
     if parts.is_empty() { return; }
     let Some(html_parts) = m["htmlBody"].as_array().cloned() else { return };

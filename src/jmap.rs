@@ -3109,6 +3109,8 @@ pub struct Attachment {
 
 #[derive(Default, Clone)]
 pub struct Outgoing {
+    /// The CID semantics used to build this draft, including recovered drafts.
+    pub rich_compose: Option<bool>,
     /// The recovery entry that identifies this edit across retries and restarts.
     pub operation_scope: Option<String>,
     /// The mail account holding this draft and its attachment blobs, if scoped.
@@ -3199,7 +3201,10 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
     let body = if let Some(html) = &o.html {
         values["h"] = json!({"value": html});
         let html_part = json!({"partId": "h", "type": "text/html"});
-        let refs = crate::rte::html::cid_references(html);
+        let refs = {
+            let _mode = o.rich_compose.map(crate::compose::RichEditorScope::for_mode);
+            crate::rte::html::cid_references(html)
+        };
         let used: Vec<&(String, Attachment)> = o.inline.iter().filter(|(cid, _)| refs.contains(cid)).collect();
         let html_part = if used.is_empty() { html_part } else {
             let mut parts = vec![html_part];

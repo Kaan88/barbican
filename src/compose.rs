@@ -9,6 +9,7 @@ use std::cell::RefCell;
 
 #[derive(Default, Clone)]
 struct State {
+    recovery_mode: Option<bool>,
     attachments: Vec<Attachment>,
     /// Prefix already in the opened or last confirmed draft. Only additions after it can
     /// satisfy a missing part, including when a draft has several files of the same name.
@@ -32,6 +33,7 @@ struct State {
     quoted_inline: Vec<(String, Attachment)>,
     linked_parts: Vec<String>,
     promoted_links: Vec<(String, usize)>,
+    forward_cid_attachments: std::collections::HashSet<String>,
     /// Explicit removals are owned by the draft, outside the body undo history.
     removed_link_parts: std::collections::HashMap<String, Attachment>,
     reopened: bool,
@@ -45,14 +47,24 @@ impl State {
         for part in parts {
             // Uploads have no CID. Restore a removed association only when the
             // returned part identifies exactly one original attachment.
-            let mut matches = self.quoted_inline.iter().filter(|(_, old)| old == &part);
+            let mut matches = self.quoted_inline.iter().filter(|(_, old)| same_uploaded_file(old, &part));
             if let Some((cid, _)) = matches.next() {
-                if matches.next().is_none() && self.removed_link_parts.get(cid) == Some(&part) {
+                if matches.next().is_none() && self.removed_link_parts.get(cid).is_some_and(|old| same_uploaded_file(old, &part)) {
                     self.removed_link_parts.remove(cid);
                     self.promoted_links.push((cid.clone(), self.attachments.len()));
                 }
             }
             self.attachments.push(part);
+        }
+    }
+
+    fn add_forward_attachment_rows(&mut self) {
+        for (cid, part) in &self.quoted_inline {
+            if self.forward_cid_attachments.contains(cid) && !self.removed_link_parts.contains_key(cid)
+                && !self.promoted_links.iter().any(|(id, _)| id == cid) {
+                self.promoted_links.push((cid.clone(), self.attachments.len()));
+                self.attachments.push(part.clone());
+            }
         }
     }
 
@@ -91,6 +103,10 @@ impl State {
         let added = self.regular_attachments(inline).filter(|(row, _)| *row >= self.saved_attachment_count).map(|(_, part)| part);
         crate::recovery::draft_missing(warning, expected, added)
     }
+}
+
+fn same_uploaded_file(a: &Attachment, b: &Attachment) -> bool {
+    a.blob_id == b.blob_id && a.name == b.name && a.size == b.size
 }
 
 /// The composer's form fields: what the user edits around the body.
@@ -685,6 +701,7 @@ pub fn from_override_start(from_index: i32) -> (String, String) {
 /// send warnings. Autosave is reset by the caller (`autosave::reset_leftover` when a save is
 /// still in flight).
 pub fn reset() {
+    RECOVERY_MODE.with(|mode| mode.set(None));
     ST.with(|s| {
         let mut s = s.borrow_mut();
         let keep = (std::mem::take(&mut s.identities), std::mem::take(&mut s.identity_ids), std::mem::take(&mut s.identity_names), std::mem::take(&mut s.signatures));
@@ -763,27 +780,46 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
         };
         match kind {
             ComposeKind::Forward => {
-                let inline = inline_parts(m, &qhtml);
+                let rich = rich_editor_enabled();
+                let mut inline = inline_parts(m, &qhtml);
+                if rich { inline = crate::jmap::unique_inline(inline.into_iter()); }
                 o.subject = forward_subject(&subj);
                 let blocks = vec![Block::para(""), Block::para("---------- Forwarded message ----------"),
                     Block::para(&format!("From: {who}\nDate: {date}\nSubject: {subj}")),
                     Block::new(Kind::Quoted { html: qhtml, text: qtext, open: true, cite: false })];
                 rte::set_doc(Doc { blocks });
                 // carry the original attachments
+                let mut forward_cid_attachments = std::collections::HashSet::new();
+                let mut matched = std::collections::HashSet::new();
                 let atts: Vec<Attachment> = m["attachments"].as_array().cloned().unwrap_or_default().iter()
                     .filter(|a| {
-                        if !rich_editor_enabled() {
+                        if !rich {
                             return !inline.iter().any(|(_, i)| a["blobId"].as_str() == Some(i.blob_id.as_str()));
                         }
-                        !a["cid"].as_str().is_some_and(|cid| inline.iter().any(|(id, part)| {
-                            id == rte::html::content_id(cid) && a["blobId"].as_str() == Some(&part.blob_id)
+                        let Some(cid) = a["cid"].as_str().map(rte::html::content_id) else { return true; };
+                        let used_inline = inline.iter().any(|(id, part)| {
+                            id == cid && a["blobId"].as_str() == Some(&part.blob_id)
                                 && a["name"].as_str().unwrap_or("image") == part.name
-                        }))
+                                && a["size"].as_u64().unwrap_or(0) as usize == part.size
+                        }) && matched.insert(cid.to_owned());
+                        if used_inline && a["disposition"] == "attachment" {
+                            forward_cid_attachments.insert(cid.to_owned());
+                        }
+                        !used_inline
                     }).map(|a| Attachment {
                     blob_id: a["blobId"].as_str().unwrap_or("").into(), name: a["name"].as_str().unwrap_or("attachment").into(),
                     mime: a["type"].as_str().unwrap_or("application/octet-stream").into(), size: a["size"].as_u64().unwrap_or(0) as usize,
                 }).collect();
-                ST.with(|s| { let mut s = s.borrow_mut(); s.attachments = atts; s.saved_attachment_count = 0; s.quoted_inline = inline; s.forwarding = true; s.answering = m["id"].as_str().filter(|_| m["__jmap"].is_null()).map(String::from); });
+                ST.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.attachments = atts;
+                    s.saved_attachment_count = 0;
+                    s.quoted_inline = inline;
+                    s.forward_cid_attachments = forward_cid_attachments;
+                    s.add_forward_attachment_rows();
+                    s.forwarding = true;
+                    s.answering = m["id"].as_str().filter(|_| m["__jmap"].is_null()).map(String::from);
+                });
             }
             ComposeKind::Reply | ComposeKind::ReplyAll => {
                 let own: Vec<_> = mine.iter().chain(&o.reply.other_addresses).cloned().collect();
@@ -854,30 +890,39 @@ pub fn is_plain_draft(m: &Value) -> bool {
 /// from a reply (its quote is the blockquote `rte::html::export` writes: the composer takes it
 /// out of the text, and the text it shows is the rest).
 pub fn composer_draft(m: &Value) -> bool {
-    composer_draft_with_editor(m, rich_editor_enabled())
+    let rich = configured_editor_mode();
+    let _mode = RichEditorScope::for_mode(rich);
+    composer_draft_with_editor(m, rich)
 }
 
 pub(crate) fn rich_editor_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(value) = RICH_EDITOR_TEST.with(|flag| flag.get()) { return value; }
+    EDITOR_MODE.with(|flag| flag.get()).or_else(|| RECOVERY_MODE.with(|flag| flag.get()))
+        .unwrap_or_else(configured_editor_mode)
+}
+
+/// The preference for a new composer or a reader, outside an active recovery.
+pub(crate) fn configured_editor_mode() -> bool {
+    if let Some(value) = EDITOR_MODE.with(|flag| flag.get()) { return value; }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("MDMAIL_RICH_COMPOSE").as_deref() == Ok("1"))
 }
 
-#[cfg(test)]
-thread_local! { static RICH_EDITOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
-
-#[cfg(test)]
-pub(crate) struct RichEditorScope(Option<bool>);
-
-#[cfg(test)]
-impl RichEditorScope {
-    pub(crate) fn enabled() -> Self { Self(RICH_EDITOR_TEST.with(|flag| flag.replace(Some(true)))) }
+thread_local! {
+    static EDITOR_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static RECOVERY_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
+pub(crate) struct RichEditorScope(Option<bool>);
+
+impl RichEditorScope {
+    pub(crate) fn for_mode(rich: bool) -> Self { Self(EDITOR_MODE.with(|flag| flag.replace(Some(rich)))) }
+
+    #[cfg(test)]
+    pub(crate) fn enabled() -> Self { Self::for_mode(true) }
+}
+
 impl Drop for RichEditorScope {
-    fn drop(&mut self) { RICH_EDITOR_TEST.with(|flag| flag.set(self.0)); }
+    fn drop(&mut self) { EDITOR_MODE.with(|flag| flag.set(self.0)); }
 }
 pub(crate) fn composer_draft_with_editor(m: &Value, rich: bool) -> bool {
     if !rich { return legacy_composer_draft(m); }
@@ -1099,7 +1144,7 @@ pub(crate) fn commit_rich_document(doc: Doc) {
             for cid in s.linked_parts.clone() {
                 let used = retained.iter().any(|(id, _)| *id == cid) || owns_inline_image(&doc, &cid);
                 let promoted = s.promoted_links.iter().position(|(id, _)| *id == cid);
-                let display = !used && !s.removed_link_parts.contains_key(&cid);
+                let display = (!used || s.forward_cid_attachments.contains(&cid)) && !s.removed_link_parts.contains_key(&cid);
                 match (display, promoted) {
                     (false, Some(i)) => {
                         let (_, row) = s.promoted_links.remove(i);
@@ -1159,6 +1204,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
         let (missing_attachments, missing_files) = s.missing_attachments(f.missing_attachments.as_deref(), &f.missing_files, &inline);
         Outgoing {
             operation_scope: None,
+            rich_compose: Some(rich_editor_enabled()),
             mail_account: s.draft_account.clone(),
             from: from_email,
             // contact groups go out as their members, IDN domains in ASCII form
@@ -1312,6 +1358,16 @@ pub fn confirm_saved_attachments() {
 pub fn take_carried() -> (Vec<Attachment>, Vec<(String, Attachment)>) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
+        // A forwarded CID attachment is one source part. Copy it once, with
+        // the other CID parts, and re-create its attachment row on return.
+        let mut rows: Vec<_> = s.promoted_links.iter().filter_map(|(cid, row)| {
+            s.forward_cid_attachments.contains(cid).then_some(*row)
+        }).collect();
+        rows.sort_unstable();
+        for row in rows.into_iter().rev() {
+            s.promoted_links.retain(|(_, i)| *i != row);
+            remove_attachment_row(&mut s, row);
+        }
         s.saved_attachment_count = 0;
         (std::mem::take(&mut s.attachments), std::mem::take(&mut s.quoted_inline))
     })
@@ -1319,7 +1375,12 @@ pub fn take_carried() -> (Vec<Attachment>, Vec<(String, Attachment)>) {
 
 /// Parts of [`take_carried`] back in the composer, as blobs of the account that sends.
 pub fn put_carried(atts: Vec<Attachment>, inline: Vec<(String, Attachment)>) {
-    ST.with(|s| { let mut s = s.borrow_mut(); s.attachments.extend(atts); s.quoted_inline.extend(inline); })
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.attachments.extend(atts);
+        s.quoted_inline.extend(inline);
+        s.add_forward_attachment_rows();
+    })
 }
 
 /// The answered message is another account's (a unified row of another login or a shared
@@ -2329,7 +2390,10 @@ pub struct Snapshot(State);
 
 pub fn snapshot() -> Snapshot { ST.with(|s| Snapshot(s.borrow().clone())) }
 
-pub fn restore(snap: Snapshot) { ST.with(|s| *s.borrow_mut() = snap.0); }
+pub fn restore(snap: Snapshot) {
+    RECOVERY_MODE.with(|mode| mode.set(snap.0.recovery_mode));
+    ST.with(|s| *s.borrow_mut() = snap.0);
+}
 
 impl Snapshot {
     /// The server draft this state saves over (a parked draft's, `parked`).
@@ -2377,6 +2441,7 @@ pub struct Recovered {
 /// Sets `compose`'s state to a recovered draft's (the open composer's, if any, must be put
 /// aside with `snapshot` first and given back with `restore`).
 pub fn set_recovered(r: Recovered) {
+    RECOVERY_MODE.with(|mode| mode.set(None));
     ST.with(|s| {
         let mut s = s.borrow_mut();
         let ids = (s.identities.clone(), s.identity_ids.clone(), s.identity_names.clone(), s.signatures.clone());
@@ -2396,6 +2461,11 @@ pub fn set_recovered(r: Recovered) {
         // the text already holds its signature
         s.sig_done = true;
     });
+}
+
+pub(crate) fn set_recovery_mode(rich: bool) {
+    ST.with(|state| state.borrow_mut().recovery_mode = Some(rich));
+    RECOVERY_MODE.with(|mode| mode.set(Some(rich)));
 }
 
 /// Forget the identity list (another account's, or one about to be read again).

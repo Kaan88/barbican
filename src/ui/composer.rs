@@ -801,9 +801,12 @@ impl Composer {
         let Some((before, after)) = body.get(..range.start).zip(body.get(range.end..)) else { return false; };
         let line_before = before.rsplit('\n').next().unwrap_or("");
         let line_after = after.split('\n').next().unwrap_or("");
-        // The generated address is bounded by angle brackets on the same line.
-        if !line_before.contains('<') && !body[range.clone()].starts_with(" <") { return false; }
-        if !line_after.contains('>') && !body[range.clone()].ends_with('>') { return false; }
+        // Either endpoint can be inside a generated address, even when the
+        // other endpoint belongs to a different paragraph.
+        let selected = &body[range.clone()];
+        if !line_before.contains('<') && !selected.contains('<') && !line_after.starts_with('<')
+            && !line_after.starts_with(" <") { return false; }
+        if !line_after.contains('>') && !selected.contains('>') { return false; }
         if self.rich_body_text.as_deref() != Some(body) { return false; }
         let protected = crate::rte::with(|editor| {
             if self.images.is_empty() {
@@ -3278,9 +3281,9 @@ mod tests {
             "id":"original", "subject":"Charts", "from":[{"email":"sender@example.test"}],
             "htmlBody":[{"partId":"h","type":"text/html"}], "bodyValues":{"h":{"value":html}},
             "attachments":[
-                {"cid":cids[0],"blobId":"team-chart","type":"image/png","name":"Team.png"},
+                {"cid":cids[0],"blobId":"team-chart","type":"image/png","name":"Team.png","disposition":"attachment"},
                 {"cid":format!("<{}>", cids[1]),"blobId":"cost-chart","type":"image/png","name":"Costs.png"},
-                {"blobId":"team-chart","type":"image/png","name":"Separately attached.png","disposition":"attachment"}
+                {"cid":"separate@example.test","blobId":"team-chart","type":"image/png","name":"Separately attached.png","disposition":"attachment"}
             ]
         });
         let opening = compose::start(compose::ComposeKind::Forward, Some(&message), "self@example.test", &[]);
@@ -3306,6 +3309,27 @@ mod tests {
         }
         assert!(wire["bodyValues"]["t"]["value"].as_str().unwrap().contains("Charts"));
         assert_eq!(wire["bodyValues"]["h"]["value"].as_str(), sent.html.as_deref());
+
+        crate::settings::set_pref("plainTextMode", json!(true));
+        let opening = compose::start(compose::ComposeKind::Forward, Some(&message), "self@example.test", &[]);
+        let (carried_regular, carried_inline) = compose::take_carried();
+        assert_eq!(carried_regular.len(), 1);
+        assert_eq!(carried_inline.len(), 2);
+        compose::put_carried(carried_regular, carried_inline);
+        let mut c = Composer::new("Forward", "", &opening);
+        assert!(c.replace_body_range(0..0, "Forward the files."));
+        c.sync_body();
+        let sent = compose::outgoing(&c.form());
+        assert!(sent.html.is_none() && sent.inline.is_empty());
+        let wire = crate::jmap::build_email_object(&sent, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
+        let parts = wire["bodyStructure"]["subParts"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "text/plain");
+        assert_eq!(parts.len(), 3);
+        for (part, name) in parts[1..].iter().zip(["Separately attached.png", "Team.png"]) {
+            assert_eq!(part["name"], name);
+            assert_eq!(part["blobId"], "team-chart");
+            assert_eq!(part["disposition"], "attachment");
+        }
     }
 
     #[test]
@@ -3594,13 +3618,16 @@ mod tests {
                     }
                     4 if removed[i] => {
                         compose::add_attachments(vec![crate::jmap::Attachment { blob_id:"shared-blob".into(),
-                            name:names[i].into(), mime:"application/pdf".into(), size:5 }]);
+                            name:names[i].into(), mime:"application/octet-stream".into(), size:5 }]);
                         removed[i] = false;
                     }
                     _ => {}
                 }
                 c.sync_body();
                 let sent = compose::outgoing(&c.form());
+                if trial == 0 && step == 5 {
+                    assert!(sent.inline.iter().any(|(cid, part)| cid == "b" && part.name == "B.pdf"));
+                }
                 let wire = crate::jmap::build_email_object(&sent, &json!({"email":"sender@example.test"}), "sent", false, "sender@example.test").unwrap();
                 let mime = wire["bodyStructure"].to_string();
                 for part in 0..2 {
@@ -3845,6 +3872,40 @@ mod tests {
     }
 
     #[test]
+    fn suffix_guard_protects_its_leading_separator_and_cross_paragraph_selections() {
+        use crate::rte::{self, html, model::Doc};
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        compose::reset();
+        rte::set_doc(Doc { blocks: html::import(r#"<p>Before</p><p><a href="https://example.test/report">Report</a></p><p>After</p><table><tr><td>Keep</td><td><a href="https://example.test/cell">Cell</a></td></tr></table>"#) });
+        let mut c = Composer::new("Draft", "", &compose::Opening::default());
+        let before = compose::outgoing(&c.form());
+        let start = c.body.text().find(" <https://").unwrap();
+        assert!(!c.replace_body_range(start + 1..start + 1, "x"));
+        let after = c.body.text().find("After").unwrap();
+        assert!(!c.replace_body_range(start + 3..after + 2, ""));
+        assert!(!c.replace_body_range(0..start + 4, "replacement"));
+        let cell = c.body.text().find("/cell>").unwrap();
+        assert!(!c.replace_body_range(after..cell + 2, "replacement"));
+        assert!(c.note.contains("displayed address"));
+        c.sync_body();
+        let sent = compose::outgoing(&c.form());
+        assert_eq!(sent.text, before.text);
+        assert_eq!(sent.html, before.html);
+        // A selection containing the visible label and all of its suffix can
+        // remove the whole link as one edit.
+        let link_start = c.body.text().find("Report <").unwrap();
+        let link_end = c.body.text().find(">\nAfter").unwrap() + 1;
+        assert!(c.replace_body_range(link_start..link_end, ""));
+        c.sync_body();
+        let sent = compose::outgoing(&c.form());
+        let html = sent.html.unwrap();
+        assert!(!html.contains("href=\"https://example.test/report\""));
+        assert!(html.contains("href=\"https://example.test/cell\""));
+    }
+
+    #[test]
     fn folded_reply_sends_edited_signature_after_autosaving_a_final_newline() {
         let _rich = crate::compose::RichEditorScope::enabled();
         use crate::rte::model::{Block, Doc, Kind};
@@ -3883,7 +3944,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         for (markup, target, replacement) in [
-            (r#"<p><a href="https://example.test/link">Label</a></p>"#, "<https://example.test/link>", "(changed)"),
+            (r#"<p><a href="https://example.test/link">Label</a></p>"#, "Label <https://example.test/link>", "(changed)"),
             ("<table><tr><td>First</td><td>Second</td></tr></table>", "First", "Changed"),
         ] {
             compose::reset();
@@ -4224,13 +4285,13 @@ mod tests {
         assert!(!html.contains("custom:route"));
         assert!(before.text.contains("Phone <tel:5550> Anchor Unknown") && !before.text.contains("<#card>"));
         assert_test_pdf(&before);
-        let target = "<tel:5550>";
+        let target = "Phone <tel:5550>";
         let start = c.body.text().find(target).unwrap();
-        assert!(c.replace_body_range(start..start + target.len(), "(removed)"));
+        assert!(c.replace_body_range(start..start + target.len(), "Number (removed)"));
         c.sync_body();
         let after = compose::outgoing(&c.form());
         assert!(c.note.contains("Formatting was removed"));
-        assert!(after.text.ends_with("Robin Phone (removed) Anchor Unknown"));
+        assert!(after.text.ends_with("Robin Number (removed) Anchor Unknown"));
         let html = after.html.as_deref().unwrap();
         assert!(!html.contains("<strong>Robin</strong>") && !html.contains("href=\"tel:"));
         assert!(html.contains("Hidden phone"));
@@ -4281,7 +4342,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         let original = Doc { blocks: html::import(r#"<h2>Özet</h2><ol><li>Bir</li><li>İki</li></ol><p><a href="https://example.test/plan">Plan</a></p>"#) };
-        for (source, replaced, unaffected) in [("1. ", "Item ", 0), ("<https://example.test/plan>", " (edited)", 0), ("Özet\n1. B", "Joined b", 3)] {
+        for (source, replaced, unaffected) in [("1. ", "Item ", 0), ("Plan <https://example.test/plan>", "(edited)", 0), ("Özet\n1. B", "Joined b", 3)] {
             compose::reset();
             crate::rte::set_doc(original.clone());
             let mut c = Composer::new_with_editor("Draft", "", &compose::Opening::default(), false);

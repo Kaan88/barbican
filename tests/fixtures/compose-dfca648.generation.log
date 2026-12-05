@@ -22,3 +22,14 @@ test ui::composer::equivalence_tests::flag_off_matches_dfca648_outgoing ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2409 filtered out; finished in 0.21s
 
 Expanded fixture SHA256: 65D2B7B690258ACC3ED5088BBC5948D74FE32F2024C40EAA119AB03DE50AF998
+
+Round 11 corpus expansion: preserved dfca648 source with the expanded test driver.
+Command: cargo test --locked --offline --bin mdmail flag_off_matches_dfca648_outgoing
+Cases: original 36 rows and default recovery of a signature CID link with literal CID text.
+Local source and build paths omitted.
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.08s
+running 1 test
+test ui::composer::equivalence_tests::flag_off_matches_dfca648_outgoing ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2409 filtered out; finished in 0.08s
+
+Expanded fixture SHA256: 119AEE6D902E6FA5A26F040E30CD3F10F0BEE06F3E7824909BBE5898909659E6

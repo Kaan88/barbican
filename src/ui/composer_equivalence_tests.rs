@@ -113,6 +113,17 @@ fn compatibility_edges(rows: &mut Vec<Value>) {
     };
     let (_, recovered) = recovery_composer(&saved);
     rows.push(json!({"case":"recovery with one invalid inline part","recovery":recovered}));
+
+    let saved = jmap::Outgoing {
+        html: Some("<p>Literal cid:unused</p><p><strong>Robin</strong> <a href=\"cid:signature-file\">Card</a></p>".into()),
+        text: "Literal cid:unused\nRobin Card <cid:signature-file>".into(),
+        draft_signature: Some((1, 2)), replaces_draft: Some("signature-draft".into()),
+        inline: vec![("signature-file".into(), jmap::Attachment { blob_id:"signature-blob".into(),
+            name:"Card.pdf".into(), mime:"application/pdf".into(), size:5 })],
+        ..Default::default()
+    };
+    let (_, recovered) = recovery_composer(&saved);
+    rows.push(json!({"case":"default recovery of signature CID link and literal CID text","recovery":recovered}));
 }
 
 #[test]

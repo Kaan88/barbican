@@ -2986,5 +2986,37 @@
         }
       }
     }
+  },
+  {
+    "case": "default recovery of signature CID link and literal CID text",
+    "recovery": {
+      "complete": false,
+      "wire": {
+        "mailboxIds": {
+          "fixture-box": true
+        },
+        "keywords": {
+          "$seen": true,
+          "$draft": true
+        },
+        "from": [
+          {
+            "email": "self@example.test"
+          }
+        ],
+        "to": [],
+        "subject": "",
+        "header:X-Mdmail-Draft-Signature:asText": "1-2",
+        "bodyValues": {
+          "t": {
+            "value": "Literal cid:unused\nRobin Card <cid:signature-file>"
+          }
+        },
+        "bodyStructure": {
+          "partId": "t",
+          "type": "text/plain"
+        }
+      }
+    }
   }
 ]

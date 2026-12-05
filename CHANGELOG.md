@@ -17,6 +17,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Keep removed files out of the opt-in composer after Redo, retain quoted images with mixed-case CID schemes or punctuated IDs, and preserve missing-file warnings during parked uploads and blank quote lines across draft reopen.
 - Keep explicit file removals across body Undo and Redo. Match decoded content IDs through recovery and sending, keep separately named forwarded attachments, and preserve significant whitespace when rich drafts reopen.
 - Preserve distinct linked files that share a blob, refresh parked drafts when a file is re-added, and warn about missing recovered files. Keep usable rich-draft attachments when recovering in the default composer.
+- Recover drafts in the mode that saved them and retain all usable rich-origin files. Keep explicit attachments in opt-in plain-text forwards and protect displayed link addresses in multi-paragraph and table edits.
 
 - Keep Settings actions clickable after edits, ignore repeated Escape in Settings editors, and restore API-key help after a test result.
 
