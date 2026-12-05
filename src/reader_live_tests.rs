@@ -1582,8 +1582,9 @@ fn live_composer_recheck() {
     assert!(error.contains("later than the server allows"), "{error}");
     assert_eq!(alice.max_delayed_send(), 7 * 86400, "the rejection came from SMTP");
     let after = draft_ids();
-    assert_eq!(before.len(), after.len(), "failed sends must not add a draft");
-    assert_eq!(matching(&alice, &tag).iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), [&draft]);
+    assert_eq!(before, after, "failed sends must leave exactly the same drafts");
+    assert!(after.iter().any(|id| id == &draft));
+    assert_eq!(alice.email_body(&draft).unwrap()["subject"], outgoing.subject);
     eprintln!("PASS eight-day rejection left {} drafts and kept the original", after.len());
 
     // Send the exact subject, using the unique test tag in the body for cleanup.
@@ -1953,8 +1954,13 @@ fn live_reader_parity() {
 
     let filter = json!({"subject": tag});
     let query = gsearch::parse(&format!("in:inbox subject:{tag}"));
-    let hits = gsearch::search_mail(&alice, &query, &roles, &[], |_| "Inbox".into()).unwrap();
-    assert!(hits.iter().any(|h| h.id == id), "search hits: {hits:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let hits = gsearch::search_mail(&alice, &query, &roles, &[], |_| "Inbox".into()).unwrap();
+        if hits.iter().any(|h| h.id == id) { break; }
+        assert!(std::time::Instant::now() < deadline, "The imported message was not indexed: {hits:?}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     let snippets = crate::search_ui::fetch_snippets(&alice, &filter, std::slice::from_ref(&id)).unwrap();
     assert!(snippets.iter().any(|(key, subject, _)| key == &id && gsearch::has_marked(subject)));
     assert_eq!(alice.set_keyword(std::slice::from_ref(&id), "$pinned", true).unwrap().0, 1);
