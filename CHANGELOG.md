@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-05
+
 mdmail brings a redesigned mail experience, an AI assistant, calendar and account improvements, and in-app updates.
 
 ### Mail
