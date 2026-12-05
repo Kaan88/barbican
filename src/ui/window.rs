@@ -4543,6 +4543,10 @@ impl App for Shell {
                 });
             }));
             settings::register_live(Arc::new(std::sync::Mutex::new(prefs)));
+            if crate::updater::enabled() {
+                self.timers.arm(Timer::Updates, cx.now());
+                crate::updater::check(false);
+            }
             self.start_real(cx);
         }
         // the taskbar button is not there before the window shows: the overlay again after it
@@ -5131,6 +5135,7 @@ impl App for Shell {
             Some(Timer::Badge) => self.badge_timer(cx),
             Some(Timer::Reminders) => self.reminder_tick(cx),
             Some(Timer::Autosave) => self.autosave_tick(cx),
+            Some(Timer::Updates) => crate::updater::check(false),
             Some(Timer::Undo) => self.undo_tick(cx),
             Some(Timer::SendWait) => self.send_wait_tick(cx),
             Some(Timer::QuitWait) => self.quit_wait_tick(cx),

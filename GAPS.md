@@ -16,9 +16,9 @@ partial, 54 deferred and 59 wont-do.
    and the panel exposes messages, links and approval controls to AccessKit. High-contrast selection
    needs a toolkit opt-in. Screen-reader users focus an approval button and press Enter to use the
    existing hardware input guard [AI-M13].
-3. **Packaging and updater (M).** The release artifacts, the release workflow and a signed update
-   download and install still need an end-to-end run [G-087, G-088], including the Hub quit signal.
-   The parity file marks the two rows deferred; the work is still wanted.
+3. **Packaging and updater (M).** The signed updater has a loopback test through verified download
+   and pending approval [G-088]. The owner still needs to run the release workflow and verify an
+   actual install and Hub's quit signal [G-087, G-088]. See [RELEASING.md](docs/RELEASING.md).
 
 The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
 accessor does not expose the configured popup [T-007].
@@ -29,6 +29,11 @@ accessor does not expose the configured popup [T-007].
   folder picker, including the list and reader cascades. Folder reparenting, Files Move and mail
   rule destinations use it too. Searches match accented names with or without diacritics.
   Reopening the same destination level in a cascade restores its query.
+
+- **Menu and focus [T-005, T-007].** Address overflow passed the Set as primary and two-step Delete
+  probes on loopback Stalwart. Calendar forms use the toolkit's dropdown dismissal and repeat
+  handling. TextArea hosts the composer edit, spelling and writing menus, and the palette uses
+  the toolkit's query edit menu.
 
 ## Future todos (owner decisions, 2026-12-05)
 
