@@ -267,17 +267,11 @@ impl Shell {
         self.select_global_event();
     }
 
-    pub(super) fn close_revoked_editor(&mut self) -> bool {
+    pub(super) fn update_revoked_editor(&mut self) -> bool {
         let Session::Live { client, .. } = &self.session else { return false };
-        let editor = self.cal.page.as_ref().and_then(|p| p.editor.as_ref()).and_then(Editor::event_id);
-        let shared = editor.and_then(|id| id.split_once('~').map(|(account, _)| (id, account)));
-        if shared.is_none() { return false; }
         if client.is_rejected() { return false; } // The rejected-session path suspends the editor.
-        let snapshot = client.session_snapshot();
-        if let Some((id, _)) = shared.filter(|(_, a)| !jmap::account_supports(&snapshot, calendar::CAL, a)) {
-            let id = id.to_owned();
-            self.cal.page.as_mut().is_some_and(|p| p.close_event_editor(&id))
-        } else { false }
+        self.cal.page.as_mut().filter(|page| page.editor.is_some())
+            .is_some_and(|page| page.update_editor_grant(&client.session_snapshot()))
     }
 
     fn select_global_event(&mut self) {
@@ -411,7 +405,7 @@ impl Shell {
 
     pub(super) fn cal_sync(&mut self) {
         self.cal_bind_notes();
-        self.close_revoked_editor();
+        self.update_revoked_editor();
         let note = if self.cal.no_calendar { Some("This server has no calendar. Calendar needs a server with JMAP calendars, such as Stalwart.".to_string()) }
             else if let Some(e) = self.cal.error.clone().filter(|_| !self.cal.loaded) { Some(format!("Could not load the calendar: {e}")) }
             else { None };
@@ -655,6 +649,12 @@ impl Shell {
                 if let Some(p) = self.cal.page.as_mut() { p.details = d; }
             }
             Act::Save(req) => {
+                self.update_revoked_editor();
+                if let Some(editor) = self.cal.page.as_mut().and_then(|page| page.editor.as_mut()).filter(|ed| ed.grant_revoked()) {
+                    editor.busy = false;
+                    cx.request_redraw_all();
+                    return;
+                }
                 let SaveReq { out, scope } = *req;
                 let msg = if out.event.is_some() { "Event saved." } else { "Event created." };
                 self.cal_write(Op::Save(Box::new(out), scope), msg.into());
@@ -1346,7 +1346,7 @@ impl Shell {
     /// The Calendar screen's events; false for what is not its.
     pub(super) fn calendar_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if !self.cal_on() { return false; }
-        if self.close_revoked_editor() { self.cal_sync(); cx.request_redraw_all(); }
+        if self.update_revoked_editor() { self.cal_sync(); cx.request_redraw_all(); }
         let f = self.frame(cx);
         let side = if self.folded() { f.content } else { f.side };
         let area = Rect::new(side.x, f.content.y, f.content.right() - side.x, f.content.h);
@@ -1488,7 +1488,7 @@ impl Shell {
 
     /// The Calendar screen in the content area (and its sidebar).
     pub(super) fn draw_calendar(&mut self, p: &mut Painter, f: &Frame, focused: bool) {
-        if self.close_revoked_editor() { self.cal_sync(); }
+        if self.update_revoked_editor() { self.cal_sync(); }
         let cols = self.col;
         let m = self.m;
         let on = focused && self.focus.is_focused(Fid::Calendar);
@@ -1534,6 +1534,10 @@ impl Shell {
                 v["status"] = json!(self.status);
                 v["events"] = json!(self.cal.events.len());
                 return v.to_string();
+            }
+            "fixture-editor-grant" if self.demo && demo::mockups() && matches!(arg, "revoke" | "restore") => {
+                self.cal.page.as_mut().unwrap().set_editor_grant_revoked(arg == "revoke");
+                Act::Redraw
             }
             "task-preference" if demo::mockups() && matches!(arg, "on" | "off") => {
                 settings::set_pref("enableCalendarTasks", json!(arg == "on"));

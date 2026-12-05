@@ -1445,7 +1445,7 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&source) { return; }
                 sh.writes_ok();
-                if sh.close_revoked_editor() { sh.cal_sync(); }
+                if sh.update_revoked_editor() { sh.cal_sync(); }
                 sh.push_types.extend(types);
                 sh.timers.arm(Timer::Push, cx.now());
             });

@@ -931,11 +931,16 @@ impl Page {
 
     pub fn writable(&self, cal: &str) -> bool { self.cals.iter().any(|c| c.id == cal && c.writable) }
 
-    pub fn close_event_editor(&mut self, base: &str) -> bool {
-        if self.editor.as_ref().and_then(Editor::event_id) != Some(base) { return false; }
-        self.editor = None;
-        self.ask = None;
-        true
+    pub(super) fn update_editor_grant(&mut self, session: &serde_json::Value) -> bool {
+        let Some((account, _)) = self.editor.as_ref().and_then(Editor::event_id).and_then(|id| id.split_once('~')) else { return false };
+        self.set_editor_grant_revoked(!crate::jmap::account_supports(session, crate::calendar::CAL, account))
+    }
+
+    pub(super) fn set_editor_grant_revoked(&mut self, revoked: bool) -> bool {
+        let Some(editor) = self.editor.as_mut() else { return false };
+        let changed = editor.set_grant_revoked(revoked);
+        if revoked && matches!(self.ask, Some(Ask::SaveScope)) { self.ask = None; }
+        changed
     }
 
     /// Whether a dialog (the editor or a question) has the keyboard and the pointer.
@@ -3537,6 +3542,35 @@ mod tests {
             "i": {"calendarAddress": "mailto:Me.Work@x.org", "roles": {"attendee": true}}}});
         let f = ced::Editor::duplicate(mine, None, &cals, vec!["me@x.org".into(), "me.work@x.org".into()]).form();
         assert_eq!(f.attendees.iter().map(|p| p.email.as_str()).collect::<Vec<_>>(), ["basil@x.org"]);
+    }
+
+    #[test]
+    fn revoking_a_shared_calendar_grant_keeps_unsaved_editor_text_and_blocks_save() {
+        let start = "2026-12-01T10:00:00";
+        let event = serde_json::json!({"id":"peer~event", "start":start, "title":"Original",
+            "calendarIds":{"peer~work":true},"recurrenceRule":{"frequency":"daily"}});
+        let now = crate::recurrence::parse_local(start).unwrap();
+        let mut page = Page::new(now.date(), now);
+        let mut editor = Editor::edit(event, "peer~event".into(), None, &[], Vec::new());
+        editor.set_title("Unsaved title");
+        editor.set_notes("Unsaved notes");
+        page.editor = Some(editor);
+        assert!(matches!(page.press_save(), Act::Redraw));
+        assert!(page.has_scope_question());
+        assert!(page.update_editor_grant(&serde_json::json!({"accounts":{}})));
+        assert!(!page.has_scope_question());
+        assert!(matches!(page.press_save(), Act::Redraw));
+        assert!(matches!(page.answer(2), Act::Redraw));
+        let editor = page.editor.as_ref().unwrap();
+        assert!(editor.grant_revoked());
+        assert_eq!(editor.form().title, "Unsaved title");
+        assert_eq!(editor.notes.text(), "Unsaved notes");
+        assert!(page.update_editor_grant(&serde_json::json!({"accounts":{
+            "peer":{"accountCapabilities":{(crate::calendar::CAL):{}}}
+        }})));
+        assert!(!page.editor.as_ref().unwrap().grant_revoked());
+        assert!(matches!(page.press_save(), Act::Redraw));
+        assert!(page.has_scope_question());
     }
 
     #[test]

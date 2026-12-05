@@ -236,6 +236,7 @@ fn edit_name(raw: &Value, old: Option<&Form>, form: &Form) -> Value {
         name.insert("@type".into(), json!("Name"));
         name.insert("isOrdered".into(), json!(true));
     }
+    name.remove("sortAs");
     name.insert("components".into(), json!(components));
     put(&mut name, "full", if full.is_empty() { Value::Null } else { json!(full) });
     Value::Object(name)
@@ -252,9 +253,11 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
         && !parts.iter().any(|p| p["kind"] == "name")
         && ["full", "fullAddress"].iter().any(|k| address.get(*k).and_then(Value::as_str).map(str::trim) == Some(old.a.trim()));
     let mut structured = false;
+    let mut edited = false;
     for ((key, old), value) in ["street", "locality", "region", "postcode", "country"].into_iter().zip(before).zip(values) {
         let value = value.trim();
         if value == old.trim() || (full_only && key == "street" && value.is_empty()) { continue; }
+        edited = true;
         let kind = if key == "street" { "name" } else { key };
         let kinds = std::slice::from_ref(&kind);
         if address.get(key).and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
@@ -270,17 +273,14 @@ fn edit_address(address: &mut Map<String, Value>, old: Option<&Field>, field: &F
         set_component(&mut parts, kinds, kind, "AddressComponent", value);
     }
     if structured {
-        if full_only {
-            let street = field.a.trim();
-            if street.is_empty() || street == old.a.trim() {
-                parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a}));
-            } else {
-                for key in ["full", "fullAddress"] {
-                    if address.get(key).and_then(Value::as_str).map(str::trim) == Some(old.a.trim()) { address.remove(key); }
-                }
-            }
+        if full_only && (field.a.trim().is_empty() || field.a.trim() == old.a.trim()) {
+            parts.insert(0, json!({"@type":"AddressComponent","kind":"name","value":old.a}));
         }
         address.insert("components".into(), json!(parts));
+    }
+    if edited {
+        address.remove("full");
+        address.remove("fullAddress");
     }
 }
 
@@ -1249,6 +1249,34 @@ mod tests {
     }
 
     #[test]
+    fn changing_a_structured_address_discards_both_old_formatted_values() {
+        let original = json!({"addresses":{"postal":{
+            "street":"Old Road","locality":"Paris","full":"Old Road, Paris",
+            "fullAddress":"Old Road, Paris","label":"Home"
+        }}});
+        let (form, mut fields) = editor_of(Some(&original));
+        fields.iter_mut().find(|f| f.section == "address").unwrap().a = "New Road".into();
+        let mut patch = build_card(Some(&original), &form, &fields).unwrap();
+        patch_contact(&original, &mut patch);
+        assert_eq!(Value::Object(patch), json!({
+            "addresses/postal/street":"New Road","addresses/postal/full":null,"addresses/postal/fullAddress":null
+        }));
+    }
+
+    #[test]
+    fn renaming_a_contact_clears_the_old_sort_as() {
+        let original = json!({"name":{"full":"Ada Example","components":[
+            {"kind":"given","value":"Ada"},{"kind":"surname","value":"Example"}
+        ],"sortAs":{"surname":"Example"}}});
+        let (mut form, fields) = editor_of(Some(&original));
+        form.surname = "Updated".into();
+        let mut patch = build_card(Some(&original), &form, &fields).unwrap();
+        patch_contact(&original, &mut patch);
+        assert_eq!(patch["name/full"], "Ada Updated");
+        assert_eq!(patch.get("name/sortAs"), Some(&Value::Null));
+    }
+
+    #[test]
     fn structured_edits_keep_original_components_and_patch_only_edited_properties() {
         let original = json!({
             "name":{"full":"Lovelace, Ada","isOrdered":true,"sortAs":{"surname":"Lovelace"},"components":[
@@ -1279,6 +1307,7 @@ mod tests {
             "addresses/a/components": addresses,
             "name/components": name,
             "name/full": "Lovelace, Augusta",
+            "name/sortAs": null,
             "phones/p~11/number": "5550101"
         }));
     }

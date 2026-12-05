@@ -591,14 +591,10 @@ fn parsed_calendar(response: &Value, blob: &str) -> Result<Vec<Value>, String> {
 }
 
 const MAX_IMPORT_ITEMS: usize = 20_000;
-const MAX_IMPORT_RULES: usize = 128;
-const MAX_IMPORT_OVERRIDES: usize = 4096;
 
 /// Reject oversized calendars before cloning parsed data or building the preview.
 pub fn validate_calendar<'a>(items: impl IntoIterator<Item = &'a Value>) -> Result<Vec<&'a Value>, String> {
     let mut out = Vec::new();
-    let mut total_rules = 0;
-    let mut total_overrides = 0;
     for e in items {
         if out.len() == MAX_IMPORT_ITEMS { return Err(format!("The calendar contains more than {MAX_IMPORT_ITEMS} items. Split it into smaller calendars.")); }
         let rules = recurrence::rules(e).iter().chain(e["excludedRecurrenceRules"].as_array().into_iter().flatten());
@@ -608,11 +604,6 @@ pub fn validate_calendar<'a>(items: impl IntoIterator<Item = &'a Value>) -> Resu
             recurrence::SELECTORS.iter().any(|k| r[*k].as_array().is_some_and(|a| a.len() > recurrence::MAX_SELECTOR_ENTRIES))
         }) {
             return Err("A calendar item has too many recurrence rules, selectors or exceptions.".into());
-        }
-        total_rules += count;
-        total_overrides += overrides;
-        if total_rules > MAX_IMPORT_RULES || total_overrides > MAX_IMPORT_OVERRIDES {
-            return Err("The calendar contains too many recurrence rules or exceptions. Split it into smaller calendars.".into());
         }
         out.push(e);
     }
@@ -896,17 +887,11 @@ pub fn refresh_feed(c: &Client, sub: &Value) -> Result<usize, String> {
     }
     if !unlink.is_empty() { failed.extend(c.update("CalendarEvent/set", &acc, unlink)?.1); }
     // still in the feed: take what the feed changed
-    const FEED: [&str; 10] = ["title", "description", "start", "duration", "timeZone", "showWithoutTime", "locations", "recurrenceRules", "recurrenceRule", "status"];
     let mut changes = vec![];
     for f in &feed {
         let Some(uid) = f["uid"].as_str() else { continue };
         let Some(cur) = have.iter().find(|e| e["uid"] == uid && e["calendarIds"].as_object().is_some_and(|o| o.len() == 1)) else { continue };
-        let clean = sanitize_feed(f, &raw);
-        let mut patch = Map::new();
-        for k in FEED {
-            let (a, b) = (clean.get(k).cloned().unwrap_or(Value::Null), cur.get(k).cloned().unwrap_or(Value::Null));
-            if a != b && !(k == "recurrenceRules" && recurrence::same_rules(&a, &b)) { patch.insert(k.into(), a); }
-        }
+        let patch = feed_patch(f, cur, &raw);
         if !patch.is_empty() { changes.push((cur["id"].as_str().unwrap_or("").to_string(), Value::Object(patch))); }
     }
     if !changes.is_empty() { failed.extend(c.update("CalendarEvent/set", &acc, changes)?.1); }
@@ -920,6 +905,16 @@ pub fn refresh_feed(c: &Client, sub: &Value) -> Result<usize, String> {
     if made < want { failed.push(err.unwrap_or_else(|| format!("{} events not added", want - made))); }
     if !failed.is_empty() { return Err(refresh_error(&failed)); }
     Ok(made)
+}
+
+fn feed_patch(incoming: &Value, current: &Value, cal: &str) -> Map<String, Value> {
+    const FIELDS: [&str; 10] = ["title", "description", "start", "duration", "timeZone", "showWithoutTime", "locations", "recurrenceRules", "recurrenceRule", "status"];
+    let clean = sanitize_feed(incoming, cal);
+    FIELDS.into_iter().filter_map(|key| {
+        let (a, b) = (&clean[key], &current[key]);
+        let recurrence = matches!(key, "recurrenceRule" | "recurrenceRules");
+        (a != b && !(recurrence && recurrence::same_rules(a, b))).then(|| (key.into(), a.clone()))
+    }).collect()
 }
 
 const FEED_MAX_BYTES: u64 = 20_000_000;
@@ -1273,6 +1268,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recurring_calendar_feeds_are_limited_per_item() {
+        let overrides = (0..32).map(|i| {
+            let day = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() + chrono::Duration::days(i);
+            (format!("{day}T10:00:00"), json!({"excluded":true}))
+        }).collect::<Map<_, _>>();
+        let events: Vec<_> = (0..160).map(|i| json!({
+            "@type":"Event", "uid":format!("event-{i}"), "start":"2026-12-01T10:00:00",
+            "recurrenceRules":[{"frequency":"daily"}], "recurrenceOverrides":overrides
+        })).collect();
+        let group = json!({"parsed":{"blob":[{"@type":"Group","entries":events}]}});
+        assert_eq!(parsed_calendar(&group, "blob").unwrap(), events);
+    }
+
+    #[test]
+    fn feed_refresh_normalizes_singular_recurrence_rules() {
+        let feed = json!({"start":"2026-12-01T10:00:00", "recurrenceRule":{
+            "frequency":"weekly", "byDay":[{"day":"mo"},{"day":"we"}]
+        }});
+        let mut current = sanitize_feed(&feed, "shared");
+        current["recurrenceRule"] = json!({
+            "@type":"RecurrenceRule","frequency":"weekly","interval":1,"byDay":[{"day":"we"},{"day":"mo"}]
+        });
+        assert!(feed_patch(&feed, &current, "shared").is_empty());
+        current["recurrenceRule"]["interval"] = json!(2);
+        assert_eq!(feed_patch(&feed, &current, "shared")["recurrenceRule"], feed["recurrenceRule"]);
+    }
+
+    #[test]
     fn calendar_complexity_is_checked_after_flattening_and_missing_replies_are_errors() {
         let event = json!({"@type": "Event", "start": "2026-12-01T10:00:00"});
         assert_eq!(validate_calendar(std::iter::repeat_n(&event, 20_000)).unwrap().len(), 20_000);
@@ -1284,9 +1307,6 @@ mod tests {
         let mut too_many_overrides = event.clone();
         too_many_overrides["recurrenceOverrides"] = Value::Object((0..=recurrence::MAX_OVERRIDES).map(|i| (i.to_string(), json!({}))).collect());
         assert!(validate_calendar([&too_many_overrides]).unwrap_err().contains("exceptions"));
-        let mut with_rule = event;
-        with_rule["recurrenceRules"] = json!([{"frequency":"yearly"}]);
-        assert!(validate_calendar(std::iter::repeat_n(&with_rule, MAX_IMPORT_RULES + 1)).unwrap_err().contains("Split"));
         assert!(method_body(&[], "CalendarEvent/parse").unwrap_err().contains("parse result"));
         let empty = Client::fake("https://example.test", "a", &[CAL], |_| Ok(vec![]));
         assert!(import_events(&empty, "target", vec![], true).err().unwrap().contains("no method responses"));

@@ -176,6 +176,8 @@ fn days_in_month(d: NaiveDate) -> u32 {
 }
 fn nth_name(n: i64) -> &'static str { match n { -1 => "last", 1 => "first", 2 => "second", 3 => "third", _ => "fourth" } }
 
+pub(super) const GRANT_REVOKED: &str = "You no longer have access to this shared calendar. Your edits are still here.";
+
 pub struct Editor {
     initial: Option<Form>,
     event: Option<Value>,
@@ -231,6 +233,7 @@ pub struct Editor {
     ptr: (f32, f32),
     pub error: Option<String>,
     pub busy: bool,
+    grant_revoked: bool,
     /// The save waits for the answer of which occurrences.
     pending: Option<Out>,
     today: NaiveDate,
@@ -250,6 +253,16 @@ fn plain(label: &str, text: &str) -> FramedField {
 impl Editor {
     pub fn event_id(&self) -> Option<&str> { self.event.as_ref()?.get("id")?.as_str() }
 
+    pub(super) fn set_grant_revoked(&mut self, revoked: bool) -> bool {
+        if self.grant_revoked == revoked { return false; }
+        self.grant_revoked = revoked;
+        if revoked { self.pending = None; }
+        true
+    }
+
+    pub(super) fn grant_revoked(&self) -> bool { self.grant_revoked }
+    fn can_save(&self) -> bool { !self.busy && !self.grant_revoked }
+
     fn base(cals: &[Value], me: Vec<String>) -> Editor {
         let list: Vec<(String, String, Rgb)> = cals.iter().filter(|c| ce::writable(c, false) && c["_shared"] != true || (c["_shared"] == true && ce::writable(c, false)))
             .map(|c| (c["id"].as_str().unwrap_or("").to_string(), ce::calendar_label(c), super::calendar_page::color_of(cals, c["id"].as_str().unwrap_or("")))).collect();
@@ -265,7 +278,7 @@ impl Editor {
             start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()).with_time_list(time_list()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()).with_time_list(time_list()),
             tz: None, repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None,
             me, first_weekday: 0, focus: Foc::Title, drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(), until_r: Rect::default(),
-            area: Rect::default(), ptr: (0.0, 0.0), error: None, busy: false, pending: None,
+            area: Rect::default(), ptr: (0.0, 0.0), error: None, busy: false, grant_revoked: false, pending: None,
             today: NaiveDate::default(), act: EdAct::None,
         }
     }
@@ -386,7 +399,7 @@ impl Editor {
     /// What the editor holds, for the automation channel.
     pub fn summary(&self) -> Value {
         let f = self.form();
-        serde_json::json!({"title": f.title, "start": f.start.to_string(), "end": f.end.to_string(), "repeat": f.repeat, "calendar": f.calendar, "guests": f.attendees.len(), "reminders": f.rows.len()})
+        serde_json::json!({"title": f.title, "start": f.start.to_string(), "end": f.end.to_string(), "repeat": f.repeat, "calendar": f.calendar, "guests": f.attendees.len(), "reminders": f.rows.len(), "grant_revoked": self.grant_revoked})
     }
 
     pub fn request_save(&mut self) { self.act = EdAct::Save; }
@@ -476,7 +489,7 @@ impl Editor {
 
     /// The save the window runs: None while an address is still being typed wrong.
     pub fn save_out(&mut self) -> Option<Out> {
-        if !self.guest_tf.text().trim().is_empty() && !self.add_guest() { return None; }
+        if !self.can_save() || (!self.guest_tf.text().trim().is_empty() && !self.add_guest()) { return None; }
         self.error = None;
         Some(self.out())
     }
@@ -726,7 +739,7 @@ impl Editor {
         self.cust = Some(c);
     }
 
-    fn deletable(&self) -> bool { self.event.is_some() }
+    fn deletable(&self) -> bool { self.event.is_some() && !self.grant_revoked }
 
     fn send_label(&self) -> &'static str { "Save" }
 
@@ -817,7 +830,7 @@ impl Editor {
         match p {
             EHit::Cancel => return self.finish(EdAct::Close),
             EHit::Save => return self.finish(EdAct::Save),
-            EHit::Delete => { if let Some(id) = self.occ_id.clone() { return self.finish(EdAct::Delete(id)); } }
+            EHit::Delete => { if let Some(id) = self.occ_id.clone().filter(|_| self.deletable()) { return self.finish(EdAct::Delete(id)); } }
             EHit::Send => self.send = !self.send,
             EHit::AllDay => { let on = !self.all_day.on(); self.set_all_day(on); }
             EHit::RemoveReminder(i) => { self.touch_reminders(); if i < self.rows.len() { self.rows.remove(i); } }
@@ -1141,7 +1154,7 @@ impl Editor {
         let td = date_of(today);
         let n_rows = self.rows.len().max(1);
         let body_h = 24.0 + 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + NOTES_H + 24.0
-            + if self.error.is_some() { 24.0 } else { 0.0 };
+            + if self.grant_revoked || self.error.is_some() { 24.0 } else { 0.0 };
         p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
         let c0 = overlay::dialog_card(W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
         let card = Rect::new(c0.x + win.x, win.y + (win.h - c0.h) * 0.5, c0.w, c0.h);
@@ -1227,7 +1240,8 @@ impl Editor {
         self.notes.draw_bars(p, pal, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), false);
         self.hits.push((EHit::Notes, nr));
         y = nr.bottom() + GAP;
-        if let Some(e) = &self.error {
+        let error = if self.grant_revoked { Some(GRANT_REVOKED) } else { self.error.as_deref() };
+        if let Some(e) = error {
             p.text(Face::Ui, m.text_small, x0, y + 8.0, e, if pal.dark { [0xff, 0x99, 0xa4] } else { pal.danger }, iw);
         }
         // the footer
@@ -1248,9 +1262,14 @@ impl Editor {
         let cw = overlay::dialog_button_w(p, "Cancel");
         let cancel = Rect::new(save.x - 8.0 - cw, by, cw, 32.0);
         overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(EHit::Cancel), self.pressed == Some(EHit::Cancel));
-        if self.busy { overlay::draw_dialog_button_disabled(p, pal, save, "Saving\u{2026}", true); } else { overlay::draw_dialog_button(p, pal, save, label, true, self.hover == Some(EHit::Save), self.pressed == Some(EHit::Save)); }
+        if self.can_save() {
+            overlay::draw_dialog_button(p, pal, save, label, true, self.hover == Some(EHit::Save), self.pressed == Some(EHit::Save));
+            self.hits.push((EHit::Save, save));
+        } else {
+            let disabled = if self.busy { "Saving\u{2026}" } else { label };
+            overlay::draw_dialog_button_disabled(p, pal, save, disabled, true);
+        }
         self.hits.push((EHit::Cancel, cancel));
-        self.hits.push((EHit::Save, save));
         // popups last
         for pk in [&self.start, &self.end] {
             if pk.is_open() && self.cust.is_none() {
