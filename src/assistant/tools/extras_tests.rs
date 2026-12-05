@@ -342,11 +342,12 @@ fn live_round3_automatic_requires_approval() {
     let r = fixture_method(&alice, cap, "Email/import", json!({"emails":{"m":{"blobId":blob, "mailboxIds":{inbox:true}}}}));
     let imported = Imported(&alice, r["created"]["m"]["id"].as_str().unwrap().into());
     let id = imported.1.clone();
+    let prior_approvals = decline.asked().len();
     for patch in [json!({"mailboxIds": {trash:true}}),
         json!({format!("mailboxIds/{inbox}"):null, format!("mailboxIds/{trash}"):true})] {
         assert!(tool(&auto, "jmap_request", json!({"calls":[{"name":"Email/set", "args":{
             "accountId": alice.account, "update": {id.clone():patch}}}]})).unwrap().contains("read-only"));
-        assert!(decline.asked().is_empty());
+        assert_eq!(decline.asked().len(), prior_approvals);
         let r = fixture_method(&alice, cap, "Email/get", json!({"ids":[id], "properties":["mailboxIds"]}));
         assert_eq!(r["list"][0]["mailboxIds"], json!({inbox:true}));
     }

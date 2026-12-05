@@ -131,6 +131,7 @@ fn live_files_parity() {
 #[ignore = "requires loopback Stalwart and 40 MiB of available temporary upload quota on alice"]
 fn live_large_eml() {
     let client = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
+    store(fetch_nodes(&client).expect("read Files capability before creating the fixture"));
     let acc = client.account_for(CAP);
     let draft = draft18();
     let tag = format!("v32-files-alice-{}", chrono::Utc::now().timestamp_millis());
