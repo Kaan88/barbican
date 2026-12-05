@@ -107,7 +107,8 @@ struct Passage {
 
 #[derive(Default)]
 struct LinkSources {
-    members: HashMap<MessageId, (Option<String>, Option<bool>)>,
+    members: HashMap<MessageId, Option<bool>>,
+    observed_blocked: std::collections::HashSet<MessageId>,
     unresolved: bool,
 }
 
@@ -116,10 +117,55 @@ fn combine_policy(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 }
 
 impl LinkSources {
-    fn record(&mut self, identity: MessageId, row: Option<String>, verdict: Option<bool>) {
-        let (old_row, old_verdict) = self.members.entry(identity).or_default();
-        if row.is_some() { *old_row = row; }
-        *old_verdict = combine_policy(*old_verdict, verdict);
+    fn track(&mut self, identity: MessageId) {
+        let blocked = self.observed_blocked.contains(&identity);
+        self.members.entry(identity).or_insert(blocked.then_some(true));
+    }
+
+    fn observe(&mut self, identity: MessageId, verdict: Option<bool>) {
+        let blocked = verdict != Some(false);
+        if let Some(old) = self.members.get_mut(&identity) {
+            *old = combine_policy(*old, Some(blocked));
+        } else if blocked {
+            self.observed_blocked.insert(identity);
+        }
+    }
+
+    fn record(&mut self, identity: MessageId, verdict: Option<bool>) {
+        self.track(identity.clone());
+        self.observe(identity, verdict);
+    }
+
+    fn merge(&mut self, sources: tools::MailSources) {
+        self.unresolved |= sources.unresolved;
+        for identity in sources.ids { self.track(identity); }
+        for (identity, verdict) in sources.messages { self.record(identity, verdict); }
+    }
+
+    fn blocked(&self) -> bool {
+        self.unresolved || self.members.values().any(|verdict| *verdict != Some(false))
+    }
+
+    fn message_blocked(&self, identity: &MessageId) -> bool {
+        self.observed_blocked.contains(identity) || self.members.get(identity).is_some_and(|verdict| *verdict != Some(false))
+    }
+
+    fn draft_original(&mut self, id: MessageId, message: Result<Value, String>) -> Result<Value, String> {
+        self.record(id.clone(), message.as_ref().ok().and_then(message_links_off));
+        message.map(|mut message| {
+            if self.message_blocked(&id) {
+                if !message["keywords"].is_object() { message["keywords"] = json!({}); }
+                message["keywords"]["$phishing"] = json!(true);
+            }
+            message
+        })
+    }
+
+    fn finish_check(&mut self, checked: tools::MailSources) -> bool {
+        let complete = checked.messages.len() == self.members.len()
+            && checked.messages.iter().all(|(identity, _)| self.members.contains_key(identity));
+        self.merge(checked);
+        !complete || self.blocked()
     }
 }
 
@@ -271,8 +317,7 @@ impl Panel {
     fn event(&mut self, event: AnswerEvent) {
         let event = match event {
             AnswerEvent::MailContext(sources) => {
-                self.log.sources.unresolved |= sources.unresolved;
-                for (message, off) in sources.messages { self.log.sources.record(message, None, off); }
+                self.log.sources.merge(sources);
                 return;
             }
             AnswerEvent::Approval(mut card) if !self.accepts_approval() => {
@@ -282,10 +327,7 @@ impl Panel {
             event => event,
         };
         if let AnswerEvent::Step { result, .. } = &event {
-            self.log.sources.unresolved |= result.mail_sources.unresolved;
-            for (message, off) in &result.mail_sources.messages {
-                self.log.sources.record(message.clone(), None, *off);
-            }
+            self.log.sources.merge(result.mail_sources.clone());
             if let Some(target) = &result.draft_target {
                 self.reply = Some(target.clone());
             }
@@ -549,7 +591,20 @@ fn approval_event(description: &str, opts: tools::Approve<'_>) -> (AnswerEvent, 
 impl tools::Host for UiHost {
     fn refuse(&self, message: &str) { self.emit(AnswerEvent::Error(message.into())); }
 
-    fn mail_prepared(&self, sources: tools::MailSources) { self.emit(AnswerEvent::MailContext(sources)); }
+    fn mail_prepared(&self, sources: tools::MailSources) {
+        let chat = self.log_id.clone();
+        let generation = self.generation;
+        post::hop(move |shell, _| {
+            if app::is_current(generation) && Arc::ptr_eq(&shell.ai.log.id, &chat) {
+                shell.ai.log.sources.merge(sources);
+            }
+        });
+    }
+
+    fn source_links_blocked(&self, message: &MessageId) -> bool {
+        let message = message.clone();
+        self.on_window(move |shell, _| Ok(shell.ai.log.sources.message_blocked(&message))).unwrap_or(true)
+    }
 
     fn mail_changed(&self, change: tools::mail::MailChange) {
         let Some(mail) = self.undo_source.clone() else { return; };
@@ -617,9 +672,7 @@ impl Shell {
         if !self.ai.run.as_mut().is_some_and(Run::begin_navigation) { return Ok(Navigation::Deferred); }
         let result = self.ai_navigate(cx, target);
         if let (Ok(()), NavigationTarget::Message(message)) = (&result, target) {
-            let row = ai_message_row(message, &self.ai_sources());
-            let verdict = row.as_deref().and_then(|row| self.ai_message_policy(row));
-            self.ai.log.sources.record(message.clone(), row, verdict);
+            self.ai.log.sources.track(message.clone());
         }
         if let Some(run) = &mut self.ai.run { run.end_navigation(); }
         result.map(|()| Navigation::Opened)
@@ -692,6 +745,7 @@ impl Shell {
     }
 
     fn ai_clear_focus(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai_cancel_link_check();
         self.ai_close_settings_popover();
         let owned_ime = self.ai_release_focus();
         crate::ui::textin::cancel_area(cx, &mut self.ai.prompt);
@@ -944,30 +998,48 @@ impl Shell {
     }
 
     pub(super) fn ai_note_link_policy(&mut self, row: &str, verdict: Option<bool>) {
-        if verdict.is_none() || self.ai.log.sources.members.is_empty() { return; }
         let Some(identity) = self.ai_link_identity(row, &self.ai_sources()) else { return; };
-        if let Some((_, known)) = self.ai.log.sources.members.get_mut(&identity) {
-            *known = combine_policy(*known, verdict);
+        self.ai.log.sources.observe(identity, verdict);
+    }
+
+    pub(super) fn ai_link_refetch_origin(&self, row: &str) -> Option<(Arc<()>, MessageId)> {
+        Some((self.ai.log.id.clone(), self.ai_link_identity(row, &self.ai_sources())?))
+    }
+
+    pub(super) fn ai_note_link_refetch(&mut self, origin: Option<(Arc<()>, MessageId)>, message: &Value) {
+        if let Some((_, id)) = origin.filter(|(chat, _)| Arc::ptr_eq(chat, &self.ai.log.id)) {
+            self.ai.log.sources.observe(id, message_links_off(message));
         }
     }
 
-    fn ai_link_off(&self) -> bool {
-        let chat = &self.ai.log.sources;
-        if chat.unresolved { return true; }
-        if chat.members.is_empty() { return false; }
+    pub(super) fn ai_copy_observer(&self) -> impl Fn(&jmap::Client, &crate::copymsg::Place, &str, &Value) + Send + Sync + 'static {
+        let chat = self.ai.log.id.clone();
+        let generation = app::session_gen();
+        move |client, place, id, message| {
+            let verdict = message_links_off(message);
+            if verdict == Some(false) { return; }
+            let chat = chat.clone();
+            let id = MessageId { login: Login::id_for(client), account: place.account.clone(), id: id.into() };
+            post::hop(move |shell, _| {
+                if app::is_current(generation) && Arc::ptr_eq(&shell.ai.log.id, &chat) {
+                    shell.ai.log.sources.observe(id, verdict);
+                }
+            });
+        }
+    }
+
+    pub(super) fn ai_note_list_policy(&mut self) {
         let sources = self.ai_sources();
-        chat.members.iter().any(|(identity, (stored_row, observed))| {
-            if *observed == Some(true) { return true; }
-            let canonical = if self.demo { None } else { ai_message_row(identity, &sources) };
-            let qualified = sources.iter().find(|(_, client)| Login::id_for(client) == identity.login)
-                .map(|(user, client)| crate::unified::row_id(user,
-                    (client.account != identity.account).then_some(identity.account.as_str()), &identity.id));
-            let current = self.reader.guard.current();
-            let latest = [current, stored_row.as_deref(), canonical.as_deref(), qualified.as_deref()].into_iter().flatten()
-                .filter(|row| self.ai_link_identity(row, &sources).as_ref() == Some(identity))
-                .filter_map(|row| self.ai_message_policy(row)).reduce(|a, b| a || b);
-            combine_policy(*observed, latest).unwrap_or(true)
-        })
+        let mut observations = Vec::new();
+        mail::visit_list_messages(|row, message| {
+            let verdict = message_links_off(message);
+            if verdict != Some(false) {
+                if let Some(identity) = self.ai_link_identity(row, &sources) {
+                    observations.push((identity, verdict));
+                }
+            }
+        });
+        for (identity, verdict) in observations { self.ai.log.sources.observe(identity, verdict); }
     }
 
     fn ai_record_turn_source(&mut self, sources: &Sources) {
@@ -984,7 +1056,7 @@ impl Shell {
         });
         let latest = (current.as_ref() == Some(&identity)).then(|| self.ai_message_policy(row)).flatten();
         let off = combine_policy(latest, saved);
-        self.ai.log.sources.record(identity, Some(row.to_owned()), off);
+        self.ai.log.sources.record(identity, off);
     }
 
     fn ai_send(&mut self, cx: &mut Cx<'_, Msg>) {

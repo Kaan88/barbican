@@ -87,6 +87,25 @@ record.
   assertions and seven visual probes at 100% without foreground activation.
   Review captures are in `../review/img/v35-aitext/round3/`.
 
+### v35-aitext fourth review
+
+- Each chat remembers the worst observed verdict per login, account and message. Trusted
+  transcript link gestures check current keywords in account batches, and a newer gesture
+  or an expired request cancels activation. A failed check, opaque blob, attachment parse
+  or memory note of unknown origin blocks links for that chat.
+- Verdicts land as soon as a tool reads mail. Unified inbox observations survive folder
+  changes, copy observes the source read, and flagged raw query IDs stay blocked. Assistant
+  drafts carry the original's block through the composer and saved draft.
+- Load full message installs and caches the new body with its refetched verdict. The
+  pre-request verdict and body-only cache update were also present at dfca648.
+- AccessKit reuses the assistant's shared text-node templates. The pinned toolkit still
+  requires all reachable nodes in each frame, so submitting the frame copies each text
+  value once. The toolkit needs an API to retain an unchanged node by ID.
+- Release built without warnings. Five private-desktop screens passed 81 interaction
+  assertions and seven visual probes at 100% without foreground activation.
+  Review captures are in `../review/img/v35-aitext/round4/`.
+- The full Rust suite passed 2,403 unit tests and two integration tests, with 47 ignored.
+
 ## v35 menu and focus lane (partial)
 
 - Address overflow items and keyboard routing now belong to `RowControls::more_items_full`; the

@@ -7,6 +7,9 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Assistant links verify current message keywords on each activation and remember blocked
+  sources for the chat. Loading a long message also applies and caches its updated link policy.
+
 - Assistant link checks account for attachment calendar parses, quoted mail and current unified
   inbox flags. Transcript redaction preserves selections in unaffected paragraphs, and AccessKit
   focus reveals offscreen tool results.

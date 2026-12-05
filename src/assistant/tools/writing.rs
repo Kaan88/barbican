@@ -238,6 +238,10 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     // editor, so this reuses normal quoting, reply-all and attachment handling without
     // changing whatever the user has open on the UI thread.
     let defaults = compose::start_for_login(kind, original.as_ref(), &t.client.username, &mine, t.client.login_key());
+    if original.as_ref().is_some_and(|mail| mail::message_links_off(mail) != Some(false))
+        || thread.as_ref().is_some_and(|message| ctx.host.source_links_blocked(message)) {
+        compose::keep_source_links_off();
+    }
     let body = str_arg(a, "body");
     if !body.is_empty() {
         let mut doc = rte::doc();
@@ -299,10 +303,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     } else {
         let roles = t.send(ctx, false, || t.client.role_ids())?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
-        let mut email = jmap::build_email_object(&message, &ident, drafts, true, &t.client.username)?;
-        if original.as_ref().is_some_and(|mail| mail::message_links_off(mail) != Some(false)) {
-            email["keywords"]["$phishing"] = json!(true);
-        }
+        let email = jmap::build_email_object(&message, &ident, drafts, true, &t.client.username)?;
         details = Some(prepared_details(&email, &message, &extra));
         if intent == Intent::Send { links = html_link_details(&email); }
         calls.push(json!(["Email/set", {"accountId": t.account, "create": {"d": email}}, "e"]));
@@ -329,6 +330,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         "identity": message.identity_id, "from": message.from,
         "to": fields.to, "cc": fields.cc, "bcc": fields.bcc, "subject": fields.subject,
         "original": original, "details": details, "htmlLinks": links, "calls": calls,
+        "sourceLinksOff": message.keywords.iter().any(|keyword| keyword == "$phishing"),
         "answering": message.answering, "forwarding": message.forwarding,
     });
     Ok(description)

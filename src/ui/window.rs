@@ -1530,6 +1530,7 @@ impl Shell {
     /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
     /// first page comes from the demo at once or from the server on a worker.
     fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
+        self.ai_note_list_policy();
         self.store_left_list();
         let load = mail::start_list(filter);
         crate::search_ui::highlight_query(self.searching.as_deref().unwrap_or_default());
@@ -1545,6 +1546,7 @@ impl Shell {
 
     /// A new list's first page is in the list state: the rows from the top.
     fn list_landed(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai_note_list_policy();
         self.mlist.replace(mail::list_rows());
         self.want_search_snippets();
         if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
@@ -1553,6 +1555,7 @@ impl Shell {
 
     /// The same list changed (a page, a sync, a mark): the rows again, the place kept.
     fn list_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai_note_list_policy();
         if self.tab != Tab::All { if let Some(id) = self.reader.guard.current() { mail::keep_listed(id); } }
         self.mlist.rebuild(mail::list_rows());
         self.want_search_snippets();

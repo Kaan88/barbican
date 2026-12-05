@@ -249,6 +249,7 @@ impl Shell {
         let original = p.get("original").filter(|m| m.is_object());
         let (me, _) = self.compose_login();
         let mut opening = compose::start_for_login(kind, original, &me, &crate::identity_addresses(), &self.rec_account());
+        if p["sourceLinksOff"] == true { compose::keep_source_links_off(); }
         let str_ = |k| p[k].as_str().unwrap_or_default().to_owned();
         opening.to = str_("to");
         opening.cc = str_("cc");

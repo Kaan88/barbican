@@ -1,6 +1,7 @@
 //! AccessKit nodes and action routing for the assistant panel.
 use super::*;
 use mdshared_ui::a11y::accesskit::{Node, NodeId};
+use std::rc::Rc;
 
 pub(super) struct Stamp {
     revision: u64,
@@ -14,13 +15,23 @@ pub(super) struct Stamp {
 
 pub(super) struct Nodes {
     entries: Vec<(NodeId, Node)>,
+    text_entries: Vec<(NodeId, Rc<Node>, Rect)>,
     region: NodeId,
     focus: Option<NodeId>,
 }
 
 impl Nodes {
-    fn add_to(&self, tree: &mut mdshared_ui::a11y::Tree) -> (NodeId, Option<NodeId>) {
+    fn add_to(&self, tree: &mut mdshared_ui::a11y::Tree, #[cfg(test)] clones: &mut usize) -> (NodeId, Option<NodeId>) {
         for (id, node) in &self.entries { tree.add(*id, node.clone()); }
+        for (id, template, rect) in &self.text_entries {
+            // Tree::end requires every reachable child in every frame. Keep the shared
+            // template until this boundary so the value is only copied once per frame.
+            let mut node = template.as_ref().clone();
+            #[cfg(test)]
+            { *clones += usize::from(node.value().is_some()); }
+            node.set_bounds(mdshared_ui::a11y::bounds(*rect));
+            tree.add(*id, node);
+        }
         (self.region, self.focus)
     }
 }
@@ -113,7 +124,7 @@ impl Panel {
         if self.view.a11y_nodes.is_none() {
             self.view.a11y_nodes = Some(self.build_accessibility_nodes(panel, focused, disabled));
         }
-        self.view.a11y_nodes.as_ref().unwrap().add_to(tree)
+        self.view.a11y_nodes.as_ref().unwrap().add_to(tree, #[cfg(test)] &mut self.view.a11y_text_clones)
     }
 
     fn build_accessibility_nodes(&mut self, panel: Rect, focused: bool, disabled: bool) -> Nodes {
@@ -125,6 +136,7 @@ impl Panel {
         let text_node_builds = &mut view.a11y_text_builds;
         view.accessible.clear();
         let mut entries = Vec::new();
+        let mut text_entries = Vec::new();
         let mut actual_focus = None;
         let mut add = |author: &str, node, hit, row| {
             let id = a11y::id(author);
@@ -165,20 +177,21 @@ impl Panel {
                     let make_node = || {
                         #[cfg(test)]
                         { *text_node_builds.entry(entry.id).or_default() += 1; }
-                        a11y::text(text, &text_author, Rect::default())
+                        Rc::new(a11y::text(text, &text_author, Rect::default()))
                     };
                     let uncached = std::cell::OnceCell::new();
                     let cached = semantics.map_or(&uncached, |row| &row.accessibility_text);
-                    let mut node = cached.get_or_init(make_node).clone();
-                    node.set_bounds(a11y::bounds(visible));
-                    content.push(add(&text_author, node, None, None));
+                    let id = a11y::id(&text_author);
+                    text_entries.push((id, Rc::clone(cached.get_or_init(make_node)), visible));
+                    content.push(id);
                     if let Some(semantics) = semantics {
                         for (piece, id, name) in &semantics.links {
                             let (piece, id) = (*piece, *id);
                             let hit = Hit::Link(index, piece, id);
                             let link_author = format!("{author}.link.{piece}.{id}");
                             let rect = view.hit_rects.iter().find_map(|(h, rect)| (*h == hit).then_some(*rect));
-                            let link = a11y::link(name, &link_author, rect.unwrap_or_default(), disabled || rect.is_none());
+                            let mut link = a11y::link(name, &link_author, rect.unwrap_or_default(), disabled || rect.is_none());
+                            link.remove_action(Action::Click);
                             content.push(add(&link_author, link, Some(hit), Some(entry.id)));
                         }
                     }
@@ -250,7 +263,7 @@ impl Panel {
         let mut node = a11y::group("Assistant conversation", "assistant.panel", panel, children);
         node.set_role(Role::Region);
         let region = add("assistant.panel", node, None, None);
-        Nodes { entries, region, focus: actual_focus }
+        Nodes { entries, text_entries, region, focus: actual_focus }
     }
 }
 
@@ -311,16 +324,8 @@ impl Shell {
                 self.ai.view.focus = Some(hit);
                 if hit == Hit::Transcript { self.ai_enter_transcript(); }
             }
-            Action::Click if !card_action(hit) && self.ai.view.control_visible(hit) => {
-                if let Hit::Link(index, piece, id) = hit {
-                    if let Some(row) = row_id.and_then(|id| self.ai_rich_row(id)) {
-                        if let Some(href) = self.ai.view.links.iter().find_map(|(h, href)| (*h == Hit::Link(index, piece, id)).then(|| href.clone())) {
-                            self.ai_rich_link(cx, row, rich::Target::Link { piece, id }, &href);
-                        }
-                    }
-                } else {
-                    self.ai_click(cx, hit);
-                }
+            Action::Click if !card_action(hit) && !matches!(hit, Hit::Link(..)) && self.ai.view.control_visible(hit) => {
+                self.ai_click(cx, hit);
             }
             Action::SetValue if hit == Hit::Prompt => {
                 if let Some(ActionData::Value(value)) = &req.data { self.ai.prompt.set_text(value); }

@@ -181,8 +181,8 @@ impl BodyCache {
         let k = (account.to_string(), id.to_string());
         let Some((v, old)) = self.bodies.get_mut(&k) else { return };
         let m = Arc::make_mut(v);
-        for key in ["bodyValues", "__cidBodyValues", "__bodyLimit"] {
-            if !full[key].is_null() { m[key] = full[key].clone(); }
+        for key in ["bodyValues", "__cidBodyValues", "__bodyLimit", "keywords", "__unknownBodyPolicy", "__bodyLinksOff"] {
+            if let Some(value) = full.get(key) { m[key] = value.clone(); }
         }
         let w = weight(m);
         self.bytes = self.bytes + w - *old;

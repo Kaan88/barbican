@@ -591,6 +591,38 @@ pub fn fetch_full_body(c: &Client, id: &str, m: &Value) -> Result<(Value, crate:
     Ok((m, prepared))
 }
 
+pub(crate) fn full_body_current(prepared: crate::Prepared, message: &Value, allow: bool, carried: bool) -> crate::Current {
+    crate::current_for(prepared, allow, crate::ui::actions::links_off_at_open(message, carried))
+}
+
+#[cfg(test)]
+#[test]
+fn load_full_message_uses_the_new_verdict_and_keeps_it_when_reopened() {
+    let original = serde_json::json!({"id":"long","keywords":{"$seen":true},"htmlBody":[{"partId":"1","type":"text/html"}],
+        "bodyValues":{"1":{"value":"cut","isTruncated":true}}});
+    let client = Client::fake("https://reader-policy.example.test", "a", &[], |calls| {
+        let call = &calls[0];
+        assert_eq!(call[0], "Email/get");
+        assert_eq!(call[1]["properties"], serde_json::json!(["id","bodyValues","keywords"]));
+        Ok(vec![serde_json::json!([call[0], {"accountId":"a","list":[{"id":"long","keywords":{"$phishing":true},
+            "bodyValues":{"1":{"value":"<a href=\"https://example.test\">Full body</a>"}}}]}, call[2]])])
+    });
+    assert!(!crate::ui::actions::links_off_at_open(&original, false));
+    let (full, prepared) = fetch_full_body(&client, "long", &original).unwrap();
+    let page = full_body_current(prepared, &full, false, false);
+    assert!(page.links_off && page.sanitized.is_none());
+    let rendered = crate::shown_body(&page, false);
+    assert!(rendered.contains("Full body") && !rendered.contains("href="), "{rendered}");
+    let mut cache = crate::bodycache::BodyCache::default();
+    cache.put("a", "long", original);
+    cache.set_bodies("a", "long", &full);
+    let reopened = cache.get("a", "long").unwrap();
+    assert_eq!(reopened["keywords"]["$phishing"], true);
+    assert!(reopened["bodyValues"]["1"]["value"].as_str().unwrap().contains("Full body"));
+    let page = full_body_current(crate::prepare_message_body(&reopened), &reopened, false, false);
+    assert!(page.links_off && page.sanitized.is_none());
+}
+
 /// The whole body of the open message arrived: a reopen from the cache gets it too, already
 /// prepared, and the long-message notice goes when nothing is cut any more (UI thread).
 pub fn full_body_loaded(c: &Client, id: &str, m: Value, prepared: crate::Prepared) {

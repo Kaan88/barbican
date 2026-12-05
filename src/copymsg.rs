@@ -113,6 +113,19 @@ pub trait Side {
     fn call(&self, calls: Value) -> Result<Vec<Value>, String>;
     fn download(&self, account: &str, blob: &str) -> Result<Vec<u8>, String>;
     fn upload(&self, account: &str, data: Vec<u8>) -> Result<String, String>;
+    fn observed_message(&self, _place: &Place, _id: &str, _message: &Value) {}
+}
+
+pub(crate) struct ObservedSide<'a, F> {
+    pub client: &'a Client,
+    pub observe: &'a F,
+}
+
+impl<F: Fn(&Client, &Place, &str, &Value)> Side for ObservedSide<'_, F> {
+    fn call(&self, calls: Value) -> Result<Vec<Value>, String> { Side::call(self.client, calls) }
+    fn download(&self, account: &str, blob: &str) -> Result<Vec<u8>, String> { Side::download(self.client, account, blob) }
+    fn upload(&self, account: &str, data: Vec<u8>) -> Result<String, String> { Side::upload(self.client, account, data) }
+    fn observed_message(&self, place: &Place, id: &str, message: &Value) { (self.observe)(self.client, place, id, message); }
 }
 
 impl Side for Client {
@@ -131,6 +144,7 @@ pub fn copy_one(src: &dyn Side, dst: &dyn Side, route: Route, from: &Place, to: 
     if route == Route::Same { return Err("The message is already in that account".into()); }
     let r = src.call(read_request(&from.account, id))?;
     let m = r.first().map(|x| &x[1]["list"][0]).filter(|m| m.is_object()).ok_or("The message is gone.")?;
+    src.observed_message(from, id, m);
     let keywords = if m["keywords"].is_object() { m["keywords"].clone() } else { json!({}) };
     let new_id = match route {
         Route::Server => created_id(&src.call(copy_request(&from.account, &to.place.account, &to.mailbox, id, &keywords))?)?,

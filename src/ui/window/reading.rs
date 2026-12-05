@@ -653,21 +653,23 @@ impl Shell {
         // the message's own login and account (`row_client`): its id means nothing in another
         let Some(c) = self.reader_client() else { return };
         let (id, m) = (id.to_string(), self.rx.msg.clone().unwrap_or_default());
+        let source = self.ai_link_refetch_origin(&id);
         crate::reader::set_banner_step(&id, Banner::FullBody, Step::Busy);
-        let off = crate::current_state().is_some_and(|s| s.3);
         std::thread::spawn(move || {
             let res = crate::reader::fetch_full_body(&c, &id, &m);
             post::hop(move |sh, cx| {
+                if let Ok((full, _)) = &res { sh.ai_note_link_refetch(source, full); }
                 if !sh.reader.guard.is_open(&id) { return; }
                 match res {
                     Ok((full, prepared)) => {
                         crate::reader::full_body_loaded(&c, &id, full.clone(), prepared.clone());
                         // only the body is replaced: the thread, the banners and their steps stay
                         let allow = crate::current_state().is_some_and(|s| s.2);
+                        let carried = crate::current_state().is_some_and(|s| s.3);
                         let atts = crate::tnef::shown_attachments(&full).as_array().cloned().unwrap_or_default();
                         let has_html = prepared.html.is_some();
                         let full = Arc::new(full);
-                        crate::set_current(Some(crate::current_for(prepared, allow, off)), Some((full.clone(), atts)));
+                        crate::set_current(Some(crate::reader::full_body_current(prepared, &full, allow, carried)), Some((full.clone(), atts)));
                         if !sh.reader.source_mode {
                             sh.reader.set_message_text(&full);
                             sh.reader.html = has_html && sh.web_ok(cx);

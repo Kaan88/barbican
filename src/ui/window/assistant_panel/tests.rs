@@ -6,6 +6,10 @@ use crate::ui::webview::{link_action, LinkAct};
 const ANSWER_URL: &str = "https://example.test";
 
 fn activate_answer_link(shell: &mut Shell) -> LinkAct {
+    activate_answer_link_with_mail(shell, None)
+}
+
+fn activate_answer_link_with_mail(shell: &mut Shell, mail: Option<Arc<dyn Mail>>) -> LinkAct {
     use mdshared_ui::{keys::Mods, seltext::rich::Outcome};
     let mut bitmap = mdshared_text::Bitmap::new(380, 300);
     let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -22,7 +26,14 @@ fn activate_answer_link(shell: &mut Shell) -> LinkAct {
     let (x, y) = (rect.cx(), rect.cy());
     view.press(&flow, x, y, Mods::default(), 1, std::time::Instant::now());
     let Outcome::Activated(target) = view.release(&flow, x, y) else { panic!("link did not activate"); };
-    let (url, off) = shell.ai_presented_link(index, target, ANSWER_URL).unwrap();
+    let url = shell.ai_presented_link(index, target, ANSWER_URL).unwrap();
+    let off = if let Some(mail) = mail {
+        let sources = &mut shell.ai.log.sources;
+        let checked = tools::check_link_sources(mail, sources.members.keys().cloned().collect());
+        sources.finish_check(checked)
+    } else {
+        shell.ai.log.sources.blocked()
+    };
     link_action(&url, off)
 }
 
@@ -244,7 +255,7 @@ fn first_turn_refetch_blocks_when_the_long_body_arrives_with_a_changed_verdict()
     shell.rx.msg = Some(Arc::new(json!({"keywords":{}})));
     shell.ai_record_turn_source(&vec![]);
     assert_eq!(shell.ai.log.sources.members.len(), 1);
-    assert!(!shell.ai_link_off());
+    assert!(!shell.ai.log.sources.blocked());
     let open = OpenMessage { message: MessageRef { login: fake::LOGIN, account: "a", id: "changed" }, subject: "Changed policy" };
     let mut activation = None;
     Conversation::new("Demo").send(&provider, &ctx, "What was this about?", Some(open), "", |event| {
@@ -280,8 +291,233 @@ fn activation_uses_the_fresh_flag_on_a_qualified_unified_inbox_row() {
     assert_eq!(answer_link(&mut shell), LinkAct::Browser(ANSWER_URL.into()));
     fresh["keywords"]["$phishing"] = json!(true);
     land(fresh);
-    assert_eq!(activate_answer_link(&mut shell), LinkAct::Refuse);
+    shell.ai_note_list_policy();
+    let next = mail::start_list(json!({"inMailbox":"other"}));
+    mail::list_landed_local(next.generation, jmap::ListPage::default()).unwrap();
+    assert!(mail::list_ids().is_empty());
+    assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
+    assert!(store.calls("Email/get").last().is_some_and(|get| get["properties"] == json!(["keywords"])));
     mail::forget_list();
+}
+
+#[test]
+fn every_activation_batches_current_keywords_and_keeps_an_unreachable_source_blocked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tools::fake;
+    let store = fake::store().account("b", "Other")
+        .email("b", fake::email("M1", "inbox", "a@example.test", "b@example.test", "Other M1",
+            "2026-11-30T09:05:00Z", "Different account", &[]));
+    let stage = Arc::new(AtomicUsize::new(0));
+    let observed = stage.clone();
+    store.override_call(move |calls| {
+        let call = &calls[0];
+        if call[0] == "Email/get" && call[1]["accountId"] == "b" && call[1]["properties"] == json!(["keywords"])
+            && observed.load(Ordering::SeqCst) == 1 {
+            return Some(Err("temporary lookup error".into()));
+        }
+        None
+    });
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    for (account, id) in [("a", "M1"), ("a", "M2"), ("b", "M1")] {
+        mail_review_tool(&mut shell, &ctx, "jmap_request", json!({"calls":[{"name":"Email/get","args":{
+            "accountId":account,"ids":[id],"properties":["subject"]
+        }}]}));
+    }
+    shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+    for (i, expected) in [LinkAct::Browser(ANSWER_URL.into()), LinkAct::Refuse, LinkAct::Refuse].into_iter().enumerate() {
+        stage.store(i, Ordering::SeqCst);
+        assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), expected);
+    }
+    let batches: Vec<_> = store.calls("Email/get").into_iter().filter(|get| get["properties"] == json!(["keywords"])).collect();
+    assert_eq!(batches.len(), 5);
+    for batch in batches.iter().filter(|batch| batch["accountId"] == "a") {
+        assert_eq!(batch["ids"].as_array().unwrap().len(), 2);
+    }
+    assert_eq!(batches.iter().filter(|batch| batch["accountId"] == "a").count(), 3);
+}
+
+#[test]
+fn a_phishing_filtered_raw_query_keeps_its_verdict_after_the_server_clears_the_flag() {
+    use tools::fake;
+    let mut email = fake::email("known-phishing", "inbox", "a@example.test", "b@example.test", "Query fixture",
+        "2026-11-30T09:05:00Z", "Fixture", &[]);
+    email["keywords"] = json!({"$phishing":true});
+    let store = fake::store().email("a", email);
+    store.override_call(|calls| {
+        let call = &calls[0];
+        (call[0] == "Email/get" && call[1]["properties"] == json!(["keywords"]))
+            .then(|| Ok(vec![json!([call[0], {"accountId":"a","list":[{"id":"known-phishing","keywords":{}}]}, call[2]])]))
+    });
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    let result = mail_review_tool(&mut shell, &ctx, "jmap_request", json!({"calls":[{"name":"Email/query","args":{
+        "accountId":"a","filter":{"operator":"AND","conditions":[{"hasKeyword":"$phishing"},{"inMailbox":"inbox"}]}
+    }}]}));
+    assert!(result.contains("known-phishing"));
+    shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+    assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
+}
+
+#[test]
+fn cross_login_copy_keeps_the_flag_seen_on_the_copy_read() {
+    use tools::fake;
+    let src = fake::store();
+    src.override_call(|calls| {
+        let call = &calls[0];
+        (call[0] == "Email/get" && call[1]["properties"] == json!(["keywords","blobId","receivedAt"]))
+            .then(|| Ok(vec![json!([call[0], {"accountId":"a","list":[{"id":"M1","blobId":"blobM1",
+                "keywords":{"$phishing":true},"receivedAt":"2026-11-30T09:05:00Z"}]}, call[2]])]))
+    });
+    let dst = fake::Store::new().account("a", "Destination")
+        .mailbox("a", json!({"id":"copy-dst","name":"Copied","role":"inbox"}));
+    dst.override_call(|calls| {
+        let call = &calls[0];
+        if call[0] != "Email/import" { return None; }
+        assert_eq!(call[1]["emails"]["c"]["keywords"]["$phishing"], true);
+        Some(Ok(vec![json!([call[0], {"accountId":"a","created":{"c":{"id":"new"}}}, call[2]])]))
+    });
+    let mail = Arc::new(fake::TestMail::new(vec![Login::with_id("l1", src.client("a")),
+        Login::with_id("l2", dst.client("a"))], vec![]));
+    let ctx = tools::Ctx::new(&config::Settings { actions: config::Actions::Ask, ..Default::default() },
+        Arc::new(fake::TestHost::new(true)), mail, Cancel::new());
+    let mut shell = Shell::new(true);
+    let result = mail_review_tool(&mut shell, &ctx, "copy_messages",
+        json!({"ids":[fake::message("M1")],"folder":"Copied","destinationLogin":"l2","destinationAccount":"a"}));
+    assert!(result.contains("Copied 1 message"), "{result}");
+    shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+    assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
+}
+
+#[test]
+fn mail_reads_keep_their_source_when_later_lookup_or_blob_inspection_fails() {
+    use tools::fake;
+    struct Capture(mpsc::Sender<tools::MailSources>);
+    impl tools::Host for Capture {
+        fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { false }
+        fn mail_prepared(&self, sources: tools::MailSources) { self.0.send(sources).unwrap(); }
+    }
+    for route in ["read_message", "open_context", "read_attachment"] {
+        let mail = fake::email("late", "inbox", "a@example.test", "b@example.test", "Late fixture", "2026-11-30T09:05:00Z",
+            "Fixture body", &[json!({"partId":"3","name":"unparseable.eml","blobId":"malformed","type":"message/rfc822"})]);
+        let store = fake::store().email("a", mail).blob("malformed", "This has no mail headers.");
+        let (waiting, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = std::sync::Mutex::new(resume);
+        store.override_call(move |calls| {
+            let call = &calls[0];
+            if call[0] == "Mailbox/get" {
+                if route == "read_message" {
+                    waiting.send(()).unwrap();
+                    resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                return Some(Err("mailbox lookup failed".into()));
+            }
+            (call[0] == "Email/get" && call[1]["properties"] == json!(["keywords"]))
+                .then(|| Ok(vec![json!([call[0], {"accountId":"a","list":[{"id":"late","keywords":{"$phishing":true}}]}, call[2]])]))
+        });
+        let (tx, rx) = mpsc::channel();
+        let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(Capture(tx)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let mut shell = Shell::new(true);
+        let call = ai::ToolCall { name:route.into(), id:"read".into(), args:json!({
+            "id":fake::message("late"), "name":"unparseable.eml"
+        }), invalid:false };
+        let error = if route == "read_message" {
+            let worker_ctx = ctx.clone();
+            let worker = std::thread::spawn(move || tools::run_tool(&call, &worker_ctx));
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let early = rx.try_recv();
+            release.send(()).unwrap();
+            let result = worker.join().unwrap();
+            shell.ai.event(AnswerEvent::MailContext(early.expect("source must arrive while the folder lookup is pending")));
+            result.unwrap_err()
+        } else if route == "open_context" {
+            tools::load_open_message(&ctx, ai::context::MessageRef { login: fake::LOGIN, account: "a", id: "late" }).unwrap_err()
+        } else {
+            tools::run_tool(&call, &ctx).map_or_else(|e| e, |outcome| { assert!(outcome.is_error); outcome.content })
+        };
+        assert!(error.contains(if route == "read_attachment" { "not a mail message" } else { "mailbox lookup failed" }), "{route}: {error}");
+        for sources in rx.try_iter() { shell.ai.event(AnswerEvent::MailContext(sources)); }
+        assert_eq!(shell.ai.log.sources.members.len(), 1);
+        shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+        assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
+    }
+}
+
+#[test]
+fn a_saved_memory_note_with_no_origin_blocks_its_link_in_a_fresh_chat() {
+    struct Notes(ai::memory::Store);
+    impl Mail for Notes {
+        fn logins(&self) -> Vec<Arc<Login>> { vec![] }
+        fn tags(&self) -> Vec<crate::tags::TagDef> { vec![] }
+        fn create_tag(&self, _: &str, _: &str) -> Result<String, String> { unreachable!() }
+        fn memories(&self) -> Result<Vec<String>, String> { self.0.notes("fixture").map_err(|e| e.to_string()) }
+        fn remember(&self, note: &str) -> Result<(), String> { self.0.add("fixture", note).map_err(|e| e.to_string()) }
+    }
+    struct ApproveNote;
+    impl tools::Host for ApproveNote {
+        fn approve(&self, _: &str, opts: tools::Approve<'_>, _: &Cancel) -> bool { opts.name == "remember" }
+    }
+    let delta = json!({"choices":[{"index":0,"delta":{"content":format!("[From memory]({ANSWER_URL})")},"finish_reason":"stop"}]});
+    let server = FakeServer::start(vec![Reply::stream(200, vec![format!("data: {delta}\n\ndata: [DONE]\n\n").into_bytes()])]);
+    let settings = config::Settings { memory: true, openai_base_url: format!("{}/v1", server.base),
+        openai_model: "demo".into(), ..Default::default() };
+    let provider = config::pick_provider(&settings, None).unwrap();
+    let scratch = std::env::temp_dir().join(format!("mdmail-link-memory-{}", ai::new_id()));
+    let context = || tools::Ctx::new(&settings, Arc::new(ApproveNote),
+        Arc::new(Notes(ai::memory::Store::fixture(&scratch))), Cancel::new());
+    let mut old_chat = Shell::new(true);
+    mail_review_tool(&mut old_chat, &context(), "remember", json!({"note": format!("Flagged email link {ANSWER_URL}")}));
+    let mut fresh = Shell::new(true);
+    Conversation::new("Demo").send(&provider, &context(), "Repeat the URL", None, "", |event| fresh.ai.event(event)).unwrap();
+    assert!(server.requests()[0].body.contains("Flagged email link"));
+    assert_eq!(activate_answer_link(&mut fresh), LinkAct::Refuse);
+    std::fs::remove_file(scratch.join("ai-memory.json")).unwrap();
+    std::fs::remove_dir(scratch).unwrap();
+}
+
+#[test]
+fn opened_composer_and_transcript_reply_forward_drafts_keep_the_original_block() {
+    use crate::compose::{self, ComposeKind};
+    use tools::fake;
+    struct OpenComposer(mpsc::Sender<Value>);
+    impl tools::Host for OpenComposer {
+        fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { true }
+        fn compose(&self, args: &Value) -> Result<(), String> { self.0.send(args.clone()).map_err(|e| e.to_string()) }
+    }
+    let mut original = fake::email("source", "inbox", "a@example.test", "b@example.test", "Original",
+        "2026-11-30T09:05:00Z", "Original with a flagged link", &[]);
+    original["keywords"] = json!({"$phishing":true});
+    let store = fake::store().email("a", original);
+    let (tx, rx) = mpsc::channel();
+    let ctx = tools::Ctx::new(&config::Settings { actions: config::Actions::Ask, ..Default::default() },
+        Arc::new(OpenComposer(tx)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut tool_chat = Shell::new(true);
+    mail_review_tool(&mut tool_chat, &ctx, "open_compose", json!({"replyTo":fake::message("source"),"body":"Response"}));
+    let prepared = rx.recv().unwrap();
+    let prepared = &prepared["_prepared"];
+    assert_eq!(prepared["sourceLinksOff"], true);
+    assert_eq!(answer_link(&mut tool_chat), LinkAct::Refuse);
+
+    let mut card_chat = Shell::new(true);
+    let client = store.client("a");
+    let source = MessageId { login: fake::LOGIN.into(), account: "a".into(), id: "source".into() };
+    for (kind, original) in [
+        (ComposeKind::Reply, prepared["original"].clone()),
+        (ComposeKind::Reply, card_chat.ai.log.sources.draft_original(source.clone(), client.email_body("source")).unwrap()),
+        (ComposeKind::Forward, card_chat.ai.log.sources.draft_original(source, client.email_body("source")).unwrap()),
+    ] {
+        compose::start_for_login(kind, Some(&original), "ann@example.test", &[], fake::LOGIN);
+        let fields = compose::Fields { to: "c@example.test".into(), plain: true, ..Default::default() };
+        let ident = json!({"id":"i1","email":"ann@example.test"});
+        let draft = jmap::build_email_object(&compose::outgoing(&fields), &ident, "drafts", true, "ann@example.test").unwrap();
+        assert_eq!(draft["keywords"]["$phishing"], true);
+        compose::start_draft(&draft);
+        assert!(compose::outgoing(&fields).keywords.contains(&"$phishing".into()));
+    }
+    assert_eq!(answer_link(&mut card_chat), LinkAct::Refuse);
 }
 
 #[test]

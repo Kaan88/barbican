@@ -381,9 +381,12 @@ pub struct MessageId {
 }
 
 pub(crate) fn message_links_off(message: &Value) -> Option<bool> {
-    if message["keywords"]["$phishing"] == true { return Some(true); }
+    if message["keywords"]["$phishing"] == true || message["__bodyLinksOff"] == true { return Some(true); }
     if message["__unknownBodyPolicy"] == true { return None; }
-    message["keywords"].as_object().map(|_| false)
+    match message["keywords"].as_object()?.get("$phishing") {
+        None | Some(Value::Bool(false)) => Some(false),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -537,14 +540,37 @@ pub fn gone(r: MessageRef<'_>) -> String {
     format!("No message {} in account {}. Use search_mail or list_messages to find it again.", r.id, r.account)
 }
 
-pub(super) fn open_context(ctx: &Ctx, id: &MessageId) -> Result<(String, super::MailSources), String> {
+pub(super) fn open_context(ctx: &Ctx, id: &MessageId) -> Result<String, String> {
     let target = resolve(&*ctx.mail, id.message())?;
-    let raw = target.send(ctx, false, || target.client.email_body(&id.id))?;
+    let raw = target.email_body(ctx, &id.id)?;
     let boxes = target.send(ctx, false, || target.client.mailboxes())?;
     let path = raw["mailboxIds"].as_object().into_iter().flat_map(|m| m.keys())
         .find_map(|key| context::mailbox_path(&boxes, key));
-    Ok((context::message_for_model(&raw, id.message(), path.as_deref(), &ctx.settings.provider_redactor()),
-        target.mail_sources(std::slice::from_ref(&raw))))
+    Ok(context::message_for_model(&raw, id.message(), path.as_deref(), &ctx.settings.provider_redactor()))
+}
+
+pub(super) fn link_verdicts(ctx: &Ctx, messages: Vec<MessageId>) -> super::MailSources {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for message in messages {
+        groups.entry((message.login, message.account)).or_default().push(message.id);
+    }
+    let mut result = super::MailSources::default();
+    for ((login, account), ids) in groups {
+        let target = target_of(ctx.mail.as_ref(), &login, &account).ok();
+        let batch_size = target.as_ref().map_or(ids.len(), |target| target.client.max_get().max(1));
+        for batch in ids.chunks(batch_size) {
+            let response = target.as_ref().and_then(|target| target.request(ctx, "Email/get",
+                json!({"ids": batch, "properties": ["keywords"]})).ok())
+                .filter(|response| response["accountId"] == account);
+            let messages = response.as_ref().and_then(|response| response["list"].as_array());
+            for id in batch {
+                let mut matches = messages.into_iter().flatten().filter(|message| message["id"] == *id);
+                let verdict = matches.next().and_then(message_links_off).filter(|_| matches.next().is_none());
+                result.messages.push((MessageId { login: login.clone(), account: account.clone(), id: id.clone() }, verdict));
+            }
+        }
+    }
+    result
 }
 
 pub(super) fn target_of(mail: &dyn Mail, login: &str, account: &str) -> Result<Target, String> {
@@ -1789,6 +1815,14 @@ impl crate::copymsg::Side for CopySide<'_> {
     fn call(&self, calls: Value) -> Result<Vec<Value>, String> {
         let read = calls[0][0] == "Email/get";
         self.target.send(self.ctx, !read, || self.target.client.call(calls))
+    }
+
+    fn observed_message(&self, place: &crate::copymsg::Place, id: &str, message: &Value) {
+        let id = MessageId { login: self.target.login.clone(), account: place.account.clone(), id: id.into() };
+        self.ctx.record_mail_read(super::MailSources {
+            messages: vec![(id, message_links_off(message))],
+            ..Default::default()
+        });
     }
 
     fn download(&self, account: &str, blob: &str) -> Result<Vec<u8>, String> {

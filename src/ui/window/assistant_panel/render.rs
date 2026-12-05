@@ -197,7 +197,7 @@ pub(super) struct Page {
 pub(super) struct RowSemantics {
     pub text: String,
     pub links: Vec<(u64, u64, String)>,
-    pub accessibility_text: std::cell::OnceCell<mdshared_ui::a11y::accesskit::Node>,
+    pub accessibility_text: std::cell::OnceCell<Rc<mdshared_ui::a11y::accesskit::Node>>,
 }
 
 #[derive(Clone)]

@@ -24,6 +24,7 @@ pub(super) const CHEVRON: &str = "M4 6l4 4 4-4";
 const SEND: &str = "M8 13V3M3.5 7.5L8 3l4.5 4.5";
 const STOP: &str = "M4 4h8v8H4z";
 const TICK: &str = "mdmail.assistant.tick";
+const LINK_CHECK_STATUS: &str = "Checking assistant link…";
 pub(super) const EFFORT: [(&str, &str); 5] = [("", "Auto"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("max", "Max")];
 
 #[derive(Clone)]
@@ -78,6 +79,7 @@ pub(super) struct View {
     drag_row: Option<u64>,
     hover_row: Option<u64>,
     timer_row: Option<u64>,
+    link_check: Option<(Arc<()>, Instant)>,
     menu_row: Option<u64>,
     accessible_card_focus: Option<Hit>,
     armed_link: Option<(u64, rich::Target, String)>,
@@ -91,6 +93,8 @@ pub(super) struct View {
     a11y_builds: usize,
     #[cfg(test)]
     a11y_text_builds: HashMap<u64, usize>,
+    #[cfg(test)]
+    a11y_text_clones: usize,
     bars: Vec<Scrollbar>,
     offsets: HashMap<ScrollId, f32>,
     bar_drag: Option<(ScrollId, f32)>,
@@ -106,6 +110,18 @@ pub(super) struct View {
 }
 
 impl View {
+    fn begin_link_check(&mut self, now: Instant) -> Arc<()> {
+        let token = Arc::new(());
+        self.link_check = Some((token.clone(), now));
+        token
+    }
+
+    fn finish_link_check(&mut self, token: &Arc<()>, now: Instant) -> Option<bool> {
+        if !self.link_check.as_ref().is_some_and(|(pending, _)| Arc::ptr_eq(pending, token)) { return None; }
+        let (_, press) = self.link_check.take().unwrap();
+        Some(now.saturating_duration_since(press) <= Duration::from_secs(5))
+    }
+
     fn cancel_rich(&mut self, log: &mut Log) {
         self.armed_link = None;
         let drag = self.drag_row.take();
@@ -119,6 +135,7 @@ impl View {
 
     pub fn blur(&mut self, log: &mut Log) {
         self.cancel_rich(log);
+        self.link_check = None;
         self.focus = None;
         self.accessible_card_focus = None;
         self.reveal_pending = false;
@@ -1203,6 +1220,7 @@ impl Shell {
             (DraftAction::New, _) => self.assistant_draft_card(cx, &text, None, kind),
             (_, Some(target)) => {
                 let id = target.message;
+                self.ai.log.sources.track(id.clone());
                 let sources = self.ai_sources();
                 let Some((login, client)) = sources.iter().find(|(login, _)| *login == id.login) else {
                     return self.ai_draft_error(row, n, action, "The original account is unavailable.".into());
@@ -1215,6 +1233,7 @@ impl Shell {
                 };
                 let (login, client) = (login.clone(), client.clone());
                 let generation = app::session_gen();
+                let chat = self.ai.log.id.clone();
                 let token = Arc::new(());
                 self.ai.view.draft_load = Some(token.clone());
                 std::thread::spawn(move || {
@@ -1222,6 +1241,8 @@ impl Shell {
                         if m["id"] == id.id { Ok(m) } else { Err("The original message is unavailable.".into()) }
                     });
                     post::hop(move |sh, cx| {
+                        if !app::is_current(generation) || !Arc::ptr_eq(&sh.ai.log.id, &chat) { return; }
+                        let message = sh.ai.log.sources.draft_original(id, message);
                         if !sh.ai.view.draft_load.as_ref().is_some_and(|current| Arc::ptr_eq(current, &token)) { return; }
                         sh.ai.view.draft_load = None;
                         if !sh.ai_input_visible(cx) || !app::is_current(generation) { return; }
@@ -1330,17 +1351,45 @@ impl Shell {
     }
 
     fn ai_rich_link(&mut self, cx: &mut Cx<'_, Msg>, row: PresentedRow, target: rich::Target, expected: &str) {
-        let Some((href, off)) = self.ai_presented_link(row.index, target, expected) else { return; };
+        if self.ai.input.is_none() || !self.ai_input_visible(cx) { return; }
+        let Some(href) = self.ai_presented_link(row.index, target, expected) else { return; };
         if let rich::Target::Link { piece, id } = target {
             self.ai.view.focus = Some(Hit::Link(row.index, piece, id));
         }
-        self.follow_link_with(cx, &href, off);
+        self.ai_note_list_policy();
+        let messages: Vec<_> = self.ai.log.sources.members.keys().cloned().collect();
+        if self.demo || messages.is_empty() {
+            return self.follow_link_with(cx, &href, self.ai.log.sources.blocked());
+        }
+
+        let generation = app::session_gen();
+        let mail = Arc::new(AppMail::new(generation, self.ai_sources()));
+        let chat = self.ai.log.id.clone();
+        let token = self.ai.view.begin_link_check(cx.now());
+        self.status = LINK_CHECK_STATUS.into();
+        self.ai_redraw(cx);
+        std::thread::spawn(move || {
+            let checked = tools::check_link_sources(mail, messages);
+            post::hop(move |shell, cx| {
+                if !app::is_current(generation) || !Arc::ptr_eq(&shell.ai.log.id, &chat) { return; }
+                shell.ai_note_list_policy();
+                let off = shell.ai.log.sources.finish_check(checked);
+                let Some(fresh) = shell.ai.view.finish_link_check(&token, cx.now()) else { return; };
+                if shell.status == LINK_CHECK_STATUS { shell.status.clear(); }
+                let presented = shell.ai_rich_row(row.id).and_then(|row| shell.ai_presented_link(row.index, target, &href));
+                if fresh && presented.is_some() && shell.ai_input_visible(cx) && cx.focused() && !shell.modal_open()
+                    && !shell.cal_modal() && shell.menu.is_none() && shell.ai.view.menu.is_none() {
+                    shell.follow_link_with(cx, &href, off);
+                }
+                shell.ai_redraw(cx);
+            });
+        });
     }
 
-    pub(super) fn ai_presented_link(&self, index: usize, target: rich::Target, expected: &str) -> Option<(String, bool)> {
+    pub(super) fn ai_presented_link(&self, index: usize, target: rich::Target, expected: &str) -> Option<String> {
         let page = self.ai.log.rows.get(index)?.page.as_ref()?;
         let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
-        Some((geometry.presented_href(target, expected)?.to_owned(), self.ai_link_off()))
+        geometry.presented_href(target, expected).map(str::to_owned)
     }
 
     fn ai_rich_menu(&mut self, cx: &mut Cx<'_, Msg>, row: PresentedRow, x: f32, y: f32) {
@@ -1438,7 +1487,7 @@ impl Shell {
             let expected = self.ai.view.links.iter().find_map(|(hit, href)| (*hit == Hit::Link(row.index, piece, id)).then(|| href.clone()));
             self.ai.log.rows[row.index].rich.as_mut().unwrap().set_focused(Some(target));
             let outcome = self.ai_row_event(cx, row, &Event::Key(k.clone()));
-            if let (Outcome::Activated(target), Some(expected)) = (&outcome, expected) {
+            if let (false, Outcome::Activated(target), Some(expected)) = (k.repeat, &outcome, expected) {
                 self.ai_rich_link(cx, row, *target, &expected);
             }
             if outcome.taken() { return true; }
@@ -1467,7 +1516,9 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn ai_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if matches!(event, Event::Press { .. } | Event::Key(KeyPress { repeat: false, .. })) { self.ai_cancel_link_check(); }
         if matches!(event, Event::Focus(false) | Event::PressLost { button: Button::Left } | Event::Scale(_)) {
+            self.ai_cancel_link_check();
             self.ai_cancel_press();
             cx.cancel_timer(transcript::TIMER);
         }
@@ -1624,7 +1675,7 @@ impl Shell {
                         let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
                         let target = entry.rich.as_ref().unwrap().targets(&geometry.flow(row.scale)).into_iter()
                             .find(|at| at.rects.iter().any(|rect| rect.contains(x, y)));
-                        if let Some(at) = target {
+                        if let Some(at) = target.filter(|_| self.ai.input.is_some() && clicks == 1) {
                             self.ai.view.armed_link = geometry.link(at.target).map(|(_, href)| (row.id, at.target, href.into()));
                         }
                         if self.ai_row_event(cx, row, event).taken() { self.ai.view.drag_row = Some(row.id); }
@@ -1717,6 +1768,11 @@ impl Shell {
         self.ai_redraw(cx);
         true
     }
+
+    pub(super) fn ai_cancel_link_check(&mut self) {
+        self.ai.view.link_check = None;
+        if self.status == LINK_CHECK_STATUS { self.status.clear(); }
+    }
 }
 
 #[cfg(test)]
@@ -1725,6 +1781,19 @@ mod tests {
 
     fn activation_key(name: KeyName) -> KeyPress {
         KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: false }
+    }
+
+    #[test]
+    fn a_link_check_can_finish_only_once_for_the_current_fresh_gesture() {
+        let mut view = View::default();
+        let now = Instant::now();
+        let first = view.begin_link_check(now);
+        let second = view.begin_link_check(now + Duration::from_millis(1));
+        assert_eq!(view.finish_link_check(&first, now + Duration::from_millis(2)), None);
+        assert_eq!(view.finish_link_check(&second, now + Duration::from_millis(3)), Some(true));
+        assert_eq!(view.finish_link_check(&second, now + Duration::from_millis(4)), None);
+        let expired = view.begin_link_check(now);
+        assert_eq!(view.finish_link_check(&expired, now + Duration::from_secs(6)), Some(false));
     }
 
     #[test]
@@ -1872,10 +1941,12 @@ mod tests {
             .map(|entry| panel.view.a11y_text_builds[&entry.id]).collect::<Vec<_>>();
         assert_eq!(counts(&panel), [1; 5]);
         assert_eq!(node_counts(&panel), [1; 5]);
+        assert_eq!(panel.view.a11y_text_clones, 5);
         panel.event(AnswerEvent::Text(" and later text".into()));
         let update = draw(&mut panel);
         assert_eq!(counts(&panel), [1, 1, 1, 1, 2]);
         assert_eq!(node_counts(&panel), [1, 1, 1, 1, 2]);
+        assert_eq!(panel.view.a11y_text_clones, 10);
         assert!(update.nodes.iter().any(|(_, node)| node.value() == Some("Streaming start and later text")));
     }
 

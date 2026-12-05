@@ -370,7 +370,8 @@ impl ThumbGuard {
 /// A banner's tone as the bar's severity (rose an error, amber a warning, mint done, the rest news).
 /// Preserve link blocking for messages already marked as phishing.
 pub fn links_off_at_open(message: &Value, carried: bool) -> bool {
-    carried || message["keywords"]["$phishing"] == true
+    carried || message["keywords"]["$phishing"] == true || message["__bodyLinksOff"] == true
+        || message["__unknownBodyPolicy"] == true
 }
 
 pub fn severity_of(tone: &str) -> Severity {

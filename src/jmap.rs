@@ -3027,11 +3027,15 @@ pub fn refetch_body_request(account: &str, id: &str) -> Value {
 
 /// Replace a message's body values with the refetched ones and note the limit they were fetched at.
 pub fn apply_refetched_bodies(m: &mut Value, values: Map<String, Value>, keywords: Value) {
-    if keywords["$phishing"] == true {
+    let flagged = m["keywords"]["$phishing"] == true || keywords["$phishing"] == true;
+    if !m["keywords"].is_object() || !keywords.is_object() {
+        m["__unknownBodyPolicy"] = json!(true);
+    }
+    m["keywords"] = keywords;
+    if flagged {
         if !m["keywords"].is_object() { m["keywords"] = json!({}); }
         m["keywords"]["$phishing"] = json!(true);
-    } else if !m["keywords"].is_object() || !keywords.is_object() {
-        m["__unknownBodyPolicy"] = json!(true);
+        m["__bodyLinksOff"] = json!(true);
     }
     m["bodyValues"] = Value::Object(values);
     m["__bodyLimit"] = json!(TRUNCATED_BODY_REFETCH_MAX_BYTES);

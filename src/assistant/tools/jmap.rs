@@ -319,15 +319,26 @@ fn request(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         if calendar && !ctx.tasks_enabled() { return Err(CALENDAR_TOOLS_ONLY.into()); }
         t.client.assistant_request(&using, &payload["methodCalls"])
     })?;
-    let mail_sources = raw_mail_sources(&r["methodResponses"], &t, ctx);
+    ctx.record_mail_read(raw_mail_sources(&r["methodResponses"], &payload["methodCalls"], &t, ctx));
     let mut result = json!({"server": t.login, "responses": r["methodResponses"], "createdIds": r["createdIds"]});
     let redactor = ctx.settings.provider_redactor();
     decode_raw_headers(&mut result);
     redactor.scrub(&mut result, &secret_field, true);
-    Ok(Outcome { mail_sources, ..Outcome::ok(pretty(&result)) })
+    Ok(Outcome::ok(pretty(&result)))
 }
 
-fn raw_mail_sources(responses: &Value, selected: &Target, ctx: &Ctx) -> super::MailSources {
+fn requires_phishing(filter: &Value) -> bool {
+    if filter["hasKeyword"] == "$phishing" { return true; }
+    let Some(conditions) = filter["conditions"].as_array().filter(|items| !items.is_empty()) else { return false; };
+    match filter["operator"].as_str() {
+        Some("AND") => conditions.iter().any(requires_phishing),
+        Some("OR") => conditions.iter().all(requires_phishing),
+        Some("NOT") if conditions.len() == 1 => conditions[0]["notKeyword"] == "$phishing",
+        _ => false,
+    }
+}
+
+fn raw_mail_sources(responses: &Value, calls: &Value, selected: &Target, ctx: &Ctx) -> super::MailSources {
     let mut sources = super::MailSources::default();
     for item in responses.as_array().into_iter().flatten() {
         let Some(method) = item[0].as_str() else { sources.unresolved = true; continue; };
@@ -335,6 +346,20 @@ fn raw_mail_sources(responses: &Value, selected: &Target, ctx: &Ctx) -> super::M
         let Some((kind, verb)) = method.split_once('/') else { sources.unresolved = true; continue; };
         let object = kind.rsplit([':', '.']).next().unwrap_or(kind).to_ascii_lowercase();
         let body = &item[1];
+        if object == "email" && verb.eq_ignore_ascii_case("query") {
+            let call = calls.as_array().into_iter().flatten().find(|call| call[2] == item[2]);
+            let flagged = call.is_some_and(|call| requires_phishing(&call[1]["filter"]));
+            let Some(account) = body["accountId"].as_str() else { sources.unresolved = true; continue; };
+            if mail::target_of(&*ctx.mail, &selected.login, account).is_err() { sources.unresolved = true; continue; }
+            let Some(ids) = body["ids"].as_array() else { sources.unresolved = true; continue; };
+            for id in ids {
+                let Some(id) = id.as_str().filter(|id| !id.is_empty()) else { sources.unresolved = true; continue; };
+                let message = mail::MessageId { login: selected.login.clone(), account: account.into(), id: id.into() };
+                if flagged { sources.messages.push((message, Some(true))); }
+                else { sources.ids.push(message); }
+            }
+            continue;
+        }
         if verb.eq_ignore_ascii_case("parse") {
             // A parse may consume a mail attachment by blob ID. The response has no
             // authoritative Email/keywords snapshot for the source of those bytes.
@@ -500,6 +525,7 @@ pub(super) fn inspect_blob(t: &Target, ctx: &Ctx, blob: &str, name: &str, typ: &
 fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let t = select(a, ctx)?;
     let blob = a["blobId"].as_str().filter(|i| !i.is_empty()).ok_or("Give the blob id.")?;
+    ctx.record_mail_read(super::MailSources { unresolved: true, ..Default::default() });
     let (size, content_type, inspected) = inspect_blob(&t, ctx, blob, "", mime(a, "message/rfc822"), None, BlobRead::Message)?;
     let chars = inspected.chars().count();
     let mut budget = MAX_RESULT.saturating_sub(pretty(&json!({
@@ -512,9 +538,7 @@ fn download(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     }).map(char::len_utf8).sum();
     let text = &inspected[..super::super::redact::marker_boundary(&inspected, cut)];
     let truncated = text.chars().count() < chars;
-    let mut result = Outcome::ok(pretty(&json!({"contentType": content_type, "size": size, "text": text, "truncated": truncated})));
-    result.mail_sources.unresolved = true;
-    Ok(result)
+    Ok(Outcome::ok(pretty(&json!({"contentType": content_type, "size": size, "text": text, "truncated": truncated}))))
 }
 
 #[cfg(test)]

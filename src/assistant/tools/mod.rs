@@ -223,6 +223,8 @@ impl Ctx {
     }
 
     fn record_mail_read(&self, sources: MailSources) {
+        if !sources.unresolved && sources.messages.is_empty() && sources.ids.is_empty() { return; }
+        self.host.mail_prepared(sources.clone());
         self.mail_reads.lock().unwrap_or_else(|e| e.into_inner()).merge(sources);
     }
 
@@ -280,8 +282,9 @@ pub trait Host: Send + Sync + 'static {
     fn approve(&self, description: &str, opts: Approve<'_>, signal: &Cancel) -> bool;
     /// A rejected action gets a transcript card with no approval controls.
     fn refuse(&self, message: &str) {}
-    /// Publish sources of prepared content before exposing an approval card.
+    /// Publish a mail observation as soon as the read lands, before later work or approval.
     fn mail_prepared(&self, sources: MailSources) {}
+    fn source_links_blocked(&self, message: &mail::MessageId) -> bool { false }
     /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
     fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.
@@ -357,6 +360,7 @@ pub(crate) type MailVerdict = (mail::MessageId, Option<bool>);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MailSources {
     pub(crate) messages: Vec<MailVerdict>,
+    pub(crate) ids: Vec<mail::MessageId>,
     pub(crate) unresolved: bool,
 }
 
@@ -364,6 +368,7 @@ impl MailSources {
     fn merge(&mut self, other: Self) {
         self.unresolved |= other.unresolved;
         self.messages.extend(other.messages);
+        self.ids.extend(other.ids);
     }
 }
 
@@ -548,7 +553,12 @@ pub fn find(name: &str) -> Option<&'static Tool> {
 /// boundaries as the tools. Merely opening a message never calls this.
 pub(crate) fn load_open_message(ctx: &Ctx, m: crate::assistant::context::MessageRef<'_>) -> Result<(String, MailSources), String> {
     let id = mail::MessageId { id: m.id.into(), login: m.login.into(), account: m.account.into() };
-    match wait_for_work(ctx, Some(3000), move |ctx| mail::open_context(ctx, &id))? {
+    let mut read = ctx.clone();
+    read.mail_reads = Default::default();
+    match wait_for_work(&read, Some(3000), move |ctx| {
+        let body = mail::open_context(ctx, &id)?;
+        Ok((body, ctx.take_mail_reads()))
+    })? {
         Wait::Done(result, _) => result,
         Wait::TimedOut { .. } => Err("The open message did not load within 3 seconds.".into()),
         Wait::Stopped { .. } => Err(STOPPED.into()),
@@ -602,13 +612,10 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
     }
     let mut call_ctx = ctx.clone();
     call_ctx.mail_reads = Default::default();
-    let mut outcome = run_registered(tool, args, &call_ctx);
-    let sources = call_ctx.take_mail_reads();
-    match &mut outcome {
-        Ok(outcome) => outcome.mail_sources.merge(sources),
-        Err(_) => call_ctx.host.mail_prepared(sources),
-    }
-    outcome
+    run_registered(tool, args, &call_ctx).map(|mut outcome| {
+        outcome.mail_sources.merge(call_ctx.take_mail_reads());
+        outcome
+    })
 }
 
 fn discard_private_args(args: &mut Value) {
@@ -659,10 +666,6 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
         } else {
             default_description(tool.name, &args, &ctx.settings.provider_redactor())
         };
-        let prepared_mail = ctx.mail_reads.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if prepared_mail.unresolved || !prepared_mail.messages.is_empty() {
-            ctx.host.mail_prepared(prepared_mail);
-        }
         let opts = Approve {
             always: risk == Risk::Confirm || ctx.settings.actions != Actions::Auto
                 || (tool.name == "copy_messages" && args["_crossAccount"] == true),
@@ -691,6 +694,20 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
     }
     let Some(run) = tool.run else { return Ok(Outcome::error(format!("Unknown tool {}.", tool.name))) };
     run_limited(tool, risk, run, args, ctx)
+}
+
+/// Recheck every source for one user activation. Only this activation can use the result.
+pub(crate) fn check_link_sources(mail: Arc<dyn mail::Mail>, messages: Vec<mail::MessageId>) -> MailSources {
+    struct LinkCheck;
+    impl Host for LinkCheck {
+        fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { false }
+    }
+    let ctx = Ctx::new(&Settings::default(), Arc::new(LinkCheck), mail, Cancel::new());
+    let unavailable = MailSources { messages: messages.iter().cloned().map(|id| (id, None)).collect(), ..Default::default() };
+    match wait_for_work(&ctx, Some(4000), move |ctx| mail::link_verdicts(ctx, messages)) {
+        Ok(Wait::Done(verdicts, _)) => verdicts,
+        _ => unavailable,
+    }
 }
 
 /// Runs a tool's work with the limit of 5.2, and caps the result.
