@@ -552,6 +552,60 @@ fn actual_mail_tool_results_constrain_following_answers() {
 }
 
 #[test]
+fn calendar_and_contact_urls_are_unverifiable_when_read_without_a_mail_source() {
+    use tools::fake;
+    for has_url in [false, true] {
+        let detail = if has_url { "Details at HTTPS://example.test" } else { "Ordinary description" };
+        let store = fake::store()
+            .object("a", "Calendar", json!({"id":"cal","name":"Calendar"}))
+            .object("a", "CalendarEvent", json!({"id":"e","@type":"Event","calendarIds":{"cal":true},
+                "title":"Fixture event","description":detail,"timeZone":"Etc/UTC","start":"2040-02-07T09:00:00","duration":"PT1H"}))
+            .object("a", "AddressBook", json!({"id":"book","name":"Book"}))
+            .object("a", "ContactCard", json!({"id":"c","addressBookIds":{"book":true},
+                "name":{"full":"Fixture contact"},"notes":{"one":{"note":detail}}}));
+        let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+            Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        for (tool, args) in [
+            ("jmap_request", json!({"calls":[{"name":"CalendarEvent/get","args":{"accountId":"a","ids":["e"]}}]})),
+            ("jmap_request", json!({"calls":[{"name":"ContactCard/get","args":{"accountId":"a","ids":["c"]}}]})),
+            ("list_events", json!({"from":"2040-02-06","to":"2040-02-09"})),
+            ("search_contacts", json!({"query":"Fixture"})),
+        ] {
+            let mut shell = Shell::new(true);
+            let result = mail_review_tool(&mut shell, &ctx, tool, args);
+            assert!(result.contains(detail), "{tool}: {result}");
+            let expected = if has_url { LinkAct::Refuse } else { LinkAct::Browser(ANSWER_URL.into()) };
+            assert_eq!(answer_link(&mut shell), expected, "{tool}");
+        }
+    }
+}
+
+#[test]
+fn a_draft_inherits_a_phishing_tag_only_for_a_verified_flag_and_shows_it_for_approval() {
+    use tools::fake;
+    for flagged in [false, true] {
+        let mut original = fake::email("reply-source", "inbox", "a@example.test", "b@example.test", "Fixture",
+            "2026-11-30T09:05:00Z", "Quoted original", &[]);
+        if flagged { original["keywords"] = json!({"$phishing":true}); }
+        else { original.as_object_mut().unwrap().remove("keywords"); }
+        let store = fake::store().mailbox("a", json!({"id":"drafts","name":"Drafts","role":"drafts"}))
+            .email("a", original);
+        let host = Arc::new(fake::TestHost::new(true));
+        let ctx = tools::Ctx::new(&config::Settings { actions: config::Actions::Ask, ..Default::default() },
+            host.clone(), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let mut shell = Shell::new(true);
+        let reply = mail_review_tool(&mut shell, &ctx, "save_draft", json!({
+            "replyTo":fake::message("reply-source"),"to":["c@example.test"],"body":"Response"
+        }));
+        assert!(reply.contains("Saved to Drafts"));
+        assert_eq!(host.asked()[0].description.contains("Carries the original’s phishing flag"), flagged);
+        let drafts = store.calls("Email/set");
+        assert_eq!(drafts[0]["create"]["d"]["keywords"]["$phishing"] == true, flagged);
+        assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+    }
+}
+
+#[test]
 fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
     let payload = format!("To: review@example.test\n\n<strong>plain & exact</strong>\n{}\n  ending  ",
         "line after line\n".repeat(44));

@@ -44,6 +44,32 @@ fn approval_node(label: &str, author: &str, rect: Rect) -> mdshared_ui::a11y::ac
 }
 
 impl Panel {
+    pub(super) fn accessible_focus_allowed(&self, hit: Hit) -> bool {
+        let guarded = card_action(hit) || matches!(hit, Hit::Link(..) | Hit::Reset | Hit::Close | Hit::Send | Hit::ConfirmClose);
+        !guarded || self.prompt.text().is_empty() && self.prompt.preedit().is_none()
+    }
+
+    pub(super) fn accessible_set_prompt(&mut self, value: &str) {
+        if self.run.is_none() && self.prompt.preedit().is_none() {
+            self.prompt.set_text(value);
+        }
+    }
+
+    pub(super) fn accessible_move_focus(&mut self, hit: Hit) -> bool {
+        if !self.accessible_focus_allowed(hit) { return false; }
+        if let Some(row) = hit.feed_row() {
+            let next = self.log.feed.rect(self.view.body, row);
+            if intersection(self.view.body, next).h == 0.0 {
+                self.log.scroll_for_focus(|feed| { feed.reveal(row); });
+            }
+        }
+        self.view.focus = Some(hit);
+        if matches!(hit, Hit::Link(..) | Hit::Reset | Hit::Close | Hit::Send | Hit::ConfirmClose) {
+            self.view.accessible_card_focus = Some(hit);
+        }
+        true
+    }
+
     pub(super) fn accessibility_dirty(&mut self, panel: Option<Rect>, scale: f32, focused: bool, disabled: bool) -> bool {
         let view = &mut self.view;
         let Some(panel) = panel else {
@@ -68,7 +94,7 @@ impl Panel {
     }
 
     pub(super) fn accessible_card_focus(&mut self, hit: Hit, invoke: bool) -> bool {
-        if !card_action(hit) || !self.prompt.text().is_empty() || self.prompt.preedit().is_some() { return false; }
+        if !card_action(hit) || !self.accessible_focus_allowed(hit) { return false; }
         let approval = matches!(hit, Hit::Approve(_) | Hit::Skip(_));
         let Some(row) = hit.feed_row() else { return false; };
         let Some(entry) = self.log.rows.get(row) else { return false; };
@@ -190,8 +216,7 @@ impl Panel {
                             let hit = Hit::Link(index, piece, id);
                             let link_author = format!("{author}.link.{piece}.{id}");
                             let rect = view.hit_rects.iter().find_map(|(h, rect)| (*h == hit).then_some(*rect));
-                            let mut link = a11y::link(name, &link_author, rect.unwrap_or_default(), disabled || rect.is_none());
-                            link.remove_action(Action::Click);
+                            let link = a11y::link(name, &link_author, rect.unwrap_or_default(), disabled || rect.is_none());
                             content.push(add(&link_author, link, Some(hit), Some(entry.id)));
                         }
                     }
@@ -268,6 +293,18 @@ impl Panel {
 }
 
 impl Shell {
+    fn ai_accessible_link(&self, request: &mdshared_ui::a11y::accesskit::ActionRequest)
+        -> Option<(PresentedRow, rich::Target, String)> {
+        use mdshared_ui::a11y::accesskit::Action;
+        let &(hit @ Hit::Link(index, piece, id), Some(row_id)) = self.ai.view.accessible.get(&request.target_node)? else { return None; };
+        if request.action != Action::Click || !self.ai.view.control_visible(hit) { return None; }
+        let row = self.ai_rich_row(row_id).filter(|row| row.index == index)?;
+        let target = rich::Target::Link { piece, id };
+        let expected = self.ai.view.links.iter().find(|(control, _)| *control == hit)?.1.as_str();
+        let href = self.ai_presented_link(index, target, expected)?;
+        Some((row, target, href))
+    }
+
     fn ai_accessibility_disabled(&self) -> bool {
         self.modal_open() || self.cal_modal() || self.menu.is_some()
             || self.ai.view.menu.is_some() || self.ai_settings_popover_open() || self.ai.prompt.menu_open()
@@ -290,14 +327,19 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn ai_access_action(&mut self, cx: &mut Cx<'_, Msg>, req: &mdshared_ui::a11y::accesskit::ActionRequest) -> bool {
-        use mdshared_ui::a11y::accesskit::{Action, ActionData};
-        let Some(&(hit, row_id)) = self.ai.view.accessible.get(&req.target_node) else { return false; };
+        if !self.ai.view.accessible.contains_key(&req.target_node) { return false; }
         if !self.ai_input_visible(cx) || self.modal_open() || self.cal_modal() || self.menu.is_some()
             || self.ai.view.menu.is_some() || self.ai_settings_popover_open() || self.ai.prompt.menu_open()
             || !cx.accessibility_accepts(req.target_node)
         {
             return true;
         }
+        self.ai_route_access_action(cx, req)
+    }
+
+    pub(super) fn ai_route_access_action(&mut self, cx: &mut Cx<'_, Msg>, req: &mdshared_ui::a11y::accesskit::ActionRequest) -> bool {
+        use mdshared_ui::a11y::accesskit::{Action, ActionData};
+        let Some(&(hit, row_id)) = self.ai.view.accessible.get(&req.target_node) else { return false; };
         if let Some((index, id)) = hit.feed_row().zip(row_id) {
             if self.ai.log.rows.get(index).is_none_or(|entry| entry.id != id) { return true; }
         }
@@ -312,27 +354,94 @@ impl Shell {
             return true;
         }
         match req.action {
-            Action::Focus => {
-                if let Some(row) = hit.feed_row() {
-                    let next = self.ai.log.feed.rect(self.ai.view.body, row);
-                    if intersection(self.ai.view.body, next).h == 0.0 {
-                        self.ai.log.scroll_for_focus(|feed| { feed.reveal(row); });
-                    }
-                }
+            Action::Focus if self.ai.accessible_move_focus(hit) => {
                 self.ai_focus_pane(cx);
                 self.focus.key_used();
                 self.ai.view.focus = Some(hit);
                 if hit == Hit::Transcript { self.ai_enter_transcript(); }
             }
-            Action::Click if !card_action(hit) && !matches!(hit, Hit::Link(..)) && self.ai.view.control_visible(hit) => {
+            Action::Click if matches!(hit, Hit::Link(..)) => {
+                if let Some((row, target, href)) = self.ai_accessible_link(req) {
+                    self.ai_activate_link(cx, row, target, &href, Some(req.target_node));
+                }
+            }
+            Action::Click if !card_action(hit) && self.ai.view.control_visible(hit) => {
                 self.ai_click(cx, hit);
             }
             Action::SetValue if hit == Hit::Prompt => {
-                if let Some(ActionData::Value(value)) = &req.data { self.ai.prompt.set_text(value); }
+                if let Some(ActionData::Value(value)) = &req.data { self.ai.accessible_set_prompt(value); }
             }
             _ => {}
         }
         self.ai_redraw(cx);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdshared_ui::a11y::{self, accesskit::{Action, ActionRequest, TreeId}};
+
+    #[test]
+    fn accessible_click_uses_fresh_keywords_and_keeps_the_flag_on_a_later_clean_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tools::fake;
+        const HREF: &str = "https://example.test";
+        let store = fake::store();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
+        store.override_call(move |calls| {
+            let call = &calls[0];
+            if call[0] != "Email/get" || call[1]["properties"] != json!(["keywords"]) { return None; }
+            assert_eq!(call[1]["ids"], json!(["M1"]));
+            let first = observed.fetch_add(1, Ordering::SeqCst) == 0;
+            let keywords = if first { json!({"$phishing":true}) } else { json!({}) };
+            Some(Ok(vec![json!([call[0], {"accountId":"a","list":[{"id":"M1","keywords":keywords}]}, call[2]])]))
+        });
+        let mail = Arc::new(fake::mail(&store, vec![]));
+        let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(fake::TestHost::new(false)), mail.clone(), Cancel::new());
+        let mut shell = Shell::new(true);
+        let call = ai::ToolCall { name: "read_message".into(), id: "read".into(), args: json!({"id":fake::message("M1")}), invalid: false };
+        let result = tools::run_tool(&call, &ctx).unwrap();
+        shell.ai.event(AnswerEvent::Step { call, result });
+        shell.ai.event(AnswerEvent::Text(format!("[Link]({HREF})")));
+        let log = &mut shell.ai.log;
+        let index = log.streaming.unwrap();
+        let entry = &mut log.rows[index];
+        let row_id = entry.id;
+        let mut bitmap = mdshared_text::Bitmap::new(350, 180);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        render::measure(&mut painter, mdshared_ui::theme::LIGHT, index, entry,
+            &log.layouts, &log.redactor, 320.0, 13.0, false, true, false, None);
+        let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), 0.0, 0.0);
+        let link = &entry.rich.as_ref().unwrap().targets(&geometry.flow(1.0))[0];
+        let rich::Target::Link { piece, id } = link.target else { panic!("link target"); };
+        let panel = Rect::new(0.0, 0.0, 350.0, 180.0);
+        let hit = Hit::Link(index, piece, id);
+        shell.ai.view.body = panel;
+        shell.ai.view.hit_rects.push((hit, link.bounds));
+        shell.ai.view.links.push((hit, HREF.into()));
+        shell.ai.view.rich_rows.push(PresentedRow { id: row_id, index, rect: panel, scale: 1.0 });
+        shell.ai.view.record_draw(panel, panel, Instant::now(), vec![], false);
+        let mut tree = a11y::Tree::new(a11y::id("test"));
+        let (region, _) = shell.ai.accessibility_tree(panel, 1.0, true, false, &mut tree);
+        tree.add(tree.root(), a11y::window("Test", 1.0, vec![region]));
+        let target_node = a11y::id(&format!("assistant.row.{row_id}.link.{piece}.{id}"));
+        let update = tree.end(tree.root());
+        assert!(update.nodes.iter().any(|(id, node)| *id == target_node && node.supports_action(Action::Click)));
+        assert!(tree.accepts(target_node));
+        assert!(shell.ai.input.is_none());
+        assert!(!shell.ai.log.sources.blocked());
+        let request = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node, data: None };
+        for _ in 0..2 {
+            let (_, _, href) = shell.ai_accessible_link(&request).expect("accepted AccessKit link");
+            let sources = &mut shell.ai.log.sources;
+            let verdict = tools::check_link_sources(mail.clone(), sources.members.keys().cloned().collect());
+            let off = sources.finish_check(verdict);
+            assert_eq!(crate::ui::webview::link_action(&href, off), crate::ui::webview::LinkAct::Refuse);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 }

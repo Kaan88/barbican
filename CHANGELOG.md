@@ -7,6 +7,9 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Screen-reader link clicks use the assistant's verification step. Accessibility focus
+  preserves unfinished prompts, and transcript updates reuse completed text while streaming.
+
 - Assistant links verify current message keywords on each activation and remember blocked
   sources for the chat. Loading a long message also applies and caches its updated link policy.
 

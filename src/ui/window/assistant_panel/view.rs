@@ -1351,15 +1351,26 @@ impl Shell {
     }
 
     fn ai_rich_link(&mut self, cx: &mut Cx<'_, Msg>, row: PresentedRow, target: rich::Target, expected: &str) {
-        if self.ai.input.is_none() || !self.ai_input_visible(cx) { return; }
+        if self.ai.input.is_none() { return; }
+        self.ai_activate_link(cx, row, target, expected, None);
+    }
+
+    fn ai_activate_link(&mut self, cx: &mut Cx<'_, Msg>, row: PresentedRow, target: rich::Target, expected: &str,
+        accessible: Option<mdshared_ui::a11y::accesskit::NodeId>) {
+        if !self.ai_input_visible(cx) { return; }
         let Some(href) = self.ai_presented_link(row.index, target, expected) else { return; };
         if let rich::Target::Link { piece, id } = target {
-            self.ai.view.focus = Some(Hit::Link(row.index, piece, id));
+            let hit = Hit::Link(row.index, piece, id);
+            if accessible.is_none() || self.ai.accessible_focus_allowed(hit) {
+                self.ai.view.focus = Some(hit);
+                if accessible.is_some() { self.ai.view.accessible_card_focus = Some(hit); }
+            }
         }
+        self.ai_cancel_link_check();
         self.ai_note_list_policy();
         let messages: Vec<_> = self.ai.log.sources.members.keys().cloned().collect();
         if self.demo || messages.is_empty() {
-            return self.follow_link_with(cx, &href, self.ai.log.sources.blocked());
+            return self.follow_assistant_link(cx, &href, self.ai.log.sources.blocked());
         }
 
         let generation = app::session_gen();
@@ -1377,9 +1388,10 @@ impl Shell {
                 let Some(fresh) = shell.ai.view.finish_link_check(&token, cx.now()) else { return; };
                 if shell.status == LINK_CHECK_STATUS { shell.status.clear(); }
                 let presented = shell.ai_rich_row(row.id).and_then(|row| shell.ai_presented_link(row.index, target, &href));
-                if fresh && presented.is_some() && shell.ai_input_visible(cx) && cx.focused() && !shell.modal_open()
+                let accepts_origin = accessible.map_or_else(|| cx.focused(), |id| cx.accessibility_accepts(id));
+                if fresh && presented.is_some() && shell.ai_input_visible(cx) && accepts_origin && !shell.modal_open()
                     && !shell.cal_modal() && shell.menu.is_none() && shell.ai.view.menu.is_none() {
-                    shell.follow_link_with(cx, &href, off);
+                    shell.follow_assistant_link(cx, &href, off);
                 }
                 shell.ai_redraw(cx);
             });
@@ -1794,6 +1806,46 @@ mod tests {
         assert_eq!(view.finish_link_check(&second, now + Duration::from_millis(4)), None);
         let expired = view.begin_link_check(now);
         assert_eq!(view.finish_link_check(&expired, now + Duration::from_secs(6)), Some(false));
+    }
+
+    #[test]
+    fn accessible_focus_keeps_the_prompt_when_text_or_preedit_is_pending() {
+        let mut panel = Panel::default();
+        panel.event(AnswerEvent::Text("[Transcript link](https://example.test)".into()));
+        let targets = [Hit::Link(0, 0, 0), Hit::Reset, Hit::Close, Hit::Send, Hit::ConfirmClose];
+        for target in targets {
+            panel.view.focus = Some(Hit::Prompt);
+            panel.prompt.set_text("kept draft");
+            assert!(!panel.accessible_move_focus(target), "{target:?}");
+            assert_eq!(panel.view.focus, Some(Hit::Prompt));
+            assert_eq!(panel.prompt.text(), "kept draft");
+            panel.prompt.set_text("");
+            panel.prompt.set_preedit(mdshared_ui::textfield::Preedit::new("か".into(), Some((0, 3))));
+            assert!(!panel.accessible_move_focus(target), "{target:?}");
+            assert_eq!(panel.view.focus, Some(Hit::Prompt));
+            assert!(panel.prompt.preedit().is_some());
+            panel.prompt.set_preedit(None);
+            assert!(panel.accessible_move_focus(target));
+            assert_eq!(panel.view.focus, Some(target));
+        }
+    }
+
+    #[test]
+    fn accessible_set_value_leaves_the_prompt_alone_during_a_turn_or_composition() {
+        let mut panel = Panel::default();
+        panel.accessible_set_prompt("initial text");
+        assert_eq!(panel.prompt.text(), "initial text");
+        panel.run = Some(Run::new(None, None));
+        panel.accessible_set_prompt("replace while running");
+        assert_eq!(panel.prompt.text(), "initial text");
+        panel.run = None;
+        panel.prompt.set_preedit(mdshared_ui::textfield::Preedit::new("か".into(), Some((0, 3))));
+        panel.accessible_set_prompt("replace while composing");
+        assert_eq!(panel.prompt.text(), "initial text");
+        assert!(panel.prompt.preedit().is_some());
+        panel.prompt.set_preedit(None);
+        panel.accessible_set_prompt("replacement");
+        assert_eq!(panel.prompt.text(), "replacement");
     }
 
     #[test]

@@ -185,12 +185,15 @@ pub(super) struct Page {
     selection_changed: bool,
     layouts_retained: bool,
     semantics: std::cell::OnceCell<RowSemantics>,
+    semantic_prefix: std::cell::RefCell<SemanticPrefix>,
     #[cfg(test)]
     parses: usize,
     #[cfg(test)]
     fence_line_visits: usize,
     #[cfg(test)]
     pub semantic_builds: Cell<usize>,
+    #[cfg(test)]
+    semantic_work: Cell<SemanticWork>,
 }
 
 #[derive(Clone)]
@@ -198,6 +201,109 @@ pub(super) struct RowSemantics {
     pub text: String,
     pub links: Vec<(u64, u64, String)>,
     pub accessibility_text: std::cell::OnceCell<Rc<mdshared_ui::a11y::accesskit::Node>>,
+}
+
+#[derive(Clone, Default)]
+struct SemanticText {
+    text: String,
+    links: Vec<(u64, u64, String)>,
+    pieces: usize,
+    has_key: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SemanticWork {
+    #[cfg(test)]
+    pieces: usize,
+    #[cfg(test)]
+    scanned: usize,
+}
+
+impl SemanticText {
+    fn collect(&mut self, items: &[Item], _work: &mut SemanticWork) {
+        for item in items {
+            match &item.shape {
+                Shape::Text(text) if text.key.is_some() => {
+                    if self.pieces != 0 { self.text.push('\n'); }
+                    self.pieces += 1;
+                    #[cfg(test)]
+                    { _work.pieces += 1; }
+                    self.text.push_str(&text.text);
+                    let piece = text.key.unwrap();
+                    self.links.extend(text.links.iter().enumerate().filter_map(|(i, (range, _))| {
+                        Some((piece, i as u64, text.text.get(range.clone())?.to_owned()))
+                    }));
+                }
+                Shape::Scroll { children, .. } => self.collect(children, _work),
+                _ => {}
+            }
+        }
+    }
+
+    fn append(&mut self, items: &[Item], redactor: &ai::redact::Redactor, work: &mut SemanticWork) {
+        let prior = self.text.len();
+        self.collect(items, work);
+        let max_key = redactor.max_key_bytes();
+        if self.has_key || max_key == 0 || prior == self.text.len() { return; }
+        let mut start = prior.saturating_sub(max_key - 1);
+        while !self.text.is_char_boundary(start) { start -= 1; }
+        let appended = &self.text[start..];
+        #[cfg(test)]
+        { work.scanned += appended.len(); }
+        self.has_key = redactor.contains_key(appended);
+    }
+}
+
+#[derive(Clone, Default)]
+struct SemanticPrefix {
+    buffer: SemanticText,
+    shapes: usize,
+    fence: Option<SemanticFence>,
+}
+
+#[derive(Clone)]
+struct SemanticFence {
+    source: usize,
+    lines: usize,
+    text_len: usize,
+    link_len: usize,
+    pieces: usize,
+    has_key: bool,
+}
+
+impl SemanticPrefix {
+    fn collect(&mut self, page: &Page, redactor: &ai::redact::Redactor, work: &mut SemanticWork) -> SemanticText {
+        let fence = page.fence.as_ref();
+        // A closed email fence can promote its preview to a card. Revisit its text
+        // once, and keep the earlier Markdown prefix intact.
+        if self.fence.as_ref().is_some_and(|old| fence.is_none_or(|new| old.source != new.source)) {
+            let old = self.fence.take().unwrap();
+            self.buffer.text.truncate(old.text_len);
+            self.buffer.links.truncate(old.link_len);
+            self.buffer.pieces = old.pieces;
+            self.buffer.has_key = old.has_key;
+        }
+        let stable = page.prefix.shapes;
+        self.buffer.append(&page.items[self.shapes..stable], redactor, work);
+        self.shapes = stable;
+        let Some(fence) = fence else {
+            let mut result = self.buffer.clone();
+            result.append(&page.items[stable..], redactor, work);
+            return result;
+        };
+        let Shape::Scroll { children, .. } = &page.items[fence.scroll].shape else { unreachable!("open fence scroller"); };
+        let completed = self.fence.get_or_insert_with(|| {
+            let before = SemanticFence { source: fence.source, lines: 0, text_len: self.buffer.text.len(),
+                link_len: self.buffer.links.len(), pieces: self.buffer.pieces, has_key: self.buffer.has_key };
+            self.buffer.append(&page.items[stable..fence.scroll], redactor, work);
+            before
+        });
+        self.buffer.append(&children[completed.lines..fence.complete_items], redactor, work);
+        completed.lines = fence.complete_items;
+        let mut result = self.buffer.clone();
+        result.append(&children[completed.lines..], redactor, work);
+        result
+    }
 }
 
 #[derive(Clone)]
@@ -216,13 +322,15 @@ impl Page {
     pub(super) fn new() -> Self {
         Self { items: vec![], height: 0.0, prefix: Prefix::default(), answer_len: 0, fence: None,
             source: 0, revision: None, frozen: None, projection: None, selection_changed: false, layouts_retained: true,
-            semantics: Default::default(),
+            semantics: Default::default(), semantic_prefix: Default::default(),
             #[cfg(test)]
             parses: 0,
             #[cfg(test)]
             fence_line_visits: 0,
             #[cfg(test)]
             semantic_builds: Cell::new(0),
+            #[cfg(test)]
+            semantic_work: Cell::new(SemanticWork::default()),
         }
     }
 
@@ -234,6 +342,7 @@ impl Page {
         self.projection.as_ref().map_or(self.height, |(_, height)| *height)
     }
 
+    #[cfg(test)]
     pub fn readable(&self) -> String {
         fn text<'a>(items: &'a [Item], output: &mut Vec<&'a str>) {
             for item in items {
@@ -249,34 +358,31 @@ impl Page {
         output.join("\n")
     }
 
-    pub fn link_labels(&self) -> Vec<(u64, u64, &str)> {
-        fn collect<'a>(items: &'a [Item], output: &mut Vec<(u64, u64, &'a str)>) {
-            for item in items {
-                match &item.shape {
-                    Shape::Text(text) => {
-                        if let Some(piece) = text.key {
-                            for (i, (range, _)) in text.links.iter().enumerate() {
-                                if let Some(label) = text.text.get(range.clone()) { output.push((piece, i as u64, label)); }
-                            }
-                        }
-                    }
-                    Shape::Scroll { children, .. } => collect(children, output),
-                    _ => {}
-                }
-            }
-        }
-        let mut links = Vec::new();
-        collect(self.shown(), &mut links);
-        links
-    }
-
     pub fn semantics(&self, redactor: &ai::redact::Redactor) -> &RowSemantics {
         self.semantics.get_or_init(|| {
             #[cfg(test)]
             self.semantic_builds.set(self.semantic_builds.get() + 1);
-            let text = self.readable();
-            let text = if redactor.contains_key(&text) { redactor.outgoing_text(&text) } else { text };
-            let links = self.link_labels().into_iter().map(|(piece, id, label)| (piece, id, label.to_owned())).collect();
+            let mut work = SemanticWork::default();
+            let shown = if self.projection.is_some() {
+                let mut shown = SemanticText::default();
+                shown.append(self.shown(), redactor, &mut work);
+                shown
+            } else {
+                let mut prefix = self.semantic_prefix.borrow_mut();
+                let shown = prefix.collect(self, redactor, &mut work);
+                if !self.revision.is_some_and(|(_, streaming)| streaming) {
+                    *prefix = SemanticPrefix::default();
+                }
+                shown
+            };
+            let SemanticText { mut text, links, has_key, .. } = shown;
+            if has_key {
+                #[cfg(test)]
+                { work.scanned += text.len(); }
+                text = redactor.outgoing_text(&text);
+            }
+            #[cfg(test)]
+            self.semantic_work.set(work);
             RowSemantics { text, links, accessibility_text: Default::default() }
         })
     }
@@ -983,6 +1089,7 @@ pub(super) fn measure(p: &mut Painter, pal: Palette, index: usize, entry: &mut l
             redacted |= update(p, pal, index, entry.id, Some(cache), redactor, &mut page, &entry.row, width, size, hc, streaming, failure);
         }
         if let Some(at) = raw_mask_at {
+            frozen = None;
             // Reparse the sanitized source. A saved projection spanning the edited source
             // cannot be restored, but RichView can retain endpoints that still select the same bytes.
             let canonical = transcript::RowFlow::new(&page.items, 0.0, 0.0);
@@ -991,11 +1098,11 @@ pub(super) fn measure(p: &mut Painter, pal: Palette, index: usize, entry: &mut l
                     view.clear_selection();
                 }
                 snapshot = None;
-                frozen = None;
             }
         }
         if redacted {
             view.cancel();
+            if snapshot.is_none() { frozen = None; }
             cache.borrow_mut().forget(entry.id);
             let canonical = transcript::RowFlow::new(&page.items, 0.0, 0.0);
             if snapshot.as_ref().is_some_and(|(before, scopes)| {
@@ -1429,6 +1536,121 @@ mod rich_tests {
             let copy = entry.rich.as_mut().unwrap().key(&geometry.flow(p.scale), &KeyName::Char('c'),
                 Mods { ctrl: true, ..Default::default() });
             assert!(matches!(copy, Outcome::Copy(text) if text == "Thursday"));
+        }, 1.0);
+    }
+
+    #[test]
+    fn raw_mask_drops_frozen_fence_offsets_while_a_press_has_no_selection() {
+        painter_test(|p| {
+            let long = "é".repeat(96);
+            let head = format!("{long}\n\n~~~email\nTarget\n");
+            let key = format!("{head}~~~\n\nEndingPhrase");
+            let mut log = Log::default();
+            log.set_redactor(ai::redact::Redactor::new([key.as_str()]));
+            log.event(AnswerEvent::Text(head), None);
+            measure_answer(p, &mut log, 270.0);
+            {
+                let entry = &mut log.rows[0];
+                let page = entry.page.as_mut().unwrap();
+                let (scroll, line) = page.shown().iter().find_map(|item| match &item.shape {
+                    Shape::Scroll { children, .. } => children.iter().find_map(|line|
+                        matches!(&line.shape, Shape::Text(text) if text.text == "Target").then_some((item.rect, line.rect))),
+                    _ => None,
+                }).unwrap();
+                let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+                let flow = geometry.flow(p.scale);
+                let view = entry.rich.as_mut().unwrap();
+                let (x, y) = (scroll.x + line.x + 12.0, scroll.y + line.cy());
+                view.press(&flow, x, y, Mods::default(), 2, std::time::Instant::now());
+                view.release(&flow, x, y);
+                assert_eq!(view.selected_text(&flow), "Target");
+            }
+            log.event(AnswerEvent::Text("~~~\n\nEnding".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            let entry = &mut log.rows[0];
+            let page = entry.page.as_ref().unwrap();
+            let saved = page.frozen.as_ref().and_then(|frozen| frozen.projected_fence.as_ref()).expect("held email preview");
+            assert!(saved.answer_len > 96);
+            let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+            let view = entry.rich.as_mut().unwrap();
+            view.clear_selection();
+            assert!(view.press(&geometry.flow(p.scale), 10.0, 8.0, Mods::default(), 1, std::time::Instant::now()).taken());
+            assert!(!view.has_selection());
+            log.event(AnswerEvent::Text("Phrase".into()), None);
+            let entry = &mut log.rows[0];
+            assert_eq!(entry.raw_mask_at, Some(0));
+            let (_, redacted) = measure(p, mdshared_ui::theme::LIGHT, 0, entry, &log.layouts, &log.redactor,
+                270.0, 13.0, false, true, true, None);
+            assert!(redacted);
+            let page = entry.page.as_ref().unwrap();
+            assert!(!page.has_frozen_selection());
+            assert_eq!(page.readable(), "[redacted key]");
+        }, 1.0);
+    }
+
+    #[test]
+    fn streaming_accessibility_reuses_completed_paragraphs_and_fence_lines() {
+        painter_test(|p| {
+            for fence in [false, true] {
+                let mut log = Log::default();
+                log.set_redactor(ai::redact::Redactor::new(["synthetic-benchmark-credential"]));
+                let content = if fence { format!("~~~text\n{}Working", "Completed code line\n".repeat(500)) }
+                    else { format!("{}Working", "Completed paragraph\n\n".repeat(500)) };
+                log.event(AnswerEvent::Text(content), None);
+                measure_answer(p, &mut log, 270.0);
+                let page = log.rows[0].page.as_ref().unwrap();
+                let first = page.semantics(&log.redactor);
+                assert_eq!(first.text, page.readable());
+                let baseline = page.semantic_work.get();
+                assert_eq!(baseline.pieces, 501);
+                let mut pieces = 0;
+                let mut scanned = 0;
+                let mut full_pieces = 0;
+                let mut full_scan = 0;
+                for _ in 0..12 {
+                    log.event(AnswerEvent::Text(if fence { "\nWorking".into() } else { "\n\nWorking".into() }), None);
+                    measure_answer(p, &mut log, 270.0);
+                    let page = log.rows[0].page.as_ref().unwrap();
+                    let whole = page.readable();
+                    full_pieces += whole.lines().count();
+                    full_scan += whole.len();
+                    assert_eq!(page.semantics(&log.redactor).text, whole);
+                    let work = page.semantic_work.get();
+                    pieces += work.pieces;
+                    scanned += work.scanned;
+                }
+                println!("fence={fence}: 12 chunks visited {pieces}/{full_pieces} pieces and scanned {scanned}/{full_scan} bytes");
+                assert_eq!(pieces, 24);
+                assert!(scanned < baseline.scanned / 6);
+                if fence {
+                    log.event(AnswerEvent::Text("\n~~~\n\nDone".into()), None);
+                    log.event(AnswerEvent::Done, None);
+                    measure_answer(p, &mut log, 270.0);
+                    let page = log.rows[0].page.as_ref().unwrap();
+                    assert_eq!(page.semantics(&log.redactor).text, page.readable());
+                }
+            }
+        }, 1.0);
+    }
+
+    #[test]
+    fn accessibility_prefix_scans_across_a_new_piece_boundary() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.set_redactor(ai::redact::Redactor::new(["secret-part\nother-half"]));
+            log.event(AnswerEvent::Text("**secret-part**\n\nPlaceholder".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            let page = log.rows[0].page.as_ref().unwrap();
+            assert_eq!(page.semantics(&log.redactor).text, "secret-part\nPlaceholder");
+            let mut second = Log::default();
+            second.set_redactor(ai::redact::Redactor::new(["secret-part\nother-half"]));
+            second.event(AnswerEvent::Text("**secret-part**\n\nother-".into()), None);
+            measure_answer(p, &mut second, 270.0);
+            second.rows[0].page.as_ref().unwrap().semantics(&second.redactor);
+            second.event(AnswerEvent::Text("half".into()), None);
+            measure_answer(p, &mut second, 270.0);
+            let page = second.rows[0].page.as_ref().unwrap();
+            assert_eq!(page.semantics(&second.redactor).text, "[redacted key]");
         }, 1.0);
     }
 

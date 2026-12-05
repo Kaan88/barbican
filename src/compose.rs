@@ -672,7 +672,8 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
     ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); });
-    if !matches!(kind, ComposeKind::New) && m.is_some_and(|m| crate::ui::actions::links_off_at_open(m, false)) {
+    if !matches!(kind, ComposeKind::New)
+        && m.is_some_and(|m| crate::assistant::tools::mail::message_links_off(m) == Some(true)) {
         keep_source_links_off();
     }
     let mut o = Opening::default();
@@ -874,7 +875,7 @@ pub fn draft_priority(m: &Value) -> i8 {
 /// (`rte::set_image_bytes`).
 pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     reset();
-    if crate::ui::actions::links_off_at_open(m, false) { keep_source_links_off(); }
+    if crate::assistant::tools::mail::message_links_off(m) == Some(true) { keep_source_links_off(); }
     ST.with(|s| s.borrow_mut().sig_done = true);
     let from = &m["from"][0];
     let draft_from = from["email"].as_str().map(|e| (from["name"].as_str().unwrap_or("").to_string(), e.to_string()));

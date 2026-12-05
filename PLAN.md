@@ -106,6 +106,25 @@ record.
   Review captures are in `../review/img/v35-aitext/round4/`.
 - The full Rust suite passed 2,403 unit tests and two integration tests, with 47 ignored.
 
+### v35-aitext fifth review
+
+- AccessKit Click uses the transcript's keyword check and sticky link policy. AccessKit focus
+  preserves unsent prompts and IME composition before it moves to an action or link. SetValue
+  also preserves the prompt during a running turn.
+- A raw credential mask discards stale fence offsets. Drafts inherit verified phishing flags
+  and show that on the approval card. Unknown mail verdicts still block chat links. Calendar
+  and contact records with URLs block links when the read has no verified mail source.
+- The accessible transcript retains completed paragraphs and completed fence lines while
+  a response streams. It rescans newly added text and enough of the preceding text to detect
+  a credential split across pieces. The toolkit still requires a full text value at submission.
+- Over 12 chunks after 500 completed paragraphs or 500 completed code lines, the accessibility
+  collector visited 24 text pieces and searched 888 bytes for credentials. Rebuilding and
+  rescanning each complete row would visit 6,090 pieces and search 120,708 bytes on either fixture.
+- The full Rust suite passed 2,411 unit tests and two integration tests, with 47 ignored.
+- Release built without warnings. Five private-desktop screens passed 82 interaction
+  assertions and seven visual probes at 100% without foreground activation.
+  Review captures are in `../review/img/v35-aitext/round5/`.
+
 ## v35 menu and focus lane (partial)
 
 - Address overflow items and keyboard routing now belong to `RowControls::more_items_full`; the

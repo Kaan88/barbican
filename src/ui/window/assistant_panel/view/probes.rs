@@ -94,6 +94,7 @@ impl Shell {
                     "anchor_held": self.ai.view.demo_anchor.is_some_and(|(row, old)| row == index && (old - offset).abs() <= 0.5),
                     "approval": self.ai.log.pending.is_some(), "link": self.rx.links.last(), "names": names,
                     "link_count": self.rx.links.len(),
+                    "status": self.status,
                     "sources": self.ai.log.sources.members.len(),
                     "a11y_masked": nodes.iter().any(|(_, node)| node.value().is_some_and(|value| value.contains("[redacted key]"))),
                     "a11y_key": nodes.iter().any(|(_, node)| [node.label(), node.value()].into_iter().flatten()
@@ -105,6 +106,24 @@ impl Shell {
                 }).to_string();
             }
             "text-probe" => {
+                if arg == "access-link-last" {
+                    use mdshared_ui::a11y::{self, accesskit::{Action, ActionRequest, TreeId}};
+                    let Some(&(hit, _)) = self.ai.view.links.last() else { return "error no accessible link".into(); };
+                    let mut tree = a11y::Tree::new(a11y::id("assistant.probe"));
+                    let panel = self.frame(cx).assistant;
+                    let (region, focus) = self.ai.accessibility_tree(panel, cx.scale(), true, false, &mut tree);
+                    tree.add(tree.root(), a11y::window("Demo", cx.scale(), vec![region]));
+                    let update = tree.end(focus.unwrap_or(region));
+                    let Some((&node, _)) = self.ai.view.accessible.iter().find(|(_, (candidate, _))| *candidate == hit)
+                        else { return "error missing accessible link".into(); };
+                    if !tree.accepts(node) || !update.nodes.iter().any(|(id, n)| *id == node && n.supports_action(Action::Click)) {
+                        return "error accessible link cannot be clicked".into();
+                    }
+                    let request = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: node, data: None };
+                    self.ai.input = None;
+                    self.ai_route_access_action(cx, &request);
+                    return "ok".into();
+                }
                 if arg == "mark" { self.ai.view.demo_anchor = Some(scroll_anchor(&self.ai.log.feed)); return "ok".into(); }
                 if arg == "clear-copy" { self.ai.view.demo_copy = None; return "ok".into(); }
                 let body = self.ai.view.body;

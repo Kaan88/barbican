@@ -284,7 +284,7 @@ pub trait Host: Send + Sync + 'static {
     fn refuse(&self, message: &str) {}
     /// Publish a mail observation as soon as the read lands, before later work or approval.
     fn mail_prepared(&self, sources: MailSources) {}
-    fn source_links_blocked(&self, message: &mail::MessageId) -> bool { false }
+    fn source_links_flagged(&self, message: &mail::MessageId) -> bool { false }
     /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
     fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.
@@ -370,6 +370,28 @@ impl MailSources {
         self.messages.extend(other.messages);
         self.ids.extend(other.ids);
     }
+}
+
+fn unverifiable_record_links(method: &str, result: &Value) -> bool {
+    fn has_url(text: &str) -> bool {
+        ["https:", "http:", "mailto:"].iter().any(|scheme| {
+            text.as_bytes().windows(scheme.len()).any(|bytes| bytes.eq_ignore_ascii_case(scheme.as_bytes()))
+        })
+    }
+
+    fn scan(value: &Value) -> bool {
+        match value {
+            Value::String(text) => has_url(text),
+            Value::Array(items) => items.iter().any(scan),
+            Value::Object(fields) => fields.iter().any(|(name, value)| has_url(name) || scan(value)),
+            _ => false,
+        }
+    }
+
+    method.split_once('/').is_some_and(|(kind, verb)| {
+        let object = kind.rsplit([':', '.']).next().unwrap_or(kind);
+        verb.eq_ignore_ascii_case("get") && ["CalendarEvent", "ContactCard"].iter().any(|name| object.eq_ignore_ascii_case(name))
+    }) && scan(&result["list"])
 }
 
 /// A tool's answer for the model and its accompanying transcript data.

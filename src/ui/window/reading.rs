@@ -289,6 +289,11 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    pub(super) fn follow_assistant_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str, off: bool) {
+        self.follow_link_with(cx, url, off);
+        if off { self.status = "Links are off because this chat read flagged or unverifiable mail.".into(); }
+    }
+
     /// Shows the open body (`main.rs current_page`: sanitised, its CSP, remote content by the
     /// policy) in the view.
     pub(super) fn show_page(&mut self) {
@@ -442,7 +447,7 @@ impl Shell {
         }
         let carried = self.rx.carry.take().is_some_and(|c| c == id);
         let links_off = actions::links_off_at_open(&m, carried);
-        self.ai_note_link_policy(id, if links_off { Some(true) } else { crate::assistant::tools::mail::message_links_off(&m) });
+        self.ai_note_link_policy(id, crate::assistant::tools::mail::message_links_off(&m));
         let prepared = prepared.unwrap_or_else(|| crate::prepare_message_body(&m));
         let allow = crate::allow_remote(false, &m);
         let atts = crate::tnef::shown_attachments(&m).as_array().cloned().unwrap_or_default();

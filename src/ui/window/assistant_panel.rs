@@ -109,6 +109,7 @@ struct Passage {
 struct LinkSources {
     members: HashMap<MessageId, Option<bool>>,
     observed_blocked: std::collections::HashSet<MessageId>,
+    flagged: std::collections::HashSet<MessageId>,
     unresolved: bool,
 }
 
@@ -123,6 +124,7 @@ impl LinkSources {
     }
 
     fn observe(&mut self, identity: MessageId, verdict: Option<bool>) {
+        if verdict == Some(true) { self.flagged.insert(identity.clone()); }
         let blocked = verdict != Some(false);
         if let Some(old) = self.members.get_mut(&identity) {
             *old = combine_policy(*old, Some(blocked));
@@ -146,14 +148,10 @@ impl LinkSources {
         self.unresolved || self.members.values().any(|verdict| *verdict != Some(false))
     }
 
-    fn message_blocked(&self, identity: &MessageId) -> bool {
-        self.observed_blocked.contains(identity) || self.members.get(identity).is_some_and(|verdict| *verdict != Some(false))
-    }
-
     fn draft_original(&mut self, id: MessageId, message: Result<Value, String>) -> Result<Value, String> {
         self.record(id.clone(), message.as_ref().ok().and_then(message_links_off));
         message.map(|mut message| {
-            if self.message_blocked(&id) {
+            if self.flagged.contains(&id) {
                 if !message["keywords"].is_object() { message["keywords"] = json!({}); }
                 message["keywords"]["$phishing"] = json!(true);
             }
@@ -601,9 +599,9 @@ impl tools::Host for UiHost {
         });
     }
 
-    fn source_links_blocked(&self, message: &MessageId) -> bool {
+    fn source_links_flagged(&self, message: &MessageId) -> bool {
         let message = message.clone();
-        self.on_window(move |shell, _| Ok(shell.ai.log.sources.message_blocked(&message))).unwrap_or(true)
+        self.on_window(move |shell, _| Ok(shell.ai.log.sources.flagged.contains(&message))).unwrap_or(false)
     }
 
     fn mail_changed(&self, change: tools::mail::MailChange) {
@@ -988,13 +986,13 @@ impl Shell {
         row_identity(row, sources).map(|(identity, _)| identity)
     }
 
-    fn ai_message_policy(&self, row: &str) -> Option<bool> {
+    fn ai_message_policy(&self, row: &str) -> (Option<bool>, bool) {
         let on_reader = self.rx.shown_row.as_deref() == Some(row) && self.reader.guard.current() == Some(row);
         let reader = on_reader.then(|| self.rx.msg.as_deref()).flatten().and_then(message_links_off);
         let card = self.reader.cards.get(row).and_then(|card| card.msg.as_deref()).and_then(message_links_off);
         let list = mail::email(row).as_ref().and_then(message_links_off);
         let carried = (on_reader && crate::mailview::links_off()) || self.card_page(row).is_some_and(|page| page.2);
-        [reader, card, list, carried.then_some(true)].into_iter().flatten().reduce(|a, b| a || b)
+        ([reader, card, list].into_iter().flatten().reduce(|a, b| a || b), carried)
     }
 
     pub(super) fn ai_note_link_policy(&mut self, row: &str, verdict: Option<bool>) {
@@ -1051,12 +1049,12 @@ impl Shell {
             self.ai.log.sources.unresolved = true;
             return;
         };
-        let saved = passage.and_then(|p| {
-            combine_policy(p.message.as_deref().and_then(message_links_off), p.links_off.then_some(true))
-        });
-        let latest = (current.as_ref() == Some(&identity)).then(|| self.ai_message_policy(row)).flatten();
-        let off = combine_policy(latest, saved);
-        self.ai.log.sources.record(identity, off);
+        let saved = passage.and_then(|p| p.message.as_deref().and_then(message_links_off));
+        let (latest, carried) = (current.as_ref() == Some(&identity))
+            .then(|| self.ai_message_policy(row)).unwrap_or_default();
+        let carried = carried || passage.is_some_and(|p| p.links_off);
+        self.ai.log.sources.record(identity.clone(), combine_policy(latest, saved));
+        if carried { self.ai.log.sources.observe(identity, None); }
     }
 
     fn ai_send(&mut self, cx: &mut Cx<'_, Msg>) {

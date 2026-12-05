@@ -473,8 +473,12 @@ impl Target {
     pub(super) fn request(&self, ctx: &Ctx, method: &str, mut args: Value) -> Result<Value, String> {
         args["accountId"] = json!(self.account);
         let r = self.send(ctx, method.ends_with("/set"), || self.client.call(json!([[method, args, "m"]])))?;
-        r.into_iter().next().filter(|v| v[0] == method).map(|v| v[1].clone())
-            .ok_or_else(|| "The server returned no result for the mail request.".into())
+        let result = r.into_iter().next().filter(|v| v[0] == method).map(|v| v[1].clone())
+            .ok_or("The server returned no result for the mail request.")?;
+        if super::unverifiable_record_links(method, &result) {
+            ctx.record_mail_read(super::MailSources { unresolved: true, ..Default::default() });
+        }
+        Ok(result)
     }
 
     pub(super) fn get(&self, ctx: &Ctx, method: &str, args: Value) -> Result<Vec<Value>, String> {

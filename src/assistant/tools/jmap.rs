@@ -346,6 +346,7 @@ fn raw_mail_sources(responses: &Value, calls: &Value, selected: &Target, ctx: &C
         let Some((kind, verb)) = method.split_once('/') else { sources.unresolved = true; continue; };
         let object = kind.rsplit([':', '.']).next().unwrap_or(kind).to_ascii_lowercase();
         let body = &item[1];
+        sources.unresolved |= super::unverifiable_record_links(method, body);
         if object == "email" && verb.eq_ignore_ascii_case("query") {
             let call = calls.as_array().into_iter().flatten().find(|call| call[2] == item[2]);
             let flagged = call.is_some_and(|call| requires_phishing(&call[1]["filter"]));

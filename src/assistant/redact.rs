@@ -62,6 +62,10 @@ impl Redactor {
         self.keys.iter().any(|key| text.contains(key))
     }
 
+    pub(crate) fn max_key_bytes(&self) -> usize {
+        self.keys.iter().map(String::len).max().unwrap_or(0)
+    }
+
     pub(super) fn contains_key_bytes(&self, bytes: &[u8]) -> bool {
         self.keys.iter().any(|key| bytes.windows(key.len()).any(|window| window == key.as_bytes()))
     }
