@@ -5,7 +5,15 @@ import os
 import time
 from pathlib import Path
 
+from PIL import Image
+
 from mockshot import App, free_port
+
+
+def repeat_row_fills(path):
+    # Blank space to the right of Never, Daily and Weekly in the 1280x800 fixture.
+    with Image.open(path) as image:
+        return tuple(image.getpixel((1200, y)) for y in (430, 462, 494))
 
 
 def run(exe, out, theme, rich):
@@ -29,15 +37,18 @@ def run(exe, out, theme, rich):
     def menu():
         return state("shell")["field_menu"]
 
-    def shot(name):
+    def shot(name, *, required=False):
         time.sleep(0.35)
-        command = f"screenshot {out / (name + '.png')}"
+        path = out / (name + ".png")
+        command = f"screenshot {path}"
         for _ in range(2):
             answer = app.send(command)
             if answer.startswith("ok "):
-                return
+                return path
             assert "no whole frame was drawn" in answer, (command, answer)
             send("caret-blink off")
+        if required:
+            raise AssertionError((command, answer))
         print(f"Screenshot unavailable for {name}: {answer}", flush=True)
 
     try:
@@ -216,12 +227,24 @@ def run(exe, out, theme, rich):
         if panel["time"]:
             send("key Tab")
         send("key Tab")
+        # The demo has one task list. Repeat has several options to navigate.
+        send("key Tab")
+        closed = repeat_row_fills(shot("task-dropdown-before", required=True))
         send("key Enter")
+        opened = repeat_row_fills(shot("task-dropdown-open", required=True))
+        highlight, background, third_row = opened
+        assert highlight != background and background == third_row and opened != closed, (
+            "Enter did not open Repeat with Never highlighted", closed, opened)
         send("key Down")
+        moved = repeat_row_fills(shot("task-dropdown-highlight", required=True))
+        assert moved == (background, highlight, background), (
+            "Down did not move the Repeat highlight to Daily", opened, moved)
         send("key Escape")
         send("key-repeat Escape")
-        assert state("cal tp state")["list"] == panel["list"]
-        shot("task-dropdown-dismissed")
+        dismissed = repeat_row_fills(shot("task-dropdown-dismissed", required=True))
+        assert dismissed == closed, ("Escape did not dismiss Repeat", closed, dismissed)
+        after = state("cal tp state")
+        assert (after["id"], after["repeat"]) == (panel["id"], panel["repeat"])
     finally:
         verified = app.p.desktop_verified() and not app.foreground
         app.close()
