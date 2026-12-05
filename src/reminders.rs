@@ -393,7 +393,7 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
             let (zf, zt) = if series { (wall(fire - 2 * 86_400_000), wall(fire + 400 * 86_400_000)) } else { (NaiveDateTime::MIN, NaiveDateTime::MAX) };
             let (occ, limited) = recurrence::occurrences_for_reminders(e, zf, zt);
             let next = occ.iter().find(|o| instant(e, o.end) > fire);
-            if limited && next.is_none_or(|o| instant(e, o.start) > fire) { continue; }
+            if limited && next.is_none() { continue; }
             if next.is_some_and(cancelled) { continue; }
             push(next, aid, fire);
         }
@@ -953,6 +953,20 @@ mod tests {
         let p = build_alerts_patch(Some(&ev), &rows, &Map::new(), &["alert2".to_string()]);
         assert!(p["alerts"].as_object().unwrap().contains_key("alert3"));
         assert_eq!(p["useDefaultAlerts"], false);
+    }
+
+    #[test]
+    fn an_hourly_series_keeps_its_known_absolute_alert_before_the_next_occurrence() {
+        let mut e = ev_with(json!({"absolute":abs("2026-12-14T09:55:00Z")}));
+        e["duration"] = json!("PT5M");
+        e["recurrenceRule"] = json!({"frequency":"hourly"});
+        let fire = ms("2026-12-14T09:55:00");
+        let next = "2026-12-14T10:00:00";
+        let due = due_between(&[e.clone()], &[], fire, fire + 1, true);
+        assert_eq!(due.len(), 1);
+        assert!(due[0].event.ends_with(next));
+        e["recurrenceOverrides"] = json!({(next):{"excluded":true}});
+        assert!(due_between(&[e], &[], fire, fire + 1, true).is_empty());
     }
 
     #[test]

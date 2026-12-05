@@ -253,7 +253,8 @@ pub fn same_rules(a: &Value, b: &Value) -> bool {
             for (key, value) in raw.as_object().into_iter().flatten() {
                 if matches!(key.as_str(), "@type" | "frequency" | "interval" | "count" | "until" | "firstDayOfWeek")
                     || (SELECTORS.contains(&key.as_str()) && value.as_array().is_none_or(|a| a.len() <= MAX_SELECTOR_ENTRIES))
-                    || value.is_null() { continue; }
+                    || value.is_null() || matches!((key.as_str(), value.as_str().map(str::to_ascii_lowercase).as_deref()),
+                        ("rscale", Some("gregorian")) | ("skip", Some("omit"))) { continue; }
                 let mut value = value.clone();
                 if key.starts_with("by") {
                     if let Some(values) = value.as_array_mut() {
@@ -544,6 +545,18 @@ pub(crate) fn exclusions_before(start: NaiveDateTime, rule: &Rule, split: NaiveD
 mod tests {
     use super::*;
     fn dt(s: &str) -> NaiveDateTime { parse_local(s).unwrap() }
+
+    #[test]
+    fn default_recurrence_metadata_does_not_change_editor_or_feed_equality() {
+        let saved = json!({"@type":"RecurrenceRule", "frequency":"monthly", "interval":1,
+            "firstDayOfWeek":"MO", "rscale":"GREGORIAN", "skip":"OMIT", "bySecond":[]});
+        let chosen = json!({"frequency":"monthly"});
+        assert!(same_rules(&saved, &chosen));
+        assert!(same_rules(&json!([saved.clone()]), &chosen));
+        let mut changed = saved;
+        changed["skip"] = json!("forward");
+        assert!(!same_rules(&changed, &chosen));
+    }
 
     #[test]
     fn empty_periods_and_extreme_interval_end_at_the_requested_bound() {
