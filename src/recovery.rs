@@ -337,8 +337,8 @@ pub fn attachment_warning(missing: &[(String, usize)]) -> Option<String> {
 }
 
 /// Each newly attached file fulfils at most one missing part with the same name and size.
-pub fn note_attachments(missing: &mut Vec<(String, usize)>, added: &[Attachment]) {
-    for part in added.iter().filter(|part| !part.blob_id.is_empty()) {
+fn note_attachments<'a>(missing: &mut Vec<(String, usize)>, added: impl IntoIterator<Item = &'a Attachment>) {
+    for part in added.into_iter().filter(|part| !part.blob_id.is_empty()) {
         if let Some(i) = missing.iter().position(|(name, size)| *name == part.name && *size == part.size) {
             missing.remove(i);
         }
@@ -346,7 +346,7 @@ pub fn note_attachments(missing: &mut Vec<(String, usize)>, added: &[Attachment]
 }
 
 /// Calculate the missing-file header from the attachments that will actually be saved.
-pub fn draft_missing(warning: Option<&str>, expected: &[(String, usize)], added: &[Attachment])
+pub fn draft_missing<'a>(warning: Option<&str>, expected: &[(String, usize)], added: impl IntoIterator<Item = &'a Attachment>)
     -> (Option<String>, Vec<(String, usize)>)
 {
     if expected.is_empty() { return (warning.map(str::to_owned), Vec::new()); }

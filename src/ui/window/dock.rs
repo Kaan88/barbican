@@ -46,6 +46,19 @@ pub(super) struct Slot {
     pub reply: Option<compose::ReplyFrom>,
 }
 
+impl Slot {
+    fn land_attachments(&mut self, atts: Vec<jmap::Attachment>) {
+        let blobs: Vec<_> = atts.iter().map(|a| a.blob_id.clone()).collect();
+        self.state.add_attachments(atts.clone());
+        self.out.attachments.extend(atts);
+        (self.out.missing_attachments, self.out.missing_files) = self.state.missing_attachments(
+            self.comp.missing.as_deref(), &self.comp.missing_files, &self.out.inline,
+        );
+        self.key = parked::rekey(self.key, &blobs);
+        if !self.save.busy() { self.save = Save::Unsaved; }
+    }
+}
+
 /// What of the dock is under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DockHit { Chip(u64), Close(u64), Restore, Discard, Removed }
@@ -434,18 +447,11 @@ impl Shell {
             self.quit_when_done(cx);
             return cx.request_redraw_all();
         }
-        let blobs: Vec<String> = atts.iter().map(|a| a.blob_id.clone()).collect();
         let Some(s) = self.dock.slot(id) else { return };
-        s.state.add_attachments(atts.clone());
-        s.out.attachments.extend(atts);
-        (s.out.missing_attachments, s.out.missing_files) = crate::recovery::draft_missing(
-            s.comp.missing.as_deref(), &s.comp.missing_files, s.state.added_attachments(),
-        );
-        s.key = parked::rekey(s.key, &blobs);
+        s.land_attachments(atts);
         note(&mut s.comp);
         // a save on its way carries the old content: its answer sees the new key and saves again
         let busy = s.save.busy();
-        if !busy { s.save = Save::Unsaved; }
         self.rec_put_slot(id);
         if self.dock.rec_slots.contains(&id) { self.timers.arm(Timer::Autosave, cx.now()); }
         if !busy { self.park_save(cx, id); }
@@ -1031,6 +1037,60 @@ fn toast_bottom(h: f32, dock_top: Option<f32>, footer_top: Option<f32>, least: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_landing_before_parked_save_does_not_count_an_inline_file_as_replaced() {
+        use mdshared_ui::textarea::MenuAction;
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let draft = json!({
+            "id":"draft", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p>Draft</p><p><a href=\"cid:plan\">Plan</a></p><table><tr><td>Keep</td></tr></table>"}},
+            "attachments":[{"cid":"plan","blobId":"inline-plan","name":"Plan.pdf","type":"application/pdf","size":5}]
+        });
+        let (opening, _) = compose::start_draft(&draft);
+        let mut comp = Composer::new("Draft", "", &opening);
+        let link = "Plan <cid:plan>";
+        let at = comp.body.text().find(link).unwrap();
+        assert!(comp.replace_body_range(at..at + link.len(), ""));
+        comp.sync_body();
+        compose::remove_attachment(0);
+        assert!(comp.body_menu_action(MenuAction::Undo));
+        comp.body_dirty = true;
+        comp.sync_body();
+        assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf");
+        comp.missing_files = vec![("Plan.pdf".into(), 5)];
+        let form = comp.saved_form();
+        let out = compose::outgoing(&form);
+        assert_eq!(out.missing_files, comp.missing_files);
+        assert_eq!(out.inline[0].1.blob_id, "inline-plan");
+        assert!(out.attachments.is_empty());
+        let mut dock = Dock::default();
+        let gen = comp.gen;
+        dock.upload_started(gen);
+        assert_eq!(dock.uploading(gen), 1);
+        let key = compose::content_key(&form);
+        dock.slots.push(Slot { id: 1, comp, state: compose::snapshot(), doc: crate::rte::doc(),
+            key, out, save: Save::Saving, then: Then::Stay, reply: None });
+        compose::reset();
+
+        dock.upload_done(gen);
+        let slot = dock.slot(1).unwrap();
+        slot.land_attachments(vec![jmap::Attachment { blob_id: "other-pdf".into(),
+            name: "Other.pdf".into(), mime: "application/pdf".into(), size: 5 }]);
+        assert_eq!(slot.save, Save::Saving);
+        assert_ne!(slot.key, key);
+        let (save, then) = parked::on_saved(Ok(key), slot.key, Then::Stay);
+        assert_eq!(parked::next_after_save(&save, then, false), parked::Next::Resave);
+        assert_eq!(slot.out.missing_files, [("Plan.pdf".into(), 5)]);
+        assert!(slot.out.missing_attachments.as_deref().unwrap().contains("Plan.pdf"));
+        let wire = jmap::build_email_object(&slot.out, &json!({"email":"self@example.test"}), "drafts", true, "self@example.test").unwrap();
+        let parts = &wire["bodyStructure"]["subParts"];
+        assert_eq!(parts[0]["subParts"][1]["subParts"][1]["blobId"], "inline-plan");
+        assert_eq!(parts[1]["blobId"], "other-pdf");
+        assert_eq!(parts.as_array().unwrap().len(), 2);
+    }
 
     #[test]
     fn switching_with_a_calendar_save_scope_offers_discard_or_cancel() {

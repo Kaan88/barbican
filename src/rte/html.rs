@@ -402,7 +402,8 @@ fn image_from(attrs: &[(String, String)]) -> Option<ImageData> {
         height: attr(attrs, "height").and_then(|w| w.trim_end_matches("px").parse().ok()).unwrap_or(0),
         ..Default::default()
     };
-    img.cid = image_source_cid(&src).map(str::to_owned);
+    img.cid = if crate::compose::rich_editor_enabled() { image_source_cid(&src) }
+        else { src.strip_prefix("cid:") }.map(str::to_owned);
     if let Some(data) = src.strip_prefix("data:") {
         if let Some((meta, b64)) = data.split_once(',') {
             if meta.ends_with(";base64") {
@@ -1255,21 +1256,28 @@ fn cid_pattern() -> &'static regex::Regex {
 /// A local MIME reference. The quote sanitizer accepts only IDs that can be
 /// emitted in either an HTML attribute or a quoted CSS URL.
 pub fn cid_url(url: &str) -> Option<&str> {
-    let prefix = url.get(..4)?;
-    let id = &url[4..];
-    (prefix.eq_ignore_ascii_case("cid:") && !id.is_empty()
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"@_+.-%!=~".contains(&b))).then_some(id)
+    let id = image_source_cid(url)?;
+    id.bytes().all(|b| b.is_ascii_alphanumeric() || b"@_+.-%!=~".contains(&b)).then_some(id)
 }
 
-/// The image importer treats the MIME Content-ID as opaque. Its syntax is
-/// wider than the one accepted in a CSS URL.
-fn image_source_cid(src: &str) -> Option<&str> { src.trim().strip_prefix("cid:") }
+/// An HTML image source carries the MIME Content-ID verbatim.
+fn image_source_cid(url: &str) -> Option<&str> {
+    let prefix = url.get(..4)?;
+    let id = &url[4..];
+    (prefix.eq_ignore_ascii_case("cid:") && !id.is_empty()).then_some(id)
+}
 
-/// MIME references anywhere in the HTML, including background attributes
-/// and CSS URLs. The editor's import gate separately checks img sources.
+/// Legacy MIME scan used by the default composer, reader and recovery.
 pub fn cid_references(html: &str) -> Vec<String> {
     let decoded = decode_entities(html);
     cid_pattern().captures_iter(&decoded).map(|m| m[1].to_string()).collect()
+}
+
+/// Use the same references to collect the original's parts, classify forwarded
+/// attachments, and assemble the outgoing multipart body.
+pub(crate) fn compose_cid_references(html: &str) -> Vec<String> {
+    if crate::compose::rich_editor_enabled() { cid_attribute_references(html) }
+    else { cid_references(html) }
 }
 
 /// MIME URLs in HTML attributes or inline CSS, excluding displayed text.
@@ -1282,7 +1290,7 @@ pub(crate) fn cid_attribute_references(html: &str) -> Vec<String> {
         let Tok::Open { name: tag, attrs, .. } = token else { continue; };
         for (name, value) in attrs {
             match name.as_str() {
-                "src" if tag == "img" => ids.extend(image_source_cid(&value).map(str::to_owned)),
+                "src" if tag == "img" => ids.extend(image_source_cid(value.trim()).map(str::to_owned)),
                 "src" | "href" | "background" | "poster" | "xlink:href" => {
                     ids.extend(cid_url(value.trim()).map(str::to_owned));
                 }
@@ -1310,7 +1318,7 @@ pub fn image_cids(html: &str) -> Vec<String> {
         let Tok::Open { name, attrs, .. } = token else { return None };
         if name != "img" { return None; }
         let src = attr(&attrs, "src")?;
-        if rich { image_source_cid(src) } else { src.strip_prefix("cid:") }.map(str::to_owned)
+        if rich { image_source_cid(src.trim()) } else { src.strip_prefix("cid:") }.map(str::to_owned)
     }).collect()
 }
 
@@ -1339,6 +1347,10 @@ pub const MAX_QUOTE_DEPTH: usize = 100;
 /// Text of an HTML fragment with the blockquote depth kept: a line inside two blockquotes gets
 /// "> > " in front, as a mail client writes it in text/plain.
 pub fn html_text_nested(h: &str) -> String {
+    quote_text_nested(h, false)
+}
+
+fn quote_text_nested(h: &str, preserve_empty_tail: bool) -> String {
     const OPEN: char = '\u{E000}';
     const CLOSE: char = '\u{E001}';
     let lower = h.to_ascii_lowercase();
@@ -1374,7 +1386,7 @@ pub fn html_text_nested(h: &str) -> String {
     let mut depth = 0usize;
     let mut marks = String::new();
     let mut out: Vec<String> = vec![];
-    for b in import(&marked) {
+    for b in import_blocks(&marked, preserve_empty_tail) {
         #[cfg(test)]
         super::work::step();
         match b.text().trim() {
@@ -1389,7 +1401,9 @@ pub fn html_text_nested(h: &str) -> String {
             }
         }
     }
-    while out.last().is_some_and(|l| l.is_empty()) { out.pop(); }
+    if !preserve_empty_tail {
+        while out.last().is_some_and(|l| l.is_empty()) { out.pop(); }
+    }
     out.join("\n")
 }
 /// Before the blockquote of a quote that was open when the draft was saved.
@@ -1515,6 +1529,7 @@ pub fn import_with_quotes(h: &str) -> Vec<Block> {
     super::work::step();
     // a forward's original comes first: it can hold blockquotes of its own
     // the marks carry this installation's secret: the first open and the last close are the composer's
+    let preserve_empty_tail = crate::compose::rich_editor_enabled();
     let (fo, fc) = (fwd_open(), fwd_close());
     if let (Some(a), Some(b)) = (h.find(&fo), h.rfind(&fc)) {
         if a + fo.len() <= b {
@@ -1522,7 +1537,7 @@ pub fn import_with_quotes(h: &str) -> Vec<Block> {
             let inner = inner.strip_prefix("<div>").and_then(|i| i.strip_suffix("</div>")).unwrap_or(inner).to_string();
             let mut blocks = import(&h[..a]);
             while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
-            blocks.push(Block::new(Kind::Quoted { text: html_text_nested(&inner), html: inner, open: true, cite: false }));
+            blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail), html: inner, open: true, cite: false }));
             let tail = import(&h[b + fc.len()..]);
             if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
             return blocks;
@@ -1550,7 +1565,7 @@ pub fn import_with_quotes(h: &str) -> Vec<Block> {
     while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
     if let Some(t) = attr.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) { blocks.push(Block::para(&t)); }
     let inner = h[inner_start..end].to_string();
-    blocks.push(Block::new(Kind::Quoted { text: html_text_nested(&inner), html: inner, open, cite: true }));
+    blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail), html: inner, open, cite: true }));
     let tail = import(&h[after..]);
     if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
     blocks

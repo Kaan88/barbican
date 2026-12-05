@@ -3128,7 +3128,7 @@ mod tests {
         use serde_json::json;
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", json!(false));
-        let message = json!({
+        let mut message = json!({
             "id":"original", "subject":"Original", "from":[{"email":"sender@example.test"}],
             "htmlBody":[{"partId":"h","type":"text/html"}],
             "bodyValues":{"h":{"value":"<p>Chart<img src=\"cid:chart$1@example.test\" alt=\"Quarterly chart\"></p>"}},
@@ -3151,16 +3151,71 @@ mod tests {
             assert_eq!(inline["cid"], "chart$1@example.test");
             assert_eq!(inline["blobId"], "chart-blob");
         }
+        let _feature = compose::RichEditorScope::enabled();
+        message["bodyValues"]["h"]["value"] = json!(r#"<p>Chart<img src="CID:chart$1@example.test" alt="Quarterly chart"></p>"#);
+        let opening = compose::start(compose::ComposeKind::Reply, Some(&message), "self@example.test", &[]);
+        let mut c = Composer::new("Reply", "", &opening);
+        assert!(c.replace_body_range(0..0, "Thanks"));
+        c.sync_body();
+        let sent = compose::outgoing(&c.form());
+        assert!(sent.text.starts_with("Thanks"));
+        assert!(sent.html.as_deref().unwrap().contains(r#"src="CID:chart$1@example.test""#));
+        assert!(sent.attachments.is_empty());
+        let wire = crate::jmap::build_email_object(&sent, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
+        let inline = &wire["bodyStructure"]["subParts"][1]["subParts"][1];
+        assert_eq!(inline["cid"], "chart$1@example.test");
+        assert_eq!(inline["blobId"], "chart-blob");
+    }
+
+    #[test]
+    fn forward_wire_keeps_punctuated_content_ids_as_inline_parts() {
+        use serde_json::json;
+        let _feature = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let cids = ["team's-chart@example.test", "Costs$(Q1)+tax=15%25@example.test"];
+        let html = format!(r#"<p>Charts</p><img src="cid:{}"><img src="CiD:{}">"#, cids[0], cids[1]);
+        let message = json!({
+            "id":"original", "subject":"Charts", "from":[{"email":"sender@example.test"}],
+            "htmlBody":[{"partId":"h","type":"text/html"}], "bodyValues":{"h":{"value":html}},
+            "attachments":[
+                {"cid":cids[0],"blobId":"team-chart","type":"image/png","name":"Team.png"},
+                {"cid":format!("<{}>", cids[1]),"blobId":"cost-chart","type":"image/png","name":"Costs.png"},
+                {"blobId":"report","type":"application/pdf","name":"Report.pdf"}
+            ]
+        });
+        let opening = compose::start(compose::ComposeKind::Forward, Some(&message), "self@example.test", &[]);
+        let mut c = Composer::new("Forward", "", &opening);
+        assert!(c.replace_body_range(0..0, "See the attached charts."));
+        c.sync_body();
+        let sent = compose::outgoing(&c.form());
+        assert_eq!(sent.attachments.len(), 1);
+        assert_eq!(sent.inline.iter().map(|(cid, _)| cid.as_str()).collect::<Vec<_>>(), cids);
+        let wire = crate::jmap::build_email_object(&sent, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
+        let body = &wire["bodyStructure"]["subParts"];
+        assert_eq!(body[1]["blobId"], "report");
+        let related = &body[0]["subParts"][1];
+        assert_eq!(related["type"], "multipart/related");
+        let parts = related["subParts"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        for ((part, cid), blob) in parts[1..].iter().zip(cids).zip(["team-chart", "cost-chart"]) {
+            assert_eq!(part["cid"], cid);
+            assert_eq!(part["blobId"], blob);
+            assert_eq!(part["disposition"], "inline");
+        }
+        assert!(wire["bodyValues"]["t"]["value"].as_str().unwrap().contains("Charts"));
+        assert_eq!(wire["bodyValues"]["h"]["value"].as_str(), sent.html.as_deref());
     }
 
     #[test]
     fn last_empty_quote_line_matches_preview_and_sent_plain_text() {
         use crate::rte::{self, model::{Block, Doc, Kind}};
+        use serde_json::json;
         let _feature = compose::RichEditorScope::enabled();
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         compose::reset();
-        rte::set_doc(Doc { blocks: vec![Block::para("Reply"), Block::new(Kind::Quoted {
+        rte::set_doc(Doc { blocks: vec![Block::para("Reply"), Block::para("On Tuesday, Ada wrote:"), Block::new(Kind::Quoted {
             html: "<p>First</p><p>Last</p>".into(), text: "First\nLast".into(), open: true, cite: true,
         })] });
         let mut c = Composer::new("Reply", "", &compose::Opening::default());
@@ -3169,9 +3224,28 @@ mod tests {
         c.sync_body();
         assert!(c.body.text().ends_with("> First\n>"));
         for folded in [false, true] {
-            if folded { c.toggle_quote(); }
+            if folded {
+                c.toggle_quote();
+                c.sync_body();
+            }
+            let saved = compose::outgoing(&c.saved_form());
+            let ident = json!({"email":"self@example.test"});
+            let saved_wire = crate::jmap::build_email_object(&saved, &ident, "drafts", true, "self@example.test").unwrap();
+            let draft = json!({
+                "id":"saved-reply", "htmlBody":[{"partId":"h","type":"text/html"}], "textBody":[{"partId":"t","type":"text/plain"}],
+                "bodyValues":saved_wire["bodyValues"], "attachments":[]
+            });
+            drop(c);
+            compose::reset();
+            assert!(compose::composer_draft_with_editor(&draft, true));
+            let (opening, _) = compose::start_draft(&draft);
+            c = Composer::new("Reopened reply", "", &opening);
+            assert_eq!(c.quote.as_ref().unwrap().open, !folded);
+            if !folded { assert!(c.body.text().ends_with("> First\n>")); }
+            assert_eq!(c.quote.as_ref().unwrap().origin.text, "First\n");
             let sent = compose::outgoing(&c.form());
-            assert!(sent.text.ends_with("> First\n>"), "{}", sent.text);
+            let wire = crate::jmap::build_email_object(&sent, &ident, "sent", false, "self@example.test").unwrap();
+            assert!(wire["bodyValues"]["t"]["value"].as_str().unwrap().ends_with("> First\n>"), "{}", sent.text);
             let markup = sent.html.as_deref().unwrap();
             assert!(markup.contains("<blockquote") && markup.contains("<div>First</div><div><br></div>"), "{markup}");
         }
@@ -3307,7 +3381,7 @@ mod tests {
         use serde_json::json;
         let _feature = compose::RichEditorScope::enabled();
         let _prefs = crate::settings::CacheScope::new();
-        for plain in [false, true] {
+        for (plain, remove_before_redo) in [(false, false), (true, false), (true, true)] {
             crate::settings::set_pref("plainTextMode", json!(plain));
             let source = html::export(&crate::rte::model::Doc { blocks: html::import(
                 r#"<h2>Title</h2><p><a href="cid:plan">Plan</a></p><table><tr><td>Left</td><td>Right</td></tr></table>"#) });
@@ -3357,13 +3431,25 @@ mod tests {
                 assert!(warning.missing_attachments.as_deref().unwrap().contains("Plan.pdf"));
                 assert!(warning.attachments.is_empty());
                 c.missing_files.clear();
+                if remove_before_redo {
+                    compose::remove_attachment(0);
+                    assert!(compose::attachment_rows().is_empty());
+                    let still_linked = compose::outgoing(&c.form());
+                    assert_eq!(still_linked.inline[0].1.blob_id, "plan-blob");
+                    assert!(still_linked.html.unwrap().contains("href=\"cid:plan\""));
+                }
                 assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Redo));
                 c.body_dirty = true;
                 c.sync_body();
-                assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf");
                 assert!(compose::outgoing(&c.form()).inline.is_empty());
-                compose::remove_attachment(0);
+                if !remove_before_redo {
+                    assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf");
+                    compose::remove_attachment(0);
+                }
                 assert!(compose::attachment_rows().is_empty());
+                let sent_after_redo = compose::outgoing(&c.form());
+                let wire = crate::jmap::build_email_object(&sent_after_redo, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
+                assert!(!wire.to_string().contains("plan-blob"));
                 assert!(c.replace_body_range(0..0, "Typed "));
                 c.sync_body();
                 let sent = compose::outgoing(&c.form());

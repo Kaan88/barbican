@@ -32,12 +32,33 @@ struct State {
     quoted_inline: Vec<(String, Attachment)>,
     linked_parts: Vec<String>,
     promoted_links: Vec<(String, usize)>,
-    removed_promoted_links: Vec<String>,
+    removed_promoted_links: Vec<(String, LinkRowRemoval)>,
     rebound_link_rows: Vec<String>,
     reopened: bool,
     /// Bulwark's sub-address tag: From goes out as `user{delimiter}tag@domain` of the identity.
     sub_tag: String,
     recovered_sub_address: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkRowRemoval {
+    UntilRelinked,
+    WhileLinked,
+}
+
+impl State {
+    fn regular_attachments<'a>(&'a self, inline: &'a [(String, Attachment)]) -> impl Iterator<Item = (usize, &'a Attachment)> {
+        self.attachments.iter().enumerate().filter(|(row, _)| {
+            !self.promoted_links.iter().any(|(cid, i)| *i == *row && inline.iter().any(|(id, _)| id == cid))
+        })
+    }
+
+    fn missing_attachments(&self, warning: Option<&str>, expected: &[(String, usize)], inline: &[(String, Attachment)])
+        -> (Option<String>, Vec<(String, usize)>)
+    {
+        let added = self.regular_attachments(inline).filter(|(row, _)| *row >= self.saved_attachment_count).map(|(_, part)| part);
+        crate::recovery::draft_missing(warning, expected, added)
+    }
 }
 
 /// The composer's form fields: what the user edits around the body.
@@ -206,7 +227,7 @@ fn cid_html(m: &Value) -> String {
 
 /// The cid parts of `m` that `html` references (Bulwark collectInlineImageCids).
 fn inline_parts(m: &Value, html: &str) -> Vec<(String, Attachment)> {
-    let cids = if rich_editor_enabled() { rte::html::cid_attribute_references(html) } else { rte::html::cid_references(html) };
+    let cids = rte::html::compose_cid_references(html);
     m["attachments"].as_array().map(|a| a.iter().filter_map(|a| {
         let cid = a["cid"].as_str()?.trim_matches(['<', '>']).to_string();
         cids.contains(&cid).then(|| (cid, Attachment {
@@ -1037,12 +1058,15 @@ pub(crate) fn commit_rich_document(doc: Doc) {
                 let used = retained.iter().any(|(id, _)| *id == cid) || owns_inline_image(&doc, &cid);
                 let promoted = s.promoted_links.iter().position(|(id, _)| *id == cid);
                 if used {
-                    if let Some(i) = s.removed_promoted_links.iter().position(|id| *id == cid) {
+                    if let Some(i) = s.removed_promoted_links.iter().position(|(id, removal)| {
+                        *id == cid && *removal == LinkRowRemoval::UntilRelinked
+                    }) {
                         s.removed_promoted_links.remove(i);
                         s.rebound_link_rows.push(cid.clone());
                     }
                 }
-                let display = (!used && !s.removed_promoted_links.contains(&cid)) || s.rebound_link_rows.contains(&cid);
+                let suppressed = s.removed_promoted_links.iter().any(|(id, _)| *id == cid);
+                let display = !suppressed && (!used || s.rebound_link_rows.contains(&cid));
                 match (display, promoted) {
                     (false, Some(i)) => {
                         let (_, row) = s.promoted_links.remove(i);
@@ -1097,13 +1121,8 @@ pub fn outgoing(f: &Fields) -> Outgoing {
                 else { quoted_inline_of(&doc, &s.quoted_inline) };
             outgoing_inline(rte::inline_images(), &parts)
         };
-        let sent_as_attachment = |row| !s.promoted_links.iter().any(|(cid, i)| *i == row && inline.iter().any(|(id, _)| id == cid));
-        let saved_attachments = (0..s.saved_attachment_count).filter(|row| sent_as_attachment(*row)).count();
-        let attachments: Vec<_> = s.attachments.iter().enumerate()
-            .filter_map(|(row, part)| sent_as_attachment(row).then(|| part.clone())).collect();
-        let (missing_attachments, missing_files) = crate::recovery::draft_missing(
-            f.missing_attachments.as_deref(), &f.missing_files, &attachments[saved_attachments..],
-        );
+        let attachments = s.regular_attachments(&inline).map(|(_, part)| part.clone()).collect();
+        let (missing_attachments, missing_files) = s.missing_attachments(f.missing_attachments.as_deref(), &f.missing_files, &inline);
         Outgoing {
             operation_scope: None,
             mail_account: s.draft_account.clone(),
@@ -1310,9 +1329,10 @@ pub fn remove_attachment(i: usize) {
                 s.rebound_link_rows.retain(|id| *id != cid);
                 let used = rte::with(|e| owns_inline_image(&e.doc, &cid)
                     || retained_inline_of(&e.doc, &s.quoted_inline).iter().any(|(id, _)| *id == cid));
-                if !used && !s.removed_promoted_links.contains(&cid) {
-                    s.removed_promoted_links.push(cid);
-                }
+                // Removing a rebound row keeps its live link usable, but a later
+                // Redo must not turn that explicitly removed row into an attachment.
+                let removal = if used { LinkRowRemoval::WhileLinked } else { LinkRowRemoval::UntilRelinked };
+                s.removed_promoted_links.push((cid, removal));
             }
             remove_attachment_row(&mut s, i);
         }
@@ -2292,7 +2312,11 @@ impl Snapshot {
     /// Files that finished uploading after the composer was parked go into its state.
     pub fn add_attachments(&mut self, v: Vec<Attachment>) { self.0.attachments.extend(v); }
     pub fn attachment_count(&self) -> usize { self.0.attachments.len() }
-    pub fn added_attachments(&self) -> &[Attachment] { &self.0.attachments[self.0.saved_attachment_count..] }
+    pub fn missing_attachments(&self, warning: Option<&str>, expected: &[(String, usize)], inline: &[(String, Attachment)])
+        -> (Option<String>, Vec<(String, usize)>)
+    {
+        self.0.missing_attachments(warning, expected, inline)
+    }
     pub fn confirm_saved_attachments(&mut self) { self.0.saved_attachment_count = self.0.attachments.len(); }
 }
 
