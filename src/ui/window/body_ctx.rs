@@ -183,17 +183,21 @@ impl Shell {
         let junk = mail::message_role(id) == "junk";
         let d = |c: Cmd| Pick::Do(c);
         let enabled = |action| self.shared_action_error(std::slice::from_ref(id), action, mail::CONV).is_none();
+        let move_item = Item::new(d(Cmd::Move), "&Move to…").icon(icons::MOVE_TO).enabled(enabled("move")).sep();
         let mut items: Vec<MarkedItem<Pick>> = vec![
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R").into(),
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R").into(),
             Item::new(d(Cmd::CardAnswer(id.clone(), Kind::Forward)), "&Forward").icon(icons::FWD).into(),
             Item::new(d(Cmd::CardMail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).enabled(enabled("read")).sep().into(),
             Item::new(d(Cmd::CardMail(if flagged { "unstar" } else { "star" }.into())), if flagged { "Uns&tar" } else { "&Star" }).icon(icons::STAR).enabled(enabled("star")).into(),
-            Item::new(d(Cmd::Move), "&Move to\u{2026}").icon(icons::MOVE_TO).enabled(enabled("move")).sep().into(),
+        ];
+        let move_row = items.len();
+        items.push(move_item.clone().into());
+        items.extend([
             Item::new(d(Cmd::CardMail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).enabled(enabled("archive")).into(),
             Item::new(d(Cmd::CardMail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).enabled(enabled(if junk { "notspam" } else { "spam" })).into(),
             Item::new(d(Cmd::CardMail("delete".into())), "&Delete").icon(icons::DELETE).enabled(enabled("delete")).danger(),
-        ];
+        ]);
         // Copy to account opens the accounts beside it, as in the message menu
         let copies = self.copy_rows(ids);
         let copy_row = items.len();
@@ -205,6 +209,7 @@ impl Shell {
             items.push(Item::new(d(Cmd::Mail(format!("find-from:{addr}"))), menu::escape_access(&format!("Find emails from {who}"))).icon(icons::SEARCH).sep().into());
         }
         Some(items.into_iter().enumerate().map(|(i, it)| {
+            if i == move_row { return self.move_picker_node(move_item.clone(), ids); }
             let kids = if i == copy_row { copies.clone() } else { vec![] };
             MarkedNode::submenu(it, kids)
         }).collect())

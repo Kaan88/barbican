@@ -18,6 +18,7 @@ mdmail brings a redesigned mail experience, an AI assistant, calendar and accoun
 - Manage tags in Settings, including colours and nested tags; optionally show them as a sidebar tree.
 - Drag messages onto folders or tags, and drag folders to reorder or nest them.
 - Copy messages between accounts, with progress and cancellation; All inboxes actions use the owning account.
+- Filter Move and Copy destinations by folder name, with or without accents.
 - Shared mailboxes appear in the sidebar, with errors shown per account.
 - Search across Mail, Contacts, Calendar and Files with Ctrl+K, and see search matches highlighted in mail.
 - Ctrl+K opens the command palette, ? opens the shortcuts sheet, and Ctrl+Shift+G forwards mail.

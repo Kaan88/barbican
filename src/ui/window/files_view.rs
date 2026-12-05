@@ -365,6 +365,21 @@ impl Shell {
                 self.files_set(cx, plan, format!("Renamed to {name}"));
             }
             Act::MoveMany(keys, to) => self.files_move_many(cx, &keys, &to),
+            Act::MovePicker(keys, targets) => {
+                let login = files::view_login();
+                let label = format!("Move “{}” to", files_page::move_label(&keys));
+                let keys: Arc<[String]> = keys.into();
+                let rows = targets.into_iter().map(|(to, label)| {
+                    let name = label.trim_start();
+                    let depth = (label.len() - name.len()) / 3;
+                    let pick = Pick::FileMove { login: login.clone(), keys: keys.clone(), to };
+                    mdshared_ui::submenu::FolderRow::new(pick, name, depth).with_icon(icons::FOLDER)
+                });
+                let content = self.frame(cx).content;
+                let anchor = Rect::new(content.cx(), content.y + self.m.pane_head, 0.0, 0.0);
+                self.open_folder_popup(cx, Item::new(Pick::File(files_page::Tool::Move), label).icon(icons::MOVE_TO),
+                    super::reading::folder_picker(rows, None), anchor, super::winmenu::PickerOwner::Other);
+            }
             Act::Restore(k) => { let what = name_of(&k); self.files_set(cx, files::restore_plan(&k), format!("Restored {what}")); }
             Act::DeleteMany(keys) => {
                 let items = files::top_level_selection(&keys).into_iter()
@@ -380,6 +395,12 @@ impl Shell {
 
     fn files_busy(&mut self, msg: String) {
         if let Some(page) = self.files.page.as_mut() { page.busy = Some(msg); }
+    }
+
+    pub(super) fn files_picker_move(&mut self, cx: &mut Cx<'_, Msg>, login: &str, keys: &[String], to: &str) {
+        if self.view == RailItem::Files && login == files::view_login() {
+            self.files_move_many(cx, keys, to);
+        }
     }
 
     fn files_move_many(&mut self, cx: &mut Cx<'_, Msg>, keys: &[String], to: &str) {
@@ -1318,6 +1339,9 @@ impl Shell {
         let picker = self.files.picker.is_some() && self.view == RailItem::Mail;
         let page = if picker { self.files.picker.as_mut() } else { self.files.page.as_mut() };
         let Some(page) = page else { return "error no page".into() };
+        let moving = self.menu.as_ref().and_then(super::winmenu::WinMenu::folder_level).map(|(_, menu)| {
+            menu.items.iter().filter(|it| matches!(it.id, Pick::FileMove { .. })).collect::<Vec<_>>()
+        }).filter(|rows| !rows.is_empty());
         let act = match sub {
             "fixture-folder-rect" if self.demo && crate::automation::enabled() => {
                 return page.folder_rect(arg).map(|r| json!([r.cx(), r.cy()]).to_string()).unwrap_or_else(|| "error no folder hit".into());
@@ -1337,7 +1361,7 @@ impl Shell {
                     "rows": page.rows.len(), "sel": page.sel, "selected": page.selection(),
                     "undo_rect": self.files.undo_rect.map(|r| [r.cx(), r.cy()]), "zip_progress": page.zip_progress, "picked": page.picked, "note": page.note, "quota": page.quota, "busy": page.busy,
                     "status_close_rect": self.files.status_close_rect.map(|r| [r.cx(), r.cy()]),
-                    "editing": page.edit.as_ref().map(|e| e.field.text().to_string()), "moving": page.moving.as_ref().map(|m| m.1.iter().map(|t| t.1.trim().to_string()).collect::<Vec<_>>()),
+                    "editing": page.edit.as_ref().map(|e| e.field.text().to_string()), "moving": moving.as_ref().map(|rows| rows.iter().map(|it| &it.label).collect::<Vec<_>>()),
                     "tools": page.tools().iter().map(|t| t.label()).collect::<Vec<_>>(), "status": self.status}).to_string();
             }
             "rows" => return page.rows.iter().enumerate().map(|(i, r)| format!("{i} {} {} {} {}", if r.folder { "dir" } else { "file" }, r.id, if r.size.is_empty() { "-" } else { &r.size }, r.name)).collect::<Vec<_>>().join(" | "),
@@ -1362,8 +1386,10 @@ impl Shell {
             "name" => match page.edit.as_mut() { Some(e) => { e.field.field_mut().set_text(arg); Act::Redraw } None => return "error no name is being typed".into() },
             "enter" => page.commit_edit(),
             "target" => {
-                let Some((k, t)) = page.moving.take() else { return "error not moving".into() };
-                match arg.parse::<usize>().ok().and_then(|i| t.get(i)) { Some((d, _)) => Act::MoveMany(k, d.clone()), None => return "error no such folder".into() }
+                let Some(rows) = moving else { return "error not moving".into() };
+                let Some(i) = arg.parse::<usize>().ok().and_then(|i| rows.get(i)) else { return "error no such folder".into() };
+                self.menu_chose(cx, i.id.clone());
+                return format!("ok {}", self.status);
             }
             "pick" => match arg.parse::<usize>() { Ok(i) => { page.toggle_pick(i); Act::Redraw } Err(_) => return "usage: files pick N".into() },
             // the press of a drawn tool (after a frame), as the pointer would

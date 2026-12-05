@@ -16,9 +16,8 @@ use crate::compose::ComposeKind;
 use crate::mail;
 use crate::ui_types::Raster;
 use mdshared_ui::infobar::Severity;
-use mdshared_ui::outline::{Node, Outline};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// What a button or key asks for.
@@ -233,105 +232,6 @@ pub struct Draft {
 pub fn draft_for(kind: Kind, m: &Value, me: &str, mine: &[String]) -> Draft {
     let o = crate::compose::start(kind.compose(), Some(m), me, mine);
     Draft { kind: kind.label().into(), to: o.to, cc: o.cc, bcc: o.bcc, subject: o.subject, of: m["id"].as_str().unwrap_or("").into() }
-}
-
-/// "Move to": the folders as a tree on `outline`, the current one left out.
-pub struct Picker {
-    pub outline: Outline<String>,
-    pub names: HashMap<String, (String, &'static str)>,
-    pub scroll: f32,
-    /// The messages it moves.
-    pub ids: Vec<String>,
-    /// The filter field's text: only the folders whose name has it show.
-    pub filter: mdshared_ui::textfield::TextField,
-    pub filter_input: mdshared_ui::textfield::FieldInput,
-    /// The account the folders are of (`reader_actions::write_source`; "" the account on screen).
-    pub source: String,
-    pub expand: bool,
-}
-
-impl Picker {
-    /// `rows` in tree order with their depth (mail::folder_rows); `current` is left out (its
-    /// children stay, under its parent).
-    pub fn new(rows: &[(String, String, i32, &'static str)], current: &str, ids: Vec<String>) -> Picker {
-        let mut outline = Outline::new();
-        let mut names = HashMap::new();
-        let mut kids: Vec<(Option<String>, Vec<String>)> = Vec::new();
-        // (depth, the parent its children hang under): the current folder's children hang
-        // under its own parent
-        let mut stack: Vec<(i32, Option<String>)> = Vec::new();
-        for (id, name, depth, icon) in rows {
-            if id.starts_with("__") { continue; }
-            while stack.last().is_some_and(|(d, _)| d >= depth) { stack.pop(); }
-            let parent = stack.last().and_then(|(_, p)| p.clone());
-            if id == current { stack.push((*depth, parent)); continue; }
-            stack.push((*depth, Some(id.clone())));
-            names.insert(id.clone(), (name.clone(), *icon));
-            match kids.iter_mut().find(|k| k.0 == parent) { Some(k) => k.1.push(id.clone()), None => kids.push((parent, vec![id.clone()])) }
-        }
-        for (p, list) in &kids {
-            outline.set_children(p.as_ref(), list.iter().cloned().map(Node::leaf));
-        }
-        for p in kids.iter().filter_map(|k| k.0.as_ref()) { outline.expand(p); }
-        if let Some(first) = outline.visible().first().map(|r| r.id.clone()) { outline.select(&first); }
-        let mut filter = mdshared_ui::textfield::TextField::new();
-        filter.set_undo(true);
-        let filter_input = super::textin::input("mdmail.field.move");
-        Picker { outline, names, scroll: 0.0, ids, filter, filter_input, source: String::new(), expand: false }
-    }
-
-    /// The chosen folder: only one the filter shows (a hidden choice is no choice).
-    pub fn chosen(&self) -> Option<&String> {
-        let i = self.outline.selected_index()?;
-        if self.shown().contains(&i) { self.outline.selected() } else { None }
-    }
-
-    /// An arrow, Home, End or page key: with a filter it walks the rows that show, else the
-    /// outline's own keys (which fold and unfold too).
-    pub fn step(&mut self, key: mdshared_ui::outline::Key, page: usize) {
-        use mdshared_ui::outline::Key as K;
-        if self.filter.text().trim().is_empty() { self.outline.key(key, page); return; }
-        let shown = self.shown();
-        if shown.is_empty() { return; }
-        let at = self.outline.selected_index().and_then(|i| shown.iter().position(|s| *s == i));
-        let last = shown.len() - 1;
-        let to = match key {
-            K::Up => at.map_or(0, |a| a.saturating_sub(1)),
-            K::Down => at.map_or(0, |a| (a + 1).min(last)),
-            K::Home => 0,
-            K::End => last,
-            K::PageUp => at.map_or(0, |a| a.saturating_sub(page.max(1))),
-            K::PageDown => at.map_or(0, |a| (a + page.max(1)).min(last)),
-            _ => return,
-        };
-        let id = self.outline.visible()[shown[to]].id.clone();
-        self.outline.select(&id);
-    }
-
-    /// The position of the chosen row among the rows that show.
-    pub fn chosen_pos(&self) -> Option<usize> {
-        let i = self.outline.selected_index()?;
-        self.shown().iter().position(|s| *s == i)
-    }
-
-    /// The rows the list shows (indexes into `outline.visible()`): all of them, or those whose
-    /// name has the filter (any case).
-    pub fn shown(&self) -> Vec<usize> {
-        let f = self.filter.text().trim().to_lowercase();
-        self.outline.visible().iter().enumerate()
-            .filter(|(_, r)| f.is_empty() || self.names.get(&r.id).is_some_and(|(n, _)| n.to_lowercase().contains(&f)))
-            .map(|(i, _)| i).collect()
-    }
-
-    /// The filter changed: the first folder that shows is chosen.
-    pub fn refilter(&mut self) {
-        self.scroll = 0.0;
-        if let Some(i) = self.shown().first().copied() {
-            let id = self.outline.visible()[i].id.clone();
-            self.outline.select(&id);
-        }
-        // nothing shows: whatever was chosen is hidden, and `chosen` says so
-    }
 }
 
 /// The attachment thumbnails' guard (the files view's rules, `files_view::can_thumb`): only with
@@ -629,45 +529,6 @@ mod tests {
         let f = draft_for(Kind::Forward, &m, "robin@example.com", &mine);
         assert!(f.to.is_empty() && f.cc.is_empty());
         assert!(f.subject.to_lowercase().starts_with("fwd:"), "{}", f.subject);
-    }
-
-    #[test]
-    fn the_move_picker_leaves_out_the_current_folder() {
-        let rows = vec![
-            ("inbox".to_string(), "Inbox".to_string(), 0, ""), ("proj".to_string(), "Projects".to_string(), 0, ""),
-            ("venue".to_string(), "Venue".to_string(), 1, ""), ("arch".to_string(), "Archive".to_string(), 0, ""), ("__all".to_string(), "All".to_string(), 0, ""),
-        ];
-        let p = Picker::new(&rows, "inbox", vec!["m".into()]);
-        let ids: Vec<(String, usize)> = p.outline.visible().iter().map(|r| (r.id.clone(), r.depth)).collect();
-        assert_eq!(ids, vec![("proj".into(), 0), ("venue".into(), 1), ("arch".into(), 0)]);
-        assert_eq!(p.chosen().map(String::as_str), Some("proj"));
-        let p = Picker::new(&rows, "proj", vec![]);
-        let ids: Vec<String> = p.outline.visible().iter().map(|r| r.id.clone()).collect();
-        assert_eq!(ids, vec!["inbox", "venue", "arch"], "the current folder's child stays");
-    }
-
-    #[test]
-    fn the_picker_keys_and_choice_stay_among_the_rows_the_filter_shows() {
-        use mdshared_ui::outline::Key;
-        let rows = vec![
-            ("inbox".to_string(), "Inbox".to_string(), 0, ""), ("arch".to_string(), "Archive".to_string(), 0, ""),
-            ("trash".to_string(), "Trash".to_string(), 0, ""), ("archb".to_string(), "Old archive".to_string(), 0, ""),
-        ];
-        let mut p = Picker::new(&rows, "none", vec!["m".into()]);
-        p.filter.set_text("arch");
-        p.refilter();
-        assert_eq!(p.chosen().map(String::as_str), Some("arch"));
-        p.step(Key::Down, 5);
-        p.step(Key::Down, 5);
-        assert_eq!(p.chosen().map(String::as_str), Some("archb"), "Down never lands on the hidden Trash");
-        p.step(Key::Up, 5);
-        p.step(Key::Home, 5);
-        assert_eq!(p.chosen().map(String::as_str), Some("arch"));
-        p.step(Key::End, 5);
-        assert_eq!(p.chosen().map(String::as_str), Some("archb"));
-        p.filter.set_text("zzz");
-        p.refilter();
-        assert_eq!(p.chosen(), None, "nothing matches: Enter has nothing to move to");
     }
 
     #[test]

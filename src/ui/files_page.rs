@@ -105,6 +105,7 @@ pub enum Act {
     /// Rename node (key) to the name.
     Rename(String, String),
     MoveMany(Vec<String>, String),
+    MovePicker(Vec<String>, Vec<(String, String)>),
     DeleteMany(Vec<String>),
     Restore(String),
     Refresh,
@@ -145,7 +146,7 @@ pub struct Edit {
 /// What the pointer can hit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
-    Tool(Tool), Crumb(usize), Row(usize), Check(usize), Target(usize), EditOk, EditCancel, Field,
+    Tool(Tool), Crumb(usize), Row(usize), Check(usize), EditOk, EditCancel, Field,
     /// A sidebar row (My files, Recent, ..., a folder of the tree), its chevron, the Folders head.
     Nav(usize), NavChev(usize), NavHead,
     /// A column head, the head's check box.
@@ -187,8 +188,6 @@ pub struct Page {
     pub edit: Option<Edit>,
     /// The pointer's editing of the name being typed (`ui::textin`).
     edit_in: FieldInput,
-    /// The selected keys and the folders they can all move into.
-    pub moving: Option<(Vec<String>, Vec<(String, String)>)>,
     /// Shown instead of the rows: no file storage, loading, a failed load.
     pub note: Option<String>,
     /// The nodes are on their way: the table shows its skeleton (`skel`: its phase once the load
@@ -231,8 +230,6 @@ pub struct Page {
     /// The pressed hit, acted on at the release over it (buttons).
     pressed: Option<Hit>,
     new_rect: Option<Rect>,
-    /// The keyboard's row in the Move list.
-    pub move_at: usize,
 }
 
 impl Page {
@@ -249,8 +246,8 @@ impl Page {
             Column::new(COL_TYPE, "Type", 120.0).unsortable().fixed(),
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
-        Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None, moving: None,
-            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, move_at: 0, edit_in: textin::input("mdmail.field.files-name") }
+        Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None,
+            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -274,7 +271,6 @@ impl Page {
         if self.anchor.as_ref().is_some_and(|key| !self.rows.iter().any(|r| &r.id == key)) { self.anchor = None; }
         self.sel = keep.and_then(|k| self.rows.iter().position(|r| r.id == k));
         if self.pick { self.picked.retain(|k| files::node(k).is_some()); }
-        if let Some((keys, _)) = &self.moving { if keys.iter().any(|k| files::node(k).is_none()) { self.moving = None; } }
         if !self.pick { files::expand_to(&self.cwd); self.build_nav(); }
     }
 
@@ -311,7 +307,6 @@ impl Page {
         self.deferred = None;
         self.scroll = 0.0;
         self.edit = None;
-        self.moving = None;
         self.refresh();
     }
 
@@ -435,10 +430,7 @@ impl Page {
                 let targets = files::common_move_targets(&keys);
                 if targets.is_empty() { return Act::Say("There is no folder these items can move to.".into()); }
                 self.edit = None;
-                self.moving = Some((keys, targets));
-                self.move_at = 0;
-                self.scroll = 0.0;
-                Act::Redraw
+                Act::MovePicker(keys, targets)
             }
             (Tool::Delete, _) if !keys.is_empty() => Act::DeleteMany(keys),
             (Tool::Restore, Some((k, _, _))) => Act::Restore(k),
@@ -447,8 +439,7 @@ impl Page {
             (Tool::Attach, _) if self.picked.is_empty() => Act::Say("Select files to attach.".into()),
             (Tool::Attach, _) => Act::Attach(self.picked.clone()),
             (Tool::Cancel, _) if self.zip_progress.is_some() => Act::CancelZip,
-            (Tool::Cancel, _) if !self.pick && self.moving.is_none() => Act::None,
-            (Tool::Cancel, _) if self.moving.is_some() => { self.moving = None; Act::Redraw }
+            (Tool::Cancel, _) if !self.pick => Act::None,
             (Tool::Cancel, _) => Act::Cancel,
             _ => Act::None,
         }
@@ -507,7 +498,6 @@ impl Page {
         let mut field = FramedField::new().with_undo().with_placeholder(if rename.is_some() { "New name" } else if text_file { "File name" } else { "Folder name" });
         field.field_mut().set_text(text);
         field.field_mut().select_all();
-        self.moving = None;
         self.edit_in.cancel();
         self.edit = Some(Edit { rename, text_file, field });
     }
@@ -562,7 +552,7 @@ impl Page {
     /// none.
     /// Something of the page's own has the keyboard: a rename or new-folder name, the delete
     /// question, or the move target list. Its menus are the window's.
-    pub fn popup_open(&self) -> bool { self.edit.is_some() || self.moving.is_some() }
+    pub fn popup_open(&self) -> bool { self.edit.is_some() }
 
     pub fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
         let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
@@ -705,10 +695,6 @@ impl Page {
         match p {
             Hit::Tool(t) => self.tool(t),
             Hit::Crumb(i) => { let k = self.crumbs.get(i).map(|c| c.0.clone()).unwrap_or_default(); self.open(&k); Act::Redraw }
-            Hit::Target(i) => {
-                let Some((k, targets)) = self.moving.take() else { return Act::None };
-                match targets.get(i) { Some((dest, _)) => Act::MoveMany(k, dest.clone()), None => Act::Redraw }
-            }
             Hit::Nav(i) => {
                 let Some(loc) = self.nav.get(i).map(|n| n.loc.clone()) else { return Act::None };
                 self.open(&loc);
@@ -737,7 +723,7 @@ impl Page {
 
     /// A right click: on a row it selects it and asks for its menu at the pointer.
     pub fn context(&mut self, x: f32, y: f32) -> Act {
-        if self.pick || self.moving.is_some() || self.edit.is_some() { return Act::None; }
+        if self.pick || self.edit.is_some() { return Act::None; }
         match self.hit(x, y) {
             Some(Hit::Row(i) | Hit::Check(i)) => {
                 let Some(row) = self.rows.get(i) else { return Act::None };
@@ -752,7 +738,6 @@ impl Page {
     fn list_pitch(&self) -> f32 { self.list_row_h + LIST_ROW_GAP }
 
     fn content_h(&self) -> f32 {
-        if self.moving.is_some() { return self.moving.as_ref().map_or(0.0, |m| m.1.len() as f32 * ROW_H); }
         if self.pick { return self.rows.len() as f32 * ROW_H; }
         if self.grid { return 12.0 + self.grid_rows() as f32 * (TILE_H + GRID_GAP) + 2.0; }
         4.0 + self.rows.len() as f32 * self.list_pitch() + 8.0
@@ -762,7 +747,7 @@ impl Page {
 
     /// The top and bottom of row (or tile) `i` in the scrolled content.
     fn item_span(&self, i: usize) -> (f32, f32) {
-        if self.moving.is_some() || self.pick { return (i as f32 * ROW_H, (i + 1) as f32 * ROW_H); }
+        if self.pick { return (i as f32 * ROW_H, (i + 1) as f32 * ROW_H); }
         if self.grid {
             let top = 12.0 + (i / self.cols.max(1)) as f32 * (TILE_H + GRID_GAP);
             return (top, top + TILE_H);
@@ -819,17 +804,6 @@ impl Page {
                 KeyName::Escape => { self.edit = None; return Act::Redraw; }
                 _ => return match e.field.key_pass(name, mods, typed) { field::Outcome::Unused => Act::None, _ => Act::Redraw },
             }
-        }
-        // the Move list has the keys while it is open (the rows under it are hidden)
-        if let Some((k, targets)) = self.moving.as_ref() {
-            let n = targets.len();
-            return match name {
-                KeyName::Escape => { self.moving = None; Act::Redraw }
-                KeyName::Down if n > 0 => { self.move_at = (self.move_at + 1).min(n - 1); scroll_to(&mut self.scroll, self.list_area.h, self.move_at); Act::Redraw }
-                KeyName::Up => { self.move_at = self.move_at.saturating_sub(1); scroll_to(&mut self.scroll, self.list_area.h, self.move_at); Act::Redraw }
-                KeyName::Enter => match targets.get(self.move_at) { Some((d, _)) => { let a = Act::MoveMany(k.clone(), d.clone()); self.moving = None; a } None => Act::None },
-                _ => Act::None,
-            };
         }
         if !self.pick && mods.ctrl && matches!(name, KeyName::Char('a' | 'A')) {
             self.selected_keys = self.rows.iter().map(|r| r.id.clone()).collect();
@@ -919,24 +893,6 @@ impl Page {
         if let Some(n) = &self.note {
             p.text_center(Face::Ui, text, Rect::new(inner.x, y, inner.w, (foot.y - y).max(0.0)), n, pal.muted);
             self.list_area = Rect::default();
-        } else if let Some((k, targets)) = &self.moving {
-            let name = move_label(k);
-            let hr = Rect::new(inner.x, y, inner.w, COLS_H);
-            p.text(Face::Semibold, small, hr.x, hr.cy(), &format!("Move \u{201c}{name}\u{201d} to:"), pal.muted, hr.w);
-            let area = Rect::new(inner.x, hr.bottom(), inner.w, (foot.y - hr.bottom()).max(0.0));
-            self.list_area = area;
-            let clip = p.clip(area);
-            for (i, (_, label)) in targets.iter().enumerate() {
-                let rr = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H);
-                if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
-                if self.move_at == i { p.rbox(rr, 4.0, pal.selection); } else if self.hover == Some(Hit::Target(i)) { p.rbox(rr, 4.0, pal.hover); }
-                let indent = label.len() - label.trim_start().len();
-                let lx = rr.x + 10.0 + indent as f32 * 4.0;
-                p.icon(icons::FOLDER, 14.0, lx + 7.0, rr.cy(), pal.folder);
-                p.text(Face::Ui, text, lx + 22.0, rr.cy(), label.trim_start(), pal.text, rr.right() - lx - 30.0);
-                self.hits.push((Hit::Target(i), rr));
-            }
-            p.restore(clip);
         } else {
             // the column heads
             let cols = Rect::new(inner.x, y, inner.w, COLS_H);
@@ -1069,8 +1025,6 @@ impl Page {
         if let Some(n) = &self.note {
             p.text_center(Face::Ui, text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), n, pal.muted);
             self.list_area = Rect::default();
-        } else if self.moving.is_some() {
-            self.draw_moving(p, pal, body, text, small);
         } else if self.grid {
             self.draw_grid(p, pal, body, m);
         } else {
@@ -1419,28 +1373,6 @@ impl Page {
         self.draw_scroll(p, pal, area);
     }
 
-    /// The Move list, in place of the rows.
-    fn draw_moving(&mut self, p: &mut Painter, pal: &Palette, body: Rect, text: f32, small: f32) {
-        let Some((k, targets)) = &self.moving else { return };
-        let name = move_label(k);
-        let hr = Rect::new(body.x + PAD, body.y, body.w - 2.0 * PAD, COLS_H);
-        p.text(Face::Semibold, small, hr.x, hr.cy(), &format!("Move \u{201c}{name}\u{201d} to:"), pal.muted, hr.w);
-        let area = Rect::new(body.x + PAD, hr.bottom(), hr.w, (body.bottom() - hr.bottom()).max(0.0));
-        self.list_area = area;
-        let clip = p.clip(area);
-        for (i, (_, label)) in targets.iter().enumerate() {
-            let rr = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H);
-            if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
-            if self.move_at == i { p.rbox(rr, 4.0, pal.selection); } else if self.hover == Some(Hit::Target(i)) { p.rbox(rr, 4.0, pal.hover); }
-            let indent = label.len() - label.trim_start().len();
-            let lx = rr.x + 10.0 + indent as f32 * 4.0;
-            p.icon(icons::FOLDER, 14.0, lx + 7.0, rr.cy(), pal.folder);
-            p.text(Face::Ui, text, lx + 22.0, rr.cy(), label.trim_start(), pal.text, rr.right() - lx - 30.0);
-            self.hits.push((Hit::Target(i), rr));
-        }
-        p.restore(clip);
-    }
-
     /// The Details panel: the preview, the name, the actions, the facts.
     fn draw_details(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics) {
         let (text, small) = (m.text, m.text_small);
@@ -1623,7 +1555,7 @@ fn draw_thumb(cache: &mut crate::files_view::Lru<Option<crate::ui_types::Raster>
     true
 }
 
-fn move_label(keys: &[String]) -> String {
+pub(super) fn move_label(keys: &[String]) -> String {
     if let [key] = keys {
         return files::node(key).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_default();
     }
@@ -1702,7 +1634,7 @@ impl textin::Fields for Page {
     type Key = ();
 
     fn text_at(&self, x: f32, y: f32) -> Option<()> {
-        (self.edit.is_some() && self.moving.is_none() && self.hit(x, y) == Some(Hit::Field)).then_some(())
+        (self.edit.is_some() && self.hit(x, y) == Some(Hit::Field)).then_some(())
     }
 
     fn text_focus(&self) -> Option<()> { self.edit.as_ref().map(|_| ()) }
@@ -1932,22 +1864,14 @@ mod tests {
     }
 
     #[test]
-    fn move_lists_the_other_folders() {
+    fn move_offers_only_valid_destinations() {
         load();
         let mut p = Page::new(false);
         p.refresh();
         p.select(1, Mods::default(), false);
-        p.tool(Tool::Move);
-        let (k, targets) = p.moving.clone().unwrap();
+        let Act::MovePicker(k, targets) = p.tool(Tool::Move) else { panic!("expected the folder picker") };
         assert_eq!(k, ["f2"]);
         assert_eq!(targets.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["d1"]);
-        assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
-        assert!(p.moving.is_none());
-        // the keys go to the list, not the rows under it
-        p.tool(Tool::Move);
-        assert_eq!(p.key(&KeyName::Delete, Mods::default(), None), Act::None);
-        assert_eq!(p.key(&KeyName::Down, Mods::default(), None), Act::Redraw);
-        assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::MoveMany(vec!["f2".into()], "d1".into()));
         // a target that went away is no move
         assert!(files::move_plan("f2", "gone").is_none());
     }
@@ -2063,14 +1987,6 @@ mod tests {
     }
 }
 
-/// Scrolls a list of `ROW_H` rows, `view` high, so row `i` shows.
-fn scroll_to(scroll: &mut f32, view: f32, i: usize) {
-    let top = i as f32 * ROW_H;
-    if top < *scroll { *scroll = top; }
-    let h = view.max(ROW_H);
-    if top + ROW_H > *scroll + h { *scroll = top + ROW_H - h; }
-}
-
 #[cfg(test)]
 mod confirm_tests {
     use super::*;
@@ -2089,7 +2005,7 @@ mod confirm_tests {
     }
 
     #[test]
-    fn move_keys_scroll() {
+    fn trash_keeps_the_shift_selection_after_refresh() {
         files::install(vec![
             json!({"id": "t", "parentId": null, "name": files::TRASH_NAME, "@type": "Directory"}),
             json!({"id": "x", "parentId": "t", "name": "a.txt", "@type": "File", "blobId": "b", "size": 1}),
@@ -2103,10 +2019,5 @@ mod confirm_tests {
         assert_eq!(p.selection(), ["x", "z"]);
         p.refresh();
         assert_eq!(p.key(&KeyName::Delete, Mods::default(), None), Act::DeleteMany(vec!["x".into(), "z".into()]));
-        let mut s = 0.0;
-        scroll_to(&mut s, 64.0, 5);
-        assert_eq!(s, 6.0 * ROW_H - 64.0);
-        scroll_to(&mut s, 64.0, 0);
-        assert_eq!(s, 0.0);
     }
 }
