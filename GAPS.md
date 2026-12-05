@@ -29,9 +29,9 @@ partial, 53 deferred and 60 wont-do.
    placement and the caret still need a real Windows IME run [G-091].
 6. **Polish font pass (S).** Side-by-side font sizes and weights against Bulwark, per view, redone
    through the hidden automation channel (`drive.ps1` is not allowed any more).
-7. **Packaging and updater (M).** The release artifacts, the release workflow and a signed update
-   download and install still need an end-to-end run [G-087, G-088], including the Hub quit signal.
-   The parity file marks the two rows deferred; the work is still wanted.
+7. **Packaging and updater (M).** The signed updater has a loopback test through verified download
+   and pending approval [G-088]. The owner still needs to run the release workflow and verify an
+   actual install and Hub's quit signal [G-087, G-088]. See [RELEASING.md](docs/RELEASING.md).
 
 ## Archived and deferred
 

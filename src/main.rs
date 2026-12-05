@@ -123,7 +123,6 @@ mod icon;
 mod notify;
 mod platform;
 mod updater;
-#[cfg(test)]
 mod release_manifest;
 mod livesync;
 mod notices;

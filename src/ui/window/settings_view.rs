@@ -404,6 +404,13 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    pub(crate) fn refresh_update_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "about") {
+            page.load();
+            cx.request_redraw_all();
+        }
+    }
+
     /// What the window read at start follows a saved change at once.
     pub(super) fn settings_applied(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         // Trash / Junk retention set here: deleting starts only with a yes to the question
@@ -677,14 +684,19 @@ impl Shell {
             }
             // About > Updates (the default profile only)
             "desktop.update.check" => {
-                if crate::updater::enabled() { crate::updater::check(true); self.status = "Checking for updates\u{2026}".into(); } else { self.status = crate::updater::NOT_THIS_PROFILE.into(); }
-                if let Some(p) = self.settings_page.as_mut() { p.load(); }
+                if crate::updater::enabled() { crate::updater::check(true); }
+                else { self.status = crate::updater::NOT_THIS_PROFILE.into(); }
+                self.refresh_update_settings(cx);
+            }
+            "desktop.update.later" => {
+                if let Err(e) = crate::updater::approve_next_start() { self.status = e; }
+                self.refresh_update_settings(cx);
             }
             "desktop.update.download" => crate::platform::open_url(&crate::updater::download_page()),
             "desktop.update.restart" => {
                 match crate::updater::install_now() {
                     Ok(()) => self.quit(cx),
-                    Err(e) => self.status = e,
+                    Err(e) => { self.status = e; self.refresh_update_settings(cx); }
                 }
             }
             k if k.starts_with("server.") => {
