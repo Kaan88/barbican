@@ -160,6 +160,15 @@ impl Pool {
     }
 
     pub(super) fn clear_read_visibility(&mut self) { self.marks.waiting.clear(); }
+
+    pub(super) fn read_pending(&self, id: &str) -> bool { self.read_local.contains(id) }
+
+    fn refuse_read(&mut self, conv: &mut crate::ui::thread_view::Conv, id: &str) -> bool {
+        if !self.read_local.remove(id) { return false; }
+        let Some(index) = conv.index_of(id) else { return false };
+        conv.cards[index].unread = true;
+        true
+    }
 }
 
 /// Threading is on (Settings > Reading): only then does a message show as a conversation.
@@ -394,6 +403,11 @@ impl Shell {
         // read here until the server says so too (a merge before the write lands keeps it read)
         self.rx.cards.read_local.insert(id.to_string());
         self.mark_read(cx, id);
+    }
+
+    pub(super) fn restore_failed_card_read(&mut self, id: &str, revision: Option<u64>) {
+        if revision != Some(self.reader.guard.revision()) { return; }
+        if let Some(conv) = self.reader.conv.as_mut() { self.rx.cards.refuse_read(conv, id); }
     }
 
     /// A draft in the conversation: its body, then the composer (as opening it from Drafts does).
@@ -1336,6 +1350,20 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_mark_restores_the_card_and_clears_the_optimistic_merge_marker() {
+        let cards = vec![Card { id: "first".into(), unread: true, ..Card::default() },
+            Card { id: "second".into(), unread: true, ..Card::default() }];
+        let mut conv = crate::ui::thread_view::Conv::new(cards, "first");
+        let mut pool = Pool::default();
+        pool.read_local.insert("first".into());
+        conv.mark_read(0);
+        assert!(!conv.cards[0].unread && pool.read_pending("first"));
+        assert!(pool.refuse_read(&mut conv, "first"));
+        assert!(conv.cards[0].unread && !pool.read_pending("first"));
+        assert!(!pool.refuse_read(&mut conv, "first"));
+    }
 
     #[test]
     fn each_cards_delay_starts_in_view_and_restarts_after_leaving() {

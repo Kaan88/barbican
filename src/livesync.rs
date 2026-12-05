@@ -60,7 +60,7 @@ pub struct Ledger {
 
 /// What to do once a delta's outcome is in (see [`Ledger::settle`]).
 #[derive(Debug, Default, PartialEq)]
-pub struct Settle { pub full: bool, pub apply: bool, pub rerun: bool }
+pub struct Settle { pub full: bool, pub apply: bool, pub rerun: bool, pub wake: Option<Instant> }
 
 /// Whether a load's result may be drawn or must be dropped (see [`Ledger::landing`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,7 +120,7 @@ impl Ledger {
     /// What livesync can say about keeping `view` fresh while it holds `owner`'s data.
     pub fn health(&self, view: View, owner: &str) -> Health {
         let Some(b) = self.books.get(&view).filter(|b| b.owner == owner) else { return Health::default() };
-        Health { states: !b.states.is_empty(), complete: b.complete, followed: !b.unfollowed && !self.unfollowable.contains(&view) }
+        Health { states: !b.states.is_empty(), complete: b.complete && !self.full_owed.contains(&view), followed: !b.unfollowed && !self.unfollowable.contains(&view) }
     }
 
     /// A delta found that the view's changes cannot be read from the server: push can no longer
@@ -193,6 +193,24 @@ impl Ledger {
         self.again.remove(&view)
     }
 
+    fn full_deadline(&self, view: View) -> Option<Instant> {
+        (view != View::Identities && self.full_owed.contains(&view)).then_some(())?;
+        self.full_succeeded.get(&view).map(|succeeded| *succeeded + FULL_INTERVAL)
+    }
+
+    fn owed_wakes(&self, now: Instant) -> (Vec<View>, Option<Instant>) {
+        let (mut due, mut next) = (Vec::new(), None);
+        for &view in &self.full_owed {
+            let Some(at) = self.full_deadline(view) else { continue };
+            if at <= now {
+                if !self.running.contains(&view) { due.push(view); }
+            } else {
+                next = Some(next.map_or(at, |previous: Instant| previous.min(at)));
+            }
+        }
+        (due, next)
+    }
+
     /// A delta's outcome is in. `current`: the session is still `owner`'s. Applies only while the
     /// view holds `owner`'s data at the delta's starting states; losing to a full load that landed
     /// meanwhile reruns it from the new states; asking for the full load keeps the view busy.
@@ -201,9 +219,8 @@ impl Ledger {
         let mut s = Settle::default();
         if current && matches!(outcome, Outcome::Full) {
             self.full_owed.insert(view);
-            if view == View::Identities || self.full_succeeded.get(&view)
-                .is_none_or(|last| now.saturating_duration_since(*last) >= FULL_INTERVAL)
-            {
+            s.wake = self.full_deadline(view).filter(|deadline| *deadline > now);
+            if s.wake.is_none() {
                 self.loading.insert(view, now);
                 s.full = true;
                 return s;
@@ -514,6 +531,8 @@ pub fn run_deltas(view: View, c: &Client) -> Option<Outcome> {
 pub fn settle(view: View, owner: &str, outcome: &Outcome) -> Settle {
     with(|l| l.settle(view, owner, is_current(owner), outcome, Instant::now()))
 }
+
+pub fn owed_wakes(now: Instant) -> (Vec<View>, Option<Instant>) { with(|l| l.owed_wakes(now)) }
 
 // ---------------- identities ----------------
 
@@ -875,11 +894,20 @@ mod tests {
         let landed = l.full_succeeded[&view];
         assert_eq!(l.catch_up_steps(view, "ann").unwrap(), states);
         assert!(l.begin(view, landed));
-        assert!(!l.settle(view, "ann", true, &Outcome::Full, landed).full);
-        assert!(l.catch_up_steps(view, "ann").is_none());
         let later = landed + FULL_INTERVAL;
+        assert_eq!(l.settle(view, "ann", true, &Outcome::Full, landed).wake, Some(later));
+        assert!(!l.health(view, "ann").ok());
+        assert!(l.catch_up_steps(view, "ann").is_none());
+        assert_eq!(l.owed_wakes(landed), (vec![], Some(later)));
+        assert!(l.begin(view, landed));
+        assert_eq!(l.settle(view, "ann", true, &Outcome::Full, landed).wake, Some(later));
+        assert_eq!(l.owed_wakes(later), (vec![view], None));
         assert!(l.begin(view, later));
         assert!(l.settle(view, "ann", true, &Outcome::Full, later).full);
+        assert!(!l.begin(view, later));
+        assert_eq!(l.owed_wakes(later), (vec![], None));
+        load(&mut l, view, "ann", &states, true);
+        assert!(l.health(view, "ann").ok());
     }
 
     #[test]

@@ -326,6 +326,20 @@ fn assistant_message_and_folder_navigation_keep_later_approvals_live() {
 }
 
 #[test]
+fn a_pending_keyboard_open_denies_approval_and_defers_assistant_navigation() {
+    let mut panel = Panel::default();
+    panel.open = true;
+    panel.run = Some(Run::new(None, None));
+    let mut timers = crate::ui::timers::Timers::default();
+    let timer = crate::ui::timers::Timer::Open;
+    timers.arm(timer, std::time::Instant::now());
+    assert!(!panel.begin_navigation(timers.deadline(timer).is_some()));
+    assert!(!panel.accepts_approval());
+    assert!(!panel.begin_navigation(false));
+    assert!(!panel.run.as_ref().unwrap().cancel.is_cancelled());
+}
+
+#[test]
 fn changing_lists_supersedes_navigation_even_without_a_message_context() {
     let mut panel = Panel::default();
     panel.open = true;

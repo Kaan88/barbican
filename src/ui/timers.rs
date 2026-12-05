@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 pub enum Timer {
     /// Push StateChanges coalesced before the views reload (700 ms, PLAN.md).
     Push,
+    /// A throttled reconnect refresh has reached its deadline.
+    PimWake,
     /// The sidebar, list and window sizes saved after the last change.
     SaveLayout,
     DpiLayout,
@@ -84,13 +86,14 @@ fn sign_in_ignores_a_domain_prefix_typed_during_the_pause() {
 }
 
 impl Timer {
-    pub const ALL: [Timer; 24] = [Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 25] = [Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
     pub fn name(self) -> &'static str {
         match self {
             Timer::Push => "mdmail.push",
+            Timer::PimWake => "mdmail.pim-wake",
             Timer::SaveLayout => "mdmail.save-layout",
             Timer::DpiLayout => "mdmail.dpi-layout",
             Timer::Search => "mdmail.search",
@@ -122,6 +125,7 @@ impl Timer {
     pub fn delay(self) -> Duration {
         match self {
             Timer::Push => Duration::from_millis(700),
+            Timer::PimWake => Duration::ZERO,
             Timer::SaveLayout => Duration::from_millis(500),
             Timer::DpiLayout => Duration::from_millis(60),
             Timer::Search => Duration::from_millis(300),
@@ -158,7 +162,7 @@ impl Timer {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::SigninDiscovery | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave => Policy::Repeat,
-            Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult => Policy::Once,
+            Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult => Policy::Once,
         }
     }
 }

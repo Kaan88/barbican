@@ -63,6 +63,8 @@ impl OpenGuard {
 
     pub fn current(&self) -> Option<&str> { self.current.as_deref() }
 
+    pub fn revision(&self) -> u64 { self.seq }
+
     /// Whether `id` is the message open.
     pub fn is_open(&self, id: &str) -> bool { self.current.as_deref() == Some(id) }
 }

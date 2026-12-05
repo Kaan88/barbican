@@ -174,6 +174,14 @@ impl Panel {
         }
     }
 
+    fn begin_navigation(&mut self, user_open_pending: bool) -> bool {
+        if user_open_pending {
+            self.context_changed();
+            return false;
+        }
+        self.run.as_mut().is_some_and(Run::begin_navigation)
+    }
+
     fn context_changed(&mut self) {
         if !self.run.as_ref().is_some_and(|r| r.navigation == NavigationScope::Navigating) {
             self.deny_approvals();
@@ -556,7 +564,7 @@ fn panel_shortcut(open: bool, focused: bool) -> Shortcut {
 impl Shell {
     /// Check on the window queue so reader changes queued ahead of us take effect first.
     fn ai_dispatch_navigation(&mut self, cx: &mut Cx<'_, Msg>, target: &NavigationTarget) -> Result<Navigation, String> {
-        if !self.ai.run.as_mut().is_some_and(Run::begin_navigation) { return Ok(Navigation::Deferred); }
+        if !self.ai.begin_navigation(self.timers.deadline(Timer::Open).is_some()) { return Ok(Navigation::Deferred); }
         let result = self.ai_navigate(cx, target);
         if let Some(run) = &mut self.ai.run { run.end_navigation(); }
         result.map(|()| Navigation::Opened)

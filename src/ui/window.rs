@@ -1967,7 +1967,12 @@ impl Shell {
     /// Marks message `id` read: the row at once, the server on a worker (the demo keeps it in
     /// the list state only). The row goes back to unread when the server does not take it.
     fn mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        if self.shared_action_error(&[id.to_string()], "read", self.open.as_deref().unwrap_or(mail::CONV)).is_some() { return; }
+        let revision = self.rx.cards.read_pending(id).then(|| self.reader.guard.revision());
+        if let Some(error) = self.shared_action_error(&[id.to_string()], "read", self.open.as_deref().unwrap_or(mail::CONV)) {
+            self.restore_failed_card_read(id, revision);
+            if revision.is_some() { self.status = error.into(); cx.request_redraw_all(); }
+            return;
+        }
         // the folder counts follow at once (they did not before U5)
         // (not for another account's row: its folders are not the ones counted here)
         let deltas = mail::email(id).or_else(|| mail::conv_message(id)).filter(|m| !mail::foreign(id) && m["keywords"]["$seen"].as_bool() != Some(true))
@@ -1985,9 +1990,11 @@ impl Shell {
                 crate::ui::actions::undo_counts(&deltas);
                 mail::settle(&revert, false);
                 self.rows_put_back();
+                self.restore_failed_card_read(id, revision);
                 cx.request_redraw_all();
                 return;
             };
+            let marked_id = id.to_owned();
             crate::writeq::seen(crate::writeq::global(), &owner, id, move |res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
@@ -1995,6 +2002,7 @@ impl Shell {
                         Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); }
                         Err(e) => {
                             sh.write_failed(cx, &deltas, &revert, &e);
+                            sh.restore_failed_card_read(&marked_id, revision);
                             sh.status = format!("Could not mark the message read: {e}");
                         }
                     }
@@ -2111,6 +2119,7 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&client) { return; }
                 let next = sync::settle(view, &owner, &result);
+                if let Some(deadline) = next.wake { sh.arm_pim_wake(cx.now(), deadline); }
                 if next.full { sh.full_pim_catch_up(cx, view); }
                 if let Outcome::Apply(ds) = result {
                     if next.apply {
@@ -2128,6 +2137,12 @@ impl Shell {
                 if next.rerun { sh.catch_up_pim(view); }
             });
         });
+    }
+
+    fn arm_pim_wake(&mut self, now: std::time::Instant, deadline: std::time::Instant) {
+        if self.timers.deadline(Timer::PimWake).is_none_or(|armed| deadline < armed) {
+            self.timers.arm_in(Timer::PimWake, now, deadline.saturating_duration_since(now));
+        }
     }
 
     fn retry_pim_after_load(&mut self, view: crate::livesync::View) {
@@ -2908,7 +2923,8 @@ impl Shell {
             return;
         }
         if self.mlist.key(nav, mods.shift).is_some() {
-            // holding an arrow key passes many rows: the message opens when the cursor rests
+            // The user owns navigation as soon as the cursor moves, even during the open delay.
+            self.ai_context_changed(cx);
             self.timers.arm(Timer::Open, cx.now());
             self.more_if_near_end(cx);
         }
@@ -4969,6 +4985,12 @@ impl App for Shell {
             Some(Timer::Search) => self.run_search(cx, false),
             Some(Timer::SigninDiscovery) => self.discover_signin_server(cx),
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
+            Some(Timer::PimWake) => {
+                let now = cx.now();
+                let (due, next) = crate::livesync::owed_wakes(now);
+                if let Some(deadline) = next { self.arm_pim_wake(now, deadline); }
+                for view in due { self.catch_up_pim(view); }
+            }
             Some(Timer::ConvMark) => {
                 if !self.conv_seen(cx) { self.rx.cards.clear_read_visibility(); }
                 cx.request_redraw_all();
