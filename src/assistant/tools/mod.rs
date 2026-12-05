@@ -226,7 +226,7 @@ impl Ctx {
     }
 
     fn record_mail_read(&self, sources: MailSources) {
-        if sources.urls.is_empty() && sources.messages.is_empty() && sources.ids.is_empty() { return; }
+        if sources.urls.is_empty() && sources.messages.is_empty() && sources.ids.is_empty() && sources.absent.is_empty() && sources.threads.is_empty() { return; }
         self.host.mail_prepared(sources.clone());
         self.mail_reads.lock().unwrap_or_else(|e| e.into_inner()).merge(sources);
     }
@@ -287,6 +287,7 @@ pub trait Host: Send + Sync + 'static {
     fn refuse(&self, message: &str) {}
     /// Publish a mail observation as soon as the read lands, before later work or approval.
     fn mail_prepared(&self, sources: MailSources) {}
+    fn draft_origins(&self) -> Vec<mail::MessageId> { Vec::new() }
     /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
     fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.
@@ -364,11 +365,15 @@ pub struct MailSources {
     pub(crate) messages: Vec<MailVerdict>,
     pub(crate) ids: Vec<mail::MessageId>,
     pub(crate) urls: std::collections::HashSet<String>,
+    pub(crate) absent: std::collections::HashSet<mail::MessageId>,
+    pub(crate) threads: std::collections::HashSet<mail::MessageId>,
 }
 
 impl MailSources {
     fn merge(&mut self, other: Self) {
         self.urls.extend(other.urls);
+        self.absent.extend(other.absent);
+        self.threads.extend(other.threads);
         self.messages.extend(other.messages);
         self.ids.extend(other.ids);
         let mut seen: std::collections::HashSet<_> = self.messages.iter().map(|(id, _)| id.clone()).collect();
@@ -701,24 +706,38 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
 }
 
 /// Recheck every source for one user activation. Only this activation can use the result.
+#[cfg(test)]
 pub(crate) fn check_link_sources(mail: Arc<dyn mail::Mail>, messages: Vec<mail::MessageId>, cancel: Cancel) -> MailSources {
-    struct LinkCheck;
-    impl Host for LinkCheck {
+    check_link_sources_observed(mail, messages, Default::default(), cancel, |_| {})
+}
+
+pub(crate) fn check_link_sources_observed(mail: Arc<dyn mail::Mail>, messages: Vec<mail::MessageId>,
+    threads: std::collections::HashSet<mail::MessageId>, cancel: Cancel,
+    report: impl Fn(MailSources) + Send + Sync + 'static) -> MailSources {
+    struct LinkCheck<F>(F);
+    impl<F: Fn(MailSources) + Send + Sync + 'static> Host for LinkCheck<F> {
         fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { false }
+        fn mail_prepared(&self, mut sources: MailSources) {
+            sources.messages.retain(|(_, flag)| *flag == Some(true));
+            if !sources.messages.is_empty() {
+                (self.0)(MailSources { messages: sources.messages, ..Default::default() });
+            }
+        }
     }
-    let ctx = Ctx::new(&Settings::default(), Arc::new(LinkCheck), mail, cancel);
+    let ctx = Ctx::new(&Settings::default(), Arc::new(LinkCheck(report)), mail, cancel);
     let unavailable = MailSources { messages: messages.iter().cloned().map(|id| (id, None)).collect(), ..Default::default() };
     match wait_for_work(&ctx, Some(4000), move |ctx| {
         let mut messages = messages;
         let count = messages.len();
         crate::assistant::draft_origins::expand(&mut messages)?;
         ctx.record_mail_read(MailSources { ids: messages[count..].to_vec(), ..Default::default() });
-        Ok::<_, std::io::Error>(mail::link_verdicts(ctx, messages))
+        Ok::<_, std::io::Error>(mail::link_verdicts(ctx, messages, threads))
     }) {
         Ok(Wait::Done(Ok(verdicts), _)) => verdicts,
         _ => {
             let mut partial = ctx.take_mail_reads();
-            let reported: std::collections::HashSet<_> = partial.messages.iter().map(|(id, _)| id.clone()).collect();
+            let reported: std::collections::HashSet<_> = partial.messages.iter().map(|(id, _)| id.clone())
+                .chain(partial.absent.iter().cloned()).collect();
             partial.messages.extend(unavailable.messages.into_iter().filter(|(id, _)| !reported.contains(id)));
             partial
         }
@@ -1520,7 +1539,7 @@ mod tests {
         assert!(store.calls("Email/set").is_empty());
         // a call that starts after the new sign-in uses it
         assert_eq!(run_tool(&delete_permanently(), &ctx).unwrap(),
-            fake::with_clean_sources(Outcome::ok("Deleted permanently."), &["M1"]));
+            fake::with_deleted_source("M1"));
     }
 
     #[test]

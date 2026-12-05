@@ -450,7 +450,9 @@ impl Target {
             return Err(LOGGED_OUT.into());
         }
         ctx.begin(write)?;
-        let out = super::mail_observer::scoped(ctx, self, f);
+        let out = super::mail_observer::scoped(ctx, self, || f().inspect_err(|error| {
+            super::mail_observer::problem(&self.client, &Value::String(error.clone()));
+        }));
         drop(turn);
         let out = out?;
         if !write {
@@ -533,39 +535,74 @@ pub(super) fn open_context(ctx: &Ctx, id: &MessageId) -> Result<String, String> 
     Ok(context::message_for_model(&raw, id.message(), path.as_deref(), &ctx.settings.provider_redactor()))
 }
 
-pub(super) fn link_verdicts(ctx: &Ctx, messages: Vec<MessageId>) -> super::MailSources {
-    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+pub(super) fn link_verdicts(ctx: &Ctx, messages: Vec<MessageId>, threads: std::collections::HashSet<MessageId>) -> super::MailSources {
+    let mut groups = std::collections::BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
     for message in messages {
-        groups.entry((message.login, message.account)).or_default().push(message.id);
+        groups.entry((message.login, message.account)).or_default().0.push(message.id);
+    }
+    for thread in threads {
+        groups.entry((thread.login, thread.account)).or_default().1.push(thread.id);
     }
     std::thread::scope(|scope| {
-        let jobs: Vec<_> = groups.into_iter().map(|((login, account), ids)| {
+        let jobs: Vec<_> = groups.into_iter().map(|((login, account), (mut ids, threads))| {
             scope.spawn(move || {
                 let target = target_of(ctx.mail.as_ref(), &login, &account).ok();
-                let batch_size = target.as_ref().map_or(ids.len(), |target| target.client.max_get().max(1));
+                let identity = |id: &str| MessageId { login: login.clone(), account: account.clone(), id: id.into() };
+                let read = |method, ids: &[String], properties: &[&str]| {
+                    let target = target.as_ref()?;
+                    if !ctx.mail.is_live(&target.source) { return None; }
+                    let responses = target.client.call(json!([[method, {
+                        "accountId": account, "ids": ids, "properties": properties
+                    }, "verify"]])).ok()?;
+                    if !ctx.mail.is_live(&target.source) { return None; }
+                    responses.into_iter().find(|r| r[0] == method && r[2] == "verify" && r[1]["accountId"] == account)
+                };
+                let batch_size = target.as_ref().map_or(1, |target| target.client.max_get().max(1));
+                let missing = |response: &Value, id: &str| response[1]["notFound"].as_array()
+                    .is_some_and(|missing| missing.iter().any(|entry| entry == id));
+                for batch in threads.chunks(batch_size) {
+                    if ctx.checkpoint().is_err() { break; }
+                    let Some(response) = read("Thread/get", batch, &["id", "emailIds"]) else { continue; };
+                    let mut resolved = super::MailSources::default();
+                    for id in batch {
+                        if let Some(members) = response[1]["list"].as_array().into_iter().flatten()
+                            .find(|thread| thread["id"] == *id).and_then(|thread| thread["emailIds"].as_array()) {
+                            for member in members.iter().filter_map(Value::as_str) {
+                                ids.push(member.to_owned());
+                                resolved.ids.push(identity(member));
+                            }
+                            resolved.threads.insert(identity(id));
+                        } else if missing(&response, id) {
+                            resolved.threads.insert(identity(id));
+                        }
+                    }
+                    ctx.record_mail_read(resolved);
+                }
+                ids.sort_unstable();
+                ids.dedup();
                 for batch in ids.chunks(batch_size) {
                     if ctx.checkpoint().is_err() { break; }
-                    let response = target.as_ref().and_then(|target| {
-                        if !ctx.mail.is_live(&target.source) { return None; }
-                        let responses = target.client.call(json!([["Email/get", {
-                            "accountId": account, "ids": batch, "properties": ["keywords"]
-                        }, "verify"]])).ok()?;
-                        if !ctx.mail.is_live(&target.source) { return None; }
-                        responses.into_iter().find(|r| r[0] == "Email/get" && r[2] == "verify" && r[1]["accountId"] == account)
-                    });
+                    let response = read("Email/get", batch, &["keywords"]);
                     let list = response.as_ref().and_then(|response| response[1]["list"].as_array());
-                    let observations = batch.iter().map(|id| {
+                    let mut absent = std::collections::HashSet::new();
+                    let observations = batch.iter().filter_map(|id| {
                         let mut found = list.into_iter().flatten().filter(|message| message["id"] == *id);
-                        let first = found.next().and_then(message_links_off);
+                        let first = found.next();
+                        if first.is_none() && response.as_ref().is_some_and(|response| missing(response, id)) {
+                            absent.insert(identity(id));
+                            return None;
+                        }
+                        let first = first.and_then(message_links_off);
                         let verdict = match found.next() {
                             None => first,
                             Some(next) if first == Some(true) || message_links_off(next) == Some(true)
                                 || found.any(|message| message_links_off(message) == Some(true)) => Some(true),
                             Some(_) => None,
                         };
-                        (MessageId { login: login.clone(), account: account.clone(), id: id.clone() }, verdict)
+                        Some((identity(id), verdict))
                     }).collect();
-                    ctx.record_mail_read(super::MailSources { messages: observations, ..Default::default() });
+                    crate::assistant::draft_origins::prune(&absent);
+                    ctx.record_mail_read(super::MailSources { messages: observations, absent, ..Default::default() });
                 }
             })
         }).collect();
@@ -2635,7 +2672,7 @@ mod tests {
         assert_eq!(f.host.asked()[0].danger, true);
         assert_eq!(f.host.asked()[0].confirm_label.as_deref(), Some("Move to Trash"));
         assert_eq!(f.call("delete_messages", json!({"ids": [fake::message("M2")], "permanent": true})),
-            fake::with_clean_sources(Outcome::ok("Deleted permanently."), &["M2"]));
+            fake::with_deleted_source("M2"));
         assert_eq!(f.store.email_of("a", "M2"), Value::Null);
         assert_eq!(f.store.emails("a").len(), 2);
         assert_eq!(f.host.asked()[1].confirm_label.as_deref(), Some("Delete permanently"));

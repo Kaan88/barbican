@@ -922,6 +922,10 @@ impl Shell {
     /// Whether card pages can be made here (WebView2 exists; the reader's own view says so).
     fn cards_web_ok(&self) -> bool { self.rx.web_error.is_none() && self.rx.cards.error.is_none() && cfg!(windows) }
 
+    pub(super) fn monitor_card_link_checks(&mut self, on: bool) {
+        for card in &mut self.rx.cards.webs { card.web.monitor_link_check(on); }
+    }
+
     // ---------------- the pages ----------------
 
     /// What card page `tag` said.

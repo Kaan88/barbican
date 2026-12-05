@@ -585,6 +585,11 @@ pub fn send_unsubscribe(c: &Client, m: &Value, to: String, subject: Option<Strin
 pub fn fetch_full_body(c: &Client, id: &str, m: &Value) -> Result<(Value, crate::Prepared), String> {
     let (values, keywords) = c.refetch_body_values(crate::unified::real_id(id))?;
     let mut m = m.clone();
+    // An explicit reload is a new read. Its authoritative policy may supersede
+    // the old server snapshot, while the window retains its own local block.
+    if keywords.as_object().is_some_and(|map| map.get("$phishing").is_none_or(Value::is_boolean)) {
+        if let Some(previous) = m["keywords"].as_object_mut() { previous.remove("$phishing"); }
+    }
     crate::jmap::apply_refetched_bodies(&mut m, values, keywords);
     crate::inline_cid_images(c, &mut m);
     let prepared = crate::prepare_message_body(&m);

@@ -802,6 +802,63 @@ fn safe_href(url: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn url_key(text: &str) -> String {
+    reqwest::Url::parse(text).map_or_else(|_| text.to_owned(), |url| url.to_string())
+}
+
+fn bare_target(rest: &str) -> Option<String> {
+    static BARE: OnceLock<Regex> = OnceLock::new();
+    static PARENS: OnceLock<Regex> = OnceLock::new();
+    let found = re(&BARE, r#"(?i)^https?://[^\s<>()]*[^\s<>().,;:!?'"*_~]"#).find(rest)?;
+    let mut url = found.as_str().to_owned();
+    if let Some(part) = re(&PARENS, r"^\([^\s()<>]*\)").find(&rest[found.end()..]) {
+        url.push_str(part.as_str());
+    }
+    safe_href(&url)
+}
+
+/// Destinations in source content use the same Markdown and bare-link lexer as the transcript.
+pub(crate) fn source_links(text: &str) -> std::collections::HashSet<String> {
+    fn links(items: &[Inline], out: &mut std::collections::HashSet<String>) {
+        for item in items {
+            match item {
+                Inline::Link { href, content } => { out.insert(url_key(href)); links(content, out); }
+                Inline::Emph(content) | Inline::Strong(content) | Inline::Strike(content) => links(content, out),
+                _ => {}
+            }
+        }
+    }
+    static SCHEME: OnceLock<Regex> = OnceLock::new();
+    let mut out = std::collections::HashSet::new();
+    let decoded = (text.contains("&amp;") || text.contains("&quot;") || text.contains("&apos;"))
+        .then(|| text.replace("&amp;", "&").replace("&quot;", "\"").replace("&apos;", "'"));
+    for text in std::iter::once(text).chain(decoded.as_deref()) {
+        let scheme = re(&SCHEME, r"(?i)https?://|mailto:");
+        if !scheme.is_match(text) { continue; }
+        let mut parsed = Vec::new();
+        inline(&text.chars().collect::<Vec<_>>(), &mut parsed, 0);
+        links(&parsed, &mut out);
+        for start in scheme.find_iter(text) {
+            let rest = &text[start.start()..];
+            if let Some(href) = bare_target(rest) { out.insert(url_key(&href)); }
+            // Literal URL fields and quoted markup also expose a destination.
+            let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`')).unwrap_or(rest.len());
+            let raw = &rest[..end];
+            for candidate in [raw, raw.trim_end_matches(['\'', '.', ',', ';', '!', ')', ']'])] {
+                if let Some(href) = safe_href(candidate) { out.insert(url_key(&href)); }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn source_address(value: &str) -> Option<String> {
+    static ADDRESS: OnceLock<Regex> = OnceLock::new();
+    let value = value.trim();
+    if !re(&ADDRESS, r#"^[^\s<>@:/]+@[^\s<>@:/]+\.[^\s<>@:/]+$"#).is_match(value) { return None; }
+    safe_href(&format!("mailto:{value}"))
+}
+
 fn is_alnum(ch: Option<char>) -> bool {
     ch.is_some_and(char::is_alphanumeric)
 }
@@ -1083,16 +1140,7 @@ fn inline(t: &[char], out: &mut Vec<Inline>, depth: usize) {
         }
 
         if (ch == 'h' || ch == 'H') && !is_alnum(at(t, i as isize - 1)) {
-            static BARE: OnceLock<Regex> = OnceLock::new();
-            static PARENS: OnceLock<Regex> = OnceLock::new();
-            let bare = re(&BARE, r#"(?i)^https?://[^\s<>()]*[^\s<>().,;:!?'"*_~]"#);
-            let rest = ahead(t, i);
-            if let Some(m) = bare.find(&rest) {
-                let mut url = m.as_str().to_string();
-                // keep balanced parentheses (Wikipedia links)
-                if let Some(p) = re(&PARENS, r"^\([^\s()<>]*\)").find(&rest[m.end()..]) {
-                    url.push_str(p.as_str());
-                }
+            if let Some(url) = bare_target(&ahead(t, i)) {
                 flush(out, &mut buf);
                 i += url.chars().count();
                 push(out, Inline::Link { href: url.clone(), content: vec![Inline::Text(url)] });

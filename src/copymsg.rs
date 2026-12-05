@@ -146,6 +146,9 @@ pub fn copy_one(src: &dyn Side, dst: &dyn Side, route: Route, from: &Place, to: 
     let m = r.first().map(|x| &x[1]["list"][0]).filter(|m| m.is_object()).ok_or("The message is gone.")?;
     src.observed_message(from, id, m);
     let keywords = if m["keywords"].is_object() { m["keywords"].clone() } else { json!({}) };
+    let origins = crate::assistant::draft_origins::outgoing(&from.login, &from.account, Some(id), &[]);
+    let reservation = crate::recovery::new_id();
+    crate::assistant::draft_origins::prepare(&to.place.login, &to.place.account, &reservation, "c", &origins);
     let new_id = match route {
         Route::Server => created_id(&src.call(copy_request(&from.account, &to.place.account, &to.mailbox, id, &keywords))?)?,
         _ => {
@@ -155,6 +158,7 @@ pub fn copy_one(src: &dyn Side, dst: &dyn Side, route: Route, from: &Place, to: 
             created_id(&dst.call(import_request(&to.place.account, &up, &to.mailbox, &keywords, m["receivedAt"].as_str()))?)?
         }
     };
+    crate::assistant::draft_origins::bind(&to.place.login, &to.place.account, &reservation, "c", &new_id);
     if !keep_original {
         let d = src.call(destroy_request(&from.account, id))?;
         let ok = d.first().is_some_and(|x| x[1]["destroyed"].as_array().is_some_and(|a| a.iter().any(|v| v == id)));
@@ -398,6 +402,23 @@ mod tests {
         copy_one(&s, &d, Route::Blob, &place("a@x", "A"), &dest(), "e1", false).unwrap();
         assert_eq!(*s.log.borrow(), vec!["Email/get A", "download A b1", "Email/set A"]);
         assert_eq!(*d.log.borrow(), vec!["upload B 3", "Email/import B"]);
+    }
+
+    #[test]
+    fn cross_login_draft_copy_retains_original_after_its_old_id_is_pruned() {
+        use crate::assistant::{draft_origins, tools::mail::MessageId};
+        let (s, d) = (Fake::new(), Fake::new());
+        let from = place("round-seven-copy-source", "a");
+        let to = Dest { place: place("round-seven-copy-destination", "b"), mailbox: "drafts".into() };
+        let original = MessageId { login:"original-login".into(), account:"a".into(), id:"phishing".into() };
+        let source = MessageId { login:from.login.clone(), account:from.account.clone(), id:"draft".into() };
+        draft_origins::prepare(&from.login, &from.account, "initial", "d", &[original.clone()]);
+        draft_origins::bind(&from.login, &from.account, "initial", "d", &source.id);
+        let id = copy_one(&s, &d, Route::Blob, &from, &to, &source.id, true).unwrap();
+        draft_origins::prune(&[source.clone()].into_iter().collect());
+        assert!(draft_origins::cached(&source).is_empty());
+        let result = draft_origins::cached(&MessageId { login:to.place.login, account:to.place.account, id });
+        assert_eq!(result, vec![original]);
     }
 
     #[test]

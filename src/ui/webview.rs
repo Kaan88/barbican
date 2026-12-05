@@ -115,7 +115,7 @@ pub enum WebEvent {
 
 impl WebEvent {
     pub(super) fn is_user_input(&self) -> bool {
-        matches!(self, Self::Input | Self::Key { .. } | Self::Wheel(_) | Self::Body(_) | Self::Link(_) | Self::CopyCode(..))
+        matches!(self, Self::Input | Self::Key { .. } | Self::Body(_) | Self::Link(_) | Self::CopyCode(..))
     }
 
     pub(super) fn blocked_by_code_preview(&self, preview_open: bool) -> bool {
@@ -530,6 +530,7 @@ mod imp {
         links_off: Rc<Cell<bool>>,
         file: Option<Arc<FileView>>,
         file_undo: Rc<Cell<bool>>,
+        link_check_monitor: bool,
     }
 
     /// The page's restrictions: frames stay in their srcdoc, no downloads, no default context menu.
@@ -849,7 +850,7 @@ mod imp {
             drop_hwnd.set(HWND(hwnd.0 as _));
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
             let id = cx.register_child_with_bounds(raw, adapter.clone()).map_err(|e| format!("{e:?}"))?;
-            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, drop_source, locked, pending: Vec::new(), seq: 0, previews: 0, card_show, tag, links_off, file, file_undo })
+            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, drop_source, locked, pending: Vec::new(), seq: 0, previews: 0, card_show, tag, links_off, file, file_undo, link_check_monitor: false })
         }
 
         pub fn set_file_undo(&self, enabled: bool) { self.file_undo.set(enabled); }
@@ -927,6 +928,12 @@ mod imp {
         /// In a conversation (v29-thread) the page is as tall as itself: it passes the wheel on and
         /// shows no scrollbar of its own; the reader scrolls it with [`Self::at`].
         pub fn conv(&mut self, on: bool) { self.run(format!("window.__bb.conv({on})")); }
+
+        pub fn monitor_link_check(&mut self, on: bool) {
+            if self.link_check_monitor == on { return; }
+            self.link_check_monitor = on;
+            self.run(format!("window.__bb.linkCheck({on})"));
+        }
 
         /// A card page's links are off (its own message was reported as phishing).
         pub fn set_links_off(&self, on: bool) { self.links_off.set(on); }
@@ -1154,6 +1161,7 @@ impl MailWeb {
     pub fn shell_loaded(&mut self) {}
     pub fn conv(&mut self, _on: bool) {}
     pub fn set_links_off(&self, _on: bool) {}
+    pub fn monitor_link_check(&mut self, _on: bool) {}
     pub fn links_off(&self) -> bool { false }
     pub fn at(&mut self, _y: f32) {}
     pub fn show(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }

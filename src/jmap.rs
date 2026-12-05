@@ -663,8 +663,13 @@ impl Client {
     }
 
     fn post_full_tracked(&self, using: &Value, calls: &Value, status: &mut Option<u16>, attempted: &mut bool) -> R<Value> {
-        let result = self.post_transport(using, calls, status, attempted)?;
+        let result = self.post_transport(using, calls, status, attempted).inspect_err(|error| {
+            crate::assistant::tools::mail_observer::problem(self, &Value::String(error.clone()));
+        })?;
         crate::assistant::tools::mail_observer::received(self, calls, &result["methodResponses"]);
+        if !crate::assistant::tools::mail_observer::active(self) {
+            crate::assistant::draft_origins::observe_missing(self, calls, &result["methodResponses"]);
+        }
         let known = self.live.read().unwrap()["state"].as_str().map(String::from);
         if let (Some(now), Some(known)) = (result["sessionState"].as_str(), known) {
             if now != known { let _ = self.refresh_session_as(false); }
@@ -726,6 +731,7 @@ impl Client {
                 let text = resp.text().map_err(e)?;
                 let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
                 if value["methodResponses"].is_array() { return Ok(value); }
+                crate::assistant::tools::mail_observer::problem(self, &value);
                 let problem = value["type"].as_str().and_then(|ty| ty.strip_prefix("urn:ietf:params:jmap:error:"));
                 if s == 429 || matches!(problem, Some("limit" | "rateLimit" | "serverUnavailable")) {
                     *status = Some(s);
@@ -736,6 +742,7 @@ impl Client {
             s if s >= 400 => {
                 *status = Some(s);
                 let v: Value = resp.json().unwrap_or(json!({}));
+                crate::assistant::tools::mail_observer::problem(self, &v);
                 return Err(problem_message(s, &v));
             }
             _ => {}
@@ -2164,7 +2171,10 @@ impl Client {
 
     fn resolve_create(&self, op: &mut Operation, unknown: &str, replay: bool) -> R<Option<String>> {
         let state = self.operation_state("Email/get", &self.account).ok();
-        if let Some(id) = self.operation_email_lookup(&op.message_id, true).map_err(|_| unknown)? { return Ok(Some(id)); }
+        if let Some(id) = self.operation_email_lookup(&op.message_id, true).map_err(|_| unknown)? {
+            self.bind_operation_origins(op, &id);
+            return Ok(Some(id));
+        }
         // Never substitute a later observation for the create's actual write condition.
         let Some((baseline, now)) = op.dispatch_state.as_ref().zip(state.as_ref()) else { return Err(unknown.into()); };
         if baseline != now {
@@ -2174,9 +2184,13 @@ impl Client {
         if replay {
             if let Some(email) = &op.create_payload {
                 match self.request_email_create(email, baseline) {
-                    Ok(CreateReply::Created(id, _)) => return Ok(Some(id)),
+                    Ok(CreateReply::Created(id, _)) => {
+                        self.bind_operation_origins(op, &id);
+                        return Ok(Some(id));
+                    }
                     Ok(CreateReply::StateMismatch) => {
                         if let Some(id) = self.operation_email_lookup(&op.message_id, true).map_err(|_| unknown)? {
+                            self.bind_operation_origins(op, &id);
                             return Ok(Some(id));
                         }
                     }
@@ -2395,7 +2409,8 @@ impl Client {
     }
 
     /// None is an explicit state mismatch. A missing reply is looked up by Message-ID.
-    fn create_operation_email(&self, op: &mut Operation, mut email: Value, state: Option<&str>, unknown: &str)
+    fn create_operation_email(&self, op: &mut Operation, mut email: Value, state: Option<&str>, unknown: &str,
+        origins: &[crate::assistant::tools::mail::MessageId])
         -> R<Option<(String, Option<String>)>>
     {
         email["messageId"] = json!([op.message_id]);
@@ -2405,8 +2420,12 @@ impl Client {
         };
         op.create_payload = Some(email.clone());
         op.begin(Phase::Create, Some(baseline.clone()))?;
+        crate::assistant::draft_origins::prepare(self.login_key(), &self.account, &op.message_id, "d", origins);
         match self.request_email_create(&email, &baseline) {
-            Ok(CreateReply::Created(id, state)) => Ok(Some((id, state))),
+            Ok(CreateReply::Created(id, state)) => {
+                self.bind_operation_origins(op, &id);
+                Ok(Some((id, state)))
+            }
             Ok(CreateReply::StateMismatch) => { op.clear(); Ok(None) }
             Ok(CreateReply::Unknown) => self.resolve_create(op, unknown, false)?
                 .map(|id| Some((id, None))).ok_or_else(|| "The server did not create the draft. Try again.".into()),
@@ -2491,7 +2510,8 @@ impl Client {
                 email[format!("header:{MISSING_HEADER}:asText")] = json!("1");
             }
             op.original = old_draft.as_ref().map(|(_, version)| version.clone());
-            let Some((id, created_state)) = self.create_operation_email(&mut op, email, state.as_deref(), DRAFT_UNKNOWN)? else { continue };
+            let origins = crate::assistant::draft_origins::outgoing(self.login_key(), &self.account, replace, &o.assistant_origins);
+            let Some((id, created_state)) = self.create_operation_email(&mut op, email, state.as_deref(), DRAFT_UNKNOWN, &origins)? else { continue };
             self.record_saved_draft(&mut op, o, &id)?;
             if let (Some((old, expected)), Some(state)) = (old_draft.filter(|(old, _)| *old != id), created_state) {
                 if !self.destroy_draft_in_state(old, &state) { self.queue_retirement(old, Instant::now(), expected); }
@@ -2506,8 +2526,12 @@ impl Client {
         }
         Err("The original draft kept changing. Try saving again.".into())
     }
+    fn bind_operation_origins(&self, op: &Operation, id: &str) {
+        crate::assistant::draft_origins::bind(self.login_key(), &self.account, &op.message_id, "d", id);
+    }
+
     fn record_saved_draft(&self, op: &mut Operation, o: &Outgoing, id: &str) -> R<()> {
-        crate::assistant::draft_origins::store(self.login_key(), &self.account, id, &o.assistant_origins)?;
+        self.bind_operation_origins(op, id);
         if let Some(scope) = o.operation_scope.as_deref() {
             op.record(Phase::Saved(id.into()))?;
             crate::mail_operations::remember_unconfirmed_draft(self, scope, id)?;
@@ -2719,7 +2743,9 @@ impl Client {
                 // Retry definite state conflicts only, using the fresh state for each create.
                 let mut created = None;
                 for _ in 0..4 {
-                    created = self.create_operation_email(&mut op, email.clone(), None, SEND_UNKNOWN)?;
+                    let origins = crate::assistant::draft_origins::outgoing(self.login_key(), &self.account,
+                        o.replaces_draft.as_deref(), &o.assistant_origins);
+                    created = self.create_operation_email(&mut op, email.clone(), None, SEND_UNKNOWN, &origins)?;
                     if created.is_some() { break; }
                 }
                 created.ok_or("The mail kept changing before creating the send copy.")?.0
@@ -3041,10 +3067,11 @@ pub fn apply_refetched_bodies(m: &mut Value, values: Map<String, Value>, keyword
         message.remove("__bodyLinksOff");
         message.remove("__unknownBodyPolicy");
     }
-    if let Some(fresh) = keywords.as_object() {
+    if let Some(fresh) = keywords.as_object().filter(|map| map.get("$phishing").is_none_or(Value::is_boolean)) {
         let mut merged = m["keywords"].as_object().cloned().unwrap_or_default();
-        merged.remove("$phishing");
+        let flagged = merged.get("$phishing").is_some_and(|flag| *flag == true);
         merged.extend(fresh.clone());
+        if flagged { merged.insert("$phishing".into(), json!(true)); }
         m["keywords"] = Value::Object(merged);
     } else {
         m["__unknownBodyPolicy"] = json!(true);
@@ -4430,6 +4457,8 @@ mod tests {
         let sent = Arc::new(AtomicUsize::new(0));
         let submissions = sent.clone();
         let created = AtomicUsize::new(0);
+        let origin = crate::assistant::tools::mail::MessageId { login:"assistant-origin".into(), account:"a".into(), id:"quoted".into() };
+        let observed = origin.clone();
         let client = Client::fake("https://refused-unscoped.example.test", "a", &[], move |calls| {
             let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
             Ok(vec![match method {
@@ -4439,6 +4468,8 @@ mod tests {
                     json!([method, {"state":"fresh","list":[{"id":id,"mailboxIds":{"drafts":true},"keywords":{"$draft":true}}]}, tag])
                 }
                 "Email/set" if args["create"].is_object() => {
+                    let request = args["create"]["d"]["messageId"][0].as_str().unwrap();
+                    assert!(crate::assistant::draft_origins::pending_origin(request, &observed));
                     let id = format!("copy-{}", created.fetch_add(1, Ordering::Relaxed));
                     json!([method, {"created":{"d":{"id":id}}}, tag])
                 }
@@ -4452,14 +4483,16 @@ mod tests {
                 _ => composition_reply(method, tag).unwrap(),
             }])
         });
-        let outgoing = Outgoing { to: "list@example.test".into(), subject: "unsubscribe".into(), ..Default::default() };
+        let outgoing = Outgoing { to: "list@example.test".into(), subject: "unsubscribe".into(), assistant_origins: vec![origin.clone()], ..Default::default() };
         let mut op = Operation::open(&client, "send", &outgoing, None).unwrap();
         op.record(Phase::Saved("deleted".into())).unwrap();
         drop(op);
         assert!(client.send_message(&outgoing).is_err());
         assert!(Operation::open(&client, "send", &outgoing, None).unwrap().phase.is_none());
-        assert_eq!(client.send_message(&outgoing).unwrap(), None);
+        assert_eq!(crate::assistant::draft_origins::with_write_fault(|| client.send_message(&outgoing)).unwrap(), None);
         assert_eq!(sent.load(Ordering::Relaxed), 2);
+        let sent = crate::assistant::tools::mail::MessageId { login:client.login_key().into(), account:"a".into(), id:"copy-1".into() };
+        assert_eq!(crate::assistant::draft_origins::cached(&sent), vec![origin]);
     }
 
     #[test]

@@ -81,6 +81,9 @@ pub(super) struct View {
     timer_row: Option<u64>,
     link_check: Option<(Arc<()>, Instant, Cancel)>,
     link_confirmation: Option<(u64, rich::Target, String)>,
+    confirmation_rect: Option<Rect>,
+    confirmation_scroll: f32,
+    confirmation_max: f32,
     menu_row: Option<u64>,
     accessible_card_focus: Option<Hit>,
     armed_link: Option<(u64, rich::Target, String)>,
@@ -248,14 +251,17 @@ impl View {
         let mut samples = Vec::new();
         if !self.is_presented() { return (true, samples); }
         let transcript_menu = self.menu.is_some() || prompt_menu;
-        let visible = |r| covers(panel, r) && !self.covered.iter().any(|overlay| meets(*overlay, r));
-        self.card_painted.retain(|hit, frame| !transcript_menu && visible(frame.rect)
+        let confirmation = self.confirmation_rect;
+        let visible = |hit, r| covers(panel, r) && !self.covered.iter().any(|overlay| meets(*overlay, r))
+            && (matches!(hit, Hit::ConfirmLink | Hit::CancelLink)
+                || !confirmation.is_some_and(|overlay| meets(overlay, r)));
+        self.card_painted.retain(|hit, frame| !transcript_menu && visible(*hit, frame.rect)
             && self.hit_rects.contains(&(*hit, frame.rect)));
-        self.pressed = self.pressed.filter(|hit| self.rect(*hit).is_some_and(visible)
+        self.pressed = self.pressed.filter(|hit| self.rect(*hit).is_some_and(|rect| visible(*hit, rect))
             && (!card_action(*hit) || self.card_painted.contains_key(hit)));
         let mut repaint = false;
         for &(hit, rect) in &self.hit_rects {
-            if transcript_menu || !card_action(hit) || !visible(rect) { continue; }
+            if transcript_menu || !card_action(hit) || !visible(hit, rect) { continue; }
             let frame = self.card_painted.entry(hit).or_insert(CardFrame { rect, first: false, since: None });
             if covers(damage, rect) { samples.push((hit, rect)); }
             else if frame.since.is_none() { repaint = true; }
@@ -296,7 +302,9 @@ impl View {
     }
 
     fn control_visible(&self, hit: Hit) -> bool {
-        self.is_presented() && self.rect(hit).is_some_and(|r| !self.covered.iter().any(|overlay| meets(*overlay, r)))
+        self.is_presented() && self.rect(hit).is_some_and(|r| !self.covered.iter().any(|overlay| meets(*overlay, r))
+            && (matches!(hit, Hit::ConfirmLink | Hit::CancelLink)
+                || !self.confirmation_rect.is_some_and(|overlay| meets(overlay, r))))
     }
 
     fn action_ready(&self, hit: Hit, input: Option<InputTime>, guard_time: Duration) -> bool {
@@ -331,10 +339,14 @@ impl View {
         self.copied = None;
         self.draft_failure = None;
         self.draft_load = None;
+        self.link_confirmation = None;
+        self.confirmation_rect = None;
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        self.hit_rects.iter().rev().find(|(hit, r)| !matches!(hit, Hit::Link(..)) && r.contains(x, y)).map(|(h, _)| *h)
+        let inside = self.confirmation_rect.is_some_and(|rect| rect.contains(x, y));
+        self.hit_rects.iter().rev().find(|(hit, r)| !matches!(hit, Hit::Link(..)) && r.contains(x, y)
+            && (!inside || matches!(hit, Hit::ConfirmLink | Hit::CancelLink))).map(|(h, _)| *h)
     }
 
     pub(super) fn rect(&self, hit: Hit) -> Option<Rect> {
@@ -524,18 +536,28 @@ impl Paint<'_, '_> {
         y + height
     }
 
-    fn link_question(&mut self, panel: Rect, y: f32, href: &str) -> f32 {
-        let text = format!("Confirm this URL before opening it.\n{href}");
-        let width = (panel.w - 24.0).max(1.0);
-        let height = self.p.paragraph_height(Face::Ui, self.size, width, &text) + 48.0;
-        self.p.fill(Rect::new(panel.x, y, panel.w, height), self.pal.bar);
-        self.p.paragraph(Face::Ui, self.size, panel.x + 12.0, y + 6.0, width, &text, self.pal.text);
-        let buttons = y + height - 34.0;
-        self.frame_button(Hit::ConfirmLink, Rect::new(panel.x + 12.0, buttons, 80.0, 26.0),
-            "Open URL", button::Kind::Primary, true);
-        self.frame_button(Hit::CancelLink, Rect::new(panel.x + 100.0, buttons, 72.0, 26.0),
-            "Cancel", button::Kind::Secondary, true);
-        y + height
+    fn link_question(&mut self, body: Rect, href: &str) {
+        let width = (body.w - 24.0).max(1.0);
+        let measured = self.p.paragraph_height(Face::Ui, self.size, width, href);
+        let height = (measured + 64.0).clamp(80.0, 116.0).min(body.h);
+        let overlay = Rect::new(body.x, body.y, body.w, height);
+        self.view.confirmation_rect = Some(overlay);
+        let clip = self.p.clip(overlay);
+        self.p.fill(overlay, self.pal.bar);
+        self.label(Rect::new(body.x + 12.0, body.y + 4.0, width, 20.0),
+            "Confirm this URL before opening it.", Face::Ui, self.small, self.pal.text);
+        let url = Rect::new(body.x + 12.0, body.y + 26.0, width, (height - 62.0).max(0.0));
+        self.view.confirmation_max = (measured - url.h).max(0.0);
+        self.view.confirmation_scroll = self.view.confirmation_scroll.min(self.view.confirmation_max);
+        let url_clip = self.p.clip(url);
+        self.p.paragraph(Face::Ui, self.size, url.x, url.y - self.view.confirmation_scroll, width, href, self.pal.text);
+        self.p.restore(url_clip);
+        let buttons = overlay.bottom() - 34.0;
+        self.frame_button(Hit::ConfirmLink, Rect::new(body.x + 12.0, buttons, 80.0, 26.0),
+            "Open URL", button::Kind::Primary, height >= 80.0);
+        self.frame_button(Hit::CancelLink, Rect::new(body.x + 100.0, buttons, 72.0, 26.0),
+            "Cancel", button::Kind::Secondary, height >= 80.0);
+        self.p.restore(clip);
     }
 
     fn composer(&mut self, panel: Rect, prompt: &mut TextArea, passage: Option<&str>, about: bool, usable: bool, hc: bool, active: bool) -> f32 {
@@ -747,9 +769,7 @@ impl Shell {
         if log.pending.is_some() && paint.view.close_confirmation == log.pending {
             log_top = paint.close_question(panel, log_top);
         }
-        if let Some((_, _, href)) = paint.view.link_confirmation.clone() {
-            log_top = paint.link_question(panel, log_top, &href);
-        }
+        paint.view.confirmation_rect = None;
         let log_bottom = paint.composer(panel, &mut ai.prompt, selection.as_deref(), subject.is_some(), provider.is_some(), hc,
             cx.focused() || self.background);
         let body = Rect::new(panel.x, log_top, panel.w, (log_bottom - log_top).max(0.0));
@@ -875,6 +895,7 @@ impl Shell {
             let ring = Rect::new(body.x + 4.0, body.y + 4.0, (body.w - 8.0).max(0.0), (body.h - 8.0).max(0.0));
             paint.view.ring(paint.p, &pal, Hit::Transcript, ring);
         }
+        if let Some((_, _, href)) = paint.view.link_confirmation.clone() { paint.link_question(body, &href); }
         paint.p.restore(clip);
         if let Some(anchor) = paint.view.rect(Hit::Settings) {
             if let Some(settings) = paint.view.settings_popover.as_mut() {
@@ -1248,7 +1269,9 @@ impl Shell {
             _ => crate::ui::actions::Kind::Reply,
         };
         let result = match (action, reply) {
-            (DraftAction::New, _) => self.assistant_draft_card(cx, &text, None, kind),
+            (DraftAction::New, _) => self.assistant_draft_card(cx, &text, None, kind).map(|()| {
+                crate::compose::assistant_origins(self.ai.log.sources.members.iter().cloned().collect());
+            }),
             (_, Some(target)) => {
                 let id = target.message;
                 self.ai.log.sources.track(id.clone());
@@ -1267,8 +1290,10 @@ impl Shell {
                 let chat = self.ai.log.chat_id.clone();
                 let token = Arc::new(());
                 self.ai.view.draft_load = Some(token.clone());
+                let observe = self.ai_reader_observer();
                 std::thread::spawn(move || {
-                    let message = client.scoped(&id.account).email_body(&id.id).and_then(|m| {
+                    let scoped = client.scoped(&id.account);
+                    let message = fetch_draft_original(&scoped, &id.id, observe).and_then(|m| {
                         if m["id"] == id.id { Ok(m) } else { Err("The original message is unavailable.".into()) }
                     });
                     post::hop(move |sh, cx| {
@@ -1280,7 +1305,7 @@ impl Shell {
                         let result = if crate::unified::cached_client(&login).is_some_and(|current| Arc::ptr_eq(&client, &current)) {
                             message.and_then(|m| {
                                 sh.assistant_draft_card(cx, &text, Some((&source_row, &m)), kind)?;
-                                crate::compose::assistant_origins(vec![id]);
+                                crate::compose::assistant_origins(sh.ai.log.sources.members.iter().cloned().collect());
                                 Ok(())
                             })
                         } else {
@@ -1330,6 +1355,7 @@ impl Shell {
     }
 
     fn ai_rich_at(&self, x: f32, y: f32) -> Option<PresentedRow> {
+        if self.ai.view.confirmation_rect.is_some_and(|rect| rect.contains(x, y)) { return None; }
         let index = self.ai.log.feed.item_at(self.ai.view.body, x, y)?;
         let row = self.ai_rich_row(self.ai.log.rows.get(index)?.id)?;
         row.rect.contains(x, y).then_some(row)
@@ -1417,8 +1443,9 @@ impl Shell {
         accessible: Option<mdshared_ui::a11y::accesskit::NodeId>, confirmed: bool) {
         self.ai_cancel_link_check();
         self.ai_note_list_policy();
-        let messages: Vec<_> = self.ai.log.sources.members.iter().cloned().collect();
-        if self.demo || messages.is_empty() {
+        let messages: Vec<_> = self.ai.log.sources.check_members().cloned().collect();
+        let threads = self.ai.log.sources.threads.clone();
+        if self.demo || (messages.is_empty() && threads.is_empty()) {
             return self.ai_link_disposition(cx, row, target, &href, self.ai.log.sources.blocked(), confirmed);
         }
 
@@ -1430,12 +1457,14 @@ impl Shell {
         self.status = LINK_CHECK_STATUS.into();
         self.ai_redraw(cx);
         std::thread::spawn(move || {
-            let checked = tools::check_link_sources(mail, messages, cancel);
+            let late_chat = chat.clone();
+            let checked = tools::check_link_sources_observed(mail, messages, threads, cancel,
+                move |sources| super::post_chat_observations(late_chat.clone(), generation, sources));
             post::hop(move |shell, cx| {
                 if !app::is_current(generation) || !Arc::ptr_eq(&shell.ai.log.chat_id, &chat) { return; }
                 shell.ai_note_list_policy();
-                let off = shell.ai.log.sources.finish_check(checked);
                 let Some(fresh) = shell.ai.view.finish_link_check(&token, cx.now()) else { return; };
+                let off = shell.ai.log.sources.finish_check(checked);
                 if shell.status == LINK_CHECK_STATUS { shell.status.clear(); }
                 let presented = shell.ai.log.rows.iter().position(|entry| entry.id == row)
                     .and_then(|index| shell.ai_presented_link(index, target, &href));
@@ -1459,6 +1488,7 @@ impl Shell {
                 self.status = "Could not verify the mail for this link. Try again.".into();
             }
             super::LinkDecision::Confirm => {
+                self.ai.view.confirmation_scroll = 0.0;
                 self.ai.view.link_confirmation = Some((row, target, href.into()));
                 self.ai_redraw(cx);
             }
@@ -1595,9 +1625,7 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn ai_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if matches!(event, Event::Press { .. } | Event::Key(KeyPress { repeat: false, .. })) { self.ai_cancel_link_check(); }
         if matches!(event, Event::Focus(false) | Event::PressLost { button: Button::Left } | Event::Scale(_)) {
-            self.ai_cancel_link_check();
             self.ai_cancel_press();
             cx.cancel_timer(transcript::TIMER);
         }
@@ -1662,6 +1690,14 @@ impl Shell {
                 || matches!(event, Event::Press { x, y, .. } | Event::Release { x, y, .. } if f.assistant.contains(*x, *y));
         }
         let pointer = self.pointer;
+        if let Event::Wheel { dy, .. } = event {
+            let view = &mut self.ai.view;
+            if view.confirmation_rect.is_some_and(|rect| rect.contains(pointer.0, pointer.1)) {
+                view.confirmation_scroll = (view.confirmation_scroll - dy).clamp(0.0, view.confirmation_max);
+                self.ai_redraw(cx);
+                return true;
+            }
+        }
         if has_keyboard { self.ai.return_card_typing_to_prompt(event); }
         let command_focus = has_keyboard && self.ai.view.focus == Some(Hit::Prompt);
         let resizing = self.ai.view.grip.is_some();
@@ -1848,6 +1884,10 @@ impl Shell {
         true
     }
 
+    pub(in crate::ui::window) fn ai_link_check_pending(&self) -> bool {
+        self.ai.view.link_check.is_some()
+    }
+
     pub(in crate::ui::window) fn ai_cancel_link_check(&mut self) -> bool {
         self.ai.view.cancel_link_check();
         if self.status != LINK_CHECK_STATUS { return false; }
@@ -1856,12 +1896,58 @@ impl Shell {
     }
 }
 
+fn fetch_draft_original(client: &jmap::Client, id: &str, observe: impl Fn(tools::MailSources) + 'static) -> Result<Value, String> {
+    tools::mail_observer::reader(client, observe, || client.email_body(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn activation_key(name: KeyName) -> KeyPress {
         KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: false }
+    }
+
+    #[test]
+    fn reply_forward_reads_both_responses_and_keeps_the_first_phishing_flag() {
+        let fixture = tools::fake::store();
+        fixture.override_call(|calls| {
+            let call = &calls[0];
+            let full = call[1]["maxBodyValueBytes"] == jmap::TRUNCATED_BODY_REFETCH_MAX_BYTES;
+            Some(Ok(vec![json!([call[0], {"accountId":"a","list":[{
+                "id":"origin", "keywords":{"$phishing":!full}, "textBody":[{"partId":"1"}],
+                "bodyValues":{"1":{"value": if full { "full body" } else { "cut" }, "isTruncated":!full}}
+            }]},call[2]])]))
+        });
+        let client = fixture.client("a");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let message = fetch_draft_original(&client, "origin", move |sources| tx.send(sources).unwrap()).unwrap();
+        let observations: Vec<_> = rx.try_iter().flat_map(|sources| sources.messages).map(|(_, flag)| flag).collect();
+        assert_eq!(observations, vec![Some(true), Some(false)]);
+        assert_eq!(message_links_off(&message), Some(true));
+        assert_eq!(message["bodyValues"]["1"]["value"], "full body");
+    }
+
+    #[test]
+    fn new_chat_clears_confirmation_and_the_bounded_overlay_keeps_its_own_area() {
+        let mut panel = Panel::default();
+        let href = format!("https://example.test/{}", "fragment ".repeat(300));
+        let target = rich::Target::Link { piece: 1, id: 1 };
+        panel.view.link_confirmation = Some((1, target, href.clone()));
+        let body = Rect::new(10.0, 20.0, 300.0, 400.0);
+        panel.view.body = body;
+        let mut bitmap = mdshared_text::Bitmap::new(360, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let mut paint = Paint { p:&mut painter, pal:mdshared_ui::theme::LIGHT, view:&mut panel.view,
+            pointer:(0.0, 0.0), size:13.0, small:12.0, busy:false, high_contrast:false, now:Instant::now() };
+        paint.link_question(body, &href);
+        assert_eq!(panel.view.body, body);
+        assert!(panel.view.confirmation_rect.unwrap().h <= 116.0);
+        assert!(panel.view.confirmation_max > 0.0);
+        panel.new_chat();
+        assert!(panel.view.link_confirmation.is_none());
+        assert!(panel.view.confirmation_rect.is_none());
     }
 
     #[test]

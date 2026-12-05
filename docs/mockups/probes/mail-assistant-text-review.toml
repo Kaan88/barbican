@@ -28,6 +28,7 @@ steps = [
   "assistant send Review link.", "sleep 0.3",
   "assistant text-probe link-last",
   "assistant text-state ?? \"link\":\"refused https://example.test/policy\"",
+  "assistant text-review check-pointer-noise",
   "assistant text-review cancel-check-web", "assistant text-review cancel-check-list",
   "assistant text-review reset", "assistant text-review close-reader",
   "assistant text-review unverifiable-url",

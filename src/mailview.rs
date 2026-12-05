@@ -37,8 +37,9 @@ else if(!a){fw=k.length===1&&k!==' '||k==='Escape'||k==='Delete'||k==='F5'||k===
 // scrolling area inside the message can still move that way
 if(!fw&&conv&&!c&&!a&&SK.indexOf(k)>=0&&!inner(t,(k==='ArrowUp'||k==='PageUp'||k==='Home'||k===' '&&e.shiftKey)?-1:1))fw=true;
 if(!fw)return;e.preventDefault();post('key:'+(f?f._s:cur?cur._s:0)+':'+(c?'c':'')+(e.shiftKey?'s':'')+(a?'a':'')+(e.repeat?'r':'')+'|'+(k.length===1&&c?k.toLowerCase():k))}catch(x){}}
-function input(e){if(e.isTrusted)post('input')}
-var INPUT=['pointerdown','pointerup','keydown','compositionstart','wheel'];
+var linkCheck=false;
+function input(e){if(linkCheck&&e.isTrusted)post('input')}
+var INPUT=['pointerdown','keydown','compositionstart'];
 INPUT.forEach(function(n){document.addEventListener(n,input,{passive:true,capture:true})});
 document.addEventListener('keydown',kd,true);
 // in a conversation the reader scrolls: a vertical wheel over the page goes to it
@@ -201,6 +202,7 @@ addEventListener('resize',function(){if(cbox)requestAnimationFrame(codePlace)});
 // a conversation's page has no vertical scrollbar of its own (the reader scrolls it) and stands where at() put it
 function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setProperty('overflow-y','hidden','important');f.contentWindow.scrollTo(0,atY)}else e.style.removeProperty('overflow-y')}catch(x){}}
 window.__bb={
+ linkCheck:function(on){linkCheck=on},
  show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
 f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;opacity:0;background:'+bg;
@@ -550,6 +552,15 @@ fn sanitize_pass(s: &str, links_off: bool) -> Result<Option<String>, ()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{nav_decision, parse_key, sanitize_mail_html as san, Nav};
+
+    #[test]
+    fn the_reader_only_posts_link_check_input_while_the_monitor_is_armed() {
+        let js = super::SHELL_JS;
+        assert!(js.contains("var linkCheck=false"));
+        assert!(js.contains("if(linkCheck&&e.isTrusted)post('input')"));
+        assert!(js.contains("linkCheck:function(on){linkCheck=on}"));
+        assert!(js.contains("['pointerdown','keydown','compositionstart']"));
+    }
 
     /// Every saved prototype the shell calls (`name.call(`) is defined in it: a missing one is a
     /// ReferenceError its try/catch would swallow, and the feature behind it silently never runs.

@@ -1,7 +1,7 @@
 use super::{mail::{message_links_off, MessageId, Target}, Ctx, MailSources};
 use crate::jmap::Client;
 use serde_json::Value;
-use std::{cell::RefCell, collections::{HashMap, HashSet}, sync::LazyLock};
+use std::{cell::RefCell, collections::{HashMap, HashSet}};
 
 #[derive(Default)]
 pub(super) struct Blobs(HashMap<(String, String, String), HashSet<MessageId>>);
@@ -63,13 +63,19 @@ pub(crate) fn reader<T>(client: &Client, report: impl Fn(MailSources) + 'static,
         sink: Sink::Reader(Box::new(report)) }, f)
 }
 
+pub(crate) fn active(client: &Client) -> bool {
+    OBSERVER.with(|slot| slot.borrow().as_ref().is_some_and(|scope| scope.key == client.login_key()))
+}
+
 pub(crate) fn received(client: &Client, calls: &Value, responses: &Value) {
     OBSERVER.with(|slot| {
         let scope = slot.borrow();
         let Some(Observation { login, sink, .. }) = scope.as_ref().filter(|scope| scope.key == client.login_key()) else { return; };
         let ctx = match sink {
             Sink::Reader(report) => {
-                report(scan(login, &client.account, calls, responses, &mut Blobs::default()));
+                let sources = scan(login, &client.account, calls, responses, &mut Blobs::default());
+                crate::assistant::draft_origins::prune(&sources.absent);
+                report(sources);
                 return;
             }
             Sink::Assistant(ctx) => ctx,
@@ -78,7 +84,9 @@ pub(crate) fn received(client: &Client, calls: &Value, responses: &Value) {
             let mut blobs = ctx.mail_blobs.lock().unwrap_or_else(|error| error.into_inner());
             scan(login, &client.account, calls, responses, &mut blobs)
         };
+        let absent = sources.absent.clone();
         ctx.record_mail_read(sources);
+        crate::assistant::draft_origins::prune(&absent);
         // Usually no draft was read. Load the local map only for confirmed drafts here.
         let mut drafts: Vec<_> = values(responses).filter(|r| r[0] == "Email/get").flat_map(|r| {
             let account = r[1]["accountId"].as_str().unwrap_or(&client.account);
@@ -107,68 +115,99 @@ fn requires_phishing(filter: &Value) -> bool {
     }
 }
 
+/// Evaluate a JMAP result-reference path against the matching response. Wildcards
+/// traverse arrays, with the same projection used by result references to lists.
+fn reference<'a>(reference: &Value, responses: &'a Value) -> Option<&'a Value> {
+    let call = reference["resultOf"].as_str()?;
+    let name = reference["name"].as_str()?;
+    let response = values(responses).find(|r| r[2] == call && r[0] == name)?;
+    let path = reference["path"].as_str()?;
+    let mut result = vec![&response[1]];
+    if !path.is_empty() {
+        for part in path.strip_prefix('/')?.split('/') {
+            let key = part.replace("~1", "/").replace("~0", "~");
+            result = result.into_iter().flat_map(|v| {
+                if key == "*" { return values(v).collect::<Vec<_>>(); }
+                v.as_array().and_then(|a| key.parse::<usize>().ok().and_then(|i| a.get(i)))
+                    .or_else(|| v.get(&key)).into_iter().collect()
+            }).collect();
+        }
+    }
+    (result.len() == 1).then(|| result[0])
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum IdKind { Email, Thread, Other }
+
+fn visit_ids(value: &Value, kind: IdKind, field: &str, positive: bool,
+    visit: &mut impl FnMut(IdKind, &str, Option<bool>, bool, &Value)) {
+    let id_kind = match field {
+        "emailId" | "emailIds" => IdKind::Email,
+        "threadId" | "threadIds" | "threads" => IdKind::Thread,
+        _ => kind,
+    };
+    let absent = matches!(field, "notFound" | "destroyed");
+    let inferred = (positive && matches!(field, "ids" | "added" | "removed")).then_some(true);
+    match value {
+        Value::String(id) if matches!(field, "id" | "ids" | "emailId" | "emailIds" | "threadId" | "threadIds"
+            | "threads" | "added" | "removed" | "created" | "updated" | "destroyed" | "notFound" | "upToId") => {
+            visit(id_kind, id, inferred, absent, &Value::Null);
+        }
+        Value::Array(items) => for item in items {
+            visit_ids(item, id_kind, field, positive, visit);
+        },
+        Value::Object(fields) => {
+            let kind = if fields.get("@type").is_some_and(|v| v == "Email") { IdKind::Email } else { id_kind };
+            if matches!(field, "updated" | "notUpdated" | "notDestroyed" | "threads") {
+                for (id, item) in fields {
+                    visit(kind, id, message_links_off(item), false, item);
+                }
+            }
+            if let Some(id) = fields.get("id").and_then(Value::as_str) {
+                visit(kind, id, message_links_off(value).filter(|flag| *flag).or(inferred).or_else(|| message_links_off(value)), absent, value);
+            }
+            for (key, item) in fields {
+                if key != "id" { visit_ids(item, kind, key, positive, visit); }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn scan(login: &str, default_account: &str, calls: &Value, responses: &Value, blobs: &mut Blobs) -> MailSources {
     let mut sources = MailSources::default();
     for response in values(responses) {
         let Some(method) = response[0].as_str() else { continue; };
-
         let body = &response[1];
         let call = values(calls).find(|call| call[2] == response[2]);
         let account = body["accountId"].as_str()
             .or_else(|| call.and_then(|call| call[1]["accountId"].as_str())).unwrap_or(default_account);
-        let mut record = |id: Option<&str>, verdict: Option<bool>| {
-            let Some(id) = id.filter(|id| !id.is_empty()) else { return; };
-            let identity = MessageId { login: login.into(), account: account.into(), id: id.into() };
-            if verdict.is_some() { sources.messages.push((identity, verdict)); }
-            else { sources.ids.push(identity); }
+        let kind = match method.split_once('/').map(|(kind, _)| kind) {
+            Some("Email") => IdKind::Email,
+            Some("Thread") => IdKind::Thread,
+            _ => IdKind::Other,
         };
-        match method {
-            "Email/get" => {
-                for item in values(&body["list"]) {
-                    record(item["id"].as_str(), message_links_off(item));
-                    if let Some(id) = item["id"].as_str() {
-                        blobs.note(MessageId { login: login.into(), account: account.into(), id: id.into() }, item);
-                    }
+        let flagged = matches!(method, "Email/query" | "Email/queryChanges") && call.is_some_and(|call| {
+            requires_phishing(&call[1]["filter"])
+                || reference(&call[1]["#filter"], responses).is_some_and(requires_phishing)
+        });
+        visit_ids(body, kind, "", flagged, &mut |kind, id, verdict, absent, item| {
+            if id.is_empty() || id.starts_with('#') { return; }
+            let identity = MessageId { login: login.into(), account: account.into(), id: id.into() };
+            match kind {
+                IdKind::Email => {
+                    if absent { sources.absent.insert(identity.clone()); }
+                    if verdict.is_some() { sources.messages.push((identity.clone(), verdict)); }
+                    else { sources.ids.push(identity.clone()); }
+                    if item.is_object() { blobs.note(identity, item); }
                 }
-                for id in values(&body["notFound"]) { record(id.as_str(), None); }
-            }
-            "Email/query" | "Email/queryChanges" => {
-                let flagged = call.is_some_and(|call| requires_phishing(&call[1]["filter"])).then_some(true);
-                for id in values(&body["ids"]) { record(id.as_str(), flagged); }
-                for item in values(&body["added"]) { record(item["id"].as_str(), flagged); }
-            }
-            "Email/changes" => {
-                for id in values(&body["created"]).chain(values(&body["updated"])) {
-                    record(id.as_str(), None);
-                }
-            }
-            "Email/set" | "Email/import" | "Email/copy" => {
-                for item in body["created"].as_object().into_iter().flat_map(|items| items.values()) {
-                    record(item["id"].as_str(), message_links_off(item));
-                    if let Some(id) = item["id"].as_str() {
-                        blobs.note(MessageId { login: login.into(), account: account.into(), id: id.into() }, item);
-                    }
-                }
-                for (id, item) in body["updated"].as_object().into_iter().flatten() {
-                    record(Some(id), message_links_off(item));
-                }
-            }
-            _ => {}
-        }
-        fn references(value: &Value, record: &mut impl FnMut(Option<&str>, Option<bool>)) {
-            match value {
-                Value::Array(items) => items.iter().for_each(|item| references(item, record)),
-                Value::Object(fields) => {
-                    record(fields.get("emailId").and_then(Value::as_str), None);
-                    if let Some(ids) = fields.get("emailIds") {
-                        for id in values(ids) { record(id.as_str(), None); }
-                    }
-                    fields.values().for_each(|value| references(value, record));
+                // A Thread/get already exposes these messages in emailIds.
+                IdKind::Thread if !matches!(method, "Thread/get" | "Email/get") && !absent => {
+                    sources.threads.insert(identity);
                 }
                 _ => {}
             }
-        }
-        references(body, &mut record);
+        });
         if method == "Email/get" {
             for item in values(&body["list"]).filter(|item| item["id"].as_str().is_none()) {
                 collect_urls(item, &mut sources.urls, false, false);
@@ -194,36 +233,36 @@ fn scan(login: &str, default_account: &str, calls: &Value, responses: &Value, bl
     sources
 }
 
-pub(crate) fn url_key(text: &str) -> String {
-    reqwest::Url::parse(text).map_or_else(|_| text.to_owned(), |url| url.to_string())
-}
+pub(crate) use crate::assistant::markdown::{source_links as urls, url_key};
 
-pub(crate) fn urls(text: &str) -> HashSet<String> {
-    static URL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)(?:https?://|mailto:)[^\s<>"'`]+"#).unwrap());
-    let decoded = (text.contains("&amp;") || text.contains("&quot;") || text.contains("&apos;"))
-        .then(|| text.replace("&amp;", "&").replace("&quot;", "\"").replace("&apos;", "'"));
-    URL.find_iter(text).chain(decoded.as_deref().into_iter().flat_map(|text| URL.find_iter(text))).flat_map(|m| {
-        let mut url = m.as_str().trim_end_matches(['.', ',', ';', '!', ']']);
-        while url.ends_with(')') && url.matches(')').count() > url.matches('(').count() {
-            url = &url[..url.len() - 1];
+/// HTTP problem details can be published even without a method response.
+pub(crate) fn problem(client: &Client, value: &Value) {
+    OBSERVER.with(|slot| {
+        let scope = slot.borrow();
+        if let Some(Observation { sink: Sink::Assistant(ctx), .. }) = scope.as_ref()
+            .filter(|scope| scope.key == client.login_key()) {
+            let mut urls = HashSet::new();
+            collect_urls(value, &mut urls, false, false);
+            ctx.record_mail_read(MailSources { urls, ..Default::default() });
         }
-        [url_key(m.as_str()), url_key(url)]
-    }).collect()
+    });
 }
 
 fn collect_urls(value: &Value, out: &mut HashSet<String>, addresses: bool, skip_linked: bool) {
     match value {
-        Value::String(text) => out.extend(urls(text)),
+        Value::String(text) => {
+            out.extend(urls(text));
+            if addresses {
+                if let Some(mailto) = crate::assistant::markdown::source_address(text) {
+                    out.insert(url_key(&mailto));
+                }
+            }
+        }
         Value::Array(items) => items.iter().for_each(|item| collect_urls(item, out, addresses, skip_linked)),
         Value::Object(fields) if skip_linked && fields.get("emailId").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) => {}
         Value::Object(fields) => for (name, value) in fields {
             out.extend(urls(name));
             collect_urls(value, out, addresses, skip_linked);
-            if addresses && matches!(name.as_str(), "email" | "emailAddress") {
-                if let Some(address) = value.as_str().filter(|s| s.contains('@') && !s.chars().any(char::is_whitespace)) {
-                    out.insert(url_key(&format!("mailto:{address}")));
-                }
-            }
         },
         _ => {}
     }
@@ -250,6 +289,11 @@ mod tests {
             ("Email/get", json!({"list":[{"id":"one","mailboxIds":{"inbox":true}}]}), "one", None),
             ("Email/query", json!({"ids":["two"]}), "two", None),
             ("Email/queryChanges", json!({"added":[{"id":"three","index":0}]}), "three", None),
+            ("Email/queryChanges", json!({"removed":["removed"]}), "removed", None),
+            ("Email/changes", json!({"destroyed":["destroyed"]}), "destroyed", None),
+            ("Email/get", json!({"list":[],"notFound":["missing"]}), "missing", None),
+            ("Email/set", json!({"notUpdated":{"stale":{"type":"stateMismatch"}}}), "stale", None),
+            ("Email/query", json!({"upToId":"anchor"}), "anchor", None),
             ("Email/changes", json!({"created":["four"],"updated":["four-other"]}), "four-other", None),
             ("Email/set", json!({"created":{"local":{"id":"five"}},"updated":{"five-other":null}}), "five", None),
             ("Email/copy", json!({"created":{"source":{"id":"six"}}}), "six", None),

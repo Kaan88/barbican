@@ -147,6 +147,26 @@ record.
 - Five private-desktop screens passed 85 interaction assertions and seven visual probes
   without foreground activation. Review captures are in `../review/img/v35-aitext/round6/`.
 
+### v35-aitext seventh review
+
+- The observer walks JMAP response fields by object type, resolves result-reference filters,
+  and reads thread membership when a response supplies thread IDs. Source URLs use the
+  transcript lexer. HTTP problem details participate in URL confirmation.
+- A late positive keyword response still reaches its chat. Confirmed missing mail releases a
+  source that never had a flag. Pointer movement, pointer leave and scrolling leave an active
+  check running. The WebView posts input notifications while verification is active.
+- The confirmation overlays the transcript with a bounded, scrollable URL. New Chat clears it.
+  Automatic long-body refetches preserve both snapshots' observed flags. A manual full-body
+  reload preserves any independent local reader block.
+- The origin store reserves creation IDs before dispatch, binds them to acknowledged IDs, and
+  carries origins through interactive sends, copies and recovery. It prunes missing IDs,
+  backs up corrupt data, and preserves the mail result when local persistence fails.
+- The full suite passed 2,435 unit tests and two integration tests, with 47 ignored. Release
+  built without warnings. Parity and privacy passed.
+- Five verified private-desktop screens passed 85 interaction assertions, the pointer-noise
+  regression, and seven visual probes at 100%, with no foreground activation. Captures are
+  in `../review/img/v35-aitext/round7/`. Layout and hit-testing units cover 150%.
+
 ## v35 menu and focus lane (partial)
 
 - Address overflow items and keyboard routing now belong to `RowControls::more_items_full`; the

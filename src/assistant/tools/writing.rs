@@ -405,7 +405,13 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
     check_outgoing(ctx, &t, calls, &p["original"], p["details"].as_str(), p["htmlLinks"].as_str())?;
     if t.client.max_calls() < count { return Err("The server cannot accept the complete mail request.".into()); }
     let using: Vec<&str> = t.client.caps.iter().map(String::as_str).collect();
-    let responses = t.send(ctx, true, || t.client.request_using(&using, p["calls"].clone()))
+    let mut origins: Vec<mail::MessageId> = serde_json::from_value(p["assistantOrigins"].clone()).unwrap_or_default();
+    origins.extend(ctx.host.draft_origins());
+    let reservation = crate::recovery::new_id();
+    let responses = t.send(ctx, true, || {
+        crate::assistant::draft_origins::prepare(&t.login, &t.account, &reservation, "d", &origins);
+        t.client.request_using(&using, p["calls"].clone())
+    })
         .map_err(|e| {
             if e == super::STOPPED || e == super::LOGGED_OUT { e }
             else { format!("The server did not confirm the mail request. Check the account before retrying. {e}") }
@@ -417,8 +423,7 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
         Ok(&r[1])
     };
     let draft_id = jmap::created_id(response("e", "Email/set")?, "d")?;
-    let origins: Vec<mail::MessageId> = serde_json::from_value(p["assistantOrigins"].clone()).map_err(|e| e.to_string())?;
-    crate::assistant::draft_origins::store(&t.login, &t.account, &draft_id, &origins)?;
+    crate::assistant::draft_origins::bind(&t.login, &t.account, &reservation, "d", &draft_id);
     if !send { return Ok(with_draft_target(Outcome::ok("Saved to Drafts."), a, &t)); }
     let result = response("s", "EmailSubmission/set").and_then(|r| jmap::created_id(r, "s"));
     if let Err(e) = result {

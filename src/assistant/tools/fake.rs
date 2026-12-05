@@ -643,6 +643,12 @@ pub fn message(id: &str) -> Value {
     json!({"id": id, "account": "a", "login": LOGIN})
 }
 
+pub(super) fn with_deleted_source(id: &str) -> super::Outcome {
+    let mut outcome = with_clean_sources(super::Outcome::ok("Deleted permanently."), &[id]);
+    outcome.mail_sources.absent.insert(outcome.mail_sources.messages[0].0.clone());
+    outcome
+}
+
 pub fn with_clean_sources(mut outcome: super::Outcome, ids: &[&str]) -> super::Outcome {
     outcome.mail_sources.messages.extend(ids.iter().map(|id| (
         super::mail::MessageId { login: LOGIN.into(), account: "a".into(), id: (*id).into() }, Some(false)

@@ -108,6 +108,8 @@ struct Passage {
 struct LinkSources {
     members: std::collections::HashSet<MessageId>,
     flagged: std::collections::HashSet<MessageId>,
+    threads: std::collections::HashSet<MessageId>,
+    gone: std::collections::HashSet<MessageId>,
     urls: std::collections::HashSet<String>,
 }
 
@@ -128,6 +130,7 @@ impl LinkSources {
         LinkDecision::Open
     }
     fn track(&mut self, identity: MessageId) {
+        self.gone.remove(&identity);
         self.members.insert(identity);
     }
 
@@ -142,8 +145,19 @@ impl LinkSources {
 
     fn merge(&mut self, sources: tools::MailSources) {
         self.urls.extend(sources.urls);
+        self.threads.extend(sources.threads);
         for identity in sources.ids { self.track(identity); }
-        for (identity, verdict) in sources.messages { self.record(identity, verdict); }
+        for (identity, verdict) in sources.messages {
+            if verdict.is_some() { self.record(identity, verdict); }
+        }
+        for identity in sources.absent {
+            self.members.insert(identity.clone());
+            self.gone.insert(identity);
+        }
+    }
+
+    fn check_members(&self) -> impl Iterator<Item = &MessageId> {
+        self.members.difference(&self.gone)
     }
 
     fn blocked(&self) -> bool {
@@ -153,7 +167,8 @@ impl LinkSources {
     fn finish_check(&mut self, checked: tools::MailSources) -> bool {
         let clean: std::collections::HashSet<_> = checked.messages.iter()
             .filter_map(|(id, verdict)| (*verdict == Some(false)).then_some(id)).collect();
-        let complete = self.members.iter().chain(&checked.ids).all(|id| clean.contains(id))
+        let complete = self.threads.is_subset(&checked.threads)
+            && self.check_members().chain(&checked.ids).all(|id| clean.contains(id) || checked.absent.contains(id))
             && checked.messages.iter().all(|(_, verdict)| *verdict == Some(false));
         self.merge(checked);
         !complete || self.blocked()
@@ -599,6 +614,10 @@ impl tools::Host for UiHost {
         post_chat_observations(self.chat_id.clone(), self.generation, sources);
     }
 
+    fn draft_origins(&self) -> Vec<MessageId> {
+        self.on_window(|shell, _| Ok(shell.ai.log.sources.members.iter().cloned().collect())).unwrap_or_default()
+    }
+
     fn mail_changed(&self, change: tools::mail::MailChange) {
         let Some(mail) = self.undo_source.clone() else { return; };
         let log_id = self.log_id.clone();
@@ -1027,6 +1046,10 @@ impl Shell {
                 }
             });
         }
+    }
+
+    pub(super) fn ai_current_origins(&self) -> Vec<MessageId> {
+        self.ai.log.sources.members.iter().cloned().collect()
     }
 
     pub(super) fn ai_copy_observer(&self) -> impl Fn(&jmap::Client, &crate::copymsg::Place, &str, &Value) + Send + Sync + 'static {

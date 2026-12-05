@@ -249,7 +249,9 @@ impl Shell {
         let original = p.get("original").filter(|m| m.is_object());
         let (me, _) = self.compose_login();
         let mut opening = compose::start_for_login(kind, original, &me, &crate::identity_addresses(), &self.rec_account());
-        compose::assistant_origins(serde_json::from_value(p["assistantOrigins"].clone()).unwrap_or_default());
+        let mut origins: Vec<_> = serde_json::from_value(p["assistantOrigins"].clone()).unwrap_or_default();
+        origins.extend(self.ai_current_origins());
+        compose::assistant_origins(origins);
         let str_ = |k| p[k].as_str().unwrap_or_default().to_owned();
         opening.to = str_("to");
         opening.cc = str_("cc");
@@ -469,9 +471,14 @@ impl Shell {
         };
         let (o, _) = compose::start_draft(m);
         if let (Session::Live { client }, Some(id)) = (&self.session, m["id"].as_str()) {
-            let key = crate::assistant::tools::mail::MessageId { login: client.login_key().into(),
-                account: account.unwrap_or(&client.account).into(), id: id.into() };
-            compose::assistant_origins(crate::assistant::draft_origins::for_draft(&key).unwrap_or_default());
+            let owner = match m["__rowId"].as_str() {
+                Some(row) => self.row_client(row),
+                None => Some(client.in_account(account)),
+            };
+            if let Some(owner) = owner {
+                let key = draft_origin_key(&owner, id);
+                compose::assistant_origins(crate::assistant::draft_origins::cached(&key));
+            }
         }
         self.open_composer(cx, "Draft", "", o, true);
         if let Some(k) = self.composer.as_mut() {
@@ -2698,4 +2705,26 @@ mod tests {
         for id in [Fid::Reader, Fid::Compose, Fid::Comp(CPart::Body), Fid::Comp(CPart::PopOut), Fid::Fold] { assert!(!inline_skips(id), "{id:?}"); }
         assert_eq!(INLINE_FIRST, "Wait for the reply to finish sending or saving.");
     }
+}
+
+fn draft_origin_key(client: &jmap::Client, id: &str) -> crate::assistant::tools::mail::MessageId {
+    crate::assistant::tools::mail::MessageId { login:client.login_key().into(),
+        account:client.account.clone(), id:crate::unified::real_id(id).into() }
+}
+
+#[cfg(test)]
+#[test]
+fn reopening_a_qualified_draft_looks_up_the_row_owners_origin() {
+    use crate::assistant::{draft_origins, tools::mail::MessageId};
+    let active = Arc::new(jmap::Client::fake("https://active-draft-reopen.test", "a", &[], |_| unreachable!()));
+    let other = Arc::new(jmap::Client::fake("https://other-draft-reopen.test", "b", &[], |_| unreachable!()));
+    let own = MessageId { login:"source-one".into(), account:"one".into(), id:"origin-a".into() };
+    let foreign = MessageId { login:"source-two".into(), account:"two".into(), id:"origin-b".into() };
+    for (client, origin) in [(&active, own), (&other, foreign.clone())] {
+        draft_origins::prepare(client.login_key(), &client.account, "reopen-test", "d", &[origin]);
+        draft_origins::bind(client.login_key(), &client.account, "reopen-test", "d", "same");
+    }
+    let row = crate::unified::row_id(other.login_key(), None, "same");
+    let routed = super::reader_actions::route(&active, active.login_key(), &row, |_| Some(other.clone())).unwrap();
+    assert_eq!(draft_origins::cached(&draft_origin_key(&routed, &row)), vec![foreign]);
 }

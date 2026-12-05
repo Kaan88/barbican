@@ -38,6 +38,14 @@ impl Shell {
                         self.web_event(cx, crate::ui::webview::WebEvent::Input);
                         if self.ai.view.finish_link_check(&token, cx.now()).is_some() { return "error stale link check".into(); }
                     }
+                    "check-pointer-noise" => {
+                        let token = self.ai.view.begin_link_check(cx.now());
+                        self.event(cx, Event::PointerMove { x: 160.0, y: 150.0 });
+                        self.event(cx, Event::PointerLeave);
+                        self.event(cx, Event::Wheel { dx: 0.0, dy: 1.0, precise: true });
+                        self.web_event(cx, crate::ui::webview::WebEvent::Wheel(1.0));
+                        if self.ai.view.finish_link_check(&token, cx.now()) != Some(true) { return "error pointer cancelled check".into(); }
+                    }
                     "cancel-check-list" => {
                         let token = self.ai.view.begin_link_check(cx.now());
                         self.event(cx, Event::Press { x: 150.0, y: 150.0, button: Button::Left, clicks: 1 });

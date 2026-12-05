@@ -33,7 +33,8 @@ fn answer_link_disposition(shell: &mut Shell, mail: Option<Arc<dyn Mail>>, expec
     let url = shell.ai_presented_link(index, target, expected).unwrap();
     let off = if let Some(mail) = mail {
         let sources = &mut shell.ai.log.sources;
-        let checked = tools::check_link_sources(mail, sources.members.iter().cloned().collect(), Cancel::new());
+        let checked = tools::check_link_sources_observed(mail, sources.check_members().cloned().collect(),
+            sources.threads.clone(), Cancel::new(), |_| {});
         sources.finish_check(checked)
     } else {
         shell.ai.log.sources.blocked()
@@ -1381,4 +1382,154 @@ fn first_body_response_registers_the_flag_while_the_refetch_is_still_waiting() {
     store.client("a").call(json!([["Email/set",{"accountId":"a","update":{"slow-refetch":{"keywords/$phishing":null}}},"clear"]])).unwrap();
     shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
     assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
+}
+#[test]
+fn phishing_filter_from_a_jmap_reference_stays_sticky_after_the_server_clears_it() {
+    use tools::fake;
+    let store = fake::store();
+    store.override_call(|calls| {
+        (calls[0][0] == "Core/echo").then(|| Ok(vec![
+            json!(["Core/echo", {"filters":[{"condition":{"hasKeyword":"$phishing"}}]}, calls[0][2]]),
+            json!(["Email/queryChanges", {"accountId":"a","added":[{"id":"M1","index":0}],"removed":["M2"]}, calls[1][2]]),
+        ]))
+    });
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    mail_review_tool(&mut shell, &ctx, "jmap_request", json!({"calls":[
+        {"name":"Core/echo","callId":"f","args":{"filters":[{"condition":{"hasKeyword":"$phishing"}}]}},
+        {"name":"Email/queryChanges","args":{"accountId":"a","sinceQueryState":"before",
+            "#filter":{"resultOf":"f","name":"Core/echo","path":"/filters/*/condition"}}}
+    ]}));
+    shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+    assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
+    assert_eq!(shell.ai.log.sources.flagged.len(), 2);
+}
+
+#[test]
+fn jscontact_address_and_an_apostrophe_in_a_url_match_transcript_destinations() {
+    use tools::fake;
+    const SITE: &str = "https://example.test/reader's-notes";
+    const ADDRESS: &str = "mailto:jscontact@example.test";
+    let store = fake::store()
+        .object("a", "AddressBook", json!({"id":"book","name":"Book"}))
+        .object("a", "ContactCard", json!({"id":"card","addressBookIds":{"book":true},
+            "name":{"full":"JSContact Fixture"},"emails":{"main":{"address":"jscontact@example.test"}},
+            "notes":{"one":{"note":SITE}}}));
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    mail_review_tool(&mut shell, &ctx, "search_contacts", json!({"query":"JSContact"}));
+    shell.ai.event(AnswerEvent::Text(format!("[Notes]({SITE}) [Contact]({ADDRESS})")));
+    for href in [SITE, ADDRESS] {
+        assert_eq!(answer_link_disposition(&mut shell, None, href, false).1, LinkDecision::Confirm);
+    }
+}
+
+#[test]
+fn jmap_problem_detail_registers_the_url_before_the_tool_reports_failure() {
+    use tools::fake;
+    struct Capture(mpsc::Sender<tools::MailSources>);
+    impl tools::Host for Capture {
+        fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { false }
+        fn mail_prepared(&self, sources: tools::MailSources) { self.0.send(sources).unwrap(); }
+    }
+    let store = fake::store();
+    store.override_call(|calls| {
+        (calls[0][0] == "Email/query").then(|| Err(jmap::problem_message(400, &json!({"detail":format!("See {ANSWER_URL}")}))))
+    });
+    let (tx, rx) = mpsc::channel();
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(Capture(tx)),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let error = tools::run_tool(&ai::ToolCall { id:"bad".into(), name:"jmap_request".into(), invalid:false,
+        args:json!({"calls":[{"name":"Email/query","args":{"accountId":"a"}}]}) }, &ctx).unwrap_err();
+    assert!(error.contains(ANSWER_URL));
+    let mut shell = Shell::new(true);
+    shell.ai.event(AnswerEvent::MailContext(rx.try_recv().unwrap()));
+    shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+    assert_eq!(answer_link_disposition(&mut shell, None, ANSWER_URL, false).1, LinkDecision::Confirm);
+}
+
+#[test]
+fn canceled_click_still_reports_a_late_positive_verdict_to_its_chat() {
+    use tools::fake;
+    let store = fake::store();
+    let (started, waiting) = mpsc::channel();
+    let (resume, ready) = mpsc::channel();
+    let ready = std::sync::Mutex::new(ready);
+    store.override_call(move |calls| {
+        let call = &calls[0];
+        if call[0] != "Email/get" || call[1]["properties"] != json!(["keywords"]) { return None; }
+        started.send(()).unwrap();
+        ready.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        Some(Ok(vec![json!([call[0], {"accountId":"a","list":[{"id":"M1","keywords":{"$phishing":true}}]},call[2]])]))
+    });
+    let mail = Arc::new(fake::mail(&store, vec![]));
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost), mail.clone(), Cancel::new());
+    let mut shell = Shell::new(true);
+    mail_review_tool(&mut shell, &ctx, "read_message", json!({"id":fake::message("M1")}));
+    let members = shell.ai.log.sources.members.iter().cloned().collect();
+    let cancel = Cancel::new();
+    let signal = cancel.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || tools::check_link_sources_observed(mail, members, Default::default(), signal,
+        move |sources| tx.send(sources).unwrap()));
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    cancel.cancel();
+    assert!(handle.join().unwrap().messages.iter().all(|(_, verdict)| verdict.is_none()));
+    resume.send(()).unwrap();
+    let late = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    shell.ai.event(AnswerEvent::MailContext(late));
+    assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+}
+
+#[test]
+fn a_missing_read_member_stops_blocking_only_when_it_never_had_a_flag() {
+    use tools::fake;
+    for flagged in [false, true] {
+        let store = fake::store();
+        let id = "M1";
+        store.override_call(move |calls| {
+            let call = &calls[0];
+            if call[0] != "Email/get" { return None; }
+            let body = if call[1]["properties"] == json!(["keywords"]) {
+                json!({"accountId":"a","list":[],"notFound":[id]})
+            } else {
+                json!({"accountId":"a","list":[{"id":id,"keywords":{"$phishing":flagged},"subject":"fixture"}]})
+            };
+            Some(Ok(vec![json!([call[0],body,call[2]])]))
+        });
+        let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+            Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let mut shell = Shell::new(true);
+        mail_review_tool(&mut shell, &ctx, "jmap_request",
+            json!({"calls":[{"name":"Email/get","args":{"accountId":"a","ids":[id]}}]}));
+        shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+        let expected = if flagged { LinkAct::Refuse } else { LinkAct::Browser(ANSWER_URL.into()) };
+        assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), expected);
+        assert_eq!(shell.ai.log.sources.check_members().count(), 0);
+        assert_eq!(activate_answer_link(&mut shell), expected);
+    }
+}
+#[test]
+fn raw_thread_ids_resolve_member_mail_before_activation() {
+    use tools::fake;
+    let store = fake::store();
+    let thread = store.email_of("a", "M1")["threadId"].clone();
+    let queried = thread.clone();
+    store.override_call(move |calls| {
+        (calls[0][0] == "Thread/query").then(|| Ok(vec![json!([
+            "Thread/query", {"accountId":"a","ids":[queried]},calls[0][2]
+        ])]))
+    });
+    store.client("a").call(json!([["Email/set",{"accountId":"a","update":{"M1":{"keywords/$phishing":true}}},"flag"]])).unwrap();
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    mail_review_tool(&mut shell, &ctx, "jmap_request",
+        json!({"calls":[{"name":"Thread/query","args":{"accountId":"a"}}]}));
+    assert!(shell.ai.log.sources.members.is_empty());
+    shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
+    assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
+    assert!(store.calls("Thread/get").last().is_some_and(|call| call["ids"] == json!([thread])));
 }

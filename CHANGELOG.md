@@ -7,6 +7,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Assistant link checks retain late phishing flags, verify JMAP thread members, and confirm
+  URLs from unverifiable source content and server errors. Draft provenance follows copied
+  and sent messages. The URL confirmation stays above the transcript without shifting it.
+
 - Assistant links remember verified phishing flags, retry transient verification failures on the
   next click, and ask before opening URLs from unverifiable sources. Assistant drafts retain
   their source messages locally. Full-body loads stay with the original mailbox and use fresh

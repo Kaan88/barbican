@@ -3123,6 +3123,9 @@ impl Shell {
     /// After every event: the host hears of the timers, the input method follows the search
     /// field's focus.
     fn after(&mut self, cx: &mut Cx<'_, Msg>) {
+        let monitor = self.ai_link_check_pending();
+        if let Some(web) = self.web.as_mut() { web.monitor_link_check(monitor); }
+        self.monitor_card_link_checks(monitor);
         self.drain_launches(cx);
         if self.ai.open && !self.ai_available_view() {
             if self.view != RailItem::Mail && self.composer.is_none() && !self.signed_out() {
@@ -4477,10 +4480,7 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::MenuKey { .. }
-            | Event::Action(_) | Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. }
-            | Event::Wheel { .. } | Event::PointerMove { .. } | Event::PointerLeave | Event::FilesDropped(_)
-            | Event::FileHovered(_) | Event::Focus(false)) && self.ai_cancel_link_check() {
+        if interrupts_assistant_link_check(&event) && self.ai_cancel_link_check() {
             cx.request_redraw_all();
         }
         // The recorder must never see paths dragged in from the desktop.
@@ -5260,6 +5260,11 @@ impl App for Shell {
 }
 
 /// The hex of the light page for these colours (a dark theme uses Light's).
+fn interrupts_assistant_link_check(event: &Event) -> bool {
+    matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::MenuKey { .. }
+        | Event::Action(_) | Event::Press { .. } | Event::FilesDropped(_) | Event::Focus(false))
+}
+
 /// The keyboard's Menu key (`Event::MenuKey`, toolkit #192) as the Shift+F10 it stands for: every
 /// keyboard menu mdmail opens on Shift+F10 opens on it too, held keys alike (`repeat` is kept).
 fn menu_key_as_shift_f10(event: Event) -> Event {

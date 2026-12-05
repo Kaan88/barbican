@@ -122,6 +122,7 @@ pub fn fetch(c: &jmap::Client, id: &str, shared: Option<&String>, want_thread: b
             })
         }
     };
+    if m["keywords"]["$draft"] == true { crate::assistant::draft_origins::warm(); }
     let thread = if want_thread {
         match m["threadId"].as_str().and_then(|t| bodycache::with(|b| b.thread(&acct, t))) {
             Some(t) => Some(t),

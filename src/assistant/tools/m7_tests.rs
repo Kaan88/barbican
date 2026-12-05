@@ -543,3 +543,32 @@ fn folder_delete_undo_recreates_shared_nested_memberships_without_adding_trash()
         json!({"archive":true,(clients["id"].as_str().unwrap()):true,(nested["id"].as_str().unwrap()):true}));
     assert!(store.calls("Email/set").iter().all(|args| args["destroy"].is_null()));
 }
+
+#[test]
+fn a_new_assistant_draft_reserves_the_sources_of_the_answer_before_creation() {
+    use crate::assistant::{draft_origins, tools::mail::MessageId};
+    struct ApproveDraft(Vec<MessageId>);
+    impl Host for ApproveDraft {
+        fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { true }
+        fn draft_origins(&self) -> Vec<MessageId> { self.0.clone() }
+    }
+    let mut message = fake::email("new-draft-answer-origin","inbox","a@example.test","b@example.test",
+        "Flagged context","2026-11-30T09:05:00Z","Context",&[]);
+    message["keywords"] = json!({"$phishing":true});
+    let store = drafts().email("a", message);
+    let mail = Arc::new(fake::TestMail::new(vec![super::mail::Login::with_id("round-seven-answer-draft", store.client("a"))], vec![]));
+    let settings = Settings { actions:Actions::Ask, ..Default::default() };
+    let reading = Ctx::new(&settings, Arc::new(fake::TestHost::new(false)), mail.clone(), Cancel::new());
+    let read = run(&reading, "read_message", json!({"id":{
+        "id":"new-draft-answer-origin", "login":"round-seven-answer-draft", "account":"a"
+    }})).unwrap();
+    let sources: Vec<_> = read.mail_sources.messages.into_iter().map(|(source, _)| source).collect();
+    assert!(!sources.is_empty());
+    let saving = Ctx::new(&settings, Arc::new(ApproveDraft(sources.clone())), mail, Cancel::new());
+    let draft = run(&saving, "save_draft", compose_args()).unwrap();
+    assert!(!draft.is_error);
+    let id = draft.mail_sources.ids.first().unwrap();
+    let mapped = draft_origins::cached(id);
+    assert!(sources.iter().all(|origin| mapped.contains(origin)));
+    assert!(store.email_of("a", &id.id)["keywords"]["$phishing"].is_null());
+}

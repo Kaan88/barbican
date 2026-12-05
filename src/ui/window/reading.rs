@@ -678,7 +678,9 @@ impl Shell {
                         let atts = crate::tnef::shown_attachments(&full).as_array().cloned().unwrap_or_default();
                         let has_html = prepared.html.is_some();
                         let full = Arc::new(full);
-                        crate::set_current(Some(crate::reader::full_body_current(prepared, &full, allow, false)), Some((full.clone(), atts)));
+                        let carried = sh.rx.carry.as_deref() == Some(&id)
+                            || local_reader_block(crate::current_state().is_some_and(|s| s.3), &m, sh.rx.msg.as_deref());
+                        crate::set_current(Some(crate::reader::full_body_current(prepared, &full, allow, carried)), Some((full.clone(), atts)));
                         if !sh.reader.source_mode {
                             sh.reader.set_message_text(&full);
                             sh.reader.html = has_html && sh.web_ok(cx);
@@ -2544,11 +2546,30 @@ pub(super) fn demo_eml(m: &Value) -> String {
         one(&addrs("from")), one(&addrs("to")), one(m["subject"].as_str().unwrap_or("")), one(m["receivedAt"].as_str().unwrap_or("")), text.replace("\r\n", "\n").replace('\n', "\r\n"))
 }
 
+/// Preserve an independent local block, including one that appeared during the fetch.
+fn local_reader_block(links_off: bool, before: &Value, current: Option<&Value>) -> bool {
+    links_off && (!actions::links_off_at_open(before, false)
+        || current.is_some_and(|message| !actions::links_off_at_open(message, false)))
+}
+
 /// A row string alone cannot identify an open message after an account switch.
 fn full_body_owner(start: &jmap::Client, original: &str, current: &jmap::Client, shown: &str) -> bool {
     start.login_key() == current.login_key() && start.account == current.account
         && crate::unified::real_id(original) == crate::unified::real_id(shown)
 }
+#[cfg(test)]
+#[test]
+fn full_reload_keeps_an_independent_local_phishing_block() {
+    let clean = json!({"keywords":{}});
+    let flagged = json!({"keywords":{"$phishing":true}});
+    for (before, current) in [(&clean, &clean), (&flagged, &clean)] {
+        let carried = local_reader_block(true, before, Some(current));
+        let page = crate::reader::full_body_current(crate::prepare_message_body(&clean), &clean, false, carried);
+        assert!(page.links_off);
+    }
+    assert!(!local_reader_block(true, &flagged, Some(&flagged)));
+}
+
 #[cfg(test)]
 #[test]
 fn load_full_completion_cannot_install_into_a_same_id_row_in_another_account() {
