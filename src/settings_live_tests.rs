@@ -251,17 +251,18 @@ fn settings_live_review() {
     set_vacation(&alice, json!({"isEnabled":false}));
     eprintln!("PASS 9 choosing a template with vacation off and on changed nothing until Save, and Bob received the saved text");
 
-    let one = import(&alice, "fixture retroactive mark 1");
-    let two = import(&alice, "fixture retroactive mark 2");
+    let tag = format!("fixture-retroactive-{}", chrono::Utc::now().timestamp_millis());
+    let one = import(&alice, &format!("{tag} 1"));
+    let two = import(&alice, &format!("{tag} 2"));
     let other = import(&alice, "unmatched message for the Inbox test");
-    let r = rule("retro", "Retroactive", subject("fixture retroactive mark"), json!([{"type":"star"}]));
+    let r = rule("retro", "Retroactive", subject(&tag), json!([{"type":"star"}]));
     let before = email_state(&alice);
     let (steps, state) = filters_x::scan_inbox(&alice, &r).unwrap();
     assert_eq!(email_state(&alice), before);
     assert_eq!(filters_x::plan_count(&steps), 2);
     assert!(matches!(filters_x::apply_plan(&alice, state, &steps), filters_x::Applied::Done(2)));
     assert_eq!(flagged(&alice, &[&one, &two, &other]), [true, true, false]);
-    let three = import(&alice, "fixture retroactive mark 3");
+    let three = import(&alice, &format!("{tag} 3"));
     let (steps, state) = filters_x::scan_inbox(&alice, &r).unwrap();
     import(&alice, "change inbox during review");
     let after_change = email_state(&alice);

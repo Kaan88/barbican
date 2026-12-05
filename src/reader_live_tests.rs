@@ -200,14 +200,13 @@ fn live_shared_mailbox() {
     let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
     let tag = format!("v32push{}", chrono::Utc::now().timestamp_millis());
     let folder = bob.create_mailbox(&tag, None).expect("create temporary mailbox as Bob");
+    let message_id = std::cell::RefCell::new(None::<String>);
     let mut cleanup = Cleanup { alice: &alice, bob: &bob, tag: &tag, extra: vec![] };
     let find_notices = || notice_fixtures::list_shares(&alice).unwrap_or_default().into_iter()
         .filter(|n| n["objectId"] == folder.as_str() && n["objectAccountId"] == bob.account.as_str())
         .filter_map(|n| n["id"].as_str().map(str::to_owned)).collect::<Vec<_>>();
     cleanup.extra.push(Box::new(|| {
-        let ids: Vec<_> = matching(&bob, &tag).iter()
-            .filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
-        if !ids.is_empty() { let _ = bob.destroy(&ids); }
+        if let Some(id) = message_id.borrow().as_ref() { let _ = bob.destroy(std::slice::from_ref(id)); }
         let _ = bob.delete_mailbox(&folder);
         for calls in notice_fixtures::destroy_calls("ShareNotification", &alice.account, &find_notices(), alice.max_set()) {
             let _ = alice.request(calls);
@@ -220,6 +219,7 @@ fn live_shared_mailbox() {
         "probe": {"blobId": blob, "mailboxIds": {&folder: true}, "keywords": {}}
     }}, "fixture"]])).expect("import fixture");
     let id = import[0][1]["created"]["probe"]["id"].as_str().expect("fixture id");
+    *message_id.borrow_mut() = Some(id.into());
     let share_path = format!("shareWith/{}", alice.account);
     let grant = |rights| {
         let result = bob.request(json!([["Mailbox/set", {"accountId": bob.account, "update": {
@@ -1782,7 +1782,7 @@ fn live_composer_parity() {
     invalid.html = invalid.html.map(|html| html.replace(&cid, &invalid.inline[0].0));
     invalid.replaces_draft = Some(restored_id.clone());
     assert!(alice.save_draft(&invalid, Some(&restored_id), &Default::default()).is_err());
-    assert!(matching(&alice, &tag).iter().any(|m| m["id"] == restored_id));
+    assert_eq!(alice.email_body(&restored_id).unwrap()["id"], restored_id);
     edited.replaces_draft = Some(restored_id);
     edited.hold_seconds = 5;
     eprintln!("PASS terminated editor child, restored CID draft with identical image bytes; failed replacement left it intact.");
@@ -1953,7 +1953,8 @@ fn live_reader_parity() {
     eprintln!("PASS source preserves MIME bytes; forwarding saves a real message/rfc822 attachment");
 
     let filter = json!({"subject": tag});
-    let query = gsearch::parse(&format!("in:inbox subject:{tag}"));
+    let mut query = gsearch::parse(&format!("subject:{tag}"));
+    query.mailbox_role = Some("inbox");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let hits = gsearch::search_mail(&alice, &query, &roles, &[], |_| "Inbox".into()).unwrap();
