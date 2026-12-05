@@ -812,9 +812,8 @@ pub fn human_size(n: u64) -> String {
 /// Replace cid: references in the HTML body with data: URIs of the inline parts.
 fn inline_cid_images(c: &jmap::Client, m: &mut Value) {
     use base64::Engine;
-    let parts: Vec<Value> = m["attachments"].as_array().cloned().unwrap_or_default().into_iter()
-        .filter(|a| a["cid"].is_string() && a["type"].as_str().is_some_and(|t| t.starts_with("image/")
-            || t.eq_ignore_ascii_case("application/octet-stream"))).collect();
+    let _mode = compose::RichEditorScope::for_mode(compose::configured_editor_mode());
+    let parts: Vec<Value> = inline_raster_candidates(m).cloned().collect();
     if parts.is_empty() { return; }
     let Some(html_parts) = m["htmlBody"].as_array().cloned() else { return };
     for hp in html_parts {
@@ -825,7 +824,7 @@ fn inline_cid_images(c: &jmap::Client, m: &mut Value) {
         // keep the cid: original: a reply/forward quotes it and sends the parts inline again
         m["__cidBodyValues"][pid] = json!(html.clone());
         for p in &parts {
-            let cid = p["cid"].as_str().unwrap_or("").trim_matches(['<', '>']);
+            let cid = rte::html::content_id(p["cid"].as_str().unwrap_or(""));
             if !refs.iter().any(|r| r == cid) { continue; }
             let (blob, mime) = (p["blobId"].as_str().unwrap_or(""), p["type"].as_str().unwrap_or("image/png"));
             if p["size"].as_u64().unwrap_or(0) > 5_000_000 { continue; }
@@ -843,6 +842,41 @@ fn inline_cid_images(c: &jmap::Client, m: &mut Value) {
     }
 }
 
+fn inline_raster_candidates(m: &Value) -> impl Iterator<Item = &Value> {
+    m["attachments"].as_array().into_iter().flatten().filter(|a| {
+        a["cid"].is_string() && a["type"].as_str().is_some_and(|t| t.starts_with("image/")
+            || t.eq_ignore_ascii_case("application/octet-stream"))
+    })
+}
+
+#[test]
+fn reader_replaces_an_apostrophe_cid_for_an_octet_stream_image() {
+    let _rich = compose::RichEditorScope::enabled();
+    let source = r#"<img src="CiD:team&#39;s-chart@example.test"><p>cid:team's-chart@example.test</p>"#;
+    let message = json!({"attachments":[
+        {"cid":"<team's-chart@example.test>","blobId":"chart","type":"application/octet-stream"}
+    ]});
+    let references = rte::html::cid_references(source);
+    let part = inline_raster_candidates(&message).find(|a| {
+        let cid = rte::html::content_id(a["cid"].as_str().unwrap());
+        references.iter().any(|id| id == cid)
+    }).unwrap();
+    assert_eq!(part["blobId"], "chart");
+    let cid = rte::html::content_id(part["cid"].as_str().unwrap());
+    let replaced = rte::html::replace_cid(source, cid, "data:image/png;base64,AA==");
+    assert_eq!(replaced, r#"<img src="data:image/png;base64,AA=="><p>cid:team's-chart@example.test</p>"#);
+}
+
+#[test]
+fn reader_rewrites_cids_in_srcset_and_in_the_stylesheet_in_head() {
+    let _rich = compose::RichEditorScope::enabled();
+    let source = r#"<html><head><style>.logo{background:url(CID:logo%2Fsmall)}</style></head><body><img srcset="cid:logo%2Fsmall 1x, CID:logo%2Fbig 2x"></body></html>"#;
+    assert_eq!(rte::html::cid_references(source), ["logo/small", "logo/small", "logo/big"]);
+    let small = rte::html::replace_cid(source, "logo/small", "data:image/png;base64,AA==");
+    let both = rte::html::replace_cid(&small, "logo/big", "data:image/png;base64,BB==");
+    assert!(both.contains(r#"background:url("data:image/png;base64,AA==")"#));
+    assert!(both.contains(r#"srcset="data:image/png;base64,AA== 1x, data:image/png;base64,BB== 2x""#));
+}
 
 fn parse_time(v: &Value) -> Option<DateTime<Local>> {
     DateTime::parse_from_rfc3339(v.as_str()?).ok().map(|d| d.with_timezone(&Local))

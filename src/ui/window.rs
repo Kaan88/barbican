@@ -2675,6 +2675,7 @@ impl Shell {
             Pick::Acct(a) => a,
             Pick::Do(c) => return self.mail_cmd(cx, c),
             Pick::From(i) => return self.compose_from(cx, i),
+            Pick::ComposeFormat(command) => return self.composer_act(cx, super::composer::Part::Format(command)),
             Pick::Spelling(range, word, action) => return self.composer_spelling(cx, range, &word, action),
             Pick::Writing(entry) => return self.open_writing(cx, entry, false),
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
@@ -3133,6 +3134,7 @@ impl Shell {
         self.load_copy_children(cx);
         // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)
         self.body_after(cx);
+        if let Some(composer) = &mut self.composer { composer.sync_formatted_body(); }
         // a view left: its text boxes' drags, menus and timers end
         self.text_view_check(cx);
         self.schedule_spelling(cx);
@@ -3178,9 +3180,14 @@ impl Shell {
         let rich_has_input = self.focus.focused() == Some(Fid::Comp(super::composer::Part::Body))
             && cx.focused() && self.view == RailItem::Mail && self.menu.is_none()
             && !self.ai_has_keyboard()
-            && self.composer.as_ref().is_some_and(|c| c.writing.is_none() && c.busy.is_none());
+            && self.composer.as_ref().is_some_and(|c| c.writing.is_none() && c.busy.is_none() && c.link_dialog.is_none());
         if let Some(c) = self.composer.as_mut() {
             if rich_has_input { c.flush_body_ime(cx); } else { c.cancel_body_ime(cx); }
+        }
+        if let Some(link) = self.composer.as_ref().and_then(|c| c.link_dialog.as_ref()).filter(|_| self.view == RailItem::Mail) {
+            self.ime = None;
+            cx.set_ime_focus(if cx.focused() { link.ime_rect() } else { None });
+            return;
         }
         if let Some(popup) = self.composer.as_ref().and_then(|c| c.writing.as_ref()).filter(|_| self.view == RailItem::Mail) {
             self.ime = None;
@@ -4646,7 +4653,7 @@ impl App for Shell {
             } else if assistant_key {
                 self.ai_event(cx, &event)
             } else {
-                self.chord_key(cx, k)
+                self.composer_format_key(cx, k) || self.chord_key(cx, k)
             };
             if taken { self.after(cx); return; }
         }
@@ -4960,6 +4967,7 @@ impl App for Shell {
             if field.on_timer(cx, input, r, name).taken() { return self.after(cx); }
         }
         if let Some(k) = self.composer.as_mut() {
+            if k.link_dialog.as_mut().is_some_and(|link| link.timer(cx, name)) { return self.after(cx); }
             for fld in k.shown_fields() {
                 let Some(r) = k.rect(super::composer::Part::Field(fld)) else { continue };
                 let (field, input) = &mut k.fields[fld as usize];
@@ -5196,6 +5204,7 @@ impl App for Shell {
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
+        if self.composer.as_ref().is_some_and(|c| c.link_dialog.is_some()) { self.sync_ime(cx); }
         self.draw_text_menus(p, w, h);
         self.settings_motion_end(cx, p);
         let faded_popup = self.motion_end(cx, p, &f);

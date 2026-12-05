@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
 type AttachmentRef = (String, String, String, usize);
+type InlineRef = (String, String, String, String, usize);
 
 /// One recovered draft.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -25,6 +26,9 @@ pub struct Entry {
     /// The login it belongs to (only that account is offered it).
     pub account: String,
     pub reassigned: bool,
+    pub(crate) rich_origin: bool,
+    incomplete_shape: bool,
+    forward_cid_attachments: Vec<String>,
     /// "Reply", "New message", ... and the message it answers (empty for a new one).
     pub title: String,
     pub of: String,
@@ -45,7 +49,7 @@ pub struct Entry {
     pub html: Option<String>,
     pub draft_signature: Option<(usize, usize)>,
     // None means a legacy entry or malformed metadata. It cannot replace a server draft.
-    pub inline: Option<Vec<(String, String, String, String, usize)>>,
+    pub inline: Option<Vec<InlineRef>>,
     pub in_reply_to: Vec<String>,
     pub references: Vec<String>,
     pub answering: Option<String>,
@@ -70,6 +74,9 @@ impl Entry {
     pub fn from_outgoing(id: &str, account: &str, title: &str, of: &str, from_index: usize, o: &Outgoing) -> Entry {
         Entry {
             id: id.into(), account: account.into(), reassigned: false, title: title.into(), of: of.into(),
+            rich_origin: o.rich_compose.unwrap_or_else(crate::compose::rich_editor_enabled),
+            incomplete_shape: false,
+            forward_cid_attachments: o.forward_cid_attachments.clone(),
             from: o.from.clone(), from_index, from_id: o.identity_id.clone().unwrap_or_default(), from_override: o.from_override.clone(),
             sub_address: o.sub_address.clone(), read_receipt: o.read_receipt, keywords: o.keywords.clone(),
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
@@ -88,11 +95,15 @@ impl Entry {
 
     pub fn attachments(&self) -> Vec<Attachment> {
         if self.reassigned { return Vec::new(); }
-        self.attachments.iter().map(|(b, n, m, s)| Attachment { blob_id: b.clone(), name: n.clone(), mime: m.clone(), size: *s }).collect()
+        if !self.rich_origin {
+            return self.attachments.iter().map(|(b, n, m, s)| Attachment {
+                blob_id: b.clone(), name: n.clone(), mime: m.clone(), size: *s
+            }).collect();
+        }
+        self.attachments.iter().filter_map(|(blob, name, mime, size)| recover_attachment(blob, name, mime, *size)).collect()
     }
 
-    /// Rebuild the editor document and determine whether the saved server version can be replaced.
-    pub fn document(&self) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
+    fn legacy_document(&self) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
         use crate::rte::{html, model::{Doc, Kind}};
         let plain = || {
             let mut doc = Doc::from_text(&self.text);
@@ -136,8 +147,63 @@ impl Entry {
         (doc, quoted, true)
     }
 
+    /// Rebuild the editor document and determine whether the saved server version can be replaced.
+    pub fn document(&self) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
+        let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
+        if !self.rich_origin { return self.legacy_document(); }
+        use crate::rte::{html, model::{Doc, Kind}};
+        let plain = || {
+            let mut doc = Doc::from_text(&self.text);
+            if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
+            doc
+        };
+        if self.reassigned {
+            let doc = self.html.as_deref().map_or_else(plain, |source| {
+                let mut doc = Doc { blocks: html::import_with_quotes(&html::clean_draft_html(source)) };
+                doc.blocks.retain(|block| !matches!(block.kind, Kind::Image(_)));
+                if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
+                doc
+            });
+            return (doc, Vec::new(), true);
+        }
+        let attachments_complete = self.attachments.iter().all(|(blob, _, mime, _)| !blob.is_empty() && !mime.is_empty());
+        let Some(source) = self.html.as_deref() else {
+            return (plain(), Vec::new(), !self.incomplete_shape && attachments_complete && self.inline.as_ref().is_some_and(Vec::is_empty));
+        };
+        let cids = html::rich_cid_references(source);
+        let parts = self.inline.as_deref().unwrap_or_default();
+        let mut ids = std::collections::HashSet::new();
+        let inline: Vec<_> = parts.iter().filter_map(|(cid, blob, name, mime, size)| {
+            let cid = html::content_id(cid);
+            let part = recover_attachment(blob, name, mime, *size)?;
+            if cid.is_empty() || !cids.iter().any(|id| id == cid) || !ids.insert(cid) { return None; }
+            Some((cid.to_owned(), part))
+        }).collect();
+        let mut doc = Doc { blocks: html::import_with_quotes(&html::clean_draft_html(source)) };
+        if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
+        let mut quoted = crate::compose::bind_inline(&mut doc, &inline);
+        let rendered = html::rich_cid_references(&html::export(&doc));
+        quoted.retain(|(cid, _)| rendered.contains(cid));
+        let mut owned: std::collections::HashSet<String> = quoted.iter().map(|(cid, _)| cid.clone()).collect();
+        owned.extend(doc.blocks.iter().filter_map(|b| {
+            let Kind::Image(image) = &b.kind else { return None; };
+            let cid = image.cid.as_ref()?;
+            (image.blob_id.is_some() && rendered.contains(cid)).then(|| cid.clone())
+        }));
+        if rendered.iter().any(|cid| !owned.contains(cid)) || cids.iter().any(|cid| !owned.contains(cid)) {
+            html::remove_cid_uses(&mut doc, |cid| !owned.contains(cid));
+        }
+        let complete = !self.incomplete_shape && self.inline.is_some() && inline.len() == parts.len()
+            && attachments_complete
+            && parts.iter().all(|(_, _, _, mime, _)| !mime.is_empty())
+            && cids.iter().all(|cid| owned.contains(cid))
+            && inline.iter().all(|(cid, _)| owned.contains(cid));
+        (doc, quoted, complete)
+    }
+
     /// What a save of a recovered draft sends.
     pub fn to_outgoing(&self) -> Outgoing {
+        let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
         let (mut doc, quoted, complete) = self.document();
         for block in &mut doc.blocks {
             if block.kind == crate::rte::model::Kind::Para {
@@ -153,13 +219,38 @@ impl Entry {
             Some((i.cid.clone()?, Attachment { blob_id: i.blob_id.clone()?, name: i.name.clone(), mime: i.mime.clone(), size: i.size }))
         });
         let inline = crate::jmap::unique_inline(images.chain(quoted));
+        let mut attachments = self.attachments();
+        if self.rich_origin && !self.reassigned {
+            let mut used = std::collections::HashSet::new();
+            for (cid, blob, name, mime, size) in self.inline.iter().flatten() {
+                let cid = crate::rte::html::content_id(cid);
+                let Some(part) = recover_attachment(blob, name, mime, *size) else { continue; };
+                if inline.iter().any(|(retained, bound)| retained == cid && bound == &part) && used.insert(cid) { continue; }
+                attachments.push(part);
+            }
+        }
+        let html = self.html.as_ref().filter(|_| complete || self.rich_origin).map(|_| crate::rte::html::export(&doc));
+        let mut text = crate::rte::strip_image_markers(&self.text);
+        if self.rich_origin {
+            let retained = html.as_deref().map(crate::rte::html::rich_cid_references).unwrap_or_default();
+            let dangling = self.html.as_deref().map(crate::rte::html::rich_cid_references).unwrap_or_default()
+                .into_iter().chain(self.inline.iter().flatten().map(|(cid, ..)| crate::rte::html::content_id(cid).to_owned()))
+                .filter(|cid| !retained.contains(cid)).collect::<std::collections::HashSet<_>>();
+            if !dangling.is_empty() {
+                text = std::borrow::Cow::Owned(crate::rte::html::remove_cid_suffixes(&text, &dangling));
+            }
+        }
+        let forward_cid_attachments = self.forward_cid_attachments.iter()
+            .filter(|cid| inline.iter().any(|(id, _)| id == *cid)).cloned().collect();
         Outgoing {
             operation_scope: Some(self.id.clone()),
+            rich_compose: Some(self.rich_origin),
             mail_account: (!self.reassigned).then(|| self.draft_account.clone()).flatten(),
-            html: self.html.as_ref().filter(|_| complete).map(|_| crate::rte::html::export(&doc)),
+            html,
+            forward_cid_attachments,
             inline,
             from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
-            subject: self.subject.clone(), text: crate::rte::strip_image_markers(&self.text).into_owned(), attachments: self.attachments(),
+            subject: self.subject.clone(), text: text.into_owned(), attachments,
             in_reply_to: self.in_reply_to.clone(), references: self.references.clone(), answering: (!self.reassigned).then(|| self.answering.clone()).flatten(),
             forwarding: self.forwarding, replaces_draft: self.draft_id.clone().filter(|_| complete && !self.reassigned), priority: self.priority, classification: self.classification,
             from_override: self.from_override.clone(), sub_address: self.sub_address.clone(),
@@ -181,10 +272,23 @@ impl Entry {
     }
 
     fn files_for_restore(&self) -> Vec<(String, usize)> {
+        let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
         let mut files = self.missing_files.clone();
         if self.reassigned {
             files.extend(self.attachments.iter().map(|(_, name, _, size)| (name.clone(), *size)));
             files.extend(self.inline.iter().flatten().map(|(_, _, name, _, size)| (name.clone(), *size)));
+        } else if self.rich_origin {
+            files.extend(self.attachments.iter().filter(|(blob, ..)| blob.is_empty())
+                .map(|(_, name, _, size)| (missing_name(name), *size)));
+            files.extend(self.inline.iter().flatten().filter(|(_, blob, ..)| blob.is_empty())
+                .map(|(cid, _, name, _, size)| (missing_name(if name.is_empty() { cid } else { name }), *size)));
+            if let Some(html) = self.html.as_deref() {
+                let mut seen = std::collections::HashSet::new();
+                for cid in crate::rte::html::rich_cid_references(html) {
+                    if self.inline.iter().flatten().all(|(id, ..)| crate::rte::html::content_id(id) != cid)
+                        && seen.insert(cid.clone()) { files.push((cid, 0)); }
+                }
+            }
         }
         files
     }
@@ -195,7 +299,8 @@ impl Entry {
 
     fn to_json(&self) -> Value {
         json!({
-            "id": self.id, "account": self.account, "reassigned": self.reassigned,
+            "id": self.id, "account": self.account, "reassigned": self.reassigned, "richOrigin": self.rich_origin,
+            "incompleteShape": self.incomplete_shape, "forwardCidAttachments": self.forward_cid_attachments,
             "unavailable": self.unavailable, "missingFiles": self.missing_files,
             "title": self.title, "of": self.of,
             "from": self.from, "fromIndex": self.from_index, "fromId": self.from_id,
@@ -211,18 +316,61 @@ impl Entry {
     }
 
     fn from_json(v: &Value) -> Option<Entry> {
+        let origin = v.get("richOrigin").and_then(Value::as_bool);
+        let entry = Self::decode(v, origin == Some(true))?;
+        if origin.is_some() || !crate::compose::configured_editor_mode() || entry.reassigned
+            || !entry.needs_partial_recovery(v) {
+            return Some(entry);
+        }
+        Self::decode(v, true)
+    }
+
+    /// Old records have no origin. Keep the legacy result whenever it owns every usable
+    /// part and all URL references. Check the raw rows because legacy decoding is atomic.
+    fn needs_partial_recovery(&self, v: &Value) -> bool {
+        use crate::rte::{html, model::Kind};
+        let _mode = crate::compose::RichEditorScope::for_mode(false);
+        let (doc, quoted, complete) = self.legacy_document();
+        let bound = |cid: &str, blob: Option<&str>| {
+            quoted.iter().any(|(id, part)| id == cid && blob.is_none_or(|blob| part.blob_id == blob))
+                || doc.blocks.iter().any(|block| matches!(&block.kind, Kind::Image(image)
+                    if image.cid.as_deref() == Some(cid) && image.blob_id.as_deref()
+                        .is_some_and(|id| blob.is_none_or(|blob| blob == id))))
+        };
+        v["attachments"].as_array().is_some_and(|parts| {
+            self.attachments.len() < parts.len() && parts.iter().any(|part| part[0].as_str().is_some_and(|id| !id.is_empty()))
+        }) || v["inline"].as_array().is_some_and(|parts| parts.iter().any(|part| {
+            part[1].as_str().filter(|blob| !blob.is_empty())
+                .is_some_and(|blob| !bound(part[0].as_str().unwrap_or_default(), Some(blob)))
+        })) || self.html.as_deref().is_some_and(|source| {
+            html::rich_cid_references(source).iter().any(|cid| !complete || !bound(cid, None))
+        })
+    }
+
+    fn decode(v: &Value, partial: bool) -> Option<Entry> {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let list = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         // Round 9 kept already-saved copies in the draft file.
         if v["savedCopy"] == true { return None; }
         let id = v["id"].as_str()?.to_string();
-        let attachments = serde_json::from_value(v["attachments"].clone()).ok();
+        let attachments: Option<Vec<AttachmentRef>> = if partial {
+            v["attachments"].as_array().map(|parts| parts.iter().map(|part| {
+                serde_json::from_value(part.clone()).unwrap_or_else(|_| (
+                    part[0].as_str().unwrap_or("").into(), part[1].as_str().unwrap_or("").into(), String::new(), part[3].as_u64().unwrap_or(0) as usize
+                ))
+            }).collect())
+        } else {
+            serde_json::from_value(v["attachments"].clone()).ok()
+        };
         let unavailable: Vec<AttachmentRef> = serde_json::from_value(v["unavailable"].clone()).unwrap_or_default();
         let missing_files = serde_json::from_value(v["missingFiles"].clone()).unwrap_or_else(|_| {
             unavailable.iter().map(|(_, name, _, size)| (name.clone(), *size)).collect()
         });
         Some(Entry {
             id, account: s("account"), reassigned: v["reassigned"] == true,
+            rich_origin: partial,
+            incomplete_shape: partial && !recovery_shape_valid(v),
+            forward_cid_attachments: if partial { list("forwardCidAttachments") } else { Vec::new() },
             title: s("title"), of: s("of"), from: s("from"),
             from_index: v["fromIndex"].as_u64().unwrap_or(0) as usize,
             from_id: s("fromId"),
@@ -232,12 +380,24 @@ impl Entry {
             to: s("to"), cc: s("cc"), bcc: s("bcc"), subject: s("subject"), text: s("text"),
             in_reply_to: list("inReplyTo"), references: list("references"),
             answering: v["answering"].as_str().map(String::from), forwarding: v["forwarding"].as_bool().unwrap_or(false),
-            attachments: attachments.clone().unwrap_or_default(),
+            attachments: attachments.clone().unwrap_or_else(|| if partial { vec![AttachmentRef::default()] } else { Vec::new() }),
             unavailable, missing_files,
             html: v["html"].as_str().map(String::from),
             draft_signature: serde_json::from_value(v["draftSignature"].clone()).ok(),
-            inline: (attachments.is_some() && v.get("html").is_some_and(|html| html.is_null() || html.is_string()))
-                .then(|| serde_json::from_value(v["inline"].clone()).ok()).flatten(),
+            inline: if partial {
+                v["inline"].as_array().map(|parts| {
+                    // Keep the other entries even when one record is unreadable.
+                    // An empty record marks a partial recovery and prevents replacing the server draft.
+                    let inline: Vec<_> = parts.iter().map(|part| serde_json::from_value(part.clone()).unwrap_or_else(|_| (
+                        part[0].as_str().unwrap_or("").into(), part[1].as_str().unwrap_or("").into(),
+                        part[2].as_str().unwrap_or("").into(), String::new(), part[4].as_u64().unwrap_or(0) as usize
+                    ))).collect();
+                    inline
+                })
+            } else {
+                (attachments.is_some() && v.get("html").is_some_and(|html| html.is_null() || html.is_string()))
+                    .then(|| serde_json::from_value(v["inline"].clone()).ok()).flatten()
+            },
             draft_id: v["draftId"].as_str().map(String::from),
             draft_account: v["draftAccount"].as_str().map(String::from),
             priority: v["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8,
@@ -246,6 +406,39 @@ impl Entry {
             missing: v["missingAttachments"].as_str().map(String::from),
         })
     }
+}
+
+fn recovery_shape_valid(v: &Value) -> bool {
+    fn is<T: serde::de::DeserializeOwned>(v: &Value) -> bool { serde_json::from_value::<T>(v.clone()).is_ok() }
+    let fields = |keys: &[&str], check: fn(&Value) -> bool| {
+        keys.iter().all(|key| v.get(key).is_none_or(check))
+    };
+    v.get("html").is_some_and(|html| html.is_null() || html.is_string())
+        && is::<Vec<AttachmentRef>>(&v["attachments"])
+        && is::<Vec<InlineRef>>(&v["inline"])
+        && ["id", "account", "from", "to", "cc", "bcc", "subject", "text"].iter().all(|key| v[*key].is_string())
+        && fields(&["title", "of", "fromId"], Value::is_string)
+        && fields(&["subAddress", "answering", "draftId", "draftAccount", "missingAttachments", "classification"], is::<Option<String>>)
+        && fields(&["reassigned", "richOrigin", "readReceipt", "forwarding", "savedCopy"], Value::is_boolean)
+        && fields(&["keywords", "inReplyTo", "references", "forwardCidAttachments"], is::<Vec<String>>)
+        && fields(&["unavailable"], is::<Vec<AttachmentRef>>)
+        && fields(&["missingFiles"], is::<Vec<(String, usize)>>)
+        && fields(&["fromOverride"], is::<Option<(String, String)>>)
+        && fields(&["draftSignature"], is::<Option<(usize, usize)>>)
+        && fields(&["fromIndex"], is::<usize>)
+        && fields(&["priority", "at"], Value::is_i64)
+        && v.get("incompleteShape").is_none_or(|value| value == false)
+}
+
+fn missing_name(name: &str) -> String {
+    if name.is_empty() { "Unavailable attachment".into() } else { name.into() }
+}
+
+fn recover_attachment(blob: &str, name: &str, mime: &str, size: usize) -> Option<Attachment> {
+    (!blob.is_empty()).then(|| Attachment {
+        blob_id: blob.into(), name: missing_name(name), size,
+        mime: if mime.is_empty() { "application/octet-stream".into() } else { mime.into() },
+    })
 }
 
 /// A new entry name: unique on this machine (process, time, a counter).
@@ -337,8 +530,8 @@ pub fn attachment_warning(missing: &[(String, usize)]) -> Option<String> {
 }
 
 /// Each newly attached file fulfils at most one missing part with the same name and size.
-pub fn note_attachments(missing: &mut Vec<(String, usize)>, added: &[Attachment]) {
-    for part in added.iter().filter(|part| !part.blob_id.is_empty()) {
+fn note_attachments<'a>(missing: &mut Vec<(String, usize)>, added: impl IntoIterator<Item = &'a Attachment>) {
+    for part in added.into_iter().filter(|part| !part.blob_id.is_empty()) {
         if let Some(i) = missing.iter().position(|(name, size)| *name == part.name && *size == part.size) {
             missing.remove(i);
         }
@@ -346,7 +539,7 @@ pub fn note_attachments(missing: &mut Vec<(String, usize)>, added: &[Attachment]
 }
 
 /// Calculate the missing-file header from the attachments that will actually be saved.
-pub fn draft_missing(warning: Option<&str>, expected: &[(String, usize)], added: &[Attachment])
+pub fn draft_missing<'a>(warning: Option<&str>, expected: &[(String, usize)], added: impl IntoIterator<Item = &'a Attachment>)
     -> (Option<String>, Vec<(String, usize)>)
 {
     if expected.is_empty() { return (warning.map(str::to_owned), Vec::new()); }
@@ -681,6 +874,266 @@ mod tests {
         assert!(Entry::from_json(&bad).unwrap().to_outgoing().replaces_draft.is_none());
         bad.as_object_mut().unwrap().remove("inline");
         assert!(Entry::from_json(&bad).unwrap().to_outgoing().replaces_draft.is_none());
+    }
+
+    #[test]
+    fn crash_recovery_keeps_valid_inline_parts_and_html_when_another_blob_is_missing() {
+        let mut out = sample("partial-image", "account").to_outgoing();
+        out.rich_compose = Some(true);
+        out.html = Some(r#"<p><strong>Edited</strong> cid:literal</p><img src="CID:team&#39;s-chart@example.test"><img src="cid:chart%2FQ1@example.test"><img src="cid:missing" alt="Missing chart">"#.into());
+        out.inline = [
+            ("team's-chart@example.test", "team-blob"),
+            ("chart/Q1@example.test", "quarter-blob"),
+            ("missing", ""),
+        ].into_iter().map(|(cid, blob)| (cid.into(), Attachment {
+            blob_id: blob.into(), name: "Chart.png".into(), mime: "image/png".into(), size: 5,
+        })).collect();
+        {
+            let _rich = crate::compose::RichEditorScope::enabled();
+            let mut entry = Entry::from_outgoing("partial-image", "account", "Draft", "", 0, &out).to_json();
+            entry["inline"][2] = json!({"unreadable":true});
+            let entry = Entry::from_json(&entry).unwrap();
+            let path = tmp("partial-image");
+            put_at(&path, entry).unwrap();
+            let saved = read_at(&path).remove(0).to_outgoing();
+            assert!(saved.replaces_draft.is_none());
+            let body = saved.html.as_deref().unwrap();
+            assert!(body.contains("<strong>Edited</strong>") && body.contains("Missing chart") && !body.contains("cid:missing"));
+            let wire = crate::jmap::build_email_object(&saved, &json!({"email":"sender@example.test"}), "drafts", true, "sender@example.test").unwrap();
+            let mixed = &wire["bodyStructure"]["subParts"];
+            let parts = &mixed[0]["subParts"][1]["subParts"];
+            assert_eq!(parts[1]["blobId"], "team-blob");
+            assert_eq!(parts[2]["blobId"], "quarter-blob");
+            assert_eq!(parts.as_array().unwrap().len(), 3);
+            assert_eq!(mixed[1]["blobId"], "b1");
+        }
+    }
+
+    #[test]
+    fn a_recovered_empty_blob_requires_the_missing_attachment_warning() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut out = sample("broken-contract", "account").to_outgoing();
+        out.html = Some("<p><strong>Contract draft</strong></p>".into());
+        out.attachments.push(Attachment { name: "Contract.pdf".into(), mime: "application/pdf".into(),
+            size: 15, ..Default::default() });
+        let path = tmp("broken-contract");
+        put_at(&path, Entry::from_outgoing("broken-contract", "account", "Draft", "", 0, &out)).unwrap();
+        let recovered = read_at(&path).remove(0).to_outgoing();
+        assert_eq!(recovered.missing_files, [("Contract.pdf".into(), 15)]);
+        assert!(recovered.missing_attachments.as_deref().unwrap().contains("Contract.pdf"));
+        assert_eq!(recovered.attachments.iter().map(|part| part.blob_id.as_str()).collect::<Vec<_>>(), ["b1"]);
+        assert!(recovered.replaces_draft.is_none());
+    }
+
+    #[test]
+    fn a_rich_origin_link_keeps_its_mime_part_after_a_restart_with_the_flag_off() {
+        let _default = crate::compose::RichEditorScope::for_mode(false);
+        let mut out = sample("linked-contract", "account").to_outgoing();
+        out.rich_compose = Some(true);
+        out.html = Some(r#"<p><a href="cid:contract">Read Contract.pdf</a></p>"#.into());
+        out.forward_cid_attachments.push("contract".into());
+        out.inline.push(("contract".into(), Attachment { blob_id: "contract-blob".into(),
+            name: "Contract.pdf".into(), mime: "application/pdf".into(), size: 15 }));
+        let path = tmp("linked-contract");
+        put_at(&path, Entry::from_outgoing("linked-contract", "account", "Draft", "", 0, &out)).unwrap();
+        let recovered = read_at(&path).remove(0).to_outgoing();
+        assert!(recovered.missing_files.is_empty());
+        assert_eq!(recovered.forward_cid_attachments, ["contract"]);
+        assert_eq!(recovered.replaces_draft.as_deref(), Some("d7"));
+        assert!(recovered.html.as_deref().unwrap().contains("Read Contract.pdf"));
+        assert!(recovered.html.as_deref().unwrap().contains("cid:contract"));
+        let wire = crate::jmap::build_email_object(&recovered, &json!({"email":"self@example.test"}), "drafts", true, "self@example.test").unwrap();
+        let part = &wire["bodyStructure"]["subParts"][0]["subParts"][1]["subParts"][1];
+        assert_eq!(part["blobId"], "contract-blob");
+        assert_eq!(part["name"], "Contract.pdf");
+        assert_eq!(part["disposition"], "inline");
+    }
+
+    #[test]
+    fn default_origin_and_unmarked_records_take_the_legacy_recovery_path_with_the_flag_off() {
+        let _default = crate::compose::RichEditorScope::for_mode(false);
+        let mut out = sample("default-origin", "account").to_outgoing();
+        out.rich_compose = Some(false);
+        out.html = Some(r#"<p>Literal cid:unused</p><p><a href="cid:signature-file">Card</a></p>"#.into());
+        out.inline.push(("signature-file".into(), Attachment { blob_id:"signature-blob".into(),
+            name:"Card.pdf".into(), mime:"application/pdf".into(), size:5 }));
+        let entry = Entry::from_outgoing("default-origin", "account", "Draft", "", 0, &out);
+        let mut stored = entry.to_json();
+        assert_eq!(stored["richOrigin"], false);
+        for explicit in [true, false] {
+            if !explicit { stored.as_object_mut().unwrap().remove("richOrigin"); }
+            let recovered = Entry::from_json(&stored).unwrap().to_outgoing();
+            assert_eq!(recovered.rich_compose, Some(false));
+            assert!(recovered.html.is_none() && recovered.inline.is_empty());
+            assert!(recovered.missing_files.is_empty() && recovered.replaces_draft.is_none());
+            assert_eq!(recovered.attachments[0].blob_id, "b1");
+        }
+
+        let mut intact = sample("old-intact", "account").to_json();
+        intact.as_object_mut().unwrap().remove("richOrigin");
+        let recovered = Entry::from_json(&intact).unwrap().to_outgoing();
+        assert_eq!(recovered.rich_compose, Some(false));
+        assert_eq!(recovered.replaces_draft.as_deref(), Some("d7"));
+        assert_eq!(recovered.attachments[0].blob_id, "b1");
+    }
+
+    #[test]
+    fn flag_off_unmarked_reply_keeps_a_percent_escaped_cid_verbatim() {
+        use crate::rte::{html, model::{Block, Doc, Kind}};
+        let _default = crate::compose::RichEditorScope::for_mode(false);
+        let doc = Doc { blocks: vec![Block::para("Thanks"), Block::new(Kind::Quoted {
+            html: r#"<p>Original <img src="cid:a%2Fb"></p>"#.into(), text: "Original".into(), open: false, cite: true,
+        })] };
+        let out = Outgoing {
+            html: Some(html::export(&doc)), text: html::to_text(&doc), replaces_draft: Some("saved-reply".into()),
+            inline: vec![("a%2Fb".into(), Attachment { blob_id: "chart-blob".into(), name: "Chart.png".into(),
+                mime: "image/png".into(), size: 16 })], ..Default::default()
+        };
+        let mut record = Entry::from_outgoing("old-reply", "account", "Reply", "", 0, &out).to_json();
+        record.as_object_mut().unwrap().remove("richOrigin");
+        let recovered = Entry::from_json(&record).unwrap().to_outgoing();
+        assert_eq!(recovered.rich_compose, Some(false));
+        assert_eq!(recovered.replaces_draft.as_deref(), Some("saved-reply"));
+        assert!(recovered.missing_files.is_empty());
+        let wire = crate::jmap::build_email_object(&recovered, &json!({"email":"self@example.test"}), "drafts", true, "self@example.test").unwrap();
+        assert!(wire["bodyValues"]["h"]["value"].as_str().unwrap().contains("cid:a%2Fb"));
+        assert_eq!(wire["bodyValues"]["t"]["value"], out.text);
+        let part = &wire["bodyStructure"]["subParts"][1]["subParts"][1];
+        assert_eq!(part["cid"], "a%2Fb");
+        assert_eq!(part["blobId"], "chart-blob");
+    }
+
+    #[test]
+    fn flag_on_unmarked_recovery_retains_usable_linked_files_and_reports_unbound_references() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let out = Outgoing { html: Some(r#"<p><a href="CID:contract%2FQ1">Read Contract.pdf</a> <a href="cid:missing">Other file</a></p>"#.into()),
+            text: "Read Contract.pdf <CID:contract%2FQ1> Other file <cid:missing>".into(), replaces_draft: Some("older-draft".into()),
+            inline: vec![("contract/Q1".into(), Attachment { blob_id: "contract-blob".into(),
+                name: "Contract.pdf".into(), mime: "application/pdf".into(), size: 15 })], ..Default::default() };
+        let mut record = Entry::from_outgoing("old-rich", "account", "Draft", "", 0, &out).to_json();
+        record.as_object_mut().unwrap().remove("richOrigin");
+        let recovered = Entry::from_json(&record).unwrap().to_outgoing();
+        assert_eq!(recovered.rich_compose, Some(true));
+        assert!(recovered.replaces_draft.is_none());
+        assert_eq!(recovered.missing_files, [("missing".into(), 0)]);
+        let wire = crate::jmap::build_email_object(&recovered, &json!({"email":"self@example.test"}), "drafts", true, "self@example.test").unwrap();
+        let part = &wire["bodyStructure"]["subParts"][1]["subParts"][1];
+        assert_eq!(part["blobId"], "contract-blob");
+        assert_eq!(part["cid"], "contract/Q1");
+        assert!(!wire["bodyValues"]["h"]["value"].as_str().unwrap().contains("cid:missing"));
+        assert_eq!(wire["bodyValues"]["t"]["value"], "Read Contract.pdf <CID:contract%2FQ1> Other file");
+
+        record["html"] = json!(r#"<p><a href="cid:contract%2FQ1">Read Contract.pdf</a></p>"#);
+        record["text"] = json!("Read Contract.pdf <cid:contract%2FQ1>");
+        let recovered = Entry::from_json(&record).unwrap().to_outgoing();
+        assert_eq!(recovered.replaces_draft.as_deref(), Some("older-draft"));
+        assert_eq!(recovered.inline[0].1.blob_id, "contract-blob");
+        assert!(recovered.missing_files.is_empty());
+    }
+
+    #[test]
+    fn invalid_rich_record_shape_preserves_the_server_draft_even_if_parts_can_be_recovered() {
+        let out = Outgoing { rich_compose: Some(true), replaces_draft: Some("server-draft".into()),
+            text: "Recovered copy".into(), attachments: vec![Attachment { blob_id:"contract-blob".into(),
+                name:"Contract.pdf".into(), mime:"application/pdf".into(), size:15 }], ..Default::default() };
+        let original = Entry::from_outgoing("bad-shape", "account", "Draft", "", 0, &out).to_json();
+        assert_eq!(Entry::from_json(&original).unwrap().to_outgoing().replaces_draft.as_deref(), Some("server-draft"));
+        for (field, value) in [("html", None), ("html", Some(json!(false))), ("text", None), ("subject", Some(json!(34))),
+            ("references", Some(json!(["thread", false]))), ("attachments", Some(json!([["contract-blob", "Contract.pdf", "application/pdf", true]])))] {
+            let mut malformed = original.clone();
+            let object = malformed.as_object_mut().unwrap();
+            if let Some(value) = value { object.insert(field.into(), value); } else { object.remove(field); }
+            let restored = Entry::from_json(&malformed).unwrap();
+            let resaved = Entry::from_json(&restored.to_json()).unwrap();
+            for entry in [restored, resaved] {
+                let recovered = entry.to_outgoing();
+                assert!(recovered.replaces_draft.is_none(), "{field}");
+                let wire = crate::jmap::build_email_object(&recovered, &json!({"email":"self@example.test"}), "drafts", true, "self@example.test").unwrap();
+                assert_eq!(wire["bodyValues"]["t"]["value"], if field == "text" { "" } else { "Recovered copy" });
+                assert_eq!(wire["bodyStructure"]["subParts"][1]["blobId"], "contract-blob");
+            }
+        }
+    }
+
+    #[test]
+    fn rich_recovery_accounts_for_every_part_across_flag_changes() {
+        fn mime_parts(value: &Value, files: &mut Vec<(String, String, String)>) {
+            if let Some(blob) = value["blobId"].as_str() {
+                files.push((value["name"].as_str().unwrap().into(), blob.into(), value["disposition"].as_str().unwrap().into()));
+            }
+            for child in value["subParts"].as_array().into_iter().flatten() { mime_parts(child, files); }
+        }
+        let mut seed = 19_681u64;
+        for trial in 0..64 {
+            let mut out = Outgoing { rich_compose:Some(true), replaces_draft:Some("server".into()),
+                text:"Draft with literal cid:unused".into(), ..Default::default() };
+            let mut source = "<p>Draft with literal cid:unused</p>".to_string();
+            let mut expected = Vec::new();
+            let mut missing = Vec::new();
+            let mut known = Vec::new();
+            let mut expected_text = out.text.clone();
+            for row in 0..24 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let kind = (seed >> 32) % 4;
+                let available = (seed >> 36) % 3 != 0;
+                let encoded = (seed >> 39) % 2 == 0;
+                let name = format!("Part {row}.{}", if kind == 0 { "png" } else { "pdf" });
+                let blob = if available { format!("part-blob-{row}") } else { String::new() };
+                let id = if encoded { format!("chart/{row}@example.test") } else { format!("chart{row}@example.test") };
+                let url = if encoded { id.replace('/', "%2F") } else { id.clone() };
+                let mime = if kind == 0 { "image/png" } else { "application/pdf" };
+                let part = Attachment { blob_id:blob.clone(), name:name.clone(), mime:mime.into(), size:row+1 };
+                match kind {
+                    0 => source.push_str(&format!(r#"<p><img src="CID:{url}" alt="Picture {row}"></p>"#)),
+                    1 => {
+                        source.push_str(&format!(r#"<p><a href="cid:{url}">File {row}</a></p>"#));
+                        let label = format!("\nFile {row}");
+                        out.text.push_str(&label);
+                        expected_text.push_str(&label);
+                        let suffix = format!(" <cid:{url}>");
+                        out.text.push_str(&suffix);
+                        if available { expected_text.push_str(&suffix); }
+                    }
+                    _ => {}
+                }
+                if kind == 3 { out.attachments.push(part); }
+                else {
+                    if available && (seed >> 44) % 5 == 0 {
+                        out.inline.push((id.clone(), part.clone()));
+                        expected.push((name.clone(), blob.clone(), "attachment".into()));
+                    }
+                    out.inline.push((id.clone(), part));
+                }
+                if available {
+                    expected.push((name, blob, (if kind < 2 { "inline" } else { "attachment" }).into()));
+                } else {
+                    missing.push((name, row+1));
+                    if kind < 2 { known.push(id); }
+                }
+            }
+            out.html = Some(source);
+            let entry = Entry::from_outgoing("mixed-parts", "account", "Draft", "", 0, &out);
+            let mut json = entry.to_json();
+            // A corrupt MIME field must not erase a usable blob from the record.
+            for record in json["inline"].as_array_mut().unwrap() {
+                if record[1].as_str().is_some_and(|blob| !blob.is_empty()) { record[3] = json!(null); break; }
+            }
+            let _mode = crate::compose::RichEditorScope::for_mode(trial % 2 == 0);
+            let recovered = Entry::from_json(&json).unwrap().to_outgoing();
+            let wire = crate::jmap::build_email_object(&recovered, &json!({"email":"self@example.test"}), "drafts", true, "self@example.test").unwrap();
+            let mut actual = Vec::new();
+            mime_parts(&wire["bodyStructure"], &mut actual);
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "restored parts in mix {trial}");
+            let mut reported = recovered.missing_files;
+            reported.sort();
+            missing.sort();
+            assert_eq!(reported, missing, "missing parts in mix {trial}");
+            let refs = crate::rte::html::rich_cid_references(recovered.html.as_deref().unwrap());
+            assert!(known.iter().all(|id| !refs.contains(id)));
+            assert_eq!(wire["bodyValues"]["t"]["value"], expected_text, "plain text in mix {trial}");
+        }
     }
 
     #[test]

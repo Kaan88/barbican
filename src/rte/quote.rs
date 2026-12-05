@@ -49,6 +49,17 @@ struct Snap {
     hidden: String,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FoldAnchor {
+    pub open: bool,
+    at: usize,
+    end: usize,
+}
+
+fn comparable_quote_lines(text: &str) -> impl Iterator<Item = (bool, &str)> {
+    text.split('\n').map(|line| (line.starts_with('>'), strip_level(line)))
+}
+
 use super::html::is_attribution;
 
 /// Text as the text area keeps it (toolkit `clean`): every line break (`\r\n`, `\r`, U+2028,
@@ -85,17 +96,31 @@ fn line_end(t: &str, i: usize) -> usize {
 
 /// Text of `blocks` as `to_text` writes it, without losing the empty lines at the end.
 fn blocks_text(blocks: &[Block]) -> String {
+    if crate::compose::rich_editor_enabled() { return exact_blocks_text(blocks); }
     if blocks.is_empty() { return String::new(); }
     let trail = blocks.iter().rev().take_while(|b| b.kind == Kind::Para && b.is_empty()).count();
     if trail == blocks.len() { return "\n".repeat(blocks.len() - 1); }
     html::to_text(&Doc { blocks: blocks.to_vec() }) + &"\n".repeat(trail)
 }
 
-/// The quote's lines as they stand in the text: `> ` per line for a reply, as they are for a
-/// forward.
+fn exact_blocks_text(blocks: &[Block]) -> String {
+    clean(&html::text_parts(&Doc { blocks: blocks.to_vec() }).into_iter()
+        .map(|(_, part)| part).collect::<Vec<_>>().join("\n"))
+}
+
+fn prefixed_reply_line(line: &str) -> String {
+    if line.is_empty() { ">".into() } else { format!("> {line}") }
+}
+
+/// Both the rich preview and the plain MIME alternative keep the last line.
+pub(super) fn reply_lines(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split('\n').map(prefixed_reply_line)
+}
+
 fn render(o: &Origin) -> String {
     if o.cite {
-        let lines: Vec<String> = o.text.lines().map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") }).collect();
+        let lines: Vec<String> = if crate::compose::rich_editor_enabled() { reply_lines(&o.text).collect() }
+            else { o.text.lines().map(prefixed_reply_line).collect() };
         if lines.is_empty() { ">".to_string() } else { lines.join("\n") }
     } else {
         o.text.clone()
@@ -174,8 +199,55 @@ fn quote_blocks(blocks: &[Block]) -> Option<(usize, usize)> {
     Some((lead, qi))
 }
 
+pub(crate) fn unformatted_reply_prefix(doc: &Doc) -> Option<usize> {
+    let (lead, _) = quote_blocks(&doc.blocks)?;
+    let own = &doc.blocks[..lead];
+    (!own.iter().any(|b| b.has_formatting() || b.signature)).then(|| blocks_text(own).len())
+}
+
+/// A burst before a large quote can wait for autosave if the quoted island and
+/// formatting boundaries are untouched.
+pub(crate) fn can_defer_reply_edit(doc: &Doc, old: &str, new: &str) -> bool {
+    if let Some(prefix) = unformatted_reply_prefix(doc) {
+        return old.get(prefix..).is_some_and(|tail| new.ends_with(tail));
+    }
+    let Some((lead, _)) = quote_blocks(&doc.blocks) else { return false; };
+    let [block] = &doc.blocks[..lead] else { return false; };
+    let [run] = block.runs.as_slice() else { return false; };
+    if block.signature || !matches!(block.kind, Kind::Para | Kind::Heading(_))
+        || run.marks.link.is_some() || run.text.contains('\n') { return false; }
+    let Some(tail) = old.strip_prefix(&run.text) else { return false; };
+    let Some(prefix) = new.strip_suffix(tail) else { return false; };
+    !prefix.is_empty() && !prefix.contains('\n')
+}
+
 /// Byte ranges of visible blocks on either side of the quote, in the same projection as lift.
-fn visible_blocks(doc: &Doc, text: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+pub(super) fn visible_blocks(doc: &Doc, text: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+    if !crate::compose::rich_editor_enabled() { return legacy_visible_blocks(doc, text); }
+    let mut out = Vec::new();
+    let mut append = |blocks: &[Block], index: usize, mut offset: usize| {
+        for (part, value) in html::text_parts(&Doc { blocks: blocks.to_vec() }) {
+            let value = clean(&value);
+            let end = offset + value.len();
+            if text.get(offset..end) == Some(value.as_str()) { out.push((index + part, offset..end)); }
+            offset = end + 1;
+        }
+    };
+    if let Some((lead, quote)) = quote_blocks(&doc.blocks) {
+        append(&doc.blocks[..lead], 0, 0);
+        let tail = &doc.blocks[quote + 1..];
+        if !tail.is_empty() {
+            let tail_text = exact_blocks_text(tail);
+            let tail_at = text.strip_suffix(&tail_text).map_or_else(|| QuoteView::lift_parts(doc, true).2, str::len);
+            append(tail, quote + 1, tail_at);
+        }
+    } else {
+        append(&doc.blocks, 0, 0);
+    }
+    out
+}
+
+fn legacy_visible_blocks(doc: &Doc, text: &str) -> Vec<(usize, std::ops::Range<usize>)> {
     let mut out = Vec::new();
     let mut append = |blocks: &[Block], index: usize, mut offset: usize| {
         for (part, value) in html::text_parts(&Doc { blocks: blocks.to_vec() }) {
@@ -193,6 +265,54 @@ fn visible_blocks(doc: &Doc, text: &str) -> Vec<(usize, std::ops::Range<usize>)>
         append(&doc.blocks, 0, 0);
     }
     out
+}
+
+/// A plain edit can change generated text or join formatted blocks. Keep the original
+/// blocks that still occupy complete paragraphs outside that edit.
+pub(crate) fn restore_unchanged_formatting(
+    doc: &mut Doc, projected: &Doc, body: &str, before: &Doc, old_projection: &Doc, old: &str,
+    (start, end, after): (usize, usize, usize),
+) -> bool {
+    let current = visible_blocks(projected, body);
+    let mut restore = Vec::new();
+    let mut lost_formatting = false;
+    for (index, span) in visible_blocks(old_projection, old) {
+        let block = &before.blocks[index];
+        if !block.signature && !block.has_body_formatting() { continue; }
+        let shifted = if span.end <= start { Some(span.clone()) }
+            else if span.start >= end { Some(span.start + after - end..span.end + after - end) }
+            else { None };
+        let range = shifted.and_then(|wanted| {
+            let first = current.partition_point(|(_, part)| part.start < wanted.start);
+            let last = first + current[first..].partition_point(|(_, part)| part.end < wanted.end);
+            let (a, first_span) = current.get(first)?;
+            let (b, last_span) = current.get(last)?;
+            if first_span.start != wanted.start || last_span.end != wanted.end
+                || body.get(wanted) != old.get(span) { return None; }
+            let after_last = doc.table_range(*b).map_or(b + 1, |r| r.end);
+            Some(*a..after_last)
+        });
+        if let Some(range) = range {
+            let end = before.table_range(index).map_or(index + 1, |r| r.end);
+            restore.push((range, index..end));
+        } else {
+            lost_formatting |= block.has_formatting();
+        }
+    }
+    let mut shift = 0;
+    for (range, original) in restore {
+        let first = range.start.saturating_add_signed(shift);
+        let last = range.end.saturating_add_signed(shift);
+        let old_len = doc.blocks.len();
+        let items = before.blocks[original.clone()].iter().cloned();
+        let plain = doc.blocks.splice(first..last, items).collect::<Vec<_>>();
+        if doc.blocks[first].kind == Kind::Ordered && doc.ordinal(first) != before.ordinal(original.start) {
+            lost_formatting |= doc.blocks[first].has_formatting();
+            doc.blocks.splice(first..first + original.len(), plain);
+        }
+        shift += doc.blocks.len() as isize - old_len as isize;
+    }
+    lost_formatting
 }
 
 pub(crate) fn signature_bytes(doc: &Doc, text: &str) -> Option<std::ops::Range<usize>> {
@@ -231,6 +351,78 @@ impl QuoteView {
     /// Takes the quote out of `doc`: the text for the text area (the quote folded away when
     /// the document has it folded) and the quote's view, if the document has one.
     pub fn lift(doc: &Doc) -> (String, Option<QuoteView>) {
+        if !crate::compose::rich_editor_enabled() { return Self::legacy_lift(doc); }
+        let (text, quote, _) = Self::lift_parts(doc, false);
+        (text, quote)
+    }
+
+    /// The plain surface uses the full projection during edits. An atomic last block
+    /// has an editable placeholder from Doc::fix, shown only if the textarea has that line.
+    pub(crate) fn project_for_textarea(doc: &Doc, body: &str) -> (String, Option<QuoteView>) {
+        let (mut text, mut quote, tail_at) = Self::lift_parts(doc, true);
+        if doc.blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty())
+            && doc.blocks.iter().rev().nth(1).is_some_and(|b| b.kind.is_atomic() || b.kind.is_cell())
+            && text.strip_suffix('\n') == Some(body) {
+            return Self::lift(doc);
+        }
+        if let Some(view) = &mut quote {
+            if !view.open && tail_at == view.at + 2 && text.len() == body.len() + 1
+                && text.get(..view.at) == body.get(..view.at) && text.get(tail_at - 1..) == body.get(view.at..) {
+                text.remove(view.at);
+                view.last.clone_from(&text);
+            }
+            if view.open && view.origin.cite && text != body {
+                let after = &text[view.end..];
+                if let Some(actual) = body.strip_prefix(&text[..view.at]).and_then(|rest| rest.strip_suffix(after)) {
+                    if comparable_quote_lines(actual).eq(comparable_quote_lines(&text[view.at..view.end])) {
+                        view.end = view.at + actual.len();
+                        text.clear();
+                        text.push_str(body);
+                        view.last.clone_from(&text);
+                    }
+                }
+            }
+        }
+        (text, quote)
+    }
+
+    pub(crate) fn normalized_prefix(&self, body: &str) -> bool {
+        if !self.open || !self.origin.cite { return false; }
+        let (_, section, _) = self.parts(body);
+        let canonical = expected(&self.origin);
+        section != canonical && comparable_quote_lines(section).eq(comparable_quote_lines(&canonical))
+    }
+
+    /// The tail offset comes from the quote's own projection, including its gap,
+    /// independently of any edits or trailing line breaks in the textarea.
+    fn lift_parts(doc: &Doc, preserve_tail: bool) -> (String, Option<QuoteView>, usize) {
+        let blocks = &doc.blocks;
+        let Some((ls, qi)) = quote_blocks(blocks) else {
+            let text = blocks_text(blocks);
+            return (if preserve_tail { text } else { text.trim_end_matches('\n').to_owned() }, None, 0);
+        };
+        let Kind::Quoted { html: qhtml, text: qtext, open, cite } = blocks[qi].kind.clone() else { unreachable!() };
+        let origin = Origin { lead: blocks[ls..qi].iter().map(|b| clean(&b.text())).collect(), html: qhtml, text: clean(&qtext), cite };
+        let a = blocks_text(&blocks[..ls]);
+        let mut tail = &blocks[qi + 1..];
+        if !preserve_tail {
+            while tail.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) { tail = &tail[..tail.len() - 1]; }
+        }
+        let tail_body = blocks_text(tail);
+        let tail_text = if tail.is_empty() { String::new() } else { format!("\n{tail_body}") };
+        let open = open || !cite;
+        let section = expected(&origin);
+        let (text, end, hidden) = if open {
+            (format!("{a}{section}{tail_text}"), a.len() + section.len(), String::new())
+        } else {
+            (with_gap(format!("{a}{tail_text}"), a.len()), a.len(), section)
+        };
+        let tail_at = text.len() - tail_body.len();
+        let q = QuoteView { origin, open, at: a.len(), end, hidden, last: text.clone(), toggled: None };
+        (text, Some(q), tail_at)
+    }
+
+    fn legacy_lift(doc: &Doc) -> (String, Option<QuoteView>) {
         let blocks = &doc.blocks;
         let Some((ls, qi)) = quote_blocks(blocks) else {
             return (html::to_text(doc), None);
@@ -257,6 +449,24 @@ impl QuoteView {
     pub fn span(&self, text: &str) -> (usize, usize) {
         let (a, s, _) = self.parts(text);
         (a.len(), if self.open { a.len() + s.len() } else { a.len() })
+    }
+
+    pub(crate) fn fold_anchor(&self, text: &str) -> FoldAnchor {
+        let (at, end) = self.span(text);
+        FoldAnchor { open: self.open, at, end }
+    }
+
+    pub(crate) fn restore_anchor(&mut self, anchor: FoldAnchor, text: &str) {
+        if anchor.open {
+            self.hidden.clear();
+        } else if self.hidden.is_empty() {
+            self.hidden = expected(&self.origin);
+        }
+        self.open = anchor.open;
+        self.at = floor(text, anchor.at);
+        self.end = floor(text, anchor.end).max(self.at);
+        self.last = text.into();
+        self.toggled = None;
     }
 
     /// Whether the reply's quote can be folded behind the pill (a forward's is not).
@@ -401,7 +611,9 @@ impl QuoteView {
         let mut v: Vec<Block> = lines[..i].iter().map(|l| Block::para(l)).collect();
         let q: Vec<String> = lines[i..j].iter().map(|l| strip_level(l).to_string()).collect();
         let qtext = q.join("\n");
-        let (qhtml, qtext) = if qtext.trim_end() == o.text.trim_end() || (qtext.trim().is_empty() && o.text.trim().is_empty()) {
+        let unchanged = if crate::compose::rich_editor_enabled() { qtext == o.text }
+            else { qtext.trim_end() == o.text.trim_end() || (qtext.trim().is_empty() && o.text.trim().is_empty()) };
+        let (qhtml, qtext) = if unchanged {
             (o.html.clone(), o.text.clone())
         } else {
             (quote_html(&q), qtext)

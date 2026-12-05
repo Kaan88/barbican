@@ -102,6 +102,15 @@ pub struct Block {
 }
 
 impl Block {
+    /// Formatting authored in the body, excluding protected signatures and separate quote/image objects.
+    pub(crate) fn has_body_formatting(&self) -> bool {
+        !self.signature && self.has_formatting()
+    }
+
+    pub(crate) fn has_formatting(&self) -> bool {
+        !matches!(self.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
+            || self.align != Align::Left || self.runs.iter().any(|run| !run.marks.is_plain())
+    }
     pub fn new(kind: Kind) -> Self { Block { kind, signature: false, align: Align::Left, indent: 0, runs: vec![] } }
     pub fn para(text: &str) -> Self { Self::with_text(Kind::Para, text, Marks::default()) }
     pub fn with_text(kind: Kind, text: &str, marks: Marks) -> Self {
@@ -242,6 +251,18 @@ impl Sel {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Doc {
     pub blocks: Vec<Block>,
+}
+
+/// The rich surface can give every byte of these blocks a layout position. Protected
+/// signatures, forwarded/quoted originals, pictures, code blocks and tables use other paths.
+pub(crate) fn rich_compose_supported(doc: &Doc) -> bool {
+    !doc.blocks.is_empty() && doc.blocks.iter().all(|block| {
+        matches!(block.kind, Kind::Para | Kind::Heading(1..=3) | Kind::Bullet | Kind::Ordered | Kind::Quote)
+            && !block.signature
+            && block.runs.iter().all(|run| !run.text.chars().any(|ch| {
+                matches!(ch, '\u{2028}' | '\u{2029}') || (ch.is_control() && !matches!(ch, '\n' | '\t'))
+            }))
+    })
 }
 
 impl Default for Doc {

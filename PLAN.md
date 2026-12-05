@@ -2918,6 +2918,37 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 
 - Keep the Assistant provider box, context label and Actions font metrics from the font pass alongside the settings Popover and transcript Feed. Both lane probe sets run on private desktops. Review captures are in `../review/img/v35-pin6/merge-42f4be7/`.
 
+## v35-rich2
+
+- Add an opt-in formatting toolbar and rich-body keyboard shortcuts for bold, italic, underline, strikethrough, inline code, links, headings, lists, list nesting, block quotes, and clear formatting. Use the existing editor history for one undo step per action, including pending marks at a caret.
+- Lay out headings and list and quote gutters around the toolkit block. Use the same position for hit testing, find, spelling, the IME, and the toolkit high-contrast selection. Plain text mode hides the formatting controls.
+- Save and send through the existing Bulwark-compatible HTML and JMAP multipart exporter. Preserve heading levels, explicit marks on links, list nesting, and soft returns on HTML round-trip. The plain-text alternative includes a contiguous link's destination once.
+- Rich paste, pictures, signature editing, and broader formatted-draft import remain in later lanes.
+
+- The full Windows suite passed 2,372 unit tests and two integration tests, with 47 ignored. The release built with zero warnings and passed parity validation. All 104 probes passed across 16 light and dark private-desktop captures in ../review/img/v35-rich2/.
+
+### Formatting review follow-up
+
+- Backspace at the start of a heading, quote, or list item removes one level of formatting. Tab and Shift+Tab adjust list nesting. Ctrl+Shift+F1 through F3 apply the three heading levels, F4 clears formatting, and F5 restores body style with the same modifiers.
+- With `MDMAIL_RICH_COMPOSE=1`, Drafts and crash recovery reopen formatted bodies the rich surface supports. Saved drafts with authored formatting retain HTML even when sending in plain text is preferred.
+- List normalization preserves nesting through Enter and rich text edits. Indent carries descendants, headings retain their three sizes and empty line, and table cells keep heading text in the cell. Clear Formatting retains links, moving the caret drops unapplied mark history, and the link dialog uses field timers.
+- In the plain composer, HTML signatures leave ordinary body edits and the send/save format unchanged. The editor maps positions after displayed link targets and through soft returns. If an edit cannot keep its formatting, it retains the typed text and Undo, preserves unaffected blocks where possible, and shows a note. Disabled list shortcuts leave Tab available for focus navigation. Existing safe signature and draft links survive import and export. The link editor creates HTTP, HTTPS and mailto links, and accepts bare hosts with ports and email addresses.
+- Folded quote boundaries determine signature offsets even with trailing newlines. The plain composer verifies every restored or merged document against the visible textarea and rebuilds it from the typed text if they differ. Undo and Redo carry the formatting snapshots through plain fallback edits. Drafts retain explicit trailing paragraphs from the composer and keep MIME parts referenced by body links through save, send, and recovery.
+- Recovered HTML keeps its draft representation and respects the send preference unless the body requires inline parts. Draft and signature links share an allowlist, with the stricter link policy inside quoted originals. Fragment links keep a clean plain-text label. Tab and Shift+Tab follow the toolbar's selected block range and move focus when nesting cannot change.
+
+### Default composer isolation
+
+- With `MDMAIL_RICH_COMPOSE` unset, the default composer uses the `dfca648` editing and send/draft forms. The golden corpus compares 37 cases against the preserved baseline. It covers signed editing and recovery, forwards, stylesheet and conditional-comment CIDs, URL punctuation, and preformatted table cells. Recovery cases include an invalid inline part and a signature link alongside literal CID text. The source and fixture hash are recorded in `tests/fixtures/compose-dfca648.generation.log`.
+- The opt-in path owns the stronger visible-text checks, per-step rich snapshots, linked MIME files, formatted draft reopen, and relaxed draft/signature link rules. Fold and unfold change quote state. A file moves to the attachment row when its last link is removed, and Undo returns a file that is still attached to its link. Retained MIME parts require HTML on send.
+- Separate follow-up from main `dfca648`: a selection spanning only a paragraph separator has no selected runs. Main's mark intersection therefore assigns bold, italic, underline, strike, and inline code to replacement text when joining lines in an HTML reply or a recovered formatted draft. The flag-off replacement keeps that behavior for equivalence.
+- Separate follow-up from main `dfca648`: open a quoted original with formatted HTML and CID images, delete the entire open quote, then use native Undo. Undo restores the visible words but loses the original quote HTML and inline MIME parts. Investigate quote restoration in `src/ui/composer.rs` and `src/rte/model.rs`.
+- In opt-in mode, paragraph edits keep surviving inline images and folded quote blocks. Fold Undo and Redo use per-step quote anchors independently of the formatting snapshot budget. Native Undo, Redo, Save and Send flush pending edits. Typing in unformatted text or one formatting run above a large quote defers full synchronization while the quote and formatting boundaries stay intact.
+- Explicit attachment removal belongs to the draft. Body Undo and Redo preserve this decision. A re-added file can restore its CID when its name, blob, and size identify one original part. Serialization removes links to deleted parts. Parked uploads recompute the body and missing-file warning with the same draft attachment state as the active composer.
+- Recovery records the writing session's mode. Default-origin entries and unmarked entries with the rich flag off use the legacy path. With the flag on, unmarked entries use partial recovery when legacy cannot retain usable parts or bind CID references. Rich-origin entries decode CIDs consistently from import through JMAP regardless of the current flag. Partial recovery keeps usable parts, removes dangling references from HTML and the plain-text alternative, and warns about missing blobs. An incomplete record leaves the server draft intact.
+- In opt-in forwards, a source attachment with an inline reference is copied once and emitted as a regular attachment whenever its inline part is absent, including plain-text forwards.
+- A draft-only header preserves rich origin and which inline parts also have explicit attachment rows. Drafts restores a matching parked rich composer before reopening the saved copy. Inline filenames participate in the rich autosave key. Typing at the end of a link label is allowed while the generated address remains protected.
+- Rich drafts serialize significant whitespace for lossless reopen. Quoted image paragraphs keep genuine blank lines. The composer reports quote-prefix normalization and protects generated link addresses across paragraph and table boundaries.
+
 ## v35-rich1
 
 - Pin mdshared-ui, mdshared-app and mdshared-text to toolkit `3166581`. The host keeps default Reveal and picks up #254.

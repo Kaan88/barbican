@@ -7,6 +7,20 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Add formatting, links, headings, lists, and quotes to the opt-in rich composer. Send and save formatted drafts with HTML and a plain-text alternative.
+- Reopen supported formatted drafts in the opt-in composer, keep their formatting during plain-editor fallback, and provide layout-independent heading and list shortcuts.
+- Keep plain-composer edits and Undo when an HTML signature or draft formatting is present, preserve existing safe signature links, and allow Tab to move focus when list indent is unavailable.
+- Keep outgoing replies in sync with signature edits, restore formatted content on Undo, and preserve files linked from reopened drafts.
+- Keep default composer output compatible with main. The opt-in composer preserves quote state and moves an unlinked file to the attachment list.
+- Preserve inline pictures and quote structure through opt-in plain-body edits, and retain the original composer’s output when joining signed lines.
+- Keep opt-in cut and pasted images, quoted image attachments, and the last blank quote line in outgoing replies. Preserve signature formatting across quote Undo and honor repeated removal of linked files.
+- Keep removed files out of the opt-in composer after Redo, retain quoted images with mixed-case CID schemes or punctuated IDs, and preserve missing-file warnings during parked uploads and blank quote lines across draft reopen.
+- Keep explicit file removals across body Undo and Redo. Match decoded content IDs through recovery and sending, keep separately named forwarded attachments, and preserve significant whitespace when rich drafts reopen.
+- Preserve distinct linked files that share a blob, refresh parked drafts when a file is re-added, and warn about missing recovered files. Keep usable rich-draft attachments when recovering in the default composer.
+- Recover drafts in the mode that saved them and retain all usable rich-origin files. Keep explicit attachments in opt-in plain-text forwards and protect displayed link addresses in multi-paragraph and table edits.
+- Preserve rich draft origin and explicit attachment rows across saves and restarts. Recover usable older CID files and keep server drafts when recovery data is malformed.
+- Keep unmarked crash recovery records on the default recovery path when rich compose is off.
+
 - Keep Settings actions clickable after edits, ignore repeated Escape in Settings editors, and restore API-key help after a test result.
 
 - Keep shown AI keys protected, put connection tests on their key rows, and use system high-contrast selection colors in the reader and editors.
