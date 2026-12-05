@@ -433,7 +433,7 @@ fn all_mail_scope(boxes: &[Value], configured: Option<Vec<String>>) -> Option<Va
 
 fn configured_all_folders(prefs: &crate::settings::Settings, src: &Source) -> Option<Vec<String>> {
     if src.shared { return None; }
-    crate::shared_mail::all_folder_ids(prefs, &src.client.account_scope())
+    crate::shared_mail::all_folder_ids(prefs, &src.client.account_scope(), Some(&src.client))
 }
 
 /// One page of a source's inbox (optionally narrowed by a text search).
@@ -443,7 +443,12 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, 
     let unread = inbox.and_then(|i| i["unreadEmails"].as_i64()).unwrap_or(0);
     let filter = if all_mail {
         let mut conditions = Vec::new();
-        let prefs = crate::settings::Settings::load();
+        let mut prefs = crate::settings::Settings::load();
+        if crate::shared_mail::migrate_all_folders(&mut prefs.prefs, Some(&src.client)) {
+            crate::settings::with_live(|s| {
+                if crate::shared_mail::migrate_all_folders(&mut s.prefs, Some(&src.client)) { s.save(); }
+            });
+        }
         let configured = configured_all_folders(&prefs, src);
         let Some(scope) = all_mail_scope(&boxes, configured) else { return Ok((vec![], 0, HashMap::new(), unread)); };
         conditions.push(scope);
@@ -780,6 +785,29 @@ mod tests {
     }
 
     #[test]
+    fn historical_server_keys_migrate_to_the_login_uuid_in_live_prefs_and_backups() {
+        let _scope = crate::settings::CacheScope::new();
+        let c = Arc::new(Client::fake("https://mail.test/path", "own", &[], |_| unreachable!()));
+        let key = crate::shared_mail::ALL_FOLDERS;
+        let legacy = format!("{}\n{}\n{}", c.base, c.username, c.account);
+        let old = [format!("account:{legacy}"), legacy, "account:https://mail.test\nown".into()];
+        let owner = c.account_scope();
+        let src = Source { user: c.login_key().into(), client: c.clone(), account: c.account.clone(), shared: false };
+        for alias in old {
+            let map = json!({(key):{(alias.clone()):["archive"]}});
+            let mut prefs = crate::settings::Settings::with_prefs(map.as_object().unwrap().clone());
+            assert_eq!(configured_all_folders(&prefs, &src), Some(vec!["archive".into()]));
+            assert!(crate::shared_mail::migrate_all_folders(&mut prefs.prefs, Some(&c)));
+            assert_eq!(prefs.prefs[key][&owner], json!(["archive"]));
+            assert!(prefs.prefs[key].get(&alias).is_none());
+            let mut dst = crate::settings::Settings::with_prefs(Default::default());
+            dst.import_backup_for(&json!({"app":"mdmail","settings":map}), Some(&c)).unwrap();
+            assert_eq!(dst.prefs[key][&owner], json!(["archive"]));
+            assert!(dst.prefs[key].get(&alias).is_none());
+        }
+    }
+
+    #[test]
     fn legacy_all_mail_scope_survives_disk_load_and_backup_import() {
         let scope = crate::settings::CacheScope::new();
         let c = Arc::new(Client::fake("https://mail.test", "own", &[], |_| unreachable!()));
@@ -792,8 +820,13 @@ mod tests {
         std::fs::write(scope.file(), legacy.to_string()).unwrap();
         let mut prefs = crate::settings::Settings::load();
         assert_eq!(configured_all_folders(&prefs, &src), Some(vec!["archive".into()]));
-        assert!(crate::settings::Settings::flush_checked());
-        let saved: Value = serde_json::from_slice(&std::fs::read(scope.file()).unwrap()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let saved = loop {
+            let value: Value = serde_json::from_slice(&std::fs::read(scope.file()).unwrap()).unwrap();
+            if value[key].get(&new).is_some() { break value; }
+            assert!(std::time::Instant::now() < deadline, "migration must schedule its own save");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert_eq!(saved[key][&new], json!(["archive"]));
         assert!(saved[key].get(&old).is_none());
         let backup = json!({"app":"mdmail", "settings":{(key):{(old):[]}}});

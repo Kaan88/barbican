@@ -500,7 +500,7 @@ pub struct Settled { pub changed: bool, pub push: bool, pub blocked: bool, pub o
 
 /// A push ready to write.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Push { pub blob: Map<String, Value>, pub sent: Map<String, Value>, pub updated: String, pub changed: bool }
+pub struct Push { pub blob: Map<String, Value>, pub sent: Map<String, Value>, pub updated: String, pub changed: bool, address_limit: bool }
 
 impl DeviceState {
     pub fn from_json(v: &Value) -> DeviceState {
@@ -596,7 +596,7 @@ impl DeviceState {
         let (changed, limited) = merge(prefs, settings, &mut self.dirty, &mut self.common, manifest.updated_ms, acct, owner, keep_cross);
         if let Some(base) = self.common.get(key).filter(|_| settings.contains_key(key)) {
             self.address_common.insert(login.into(), base.clone());
-            self.address_limit |= limited;
+            self.address_limit = limited;
         }
         self.base = Some(manifest.updated.clone());
         self.base_generation = Some(manifest.gen.clone());
@@ -705,6 +705,7 @@ impl DeviceState {
             self.reset_base();
         }
         self.owner = Some(owner.to_string());
+        if matches!(remote, Ok(Remote::Nothing | Remote::Blob { .. })) { self.address_limit = false; }
         out.changed |= self.restore_pending(prefs, owner, keep_cross);
         match remote {
             // this one's could not be read: defaults, and no push for it, rather than pushing the
@@ -736,8 +737,11 @@ impl DeviceState {
         if self.owner.as_deref() != Some(owner) || self.blocked || matches!(remote, Remote::Newer | Remote::NotReady) { return None; }
         let mut changed = self.migrate_folder_appearance(prefs, owner);
         let mut floor = self.base.as_deref().and_then(ms_of).unwrap_or(0);
+        let mut address_limit = false;
         if let Remote::Blob { manifest, settings, .. } = remote {
+            let newer = self.base.as_deref() != Some(&manifest.updated) || self.base_generation.as_deref() != Some(&manifest.gen);
             changed |= self.merge_remote(prefs, manifest, settings, acct, owner, keep_cross);
+            address_limit = newer && settings.contains_key(crate::other_addresses::KEY) && self.address_limit;
             floor = floor.max(manifest.updated_ms);
         }
         self.seen_owner = Some(owner.to_owned());
@@ -765,7 +769,7 @@ impl DeviceState {
                 if let Some(value) = stored { blob.insert((*key).into(), value.clone()); } else { blob.remove(*key); }
             }
         }
-        Some(Push { blob, sent, updated: iso(now_ms.max(floor + 1)), changed })
+        Some(Push { blob, sent, updated: iso(now_ms.max(floor + 1)), changed, address_limit })
     }
 
     /// The server took a push: its changes are no longer only here (Bulwark acknowledgeChanges).
@@ -779,6 +783,7 @@ impl DeviceState {
             self.address_common.insert(color_login(owner).into(), base.clone());
         }
         if self.owner.as_deref() == Some(owner) && !self.blocked {
+            self.address_limit = p.address_limit;
             self.base = Some(p.updated.clone());
             self.base_generation = None;
             self.common = common.clone();
@@ -1801,6 +1806,10 @@ mod tests {
         let remote = blob(json!({(key):&addresses[..20]}), date);
         device.settle(&mut prefs, &owner, "mail", Ok(remote), false);
         assert!(device.address_limit);
+        device.settle(&mut prefs, &owner, "mail", Err("offline".into()), false);
+        assert!(device.address_limit);
+        device.settle(&mut prefs, &owner, "mail", Ok(blob(json!({(key):&addresses[..20]}), date)), false);
+        assert!(!device.address_limit);
         assert_eq!(crate::other_addresses::from_prefs(&prefs, "login"), addresses[..20]);
         let scope = crate::settings::CacheScope::new();
         crate::mail::set_view_login("login");

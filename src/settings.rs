@@ -174,7 +174,7 @@ const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 /// - A file that cannot be read, tried [`READ_TRIES`] times (a virus scanner or a sync tool may
 ///   hold it a moment): the defaults, and the session is untrusted, so nothing ever writes the
 ///   file: saving the defaults would replace the user's real settings. [`unsaved_session`] says so.
-fn fill(cell: &CacheCell, p: &std::path::Path) -> Snapshot {
+fn fill(cell: &std::sync::Arc<CacheCell>, p: &std::path::Path) -> Snapshot {
     let mut c = lock(cell);
     if let Some(c) = c.as_ref().filter(|c| c.path == p) { return c.prefs.clone(); }
     remove_stale_temp(p);
@@ -186,9 +186,17 @@ fn fill(cell: &CacheCell, p: &std::path::Path) -> Snapshot {
     }
     let (mut m, untrusted) = match read { Read::Prefs(m) => (m, false), Read::Damaged => (Map::new(), false), Read::Unusable => (Map::new(), true) };
     drop_plugin_keys(&mut m);
-    let migrated = crate::shared_mail::migrate_all_folders(&mut m);
+    let migrated = crate::shared_mail::migrate_all_folders(&mut m, None);
     let prefs: Snapshot = std::sync::Arc::new(m);
     *c = Some(Cache { path: p.to_path_buf(), prefs: prefs.clone(), seq: 0, pending: migrated, untrusted });
+    drop(c);
+    if migrated {
+        let cell = cell.clone();
+        std::thread::spawn(move || {
+            let _write = WRITE.lock();
+            write_save(&cell, 0, &write_file);
+        });
+    }
     prefs
 }
 
@@ -914,6 +922,10 @@ impl Settings {
     }
 
     pub(crate) fn import_backup(&mut self, v: &Value) -> Result<ImportSummary, String> {
+        self.import_backup_for(v, crate::livesync::current().as_deref())
+    }
+
+    pub(crate) fn import_backup_for(&mut self, v: &Value, client: Option<&crate::jmap::Client>) -> Result<ImportSummary, String> {
         let not_export = || "This file is not a mdmail or Bulwark settings export.".to_string();
         let obj = if v["app"] == "mdmail" || v["app"] == "barbican" || v["settings"].is_object() {
             v["settings"].as_object().cloned().ok_or_else(not_export)?
@@ -941,7 +953,8 @@ impl Settings {
             }
         }
         let (mut kept, mut dropped) = self.checked(imported);
-        crate::shared_mail::migrate_all_folders(&mut kept);
+        crate::shared_mail::migrate_all_folders(&mut kept, client);
+        crate::shared_mail::migrate_all_folders(&mut self.prefs, client);
         let scope = crate::mail::folder_scope();
         for key in crate::folders::APPEARANCE_KEYS {
             if let Some(map) = kept.remove(key) {

@@ -227,19 +227,39 @@ pub fn check_restore(c: &Client, patches: &[(String, Value)]) -> Result<(), Stri
     Ok(())
 }
 
-pub fn all_folder_ids(prefs: &Settings, owner: &str) -> Option<Vec<String>> {
+fn folder_aliases(client: &Client) -> [String; 4] {
+    let server = client.login.as_ref().map_or(client.base.as_str(), |login| login.server.as_str());
+    let origin = crate::login_store::origin(server).unwrap_or_else(|| server.to_owned());
+    let legacy = format!("{}\n{}\n{}", client.base, client.username, client.account);
+    [client.state_key(), format!("account:{legacy}"), legacy, format!("account:{origin}\n{}", client.account)]
+}
+
+pub fn all_folder_ids(prefs: &Settings, owner: &str, client: Option<&Client>) -> Option<Vec<String>> {
     let all = prefs.prefs.get(ALL_FOLDERS)?;
-    let value = all.get(owner).or_else(|| all.get(owner.strip_prefix("account:")?))?;
+    let value = all.get(owner).or_else(|| all.get(owner.strip_prefix("account:")?)).or_else(|| {
+        let client = client.filter(|c| c.account_scope() == owner)?;
+        folder_aliases(client).iter().find_map(|key| all.get(key))
+    })?;
     Some(value.as_array()?.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
 }
 
-/// Move older login/account keys to the account scope. An explicit new selection wins.
-pub(crate) fn migrate_all_folders(prefs: &mut serde_json::Map<String, Value>) -> bool {
+/// Login IDs can be upgraded immediately. Earlier server-based keys need the matching client.
+pub(crate) fn migrate_all_folders(prefs: &mut serde_json::Map<String, Value>, client: Option<&Client>) -> bool {
     let Some(all) = prefs.get_mut(ALL_FOLDERS).and_then(Value::as_object_mut) else { return false };
-    let legacy: Vec<_> = all.keys().filter(|k| !k.starts_with("account:") && k.contains('\n')).cloned().collect();
-    let changed = !legacy.is_empty();
+    let legacy: Vec<_> = all.keys().filter(|k| k.split_once('\n').is_some_and(|(login, account)|
+        !login.starts_with("account:") && !login.contains("://") && !account.contains('\n'))).cloned().collect();
+    let mut changed = !legacy.is_empty();
     for key in legacy {
         if let Some(value) = all.remove(&key) { all.entry(format!("account:{key}")).or_insert(value); }
+    }
+    if let Some(c) = client {
+        let owner = c.account_scope();
+        for key in folder_aliases(c) {
+            if let Some(value) = all.remove(&key) {
+                all.entry(owner.clone()).or_insert(value);
+                changed = true;
+            }
+        }
     }
     changed
 }
@@ -334,7 +354,7 @@ pub fn settings_rows(p: &Settings) -> Vec<SettingRow> {
         rows.push(setting("button", format!("{ACTION}all:"), "All mail view", if on { "Hide" } else { "Show" }));
         if on {
             let boxes = mail::mailboxes();
-            let selected = all_folder_ids(p, &owner).unwrap_or_else(|| default_all_folders(&boxes));
+            let selected = all_folder_ids(p, &owner, crate::livesync::current().as_deref()).unwrap_or_else(|| default_all_folders(&boxes));
             for b in &boxes {
                 let Some((id, name)) = b["id"].as_str().zip(b["name"].as_str()) else { continue };
                 rows.push(setting("button", format!("{ACTION}folder:{id}"), name,
@@ -353,15 +373,19 @@ pub fn default_all_folders(boxes: &[Value]) -> Vec<String> {
 
 pub fn change(key: &str) {
     let Some((op, target)) = key.strip_prefix(ACTION).and_then(|k| k.split_once(':')) else { return };
-    let prefs = Settings::load();
+    let mut prefs = Settings::load();
     let owner = mail::folder_scope();
+    let client = crate::livesync::current();
+    if migrate_all_folders(&mut prefs.prefs, client.as_deref()) {
+        if let Some(value) = prefs.prefs.get(ALL_FOLDERS) { settings::set_pref(ALL_FOLDERS, value.clone()); }
+    }
     if owner.is_empty() { return; }
     match op {
         "all" => settings::set_pref(ALL_VIEW, json!(!prefs.bool(ALL_VIEW, false))),
         "folder" => {
             let boxes = mail::mailboxes();
             if !boxes.iter().any(|b| b["id"] == target) { return; }
-            let mut selected = all_folder_ids(&prefs, &owner).unwrap_or_else(|| default_all_folders(&boxes));
+            let mut selected = all_folder_ids(&prefs, &owner, client.as_deref()).unwrap_or_else(|| default_all_folders(&boxes));
             if let Some(i) = selected.iter().position(|id| id == target) { selected.remove(i); }
             else { selected.push(target.into()); }
             save_ids(ALL_FOLDERS, &owner, selected);
