@@ -139,7 +139,6 @@ pub struct Rx {
     pub menu_for: Vec<String>,
     pub menu_expand: bool,
     menu_threads: std::collections::HashMap<String, String>,
-    pub open_auto_read: Vec<String>,
     pub pressed_row: Option<String>,
     pub reader_fixture: bool,
     pub place: Option<Place>,
@@ -362,6 +361,8 @@ impl Shell {
         // the conversation's card pages first (they tell the open message's page how it scrolls)
         let shown = !self.account_transition_active() && self.reader_shown() && self.view == RailItem::Mail;
         self.place_card_webs(cx, shown);
+        // Delays scheduled from the rendered viewport need to wake even on idle frames.
+        self.apply_timers(cx);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
         let on = shown && self.reader.html && self.reader.is_ready();
@@ -411,13 +412,13 @@ impl Shell {
                 return cx.request_redraw_all();
             }
             Ok((m, thread, prepared)) => {
-                let (shown, _) = self.conv_visible(id, &thread);
-                self.rx.open_auto_read = mail::unread_open_ids(id, shown.iter().chain(std::iter::once(m.as_ref())));
+                let unread = m["keywords"]["$seen"] != true;
+                self.rx.cards.start_read_tracking(plan);
                 self.show_body(cx, id, m, thread, prepared, client, may_send_receipt);
+                if unread && self.reader.conv.is_none() { self.mark_when_shown(cx, id, plan); }
             }
             Err(_) => self.reader_closed(),
         }
-        self.mark_when_shown(cx, id, plan);
         cx.request_redraw_all();
     }
 
@@ -464,7 +465,7 @@ impl Shell {
         }
         // the conversation as cards in date order (`window/thread_web.rs`); first, so the page
         // takes the card's colour
-        self.conv_open(cx, id, &thread);
+        self.conv_open(cx, id, &thread, false);
         self.reader.html = has_html && self.web_ok(cx);
         if self.reader.html { self.show_page(); }
         self.refresh_banners();
@@ -484,6 +485,11 @@ impl Shell {
 
     /// The conversation of `id` among the loaded rows (the demo; the server path fetches it).
     pub(super) fn listed_thread(&self, id: &str) -> Vec<Value> {
+        if let Some((latest, earlier)) = self.rx.demo_thread.split_last() {
+            let mut latest = latest.clone();
+            latest["id"] = json!(id);
+            return earlier.iter().cloned().chain(std::iter::once(latest)).collect();
+        }
         let Some(t) = mail::email(id).and_then(|m| m["threadId"].as_str().map(String::from)) else { return Vec::new() };
         let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str())
             .flat_map(|m| crate::thread_rows::members(&m).cloned().collect::<Vec<_>>()).collect();
@@ -2146,6 +2152,7 @@ impl Shell {
             "banners": self.reader.banners.iter().map(|b| json!({"key": b.key, "severity": format!("{:?}", b.severity), "title": b.title, "message": b.message,
                 "actions": b.actions.iter().map(|a| json!({"id": a.0, "label": a.1, "enabled": a.2})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "conv": self.conv_probe(),
+            "hidden_cards": self.reader.conv_hidden,
             "attachments": self.reader.atts.iter().map(|a| json!({"name": a.name, "size": a.size, "thumb": a.thumb.is_some()})).collect::<Vec<_>>(),
             "last": self.rx.last,
             "code": self.rx.code.as_ref().map(|d| json!({"rows": d.preview.rows.iter().map(crate::code_preview::row_text).collect::<Vec<_>>(),

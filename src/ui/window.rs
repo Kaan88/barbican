@@ -1134,7 +1134,6 @@ impl Shell {
         self.reader_closed();
         self.dismiss_reader_overlays();
         self.rx.cards = Default::default();
-        self.rx.open_auto_read.clear();
         self.rx.carry = None;
         self.reader.clear(0);
         self.reading = false;
@@ -1907,12 +1906,12 @@ impl Shell {
                     for k in ["subject", "from", "to", "htmlBody", "textBody", "bodyValues", "attachments"] { m[k] = b[k].clone(); }
                 }
                 let threading = crate::msgload::threading(&settings::snapshot());
-                let thread = if let Some((latest, earlier)) = self.rx.demo_thread.split_last() {
+                if let Some(latest) = self.rx.demo_thread.last() {
                     let mut latest = latest.clone();
                     latest["id"] = json!(id);
-                    m = Some(latest.clone());
-                    if threading { earlier.iter().cloned().chain(std::iter::once(latest)).collect() } else { vec![] }
-                } else if threading { self.listed_thread(id) } else { vec![] };
+                    m = Some(latest);
+                }
+                let thread = if threading { self.listed_thread(id) } else { vec![] };
                 let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
                 // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
                 let lat = preload::demo_latency();
@@ -1959,17 +1958,9 @@ impl Shell {
     fn mark_when_shown(&mut self, cx: &mut Cx<'_, Msg>, id: &str, plan: MarkRead) {
         if !self.reader.is_ready() || !self.reader.guard.is_open(id) { return; }
         match plan {
-            MarkRead::Now => self.mark_open_conversation(cx, id),
+            MarkRead::Now => self.mark_read(cx, id),
             MarkRead::After(d) => { self.reader.mark.arm(id); self.timers.arm_in(Timer::MarkRead, cx.now(), d); }
             MarkRead::Never => {}
-        }
-    }
-
-    fn mark_open_conversation(&mut self, cx: &mut Cx<'_, Msg>, main: &str) {
-        for id in std::mem::take(&mut self.rx.open_auto_read) {
-            let is_card = id != main && self.reader.conv.as_ref().is_some_and(|c| c.index_of(&id).is_some());
-            if is_card { self.card_read(cx, &id); }
-            else { self.mark_read(cx, &id); }
         }
     }
 
@@ -2544,7 +2535,7 @@ impl Shell {
         match t {
             Target::Caption(WinButton::Close) => self.close_window(cx),
             Target::Caption(WinButton::Max) => cx.toggle_maximize(),
-            Target::Caption(WinButton::Min) => cx.minimize(),
+            Target::Caption(WinButton::Min) => { self.rx.cards.clear_read_visibility(); cx.minimize(); }
             Target::Rail(RailItem::Account) => {
                 let r = self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
@@ -3147,14 +3138,18 @@ impl Shell {
         // a key moved the keyboard: the control it is on shows its tip after the delay
         if std::mem::take(&mut self.tips.after_key) { self.tip_for_focus(cx); }
         self.tip_timer(cx);
-        for c in self.timers.take_changes() {
-            match c {
+        self.apply_timers(cx);
+        // never on the password or the code: an input method must not see (or keep) a secret
+        self.sync_ime(cx);
+    }
+
+    fn apply_timers(&mut self, cx: &mut Cx<'_, Msg>) {
+        for change in self.timers.take_changes() {
+            match change {
                 Change::Set(t, at) => cx.timer_at(t.name(), at),
                 Change::Cancel(t) => { cx.cancel_timer(t.name()); }
             }
         }
-        // never on the password or the code: an input method must not see (or keep) a secret
-        self.sync_ime(cx);
     }
 
     /// The input method follows the caret, including geometry changes while focus stays put.
@@ -4522,6 +4517,7 @@ impl App for Shell {
         let event = menu_key_as_shift_f10(event);
         self.settings_dismiss_external_popup(cx, &event);
         if matches!(event, Event::Focus(false)) {
+            if !self.conv_seen(cx) { self.rx.cards.clear_read_visibility(); }
             if let Some(composer) = self.composer.as_mut() { composer.seal_body_edit(); }
         }
         if matches!(event, Event::Focus(false) | Event::PressLost { .. } | Event::Scale(_))
@@ -4973,10 +4969,13 @@ impl App for Shell {
             Some(Timer::Search) => self.run_search(cx, false),
             Some(Timer::SigninDiscovery) => self.discover_signin_server(cx),
             Some(Timer::Open) => { self.selection_changed(cx); cx.request_redraw_all(); }
-            Some(Timer::ConvMark) => { self.card_marks_due(cx); cx.request_redraw_all(); }
+            Some(Timer::ConvMark) => {
+                if !self.conv_seen(cx) { self.rx.cards.clear_read_visibility(); }
+                cx.request_redraw_all();
+            }
             Some(Timer::MarkRead) => {
-                if let Some(id) = self.reader.mark.fired(&self.reader.guard) {
-                    self.mark_open_conversation(cx, &id);
+                if let Some(id) = self.reader.mark.fired(&self.reader.guard).filter(|_| self.reader.conv.is_none()) {
+                    self.mark_read(cx, &id);
                     if let Some(r) = self.mlist.index_of(&id).and_then(|i| self.mlist.row_rect(self.list_body(&self.frame(cx)), i)) { cx.request_redraw(r); }
                 }
             }

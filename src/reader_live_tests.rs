@@ -1310,13 +1310,11 @@ fn live_conversation_round_three() {
     let server_thread = alice.thread_emails(latest).unwrap();
     let (shown, _, hidden_spam) = mail::conversation_visibility(latest, &server_thread, false);
     assert_eq!(hidden_spam, 1);
-    let marks = mail::unread_open_ids(latest, &shown);
-    assert_eq!(marks, [root.clone()]);
-    assert!(mail::unread_open_ids(latest, &mail::conversation_visibility(latest, &server_thread, true).0).contains(spam));
-    assert_eq!(alice.set_keyword(&marks, "$seen", true).unwrap().0, 1);
-    assert_ne!(read(std::slice::from_ref(spam))[0]["keywords"]["$seen"], true);
-    assert_eq!(alice.set_keyword(&marks, "$seen", false).unwrap().0, 1);
-    eprintln!("PASS opening selected visible unread messages and left the hidden Spam reply unread");
+    assert!(shown.iter().any(|m| m["id"] == root.as_str() && m["keywords"]["$seen"] != true));
+    assert!(!shown.iter().any(|m| m["id"] == spam.as_str()));
+    let (revealed, _, _) = mail::conversation_visibility(latest, &server_thread, true);
+    assert!(revealed.iter().any(|m| m["id"] == spam.as_str() && m["keywords"]["$seen"] != true));
+    eprintln!("PASS the unread Spam reply is hidden until Show");
 
     let filter = json!({"operator": "AND", "conditions": [
         {"inMailbox": inbox}, {"after": "2026-11-02T09:59:59Z"}, {"before": "2026-11-02T12:00:00Z"}]});

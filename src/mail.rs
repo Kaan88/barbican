@@ -1342,7 +1342,7 @@ pub fn message_roles(id: &str, m: &Value) -> Vec<String> {
         .map(|(id, _)| mailbox_role(id)).collect()).unwrap_or_default()
 }
 
-/// The conversation cards and automatic read marks share this visibility rule.
+/// Which cards belong in the conversation before the reader lays them out.
 pub fn conversation_visibility(open: &str, thread: &[Value], show_away: bool) -> (Vec<Value>, usize, usize) {
     if show_away { return (thread.to_vec(), 0, 0); }
     let (mut trash, mut junk) = (0, 0);
@@ -1356,14 +1356,6 @@ pub fn conversation_visibility(open: &str, thread: &[Value], show_away: bool) ->
         !away
     }).cloned().collect();
     (shown, trash, junk)
-}
-
-pub fn unread_open_ids<'a>(open: &str, messages: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    messages.into_iter().filter(|m| m["keywords"]["$seen"] != true)
-        .filter_map(|m| m["id"].as_str().map(crate::unified::real_id))
-        .filter(|id| seen.insert(*id))
-        .map(|id| crate::unified::same_source(open, id)).collect()
 }
 
 /// Whether list row `id` is a message of another account than the one on screen: a unified row of
