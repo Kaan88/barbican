@@ -7,340 +7,124 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- On the default profile, mdmail checks the signed update feed at startup and every four hours when automatic checks are on. Settings > About lets you install a verified update now or at the next start. The in-app updater waits for you to retry when mdmail Setup is already running.
-
-- Assistant link checks retain late phishing flags, verify JMAP thread members, and confirm
-  URLs from unverifiable source content and server errors. Draft provenance follows copied
-  and sent messages. The URL confirmation stays above the transcript without shifting it.
-
-- Assistant links remember verified phishing flags, retry transient verification failures on the
-  next click, and ask before opening URLs from unverifiable sources. Assistant drafts retain
-  their source messages locally. Full-body loads stay with the original mailbox and use fresh
-  link policy.
-
-- Screen-reader link clicks use the assistant's verification step. Accessibility focus
-  preserves unfinished prompts, and transcript updates reuse completed text while streaming.
-
-- Assistant links verify current message keywords on each activation and remember blocked
-  sources for the chat. Loading a long message also applies and caches its updated link policy.
-
-- Assistant link checks account for attachment calendar parses, quoted mail and current unified
-  inbox flags. Transcript redaction preserves selections in unaffected paragraphs, and AccessKit
-  focus reveals offscreen tool results.
-
-- Assistant links now honor fresh reader verdicts and mail read through threads, message lists,
-  attachments and raw JMAP. Transcript selections survive resize and credential masks in other
-  paragraphs. Accessibility focus preserves unsent input and active composition.
-
-- Apply the whole Assistant chat's message policy to transcript links, redact keys that span Markdown formatting, and require a fresh approval delay after screen-reader focus changes.
-
-- Select and copy formatted Assistant messages, including unwrapped code, and keep your place while answers stream. Screen readers can read the conversation and review pending approvals.
-
-- Add formatting, links, headings, lists, and quotes to the opt-in rich composer. Send and save formatted drafts with HTML and a plain-text alternative.
-- Reopen supported formatted drafts in the opt-in composer, keep their formatting during plain-editor fallback, and provide layout-independent heading and list shortcuts.
-- Keep plain-composer edits and Undo when an HTML signature or draft formatting is present, preserve existing safe signature links, and allow Tab to move focus when list indent is unavailable.
-- Keep outgoing replies in sync with signature edits, restore formatted content on Undo, and preserve files linked from reopened drafts.
-- Keep default composer output compatible with main. The opt-in composer preserves quote state and moves an unlinked file to the attachment list.
-- Preserve inline pictures and quote structure through opt-in plain-body edits, and retain the original composer’s output when joining signed lines.
-- Keep opt-in cut and pasted images, quoted image attachments, and the last blank quote line in outgoing replies. Preserve signature formatting across quote Undo and honor repeated removal of linked files.
-- Keep removed files out of the opt-in composer after Redo, retain quoted images with mixed-case CID schemes or punctuated IDs, and preserve missing-file warnings during parked uploads and blank quote lines across draft reopen.
-- Keep explicit file removals across body Undo and Redo. Match decoded content IDs through recovery and sending, keep separately named forwarded attachments, and preserve significant whitespace when rich drafts reopen.
-- Preserve distinct linked files that share a blob, refresh parked drafts when a file is re-added, and warn about missing recovered files. Keep usable rich-draft attachments when recovering in the default composer.
-- Recover drafts in the mode that saved them and retain all usable rich-origin files. Keep explicit attachments in opt-in plain-text forwards and protect displayed link addresses in multi-paragraph and table edits.
-- Preserve rich draft origin and explicit attachment rows across saves and restarts. Recover usable older CID files and keep server drafts when recovery data is malformed.
-- Keep unmarked crash recovery records on the default recovery path when rich compose is off.
-
-- Keep Settings actions clickable after edits, ignore repeated Escape in Settings editors, and restore API-key help after a test result.
-
-- Keep shown AI keys protected, put connection tests on their key rows, and use system high-contrast selection colors in the reader and editors.
-
-- Use toolkit-owned overflow menus for address actions in Settings, retaining the delete confirmation.
-
-- Smooth Settings category hover over frosted chrome and fix logical Home and End in mixed-direction rich drafts.
-
-- Let users park drafts after an unconfirmed send and require confirmation before sending another copy. Retry interrupted draft creation with the original Message-ID and server state.
-
-- Stop polling unresolved sends after a bounded wait, preserve a recovery draft before guarded cleanup, and keep unsaved contact and calendar edits until their original account returns.
-
-- Restore unsaved contact and event editors after signing back in. Keep the new title and timing when splitting a recurring event, check paged group references when merging contacts, and drop unrecognized keys from synced settings.
-
-- Reconcile interrupted sends and draft saves, keep refused send copies available for editing, and preserve mail moved by another client when undoing Delete or Archive. Recover interrupted calendar splits with server-defaulted event fields.
-
-- Keep the Windows IME candidate window beside the composer caret as it moves. Add an opt-in editor preview for newly started paragraph drafts.
-
-- Reduce stale reader paint during Assistant drag-resize.
-
-- Check unfamiliar mail servers before signing in, keep saved sign-ins when moving an upgraded profile, and remove legacy saved sign-ins from Manage accounts.
-
-- Keep AI writing help streaming when the window loses focus and dismiss it when the composer is closed or parked. Show a skeleton while an HTML conversation card opens, preserve distinct link targets in fallback text, and keep delayed WebView events with their original card.
-
-- Use message ownership when creating tags, show full nested paths in flat lists, and clarify tag deletion.
-
-- Show tags as a tree in the sidebar from Settings > Folders > Email tags. A tag like Work/Clients nests under Work, parents fold like folders, and a level with no tag of its own is a heading. Off, the tags stay one flat list.
-
-- Manage your tags in Settings > Folders: rename one, change its colour, delete it (it leaves the list only, never the messages), and make a new tag with a slash to nest it. The tag picker's New tag makes one there and puts it on the message.
-
-- Keep Assistant Undo in chat history, move cross-account copies to the destination Trash on Undo, and preserve shared folder memberships during folder deletion. Decode and redact attachment text and raw mail before clipping tool results.
-
-- Drop files from Explorer onto a message, a folder in Files, Calendar or Contacts. A drop in Mail opens a new draft when no composer is open.
-- Explorer continues attaching after individual file failures, identifies each skipped file, and explains when an open dialog or editor blocks a drop. On Windows, file reads allow cloud placeholders and reject redirecting links.
-
-- Open quick AI service and effort settings from the Assistant gear, with a link to the full AI settings page.
-
-- Update the UI toolkit. AI writing help returns focus to its button when dismissed, and the Assistant transcript follows streaming while keeping the focused row in place when it grows.
-
-- Align typography and spacing with the approved desktop mockups. Give reader subjects a second line in narrow panes and improve larger text in the composer, contacts, files and confirmation dialogs.
-
-- Keep the nested-quote guard deterministic: the composer interop test now bounds parsing steps and output size instead of elapsed time, so a loaded machine cannot fail it.
-- Keep HTML available in conversation cards when a reader page frees up, and derive fallback text from the HTML so Outlook signature markup stays out of the body.
-
-- Preserve existing group references when merging contacts and keep the split occurrence’s changes when editing this and following events. Verify the Assistant’s chosen address book and account before approval. Refresh All mail settings immediately and retain pending changes from older settings versions.
-
-- Add My other addresses under Account & addresses. Reply all leaves those addresses out, and replies to mail you sent from one go to the original recipients.
-
-- Find your JMAP server from your email using DNS SRV and common mail hostnames. Sign-in shows the server it found before password or browser authentication.
-
-- Keep post-export mail actions, masked senders, and read receipts on their own login and account. Ask before switching away from edited contacts or events, and preserve the open draft when the server rejects a session.
-
-- Archive shared mailboxes, calendars and address books, file sharing, meeting invitations, group contacts and team notices. Keep unified mail across personal logins, personal calendars and files, and local notices.
-- Archive email templates, contact activity, sender and recipient organisation warnings, outbound phishing reports, composer mentions, archive-specific appearance controls and vacation calendar blocks. Messages marked as phishing still show a warning and block links.
-
-- Keep confirmed saves out of Recover drafts after a failed cleanup, make tray Open and Quit available during account changes, and clear missing-attachment warnings only after a save includes the replacement.
-
-- Keep missing attachment names in saved drafts and clear their recovery copies after confirmation. Retry transient keystore reads, scope attachment transfers and notice refreshes to the correct login, and queue tray commands during account switches.
-
-- Keep the current account intact when the next account's folders fail to load. Queue links and notifications across account switches, keep tags and settings edits with their login, and retain recovery attachment details and sender subaddresses.
-
-- Keep account switches cancellable until the new view is ready. Save open draft text before changing accounts, warn before discarding unsent settings, and keep folder mutes on this device.
-
-- Recover local drafts from removed accounts and keep unsent settings changes if sign-out cannot sync them. Keep notice history, search, Files, shared calendar colors and folder mutes attached to the login that owns them.
-
-- Start account storage fresh. Sign in again to each account. Previous account files are kept unchanged in a dated local backup, and device preferences carry forward. New logins and their data use separate login IDs and checked credential removal.
-
-- Sign in with a Stalwart username and an explicit server, or use a full email address for discovery. mdmail remembers a login after authentication and JMAP session loading succeed. Sign-out waits for draft saves and requires a verified account list before deleting shared data.
-
-- Manage accounts lists every saved login and can remove a broken entry without connecting to its server.
-- Keep Assistant Undo available until the server confirms each restore. Inspect text attachments using their declared charset, and show a separate refusal for oversized or unreadable attachments.
-
-- Inspect every Assistant send and draft attachment for configured AI keys, including binary and MIME-encoded attachments. Keep Undo for unconfirmed Trash moves and indicate that some messages may still be in their original folders.
-
-- Refuse Assistant sends and drafts that contain a configured AI key. Recover Undo after a lost Trash-move reply, redact streaming writing previews, and keep clipped approval controls disarmed.
-
-- Redact Assistant transcript content at insertion and provider content before sending. Raw message previews omit attachment payloads. Folder deletion moves reviewed mail to Trash with one Undo, and approval buttons need their own verified screen samples.
-
-- Keep restored messages safe from an earlier Assistant approval and recheck folder paths between deletion batches. Disarm approval buttons when a frame fails to reach the screen. Use one secret scrubber for attachment reads and redact tool activity before it reaches the panel.
-
-- Live Assistant approvals require hardware input and a verified screen. Keep configured keys out of retained conversation turns, scrub JSON attachments before they reach the model, and require a new review when a folder's ancestry changes. Masked-address cards show the website and description separately.
-
-- Raw JMAP is read-only in the assistant. Named actions review the exact messages before folder deletion or cross-account copy, and each confirmed transfer batch offers Undo even after Stop. The assistant redacts provider keys and shows Reply-To and HTML link destinations on send cards.
-
-- Align the Claude Code model and composer language suggestions with their fields, keep formatting aligned with Undo after AI Replace, wait for the Copy code preview to present, and add track paging to calendar import review.
-- Keep Copy code cancellable when presentation cannot be verified, support keyboard shortcuts in the Claude Code model combo, and dismiss the calendar destination menu before scrolling.
-
-- Interrupted calendar splits have separate review notices with the series and cutoff date. Finish split requires the recorded successor to match, and subdaily rules cannot be split. Whitespace-only edits preserve full contact addresses.
-
-- Interrupted calendar splits wait for Finish split or Keep original. A split requires simple recurrence rules and a fresh check of the selected occurrence. Late task-note failures offer Retry, street edits preserve the rest of the address, and device-only settings changes stay out of the sync queue.
-
-- Calendar confirms a split’s successor before truncating the original and recovers interrupted splits. Event edits preserve other calendar links and unchanged splits keep recurring exclusions and extra dates. Turning Tasks off submits focused notes and keeps failed edits available. Contact saves guard concurrent changes, vCards round-trip all address fields, and settings import and sync preserve unrelated changes.
-
-- Send anyway keeps the approval for the current message. Recovery recognizes sent messages with receipt and sender options, and explicit submission refusals can be retried.
-
-- Permanent deletion checks the exact folders confirmed. Ambiguous sends stay in checking, recovered edits remain available as drafts, and Undo Send retries independently in the correct account.
-
-- Permanent deletion and conversation Undo recheck changes from other clients. Undo Send keeps recoverable mail on the server and offers Retry. Draft saves preserve folders and keywords, detect attachment replacements, and reconcile lost write replies.
-
-- Update the shared Windows UI toolkit, batch spelling underlines in long drafts, and blend the folder drop marker smoothly over Mica. Keep the message page visible as its menu closes.
-
-- Keep spelling underlines aligned when scrolling a short composer.
-
-- Retain the existing reader and conversation-card priming and still handling with the updated toolkit.
-
-- The Assistant drawer keeps its place in the full-width reader as other actions move into More. Both Assistant buttons stay selected when space is tight, and pending approvals wait until the window is wide enough.
-
-- Links in expanded conversation cards work when the main message is collapsed or scrolled away.
-
-- Keep scrolled reader actions inside their visible area. Assistant buttons check for saved keys without reading or migrating them, and keyless OpenAI-compatible endpoints can use LAN hostnames.
-
-- Toggle the Assistant drawer from the top-right of the reader, including when no message is selected. The button stays in place as the drawer opens, and crowded message actions move into More.
-
-- Open the Assistant from the sidebar when an AI provider is configured. The button opens Mail when needed and uses the same focus and close behavior as Ctrl+Shift+Y.
-
-- Open popups and the focused assistant get keyboard input before Mail shortcuts, so a shortcut typed in the assistant cannot change the message or dismiss a pending approval.
-
-- Popups receive input before the assistant. Covered approval buttons wait until visible again, and scrolling a pressed card out of view cancels the press. Escape stays with the focused assistant during resize, and F6 reaches it as soon as it returns.
-
-- Assistant cards wait until their controls have been drawn and the action delay has elapsed after a resize. Compact Mail keeps the full conversation selection in More, requires one message for replies and forwards, and refreshes the reader’s star after widening.
-
-- Mail commands follow the visible selection in compact windows. Moving between display scales keeps the layout stable, clicking a draft preview opens it for editing, and Back dismisses reader popups. The assistant preserves search input and waits for extra room before reappearing.
-
-- Resizing keeps the AI assistant and its pending approvals, and restores draft previews without opening the composer. The compact reader gives Escape to the active control first, supports Alt+Left for Back, and keeps keyboard navigation and overflow actions in sync.
-
-- Mail folds the folder sidebar in smaller windows and opens messages in a full-width reader with Back. Mail, Calendar, Contacts and Files move controls that run out of room into keyboard-accessible More menus.
-
-- Contact edits stop when a structured field changed elsewhere, keeping the editor open, and a newer Contacts refresh takes precedence over an older post-save read.
-
-- Contact saves refresh and guard structured values against concurrent edits, preserve full-only streets when adding a city, and offer Retry if the saved card cannot be read. Shared event previews stay read-only until calendar rights are known, and sender photos respect current Contacts access.
-
-- Contact saves preserve structured name and address components and patch individual fields. Activity groups push refreshes and waits for saved contact data, shared calendar previews clear when access changes, and personal sender photos use the login's Contacts account.
-
-- Contact activity refreshes on mail changes and clears cached results when access is revoked or a contact changes. Related-person edits preserve untouched fields, and vCard export includes every relationship type.
-
-- Contact activity follows the account that owns the address book. Paging keeps keyboard focus and drops stale replies, calendar links check the latest occurrence, and recovering a missing related contact keeps its UUID.
-
-- Contact details show paged mail and upcoming events you can open directly. Related people link to contacts in the same address book, with a chooser for duplicate names and a Create contact action for missing people.
-
-- Calendar automatically checks uncertain imports before offering Retry. Moving a series split preserves exceptions on dates that still recur and reports how many were dropped.
-
-- Calendar series splits keep future cancellations and overrides. Import reviews support paging and a draggable scrollbar, and wait for confirmation of uncertain writes. With Tasks off, the assistant uses its calendar tools for events.
-
-- Calendar imports accept 20,000 events and keep unresolved rows available for retry. The editor supports Stalwart’s imported repeat rules, and Calendar warns when it omits occurrences. Turning Tasks off also blocks task access through raw assistant JMAP requests.
-
-- Calendar URL imports can be cancelled while reading. Oversized calendars and complex recurrences are refused with an explanation, failed items can be retried, and Tasks off also pauses snoozed task reminders and disables the assistant’s task tools.
-
-- Turning off Calendar Tasks hides task controls and shortcuts. Import an iCalendar URL once through the same event review and calendar picker as a local file.
-
-- Reopening a draft without a signature marker or separator requires a selection for AI rewriting. Composer Undo follows the editor's own undo step after a context menu and keeps autosave in sync.
-
-- Writing help protects signatures in older drafts and asks for a selection when it cannot find the boundary. Undo keeps grouping typed words at the history limit. Assistant Settings redacts full keys from service messages and fetched model names while preserving typed model IDs.
-
-- AI writing help keeps separatorless signatures out of rewrites, retains formatting on Undo after more typing, and can replace passages after copied inline images. Assistant Settings preserves model IDs with short local keys and reports credential-bearing model IDs before saving.
-
-- Assistant requests with memory off leave saved notes out. Provider setup keeps API keys bound to their address and filters credentials out of model lists and test results. Composer writing help keeps signatures apart, restores formatting on Undo and stops when parked.
-
-- Configure AI services, available models and standing instructions in Settings, and use AI writing help in the composer to draft, rewrite or translate text with Undo.
-
-- Assistant navigation becomes a transcript link if you switch folders with an empty reader or leave Mail. Escape cancels IME composition in the assistant prompt while keeping focus there.
-
-- Selecting a passage in another message invalidates old assistant approvals. Escape leaves the prompt, closing with an approval shows an inline confirmation, and navigation requested after a reader switch becomes an Open link.
-
-- The assistant preserves read-only replies when you change messages, verifies draft targets across accounts, joins the F6 pane cycle, and streams long code and email previews without reshaping completed lines.
-
-- Assistant approvals require fresh input and are denied when you close the panel or change messages. Draft cards identify the original message, and send approvals list the prepared inline images and attachments.
-
-- The AI assistant now docks beside your message and remembers its width. Its transcript streams Markdown, tool steps, approval details, and drafts you can open in the composer.
-
-- Copy code now shows the code first: the button opens a preview of exactly what will be copied, every character of the block, text the message hides included, with tabs, spaces at line ends, long blank runs and invisible characters (zero-width, direction controls, soft hyphens, odd spaces) marked and a warning when there are any. Copy (Enter) puts exactly that text on the clipboard and says how many lines; Cancel (Escape) copies nothing. Every code block gets a working Copy code again, wide and scrolling ones included: mdmail no longer inspects the message's styles. Wide characters such as emoji can no longer push the end of a line out of reach, stacked accents can't draw over other lines, and a double click or a held key can't answer the preview the moment it opens. Drafts keep only a "1" for the attachments question; mdmail notes WebView2 policies in its start log.
-
-- Copy code waits for the preview to appear and observes the system double-click interval. The preview distinguishes invisible joiners, equivalent Unicode spellings, and different whitespace sequences, and counts Unicode scalar values.
-
-- Copy code opens with Cancel focused and waits for the Copy focus ring before accepting Enter or Space. The preview marks lookalike punctuation and mixed-script identifiers.
-
-- Copy code tints visible non-ASCII text while keeping its original glyphs. The summary counts non-ASCII characters and flags possible ASCII lookalikes. F2 shows their exact code points.
-
-- Copy code underlines combining marks on ASCII bases and tints graphemes with non-ASCII bases. The lookalike warning now includes ASCII operators and punctuation.
-
-- Conversation Undo preserves folders added after Delete or Spam. Files previews recover from a stalled WebView, and restored drafts are protected before their saves start.
-
-- Keep opened drafts safe during cleanup, track composer quotes after keyboard edits, respect conversation rights and later moves when undoing mail, retain calendar dropdown focus, show Undo in Files previews, and retry pending notification acknowledgements after restart.
-
-- Switching between light and dark with a message open no longer flashes it: the message cross-fades from the old colours to the new ones (it showed the new colours for a frame, then the old ones fading back), and a message in a conversation fades over its old colours instead of going blank first.
-
-- Automatic assistant actions still ask before saving a memory note, adding a mail filter, moving mail through raw JMAP, or moving, reassigning or deleting a folder through raw JMAP.
-
-- The assistant can read threads, manage out-of-office replies and mail filters, change display preferences, and save account-specific notes you can view or delete in Settings. Mail routing and sharing changes always ask first. Opening a message from chat leaves read receipts to you.
-
-- The AI assistant uses the new streaming engine. Open it from a message’s More menu or with Ctrl+Shift+Y. It can look up and change mail, contacts and calendars, open drafts for review, and run Claude Code through mdmail’s local bridge. Sending and deleting always require approval.
-
-
-- Animations no longer flicker: the hover over Settings' categories (and a folder's drop mark) fades into the window's Mica backdrop without a jump at the end; right-clicking in a message, in a conversation message or over a Files preview no longer flashes an old menu, a blank page or the Files list for a frame, and the menu fades away over the message instead of being cut off by it; a PDF preview no longer shows the Files list through it while it opens; menus fade in as they open (they appeared at once).
-
-- Contacts use the toolkit’s envelope glyph and smaller property-row labels and icons. Calendar dropdowns are reachable with Tab, and selecting an event’s current custom repeat opens its editor again.
-- A keyboard choice keeps focus on the calendar dropdown. Ctrl+Enter can save the event from a closed dropdown, and Tab can leave the task pane in either direction.
-- Composer uses the shared text caret and edit-menu rows. Reopened replies retain the missing-attachments warning and their inline images, and draft cleanup skips open and parked drafts.
-- Composer review follow-up: preserve literal placeholder text and quoted CID images, including raster images sent as octet-stream, clean up failed sends and retry draft deletions, preserve ordinary label-like subjects, and reuse spelling geometry until the viewport or checked text changes.
-- Composer review fixes: rich drafts with inline images open in the reader. Plain drafts retain their images through edits and crash recovery. Spelling runs in the background, keeps the standard edit menu and includes personal dictionaries in Settings backups. Mentions include recent recipients, and changing or clearing a classification removes the old subject prefix.
-- Composer: spelling suggestions and proofreading navigation, templates with placeholder fill and quick save, inline image previews in reopened drafts, custom schedule dates and times, saved draft priority, classification labels, and directory mentions.
-- Calendar dropdowns apply a choice only while the list is open. After a mouse choice, Enter returns to the dialog’s default action. Custom repeat keeps input inside its dialog. Settings undo stays with its own field, digits work in the Tag filter, and contact labels and copy icons use their original sizes.
-
-- Task due times have a quarter-hour list in the chosen clock format. One-line edit menus offer Undo and Redo where available, Tag can filter its list, and Copy to account opens the destination's folders in the same menu. Rail tips sit beside their controls, and contact details and calendar dropdowns use the toolkit controls.
-- All inboxes: starring, marking, tagging, moving, archiving, deleting and reporting spam on another signed-in account's or a shared account's message now change that message in its own account, through that account's own sign-in, and Undo puts it back the same way; a selection over several accounts is done account by account. Move to shows that account's folders, and dragging such a message onto a folder of the account on screen explains to use Copy to account instead. Only a message of an account that is not connected is refused, with the reason. A read receipt for such a message goes out from its own account and marks that message; an unsubscribe mail goes from it too; invitations sent to a shared account are answered from your own calendar. Replying to or forwarding such a message copies its attachments into your account first, so they go out with it. Pin works on those messages too. Undo of such a change waits, with the reason, while that account is not connected, and says it is undone only once it was sent. If the attachments of a message you reply to or forward from another account could not be copied, Send asks whether to send without them, also after the reply was put aside and opened again. A second Ctrl+Z skips an undo that is waiting for its account. Code in right-to-left mail reads left to right. A reply put in Drafts keeps its "Send without the attachments?" question when opened again. The Menu key works in a message after F6. mdmail ignores WEBVIEW2_* variables from the environment (they could open a debugging port onto your mail).
-- Shift+F10 or the Menu key on a message's Actions button opens that message's own menu, as Enter does (it opened the menu for every checked message); the calendar subscription dialog's boxes have undo.
-- Right-clicking in a message's text (or pressing the Menu key there) opens the message menu again: it never opened from a real mouse, in the reader or in conversation messages, and messages of the unified inbox never got it.
-
-- Mail lists group replies into one conversation by default. Each row shows the newest matching message, the participants, the conversation count and marks from the matching messages. List actions apply to those messages with one Undo. Turn off Group messages by conversation in Settings > Reading to list each message separately.
-- Reader commands and the action after saving an .eml affect the selected message. Opening a conversation follows the automatic mark-read delay for its fetched messages. Conversation moves preserve unrelated folder memberships, and broad searches and long threads have bounded list loading.
-- Large conversations keep their action scope when the list changes representatives. Opening a conversation leaves hidden Trash and Spam replies unread. Delete and Spam file messages in the destination only, and Undo restores their original folders.
-- Actions on a shared conversation check permissions for every message first. Undo of a shared Move or Archive checks permission to put mail back in its original folders.
-- Ctrl+Z and Ctrl+Y undo and redo typing in one-line boxes (search, subject, names, the calendar's fields, the sign-in boxes; a hidden password keeps no undo). In a message's menu, Tag opens the tags beside it and ticking one leaves the menu open; a tag's Colour opens its colours beside it. The Menu key opens the same menus as Shift+F10, and both now open the selected message's menu in the list. The event editor's start and end times open a list of times every quarter hour. Read-only values in Settings (your address, the server) are plain text instead of buttons, and your addresses' Edit buttons line up. Email and web links on a contact underline when you point at them. Tooltips, menus and dialogs use the toolkit's own drawing at the same strength of shadow (the soft and strong menu shadows as before), Copy to account opens the accounts beside it and a folder's Import and Export open their formats beside them, a dragged message card stays inside the window at its edges, and the text caret keeps its size.
-- Settings can create, edit, reorder and preview Inbox matches for Sieve rules, choose an out-of-office template, display account and sub-address details, control desktop notifications on this device, open calendar links, and set the primary reply action. Text size reaches the main desktop views, and density adjusts contacts, the Files list and the agenda.
-- Out-of-office templates fill a draft. Save message applies the draft to automatic replies. Rules have on/off switches, and the rule editor refuses to overwrite a script modified in another client. Calendar handling shows its registration status and can remove the registration. The primary and secondary reply buttons swap when Reply all is the default. The Reply shortcut still replies to the sender. Encryption at rest can use the server’s default algorithm and warns if you paste a private key.
-- An automatic reply with unsaved edits asks you to save or discard the draft first. You can confirm the switch and save the message together. The reply bar always opens Reply all.
-- Files previews images, text, PDF, HTML and EML in the app. Use thumbnails, search and sort in list or grid view, select several items to move, download as ZIP or delete with confirmation, and undo a move to Trash. Drag items onto folders, create empty text files, or choose how to handle upload name conflicts. Downloads use the configured filename rules.
-- Files previews stay in the background when mdmail does, and Escape returns the keyboard to Files. Use Left and Right to browse PDF and document previews. HTML and EML links follow the reader's link rules. ZIP downloads show progress and can be cancelled. The Trash Undo button disappears when Undo expires, and the delete result counts items that were moved or deleted.
-- Files notifications sit below PDF and HTML previews so the preview stays usable while you dismiss a result or click Undo. Mouse Back keeps the current preview open. Long EML previews tell you when the body was cut short, and quitting mid-download removes the unfinished Files ZIP.
-
-- Shared mailboxes appear in the sidebar with per-account errors. Mail actions and Undo route to each message’s account and respect the shared folder permissions. Contacts, Files, sending addresses and Calendar refresh on JMAP push. The notification centre keeps share and event notices separately from new-mail history. A single toast counts notifications that arrived while mdmail was away. Unseen notices stay on the server, and dismissing a notice cancels its queued toast. Contacts, Calendar and Files check for missed changes on reconnect. Discarding a draft or emptying Trash succeeds when a message was already deleted elsewhere. Empty Trash stops if the server keeps listing a missing message or the folder keeps changing. Mark all read in the notification centre keeps notices on the server.
-- Mail: winmail.dat opens as ordinary attachments; list and reader can report phishing with Undo for the move; the reader can show raw source, forward an `.eml`, save to Files, make a sender rule, block a sender or add them to Contacts. Search highlights matches in messages and the list, and Ctrl+K can search Mail, Contacts, Calendar and Files. Message rows support pins, hover shortcuts, an optional Actions button, and verification-code copy; HTML code blocks have a Copy code button. Forwarding, replying to or reopening a draft of a winmail.dat message keeps the original file. The message can't restyle or hide the Copy code button. Messages from a shared account or another signed-in account in All inboxes open, show their source, save, export and forward from their own account. Shift+F10 and the Menu key on the list open the same menu as a right-click on that row.
-- Files no longer keeps a hidden "Get public link" placeholder: public links are cut. Sharing files with other users is unchanged.
-- Calendar: a cancelled meeting's banner can remove it from your calendar (it asks first) and a counter proposal's banner applies the new time; More > Import reads an .ics file (pick the events, the calendar, and whether to keep its reminders) and More > Subscribe to a calendar adds a web calendar (http addresses get a warning, addresses on your own network are refused) that is read again on its schedule, with Refresh, Edit and Unsubscribe on its right-click menu; the all-day row of the day and week views stays three rows high with "+N more"; drag an event's top or bottom edge to change its length; reminders ring for every signed-in account; Settings > Calendar > Calendar opens in.
-- In Settings > Folders, manage subscriptions, icons, counters and standard folder roles. In the sidebar, pin or mute folders, mark a folder and its subfolders as read, import EML or MBOX files, export to an EML ZIP or MBOX, and drag folders to reorder or nest them. Message menus can copy to another signed-in or shared account without removing the original.
-- Trash, Spam and Archive role changes ask first. Moving Trash or Spam requires turning retention on again for the new folder. Folder icons and counters stay with their account, and mail transfers show progress and can be cancelled while regular mail actions continue.
-- Existing folder icons and counters carry over on upgrade. If the server rejects a Trash or Spam role change before applying any updates, mdmail keeps the existing retention consent and history.
-- Right-clicking inside a message now opens a menu for what is under the pointer: a link (Open link, which goes through the same checks as clicking it, Copy link address, Copy link text), an email address (Compose to, Copy address, Add to contacts), a picture (Copy image, Save image as, Copy image address; blocked pictures are never downloaded), selected text (Copy, Reply quoting selection, Search mail for it, Select all), or elsewhere Select all and the message's own actions (Reply, Mark as read, Star, Move, Tag, Archive, Delete and the rest). In a conversation the same menu works in every expanded message and acts on that message. Open link shows where it goes; in a message reported as phishing its link rows are off and say so. Shift+F10 and the Menu key open it from the keyboard. Plain-text messages have it too.
-- The list and reader show contact photos and can show verified BIMI logos, Gravatar photos and website icons. Web pictures respect Remote content and are off by default; Junk uses initials unless you allow pictures there. Failed DMARC hides contact and Gravatar photos. In Privacy & security, you can refresh the picture cache and opt in to external sender labels or a compact badge for clean spam scores.
-- The calendar now does what its settings say: Limit visible hours shows only the hours from "Day starts at" to "Day ends at" (rows fill the pane; events outside them are counted by a small arrow at the top or bottom of each day that opens the whole day there, and a button left of the day names switches between the whole day and your hours), and without a limit the day and week open an hour above "Day starts at"; Hide non-working days leaves the days you don't work out of the week view, and Working days also decides which days are shaded; Light event colors off draws events as solid blocks; Timed events in month view can be coloured text or a dot and text; Free scrolling lets the wheel move the month a week at a time, Shift+wheel move the day and week views a day at a time, and the agenda read further at its end; Event hover preview shows an event's details when you rest the pointer on it, after the delay you chose; Show week numbers puts them beside the small month. "Tasks as their own app" is gone from Settings: Tasks is a view of the calendar.
-- Clicking an email link in another app opens a new message in the mdmail you have open again (it comes forward, or its taskbar button flashes), and starts mdmail with the message when it is not running. Privacy & security shows API keys and Encryption at rest (they never showed), and the settings search finds them; Account & addresses shows your storage use with a bar; the reader's More menu can save a message as .eml, after which Settings > Files > After export archives or deletes it; Trash and Spam retention can now really delete messages that have been there longer than the days you set, once you turn it on in mdmail for that account (Settings, or "Turn on" in the line at the top of Trash and Spam; a value from settings sync only offers it), never a message that is also in another folder or that changed since mdmail last looked; Start when you sign in shows whether Windows will really start mdmail; Show the directory is gone until Contacts has a directory list.
-- Clicking in a text box puts the caret where you click in every single-line box (the calendar's event title, place, guests, repeat numbers, task field, task title and steps and answer note, the Files name, the keyboard shortcuts filter, Settings' text rows and the command palette): Shift+click extends the selection, a double click selects a word and a triple click all, dragging selects and scrolls past the box's ends, and right-click (or Shift+F10) opens Cut, Copy, Paste and Select all. Dragging past the end of the Subject, the find bar and the other boxes now scrolls all the way, and the right-click menus of the Settings search, the multi-line Settings editor and the calendar and task notes now show (they opened unseen).
-- Confirmations and editor footers are consistent across Mail, Calendar, Contacts, Files and Settings. Confirmation buttons work from the keyboard, permanent deletion takes two deliberate presses, and Enter on a Send warning returns to editing. Ctrl+Shift+G forwards mail, dates follow General's format, and an empty Mail search can include Spam and Trash without searching unrelated folders.
-- While you write, mdmail suggests greetings and sign-offs in faint text after the cursor: "Hi " becomes "Hi Anna," ("Hi Anna and Ben,", "Hi all," for three or more or a group), and "Ki" becomes "Kind regards," with your name on the next line (left out when your signature below already has it); Turkish greetings and closings too. Tab takes it, Escape or typing on drops it. It learns which greeting and closing you use from the mail you send, all on this computer. Settings > Composing > "Suggest greetings and sign-offs". The @ list now opens right under the cursor.
-- The text caret is as tall as the text again (it was nearly a whole line tall in the message you write, the notes boxes and the settings editor) and blinks in every text box at the Windows blink rate, staying solid while you type. It does not blink with Reduce motion.
-- The spam and blocked-images banners in the reader put their buttons at the right beside the text when there is room, so they are shorter; in a narrow reader the buttons stay under the text
-- Toasts, the command palette, Settings drop-downs and date pickers have the same softer shadows as the rest; a focused text box shows a soft inner glow instead of a bar; Settings rows are tighter as in the design (drop-downs 200 px wide, Message list density as four buttons) and rows such as a signature show their preview line; message banners with longer text put their buttons underneath.
-- The message list selects like Bulwark: click an avatar (or press x or Space) to check a message; the avatar turns into an accent check in the same place, checked rows get a soft tint, nothing in the row moves, and the list head becomes the selection bar at the same height (1 checked keeps the open message in the reader; Escape or Clear goes back to it). Right-clicking a message, contact or calendar event no longer opens it: the row is outlined as the menu's target and the reader stays, and right-clicking another row while a menu is open moves the menu there; Reply, Forward and Tag from that menu always act on the message it was opened for. Loading is calmer: new mail at the top of a list you are looking at slides in instead of hiding above the view, also when several arrive in quick succession (scrolled down, nothing moves), a folder's name fades with its rows, and a message's page waits for its images' sizes and fades in over the previous one, so it no longer reflows or flashes, even when switching messages quickly.
-- A reply you send now shows in the open conversation at once, expanded and scrolled into view, and the conversation follows new messages and deletes from elsewhere in place; deleting a card moves only that message to Trash, even in a conversation opened from Trash; the reply box never addresses you (replying to your own message goes to its recipients) and a forged "forwarded" header can no longer drop a recipient; n / p move between messages and j / k stay next / previous email, and the action keys act on the message the keyboard is on; expanded messages open faster.
-- Conversations read like Gmail and Outlook: every message is a card in date order, oldest at the top, and nothing ever swaps places. Click a collapsed message to expand it where it is (several can be open), click its header to collapse it; the newest and any unread messages open on arrival and long runs in the middle fold into "N more messages", which unfolds in place. Each card has its own Reply and ⋯ menu, the reply box at the bottom answers the newest message, Expand all and Collapse all are in the ⋯ menu, the palette and on ; and :, and n / p (or j / k in the reader) walk the messages with Enter or o to open them. Expanding and collapsing glide without jumping, and an HTML message in a conversation scrolls with it instead of inside its own box. Reply all no longer copies in your own address when mail reaches you through a forward (Gmail's X-Forwarded-For / X-Forwarded-To), and the reply box names the same people.
-- The Stalwart admin area is back: with an admin API key in Settings > About & backup > Stalwart admin, the rail shows Admin (dashboard with metric cards and charts over the last hour, day, week or month; accounts, domains, the delivery queue, DMARC reports, logs, tasks, cluster nodes and roles; server actions). Deleting a queued message asks first (press Delete again), and every action asks before it runs.
-- With Notification duration set to "Until I close them", messages have a close button and a new one replaces the old; importing a Bulwark settings file no longer switches the Inbox to Unread first unless that was chosen there.
-- Settings has 15 pages instead of 23 (Account & addresses, General, Appearance, Accessibility, Notifications, Privacy & security; Reading, Composing, Rules & out of office, Folders; Calendar, Contacts, Files, AI Assistant; About & backup), each setting on one page, and every row shows its real state and does what it says: Group by date shows On like the list, Inbox type works in every layout, Show toolbar labels labels every toolbar button that has room (in conversations too), Density is named Message list density, Notification duration sets how long messages stay, "Underline misspelled words" is back on Composing, and rows that changed nothing are gone. Pages that live on the server say so without one instead of "Loading…", the demo shows its folders, calendars and address books there, and the New template form opens from a button.
-- Archive, delete, move, spam and tags now show a toast with Undo ("3 messages archived · Undo"); Undo, Ctrl+Z or z puts the messages back in their folders (marks and stars on several messages too, and undo send stays on the same Ctrl+Z). Right-click a folder for Mark all as read, New subfolder, Rename, Move to, Empty Trash or Spam and Delete folder (its messages go to Trash), or a tag for Rename, Colour and Delete; rename happens in place (F2 too). Drag messages from the list onto a folder or a tag (also on the folded sidebar) to move or tag them. Ctrl+Z in a text field never undoes a mail action. A message put back by Undo leaves the list if it is deleted or moved elsewhere later, and an Undo the server refuses leaves no stray row.
-- A reply set aside before your sending addresses had loaded is saved again with the right sender once they arrive.
-- Choosing between two sending identities that share one address now sticks: the choice is saved as a change, a draft reopened from Drafts comes back with the identity it was written from, and a recovered draft keeps its identity even after another message was written first.
-- Drafts keep the sender you chose: a parked, recovered or reopened draft finds its identity again even when the list changed (and says so when it is gone), two identities with the same address are no longer mixed up when saving or sending, and typing only in the message text is autosaved again.
-- Drafts are safer: a file still uploading when you move away from a draft is added to it when it arrives, quitting with a set-aside draft no longer hangs, unsaved draft text is kept on this computer until the server has it and offered back after a crash or a forced sign-in (Restore or Discard), and the Calendar, Contacts and Files icon buttons can be reached with Tab and the arrow keys, showing their tooltips.
-- Every icon-only button now has a tooltip with its name and keyboard shortcut ("Archive  E"), shown after a short pause or when the keyboard reaches it; the shortcuts sheet (?) no longer cuts labels or lets keys run into the next column; and writing no longer locks the app: clicking another message, a folder, the search, Compose or another reply keeps the draft (saved, as a chip at the bottom that brings it back as it was), Ctrl+1..4 and Ctrl+K work while writing, and toasts never cover the Send button.
-- Calendar: events that overlap nothing are drawn full width again (only overlapping events share a column); Tasks is the fifth view of the switcher, which no longer disappears (key L); the event details answer invitations (Accept, Maybe, Decline, with a note to the organizer, and the reply goes out as from the mail banner); all-day events are tinted like the others instead of solid colours; right-click an event to open, edit, duplicate, answer, move it to another calendar, give it a colour or delete it, or an empty slot or day to make a new event there (a copy goes to any calendar you can add to and only invites guests of your own meetings; answers are offered only in calendars that let you answer); and every calendar date follows General > Date format region (no more "Thursday 26 November" beside "Friday, November 27"), with en dashes in ranges.
-- Motion in Settings: choosing a page cross-fades the content and glides the list's selection, switches slide, segmented choices glide, dropdowns fade open and shut, hover fills fade, a theme change cross-fades the content (the title row, rail and side pane follow the backdrop's own switch), and the status line fades in and out; Contacts, Files and the Calendar fade when the contact, folder or date shown changes. Nothing moves with Reduce motion.
-- Motion: views, folders, the reading pane, menus and dialogs, hover states and the tab underline now cross-fade or glide (about 100-170 ms), and nothing moves with Reduce motion or Windows animations off. The loading skeletons are built from the real rows (day heading, avatar, sender, subject, preview and time on their lines, all densities) and show only after 150 ms; the first pages of the Inbox, folders with unread mail and pinned folders are kept in memory (6 MB cap) so most folders open at once and refresh behind. The Files grid and the composer's Files picker show skeletons while they load, and hover fades in the folder tree and the rail now run. Switching folders shows the skeleton under the fade (no blank page in between), the skeleton follows the headings and rows of the folder's last known list, and its pulse costs almost no CPU.
-- Archiving or deleting messages closes their rows by sliding the rows below up (several at once too) instead of cross-fading the list; with Reduce motion the rows leave at once.
-- Motion: holding Delete or archiving quickly no longer makes rows jump, removing at the bottom of the list cross-fades, the Calendar fades between its views and shows a placeholder while it loads.
-- Motion: the sticky date heading stays put while a row below it is being archived, and the heading that takes over arrives without a blank band; clicks land on what is drawn.
-- Motion: archiving the only message of a day keeps that day's heading on top until its row has closed, and changing the theme no longer blacks out the title bar and side panes for a moment
-- Drop shadows are a little softer than before (about 70% of the old strength) on the sign-in card, inline composer, popovers, menus, dialogs, tooltips and the right-click menus of text fields and text boxes, the notification centre and the calendar's editor, popovers and task panel, in the light and the dark theme (toasts, the window shadow, the command palette, the settings dropdown and the date pickers of the calendar editor, repeat dialog and task panel keep the old strength).
-- Settings now do what they say. Appearance > Theme has Warm and Cool beside System, Light and Dark, with an accent colour (the brand's terracotta, Windows' accent, a swatch or a colour you type), a corner radius and a menu shadow; the theme, accent and shape apply at once in Mail, Calendar, Contacts, Files and Settings. "Date format region" (day/month, month/day or ISO) orders the dates in the list, the reader and Files, and the 12 or 24 hour time shows in the reader too. "Show tags in the list", "Search in" (all folders or the open folder), "Clear search when switching folders", "Show toolbar labels", "Quick reply" and "Attachment click action" are wired, and changes to what a list row or the sidebar shows apply without reopening the folder. The buttons for Contacts import and export, "Use mdmail for mailto: links" and the update check, download and restart work. Rows that cannot apply to a desktop app (swipe actions, Keep apps loaded, Bento and Nordic styles, hover actions, a Compose button on the rail, and a few others) are no longer shown.
-- Ctrl+K opens a command palette (actions, go-to, folders, contacts, accounts; fuzzy, keyboard driven), ? opens a shortcuts sheet that lists the keys the app really answers (j/k, o, c, Ctrl+1..4, Ctrl+N, F5 and the rest), the avatar menu switches accounts, adds one (Esc goes back) and opens Manage accounts, and the rail bell opens a notification centre (new mail, reminders, errors; mark read, clear, Do not disturb, an unread dot).
-- Calendar: tasks can be edited in the side panel (title, done, due date and time, priority, list, repeat, steps, notes) and the Tasks sidebar lists the task lists; the event editor has a custom repeat dialog, guest chips inside the field and guest suggestions from your contacts; repeating events now count in invitations (cancel, counter proposals) and reminders.
-- Calendar: the Calendar screen is back on the new interface with Day, Week, Month, Agenda and Tasks views, today and previous/next, a mini month, a calendar list with show/hide, an event editor (title, calendar, all day, start and end, repeat, reminders, place, guests, notes), and create, edit, drag to move and delete, asking which events when one repeats.
-- The quoted history of a reply (Gmail, Apple Mail, Thunderbird, Outlook, and "On ... wrote:" in plain text) is folded behind a "••• Show quoted text" toggle in the reader; a click opens it in place.
-- Replies and forwards open under the message in the reading pane (setting replyUnderMessage, on by default), with the list beside them; the expand button opens the full composer, and sending, undo send, scheduling and the send warnings work as before. The composer has a priority button (High or Low adds X-Priority and Importance), and an @ in the body offers the message's people and contacts (recipientMentionsEnabled, mentionAddsRecipientTo); a contact you pick is added to To or Cc.
-- Barbican is now mdmail: a new name, a new icon (a cream envelope with a letter on a brown tile) and new colours (accent #af553b in light, #dc7b53 in dark). The program is mdmail.exe and installs as mdmail; installing it over Barbican replaces barbican.exe, asks a running Barbican to quit first, and removes Barbican's start-at-login, mailto: and notification registrations, so turn "Start at login" and "Use mdmail for mailto: links" on again in Settings. Settings, sign-ins and data now live under mdmail's own names (%APPDATA%\mdmail, %LOCALAPPDATA%\mdmail, Credential Manager entries mdmail/<profile>/<name>) and are not moved from Barbican's by the app. Synced settings and calendar subscriptions on the server keep working. Environment variables are now MDMAIL_* (BARBICAN_* are no longer read).
-- Speed: the message list no longer rebuilds every row when you tick a message, select all, mark messages read or unread, or load more — each changed row updates in place and a load-more adds only the new rows — and sender pictures that stream in now update only the rows they belong to, so a long list stays responsive.
-- Opening a message is faster and the reader no longer jumps while it loads: the body is cleaned and prepared in the background as it is fetched and kept in memory, so opening a message you already saw is instant, and while the next message loads only its header changes — the attachments, the conversation and the banners stay put until the whole message is ready.
-- Speed: switching to Calendar, Contacts or Files no longer re-reads the whole account when the data is already loaded and kept fresh by live updates, so the views appear at once; the calendar expands recurring events only for the visible range on a background thread and lays each day out from a per-day index, and Files builds its folder tree from a parent index.
-- The light renderer (Blitz) is gone. Settings > Reading > "Show email content with" now offers WebView2 and Plain text; if you had chosen the light renderer, messages now show with WebView2. In Files, saved messages (.eml) and HTML files now preview in the same WebView2 view as your mail, with the same protections: the content is cleaned, no scripts run and nothing is loaded from the internet. A message still shows its sender, recipients, date and attachments above the body. Settings > Password & sign-in no longer says "Nothing to manage on this server." for a moment while it is still checking a server that does have account security.
-- AI assistant: in Automatic mode it now asks before deleting mail, moving mail to Trash or removing a filter rule, as it already did before sending.
-- Plugins are gone. Barbican no longer loads plugins, and Settings > Add-ons, the plugin switches and the "Checking…" step after pressing Send are removed; sending works as it did before plugins. The spam score is built in (Settings > Spam Score) and the AI assistant stays. Plugin settings left in your settings file are ignored and dropped the next time Barbican saves your settings.
-- Speed: the app no longer reads and parses its settings file again on every key press, list update and message open. Settings are kept in memory once loaded and updated by every save (the settings page, imports, resets, settings sync, sign-out), and the Windows accessibility settings (high contrast, animations, touch) are read at most every 2 seconds and again whenever the window comes to the front. A settings file that cannot be read is no longer replaced by the defaults: a damaged one is kept beside it (prefs.json.<time>.bad) before anything is saved, and when another program holds it at start Barbican says so and saves nothing that session. The file is now written whole or not at all.
-- Files: images (PNG, JPEG, GIF, WebP, BMP, ICO), text files, HTML files and saved messages (.eml) now open in a preview inside the app, with the previous and next file of the folder (the arrow keys), Open in another app, Download and Close (Escape); a message shows its sender, recipients, date and attachments above its body, which is cleaned like any message and drawn without scripts or remote content. PDF, audio, video and SVG pictures still open in their own apps (an SVG preview would need a separate sandboxed process, which is not built yet), and a file too large to preview (over 50 MB for an image, 20 MB for text, 5 MB for an HTML file) says so, with Open and Download. Only the first 256 KB of a long text file is shown. The folder view now has a list and a grid view, sorting by name, size or date from the column heads (folders always first), "Search this folder", icons by file type, thumbnails of image files (fetched as they scroll into view) and a details panel (type, size, dates, sharing, path, Open, Preview, Download, Star). Settings > Files > Show files as, Default sort, Sort direction, Show file icons, Colored icons, Show thumbnails and Show hidden files (files and folders starting with a dot, hidden by default) now work and sync with your other settings.
-- Notifications and settings: Settings > Notifications > Tone now offers Bulwark's five tones (Beep, Cheerful, Involved, Swift Gesture, Relax), kept under Bulwark's own `notificationSoundChoice`, and new-mail and calendar notifications play the chosen one with the closest sound Windows has built in (Beep = Default, Cheerful = IM, Involved = Mail, Swift Gesture = SMS, Relax = Reminder; Linux plays the nearest freedesktop sound). There is no speaker button and no preview yet, because a notification is the only way this build can play a sound: nothing plays when you pick a tone, the next notification does. Settings > About > Fix problems now has Bulwark's "Refresh cached data": press Refresh twice and it deletes the sender pictures kept on disk, forgets the pictures, verified-brand (BIMI) answers and opened message bodies held in memory, then loads folders, the list, contacts and calendars again from the server. Settings, sign-ins, drafts and the outbox, other profiles, the app lock and the mail view's WebView profile are left alone.
-- Files and downloads: a folder (its Download button or "Download as zip" in its menu), or everything in the folder on screen ("Download all as zip" in the folder menu), now downloads as one .zip with the same folders inside, empty ones included; it is written to disk as the files arrive, with a progress card that can cancel it (up to 4 GB per zip). Uploading a file or folder whose name is taken asks Keep both (the default: "name (1).ext"), Replace (the file keeps its shares; a folder takes the new files in) or Skip, with "Do this for all" when there are more; Cancel stops the whole upload. "New text file" in the folder menu creates an empty text file (new-file.txt), saying at once when the server would refuse the name. Messages saved as .eml are now named like Bulwark's ("date (from-to) subject.eml"), and the Settings > Files > Downloads rows (spaces, lowercase, strip diacritics, collapse separators) now apply to saved messages, attachment downloads and messages forwarded as attachments; "After export" archives or deletes a message once it is saved as .eml.
-- Live updates and notifications: calendars and events, address books and contacts, files and your identities now follow changes made elsewhere (another device, a shared calendar's owner) within a moment, fetching only what changed; when the server cannot tell what changed, the view is loaded again in full. When someone shares a folder, calendar, address book or file folder with you, changes or removes your access, or invites you to, updates or cancels an event, Barbican says so (several changes by one person, or more than three event changes, come as one line) and the shared item appears without a reload. A bell in the rail lists removed shares and cancelled events with an unread count (Mark all read, Clear); the list stays on this computer until the last account signs out.
-- Settings sync: your Barbican settings now follow your account to your other computers. They are kept in your account on the server (your Inbox's metadata, under Barbican's own name, so Bulwark's settings are not touched), pulled when you sign in or switch account and sent a few seconds after you change one. Sign-ins, trusted senders, remote content and avatars, read receipts, the send and delete warnings and confirmations, permanent deletion, the desktop and assistant settings and this computer's window are never synced, and nothing synced from the server can change them. Changes made just before you switch account or sign out still go to that account; signing out of the last account puts the synced settings back to their defaults on this computer. Anyone you share your Inbox with can read the synced settings, and they are kept small (20 KB) to leave room in the Inbox; the row shows why the last sync failed. A change you made here that never reached the server is kept over an older copy; an account that has no copy yet starts from the default settings when another account's are on this computer. Settings > About > Settings sync turns it off; on a server without metadata the row says sync is not available.
-- The Stalwart admin API key is now kept for the server and account it was entered under, and is never sent to another one. A key saved by an earlier version is not used: enter it again in Settings.
-- Out of office now matches Bulwark's: choose who gets the reply (everyone, only your own domains, or only others), forward mail while you are away (the address is saved with "Save forwarding", with an option to keep a copy in the Inbox), write the message as HTML, set start and end with a time, and block your calendar with a busy event for the dates. These settings are stored the way Bulwark stores them, so a reply set in one app shows in the other. Reply templates from an organisation library are not included yet.
-- Out of office: the page no longer freezes when both dates are set, an "&" before a letter such as Ü in the HTML message no longer closes the app, and switching accounts never shows or saves the previous account's reply. A message typed just before "Block my calendar" (or before an edit that is refused) is still sent, what you typed stays on the page when a save fails, editing one date no longer moves the other by an hour on the night the clocks go back, a date alone stays an all-day block where the clocks change at midnight. A hand-written filter whose comment says "Vacation auto-reply" now survives the first out-of-office save of a script Barbican or Bulwark did not write; from the next save on it is taken for the generated auto-reply and dropped, as in Bulwark. Reopening the page while a change is being saved no longer shows (and later sends back) the reply as it was before; a forwarding address saved while forwarding is off stays in the field; forwarding or reply recipients that could not be written to the filters script stay as set and are written with the next change; emptying the HTML message no longer brings it back from the plain text; a date that is not one yet, or an end before the start, is marked at once; and a change on another settings page no longer drops an out-of-office change still waiting to be saved. When switching the reply off reaches the server but not the filters script, the page says the reply is "Still running" and offers "Try again" (it is also retried with the next change). A half-typed forwarding address no longer holds back the rest of a change, the field says when it differs from the stored address, and a reload shows the stored one. Typing a date and time is no longer rewritten while you type, and a calendar event of ours whose times cannot be read is left alone instead of being created again.
-- Settings > Password & sign-in now manages your Stalwart account's security (the page shows only on an account whose server offers it): change the password (the app signs in with the new one at once, and updates the remembered sign-in if you chose to remember it), turn two-step sign-in on (a secret key and setup link to type or copy into an authenticator app, checked with a code before it is switched on) and off, and create and delete app passwords. With "Show advanced settings" it also lists API keys and, for encryption at rest, public keys with the option to turn encryption on with a key (AES-128 or AES-256) or off. A new app password or API key is shown once, with a Copy button that keeps it out of Windows' clipboard history; nothing you type here is saved or logged, and it is all forgotten when you close Settings, sign out or switch account. Deleting, turning encryption on and the like ask you to press twice (not within a double click), and turning encryption on says that Barbican cannot show encrypted mail and that the private key is needed. A password change updates the session and the remembered sign-in only when they used the password you typed (an app password session keeps working; a session with a two-step code signs you out and asks you to sign in again with the new password), and turning two-step sign-in on clears the remembered password when it is the one you typed (the account stays in the account list; starting or switching to it then says why it cannot sign in, and signing in on the form with a password that works without a code, such as an app password, puts it back). There is no QR code yet: use the secret key or the link.
-- Folders: the folder menu (right-click a folder) now has Pin to top, Mute notifications (not for Trash, Spam, Sent or Drafts), Subscribe / Unsubscribe, Counter (default, unread only, unread and total, none), Icon (the same 18 icons as Bulwark), Use as standard folder (Inbox, Drafts, Sent, Trash, Spam, Archive: one folder per role, the old holder loses it first, and moving the Inbox, Sent or Drafts role asks first) and, for a folder with unread mail in its subfolders, "Mark folder and subfolders as read" (batched to your server's limit; a failure part-way keeps what was already marked). Icons, counters and mutes are kept under Bulwark's own setting names (`folderIcons`, `folderCountModes`, `notificationMutes`), so a settings export moves between the apps. Pins and subscriptions are Barbican's own: Bulwark has no folder pin and no subscribe control (it lists every folder and shows nothing for that state), so pins are kept per account in `pinnedFolders` and sort first among their sibling folders, and an unsubscribed folder is listed with its name dimmed. New-mail notifications stay quiet for a muted folder (mail also filed in an unmuted folder still notifies) and for Archive. Pins, mutes and icons are kept on this computer, not on the server, and custom icons show in the Bento theme only (the other themes list folders without icons).
-- Templates: Settings > Composing can now edit an existing template (name, category, subject, body, default To/Cc/Bcc, favourite) and make its body rich text (HTML, cleaned by the same sanitiser as incoming mail). Inserting a template that has {{placeholders}} opens a dialog first, pre-filled with today's date, your name and any {{name:default}} defaults, with an "Insert as written" choice; the composer's Templates menu also has "Save as template..." for the current draft. Templates are stored exactly as Bulwark stores them (your Inbox's metadata, one entry per template, 8 KB at most each), so both apps see the same ones; a server without metadata keeps showing none.
-- Templates: editing a template no longer flattens its rich body or overwrites a newer change made in Bulwark, inserting one into a reply or forward keeps the recipients, and the HTML switch converts the body.
-- Identities: Settings > Account > Your addresses can now add an address (the server decides which ones you may send from), edit one (name, Reply-to, Bcc, signature) and delete one. The primary address and one the server does not mark as deletable cannot be deleted, and a delete asks first. Settings > Composing > Signatures opens the same form. Changes are saved with Save, not while you type, and half-typed input is not thrown away by one click. While a save or delete is on its way the form is read-only and a second click does nothing, so a double click cannot add an address twice. Editing only the name, Reply-to or Bcc leaves the signature exactly as stored. A save made after you switched accounts is refused, so nothing is saved in the wrong account.
-- Identities: Bcc adds a blind copy to every message sent from that address. It goes out with the send only, as an extra recipient of the submission rather than a line in the message. So no draft gets it: not a saved draft, not the draft an undone send brings back, and not one whose sending failed. Your Sent copy does not list it under Bcc, and it is not added twice when the person is already a recipient.
-- Signatures: a signature can be formatted (HTML: bold, links, a picture by web address). Barbican edits the HTML source, removes scripts and the like with the same sanitiser as incoming mail when you save, keeps a plain-text copy next to it, and refuses an edited signature over 2047 bytes, which is Stalwart's limit. The size is measured as the signature would be saved, and the sanitiser's formatting adds some size; a signature you leave unchanged is not sent or measured again. It shows the size from 90% of the limit. With Composing > Plain text only, the signature is edited as text and a formatted version is left as it is. There is no WYSIWYG signature editor, and Bulwark's "Your details" (`signatureDetails`) is not offered: it only fills in organisation signatures set by an admin, which Barbican does not have.
-- Identities: "Set as primary" picks the default sender. It goes first in the composer's From list and in Settings. Otherwise your login's own address comes first, ahead of a group address the server lists before it. The choice is kept per account under Bulwark's key and format (`preferredIdentityIds`), so a settings export carries it.
-- Masked addresses: Settings > Password & sign-in lists your masked addresses (Stalwart `x:MaskedEmail`), ten to a page, on servers that have them. You can copy one, edit its description, turn it off or on, delete it permanently (it asks first), create one for a website, and refresh the list. On servers without them, Stalwart Community among them, the section stays hidden. Every answer is checked: it must be for your account, the list must be read in full, and a delete only counts when the server confirms it. A delete that cannot be confirmed is not retried.
-- Composer: "Use a sub-address…" in the From menu sends from `you+tag@domain`, using the sub-address delimiter set in Settings > Account. It shows a preview, your recent tags and suggestions for the recipients' domains, and "Remove tag" goes back to the plain address. Only the From header changes: the message still goes through the identity.
-- Templates: signing out closes an open "fill in the template" or "Save as template" dialog (they stayed over the sign-in page) and forgets the account's templates and what was typed into them.
-- Removed: printing (Print in the message list's More submenu, the reader toolbar's overflow menu, and the right-click menus of a message in a conversation and of the message text) and "Suggest times" in the event editor, with the Free/Busy label next to each guest. The app lock and sharing mail folders, calendars and address books with other people, both added since 0.2.1, are gone before release; a PIN set with a test build is removed at the next start and the app opens unlocked. Files keeps its Share menu, and what other people share with you still shows in the bell.
-- Phishing: a message you report as phishing keeps its links turned off when you close its source view. Closing the source view used to bring the message back with its links working.
+mdmail brings a redesigned mail experience, an AI assistant, calendar and account improvements, and signed updates.
+
+### Mail
+
+- Messages are grouped into conversations by default; turn grouping off in Settings > Reading.
+- Conversation cards expand in place, fold long threads, show new replies, and offer per-message actions and keyboard navigation.
+- Select messages from their avatars, use row shortcuts and pins, and undo mail actions from the toast or keyboard.
+- Manage folders with pinning, muting, subscriptions, icons, counters, standard roles, nesting, import and export.
+- Manage tags in Settings, including colours and nested tags; optionally show them as a sidebar tree.
+- Drag messages onto folders or tags, and drag folders to reorder or nest them.
+- Copy messages between accounts, with progress and cancellation; All inboxes actions use the owning account.
+- Shared mailboxes appear in the sidebar, with errors shown per account.
+- Search across Mail, Contacts, Calendar and Files with Ctrl+K, and see search matches highlighted in mail.
+- Ctrl+K opens the command palette, ? opens the shortcuts sheet, and Ctrl+Shift+G forwards mail.
+- Open message source, forward or export as EML, save to Files, create sender rules, block senders, or add them to Contacts.
+- Report phishing with Undo; reported messages keep links disabled.
+- Use context menus for links, addresses, pictures, selections and individual conversation messages.
+- Preview exactly what Copy code will copy, including hidden characters and lookalikes, before confirming.
+- See contact photos and optional verified logos, Gravatar photos, website icons, external sender labels and spam-score badges.
+- Open winmail.dat attachments, copy verification codes from message rows, and expand folded quoted history.
+- Choose WebView2 or plain text for mail; the former light renderer has been removed.
+- Trash and Spam retention can delete old mail after you enable it for each account.
+- Mailto links open a draft in the running app or start mdmail.
+- Ctrl+Z in a text field never undoes mail actions; Undo Send retries in the correct account.
+- Printing has been removed.
+
+### Composer
+
+- Compose replies beneath the message or expand them into the full composer; park drafts and return to them later.
+- Opt in to a rich editor with formatting, links, headings, lists and quotes; formatted mail includes a plain-text alternative.
+- Reopen formatted drafts with their formatting, inline images and attachments preserved.
+- Recover locally saved drafts after a crash or sign-in interruption, including drafts from removed accounts.
+- Use spelling suggestions, proofreading navigation and personal dictionaries.
+- Set message priority and classification, and schedule sending for a custom date and time.
+- Accept locally learned greeting and sign-off suggestions with Tab.
+- Use a sub-address from the From menu, with recent tags and recipient-domain suggestions.
+- Email templates, including template editing, placeholder fill and Save as template, have been removed.
+- Drop Explorer files onto Mail to attach them or start a draft.
+- Reply all excludes your own and configured other addresses; replies to your sent mail address the original recipients.
+- Sending after an unconfirmed send asks before creating another copy, and interrupted sends and saves can be recovered or retried.
+
+### AI assistant
+
+- Open the docked assistant from the sidebar or reader, or with Ctrl+Shift+Y; resize it and keep your conversation while reading.
+- Stream formatted answers and tool activity, select and copy responses, and review drafts in the composer.
+- Ask the assistant to work with mail, contacts and calendars, filters, out-of-office replies and display preferences.
+- Run Claude Code through the local bridge and manage account-specific assistant memory in Settings.
+- Configure AI services, models and instructions in Settings, or open quick service and effort controls from the assistant.
+- Use composer writing help to draft, rewrite or translate selected text, with Undo and signature protection.
+- Review sensitive actions before approval, including sending, deleting, folder changes, filters and saved memory.
+- Raw JMAP is read-only; named tools request approval for moves, reassignments and deletions, and opening mail from chat leaves read receipts to you.
+- Assistant links use mail's phishing checks and ask before opening unverifiable destinations; configured AI keys are redacted and protected from sends.
+- Screen readers can navigate the transcript and review approvals; focused prompts and selections are preserved while streaming.
+
+### Calendar
+
+- Use Day, Week, Month, Agenda and Tasks views to create, edit, move and delete events and recurring series.
+- Edit tasks, due times, priorities, lists, repeats, steps and notes; turn Tasks off in Calendar settings.
+- Answer invitations with a note, remove cancelled meetings, and apply counter proposals.
+- Import selected events from an ICS file or URL, review up to 20,000 events, and retry failed or uncertain imports.
+- Subscribe to web calendars, refresh or edit subscriptions, and unsubscribe from their menus.
+- Edit custom recurrence rules, split supported series from an occurrence, and recover interrupted splits.
+- Resize events by dragging their edges and use event menus to duplicate, move, colour or delete them.
+- Calendar display settings control visible hours, working days, colours, scrolling, hover previews and week numbers.
+- Reminders work across signed-in accounts; drag Explorer files into Calendar.
+- Suggest times and guest Free/Busy labels have been removed.
+
+### Contacts
+
+- Contact details link to related people, mail and upcoming events, with a chooser for duplicate names and creation of missing contacts.
+- Import and export contacts, including structured addresses and relationships in vCards.
+- Drag Explorer files onto Contacts, and keep unsaved edits when changing accounts or reconnecting.
+
+### Settings/accounts
+
+- Settings are reorganized into 15 pages with working controls and search.
+- Discover a JMAP server from an email address, or sign in to Stalwart with a username and explicit server.
+- Account storage now uses separate login IDs: sign in again; previous account files remain in a dated local backup.
+- Manage saved accounts, including removing a broken login without connecting to its server.
+- Add, edit and remove sending addresses, choose a primary identity, and configure Reply-to, Bcc and signatures.
+- Identity Bcc is an extra send recipient, omitted from drafts and the Sent Bcc line and never added twice.
+- Configure formatted HTML signatures and identify other addresses to exclude from replies.
+- On supported Stalwart servers, manage passwords, two-step sign-in, app passwords, API keys, encryption at rest and masked addresses.
+- Create, edit, reorder and preview mail rules; configure out-of-office replies, forwarding and reply templates.
+- Sync supported settings through your account, with device and security preferences kept local.
+- Sync excludes sign-ins, trusted senders, remote content, read receipts, warnings, desktop and assistant settings, and window state; it is limited to 20 KB and resets synced settings at last sign-out.
+- Choose themes, accent colour, corners, menu shadows, text size, density, date and time formats, and notification tones.
+- Five notification tones map to Windows sounds; there is no preview, and the selected tone plays on the next notification.
+- Use the notification centre for mail, reminders and notices, with Do not disturb, history and mark-read controls.
+- Configure mail reading, reply, folder, calendar and file preferences, desktop notifications and mailto registration.
+- Refresh cached data from About to reload server data and clear cached pictures and message bodies.
+- Use the Stalwart admin dashboard with a key scoped to server and account; keys saved by earlier versions must be re-entered.
+- Plugins, app lock, and controls for sharing mail folders, calendars and address books have been removed.
+
+### Updates/packaging
+
+- Barbican is now mdmail, with a new name, icon, colours, executable and installation paths.
+- Installing over Barbican replaces its executable; re-enable start at login and mailto registration in Settings.
+- Local Barbican settings, including device preferences, sign-ins and data are not automatically moved to mdmail; server-synced settings remain available.
+- On the default profile, automatic signed update checks run at startup and every four hours when enabled.
+- Settings > About can install a verified update now or at the next start; installation waits if mdmail Setup is already running.
+
+### Fixes
+
+- Drafts, attachments, inline images, sender identities and formatting survive saves, Undo, recovery and account changes more reliably.
+- Mail Undo and permanent deletion respect later changes, original folders, account ownership and server confirmations.
+- Contact and calendar edits protect concurrent changes, and interrupted recurring-event splits can be reviewed and recovered.
+- Settings, account switches and sign-out preserve unsaved work and avoid applying changes to the wrong account.
+- Reader, composer and assistant links, selections, focus and keyboard shortcuts work more reliably, including with screen readers and IMEs.
+- Narrow windows use a full-width reader and accessible overflow menus; layouts and pending assistant approvals survive resizing.
+- Views, menus and theme changes animate more smoothly and respect reduced-motion settings; loading and cached views are faster.
+- One-line text fields support selection, editing menus and Undo/Redo; icon buttons show accessible tooltips.
+- Files supports list and grid views, thumbnails, search, sorting, previews, ZIP downloads, multi-select actions, upload conflict choices and Undo.
+- Files previews follow mail link protections, show download progress and can be navigated with the keyboard.
+- Files previews PDFs in-app with WebView2; image, PDF and EML previews are limited to 50 MiB, text to 20 MiB and HTML to 5 MiB, with 256 KiB shown for text.
+- Files offers Show hidden files; Get public link has been removed.
+- Saved EML names include date, sender, recipient and subject and follow Downloads filename rules; After export can archive or delete the message.
+- Mail, Calendar, Contacts and Files refresh changes from the server and preserve data when connections or saves fail.
 
 ## 0.2.1 — 2026-11-24
 
