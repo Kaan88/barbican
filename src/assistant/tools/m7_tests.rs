@@ -20,16 +20,24 @@ fn delete_cards_show_every_subject_before_any_write() {
     for i in 0..12 {
         let id = format!("review{i:02}");
         let subject = format!("Review subject {i:02}");
-        store = store.email("a", fake::email(&id, "work", "a@example.test", "b@example.test", &subject,
-            "2026-11-30T00:00:00Z", "", &[]));
+        let mut message = fake::email(&id, "work", "a@example.test", "b@example.test", &subject,
+            "2026-11-30T00:00:00Z", "", &[]);
+        if i == 11 { message["keywords"]["$phishing"] = json!(true); }
+        store = store.email("a", message);
         ids.push(fake::message(&id));
     }
     let host = Arc::new(fake::TestHost::new(false));
     let ctx = context(&store, Actions::Auto, host.clone());
-    for permanent in [false, true] {
-        run(&ctx, "delete_messages", json!({"ids": ids, "permanent": permanent})).unwrap();
+    for (tool, args) in [
+        ("delete_messages", json!({"ids": ids, "permanent": false})),
+        ("delete_messages", json!({"ids": ids, "permanent": true})),
+        ("delete_folder", json!({"folder": "Clients"})),
+    ] {
+        let outcome = run(&ctx, tool, args).unwrap();
+        assert!(outcome.mail_sources.messages.iter().any(|(id, verdict)| {
+            id.id == "review11" && *verdict == Some(true)
+        }), "{tool} should observe the flagged message even if the user declines");
     }
-    run(&ctx, "delete_folder", json!({"folder": "Clients"})).unwrap();
     let cards = host.asked();
     assert_eq!(cards.len(), 3);
     for card in &cards {

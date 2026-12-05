@@ -1991,7 +1991,7 @@ pub(super) struct DeleteReview {
 
 pub(super) fn delete_review(ctx: &Ctx, t: &Target, ids: &[String], pin_memberships: bool) -> Result<DeleteReview, String> {
     let mut review = DeleteReview { memberships: Vec::new(), lines: Vec::with_capacity(ids.len()) };
-    let mut properties = vec!["id", "subject"];
+    let mut properties = vec!["id", "subject", "keywords"];
     if pin_memberships { properties.push("mailboxIds"); }
     for chunk in ids.chunks(t.client.max_get()) {
         let rows = t.get(ctx, "Email/get", json!({"ids": chunk, "properties": properties}))?;
