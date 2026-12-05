@@ -146,7 +146,11 @@ pub fn setting_changed(key: &str, on: bool, by_user: bool) -> Result<(), String>
             let plan = platform::autostart_plan(on, &platform::launcher_path());
             platform::apply_autostart(&plan, by_user)?;
         }
-        "desktop.updateChannel" | "desktop.autoUpdate" if on => updater::check(false),
+        "desktop.updateChannel" if on => {
+            updater::channel_changed();
+            updater::check(false);
+        }
+        "desktop.autoUpdate" if on => updater::check(false),
         _ => {}
     }
     Ok(())

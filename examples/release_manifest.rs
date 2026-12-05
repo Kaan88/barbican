@@ -1,9 +1,9 @@
 //! Release tool (run by .github/workflows/release.yml):
 //!
 //!   cargo run --release --example release_manifest -- <version> <dist-dir> <download-base-url> <notes-url>
-//!       writes <dist-dir>/<channel>.json and, when MDMAIL_UPDATE_SIGNING_KEY (base64 32-byte
-//!       Ed25519 seed) is set, <channel>.json.sig, plus SHA256SUMS for every file in the folder.
-//!       A stable release writes both stable.json and beta.json (beta testers get it too).
+//!       writes <dist-dir>/<channel>.json and SHA256SUMS for files in the folder.
+//!       When signed updates are configured, requires the feed, public key and signing seed,
+//!       then writes and verifies each detached signature. Stable releases cover both channels.
 //!   cargo run --release --example release_manifest -- msi-version <tag>
 //!       prints the MSI ProductVersion for a tag (1.2.0-beta.1 -> 1.2.301, 1.2.0 -> 1.2.999).
 //!   cargo run --release --example release_manifest -- keygen
@@ -34,6 +34,10 @@ fn main() {
     }
     if args.len() < 4 { eprintln!("usage: release_manifest <version> <dist-dir> <base-url> <notes-url> | keygen"); std::process::exit(2); }
     let (version, dir, base, notes) = (&args[0], std::path::Path::new(&args[1]), args[2].trim_end_matches('/'), &args[3]);
+    let feed = std::env::var("MDMAIL_UPDATE_FEED").unwrap_or_default();
+    let pubkey = std::env::var("MDMAIL_UPDATE_PUBKEY").unwrap_or_default();
+    let seed = std::env::var("MDMAIL_UPDATE_SIGNING_KEY").unwrap_or_default();
+    let signed = checked(release_signing(&feed, &pubkey, &seed));
     let mut files: Vec<_> = std::fs::read_dir(dir).expect("dist dir").flatten().filter(|e| e.path().is_file()).map(|e| e.path()).collect();
     files.sort();
     let mut sums = String::new();
@@ -49,16 +53,25 @@ fn main() {
         }
     }
     std::fs::write(dir.join("SHA256SUMS"), &sums).expect("write sums");
-    let key = std::env::var("MDMAIL_UPDATE_SIGNING_KEY").ok().filter(|k| !k.trim().is_empty());
     for channel in channels_for(version) {
         let body = build(version, channel, notes, &assets);
         std::fs::write(dir.join(format!("{channel}.json")), &body).expect("write manifest");
-        match &key {
-            Some(k) => {
-                std::fs::write(dir.join(format!("{channel}.json.sig")), sign(k, body.as_bytes()).expect("sign")).expect("write sig");
-                println!("signed {channel}.json with {} asset(s)", assets.len());
-            }
-            None => println!("MDMAIL_UPDATE_SIGNING_KEY not set: {channel}.json written unsigned (apps will not accept it)"),
+        if signed {
+            std::fs::write(dir.join(format!("{channel}.json.sig")), checked(sign(&seed, body.as_bytes()))).expect("write sig");
+            println!("signed {channel}.json with {} asset(s)", assets.len());
+        } else {
+            println!("{channel}.json written unsigned because signed updates are not configured");
         }
     }
+    if signed {
+        checked(verify_release_signatures(version, dir, &pubkey));
+        println!("verified all update manifest signatures against MDMAIL_UPDATE_PUBKEY");
+    }
+}
+
+fn checked<T>(result: Result<T, String>) -> T {
+    result.unwrap_or_else(|message| {
+        eprintln!("release_manifest: {message}");
+        std::process::exit(1);
+    })
 }

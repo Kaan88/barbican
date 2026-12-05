@@ -33,9 +33,11 @@ Hub and mdmail's signed updater both use the release's per-user Inno Setup insta
    ```
 
    The feed serves `stable.json`, `beta.json` and their corresponding `.json.sig` files.
-   Stable releases publish both channels. If you later want beta clients to pick up
-   prereleases, use a public feed that you update for each channel and set its URL template
-   before building the clients. GitHub's latest release URL follows stable releases.
+   Before publishing, the workflow requires the signing secret to match the configured
+   public key and verifies the detached signatures against that key. Stable releases
+   require both signatures. A prerelease requires its beta signature. If you later want
+   beta clients to pick up prereleases, update a public feed for each channel and set
+   its URL template before building the clients. GitHub's latest release URL follows stable releases.
    Signed manifests expire after 180 days. Publish newer signed manifests before expiry
    if you want existing clients to keep checking.
 
@@ -83,6 +85,8 @@ for a package mirror serving `<base>/<tag>/<file>`.
 - When a subsequent newer signed release is available, use **Settings → About → Check now**
   in the default profile of the Inno install. Confirm About shows the signed download is
   ready to install, then exercise the in-app install separately from the Hub install.
+  The app confirms the selected channel's current signed offer before starting setup.
+  If the feed is temporarily unreachable, the install can be retried when it is reachable.
 
 ## Optional signing
 

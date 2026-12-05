@@ -94,6 +94,45 @@ pub fn public_key(seed_b64: &str) -> Result<String, String> {
     Ok(b64.encode(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes()))
 }
 
+/// Verify the detached signature over the exact manifest bytes with the app's public key.
+pub fn verify_signature(bytes: &[u8], sig_b64: &str, pubkey_b64: &str) -> Result<(), String> {
+    use base64::Engine;
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let key: [u8; 32] = b64.decode(pubkey_b64.trim()).map_err(|_| "bad public key")?.try_into().map_err(|_| "bad public key")?;
+    let key = VerifyingKey::from_bytes(&key).map_err(|_| "bad public key")?;
+    let sig: [u8; 64] = b64.decode(sig_b64.trim()).map_err(|_| "bad signature")?.try_into().map_err(|_| "bad signature")?;
+    key.verify_strict(bytes, &Signature::from_bytes(&sig)).map_err(|_| "The update's signature does not match.".into())
+}
+
+/// Unsigned releases are allowed when in-app update configuration is entirely absent.
+pub fn release_signing(feed: &str, pubkey: &str, seed: &str) -> Result<bool, String> {
+    let (feed, pubkey, seed) = (feed.trim(), pubkey.trim(), seed.trim());
+    if feed.is_empty() && pubkey.is_empty() && seed.is_empty() { return Ok(false); }
+    if feed.is_empty() || pubkey.is_empty() || seed.is_empty() {
+        return Err("Signed updates require MDMAIL_UPDATE_FEED, MDMAIL_UPDATE_PUBKEY and the MDMAIL_UPDATE_SIGNING_KEY secret.".into());
+    }
+    if public_key(seed)? != pubkey {
+        return Err("MDMAIL_UPDATE_SIGNING_KEY does not match MDMAIL_UPDATE_PUBKEY.".into());
+    }
+    Ok(true)
+}
+
+/// Reopen and verify the exact artifacts that the publish job will upload.
+pub fn verify_release_signatures(version: &str, dir: &std::path::Path, pubkey: &str) -> Result<(), String> {
+    for channel in channels_for(version) {
+        let name = format!("{channel}.json");
+        let body = std::fs::read(dir.join(&name)).map_err(|e| format!("{name}: {e}"))?;
+        let sig = std::fs::read_to_string(dir.join(format!("{name}.sig"))).map_err(|e| format!("{name}.sig: {e}"))?;
+        verify_signature(&body, &sig, pubkey).map_err(|e| format!("{name}.sig: {e}"))?;
+        let fields: Value = serde_json::from_slice(&body).map_err(|e| format!("{name}: {e}"))?;
+        if fields["channel"] != *channel || fields["version"] != version.trim_start_matches('v') {
+            return Err(format!("{name} does not match release {version} and channel {channel}."));
+        }
+    }
+    Ok(())
+}
+
 // Fixed public test fixture. Never use it for a release.
 #[cfg(test)]
 pub(crate) const TEST_SIGNING_SEED: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
@@ -101,6 +140,44 @@ pub(crate) const TEST_SIGNING_SEED: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRob
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_updates_require_the_matching_signing_secret() {
+        let feed = "https://example.org/{channel}.json";
+        let pubkey = public_key(TEST_SIGNING_SEED).unwrap();
+        assert_eq!(release_signing("", "", ""), Ok(false));
+        assert!(release_signing(feed, &pubkey, " ").unwrap_err().contains("MDMAIL_UPDATE_SIGNING_KEY"));
+        assert!(release_signing(feed, "wrong key", TEST_SIGNING_SEED).unwrap_err().contains("does not match"));
+        assert_eq!(release_signing(feed, &pubkey, TEST_SIGNING_SEED), Ok(true));
+    }
+
+    #[test]
+    fn publish_requires_each_expected_signature_over_exact_artifact_bytes() {
+        let dir = std::env::temp_dir().join(format!("mdmail-release-sigs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pubkey = public_key(TEST_SIGNING_SEED).unwrap();
+        let write = |version, channel| {
+            let body = build(version, channel, "", &[]);
+            let sig = sign(TEST_SIGNING_SEED, body.as_bytes()).unwrap();
+            std::fs::write(dir.join(format!("{channel}.json")), body).unwrap();
+            std::fs::write(dir.join(format!("{channel}.json.sig")), sig).unwrap();
+        };
+        write("v2.0.0", "stable");
+        write("v2.0.0", "beta");
+        assert_eq!(verify_release_signatures("v2.0.0", &dir, &pubkey), Ok(()));
+        for channel in ["stable", "beta"] {
+            let sig = dir.join(format!("{channel}.json.sig"));
+            std::fs::remove_file(sig).unwrap();
+            assert!(verify_release_signatures("v2.0.0", &dir, &pubkey).unwrap_err().contains(&format!("{channel}.json.sig")));
+            write("v2.0.0", channel);
+        }
+        std::fs::write(dir.join("beta.json"), b"changed after signing").unwrap();
+        assert!(verify_release_signatures("v2.0.0", &dir, &pubkey).unwrap_err().contains("signature does not match"));
+        write("v2.0.1-beta.1", "beta");
+        std::fs::remove_file(dir.join("stable.json.sig")).unwrap();
+        assert_eq!(verify_release_signatures("v2.0.1-beta.1", &dir, &pubkey), Ok(()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn keys_and_channels() {

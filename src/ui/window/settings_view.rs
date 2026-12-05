@@ -696,7 +696,7 @@ impl Shell {
             "desktop.update.restart" => {
                 match crate::updater::install_now() {
                     Ok(()) => self.quit(cx),
-                    Err(e) => self.status = e,
+                    Err(e) => { self.status = e; self.refresh_update_settings(cx); }
                 }
             }
             k if k.starts_with("server.") => {

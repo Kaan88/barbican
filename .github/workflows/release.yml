@@ -21,7 +21,8 @@
 #                                         https://github.com/Kaan88/mdmail/releases/latest/download/{channel}.json
 #   vars.MDMAIL_UPDATE_ASSET_BASE       optional package mirror at <base>/<tag>/<file>;
 #                                         defaults to this public release's asset URLs
-# Signed manifests expire after 180 days. Set the signing key, public key and feed together.
+# Signed manifests expire after 180 days. The release job requires all three signing settings
+# when any is configured and verifies the required detached signatures before publishing.
 #
 # Optional release settings:
 #   vars.MDMAIL_RELEASES_URL            page "Download" opens
@@ -223,7 +224,7 @@ jobs:
           $n = & ./tools/changelog-notes.ps1 -Version $v -Out "dist/release-notes-$v.md"
           if ($LASTEXITCODE) { exit 1 }
           Get-Content "dist/release-notes-$v.md"
-      - name: Checksums and signed update manifest
+      - name: Write checksums and verify signed update manifests
         env:
           MDMAIL_UPDATE_SIGNING_KEY: ${{ secrets.MDMAIL_UPDATE_SIGNING_KEY }}
           ASSET_BASE: ${{ vars.MDMAIL_UPDATE_ASSET_BASE }}
@@ -235,6 +236,8 @@ jobs:
           else base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
           fi
           notes="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+          # The tool reopens and verifies both stable/beta signatures for a stable tag
+          # (beta only for a prerelease). Its failure stops the job before publication.
           cargo run --release --example release_manifest -- "${GITHUB_REF_NAME}" dist "$base" "$notes"
           cat dist/SHA256SUMS
       - name: hub.txt (for Hub), written from the uploaded files and checked

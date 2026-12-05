@@ -26,7 +26,7 @@ fn signed_update_stages_without_running_setup() {
     let public_key = release::public_key(TEST_SIGNING_SEED).unwrap();
     let digest = format!("{:x}", Sha256::digest(PAYLOAD));
 
-    for case in ["signature", "hash", "size", "valid"] {
+    for case in ["signature", "hash", "size", "valid", "wrong-channel", "withdrawn", "superseded", "deferred-hash"] {
         let dir = root.0.join(case);
         let feed = dir.join("feed");
         std::fs::create_dir_all(&feed).unwrap();
@@ -45,7 +45,12 @@ fn signed_update_stages_without_running_setup() {
         std::fs::write(feed.join("stable.json.sig"), sig).unwrap();
         std::fs::write(feed.join(SETUP), PAYLOAD).unwrap();
 
-        let requests = if case == "signature" { 2 } else { 3 };
+        let requests = match case {
+            "wrong-channel" => 0,
+            "signature" | "withdrawn" => 2,
+            "valid" => 5,
+            _ => 3,
+        };
         let server = std::thread::spawn(move || {
             for stream in listener.incoming().take(requests) {
                 let mut stream = stream.unwrap();
@@ -82,9 +87,28 @@ fn signed_update_stages_without_running_setup() {
 
 fn check_and_assert(case: &str) {
     assert!(!enabled(), "the test profile must never install");
-    run_check();
+    if case == "wrong-channel" || case == "withdrawn" {
+        let (version, channel) = if case == "wrong-channel" { ("99.0.0-beta.1", "beta") } else { ("98.0.0", "stable") };
+        let old = stage(version, channel, PAYLOAD, true);
+        assert!(!on_start());
+        assert!(Pending::load().is_none());
+        assert!(!Path::new(&old.path).exists());
+        return;
+    }
+
+    let previous = match case {
+        "superseded" => Some(stage("98.0.0", "stable", PAYLOAD, true)),
+        "deferred-hash" => {
+            let previous = stage(VERSION_OFFERED, "stable", &vec![b'x'; PAYLOAD.len()], false);
+            assert!(!on_start());
+            assert_eq!(Pending::load(), Some(previous.clone()), "startup must defer package verification");
+            Some(previous)
+        }
+        _ => None,
+    };
+    run_check(channel());
     let status = state().status;
-    if case != "valid" {
+    if matches!(case, "signature" | "hash" | "size") {
         let expected = match case {
             "signature" => "The update's signature does not match.",
             "hash" | "size" => "The download does not match the signed manifest.",
@@ -103,8 +127,14 @@ fn check_and_assert(case: &str) {
     assert_eq!(std::fs::read(&package).unwrap(), PAYLOAD);
     assert_eq!(pending.sha256, format!("{:x}", Sha256::digest(PAYLOAD)));
     assert!(pending_path_ok(&package, &updates_dir(), "Inno"));
+    assert_eq!(pending.version, VERSION_OFFERED);
+    assert_eq!(pending.channel, "stable");
     assert!(!pending.approved);
-    assert_eq!(start_action(Some(&pending), VERSION, sha256_file), StartAction::Nothing);
+    if let Some(previous) = previous {
+        assert!(!Path::new(&previous.path).exists());
+        return;
+    }
+    assert_eq!(install_action(Some(&pending), channel()), Ok(StartAction::Nothing));
     assert!(!on_start());
     assert_eq!(Pending::load(), Some(pending.clone()));
 
@@ -112,11 +142,21 @@ fn check_and_assert(case: &str) {
     pending.save().unwrap();
     let approved = Pending::load().unwrap();
     assert_eq!(approved, pending);
-    assert_eq!(start_action(Some(&approved), VERSION, sha256_file), StartAction::Install);
-
-    std::fs::write(&package, b"changed after download").unwrap();
-    assert_eq!(start_action(Some(&approved), VERSION, sha256_file), StartAction::Discard);
+    // Preserve the signed size so startup must catch the changed hash before launching.
+    std::fs::write(&package, vec![b'x'; PAYLOAD.len()]).unwrap();
     assert!(!on_start());
     assert!(Pending::load().is_none());
     assert!(!package.exists());
+}
+
+fn stage(version: &str, channel: &str, bytes: &[u8], approved: bool) -> Pending {
+    let path = updates_dir().join(version).join("staged.exe");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let pending = Pending {
+        version: version.into(), channel: channel.into(), path: path.display().to_string(),
+        sha256: format!("{:x}", Sha256::digest(PAYLOAD)), kind: "Inno".into(), approved,
+    };
+    pending.save().unwrap();
+    pending
 }
