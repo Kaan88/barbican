@@ -643,3 +643,10 @@ pub fn message(id: &str) -> Value {
     json!({"id": id, "account": "a", "login": LOGIN})
 }
 
+pub fn with_clean_sources(mut outcome: super::Outcome, ids: &[&str]) -> super::Outcome {
+    outcome.mail_sources.messages.extend(ids.iter().map(|id| (
+        super::mail::MessageId { login: LOGIN.into(), account: "a".into(), id: (*id).into() }, Some(false)
+    )));
+    outcome
+}
+

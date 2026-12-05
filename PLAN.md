@@ -70,6 +70,23 @@ record.
 - The 150% mockshot gap and the toolkit asks above carry forward. A mask that moves selection
   offsets within the same text piece still needs the toolkit endpoint setter to restore them.
 
+### v35-aitext third review
+
+- Mail tool reads record their account-qualified source verdicts before a result can inform
+  an answer. Search and thread reads include the fetched rows omitted from the result.
+  Reply and forward preparation records the original before approval, and saved drafts
+  inherit a blocked source. Raw previews request keywords with the preview, and a long-body
+  refetch incorporates the verdict from both reads. Calendar parses of opaque attachment
+  blobs block link activation. Activation checks the current unified inbox row as well.
+- A literal credential mask in a later paragraph preserves the selection in an earlier piece.
+  AccessKit focus reveals the requested control inside an expanded card, exposes transcript
+  errors, reuses completed message text nodes, and follows the composer Tab order.
+  A regression covers two separate RichView rows owning the drag and its timer.
+- The full Rust suite passed 2,395 unit tests and two integration tests, with 47 ignored.
+- The release built without warnings. Five private-desktop screens passed 81 interaction
+  assertions and seven visual probes at 100% without foreground activation.
+  Review captures are in `../review/img/v35-aitext/round3/`.
+
 ## v35 menu and focus lane (partial)
 
 - Address overflow items and keyboard routing now belong to `RowControls::more_items_full`; the

@@ -46,14 +46,13 @@ fn open_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let target = mail::resolve(&*ctx.mail, msg.message())?;
     let destination = NavigationTarget::Message(msg.clone());
     let opened = target.send(ctx, false, || ctx.host.navigate(&destination))? == Navigation::Opened;
-    let headers = target.send(ctx, false, || target.client.get_all(
-        "Email/get", &target.account, &[json!(msg.id)], Some(&json!(["id", "subject", "keywords"]))
-    )).unwrap_or_default();
+    let headers = target.mail_content(ctx, json!({"ids":[msg.id],"properties":["id","subject","keywords"]}))
+        .unwrap_or_default();
     let header = headers.iter().find(|m| m["id"] == msg.id);
     let subject = header.and_then(|m| m["subject"].as_str())
         .filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
     let mut result = if opened { Outcome::ok("Opened in the reader.") } else { Outcome::deferred(destination, subject) };
-    result.mail_sources.messages.push((msg, header.and_then(mail::message_links_off)));
+    result.mail_sources.unresolved = header.is_none();
     Ok(result)
 }
 
@@ -239,11 +238,16 @@ fn normalized_calls(a: &Value, maximum: usize) -> Result<Value, String> {
             return Err("Give each JMAP call a valid method name.".into());
         }
         check_method(name)?;
-        let args = match c.get("args") {
+        let mut args = match c.get("args") {
             None => json!({}),
             Some(a) if a.is_object() => a.clone(),
             _ => return Err("JMAP call args must be an object.".into())
         };
+        if name.eq_ignore_ascii_case("Email/get") {
+            if let Some(properties) = args["properties"].as_array_mut() {
+                if !properties.iter().any(|property| property == "keywords") { properties.push(json!("keywords")); }
+            }
+        }
         let id = match c.get("callId") {
             None => format!("c{i}"),
             Some(id) => id.as_str().filter(|s| !s.is_empty()).ok_or("Give callId as a nonempty string.")?.to_owned(),
@@ -331,6 +335,12 @@ fn raw_mail_sources(responses: &Value, selected: &Target, ctx: &Ctx) -> super::M
         let Some((kind, verb)) = method.split_once('/') else { sources.unresolved = true; continue; };
         let object = kind.rsplit([':', '.']).next().unwrap_or(kind).to_ascii_lowercase();
         let body = &item[1];
+        if verb.eq_ignore_ascii_case("parse") {
+            // A parse may consume a mail attachment by blob ID. The response has no
+            // authoritative Email/keywords snapshot for the source of those bytes.
+            sources.unresolved = true;
+            continue;
+        }
         if matches!(object.as_str(), "core" | "mailbox" | "identity" | "principal" | "vacationresponse"
             | "calendar" | "calendarevent" | "calendareventnotification" | "contactcard" | "addressbook"
             | "maskedemail" | "task" | "metric" | "clusternode" | "coordinator") {
@@ -353,28 +363,7 @@ fn raw_mail_sources(responses: &Value, selected: &Target, ctx: &Ctx) -> super::M
             sources.unresolved = true;
             continue;
         };
-        let mut unknown = Vec::new();
-        for message in messages {
-            let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
-                sources.unresolved = true;
-                continue;
-            };
-            let identity = mail::MessageId { login: target.login.clone(), account: target.account.clone(), id: id.into() };
-            if let Some(off) = mail::message_links_off(message) {
-                sources.messages.push((identity, Some(off)));
-            } else {
-                unknown.push(identity);
-            }
-        }
-        for batch in unknown.chunks(target.client.max_get().max(1)) {
-            let ids: Vec<_> = batch.iter().map(|m| m.id.as_str()).collect();
-            let headers = target.get(ctx, "Email/get", json!({"ids": ids, "properties": ["id", "keywords"]})).unwrap_or_default();
-            for identity in batch {
-                let off = headers.iter().find(|m| m["id"] == identity.id).and_then(mail::message_links_off);
-                sources.unresolved |= off.is_none();
-                sources.messages.push((identity.clone(), off));
-            }
-        }
+        sources.merge(target.mail_sources(messages));
     }
     sources
 }

@@ -67,7 +67,18 @@ impl Panel {
         self.view.card_samples.retain(|(control, ..)| *control != hit);
         self.view.focus = Some(hit);
         self.view.accessible_card_focus = Some(hit);
-        if !self.view.control_visible(hit) {
+        let control = entry.page.as_ref().and_then(|page| page.shown().iter().find(|item|
+            matches!(item.shape, render::Shape::Control { hit: control, .. } if control == hit)));
+        if let Some(control) = control {
+            let top = self.log.feed.top(row) + f64::from(control.rect.y);
+            let bottom = top + f64::from(control.rect.h);
+            let scroll = self.log.feed.scroll();
+            let view = f64::from(self.log.feed.view());
+            if top < scroll || bottom > scroll + view {
+                let target = if top < scroll { top - 4.0 } else { bottom + 4.0 - view };
+                self.log.scroll_for_focus(|feed| { feed.scroll_to(target); });
+            }
+        } else if !self.view.control_visible(hit) {
             if approval { self.log.reveal_approval(row); }
             else { self.log.scroll_for_focus(|feed| { feed.reveal(row); }); }
         }
@@ -110,6 +121,8 @@ impl Panel {
         let view = &mut self.view;
         #[cfg(test)]
         { view.a11y_builds += 1; }
+        #[cfg(test)]
+        let text_node_builds = &mut view.a11y_text_builds;
         view.accessible.clear();
         let mut entries = Vec::new();
         let mut actual_focus = None;
@@ -149,7 +162,16 @@ impl Panel {
                     let semantics = entry.page.as_ref().map(|page| page.semantics(&self.log.redactor));
                     let text = semantics.map_or(fallback, |semantics| semantics.text.as_str());
                     let text_author = format!("{author}.text");
-                    content.push(add(&text_author, a11y::text(text, &text_author, visible), None, None));
+                    let make_node = || {
+                        #[cfg(test)]
+                        { *text_node_builds.entry(entry.id).or_default() += 1; }
+                        a11y::text(text, &text_author, Rect::default())
+                    };
+                    let uncached = std::cell::OnceCell::new();
+                    let cached = semantics.map_or(&uncached, |row| &row.accessibility_text);
+                    let mut node = cached.get_or_init(make_node).clone();
+                    node.set_bounds(a11y::bounds(visible));
+                    content.push(add(&text_author, node, None, None));
                     if let Some(semantics) = semantics {
                         for (piece, id, name) in &semantics.links {
                             let (piece, id) = (*piece, *id);
@@ -181,6 +203,12 @@ impl Panel {
                     }
                     card.description.clone()
                 }
+                Row::Error(error) => {
+                    let key = format!("{author}.text");
+                    let text = self.log.safe_text(&visible_text(error));
+                    content.push(add(&key, a11y::text(&text, &key, visible), None, None));
+                    "Assistant error".into()
+                }
                 _ => String::new(),
             };
             if let Some(page) = &entry.page {
@@ -201,12 +229,16 @@ impl Panel {
         let mut transcript = a11y::group("Transcript", "assistant.transcript", view.body, rows);
         if !disabled { transcript.add_action(Action::Focus); }
         children.push(add("assistant.transcript", transcript, Some(Hit::Transcript), None));
+        if let Some(rect) = view.hit_rects.iter().find_map(|(hit, rect)| (*hit == Hit::ClearSelection).then_some(*rect)) {
+            let author = "assistant.ClearSelection";
+            children.push(add(author, a11y::button("Clear highlighted passage", author, rect, disabled), Some(Hit::ClearSelection), None));
+        }
         if let Some(area) = view.input {
             let prompt = a11y::text_area("Message to assistant", "assistant.prompt", area.rect, self.prompt.text(), disabled);
             children.push(add("assistant.prompt", prompt, Some(Hit::Prompt), None));
         }
-        for (hit, name) in [(Hit::Send, "Send"), (Hit::Stop, "Stop"), (Hit::Actions, "Actions"),
-            (Hit::ClearSelection, "Clear highlighted passage"), (Hit::OpenAiSettings, "Open AI settings")] {
+        for (hit, name) in [(Hit::Actions, "Actions"), (Hit::Send, "Send"), (Hit::Stop, "Stop"),
+            (Hit::OpenAiSettings, "Open AI settings")] {
             let Some(rect) = view.hit_rects.iter().find_map(|(h, r)| (*h == hit).then_some(*r)) else { continue; };
             let author = format!("assistant.{hit:?}");
             children.push(add(&author, a11y::button(name, &author, rect, disabled), Some(hit), None));

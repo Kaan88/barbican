@@ -270,8 +270,9 @@ impl Panel {
 
     fn event(&mut self, event: AnswerEvent) {
         let event = match event {
-            AnswerEvent::MailContext((message, off)) => {
-                self.log.sources.record(message, None, off);
+            AnswerEvent::MailContext(sources) => {
+                self.log.sources.unresolved |= sources.unresolved;
+                for (message, off) in sources.messages { self.log.sources.record(message, None, off); }
                 return;
             }
             AnswerEvent::Approval(mut card) if !self.accepts_approval() => {
@@ -284,9 +285,6 @@ impl Panel {
             self.log.sources.unresolved |= result.mail_sources.unresolved;
             for (message, off) in &result.mail_sources.messages {
                 self.log.sources.record(message.clone(), None, *off);
-            }
-            for found in &result.found {
-                self.log.sources.record(found.message.clone(), None, message_links_off(&found.header));
             }
             if let Some(target) = &result.draft_target {
                 self.reply = Some(target.clone());
@@ -550,6 +548,8 @@ fn approval_event(description: &str, opts: tools::Approve<'_>) -> (AnswerEvent, 
 
 impl tools::Host for UiHost {
     fn refuse(&self, message: &str) { self.emit(AnswerEvent::Error(message.into())); }
+
+    fn mail_prepared(&self, sources: tools::MailSources) { self.emit(AnswerEvent::MailContext(sources)); }
 
     fn mail_changed(&self, change: tools::mail::MailChange) {
         let Some(mail) = self.undo_source.clone() else { return; };
@@ -959,8 +959,11 @@ impl Shell {
         chat.members.iter().any(|(identity, (stored_row, observed))| {
             if *observed == Some(true) { return true; }
             let canonical = if self.demo { None } else { ai_message_row(identity, &sources) };
+            let qualified = sources.iter().find(|(_, client)| Login::id_for(client) == identity.login)
+                .map(|(user, client)| crate::unified::row_id(user,
+                    (client.account != identity.account).then_some(identity.account.as_str()), &identity.id));
             let current = self.reader.guard.current();
-            let latest = [current, stored_row.as_deref(), canonical.as_deref()].into_iter().flatten()
+            let latest = [current, stored_row.as_deref(), canonical.as_deref(), qualified.as_deref()].into_iter().flatten()
                 .filter(|row| self.ai_link_identity(row, &sources).as_ref() == Some(identity))
                 .filter_map(|row| self.ai_message_policy(row)).reduce(|a, b| a || b);
             combine_policy(*observed, latest).unwrap_or(true)

@@ -126,6 +126,7 @@ pub struct Ctx {
     /// this worker's dispatch record, shared with the runner that waits for it
     run: Arc<RunState>,
     workers: Arc<Workers>,
+    mail_reads: Arc<Mutex<MailSources>>,
     #[cfg(test)]
     pub(super) tasks_override: Option<bool>,
 }
@@ -209,6 +210,7 @@ impl Ctx {
             valid: Arc::new(AtomicBool::new(true)),
             run: Arc::new(RunState::default()),
             workers: Workers::global(),
+            mail_reads: Default::default(),
             #[cfg(test)]
             tasks_override: None,
         }
@@ -218,6 +220,14 @@ impl Ctx {
         #[cfg(test)]
         if let Some(enabled) = self.tasks_override { return enabled; }
         calendar_tasks_enabled()
+    }
+
+    fn record_mail_read(&self, sources: MailSources) {
+        self.mail_reads.lock().unwrap_or_else(|e| e.into_inner()).merge(sources);
+    }
+
+    fn take_mail_reads(&self) -> MailSources {
+        std::mem::take(&mut *self.mail_reads.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Tests: bound the workers of this context (and its clones) by their own limit.
@@ -270,6 +280,8 @@ pub trait Host: Send + Sync + 'static {
     fn approve(&self, description: &str, opts: Approve<'_>, signal: &Cancel) -> bool;
     /// A rejected action gets a transcript card with no approval controls.
     fn refuse(&self, message: &str) {}
+    /// Publish sources of prepared content before exposing an approval card.
+    fn mail_prepared(&self, sources: MailSources) {}
     /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
     fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.
@@ -346,6 +358,13 @@ pub(crate) type MailVerdict = (mail::MessageId, Option<bool>);
 pub struct MailSources {
     pub(crate) messages: Vec<MailVerdict>,
     pub(crate) unresolved: bool,
+}
+
+impl MailSources {
+    fn merge(&mut self, other: Self) {
+        self.unresolved |= other.unresolved;
+        self.messages.extend(other.messages);
+    }
 }
 
 /// A tool's answer for the model and its accompanying transcript data.
@@ -527,7 +546,7 @@ pub fn find(name: &str) -> Option<&'static Tool> {
 
 /// Read the visible message for an explicit chat turn, using the same stop and login
 /// boundaries as the tools. Merely opening a message never calls this.
-pub(crate) fn load_open_message(ctx: &Ctx, m: crate::assistant::context::MessageRef<'_>) -> Result<(String, MailVerdict), String> {
+pub(crate) fn load_open_message(ctx: &Ctx, m: crate::assistant::context::MessageRef<'_>) -> Result<(String, MailSources), String> {
     let id = mail::MessageId { id: m.id.into(), login: m.login.into(), account: m.account.into() };
     match wait_for_work(ctx, Some(3000), move |ctx| mail::open_context(ctx, &id))? {
         Wait::Done(result, _) => result,
@@ -581,7 +600,15 @@ pub fn run_tool(call: &ToolCall, ctx: &Ctx) -> Result<Outcome, String> {
     if !args.is_object() {
         return Ok(Outcome::error(INVALID_JSON));
     }
-    run_registered(tool, args, ctx)
+    let mut call_ctx = ctx.clone();
+    call_ctx.mail_reads = Default::default();
+    let mut outcome = run_registered(tool, args, &call_ctx);
+    let sources = call_ctx.take_mail_reads();
+    match &mut outcome {
+        Ok(outcome) => outcome.mail_sources.merge(sources),
+        Err(_) => call_ctx.host.mail_prepared(sources),
+    }
+    outcome
 }
 
 fn discard_private_args(args: &mut Value) {
@@ -632,6 +659,10 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
         } else {
             default_description(tool.name, &args, &ctx.settings.provider_redactor())
         };
+        let prepared_mail = ctx.mail_reads.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if prepared_mail.unresolved || !prepared_mail.messages.is_empty() {
+            ctx.host.mail_prepared(prepared_mail);
+        }
         let opts = Approve {
             always: risk == Risk::Confirm || ctx.settings.actions != Actions::Auto
                 || (tool.name == "copy_messages" && args["_crossAccount"] == true),
@@ -916,7 +947,7 @@ mod tests {
             let s = settings(true, actions);
             let h = Arc::new(TestHost::new(false));
             let o = run(&s, &h, "delete_messages", refs());
-            assert_eq!(o, Outcome::ok("The user skipped this action. Don't do it again unless asked."));
+            assert_eq!(o, fake::with_clean_sources(Outcome::ok("The user skipped this action. Don't do it again unless asked."), &["M1"]));
             let asked = h.asked();
             assert_eq!(asked[0].description, "Move to the Trash: “Lunch on Thursday”");
             assert!(asked[0].always && asked[0].danger, "{actions:?}");
@@ -936,7 +967,7 @@ mod tests {
         let h = Arc::new(TestHost::new(false));
         assert_eq!(
             run(&s, &h, "mark_messages", json!({"ids": [fake::message("M2")], "read": true})),
-            Outcome::ok("The user skipped this action. Don't do it again unless asked.")
+            fake::with_clean_sources(Outcome::ok("The user skipped this action. Don't do it again unless asked."), &["M2"])
         );
         assert!(store.email_of("a", "M2")["keywords"]["$seen"].is_null());
     }
@@ -1067,7 +1098,8 @@ mod tests {
             host.cancel_on_approve = Some(cancel.clone());
             let store = fake::store();
             let ctx = Ctx::new(&settings(true, Actions::Auto), Arc::new(host), Arc::new(fake::mail(&store, vec![])), cancel);
-            assert_eq!(run_tool(&call("delete_messages", refs()), &ctx).unwrap(), Outcome::error(STOPPED));
+            assert_eq!(run_tool(&call("delete_messages", refs()), &ctx).unwrap(),
+                fake::with_clean_sources(Outcome::error(STOPPED), &["M1"]));
             assert!(store.calls("Email/set").is_empty());
         }
     }
@@ -1247,7 +1279,7 @@ mod tests {
         });
         let out = run_tool(&delete_permanently(), &ctx).unwrap();
         stopper.join().unwrap();
-        assert_eq!(out, Outcome::error(OUTCOME_UNKNOWN));
+        assert_eq!(out, fake::with_clean_sources(Outcome::error(OUTCOME_UNKNOWN), &["M1"]));
         b.release.send(()).unwrap();
         // the transport call could not be taken back: it lands, and the answer said so
         eventually("the sent delete lands", || b.store.email_of("a", "M1").is_null());
@@ -1455,7 +1487,8 @@ mod tests {
         assert_eq!(r, Err(LOGGED_OUT.into()));
         assert!(store.calls("Email/set").is_empty());
         // a call that starts after the new sign-in uses it
-        assert_eq!(run_tool(&delete_permanently(), &ctx).unwrap(), Outcome::ok("Deleted permanently."));
+        assert_eq!(run_tool(&delete_permanently(), &ctx).unwrap(),
+            fake::with_clean_sources(Outcome::ok("Deleted permanently."), &["M1"]));
     }
 
     #[test]

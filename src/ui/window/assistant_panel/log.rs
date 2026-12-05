@@ -99,6 +99,7 @@ pub(super) struct Entry {
     pub revision: u64,
     pub rich: Option<mdshared_ui::seltext::rich::RichView>,
     pub style: Option<(f32, f32, f32, Palette, bool)>,
+    pub raw_mask_at: Option<usize>,
 }
 
 pub(super) struct Log {
@@ -154,7 +155,7 @@ impl Log {
         let rich = matches!(&row, Row::User { .. } | Row::Answer { .. }).then(|| {
             mdshared_ui::seltext::rich::RichView::new().select_across(true).timer_name(transcript::TIMER)
         });
-        self.rows.push(Entry { row, page: None, id, revision: 0, rich, style: None });
+        self.rows.push(Entry { row, page: None, id, revision: 0, rich, style: None, raw_mask_at: None });
         self.feed.push(0.0);
         self.changed(index);
         index
@@ -182,11 +183,11 @@ impl Log {
                         old.push_str(&text);
                         let safe = self.redactor.outgoing_text(old);
                         if safe != *old {
+                            let at = old.bytes().zip(safe.bytes()).take_while(|(a, b)| a == b).count();
+                            entry.raw_mask_at = Some(entry.raw_mask_at.map_or(at, |first| first.min(at)));
                             *old = safe;
-                            entry.page = None;
                             self.layouts.get_mut().forget(entry.id);
                             self.redactions += 1;
-                            if let Some(view) = &mut entry.rich { view.clear_selection(); view.cancel(); }
                         }
                         entry.revision += 1;
                     }

@@ -231,7 +231,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         (Kind::New, None, "new message")
     };
     let (t, ids, mut ident) = sender(a, ctx, thread.as_ref())?;
-    let original = thread.as_ref().map(|m| t.send(ctx, false, || t.client.email_body(&m.id))).transpose()?;
+    let original = thread.as_ref().map(|m| t.email_body(ctx, &m.id)).transpose()?;
     let mine: Vec<String> = ids.iter().filter_map(|i| i["email"].as_str().map(str::to_owned)).collect();
 
     // These editor states are thread-local. The tool's prepare worker starts with a fresh
@@ -299,7 +299,10 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     } else {
         let roles = t.send(ctx, false, || t.client.role_ids())?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
-        let email = jmap::build_email_object(&message, &ident, drafts, true, &t.client.username)?;
+        let mut email = jmap::build_email_object(&message, &ident, drafts, true, &t.client.username)?;
+        if original.as_ref().is_some_and(|mail| mail::message_links_off(mail) != Some(false)) {
+            email["keywords"]["$phishing"] = json!(true);
+        }
         details = Some(prepared_details(&email, &message, &extra));
         if intent == Intent::Send { links = html_link_details(&email); }
         calls.push(json!(["Email/set", {"accountId": t.account, "create": {"d": email}}, "e"]));

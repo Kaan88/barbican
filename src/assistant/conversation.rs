@@ -20,7 +20,7 @@ pub struct Approval {
 pub enum AnswerEvent {
     Text(String),
     TurnStart,
-    MailContext(tools::MailVerdict),
+    MailContext(tools::MailSources),
     Step { call: ToolCall, result: Outcome },
     Approval(Approval),
     Error(String),
@@ -75,8 +75,8 @@ impl Conversation {
         let mut sent = self.sent.clone();
         let turn = context::build_user_turn(&mut sent, &super::prompts::now_line(), open, &redactor.outgoing_text(selection), text,
             |message| {
-                let (body, verdict) = tools::load_open_message(ctx, message)?;
-                emit(AnswerEvent::MailContext(verdict));
+                let (body, sources) = tools::load_open_message(ctx, message)?;
+                emit(AnswerEvent::MailContext(sources));
                 Ok(body)
             }).map_err(|e| {
                 if ctx.signal.is_cancelled() { ProviderError::aborted() } else { ProviderError::new(e) }

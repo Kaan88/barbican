@@ -7,6 +7,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Assistant link checks account for attachment calendar parses, quoted mail and current unified
+  inbox flags. Transcript redaction preserves selections in unaffected paragraphs, and AccessKit
+  focus reveals offscreen tool results.
+
 - Assistant links now honor fresh reader verdicts and mail read through threads, message lists,
   attachments and raw JMAP. Transcript selections survive resize and credential masks in other
   paragraphs. Accessibility focus preserves unsent input and active composition.

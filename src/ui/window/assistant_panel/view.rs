@@ -89,6 +89,8 @@ pub(super) struct View {
     a11y_nodes: Option<accessibility::Nodes>,
     #[cfg(test)]
     a11y_builds: usize,
+    #[cfg(test)]
+    a11y_text_builds: HashMap<u64, usize>,
     bars: Vec<Scrollbar>,
     offsets: HashMap<ScrollId, f32>,
     bar_drag: Option<(ScrollId, f32)>,
@@ -1466,10 +1468,8 @@ impl Shell {
 
     pub(in crate::ui::window) fn ai_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if matches!(event, Event::Focus(false) | Event::PressLost { button: Button::Left } | Event::Scale(_)) {
-            let owner = self.ai.view.drag_row.or(self.ai.view.timer_row);
-            if let Some(row) = owner.and_then(|id| self.ai_rich_row(id)) { self.ai_row_event(cx, row, event); }
-            self.ai.view.drag_row = None;
-            self.ai.view.armed_link = None;
+            self.ai_cancel_press();
+            cx.cancel_timer(transcript::TIMER);
         }
         if matches!(event, Event::PointerLeave) {
             if let Some(row) = self.ai.view.hover_row.take().and_then(|id| self.ai_rich_row(id)) {
@@ -1868,11 +1868,112 @@ mod tests {
         draw(&mut panel);
         let counts = |panel: &Panel| panel.log.rows.iter().filter_map(|entry| entry.page.as_ref())
             .map(|page| page.semantic_builds.get()).collect::<Vec<_>>();
+        let node_counts = |panel: &Panel| panel.log.rows.iter().filter(|entry| entry.rich.is_some())
+            .map(|entry| panel.view.a11y_text_builds[&entry.id]).collect::<Vec<_>>();
         assert_eq!(counts(&panel), [1; 5]);
+        assert_eq!(node_counts(&panel), [1; 5]);
         panel.event(AnswerEvent::Text(" and later text".into()));
         let update = draw(&mut panel);
         assert_eq!(counts(&panel), [1, 1, 1, 1, 2]);
+        assert_eq!(node_counts(&panel), [1, 1, 1, 1, 2]);
         assert!(update.nodes.iter().any(|(_, node)| node.value() == Some("Streaming start and later text")));
+    }
+
+    #[test]
+    fn accesskit_focus_reveals_the_result_at_the_bottom_of_a_tall_card() {
+        let mut panel = Panel::default();
+        let call = ai::ToolCall { name: "search_mail".into(), args: json!({}), id: "search".into(), invalid: false };
+        let mut result = tools::Outcome::ok("results");
+        result.found = (0..20).map(|i| tools::mail::FoundMessage {
+            message: MessageId { login: "login".into(), account: "account".into(), id: i.to_string() },
+            header: json!({"subject":format!("Result {i}")}),
+        }).collect();
+        panel.event(AnswerEvent::Step { call, result });
+        panel.log.toggle(0);
+        let mut bitmap = mdshared_text::Bitmap::new(350, 180);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let body = Rect::new(0.0, 0.0, 350.0, 180.0);
+        panel.view.body = body;
+        panel.log.feed.set_view(body.h);
+        let log = &mut panel.log;
+        let (height, _) = render::measure(&mut painter, mdshared_ui::theme::LIGHT, 0, &mut log.rows[0],
+            &log.layouts, &log.redactor, 320.0, 13.0, false, false, false, None);
+        log.feed.set_height(0, height);
+        log.feed.scroll_to(0.0);
+        let hit = Hit::Found(0, 19);
+        let rect = log.rows[0].page.as_ref().unwrap().shown().iter().find_map(|item| match item.shape {
+            render::Shape::Control { hit: found, .. } if found == hit => Some(item.rect),
+            _ => None,
+        }).unwrap();
+        assert!(rect.y > body.bottom());
+        assert!(panel.accessible_card_focus(hit, false));
+        assert_eq!(panel.view.focus, Some(hit));
+        let row = panel.log.feed.rect(body, 0);
+        assert!(row.y + rect.y >= body.y && row.y + rect.bottom() <= body.bottom());
+        assert!(!panel.view.action_ready(hit, None, Duration::ZERO));
+    }
+
+    #[test]
+    fn accesskit_exposes_errors_and_follows_the_composer_tab_order() {
+        use mdshared_ui::a11y;
+        let mut panel = Panel::default();
+        let rect = Rect::new(0.0, 0.0, 300.0, 400.0);
+        panel.view.body = rect;
+        panel.view.input = Some(Area::new(rect, Face::Ui, 13.0, 1.0));
+        panel.event(AnswerEvent::Error("The mail server closed the connection.".into()));
+        for sending in [false, true] {
+            let button = if sending { Hit::Stop } else { Hit::Send };
+            panel.view.hit_rects = vec![(button, rect), (Hit::Actions, rect)];
+            let mut tree = a11y::Tree::new(a11y::id("test"));
+            let (region, _) = panel.accessibility_tree(rect, 1.0, true, false, &mut tree);
+            tree.add(tree.root(), a11y::window("Test", 1.0, vec![region]));
+            let update = tree.end(tree.root());
+            let region = &update.nodes.iter().find(|(id, _)| *id == region).unwrap().1;
+            let expected = [a11y::id("assistant.prompt"), a11y::id("assistant.Actions"), a11y::id(&format!("assistant.{button:?}"))];
+            assert!(region.children().windows(3).any(|window| window == expected));
+            assert!(update.nodes.iter().any(|(_, node)| node.label() == Some("Assistant error")));
+            assert!(update.nodes.iter().any(|(_, node)| node.value() == Some("The mail server closed the connection.")));
+        }
+    }
+
+    #[test]
+    fn cancelling_rich_gestures_releases_two_distinct_row_owners() {
+        let mut panel = Panel::default();
+        panel.event(AnswerEvent::Text("[Drag](https://example.test)".into()));
+        panel.event(AnswerEvent::TurnStart);
+        panel.event(AnswerEvent::Text(format!("~~~\n{}\n~~~", "a long code line ".repeat(90))));
+        let mut bitmap = mdshared_text::Bitmap::new(350, 180);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let pages: Vec<_> = panel.log.rows.iter().enumerate().map(|(i, entry)|
+            render::row(&mut painter, mdshared_ui::theme::LIGHT, i, &entry.row, 320.0, 13.0, false, None)).collect();
+        let flows: Vec<_> = pages.iter().map(|page| transcript::RowFlow::new(page.shown(), 0.0, 0.0)).collect();
+        let now = Instant::now();
+        let link = panel.log.rows[0].rich.as_mut().unwrap();
+        let link_flow = flows[0].flow(1.0);
+        let rect = link.targets(&link_flow)[0].rects[0];
+        let link_at = (rect.cx(), rect.cy());
+        link.press(&link_flow, link_at.0, link_at.1, Mods::default(), 1, now);
+        let scroll = pages[1].shown().iter().find_map(|item| match &item.shape {
+            render::Shape::Scroll { children, .. } => Some((item.rect, children[0].rect)),
+            _ => None,
+        }).unwrap();
+        let code_at = (scroll.0.x + scroll.1.x + 12.0, scroll.0.y + scroll.1.cy());
+        let code = panel.log.rows[1].rich.as_mut().unwrap();
+        let code_flow = flows[1].flow(1.0);
+        code.press(&code_flow, code_at.0, code_at.1, Mods::default(), 1, now);
+        code.pointer_move(&code_flow, scroll.0.right() + 30.0, code_at.1, now);
+        assert!(code.deadline().is_some());
+        panel.view.drag_row = Some(panel.log.rows[0].id);
+        panel.view.timer_row = Some(panel.log.rows[1].id);
+        panel.view.cancel_rich(&mut panel.log);
+        assert_eq!((panel.view.drag_row, panel.view.timer_row), (None, None));
+        for ((entry, flow), (x, y)) in panel.log.rows.iter_mut().zip(&flows).zip([link_at, code_at]) {
+            let view = entry.rich.as_mut().unwrap();
+            assert!(view.deadline().is_none());
+            assert!(!view.release(&flow.flow(1.0), x, y).taken());
+        }
     }
 
     #[test]

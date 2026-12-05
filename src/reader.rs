@@ -583,9 +583,9 @@ pub fn send_unsubscribe(c: &Client, m: &Value, to: String, subject: Option<Strin
 /// "Load full message" (blocking): the whole body of message `m` (row `id`), cid images inlined,
 /// prepared (joined once, sanitised) off the UI thread.
 pub fn fetch_full_body(c: &Client, id: &str, m: &Value) -> Result<(Value, crate::Prepared), String> {
-    let values = c.refetch_body_values(crate::unified::real_id(id))?;
+    let (values, keywords) = c.refetch_body_values(crate::unified::real_id(id))?;
     let mut m = m.clone();
-    crate::jmap::apply_refetched_bodies(&mut m, values);
+    crate::jmap::apply_refetched_bodies(&mut m, values, keywords);
     crate::inline_cid_images(c, &mut m);
     let prepared = crate::prepare_message_body(&m);
     Ok((m, prepared))

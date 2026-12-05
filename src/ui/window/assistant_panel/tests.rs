@@ -49,7 +49,7 @@ fn mail_review_tool(shell: &mut Shell, ctx: &tools::Ctx, name: &str, args: Value
 }
 
 #[test]
-fn mixed_and_truncated_thread_results_block_activation_for_published_phishing_mail() {
+fn mixed_and_truncated_thread_results_block_activation_even_for_omitted_phishing_mail() {
     use tools::fake;
     for truncate in [false, true] {
         let mut store = fake::store();
@@ -58,7 +58,7 @@ fn mixed_and_truncated_thread_results_block_activation_for_published_phishing_ma
             let mut email = fake::email(&format!("review-{i}"), "inbox", "a@example.test", "b@example.test",
                 "Review", "2026-11-25T09:05:00Z", &body, &[]);
             email["threadId"] = json!("review-thread");
-            if i == 1 { email["keywords"] = json!({"$phishing": true}); }
+            if i == if truncate { 7 } else { 1 } { email["keywords"] = json!({"$phishing": true}); }
             store = store.email("a", email);
         }
         let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
@@ -70,6 +70,123 @@ fn mixed_and_truncated_thread_results_block_activation_for_published_phishing_ma
         if truncate { assert!(!content.contains("Thread text 7")); }
         assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
     }
+}
+
+#[test]
+fn search_records_the_flagged_result_beyond_the_published_limit() {
+    use tools::fake;
+    let clean = fake::email("newer", "inbox", "a@example.test", "b@example.test", "Policy review newer",
+        "2026-11-30T09:05:00Z", "Visible body", &[]);
+    let mut flagged = fake::email("older", "inbox", "a@example.test", "b@example.test", "Policy review older",
+        "2026-11-29T09:05:00Z", "Omitted body", &[]);
+    flagged["keywords"] = json!({"$phishing":true});
+    let store = fake::store().email("a", clean).email("a", flagged);
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    let result = mail_review_tool(&mut shell, &ctx, "search_mail", json!({"subject":"Policy review", "limit":1}));
+    let visible: Vec<Value> = serde_json::from_str(&result).unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["subject"], "Policy review newer");
+    assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+}
+
+#[test]
+fn raw_calendar_parse_of_an_attachment_blocks_answer_links() {
+    use tools::fake;
+    let store = fake::store().email("a", fake::email("invite", "inbox", "a@example.test", "b@example.test", "Invitation",
+        "2026-11-30T09:05:00Z", "See attached", &[json!({"name":"invite.ics","blobId":"calendar-attachment","type":"text/calendar"})]));
+    store.override_call(|calls| {
+        let call = &calls[0];
+        if call[0] != "CalendarEvent/parse" { return None; }
+        assert_eq!(call[1]["blobIds"], json!(["calendar-attachment"]));
+        Some(Ok(vec![json!([call[0], {"accountId":"a","parsed":{"calendar-attachment":[
+            {"title":"Meeting from attachment","description":"https://example.test"}
+        ]}}, call[2]])]))
+    });
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut shell = Shell::new(true);
+    let text = mail_review_tool(&mut shell, &ctx, "jmap_request",
+        json!({"calls":[{"name":"CalendarEvent/parse","args":{"accountId":"a","blobIds":["calendar-attachment"]}}]}));
+    assert!(text.contains("Meeting from attachment"));
+    assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+}
+
+#[test]
+fn raw_email_preview_uses_the_verdict_from_the_read_that_returned_the_preview() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tools::fake;
+    for omit_verdict in [false, true] {
+        let store = fake::store();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
+        store.override_call(move |calls| {
+            let call = &calls[0];
+            if call[0] != "Email/get" { return None; }
+            let first = observed.fetch_add(1, Ordering::SeqCst) == 0;
+            let props = call[1]["properties"].as_array().unwrap();
+            let mut mail = json!({"id":"changing"});
+            if first { mail["preview"] = json!("Preview at the flagged revision"); }
+            if props.contains(&json!("keywords")) && (!first || !omit_verdict) {
+                mail["keywords"] = if first { json!({"$phishing":true}) } else { json!({}) };
+            }
+            Some(Ok(vec![json!([call[0], {"accountId":"a","list":[mail]}, call[2]])]))
+        });
+        let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+            Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let mut shell = Shell::new(true);
+        let result = mail_review_tool(&mut shell, &ctx, "jmap_request",
+            json!({"calls":[{"name":"Email/get","args":{"accountId":"a","ids":["changing"],"properties":["preview"]}}]}));
+        assert!(result.contains("Preview at the flagged revision"));
+        assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn reply_forward_and_save_draft_record_the_original_before_the_approval_decision() {
+    use tools::fake;
+    enum Event { Prepared(tools::MailSources), Review(String) }
+    struct Review { events: mpsc::Sender<Event>, approve: bool }
+    impl tools::Host for Review {
+        fn mail_prepared(&self, sources: tools::MailSources) { self.events.send(Event::Prepared(sources)).unwrap(); }
+        fn approve(&self, _: &str, opts: tools::Approve<'_>, _: &Cancel) -> bool {
+            self.events.send(Event::Review(opts.details.unwrap_or_default())).unwrap();
+            self.approve
+        }
+    }
+    let mut mail = fake::email("original", "inbox", "a@example.test", "b@example.test", "Original",
+        "2026-11-30T09:05:00Z", "Original quoted content", &[]);
+    mail["keywords"] = json!({"$phishing":true});
+    let store = fake::store().mailbox("a", json!({"id":"drafts","name":"Drafts","role":"drafts"})).email("a", mail);
+    for (tool, field, approve) in [("send_message","replyTo",false), ("send_message","forward",false),
+        ("save_draft","replyTo",false), ("save_draft","forward",true)] {
+        let (tx, rx) = mpsc::channel();
+        let ctx = tools::Ctx::new(&config::Settings { actions: config::Actions::Ask, ..Default::default() },
+            Arc::new(Review { events: tx, approve }), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let args = json!({(field):fake::message("original"),"to":["c@example.test"],"body":"Response"});
+        let mut shell = Shell::new(true);
+        assert_eq!(answer_link(&mut shell), LinkAct::Browser(ANSWER_URL.into()));
+        let result = mail_review_tool(&mut shell, &ctx, tool, args);
+        let Event::Prepared(sources) = rx.recv().unwrap() else { panic!("policy must precede approval"); };
+        let Event::Review(details) = rx.recv().unwrap() else { panic!("missing approval"); };
+        assert!(details.contains("Original quoted content"));
+        assert_eq!(result.contains("Saved to Drafts"), approve);
+        assert_eq!(answer_link(&mut shell), LinkAct::Refuse);
+        let mut live_panel = Shell::new(true);
+        live_panel.ai.event(AnswerEvent::MailContext(sources));
+        assert_eq!(answer_link(&mut live_panel), LinkAct::Refuse);
+    }
+    let draft = store.emails("a").into_iter().find(|m| m["keywords"]["$draft"] == true).unwrap();
+    assert_eq!(draft["keywords"]["$phishing"], true);
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let mut new_chat = Shell::new(true);
+    mail_review_tool(&mut new_chat, &ctx, "jmap_request", json!({"calls":[{"name":"Email/get","args":{
+        "accountId":"a","ids":[draft["id"]],"properties":["id","subject"]
+    }}]}));
+    assert_eq!(answer_link(&mut new_chat), LinkAct::Refuse);
 }
 
 #[test]
@@ -98,13 +215,22 @@ fn message_listing_attachment_and_raw_mail_each_constrain_link_activation() {
 }
 
 #[test]
-fn first_turn_refetch_blocks_activation_even_with_a_clean_reader_snapshot() {
+fn first_turn_refetch_blocks_when_the_long_body_arrives_with_a_changed_verdict() {
     use ai::context::{MessageRef, OpenMessage};
     use tools::fake;
     let mut message = fake::email("changed", "inbox", "a@example.test", "b@example.test", "Changed policy",
-        "2026-11-30T09:05:00Z", "Refetched mail body", &[]);
-    message["keywords"] = json!({"$phishing": true});
+        "2026-11-30T09:05:00Z", "Initial cut body", &[]);
+    message["bodyValues"]["1"]["isTruncated"] = json!(true);
     let store = fake::store().email("a", message);
+    store.override_call(|calls| {
+        let call = &calls[0];
+        if call[0] != "Email/get" || call[1]["maxBodyValueBytes"] != crate::jmap::TRUNCATED_BODY_REFETCH_MAX_BYTES { return None; }
+        let mut full = json!({"id":"changed","bodyValues":{"1":{"value":"Refetched mail body"}}});
+        if call[1]["properties"].as_array().unwrap().contains(&json!("keywords")) {
+            full["keywords"] = json!({"$phishing":true});
+        }
+        Some(Ok(vec![json!([call[0], {"accountId":"a","list":[full]}, call[2]])]))
+    });
     let delta = json!({"choices":[{"index":0,"delta":{"content":format!("[Refetched]({ANSWER_URL})")},"finish_reason":"stop"}]});
     let server = FakeServer::start(vec![Reply::stream(200, vec![format!("data: {delta}\n\ndata: [DONE]\n\n").into_bytes()])]);
     let settings = config::Settings { openai_base_url: format!("{}/v1", server.base), openai_model: "demo".into(), ..Default::default() };
@@ -129,6 +255,33 @@ fn first_turn_refetch_blocks_activation_even_with_a_clean_reader_snapshot() {
     assert_eq!(shell.ai.log.sources.members.len(), 1);
     assert_eq!(activation, Some(LinkAct::Refuse));
     assert!(server.requests()[0].body.contains("Refetched mail body"));
+}
+
+#[test]
+fn activation_uses_the_fresh_flag_on_a_qualified_unified_inbox_row() {
+    use tools::fake;
+    let store = fake::store();
+    let client = Arc::new(store.client("a"));
+    let key = client.login_key().to_owned();
+    let login = Login::id_for(&client);
+    let mut shell = Shell::new(true);
+    shell.demo = false;
+    shell.session = Session::Live { client: client.clone() };
+    let ctx = tools::Ctx::new(&config::Settings::default(), Arc::new(MailReviewHost),
+        Arc::new(fake::TestMail::new(vec![Login::new(client.scoped("a"))], vec![])), Cancel::new());
+    mail_review_tool(&mut shell, &ctx, "read_message", json!({"id":{"login":login,"account":"a","id":"M1"}}));
+    let mut fresh = store.email_of("a", "M1");
+    crate::unified::tag_row(&mut fresh, &key, None, &key);
+    let generation = mail::list_generation();
+    let land = |row: Value| {
+        mail::list_landed_local(generation, jmap::ListPage { emails: vec![row], total: 1, ..Default::default() }).unwrap();
+    };
+    land(fresh.clone());
+    assert_eq!(answer_link(&mut shell), LinkAct::Browser(ANSWER_URL.into()));
+    fresh["keywords"]["$phishing"] = json!(true);
+    land(fresh);
+    assert_eq!(activate_answer_link(&mut shell), LinkAct::Refuse);
+    mail::forget_list();
 }
 
 #[test]

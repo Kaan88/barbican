@@ -1571,7 +1571,9 @@ impl Client {
         // (lib/jmap/client.ts refetchTruncatedBodyValues). A failure keeps the cut body; the reader's
         // notice then offers "Load full message".
         if crate::reader::displayed_truncated(&m) {
-            if let Ok(values) = self.refetch_body_values(id) { apply_refetched_bodies(&mut m, values); }
+            if let Ok((values, keywords)) = self.refetch_body_values(id) {
+                apply_refetched_bodies(&mut m, values, keywords);
+            }
         }
         self.annotate_sender(&mut m, true);
         Ok(m)
@@ -1602,11 +1604,14 @@ impl Client {
     }
 
     /// The body values of a message again, up to TRUNCATED_BODY_REFETCH_MAX_BYTES (Bulwark
-    /// refetchTruncatedBodyValues: properties id and bodyValues only, text and HTML parts).
-    pub fn refetch_body_values(&self, id: &str) -> R<Map<String, Value>> {
+    /// refetchTruncatedBodyValues), with the keyword policy observed alongside those values.
+    pub fn refetch_body_values(&self, id: &str) -> R<(Map<String, Value>, Value)> {
         let r = self.call(refetch_body_request(&self.account, id))?;
         if r[0][0] == "error" { return Err(method_error(&r[0][1])); }
-        r[0][1]["list"][0]["bodyValues"].as_object().cloned().ok_or_else(|| "Message not found.".to_string())
+        let message = &r[0][1]["list"][0];
+        let values = message["bodyValues"].as_object().cloned().ok_or_else(|| "Message not found.".to_string())?;
+        let keywords = if message["id"] == id { message["keywords"].clone() } else { Value::Null };
+        Ok((values, keywords))
     }
 
     /// Folders a message is in now; Ok(None) when the server no longer has it.
@@ -3016,12 +3021,18 @@ pub const TRUNCATED_BODY_REFETCH_MAX_BYTES: u64 = 8_000_000;
 
 /// The Email/get that fetches the body values of one message again with the larger limit.
 pub fn refetch_body_request(account: &str, id: &str) -> Value {
-    json!([["Email/get", {"accountId": account, "ids": [id], "properties": ["id", "bodyValues"],
+    json!([["Email/get", {"accountId": account, "ids": [id], "properties": ["id", "bodyValues", "keywords"],
         "fetchTextBodyValues": true, "fetchHTMLBodyValues": true, "maxBodyValueBytes": TRUNCATED_BODY_REFETCH_MAX_BYTES}, "g"]])
 }
 
 /// Replace a message's body values with the refetched ones and note the limit they were fetched at.
-pub fn apply_refetched_bodies(m: &mut Value, values: Map<String, Value>) {
+pub fn apply_refetched_bodies(m: &mut Value, values: Map<String, Value>, keywords: Value) {
+    if keywords["$phishing"] == true {
+        if !m["keywords"].is_object() { m["keywords"] = json!({}); }
+        m["keywords"]["$phishing"] = json!(true);
+    } else if !m["keywords"].is_object() || !keywords.is_object() {
+        m["__unknownBodyPolicy"] = json!(true);
+    }
     m["bodyValues"] = Value::Object(values);
     m["__bodyLimit"] = json!(TRUNCATED_BODY_REFETCH_MAX_BYTES);
 }
@@ -5067,7 +5078,7 @@ mod tests {
         let g = &r[0][1];
         assert_eq!(r[0][0], "Email/get");
         assert_eq!(g["ids"], json!(["e9"]));
-        assert_eq!(g["properties"], json!(["id", "bodyValues"]));
+        assert_eq!(g["properties"], json!(["id", "bodyValues", "keywords"]));
         assert_eq!(g["maxBodyValueBytes"], 8_000_000);
         assert!(g["maxBodyValueBytes"].as_u64().unwrap() > OPEN_BODY_MAX_BYTES);
         assert_eq!(g["fetchTextBodyValues"], true);
@@ -5082,7 +5093,7 @@ mod tests {
             "bodyValues": {"1": {"value": "<p>cut", "isTruncated": true, "isEncodingProblem": false}}});
         assert!(crate::reader::displayed_truncated(&m));
         let whole = json!({"1": {"value": "<p>cut and the rest</p>", "isTruncated": false, "isEncodingProblem": false}});
-        apply_refetched_bodies(&mut m, whole.as_object().unwrap().clone());
+        apply_refetched_bodies(&mut m, whole.as_object().unwrap().clone(), json!({}));
         assert!(!crate::reader::displayed_truncated(&m));
         assert_eq!(m["bodyValues"]["1"]["value"], "<p>cut and the rest</p>");
         assert_eq!(m["__bodyLimit"], TRUNCATED_BODY_REFETCH_MAX_BYTES);

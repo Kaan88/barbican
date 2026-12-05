@@ -197,6 +197,7 @@ pub(super) struct Page {
 pub(super) struct RowSemantics {
     pub text: String,
     pub links: Vec<(u64, u64, String)>,
+    pub accessibility_text: std::cell::OnceCell<mdshared_ui::a11y::accesskit::Node>,
 }
 
 #[derive(Clone)]
@@ -276,7 +277,7 @@ impl Page {
             let text = self.readable();
             let text = if redactor.contains_key(&text) { redactor.outgoing_text(&text) } else { text };
             let links = self.link_labels().into_iter().map(|(piece, id, label)| (piece, id, label.to_owned())).collect();
-            RowSemantics { text, links }
+            RowSemantics { text, links, accessibility_text: Default::default() }
         })
     }
 
@@ -974,11 +975,24 @@ pub(super) fn measure(p: &mut Painter, pal: Palette, index: usize, entry: &mut l
     });
     page.projection = None;
     page.selection_changed = false;
-    if old_style != Some(style) { page = Page::new(); }
-    let mut redacted = false;
+    let raw_mask_at = entry.raw_mask_at.take();
+    if old_style != Some(style) || raw_mask_at.is_some() { page = Page::new(); }
+    let mut redacted = raw_mask_at.is_some();
     if let Row::Answer { text, .. } = &entry.row {
         if page.revision != Some((entry.revision, streaming)) {
-            redacted = update(p, pal, index, entry.id, Some(cache), redactor, &mut page, &entry.row, width, size, hc, streaming, failure);
+            redacted |= update(p, pal, index, entry.id, Some(cache), redactor, &mut page, &entry.row, width, size, hc, streaming, failure);
+        }
+        if let Some(at) = raw_mask_at {
+            // Reparse the sanitized source. A saved projection spanning the edited source
+            // cannot be restored, but RichView can retain endpoints that still select the same bytes.
+            let canonical = transcript::RowFlow::new(&page.items, 0.0, 0.0);
+            if snapshot.as_ref().is_some_and(|(old, _)| old.source_end > at) {
+                if snapshot.as_ref().is_some_and(|(old, _)| view.selected_text(&canonical.flow(p.scale)) != old.value) {
+                    view.clear_selection();
+                }
+                snapshot = None;
+                frozen = None;
+            }
         }
         if redacted {
             view.cancel();
@@ -1395,6 +1409,26 @@ mod rich_tests {
             let view = entry.rich.as_mut().unwrap();
             let copy = view.key(&geometry.flow(p.scale), &KeyName::Char('c'), Mods { ctrl: true, ..Default::default() });
             assert!(matches!(copy, Outcome::Copy(ref text) if text == "Friday"), "{copy:?}");
+        }, 1.0);
+    }
+
+    #[test]
+    fn streamed_literal_mask_in_a_later_paragraph_preserves_copy() {
+        painter_test(|p| {
+            let mut log = Log::default();
+            log.set_redactor(ai::redact::Redactor::new(["literal-review-key-2026"]));
+            log.event(AnswerEvent::Text("**Thursday**\n\nThe token starts literal-review".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            select_word(&mut log, "Thursday", p.scale);
+            log.event(AnswerEvent::Text("-key-2026 and ends here.".into()), None);
+            measure_answer(p, &mut log, 270.0);
+            let entry = &mut log.rows[0];
+            let page = entry.page.as_ref().unwrap();
+            assert_eq!(page.readable(), "Thursday\nThe token starts [redacted key] and ends here.");
+            let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
+            let copy = entry.rich.as_mut().unwrap().key(&geometry.flow(p.scale), &KeyName::Char('c'),
+                Mods { ctrl: true, ..Default::default() });
+            assert!(matches!(copy, Outcome::Copy(text) if text == "Thursday"));
         }, 1.0);
     }
 
