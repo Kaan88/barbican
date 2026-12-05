@@ -31,6 +31,7 @@ use crate::ui::composer::{self, Composer, Fld, Part as CPart};
 use mdshared_ui::textarea::Outcome as AreaOutcome;
 use crate::ui::actions;
 use crate::ui::composer_dialog::{Action as DialogAction, Dialog};
+use crate::ui::composer_format::{Format, LinkAction};
 use crate::ui::composer_writing as writing;
 use mdshared_ui::{flyout::{self, Flyout, popover::{Dismiss, Outcome as PopOutcome, Popover}}, submenu::RootAlign};
 use std::rc::Rc;
@@ -456,10 +457,11 @@ impl Shell {
     /// its recipients, subject, text, attachments, threading and sender; it is what the server
     /// has, so it counts as saved until edited.
     pub(super) fn compose_draft(&mut self, cx: &mut Cx<'_, Msg>, m: &serde_json::Value) {
-        if !compose::composer_draft(m) { return; }
         // already parked: it comes back from its slot (one composer per draft)
+        if let Some(id) = self.parked_rich_draft(m) { return self.resume(cx, id); }
+        if !compose::composer_draft(m) { return; }
+        if let Some(id) = self.parked_draft_message(m) { return self.resume(cx, id); }
         let account = m["__draftAccount"].as_str();
-        if let Some(id) = m["id"].as_str().and_then(|d| self.parked_with_draft(d, account)) { return self.resume(cx, id); }
         if self.composer.is_some() && compose::snapshot().draft_id() == m["id"].as_str()
             && self.same_draft_account(compose::draft_account().as_deref(), account) { return cx.request_redraw_all(); }
         if self.composer_busy(cx) { return; }
@@ -785,6 +787,7 @@ impl Shell {
                 self.recovery_done(&k.recovery, compose::draft_account().as_deref());
             }
         }
+        compose::clear_recovery_mode();
         self.refresh_protected_drafts();
         if !self.recovery_slots_pending() { self.timers.cancel(Timer::Autosave); }
         self.timers.cancel(Timer::SendWait);
@@ -1001,6 +1004,19 @@ impl Shell {
         if self.menu.take().is_some() { cx.request_redraw_all(); }
         self.go_armed = None;
         let Some(k) = self.composer.as_mut() else { return false };
+        if let Some(link) = k.link_dialog.as_mut() {
+            if matches!(event, Event::Focus(_) | Event::Resize { .. } | Event::Scale(_)) { return false; }
+            match link.event(cx, event) {
+                LinkAction::Stay => {}
+                LinkAction::Close => { k.link_dialog = None; }
+                LinkAction::Apply { url, text } => {
+                    k.link_dialog = None;
+                    k.apply_format_link(&url, &text);
+                }
+            }
+            cx.request_redraw_all();
+            return true;
+        }
         if let Some(dialog) = k.dialog.as_mut() {
             if matches!(event, Event::Focus(false) | Event::Resize { .. } | Event::Scale(_)) { dialog.close_time_list(); }
             if matches!(event, Event::Focus(_) | Event::Resize { .. } | Event::Scale(_)) { return false; }
@@ -1101,6 +1117,18 @@ impl Shell {
         done
     }
 
+    /// The rich body's shortcuts take priority over window chords such as Ctrl+K.
+    pub(super) fn composer_format_key(&mut self, cx: &mut Cx<'_, Msg>, key: &KeyPress) -> bool {
+        if self.view != RailItem::Mail || self.focus.focused() != Some(Fid::Comp(CPart::Body)) {
+            return false;
+        }
+        let Some(c) = self.composer.as_ref().filter(|c| !c.body_composing() && c.busy.is_none()) else { return false; };
+        let Some(editor) = c.format_editor() else { return false; };
+        let Some(command) = Format::enabled_shortcut(key, editor, c.ghost_shown().is_none()) else { return false; };
+        if !key.repeat { self.composer_act(cx, CPart::Format(command)); }
+        true
+    }
+
     /// The composer's keys: Ctrl+Enter sends, Escape closes, Enter or Space presses a button.
     fn composer_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         let Some(name) = k.name.clone() else { return false };
@@ -1150,6 +1178,31 @@ impl Shell {
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
             CPart::Ai => self.open_writing(cx, writing::Entry::Open, false),
+            CPart::Format(command) => {
+                let Some(c) = self.composer.as_mut() else { return };
+                let Some(editor) = c.format_editor() else { return };
+                if !command.enabled(editor) { return; }
+                if command == Format::Style {
+                    let Some(r) = c.rect(part) else { return };
+                    let items: Vec<_> = (0..=3).map(|n| {
+                        let style = Format::Heading(n);
+                        let kind = if n == 0 { crate::rte::model::Kind::Para } else { crate::rte::model::Kind::Heading(n) };
+                        Item::new(Pick::ComposeFormat(style), style.label()).hint(style.hint()).radio(editor.block_is(&kind))
+                    }).collect();
+                    let mut menu = Menu::new_marked(items, r.x, r.bottom(), false).around(r).min_width(184.0);
+                    menu.set_high_contrast(cx.high_contrast());
+                    self.menu = Some(menu.into());
+                    c.seal_body_edit();
+                    return cx.request_redraw_all();
+                }
+                c.cancel_body_ime(cx);
+                if command == Format::Link {
+                    c.open_format_link();
+                } else if c.apply_format(command) {
+                    self.ghost_refresh();
+                }
+                self.focus.focus(Fid::Comp(CPart::Body));
+            }
             CPart::Proofread => if let Some(k) = self.composer.as_mut() { k.proofreading = !k.proofreading; },
             CPart::SpellingPrev | CPart::SpellingNext => {
                 if let Some(k) = self.composer.as_mut() { k.spelling_step(part == CPart::SpellingNext); }
@@ -2345,9 +2398,15 @@ impl Shell {
                     "highlight": k.highlight(),
                     "find": k.find.as_ref().map(|f| f.0.text().to_string()), "found": k.find_label(),
                     "selection": k.body.selected_text(), "rich_body": k.rich_body_active(),
+                    "formatting": k.format_editor().map(|editor| {
+                        let marks = editor.current_marks();
+                        serde_json::json!({"style": crate::ui::composer_format::style_label(editor), "bold": marks.bold,
+                            "italic": marks.italic, "underline": marks.underline, "strike": marks.strike, "code": marks.code,
+                            "link": editor.current_link()})
+                    }),
                     "suggestion": k.ghost_shown().map(|g| serde_json::json!({"insert": g.insert, "announce": g.announce()})),
                     "subject": k.text(Fld::Subject), "body": k.body.text(), "note": k.note, "busy": k.busy,
-                    "dialog": k.dialog.as_ref().map(Dialog::title),
+                    "dialog": k.dialog.as_ref().map(Dialog::title).or(k.link_dialog.as_ref().map(|_| "Link")),
                     "time_list": k.dialog.as_ref().is_some_and(Dialog::time_list_open),
                     "custom_time": k.dialog.as_ref().and_then(Dialog::custom_time), "priority": k.priority,
                     "quote": k.quote.as_ref().map(|q| serde_json::json!({"open": q.open, "pill": q.foldable()})),

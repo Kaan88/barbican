@@ -58,6 +58,7 @@ pub fn set_doc(doc: Doc) {
 
 pub fn doc() -> Doc { with(|e| e.doc.clone()) }
 pub fn is_empty() -> bool { with(|e| e.doc.is_empty()) }
+#[cfg(test)]
 pub fn to_html() -> String { with(|e| html::export(&e.doc)) }
 pub fn to_text() -> String { with(|e| html::to_text(&e.doc)) }
 
@@ -80,9 +81,39 @@ pub fn ai_source() -> (String, bool) {
 
 pub fn ai_replace(text: &str, whole: bool) { with(|e| e.replace_text(text, whole)); }
 
-/// Map a range in the composer's plain preview back into the rich document. Quote offsets
-/// are resolved by the composer, so only the prefix before the reply boundary is editable here.
+/// Map a range in the composer's plain preview back into the visible document blocks.
 pub(crate) fn replace_projected(
+    doc: &Doc, projected: &Doc, body: &str, range: std::ops::Range<usize>, text: &str,
+) -> Option<Doc> {
+    if !crate::compose::rich_editor_enabled() { return legacy_replace_projected(doc.clone(), projected, body, range, text); }
+    // An image marker must be rebuilt as an image with its blob, not inserted
+    // as an ordinary run that only happens to match the visible text.
+    if image_markers().is_match(text) { return None; }
+    let mut start = None;
+    let mut end = None;
+    for (index, span) in quote::visible_blocks(projected, body) {
+        let block = &doc.blocks[index];
+        let mapped = |point: usize| {
+            if !(span.start..=span.end).contains(&point) || block.kind.is_atomic() || block.kind.is_cell() {
+                return None;
+            }
+            let (byte, past_link) = html::projected_offset(projected, index, point - span.start)?;
+            block.text().is_char_boundary(byte).then(|| (Pos::new(index, byte), past_link))
+        };
+        start = start.or_else(|| mapped(range.start));
+        end = end.or_else(|| mapped(range.end));
+        if start.is_some() && end.is_some() { break; }
+    }
+    let ((a, past_link), (b, _)) = (start?, end?);
+    let touched = &doc.blocks[a.b..=b.b];
+    if touched.iter().any(|b| b.kind.is_atomic() || b.kind.is_cell())
+        || (a.b != b.b && touched.iter().any(model::Block::has_body_formatting)) { return None; }
+    let mut editor = Editor::new(doc.clone());
+    editor.replace_suggestion(a, b, text, past_link);
+    Some(editor.doc)
+}
+
+fn legacy_replace_projected(
     doc: Doc, projected: &Doc, body: &str, range: std::ops::Range<usize>, text: &str,
 ) -> Option<Doc> {
     let mut offset = 0;
@@ -113,7 +144,7 @@ pub(crate) fn replace_projected(
     let (a, b) = (start?, end?);
     if doc.blocks[a.b..=b.b].iter().any(|b| b.kind.is_atomic() || b.kind.is_cell()) { return None; }
     let mut editor = Editor::new(doc);
-    editor.replace_suggestion(a, b, text);
+    editor.replace_suggestion(a, b, text, false);
     Some(editor.doc)
 }
 
@@ -169,10 +200,14 @@ pub fn image_pixels(img: &ImageData) -> Option<Raster> {
 
 /// Inline images of the document as (cid, blob id, mime, name, size); images still uploading have no blob id.
 pub fn inline_images() -> Vec<(String, Option<String>, String, String, usize)> {
-    with(|e| e.doc.blocks.iter().filter_map(|b| match &b.kind {
+    with(|e| inline_images_of(&e.doc))
+}
+
+pub(crate) fn inline_images_of(doc: &Doc) -> Vec<(String, Option<String>, String, String, usize)> {
+    doc.blocks.iter().filter_map(|b| match &b.kind {
         Kind::Image(i) if i.cid.is_some() => Some((i.cid.clone().unwrap(), i.blob_id.clone(), i.mime.clone(), i.name.clone(), i.bytes.as_ref().map(|b| b.len()).unwrap_or(i.size))),
         _ => None,
-    }).collect())
+    }).collect()
 }
 
 /// Record the uploaded blob of an inline image (undo history keeps the old value harmlessly).

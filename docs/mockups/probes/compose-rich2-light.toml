@@ -1,0 +1,58 @@
+mock = "compose-new"
+theme = "light"
+demo = "mockups"
+steps = [
+  "composer new Ada Fernwood <ada.fernwood@example.com>",
+  "composer set subject Project plan",
+  "composer type body Project plan",
+  "composer editor rich",
+  "sleep 0.4",
+  "key Ctrl+A", "key Ctrl+B", 'composer state ?? "bold":true',
+  "key Ctrl+I", "key Ctrl+U", "key Ctrl+Shift+X", "key Ctrl+E",
+  "composer outgoing ?? </code></s></u></em></strong>",
+  "key Ctrl+Z", 'composer state ?? "code":false',
+  "key Ctrl+Y", 'composer state ?? "code":true',
+  "key Ctrl+K", 'composer state ?? "dialog":"Link"',
+  "type example.test/plan", "key Enter", "composer outgoing ?? https://example.test/plan",
+  "key Ctrl+K", "sleep 0.2", "type example.test/revised", "key Enter",
+  "composer outgoing ?? https://example.test/revised",
+  "key Ctrl+K", "sleep 0.2", "click 494 495", 'composer state ?? "link":null',
+  "key Ctrl+Z", "composer outgoing ?? https://example.test/revised",
+  "key Ctrl+Shift+U", "composer outgoing ?? <ul",
+  "key Tab", 'composer state ?? "focus":"Some(Comp(Send))"',
+  "key Shift+Tab", 'composer state ?? "focus":"Some(Comp(Body))"',
+  "key Shift+Tab", 'composer state ?? "focus":"Some(Comp(Format(Clear)))"',
+  "key Tab", 'composer state ?? "focus":"Some(Comp(Body))"',
+  "key End", "key Enter", "type Details",
+  "key Tab", "composer outgoing ?? <ul",
+  "key Shift+Tab", "key Ctrl+Z", "key Ctrl+Y",
+  "key Ctrl+Shift+O", "composer outgoing ?? <ol",
+  "key Ctrl+Shift+Q", "composer outgoing ?? <blockquote",
+  "key Ctrl+A", "key Ctrl+Shift+F4", "composer outgoing ?? https://example.test/revised",
+  "key Ctrl+Shift+F2", "composer outgoing ?? <h2", "key Ctrl+Shift+F5",
+  "key Ctrl+B", "click 329 226", "menu-pick Heading 2",
+  'composer state ?? "style":"Heading 2"', "composer outgoing ?? <h2",
+  "composer save", "sleep 0.45", 'composer state ?? "draft_saved":true',
+]
+
+[[probe]]
+id = "R2.toolbar-ink"
+kind = "present"
+rect = [308, 212, 694, 246]
+token = "--text"
+ctol = 32
+min = 55
+
+[[probe]]
+id = "R2.editor-page"
+kind = "color"
+at = [805, 511]
+token = "--page"
+tol = 3
+
+[[probe]]
+id = "R2.send-accent"
+kind = "color"
+at = [391, 788]
+token = "--accent"
+tol = 5

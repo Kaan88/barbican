@@ -46,6 +46,24 @@ pub(super) struct Slot {
     pub reply: Option<compose::ReplyFrom>,
 }
 
+impl Slot {
+    fn land_attachments(&mut self, atts: Vec<jmap::Attachment>) {
+        let _mode = self.out.rich_compose.map(compose::RichEditorScope::for_mode);
+        let blobs: Vec<_> = atts.iter().map(|a| a.blob_id.clone()).collect();
+        self.state.add_attachments(atts.clone());
+        if compose::rich_editor_enabled() {
+            self.state.refresh_parked_body(&self.doc, &mut self.out);
+        } else {
+            self.out.attachments.extend(atts);
+        }
+        (self.out.missing_attachments, self.out.missing_files) = self.state.missing_attachments(
+            self.comp.missing.as_deref(), &self.comp.missing_files, &self.out.inline,
+        );
+        self.key = parked::rekey(self.key, &blobs);
+        if !self.save.busy() { self.save = Save::Unsaved; }
+    }
+}
+
 /// What of the dock is under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DockHit { Chip(u64), Close(u64), Restore, Discard, Removed }
@@ -434,18 +452,11 @@ impl Shell {
             self.quit_when_done(cx);
             return cx.request_redraw_all();
         }
-        let blobs: Vec<String> = atts.iter().map(|a| a.blob_id.clone()).collect();
         let Some(s) = self.dock.slot(id) else { return };
-        s.state.add_attachments(atts.clone());
-        s.out.attachments.extend(atts);
-        (s.out.missing_attachments, s.out.missing_files) = crate::recovery::draft_missing(
-            s.comp.missing.as_deref(), &s.comp.missing_files, s.state.added_attachments(),
-        );
-        s.key = parked::rekey(s.key, &blobs);
+        s.land_attachments(atts);
         note(&mut s.comp);
         // a save on its way carries the old content: its answer sees the new key and saves again
         let busy = s.save.busy();
-        if !busy { s.save = Save::Unsaved; }
         self.rec_put_slot(id);
         if self.dock.rec_slots.contains(&id) { self.timers.arm(Timer::Autosave, cx.now()); }
         if !busy { self.park_save(cx, id); }
@@ -768,16 +779,19 @@ impl Shell {
         let mut ids = vec![];
         let mut kept_original = false;
         for e in entries {
+            let _mode = compose::RichEditorScope::for_mode(e.rich_origin);
             let (doc, quoted_inline, complete) = e.document();
             kept_original |= (!complete || e.reassigned) && e.draft_id.is_some();
             let out = e.to_outgoing();
             compose::set_recovered(compose::Recovered {
                 in_reply_to: e.in_reply_to.clone(), references: e.references.clone(), answering: out.answering.clone(),
-                forwarding: e.forwarding, attachments: e.attachments(),
+                forwarding: e.forwarding, attachments: out.attachments.clone(),
                 draft_id: out.replaces_draft.clone(), draft_account: out.mail_account.clone(), quoted_inline,
             });
+            compose::set_recovery_mode(e.rich_origin);
+            if e.rich_origin { compose::restore_inline_attachment_rows(&out.forward_cid_attachments); }
             compose::restore_sub_address(e.sub_address.clone());
-            crate::rte::set_doc(doc);
+            compose::commit_rich_document(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
             let mut comp = Composer::new(&e.title, &e.of, &o);
             comp.recovery = e.id.clone();
@@ -844,6 +858,15 @@ impl Shell {
     pub(super) fn parked_with_draft(&self, draft: &str, account: Option<&str>) -> Option<u64> {
         self.dock.slots.iter().find(|s| s.state.draft_id() == Some(draft)
             && self.same_draft_account(s.state.draft_account(), account)).map(|s| s.id)
+    }
+
+    pub(super) fn parked_draft_message(&self, message: &Value) -> Option<u64> {
+        self.parked_with_draft(message["id"].as_str()?, message["__draftAccount"].as_str())
+    }
+
+    pub(super) fn parked_rich_draft(&self, message: &Value) -> Option<u64> {
+        let id = self.parked_draft_message(message)?;
+        self.dock.slots.iter().any(|s| s.id == id && s.out.rich_compose == Some(true)).then_some(id)
     }
 
     /// Quitting: every parked draft the server lacks is saved (true when any must be waited for).
@@ -1031,6 +1054,158 @@ fn toast_bottom(h: f32, dock_top: Option<f32>, footer_top: Option<f32>, least: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_rich_draft_prefers_its_live_parked_state_scoped_to_the_draft_account() {
+        let _default = compose::RichEditorScope::for_mode(false);
+        let mut shell = Shell::new(true);
+        let id = "parked-rich";
+        let account = "drafts-account";
+        let mut message = json!({"id": id, "__draftAccount": account, "keywords":{"$draft":true},
+            "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p><strong>Rich content</strong></p>"}}});
+        assert!(!compose::composer_draft(&message));
+        let comp = Composer::new("Draft", "", &compose::Opening::default());
+        compose::set_recovered(compose::Recovered { in_reply_to: vec![], references: vec![], answering: None,
+            forwarding: false, attachments: vec![], draft_id: Some(id.into()), draft_account: Some(account.into()), quoted_inline: vec![] });
+        compose::set_recovery_mode(true);
+        shell.dock.slots.push(Slot { id: 6, comp, state: compose::snapshot(), doc: crate::rte::doc(), key: 0,
+            out: jmap::Outgoing { rich_compose: Some(true), ..Default::default() },
+            save: Save::Saved, then: Then::Stay, reply: None });
+        compose::clear_recovery_mode();
+        assert_eq!(shell.parked_rich_draft(&message), Some(6));
+        message["__draftAccount"] = json!("other-account");
+        assert_eq!(shell.parked_rich_draft(&message), None);
+        drop(_default);
+        assert_eq!(compose::rich_editor_enabled(), compose::configured_editor_mode(),
+            "closing the active composer releases its restored mode");
+        compose::restore(shell.dock.slots.pop().unwrap().state);
+        assert!(compose::rich_editor_enabled(), "the parked composer still owns its origin");
+        compose::reset();
+    }
+
+    #[test]
+    fn upload_landing_before_parked_save_does_not_count_an_inline_file_as_replaced() {
+        use mdshared_ui::textarea::MenuAction;
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let draft = json!({
+            "id":"draft", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p>Draft</p><p><a href=\"cid:plan\">Plan</a></p><table><tr><td>Keep</td></tr></table>"}},
+            "attachments":[{"cid":"plan","blobId":"inline-plan","name":"Plan.pdf","type":"application/pdf","size":5}]
+        });
+        let (opening, _) = compose::start_draft(&draft);
+        let mut comp = Composer::new("Draft", "", &opening);
+        let link = "Plan <cid:plan>";
+        let at = comp.body.text().find(link).unwrap();
+        assert!(comp.replace_body_range(at..at + link.len(), ""));
+        comp.sync_body();
+        compose::remove_attachment(0);
+        assert!(comp.body_menu_action(MenuAction::Undo));
+        comp.body_dirty = true;
+        comp.sync_body();
+        assert!(compose::attachment_rows().is_empty());
+        compose::add_attachments(vec![jmap::Attachment { blob_id: "inline-plan".into(),
+            name: "Plan.pdf".into(), mime: "application/pdf".into(), size: 5 }]);
+        assert_eq!(compose::attachment_rows()[0].0, "Plan.pdf");
+        comp.missing_files = vec![("Plan.pdf".into(), 5)];
+        let form = comp.saved_form();
+        let out = compose::outgoing(&form);
+        assert_eq!(out.missing_files, comp.missing_files);
+        assert_eq!(out.inline[0].1.blob_id, "inline-plan");
+        assert!(out.attachments.is_empty());
+        let mut dock = Dock::default();
+        let gen = comp.gen;
+        dock.upload_started(gen);
+        assert_eq!(dock.uploading(gen), 1);
+        let key = compose::content_key(&form);
+        dock.slots.push(Slot { id: 1, comp, state: compose::snapshot(), doc: crate::rte::doc(),
+            key, out, save: Save::Saving, then: Then::Stay, reply: None });
+        compose::reset();
+
+        dock.upload_done(gen);
+        let slot = dock.slot(1).unwrap();
+        slot.land_attachments(vec![jmap::Attachment { blob_id: "other-pdf".into(),
+            name: "Other.pdf".into(), mime: "application/pdf".into(), size: 5 }]);
+        assert_eq!(slot.save, Save::Saving);
+        assert_ne!(slot.key, key);
+        let (save, then) = parked::on_saved(Ok(key), slot.key, Then::Stay);
+        assert_eq!(parked::next_after_save(&save, then, false), parked::Next::Resave);
+        assert_eq!(slot.out.missing_files, [("Plan.pdf".into(), 5)]);
+        assert!(slot.out.missing_attachments.as_deref().unwrap().contains("Plan.pdf"));
+        let wire = jmap::build_email_object(&slot.out, &json!({"email":"self@example.test"}), "drafts", true, "self@example.test").unwrap();
+        let parts = &wire["bodyStructure"]["subParts"];
+        assert_eq!(parts[0]["subParts"][1]["subParts"][1]["blobId"], "inline-plan");
+        assert_eq!(parts[1]["blobId"], "other-pdf");
+        assert_eq!(parts.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn readd_landing_in_a_parked_slot_rebuilds_the_link_and_mime_payload() {
+        use mdshared_ui::textarea::MenuAction;
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let draft = json!({"htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":r#"<p><a href="cid:plan">Plan</a></p><table><tr><td>Keep</td></tr></table>"#}},
+            "attachments":[{"cid":"plan","blobId":"plan-blob","name":"Plan.pdf","type":"application/pdf","size":5}]
+        });
+        let (opening, _) = compose::start_draft(&draft);
+        let mut comp = Composer::new("Draft", "", &opening);
+        let link = "Plan <cid:plan>";
+        let at = comp.body.text().find(link).unwrap();
+        assert!(comp.replace_body_range(at..at + link.len(), ""));
+        comp.sync_body();
+        compose::remove_attachment(0);
+        assert!(comp.body_menu_action(MenuAction::Undo));
+        comp.body_dirty = true;
+        comp.sync_body();
+        comp.missing_files = vec![("Plan.pdf".into(), 5)];
+        let key = compose::content_key(&comp.saved_form());
+        let out = compose::outgoing(&comp.saved_form());
+        assert!(out.inline.is_empty() && !out.html.as_deref().unwrap().contains("cid:plan"));
+        let mut dock = Dock::default();
+        let gen = comp.gen;
+        dock.upload_started(gen);
+        dock.slots.push(Slot { id: 1, comp, state: compose::snapshot(), doc: crate::rte::doc(),
+            key, out, save: Save::Saving, then: Then::Stay, reply: None });
+        compose::reset();
+        dock.upload_done(gen);
+        let slot = dock.slot(1).unwrap();
+        slot.land_attachments(vec![jmap::Attachment { blob_id:"plan-blob".into(),
+            name:"Plan.pdf".into(), mime:"application/pdf".into(), size:5 }]);
+        assert_eq!(slot.out.inline[0].0, "plan");
+        assert!(slot.out.attachments.is_empty());
+        assert_eq!(slot.out.missing_files, [("Plan.pdf".into(), 5)]);
+        assert!(slot.out.html.as_deref().unwrap().contains("cid:plan"));
+        let (save, then) = parked::on_saved(Ok(key), slot.key, Then::Stay);
+        assert_eq!(parked::next_after_save(&save, then, false), parked::Next::Resave);
+        let wire = jmap::build_email_object(&slot.out, &json!({"email":"self@example.test"}), "drafts", true, "self@example.test").unwrap();
+        assert_eq!(wire["bodyStructure"]["subParts"][1]["subParts"][1]["blobId"], "plan-blob");
+    }
+
+    #[test]
+    fn an_unrelated_parked_upload_respects_plain_text_only_for_a_new_reply() {
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(true));
+        let source = json!({"htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":r#"<p>Original<img src="cid:chart"></p>"#}},
+            "attachments":[{"cid":"chart","blobId":"chart-blob","name":"Chart.png","type":"image/png"}]});
+        let opening = compose::start(compose::ComposeKind::Reply, Some(&source), "self@example.test", &[]);
+        let mut comp = Composer::new("Reply", "", &opening);
+        assert!(comp.replace_body_range(0..0, "Thanks"));
+        comp.sync_body();
+        let form = comp.saved_form();
+        let mut slot = Slot { id: 1, comp, state: compose::snapshot(), doc: crate::rte::doc(),
+            key: compose::content_key(&form), out: compose::outgoing(&form), save: Save::Saving, then: Then::Stay, reply: None };
+        assert!(slot.out.html.is_none() && slot.out.inline.is_empty());
+        slot.land_attachments(vec![jmap::Attachment { blob_id:"report-blob".into(),
+            name:"Report.pdf".into(), mime:"application/pdf".into(), size:5 }]);
+        assert!(slot.out.html.is_none() && slot.out.inline.is_empty());
+        assert_eq!(slot.out.attachments[0].blob_id, "report-blob");
+    }
 
     #[test]
     fn switching_with_a_calendar_save_scope_offers_discard_or_cancel() {

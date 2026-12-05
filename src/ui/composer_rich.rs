@@ -80,6 +80,7 @@ struct Style {
 
 struct Row {
     range: Range<usize>,
+    x: f32,
     y: f32,
     layout: Rc<RichBlock>,
 }
@@ -99,14 +100,14 @@ impl Frame {
         }
     }
 
-    pub(super) fn rects(&self, x: f32, ranges: &[Range<usize>]) -> Vec<Vec<Rect>> {
+    pub(super) fn rects(&self, ranges: &[Range<usize>]) -> Vec<Vec<Rect>> {
         let mut result = vec![Vec::new(); ranges.len()];
         for row in &self.rows {
             let first = ranges.partition_point(|range| range.end <= row.range.start);
             let end = ranges.partition_point(|range| range.start < row.range.end).max(first);
             let local: Vec<_> = ranges[first..end].iter().map(|range| local(range, &row.range)).collect();
             for (rects, output) in row.layout.range_rects(&local).into_iter().zip(&mut result[first..end]) {
-                output.extend(rects.into_iter().map(|r| translate(r.rect, x, row.y)));
+                output.extend(rects.into_iter().map(|r| translate(r.rect, row.x, row.y)));
             }
         }
         result
@@ -176,16 +177,7 @@ impl RichBody {
     // The current stable composer handles atomic images, reply/forward islands, and signature
     // boundaries. Enable this surface only where every displayed block has direct RTE offsets.
     pub(super) fn supported(doc: &Doc) -> bool {
-        !doc.blocks.is_empty()
-            && doc.blocks.iter().all(|b| {
-                b.kind == Kind::Para
-                    && !b.signature
-                    && b.runs.iter().all(|run| {
-                        !run.text.chars().any(|c| {
-                            matches!(c, '\u{2028}' | '\u{2029}') || (c.is_control() && !matches!(c, '\n' | '\t'))
-                        })
-                    })
-            })
+        crate::rte::model::rich_compose_supported(doc)
     }
 
     pub(super) fn new(doc: Doc) -> Self {
@@ -269,6 +261,15 @@ impl RichBody {
         self.reveal = true;
     }
 
+    pub(super) fn apply_format(&mut self, apply: impl FnOnce(&mut Editor)) -> bool {
+        let version = self.editor.version;
+        apply(&mut self.editor);
+        if self.editor.version == version { return false; }
+        self.editor.break_group();
+        self.changed();
+        true
+    }
+
     pub(super) fn replace(&mut self, range: Range<usize>, text: &str) -> bool {
         self.edit(range, text, EditKind::Other, true)
     }
@@ -324,6 +325,30 @@ impl RichBody {
         Some((first, end))
     }
 
+    fn row_gutter(&self, style: Style, index: usize) -> f32 {
+        let b = &self.editor.doc.blocks[index];
+        let inset = match b.kind {
+            Kind::Bullet | Kind::Ordered => 28.0 + f32::from(b.indent) * 18.0,
+            Kind::Quote => 16.0,
+            _ => 0.0,
+        };
+        inset.min((style.area.rect.w - 32.0).max(0.0))
+    }
+
+    fn row_left(&self, style: Style, index: usize, layout: &RichBlock) -> f32 {
+        if layout.base_rtl() { 0.0 } else { self.row_gutter(style, index) }
+    }
+
+    fn row_size(&self, style: Style, index: usize) -> f32 {
+        let ratio = match self.editor.doc.blocks[index].kind {
+            Kind::Heading(1) => 24.0 / 14.0,
+            Kind::Heading(2) => 20.0 / 14.0,
+            Kind::Heading(_) => 17.0 / 14.0,
+            _ => 1.0,
+        };
+        style.area.size * ratio
+    }
+
     fn layout_row(&mut self, gfx: &mut Gfx, style: Style, index: usize) -> (Rc<RichBlock>, Range<usize>) {
         let comp = self.ime.composition().filter(|c| c.block == index as u64);
         let end = comp.map_or(index, |c| self.projected.position(self.projected.starts[index] + c.replace.end).b);
@@ -335,8 +360,9 @@ impl RichBody {
             Align::Right => block::Align::End,
             Align::Justify => block::Align::Justify,
         };
-        let base = BlockStyle::new(style.area.size, style.colors.text, style.link)
-            .line_height(super::composer::BODY_LINE)
+        let heading = matches!(paragraph.kind, Kind::Heading(_));
+        let base = BlockStyle::new(self.row_size(style, index), style.colors.text, style.link)
+            .line_height(if heading { 1.3 } else { super::composer::BODY_LINE })
             .align(align);
         let mut spans = Vec::new();
         let mut stamp = DefaultHasher::new();
@@ -346,9 +372,9 @@ impl RichBody {
             for run in &self.editor.doc.blocks[b].runs {
                 let next = at + run.text.len();
                 let m = &run.marks;
-                if !m.is_plain() {
+                if heading || !m.is_plain() {
                     let mut style = RunStyle::default();
-                    if m.bold {
+                    if heading || m.bold {
                         style = style.bold();
                     }
                     if m.italic {
@@ -380,7 +406,7 @@ impl RichBody {
                 at = next;
             }
         }
-        let width = (style.area.rect.w - 8.0).max(1.0);
+        let width = (style.area.rect.w - 8.0 - self.row_gutter(style, index)).max(1.0);
         let text = BlockText::new(&self.projected.text[range.clone()], base).spans(&spans);
         let layout = if let Some(comp) = comp {
             self.layouts.compose(gfx, index as u64, stamp.finish(), width, style.area.scale, &text, comp)
@@ -393,10 +419,11 @@ impl RichBody {
     fn height(&self, style: Style, i: usize) -> f32 {
         self.heights[i].unwrap_or_else(|| {
             let text = &self.projected.text[self.projected.range(i)];
-            let chars_per_line = ((style.area.rect.w - 8.0) / (style.area.size * 0.55)).max(1.0);
+            let size = self.row_size(style, i);
+            let chars_per_line = ((style.area.rect.w - 8.0 - self.row_gutter(style, i)) / (size * 0.55)).max(1.0);
             let lines =
                 text.split('\n').map(|line| (line.len() as f32 / chars_per_line).ceil().max(1.0)).sum::<f32>();
-            lines * style.area.size * super::composer::BODY_LINE
+            lines * size * super::composer::BODY_LINE
         })
     }
 
@@ -512,9 +539,10 @@ impl RichBody {
         let (index, caret) = self.caret();
         let active = self.layout_row(p.gfx, style, index).0;
         let y = view.y + self.tops[index] - self.scroll;
-        let rect = translate(active.caret_rect(caret), view.x, y);
-        let line = translate(active.caret_line_box(caret), view.x, y);
-        let candidate = ime::candidate_area(active.ime_area().map_or(rect, |r| translate(r, view.x, y)), view);
+        let active_x = view.x + self.row_left(style, index, &active);
+        let rect = translate(active.caret_rect(caret), active_x, y);
+        let line = translate(active.caret_line_box(caret), active_x, y);
+        let candidate = ime::candidate_area(active.ime_area().map_or(rect, |r| translate(r, active_x, y)), view);
         let mut rows = Vec::new();
         let (selection_pal, hc) = super::selection::palette(palette, hc);
         let colors = BlockColors::from_palette(palette).high_contrast(&selection_pal, hc);
@@ -527,6 +555,27 @@ impl RichBody {
                 continue;
             }
             let (layout, range) = self.layout_row(p.gfx, style, i);
+            let x = view.x + self.row_left(style, i, &layout);
+            let gutter = self.row_gutter(style, i);
+            let rtl = layout.base_rtl();
+            let edge = if rtl { view.right() - 8.0 - gutter } else { x };
+            match self.editor.doc.blocks[i].kind {
+                Kind::Bullet | Kind::Ordered => {
+                    let label = if self.editor.doc.blocks[i].kind == Kind::Ordered {
+                        format!("{}.", self.editor.doc.ordinal(i))
+                    } else {
+                        "•".into()
+                    };
+                    let marker = layout.caret_line_box(Caret::at(0));
+                    let mx = if rtl { edge + 2.0 } else { edge - 28.0 };
+                    p.text_center(area.face, area.size, Rect::new(mx, y + marker.y, 26.0, marker.h), &label, palette.muted);
+                }
+                Kind::Quote => {
+                    let bx = if rtl { edge + 7.0 } else { edge - 10.0 };
+                    p.fill(Rect::new(bx, y, 2.0, layout.height()), palette.muted);
+                }
+                _ => {}
+            }
             if !self.composing() {
                 let first = find.partition_point(|r| r.end <= range.start);
                 let last = find.partition_point(|r| r.start < range.end).max(first);
@@ -535,7 +584,7 @@ impl RichBody {
                     let ink =
                         if find[first + j] == selected { style.colors.found_current } else { style.colors.found };
                     for r in rects {
-                        p.fill(translate(r.rect, view.x, y), ink);
+                        p.fill(translate(r.rect, x, y), ink);
                     }
                 }
             }
@@ -552,8 +601,8 @@ impl RichBody {
                     view.w,
                 );
             }
-            block::draw(p, &layout, view.x, y, &colors, selected, (focused && i == index).then_some((caret, on)));
-            rows.push(Row { range, y, layout });
+            block::draw(p, &layout, x, y, &colors, selected, (focused && i == index).then_some((caret, on)));
+            rows.push(Row { range, x, y, layout });
         }
         if let Some((track, thumb)) = self.bars(view) {
             mdshared_ui::scroll::draw_scrollbar(p, palette, track, thumb, hot || self.drag.is_some());
@@ -572,7 +621,7 @@ impl RichBody {
         let dy = y.clamp(view.y, view.bottom()) - view.y + self.scroll;
         let index = self.row_at(dy);
         let block = self.layout_row(gfx, style, index).0;
-        let at = block.hit_test(x - view.x, dy - self.tops[index]);
+        let at = block.hit_test(x - view.x - self.row_left(style, index, &block), dy - self.tops[index]);
         (index, block, at)
     }
 
@@ -635,29 +684,31 @@ impl RichBody {
             KeyName::Home => Some((index, layout.line_start(caret))),
             KeyName::End => Some((index, layout.line_end(caret))),
             KeyName::Up | KeyName::Down => {
-                let x = self.editor.goal_x.unwrap_or_else(|| layout.caret_rect(caret).x);
+                let left = self.row_left(style, index, &layout);
+                let x = self.editor.goal_x.unwrap_or_else(|| left + layout.caret_rect(caret).x);
                 goal = Some(x);
                 let down = *name == KeyName::Down;
-                let step = if down { layout.line_down(caret, x) } else { layout.line_up(caret, x) };
+                let step = if down { layout.line_down(caret, x - left) } else { layout.line_up(caret, x - left) };
                 self.neighbor(index, step).map(|(other, at)| {
                     if other == index {
                         (index, at)
                     } else {
                         let next = self.layout_row(gfx, style, other).0;
                         let line = if down { 0 } else { next.lines().len().saturating_sub(1) };
-                        (other, next.caret_on_line(line, x))
+                        (other, next.caret_on_line(line, x - self.row_left(style, other, &next)))
                     }
                 })
             }
             KeyName::PageUp | KeyName::PageDown => {
                 self.prepare(gfx, style);
-                let x = layout.caret_rect(caret).x;
+                let x = self.row_left(style, index, &layout) + layout.caret_rect(caret).x;
                 goal = Some(x);
                 let y = self.tops[index] + layout.caret_rect(caret).y;
                 let dy = if *name == KeyName::PageUp { -style.area.rect.h } else { style.area.rect.h };
                 let y = (y + dy).clamp(0.0, self.content_height());
                 let other = self.row_at(y);
-                let hit = self.layout_row(gfx, style, other).0.hit_test(x, y - self.tops[other]);
+                let layout = self.layout_row(gfx, style, other).0;
+                let hit = layout.hit_test(x - self.row_left(style, other, &layout), y - self.tops[other]);
                 Some((other, hit))
             }
             _ => None,
@@ -672,6 +723,12 @@ impl RichBody {
         let mut range = self.selection();
         if range.is_empty() {
             let (index, at) = self.caret();
+            let kind = &self.editor.doc.blocks[index].kind;
+            if backward && at.offset == 0 && (kind.is_list() || matches!(kind, Kind::Heading(_) | Kind::Quote)) {
+                self.editor.backspace(word);
+                self.changed();
+                return true;
+            }
             let block = self.layout_row(gfx, style, index).0;
             let step = match (backward, word) {
                 (true, true) => block.word_before(at.offset),
@@ -751,7 +808,11 @@ impl RichBody {
             Some(Backspace | Delete) if !mods.alt => {
                 edit_outcome(self.delete(gfx, style, key.name == Some(Backspace), mods.ctrl))
             }
-            Some(Enter) if !mods.ctrl && !mods.alt => edit_outcome(self.replace(self.selection(), "\n")),
+            Some(Enter) if !mods.ctrl && !mods.alt => {
+                self.editor.enter(mods.shift);
+                self.changed();
+                Outcome::Edited
+            }
             _ if types_text(mods) => key
                 .text
                 .as_deref()
@@ -960,6 +1021,45 @@ fn edit_outcome(changed: bool) -> Outcome {
 mod tests {
     use super::*;
     use mdshared_ui::{gfx::Face, textfield::Preedit};
+
+    #[test]
+    fn all_three_heading_levels_have_distinct_display_sizes() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        use crate::rte::model::Block;
+        let blocks = (1..=3).map(|n| Block::with_text(Kind::Heading(n), "Başlık", Default::default())).collect();
+        let body = RichBody::new(Doc { blocks });
+        let style = style();
+        let sizes = [0, 1, 2].map(|i| body.row_size(style, i));
+        assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2] && sizes[2] > style.area.size);
+    }
+
+    #[test]
+    fn backspace_at_a_formatted_block_start_unstyles_without_merging() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        use crate::rte::model::Block;
+        let mut gfx = Gfx::new();
+        for kind in [Kind::Heading(2), Kind::Quote, Kind::Bullet, Kind::Ordered] {
+            let mut doc = Doc { blocks: vec![Block::with_text(kind.clone(), "Önce", Default::default()),
+                Block::with_text(kind.clone(), "Sonra", Default::default())] };
+            if kind.is_list() { doc.blocks[1].indent = 1; }
+            let mut body = RichBody::new(doc.clone());
+            body.editor.set_caret(Pos::new(1, 0));
+            assert!(body.delete(&mut gfx, style(), true, false));
+            assert_eq!(body.text(), "Önce\nSonra");
+            assert_eq!(body.editor.sel.focus, Pos::new(1, 0));
+            if kind.is_list() {
+                assert_eq!(body.editor.doc.blocks[1].kind, kind);
+                assert_eq!(body.editor.doc.blocks[1].indent, 0);
+                assert!(body.delete(&mut gfx, style(), true, false));
+                assert_eq!(body.editor.doc.blocks[1].kind, Kind::Para);
+                assert!(body.editor.undo());
+            } else {
+                assert_eq!(body.editor.doc.blocks[1].kind, Kind::Para);
+            }
+            assert!(body.editor.undo());
+            assert_eq!(body.editor.doc, doc);
+        }
+    }
 
     #[test]
     fn unit_drag_keeps_the_initial_click_selection_and_extends_in_both_directions() {
